@@ -629,10 +629,11 @@ impl TrackState {
 		self.stale(key, edge, budget).is_some()
 	}
 
-	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
+	/// [`Self::is_stale`], saying why: the cache's floor, then the max age, whose verdict no wider
+	/// budget overturns.
 	pub(in crate::model::track) fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
 		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
+			return Some(Stale::Floor);
 		}
 		if !self.data.lookup.contains_key(&key) {
 			return None;
@@ -654,11 +655,43 @@ impl TrackState {
 		joined: Option<u64>,
 	) -> Option<Stale> {
 		let stale = self.stale(key, edge, budget)?;
+		if self.holds_below_floor(key, edge, budget, joined) {
+			return None;
+		}
 		let kept = stale == Stale::Budget
-			&& key >= self.cache_floor(budget)
 			&& self.keeps(key, joined)
 			&& !self.max_age_bound().is_some_and(|bound| self.drifted(key, edge, bound));
 		(!kept).then_some(stale)
+	}
+
+	/// Whether a complete held group below a resumed cache floor remains readable while its
+	/// max-age budget still holds. The ranking path shares this exception, but not the live-join
+	/// retention below.
+	fn holds_below_floor(&self, key: u64, edge: &Edge, budget: Duration, joined: Option<u64>) -> bool {
+		key < self.cache_floor(budget)
+			&& self.max_age_bound().is_some()
+			&& joined.is_none_or(|joined| key >= joined)
+			&& !self.drifted(key, edge, clamp_max_delay(budget, self.max_age_bound()))
+			&& !self.aged_past(key, edge)
+			&& self
+				.data
+				.lookup
+				.get(&key)
+				.is_some_and(|slot| slot.holds_whole() && !self.lapsed(key))
+	}
+
+	/// Whether ranked delivery should skip group `key`. Live-join retention applies when a
+	/// subscriber hands out a group, while ranking still skips groups that drift past its budget.
+	#[cfg(feature = "async")]
+	pub(in crate::model::track) fn is_stale_for_rank(
+		&self,
+		key: u64,
+		edge: &Edge,
+		budget: Duration,
+		joined: Option<u64>,
+	) -> bool {
+		self.stale(key, edge, budget)
+			.is_some_and(|stale| !(stale == Stale::Floor && self.holds_below_floor(key, edge, budget, joined)))
 	}
 
 	/// Whether a reader whose live joins started at `joined` keeps group `key` however far it
@@ -731,7 +764,7 @@ impl TrackState {
 		// Parked first, so a group landing above while this judges wakes it.
 		let _ = self.cache.wakes().watch_landing(key, waiter);
 		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
+			return Some(Stale::Floor);
 		}
 		let budget = clamp_max_delay(budget, self.max_age_bound());
 		self.poll_stale(key, servable, budget, None, waiter)

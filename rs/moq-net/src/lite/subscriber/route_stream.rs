@@ -85,13 +85,23 @@ impl Stall {
 
 /// Where this side's stream stands.
 enum Sending {
-	Open,
+	Open(Writer),
 	/// The session is leaving: the stream finishes once what it holds is flushed, which
 	/// ends everything the peer was sent.
-	Ending,
+	Ending(Writer),
 	/// Finished: waiting for the peer to read it.
-	Closing,
+	Closing(coding::Closing<crate::transport::boxed::SendStream, Version>),
 	Closed,
+}
+
+impl Sending {
+	/// The stream, until its FIN.
+	fn writer(&mut self) -> Option<&mut Writer> {
+		match self {
+			Self::Open(writer) | Self::Ending(writer) => Some(writer),
+			Self::Closing(_) | Self::Closed => None,
+		}
+	}
 }
 
 /// What reading the peer's stream waits on.
@@ -107,7 +117,6 @@ enum Reading {
 
 /// The route layer of a running session.
 struct Running {
-	writer: Writer,
 	sending: Sending,
 	/// The peer's stream, once it opened one.
 	reader: Option<Reader>,
@@ -211,8 +220,8 @@ impl RouteStream {
 	fn owes(&self, waiter: &kio::Waiter) -> bool {
 		match &self.state {
 			State::Running(running) => match running.sending {
-				Sending::Open => true,
-				Sending::Ending | Sending::Closing => running.answer.announced(),
+				Sending::Open(_) => true,
+				Sending::Ending(_) | Sending::Closing(_) => running.answer.announced(),
 				Sending::Closed => false,
 			},
 			// Nothing is announced before the route layer runs, and a leaving session never
@@ -332,8 +341,7 @@ impl RouteStream {
 			unreachable!("polled in setup");
 		};
 		Poll::Ready(Ok(Running {
-			writer: *writer,
-			sending: Sending::Open,
+			sending: Sending::Open(*writer),
 			reader: None,
 			finished: false,
 			reading: Reading::Setup { priced },
@@ -428,10 +436,10 @@ impl Running {
 					self.routed.output(output);
 				}
 			}
-			match self.sending {
-				Sending::Open | Sending::Ending => {
+			match &mut self.sending {
+				Sending::Open(writer) | Sending::Ending(writer) => {
 					// Deliver what is buffered before taking more work.
-					match self.writer.poll_flush(waiter) {
+					match writer.poll_flush(waiter) {
 						Poll::Ready(flushed) => {
 							flushed?;
 							self.stall.armed = None;
@@ -439,34 +447,38 @@ impl Running {
 						Poll::Pending => {
 							// What the node has yet to send stays as large as what changed, however
 							// slowly the peer reads, so only a peer that stops reading is cut off.
-							if self.stall.poll(subscriber, self.writer.written(), waiter).is_ready() {
+							if self.stall.poll(subscriber, writer.written(), waiter).is_ready() {
 								subscriber.origin.stats().route_closed(RouteClose::Stalled);
 								return Poll::Ready(Err(Error::Timeout));
 							}
 							break;
 						}
 					}
-					if matches!(self.sending, Sending::Ending) {
-						self.writer.finish()?;
-						self.sending = Sending::Closing;
-						continue;
-					}
-					if publish.withdrawal.poll(waiter).is_ready() {
-						// The session is leaving: finishing the stream ends what the peer was sent.
-						self.answer.withdraw();
-						self.routed.silence();
-						self.sending = Sending::Ending;
-						continue;
+					let leaving = publish.withdrawal.poll(waiter).is_ready();
+					match std::mem::replace(&mut self.sending, Sending::Closed) {
+						Sending::Ending(writer) => {
+							self.sending = Sending::Closing(writer.closing()?);
+							continue;
+						}
+						Sending::Open(writer) if leaving => {
+							// The session is leaving: finishing the stream ends what the peer was sent.
+							self.answer.withdraw();
+							self.routed.silence();
+							self.sending = Sending::Ending(writer);
+							continue;
+						}
+						sending => self.sending = sending,
 					}
 					// A grant change applies before the next batch, so a claim it no longer
 					// covers is ended rather than sent.
 					self.answer.poll_permit(waiter)?;
-					if let Poll::Ready(res) = self.answer.poll_limited(&mut self.writer, waiter) {
+					let writer = self.sending.writer().expect("still open");
+					if let Poll::Ready(res) = self.answer.poll_limited(writer, waiter) {
 						res?;
 					}
 				}
-				Sending::Closing => {
-					if let Poll::Ready(closed) = self.writer.poll_closed(waiter) {
+				Sending::Closing(closing) => {
+					if let Poll::Ready(closed) = closing.poll(waiter) {
 						closed?;
 						self.sending = Sending::Closed;
 					}
@@ -485,23 +497,32 @@ impl Running {
 					Poll::Ready(msg) => Some(msg),
 					Poll::Pending => None,
 				});
+			// Once finished, neither half has anything to say: both let go as the session began
+			// to leave.
+			let mut writer = self.sending.writer();
 			if let Some(msg) = ready {
-				match msg {
-					node::Msg::Ask(edit) => {
-						for request in self.routed.ask(edit) {
-							self.writer.buffer(&request)?;
+				if let Some(writer) = &mut writer {
+					match msg {
+						node::Msg::Ask(edit) => {
+							for request in self.routed.ask(edit) {
+								writer.buffer(&request)?;
+							}
 						}
+						msg => self.answer.output(writer, msg)?,
 					}
-					msg => self.answer.output(&mut self.writer, msg)?,
 				}
 				continue;
 			}
-			match self.answer.poll_mounts(&mut self.writer, waiter) {
+			let mounts = match &mut writer {
+				Some(writer) => self.answer.poll_mounts(writer, waiter),
+				None => Poll::Pending,
+			};
+			match mounts {
 				Poll::Ready(res) => res?,
 				Poll::Pending => {
 					// A grant change can buffer claims with nothing queued behind them, and the
 					// wakeup that brought it is spent: flush before resting.
-					if matches!(self.sending, Sending::Open | Sending::Ending) && !self.writer.is_flushed() {
+					if writer.is_some_and(|writer| !writer.is_flushed()) {
 						continue;
 					}
 					// Everything the node queued is served, so what the peer synced shows.

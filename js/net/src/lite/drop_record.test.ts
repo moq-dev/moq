@@ -34,6 +34,7 @@ type Hop = "up" | "down";
 
 // A SUBSCRIBE_DROP, SUBSCRIBE_SKIP, or SUBSCRIBE_OLD a subscriber decoded, and on which hop.
 interface Heard {
+	reader: Reader;
 	hop: Hop;
 	// Heard on a subscription opened after the chain's two, such as a recovery: its drops refuse
 	// only the fills owing the groups then, and settle no copy's record.
@@ -63,8 +64,8 @@ function tap() {
 		if (!hops.has(r)) hops.set(r, { hop: hops.size === 0 ? "up" : "down", recovery: hops.size >= 2 });
 		return start(r, version);
 	});
-	const hear = async (r: Reader, entry: Omit<Heard, "hop" | "recovery">) => {
-		const full: Heard = { ...(hops.get(r) ?? { hop: "down", recovery: true }), ...entry };
+	const hear = async (r: Reader, entry: Omit<Heard, "reader" | "hop" | "recovery">) => {
+		const full: Heard = { reader: r, ...(hops.get(r) ?? { hop: "down", recovery: true }), ...entry };
 		heard.push(full);
 		if (full.kind !== "skip" && hold?.(full)) await new Promise<void>((release) => held.push(release));
 	};
@@ -385,7 +386,43 @@ test("an origin's dropped groups reach a relay reader not found, and no update r
 	chained.write(200);
 	hooks.dropTrackGroups(chained.track, 201n, 400n, { reason: "drop" });
 	chained.write(400);
-	const got = await drain(clock, reader);
+	// Recovery subscriptions are independent. Hold each one's first low-range drop until another
+	// recovery has decoded the later range, then read that later drop before releasing the held
+	// responses to force the legal reversed arrival on the reader.
+	const recoveries = new Set<Reader>();
+	const heldRecoveries = new Set<Reader>();
+	wire.hold((heard) => {
+		if (heard.hop !== "down" || !heard.recovery || heard.kind !== "drop") return false;
+		recoveries.add(heard.reader);
+		if (heard.start !== 1n || heldRecoveries.has(heard.reader)) return false;
+		heldRecoveries.add(heard.reader);
+		return true;
+	});
+	await until(
+		clock,
+		() =>
+			recoveries.size > 0 &&
+			wire.held.length > 0 &&
+			wire.heard.some(
+				(heard) =>
+					heard.hop === "down" &&
+					heard.recovery &&
+					recoveries.has(heard.reader) &&
+					heard.kind === "drop" &&
+					heard.start === 201n &&
+					!heldRecoveries.has(heard.reader),
+			),
+	);
+	const beforeRelease: unknown[][] = [];
+	for (;;) {
+		const row = settled(await next(reader));
+		beforeRelease.push(row);
+		if (row[0] !== "group") break;
+	}
+	expect(beforeRelease.at(-1)).toEqual(["drop", 201n, 400n, StreamCode.NotFound]);
+	wire.hold(undefined);
+	wire.release();
+	const got = [...beforeRelease, ...(await drain(clock, reader))];
 	expect(groupsOf(got)).toEqual([200n, 400n]);
 	// A not-found drop is its subscription's alone, so the relay records none: its reader asks a
 	// recovery for the groups, which the origin names not found.
@@ -393,9 +430,14 @@ test("an origin's dropped groups reach a relay reader not found, and no update r
 		["drop", 1n, 200n, StreamCode.NotFound],
 		["drop", 201n, 400n, StreamCode.NotFound],
 	];
-	expect(got.filter((row) => row[0] !== "group")).toEqual(notFound);
+	const drops = got.filter((row) => row[0] !== "group");
+	expect(drops).toHaveLength(notFound.length);
+	expect(drops).toEqual(expect.arrayContaining(notFound));
 	const wired = notFound.map(([kind, start, end]) => [kind, start, end, undefined]);
-	for (const hop of ["up", "down"] as const) expect(wire.main(hop)).toEqual(wired);
+	expect(wire.main("up")).toEqual(wired);
+	const downstream = wire.main("down");
+	expect(downstream).toHaveLength(wired.length);
+	expect(downstream).toEqual(expect.arrayContaining(wired));
 
 	// A widening and a narrowing each reach the publisher, and neither drops nor offers them again.
 	const heard = wire.heard.length;

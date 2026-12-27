@@ -1,6 +1,6 @@
+import type { Fanout } from "@moq/browser/video";
 import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Fanout } from "@moq/video";
 
 /** Signals the transcoder reads. */
 export type TranscodeInput = {

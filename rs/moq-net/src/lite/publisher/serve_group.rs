@@ -263,7 +263,7 @@ pub(super) enum GroupState {
 	/// Every frame is written and the FIN sent: wait for the acknowledgement so a late
 	/// cancel or expiry can still reset the stream.
 	Closed {
-		writer: Writer<crate::transport::boxed::SendStream, Version>,
+		closing: CancelUnacked<crate::transport::boxed::SendStream, Version>,
 		/// The End its GROUP_END told, if any.
 		ended: Option<u64>,
 	},
@@ -275,6 +275,24 @@ pub(super) enum GroupState {
 	/// Lite-07: failed, but the stream still accounts for its group (see `accounts`), so no
 	/// drop names it.
 	Accounted,
+}
+
+impl GroupState {
+	fn set_priority(&mut self, priority: i64) {
+		match self {
+			Self::Serve { writer, .. } => writer.set_priority(priority),
+			Self::Closed { closing, .. } => closing.set_priority(priority),
+			_ => {}
+		}
+	}
+
+	fn set_group(&mut self, group: &GroupOf<Transport>) {
+		match self {
+			Self::Serve { writer, .. } => writer.set_group(group),
+			Self::Closed { closing, .. } => closing.set_group(group),
+			_ => {}
+		}
+	}
 }
 
 /// Why a serving Group Stream stopped sending.
@@ -587,10 +605,10 @@ impl GroupServe {
 			// the stream is blocked on, including a FIN awaiting its acknowledgement
 			// (the transport still schedules its retransmissions). The rank is re-read
 			// as a send order when handled, since the two conventions are inverted.
-			if let GroupState::Serve { writer, .. } | GroupState::Closed { writer, .. } = &mut self.state {
+			if matches!(self.state, GroupState::Serve { .. } | GroupState::Closed { .. }) {
 				if let Rank::Queue(handle) = &mut self.rank {
 					while let Poll::Ready(rank) = handle.poll_next(waiter) {
-						writer.set_priority(PriorityHandle::send_order_of(rank).into());
+						self.state.set_priority(PriorityHandle::send_order_of(rank).into());
 					}
 				}
 				// A dropped producer just disables this arm, like the queue arm above.
@@ -606,7 +624,7 @@ impl GroupServe {
 								&& let Some(group) =
 									self.ctx.groups.as_ref().and_then(|groups| groups.at(policy.priority))
 							{
-								writer.set_group(&group);
+								self.state.set_group(&group);
 							}
 							crate::priority::in_group(self.key, self.frame_start, policy.order)
 						}
@@ -614,7 +632,7 @@ impl GroupServe {
 							PriorityHandle::send_order_of(handle.steer(policy.priority, policy.order)).into()
 						}
 					};
-					writer.set_priority(priority);
+					self.state.set_priority(priority);
 					self.policy = policy;
 				}
 				// Lite-07: an update moved where a range ends partway through this group.
@@ -938,31 +956,23 @@ impl GroupServe {
 						Ok(()) => {
 							// The buffer drained before the final frame resolved, so the
 							// FIN follows the last byte.
-							match writer.finish() {
-								Ok(()) => {
-									// If the transport already acknowledged the FIN, retire without
-									// another steering pass.
-									if let Poll::Ready(res) = writer.poll_closed(waiter) {
-										match &res {
-											Ok(()) => self.settle_sent(),
-											Err(_) => self.settle_reset(&mut writer, ended),
-										}
-										writer.release();
-										return Poll::Ready(res.map(|()| {
-											tracing::debug!(key = self.key, "finished group");
-										}));
-									}
-									self.state = GroupState::Closed { writer, ended };
+							match writer.closing_tracked() {
+								// If the transport already acknowledged the FIN, retire without
+								// another steering pass.
+								Ok(closing) => {
+									let closing = CancelUnacked::new(closing);
+									self.state = GroupState::Closed { closing, ended };
+									return self.poll_closing(waiter);
 								}
-								// The writer drops here: the Drop reset stands in for the abort.
-								Err(err) => {
-									self.settle_reset(&mut writer, ended);
+								Err((err, fate)) => {
+									self.settle_reset(Some(&err), fate, ended);
 									return Poll::Ready(Err(err));
 								}
 							}
 						}
 						Err(err) => {
-							self.settle_reset(&mut writer, ended);
+							let (failed, fate) = writer.ending();
+							self.settle_reset(failed.as_ref(), fate, ended);
 							// Failed before any GROUP_END told the starts inside the group's span,
 							// which are named once it ends, watched without holding the group. A FIN
 							// without one ends the stream short of the group on purpose.
@@ -975,41 +985,49 @@ impl GroupServe {
 						}
 					}
 				}
-				GroupState::Closed { writer, .. } => {
-					let res = match writer.poll_closed(waiter) {
-						Poll::Ready(res) => res,
-						// Free stale bytes from the send window, including any GROUP_END.
-						// A bare FIN holds no bytes, and resetting it can turn clean EOF into loss.
-						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
-							let GroupState::Closed { mut writer, ended } =
-								std::mem::replace(&mut self.state, GroupState::Done)
-							else {
-								unreachable!()
-							};
-							self.settle_reset(&mut writer, ended);
-							writer.abort(&Error::Stream(StreamError::Old));
-							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
-						}
-						Poll::Pending => return Poll::Pending,
-					};
-					// The peer acknowledged everything or ended the stream, so the Drop fallback must not
-					// reset it and discard bytes still retransmitting.
-					let GroupState::Closed { mut writer, ended } = std::mem::replace(&mut self.state, GroupState::Done)
-					else {
-						unreachable!()
-					};
-					match &res {
-						Ok(()) => self.settle_sent(),
-						Err(_) => self.settle_reset(&mut writer, ended),
-					}
-					writer.release();
-					return Poll::Ready(res.map(|()| {
-						tracing::debug!(key = self.key, "finished group");
-					}));
-				}
+				GroupState::Closed { .. } => return self.poll_closing(waiter),
 				GroupState::Done | GroupState::Cut | GroupState::Accounted => return Poll::Ready(Ok(())),
 			}
 		}
+	}
+
+	/// Wait for the peer to acknowledge the finished stream, giving up on what it lacks once
+	/// nobody wants it or it expired.
+	fn poll_closing(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		let GroupState::Closed { closing, ended } = &mut self.state else {
+			unreachable!("polled once finished")
+		};
+		let ended = *ended;
+		match closing.poll_tracked(waiter) {
+			Poll::Ready(Ok(())) => {
+				self.state = GroupState::Done;
+				self.settle_sent();
+				tracing::debug!(key = self.key, "finished group");
+				return Poll::Ready(Ok(()));
+			}
+			Poll::Ready(Err((err, fate))) => {
+				self.settle_reset(Some(&err), fate, ended);
+				return Poll::Ready(Err(err));
+			}
+			Poll::Pending => {}
+		}
+		let unwanted = (self.claim.as_ref()).is_some_and(|claim| claim.poll_unwanted(waiter).is_ready());
+		let err = match self.group.poll_expired(waiter) {
+			true => Error::Stream(StreamError::Old),
+			false if unwanted => Error::Stream(StreamError::Cancel),
+			false => return Poll::Pending,
+		};
+		// Free the bytes from the send window, including any GROUP_END. A bare FIN holds no
+		// bytes, and resetting it can turn clean EOF into loss.
+		if closing.acknowledged() {
+			return Poll::Pending;
+		}
+		let fate = closing.fate();
+		if let GroupState::Closed { closing, .. } = std::mem::replace(&mut self.state, GroupState::Done) {
+			closing.abort(&err);
+		}
+		self.settle_reset(None, fate, ended);
+		Poll::Ready(Err(err))
 	}
 }
 
@@ -1024,29 +1042,28 @@ impl kio::Task for Box<GroupServe> {
 	}
 }
 
-/// Lite-07: whether a Group Stream on `writer`, failing now, still accounts for its group.
+/// Lite-07: whether a Group Stream left at `fate` still accounts for its group: one that `failed`
+/// on the transport, or that this side resets.
 /// A reset of this side's delivers the header once the transport took it ([held](Writer::held)),
 /// which does. Only a [reliable reset](GroupContext::reliable_reset) holds it: a plain one lets
 /// the peer discard a header it has not read. A STOP_SENDING owes a drop only when it evicted
 /// the stream before the peer acknowledged the header, since the subscriber may never have read
 /// which group it carried; any other the subscriber sent knowing the group, or wanting none of it.
-pub(super) fn accounts(version: Version, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) -> bool {
+pub(super) fn accounts(version: Version, failed: Option<&Error>, fate: StreamFate) -> bool {
 	if !version.has_reliable_reset() {
 		return false;
 	}
-	match writer.poll_closed(&kio::Waiter::noop()) {
-		Poll::Ready(Err(err)) if !writer.preempted() => {
-			StreamError::from(&err) != StreamError::Evicted || writer.held_acked()
-		}
-		_ => writer.held(),
+	match failed {
+		Some(err) if !fate.preempted => StreamError::from(err) != StreamError::Evicted || fate.held_acked,
+		_ => fate.held,
 	}
 }
 
 impl GroupServe {
-	/// Leave the machine failed, `Accounted` when the stream on `writer`, failing now, still
-	/// accounts for its group.
-	fn settle_reset(&mut self, writer: &mut Writer<crate::transport::boxed::SendStream, Version>, ended: Option<u64>) {
-		self.state = match (accounts(self.ctx.version, writer), ended) {
+	/// Leave the machine failed, `Accounted` when its stream still accounts for its group (see
+	/// [`accounts`]).
+	fn settle_reset(&mut self, failed: Option<&Error>, fate: StreamFate, ended: Option<u64>) {
+		self.state = match (accounts(self.ctx.version, failed, fate), ended) {
 			(true, _) => GroupState::Accounted,
 			(false, Some(_)) => GroupState::Cut,
 			(false, None) => GroupState::Done,

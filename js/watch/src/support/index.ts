@@ -5,8 +5,8 @@
  */
 
 import { Hacks } from "@moq/browser";
+import type { Level } from "@moq/browser/ui";
 import { Connection } from "@moq/net";
-import type { Level } from "@moq/ui";
 
 /** How well a feature works: natively, through a fallback, or not at all. */
 export type { Level };

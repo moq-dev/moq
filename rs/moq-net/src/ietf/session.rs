@@ -685,9 +685,9 @@ pub struct PeerSetup {
 	/// What the SETUP's parameters say.
 	pub options: SetupOptions,
 
-	/// Uni streams that arrived before the SETUP, type peeked but unread. The drafts say
-	/// to buffer early data until the control streams arrive, so the session classifies
-	/// these once it starts. QUIC stream credit bounds how many can pile up.
+	/// Uni streams that arrived before the SETUP. Their type may not have arrived yet. The
+	/// drafts say to buffer early data until the control streams arrive, so the session
+	/// classifies these once it starts. QUIC stream credit bounds how many can pile up.
 	pub early: Vec<Reader<RecvStream, crate::Version>>,
 }
 
@@ -716,21 +716,18 @@ pub struct SetupAccept {
 	// Each stream racing ahead of SETUP is held, so a peer opening them at once must not
 	// hold the task for its whole MAX_STREAMS credit.
 	budget: kio::coop::Budget,
-	early: Vec<Reader<crate::transport::boxed::RecvStream, crate::Version>>,
-	step: SetupStep,
+	pending: std::collections::BTreeMap<u64, PendingUni>,
+	ready: kio::Queue<u64>,
+	next: u64,
+	early: Vec<Reader<RecvStream, crate::Version>>,
+	setup: Option<Reader<RecvStream, crate::Version>>,
 }
 
-/// Where [`SetupAccept`] waits. Streams are taken one at a time: the next is accepted only
-/// once the last one's type has arrived.
-enum SetupStep {
-	/// Spending a pass of the budget before accepting another stream.
-	Yield,
-	/// Waiting for the peer's next uni stream.
-	Accept,
-	/// Waiting for this stream's type.
-	Peek(Reader<crate::transport::boxed::RecvStream, crate::Version>),
-	/// Waiting for the whole SETUP on its stream.
-	Decode(Reader<crate::transport::boxed::RecvStream, crate::Version>),
+// Keep each registration alive until its type arrives or SETUP hands it to the session.
+struct PendingUni {
+	reader: Reader<RecvStream, crate::Version>,
+	wake: std::sync::Arc<crate::util::QueueWake<u64>>,
+	waiter: kio::Waiter,
 }
 
 impl SetupAccept {
@@ -739,62 +736,95 @@ impl SetupAccept {
 		Self {
 			version,
 			budget: kio::coop::Budget::new(32),
+			pending: Default::default(),
+			ready: kio::Queue::new(),
+			next: 0,
 			early: Vec::new(),
-			step: SetupStep::Yield,
+			setup: None,
 		}
 	}
 
 	/// The peer's SETUP, with the streams that raced ahead of it.
 	pub fn poll(&mut self, session: &Transport, waiter: &kio::Waiter) -> Poll<Result<PeerSetup, Error>> {
-		loop {
-			match &mut self.step {
-				SetupStep::Yield => {
-					ready!(self.budget.poll_yield(waiter));
-					self.step = SetupStep::Accept;
-				}
-				SetupStep::Accept => {
-					let recv =
-						ready!(session.poll_accept_uni(waiter)).map_err(|err| self.version.transport_error(err))?;
-					self.step = SetupStep::Peek(Reader::new(recv, crate::Version::ietf(self.version)));
-				}
-				SetupStep::Peek(reader) => {
-					let kind = match ready!(reader.poll_varint_peek(waiter)) {
-						Ok(kind) => kind,
-						Err(err) if died_before_header(&err) => {
-							tracing::debug!(%err, "dropping uni stream that died before its type");
-							self.step = SetupStep::Yield;
-							continue;
-						}
-						Err(err) => return Poll::Ready(Err(err)),
-					};
-					let SetupStep::Peek(mut reader) = std::mem::replace(&mut self.step, SetupStep::Yield) else {
-						unreachable!("matched above");
-					};
-					if kind != setup::SETUP {
-						self.early.push(reader);
-						continue;
+		let mut accept_error = None;
+		while self.budget.poll_yield(waiter).is_ready() {
+			// Spend a pass on one new or woken reader. A silent stream costs no more
+			// peeks as later streams arrive. Never reuse a key for a late wake.
+			let (key, mut stream) = if let Poll::Ready(Ok(key)) = self.ready.poll_pop(waiter) {
+				let Some(stream) = self.pending.remove(&key) else {
+					continue;
+				};
+				stream.wake.popped();
+				(key, stream)
+			} else {
+				let recv = match session.poll_accept_uni(waiter) {
+					Poll::Pending => break,
+					Poll::Ready(Ok(recv)) => recv,
+					Poll::Ready(Err(err)) => {
+						accept_error = Some(self.version.transport_error(err));
+						break;
 					}
-					reader.set_priority(crate::priority::RECV_CONTROL);
-					self.step = SetupStep::Decode(reader);
+				};
+				let key = self.next;
+				self.next += 1;
+				let wake = crate::util::QueueWake::new(key, self.ready.clone());
+				let stream = PendingUni {
+					reader: Reader::new(recv, crate::Version::ietf(self.version)),
+					waiter: kio::Waiter::new(wake.clone().into()),
+					wake,
+				};
+				(key, stream)
+			};
+			let kind = match stream.reader.poll_varint_peek(&stream.waiter) {
+				Poll::Pending => {
+					self.pending.insert(key, stream);
+					continue;
 				}
-				SetupStep::Decode(reader) => {
-					let (setup, size) = ready!(reader.poll_decode_sized::<setup::Setup>(waiter))?;
-					let options = decode_peer_setup(&setup.parameters, self.version, false)?;
-					if session.address() == crate::transport::Address::Uri && options.path.is_some() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
-					}
-					let SetupStep::Decode(stream) = std::mem::replace(&mut self.step, SetupStep::Yield) else {
-						unreachable!("matched above");
-					};
-					return Poll::Ready(Ok(PeerSetup {
-						stream,
-						size,
-						options,
-						early: std::mem::take(&mut self.early),
-					}));
+				Poll::Ready(Ok(kind)) => kind,
+				Poll::Ready(Err(err)) if died_before_header(&err) => {
+					tracing::debug!(%err, "dropping uni stream that died before its type");
+					continue;
 				}
+				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+			};
+
+			let mut reader = stream.reader;
+			if kind != setup::SETUP {
+				self.early.push(reader);
+				continue;
 			}
+			if self.setup.is_some() {
+				return Poll::Ready(Err(Error::ProtocolViolation));
+			}
+			reader.set_priority(crate::priority::RECV_CONTROL);
+			self.setup = Some(reader);
 		}
+
+		let result = self
+			.setup
+			.as_mut()
+			.map(|reader| reader.poll_decode_sized::<setup::Setup>(waiter))
+			.unwrap_or(Poll::Pending);
+		let (setup, size) = match result {
+			Poll::Ready(result) => result?,
+			Poll::Pending => match accept_error {
+				Some(err) => return Poll::Ready(Err(err)),
+				None => return Poll::Pending,
+			},
+		};
+		let options = decode_peer_setup(&setup.parameters, self.version, false)?;
+		if session.address() == crate::transport::Address::Uri && options.path.is_some() {
+			return Poll::Ready(Err(Error::ProtocolViolation));
+		}
+		let stream = self.setup.take().expect("decoded SETUP");
+		self.early
+			.extend(std::mem::take(&mut self.pending).into_values().map(|s| s.reader));
+		Poll::Ready(Ok(PeerSetup {
+			stream,
+			size,
+			options,
+			early: std::mem::take(&mut self.early),
+		}))
 	}
 }
 
@@ -986,7 +1016,9 @@ impl SendSetup {
 				// a protocol violation the peer closes over.
 				SetupSend::Hold { writer, untriggered } => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish_and_release().ok();
+						if let SetupSend::Hold { writer, .. } = std::mem::replace(&mut self.step, SetupSend::Done) {
+							writer.closing().ok();
+						}
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
@@ -1032,7 +1064,9 @@ impl SendSetup {
 				}
 				SetupSend::Linger(writer) => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish_and_release().ok();
+						if let SetupSend::Linger(writer) = std::mem::replace(&mut self.step, SetupSend::Done) {
+							writer.closing().ok();
+						}
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {

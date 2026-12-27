@@ -912,9 +912,10 @@ export interface Applied {
 
 /**
  * What a live lite-07 range asks for: the demand's groups, which set where the live feed is, where
- * the publisher starts a time start a copy's readers wait on (a probe), or a fill's groups.
+ * the publisher starts a time start a copy's readers wait on (a probe), or a fill's groups. A
+ * `withdrawn` one is a probe whose answer the publisher retracted, which no range asked for keeps.
  */
-export type RangeKind = "demand" | "probe" | "fill";
+export type RangeKind = "demand" | "probe" | "fill" | "withdrawn";
 
 /**
  * A subscription's live ranges by Range ID, which both ends of a Subscribe Stream keep: the

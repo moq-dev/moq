@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type { Game } from "../../game.ts";
 import { KEY_MAP } from "../../game.ts";
 import { type CardState, cardState } from "../state.ts";

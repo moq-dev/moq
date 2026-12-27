@@ -872,15 +872,21 @@ impl<O: Output> Playout<O> {
 				while quiet > 0 && !silence.is_empty() {
 					let frames = quiet.min((silence.len() / stride) as u64) as usize;
 					let padding = &silence[..frames * stride];
-					// External sinks take ordinary PCM. Only the device has stretch
-					// history and a background estimator to keep padding out of.
-					#[cfg(feature = "playback")]
-					let accepted = match (&mut *sink as &mut dyn std::any::Any).downcast_mut::<crate::playback::Sink>() {
-						Some(device) => device.write_pcm(padding, true)?.accepted_sample_frames,
-						None => sink.write(padding)?,
+					// Keep generated padding out of both native sinks' background estimates.
+					// External sinks take ordinary PCM.
+					let native = &mut *sink as &mut dyn std::any::Any;
+					let accepted = if let Some(channel) = native.downcast_mut::<Channel>() {
+						channel.write_padding(padding)?
+					} else {
+						#[cfg(feature = "playback")]
+						let frames = match native.downcast_mut::<crate::playback::Sink>() {
+							Some(device) => device.write_pcm(padding, true)?.accepted_sample_frames,
+							None => sink.write(padding)?,
+						};
+						#[cfg(not(feature = "playback"))]
+						let frames = sink.write(padding)?;
+						frames
 					};
-					#[cfg(not(feature = "playback"))]
-					let accepted = sink.write(padding)?;
 					// Once full, padding is dropped just like live media. A catalog's
 					// rate must not make us walk seconds of refused input samples.
 					if accepted < frames {

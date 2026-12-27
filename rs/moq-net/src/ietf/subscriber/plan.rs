@@ -2375,10 +2375,10 @@ impl SubscribeOnce {
 			Ending::Closed(end) => {
 				// The publisher already ended the request, so a FIN is all we owe it, unless an
 				// update its send window held back would go out truncated behind it.
-				let mut stream = req.stream;
+				let stream = req.stream;
 				match stream.writer.is_flushed() {
 					true => {
-						stream.writer.finish_and_release().ok();
+						stream.writer.closing().ok();
 					}
 					false => stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 				}
@@ -3073,7 +3073,7 @@ pub(super) enum LearnStep {
 	/// stream finished.
 	Answered {
 		asked: Asked,
-		stream: Stream<Transport, Version>,
+		reader: Reader<crate::transport::boxed::RecvStream, Version>,
 		/// The peer's answer, its refusal the inner error; the outer one a reply we could not read.
 		response: Result<Result<ietf::TrackStatusOk, Error>, Error>,
 	},
@@ -3195,10 +3195,11 @@ impl LearnTrackStatus {
 					};
 					match res {
 						Some(SetupResponse::Response(response)) => {
-							let _ = stream.writer.finish_and_release();
+							let Stream { writer, reader } = stream;
+							let _ = writer.closing();
 							LearnStep::Answered {
 								asked,
-								stream,
+								reader,
 								response,
 							}
 						}
@@ -3225,7 +3226,7 @@ impl LearnTrackStatus {
 				},
 				LearnStep::Answered {
 					asked,
-					stream,
+					reader,
 					response,
 				} => {
 					// A track that needs a property we do not understand is not forwarded.
@@ -3235,7 +3236,7 @@ impl LearnTrackStatus {
 							Poll::Pending => {
 								self.step = LearnStep::Answered {
 									asked,
-									stream,
+									reader,
 									response,
 								};
 								return Poll::Pending;
@@ -3248,12 +3249,12 @@ impl LearnTrackStatus {
 						// Only the peer's own refusal can be answered by a FETCH_OK instead.
 						Err(err) => {
 							tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status failed");
-							drop(stream);
+							drop(reader);
 							return asked.reject(err);
 						}
 						Ok(Err(err)) => {
 							tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
-							drop(stream);
+							drop(reader);
 							self.step = LearnStep::Fetching {
 								asked,
 								err,
@@ -3262,7 +3263,7 @@ impl LearnTrackStatus {
 							continue;
 						}
 					};
-					drop(stream);
+					drop(reader);
 					// The peer answered: a track it describes with a property we do not
 					// understand stays refused, whatever a FETCH_OK might leave out.
 					if let Some(err) = refused(&ok.properties, this.version, flate).map(Error::from) {

@@ -1,10 +1,10 @@
+import * as Video from "@moq/browser/video";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import * as Video from "@moq/video";
 import { Transcode } from "./preview-transcode.ts";
 import { keyframeInterval } from "./video/encoder.ts";
 import type * as Encoder from "./video/index.ts";
 
-export type { Backend, Canvas } from "@moq/video";
+export type { Backend, Canvas } from "@moq/browser/video";
 
 /**
  * What the canvas preview renders.

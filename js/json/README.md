@@ -7,12 +7,13 @@
 [![npm version](https://img.shields.io/npm/v/@moq/json)](https://www.npmjs.com/package/@moq/json)
 [![TypeScript](https://img.shields.io/badge/TypeScript-ready-blue.svg)](https://www.typescriptlang.org/)
 
-JSON publishing over [Media over QUIC](https://moq.dev/) tracks, in two modes:
+JSON publishing over [Media over QUIC](https://moq.dev/) tracks, in three modes:
 
 - **`Snapshot`**: lossy. One JSON value updated over time; a newer group supersedes the older ones, and a consumer reads every state it receives or skips to the most recent.
 - **`Stream`**: lossless. An ordered append-log of self-contained records; every record is preserved and delivered in order, nothing is ever superseded.
+- **`Window`**: bounded. A sliding sequence of records that can be joined in the middle and reports pushes, pops, and skips.
 
-Pick `Snapshot` when consumers care about "what is the value now" (a catalog, a status document) and `Stream` when they care about every record (an event log, a media timeline).
+Pick `Snapshot` when consumers care about "what is the value now" (a catalog, a status document), `Stream` when they care about every record (an event log, a media timeline), and `Window` when only a bounded recent sequence matters.
 
 ## Quick Start
 
@@ -65,6 +66,24 @@ for await (const { value, at } of consumer) {
 }
 ```
 
-Producers take `{ value, at }`, where `at` is the capture time written as the frame timestamp, and consumers return the same shape. Nothing fills in now: a timed track needs `at` on every write, and an untimed track takes none and reads back without one.
+### Window: recent records
+
+Push records at the back and retire them from the front. A late reader gets the current window. With a bounded checkpoint it also learns which records it missed.
+
+```ts
+import { Window, next } from "@moq/json";
+import { Time } from "@moq/net";
+
+const producer = new Window.Producer<number>({ track });
+const consumer = new Window.Consumer<number>({ track: track.subscribe() });
+producer.push(42, next(track, Time.Timestamp.now()));
+console.log(await consumer.next());
+consumer.close();
+producer.finish();
+```
+
+## Tracks and timestamps
+
+`Snapshot.Consumer` takes a `Track.Consumer` and subscribes internally. `Stream.Consumer` and `Window.Consumer` take a `Track.Subscriber`, usually `track.subscribe()`. Producers take positional `(value, at)`, where `at` is the capture time written as the frame timestamp. Nothing fills in now: a timed track needs `at` on every write, and an untimed track takes an unscaled timestamp.
 
 Compression is the track's: create it with `compression: "deflate"` (`broadcast.createTrack(name, { compression: "deflate" })`) and `@moq/net` compresses each group on the wire, while every reader sees plain JSON. JSON is small and repetitive, so set it on JSON tracks. `Config` is the codec options; `Producer.Config` / `Consumer.Config` add the track.

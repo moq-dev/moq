@@ -24,6 +24,7 @@ import { everyRange, LATEST, topPolicy, withMax } from "../subscription.test-uti
 import { Timescale, Timestamp } from "../time.ts";
 import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
+import { holdFirstFrame } from "./group.test-util.ts";
 import * as Lite from "./index.ts";
 import { Subscriber as LiteSubscriber } from "./subscriber.ts";
 
@@ -507,6 +508,70 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 		origin.close();
 	}
 });
+
+test.each(["first frame", "track closes", "reader returns"])(
+	"copy fill: a range fill holds an unwanted group (%s)",
+	async (until) => {
+		const clock = manual();
+		const peer = await peers(Lite.ALPN_07, true);
+		using held = holdFirstFrame(1_000n);
+		try {
+			// The near reader keeps the track open but has passed the missing group.
+			const source = hooks.createEmpty(peer.track, 1_000n);
+			source.writeFrame({ payload: enc.encode("old"), timestamp: Timestamp.fromMillis(1_000) });
+			for (const key of [3_000n, 4_000n]) write(hooks.createEmpty(peer.track, key), key, "live");
+			const near = peer.remote.track("video").subscribe(joining(500)).ordered();
+			expect((await near.nextGroup())?.start).toBe(3_000n);
+			expect((await near.nextGroup())?.start).toBe(4_000n);
+
+			// Only a range recovery carries a finite fill budget. A probe carries infinity
+			// and a group on the main subscription has no fill budget.
+			const history = peer.remote.track("video").subscribe(joining(3_500)).ordered();
+			const group = defined(await history.nextGroup());
+			expect(group.start).toBe(1_000n);
+			expect(hooks.groupFilled(group)).toBe(3_500);
+			group.close();
+			history.close();
+			await clock.advance(Duration.ZERO);
+			const copy = defined(held.copies[0]);
+			expect(copy.demand().wanted.peek()).toBe(false);
+			expect(hooks.groupFrameCount(copy)).toBe(0);
+			expect(held.stream.stopped).toBeUndefined();
+
+			if (until === "track closes") {
+				near.close();
+				await clock.advance(Duration.ZERO);
+				expect(hooks.groupFrameCount(copy)).toBe(0);
+				expect(held.stream.stopped).toBe(StreamCode.Cancel);
+				expect(source.demand().wanted.peek()).toBe(false);
+				return;
+			}
+			const returning =
+				until === "reader returns" ? peer.remote.track("video").subscribe(joining(3_500)).ordered() : undefined;
+			const resumed = await returning?.nextGroup();
+			if (returning) {
+				expect(resumed?.start).toBe(1_000n);
+				expect(copy.demand().wanted.peek()).toBe(true);
+			}
+			held.release();
+			await clock.advance(Duration.ZERO);
+			expect(hooks.groupFrameCount(copy)).toBe(1);
+			if (returning) {
+				expect(held.stream.stopped).toBeUndefined();
+				expect(dec.decode((await resumed?.readFrame())?.payload)).toBe("old");
+				resumed?.close();
+				returning.close();
+				await clock.advance(Duration.ZERO);
+			}
+			expect(held.stream.stopped).toBe(StreamCode.Cancel);
+			expect(source.demand().wanted.peek()).toBe(false);
+			expect(source.closed.peek()).toBeUndefined();
+			near.close();
+		} finally {
+			peer.close();
+		}
+	},
+);
 
 test("copy fill: a filled group nobody holds any more stops downloading", async () => {
 	const clock = manual();

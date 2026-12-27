@@ -9,7 +9,7 @@ Non-goals: allowing a single `Dials` queue to be re-claimed across multiple `Rec
 ## Plan
 
 Decided 2026-12-25 (maintainer, `/quest-plan`):
-- ✅ Expose `retry_from_startup` across `moq-tokio`, `moq-ffi` (+ all retained bindings), and `@moq/net` in `0.22.x` while keeping `Dials` single-owner per connection, and split dynamic `Addrs` updates into [Support dynamic Addrs updates on moq-tokio::Connection](/quest/0.22.x/connection-live-addrs.md) (rejected: deferring to `0.23`'s `Mode` enum; loosening `Dials` single-owner semantics).
+- ✅ Expose `retry_from_startup` across `moq-tokio`, `moq-ffi` (+ all retained bindings), and `@moq/net` in `0.22.x` while keeping `Dials` single-owner per connection, and split dynamic `Addrs` updates into their own quest (rejected: deferring to `0.23`'s `Mode` enum; loosening `Dials` single-owner semantics).
 
 Verified state on `main` (`7ae570519b`):
 - `rs/moq-net/src/reconnect.rs:262-274, 485, 696-702, 1437-1448`: `Reconnect::with_retry_from_startup(self, retry: bool)` already exists and gates fail-fast via `!self.retry_from_startup && !self.established`. When `retry_from_startup = true`, `walk_failed` applies the same retry rule as after first establishment: `Verdict::Unusable` (unsupported scheme / invalid config) and `config.once` still end immediately, while `Verdict::Retry`, `Verdict::Busy`, and `Verdict::Settled` (peer refusals such as HTTP 401/404, which may clear when a service comes up or when `Tokens::set` / `Dials` supplies fresh credentials) back off and retry until `Backoff::timeout` expires or a `Dials` signer calls `Dial::fail`. Note `rs/moq-relay/src/cluster/link.rs` (`PeerLink::run`) already calls `.with_retry_from_startup(true)`.
@@ -41,7 +41,6 @@ Public API: additive (`retry_from_startup` on `moq-tokio`, `moq-ffi` + all retai
 
 ## Related
 
-- [Support dynamic Addrs updates on moq-tokio::Connection](/quest/0.22.x/connection-live-addrs.md) - sibling reconnect primitive for live target changes without tearing down the connection
 - [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md) - folds `Backoff` (including `retry_from_startup`) under `Mode::Redial` in `0.23`
 - [Design moq-tokio Connection live-state monitoring and explicit redial](/quest/0.23/tokio-connection-monitor-live-spike.md) - complementary `0.23` connection lifecycle controls
 - [Design @moq/net Connection lifecycle controls](/quest/0.23/js-connection-controls-spike.md) - complementary `0.23` JS connection controls

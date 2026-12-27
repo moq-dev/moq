@@ -5,7 +5,7 @@ use std::task::{Poll, ready};
 use super::{Message, Version};
 use crate::{
 	Error,
-	coding::{Decode, DecodeError, Decoder, Stream, Writer},
+	coding::{Closing, Decode, DecodeError, Decoder, Flushing, Stream, Writer},
 };
 
 /// Whether the requester finishing its messages withdraws a request on `version`.
@@ -182,9 +182,9 @@ impl Messages {
 	}
 }
 
-/// End a request stream with the refusal buffered on it: [`Deliver`] owning the stream.
+/// End a request stream with the refusal buffered on it: [`Deliver`] holding the requester's half.
 pub(super) struct Reject {
-	stream: Stream<Transport, Version>,
+	_reader: crate::coding::Reader<crate::transport::boxed::RecvStream, Version>,
 	/// Why the refusal could not be buffered, which the first poll reports.
 	failed: Option<Error>,
 	deliver: Deliver,
@@ -199,10 +199,11 @@ impl Reject {
 
 	/// Deliver the refusal `buffered` put on `stream`, or fail with why it could not.
 	pub(super) fn buffered(stream: Stream<Transport, Version>, buffered: Result<(), Error>) -> Self {
+		let Stream { writer, reader } = stream;
 		Self {
-			stream,
+			_reader: reader,
 			failed: buffered.err(),
-			deliver: Deliver::new(),
+			deliver: Deliver::new(writer),
 		}
 	}
 
@@ -211,7 +212,7 @@ impl Reject {
 		if let Some(err) = self.failed.take() {
 			return Poll::Ready(Err(err));
 		}
-		self.deliver.poll(waiter, &mut self.stream.writer)
+		self.deliver.poll(waiter)
 	}
 }
 
@@ -220,8 +221,7 @@ impl Reject {
 /// There is no message for it, only the stream itself: a FIN is explicitly not a
 /// cancellation (draft-22 section 6.4.2.2), so section 6.4.2.3's pair applies, an endpoint
 /// that has already FINed its sending direction cancels with STOP_SENDING on the receiving
-/// one. Finishing alone would leave the writer's Drop free to RESET_STREAM, discarding what
-/// was already written, so the writer is closed instead; a request the peer's send window
+/// one. The FIN leaves what was already written to arrive; a request the peer's send window
 /// held back resets.
 pub(super) struct Cancel {
 	/// Held until the close settles, as the request stream it belongs to.
@@ -260,31 +260,39 @@ impl Cancel {
 	}
 }
 
-/// Deliver the last message buffered on a response: flush it, then finish the stream and
-/// wait for the peer's acknowledgement.
+/// Deliver the last message buffered on a response, with the FIN behind it, and wait for the
+/// peer's acknowledgement.
 ///
 /// Only the final write can fail: a peer dropping the response once it has read it is a normal
-/// end. The acknowledgement releases the stream, so dropping the writer resets nothing.
-pub(super) struct Deliver {
-	state: DeliverState,
+/// end.
+pub(super) enum Deliver {
+	Flushing(Flushing<crate::transport::boxed::SendStream, Version>),
+	Closing(Closing<crate::transport::boxed::SendStream, Version>),
+	Done,
 }
 
-#[kio::machine(self.state: DeliverState)]
 impl Deliver {
-	pub(super) fn new() -> Self {
-		Self {
-			state: DeliverState::Start,
-		}
+	pub(super) fn new(writer: Writer<crate::transport::boxed::SendStream, Version>) -> Self {
+		Self::Flushing(writer.flushing())
 	}
 
-	pub(super) fn poll(
-		&mut self,
-		waiter: &kio::Waiter,
-		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-	) -> Poll<Result<(), Error>> {
-		wait!(Flush => writer.poll_flush_and_finish(waiter))?;
-		let _ = wait!(Close => writer.poll_close(waiter));
-		Poll::Ready(Ok(()))
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		loop {
+			*self = match self {
+				Self::Flushing(flushing) => match ready!(flushing.poll(waiter)) {
+					Ok(closing) => Self::Closing(closing),
+					Err(err) => {
+						*self = Self::Done;
+						return Poll::Ready(Err(err));
+					}
+				},
+				Self::Closing(closing) => {
+					let _ = ready!(closing.poll(waiter));
+					Self::Done
+				}
+				Self::Done => return Poll::Ready(Ok(())),
+			};
+		}
 	}
 }
 

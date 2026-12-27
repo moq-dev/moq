@@ -42,6 +42,9 @@ pub(super) struct FinishedServe {
 	/// Where each probe's publisher started, by time, which places the readers waiting on
 	/// it, while they still do.
 	pub(super) placed: BTreeMap<u64, Option<u64>>,
+	/// The [`track::Producer::drops_revision`] each was last asked at, by time.
+	pub(super) asked: BTreeMap<u64, u64>,
+	pub(super) doubts: Doubts,
 	pub(super) closed: Transport,
 }
 
@@ -62,10 +65,25 @@ impl FinishedServe {
 		let asks = &self.asks;
 		// Sorted, as the demand counts them by time: a copy's readers can wait on thousands.
 		let asked = |time: &u64| asks.binary_search(time).is_ok();
-		// A time nobody waits on any more is owed nothing.
 		let before = self.placed.len();
+		self.doubts.retain(|time| asked(&time));
+		let answers = (self.probes.iter()).map(|(&time, probe)| (time, probe.start()));
+		let placed = self.placed.iter().map(|(&time, &start)| (time, start));
+		self.doubts.watch(serving, answers.chain(placed));
+		// One whose answer names a group the publisher skipped since is asked again.
+		let again: Vec<_> = (self.placed.iter())
+			.filter(|&(&time, &start)| self.doubts.withdraw(serving, time, start, self.asked[&time]))
+			.map(|(&time, _)| time)
+			.collect();
+		for time in again {
+			self.placed.remove(&time);
+			if let Some(mut probe) = self.probes.remove(&time) {
+				probe.end(crate::StreamError::Cancel);
+			}
+		}
+		// A time nobody waits on any more is owed nothing.
 		self.placed.retain(|time, _| asked(time));
-		let mut moved = self.placed.len() != before;
+		let mut moved = self.doubts.retracted(serving) || self.placed.len() != before;
 		// Its readers placed or gone, a probe stays only while its group is still arriving to
 		// someone reading the copy, which ending it would cut.
 		self.probes.retain(|time, probe| {
@@ -75,6 +93,8 @@ impl FinishedServe {
 			}
 			keep
 		});
+		self.asked
+			.retain(|time, _| self.probes.contains_key(time) || self.placed.contains_key(time));
 		// Counted by what upstream said, not by `placed`, which forgets a time once its readers
 		// move on: a probe still delivering its group takes no slot.
 		let mut unplaced = self
@@ -99,16 +119,25 @@ impl FinishedServe {
 			}
 			unplaced += 1;
 			self.next_probe = next;
+			self.asked.insert(time, serving.drops_revision());
 			self.probes
 				.insert(time, Recovery::probe(serve, serving, time, self.priority));
 		}
 		let mut done = Vec::new();
+		let mut again = false;
 		for (&time, probe) in &mut self.probes {
 			let refused = match probe.poll(waiter) {
 				Poll::Ready(refused) => Some(refused?),
 				Poll::Pending => None,
 			};
 			if asked(&time) && !self.placed.contains_key(&time) {
+				// Whether or not its group ever lands.
+				if (self.doubts).withdraw(serving, time, probe.start(), self.asked[&time]) {
+					probe.end(crate::StreamError::Cancel);
+					done.push(time);
+					again = true;
+					continue;
+				}
 				match (probe.poll_landed(waiter), &refused) {
 					(Poll::Ready(start), _) => {
 						self.placed.insert(time, start);
@@ -145,7 +174,7 @@ impl FinishedServe {
 			.values()
 			.filter(|probe| probe.poll_landed(waiter).is_pending())
 			.count();
-		if queued && unplaced < MAX_UNPLACED_PROBES {
+		if again || (queued && unplaced < MAX_UNPLACED_PROBES) {
 			waiter.waker().wake_by_ref();
 		}
 		Ok(())
@@ -262,8 +291,8 @@ pub(super) enum TrackRunState {
 	/// on to the publisher's FIN in reply, so dropping our receive half never refuses it.
 	Finish {
 		/// `None` once the publisher acknowledged our FIN.
-		writer: Option<crate::coding::Writer<crate::transport::boxed::SendStream, Version>>,
-		reader: Option<crate::coding::Reader<crate::transport::boxed::RecvStream, Version>>,
+		closing: Option<crate::coding::Closing<crate::transport::boxed::SendStream, Version>>,
+		reader: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 		/// The subscription keeps the session busy until then.
 		_working: crate::session::Working,
 	},
@@ -342,9 +371,9 @@ impl TrackServeRun {
 				let _ = abort(serve_loop.serving, err.clone());
 				// Reset rather than finish, so the publisher reads why instead of a routine
 				// unsubscribe. A SUBSCRIBE still opening is on the wire too.
-				if let Sub::Active(active) = serve_loop.sub {
+				if let Sub::Active(mut active) = serve_loop.sub {
 					self.serve.subscriber.remove_subscribe(active.id);
-					active.stream.writer.abort(&err);
+					active.stream.abort_writer(&err);
 				}
 				if let ServeMode::Establish(establish) = serve_loop.mode {
 					establish.abort(&err);
@@ -369,24 +398,22 @@ impl TrackServeRun {
 		// On lite-07, a clean FIN means "deliver what was requested and close when done", so
 		// ending an unfinished subscription must abort it rather than FIN it.
 		if !finished && version.keeps_subscribe_open() {
-			active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+			active.stream.abort_writer(&Error::Stream(crate::StreamError::Cancel));
 			active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 			return false;
 		}
-		// A FIN would cut short an update still waiting on credit: dropping the stream resets it
-		// instead.
-		if !active.stream.writer.is_flushed() {
+		let Some(writer) = active.stream.writer.take() else {
 			return false;
-		}
+		};
+		// A FIN would cut short an update still waiting on credit, so that resets the stream instead.
+		let Ok(closing) = writer.closing() else {
+			return false;
+		};
 		if !finished || !version.waits_for_subscriber_fin() {
-			let _ = active.stream.writer.finish_and_release();
-			return false;
-		}
-		if active.stream.writer.finish().is_err() {
 			return false;
 		}
 		self.state = TrackRunState::Finish {
-			writer: Some(active.stream.writer),
+			closing: Some(closing),
 			reader: version.keeps_subscribe_open().then_some(active.stream.reader),
 			_working: active._working,
 		};
@@ -488,7 +515,10 @@ impl TrackServeRun {
 					if pipelined.is_none()
 						&& let Poll::Ready(Some(pref)) = pending.poll_subscription_changed(waiter)
 					{
-						started = self.serve.pipeline(pref).map(|subscribing| *pipelined = subscribing);
+						started = self
+							.serve
+							.pipeline(pref, &pending.consume())
+							.map(|subscribing| *pipelined = subscribing);
 					}
 					// A lite-07 fill needs nothing from TRACK_INFO to go out, only to read its answer.
 					// It holds whole-group multi-group fills (so they go out as one bounded
@@ -627,6 +657,8 @@ impl TrackServeRun {
 									probes: Default::default(),
 									next_probe: 0,
 									placed: Default::default(),
+									asked: Default::default(),
+									doubts: Default::default(),
 									demand: serve_loop.demand,
 									dynamic: serve_loop.dynamic,
 									fetches: serve_loop.fetches,
@@ -686,7 +718,7 @@ impl TrackServeRun {
 					}
 					return Poll::Ready(());
 				}
-				TrackRunState::Finish { writer, reader, .. } => {
+				TrackRunState::Finish { closing, reader, .. } => {
 					// Responses after the tail settled change nothing: read past them, yielding
 					// to the session's other tasks while a peer streams them.
 					let mut budget = kio::coop::Budget::new(32);
@@ -711,12 +743,12 @@ impl TrackServeRun {
 						}
 						ready!(budget.poll_yield(waiter));
 					}
-					if let Some(stream) = writer
-						&& stream.poll_close(waiter).is_ready()
+					if let Some(stream) = closing
+						&& stream.poll(waiter).is_ready()
 					{
-						*writer = None;
+						*closing = None;
 					}
-					if writer.is_some() || reader.is_some() {
+					if closing.is_some() || reader.is_some() {
 						return Poll::Pending;
 					}
 					self.state = TrackRunState::Done;
@@ -838,7 +870,7 @@ impl TrackInfoFetch {
 		// `track::Request::accept` stamps the track's real broadcast.
 		let mut info: track::Info = track::Info::from(info);
 		if !ietf {
-			return Poll::Ready(Ok((info, HeldTrack(stream))));
+			return Poll::Ready(Ok((info, HeldTrack::new(stream))));
 		}
 
 		// Reading the TRACK_PROPERTIES the `ietf` extension sends after TRACK_INFO.
@@ -853,7 +885,7 @@ impl TrackInfoFetch {
 			return Poll::Ready(Err(Error::from(refusal).into()));
 		}
 		info.properties = properties.0;
-		Poll::Ready(Ok((info, HeldTrack(stream))))
+		Poll::Ready(Ok((info, HeldTrack::new(stream))))
 	}
 }
 
@@ -883,11 +915,22 @@ pub(super) fn withdrawn(serve: &TrackServe, waiter: &kio::Waiter) -> bool {
 /// track for us until we FIN it, which dropping this does. Held until the SUBSCRIBE that
 /// follows has its first response, or until nobody wants this copy, so demand never
 /// lapses between the two streams at any hop.
-pub(super) struct HeldTrack(pub(super) Stream<Transport, Version>);
+pub(super) struct HeldTrack(
+	/// Taken by the drop.
+	Option<Stream<Transport, Version>>,
+);
+
+impl HeldTrack {
+	pub(super) fn new(stream: Stream<Transport, Version>) -> Self {
+		Self(Some(stream))
+	}
+}
 
 impl Drop for HeldTrack {
 	fn drop(&mut self) {
-		let _ = self.0.writer.finish_and_release();
+		if let Some(stream) = self.0.take() {
+			let _ = stream.writer.closing();
+		}
 	}
 }
 
@@ -1477,6 +1520,9 @@ impl ServeLoop {
 		// Where the live feed starts so far: the lowest start the demand's ranges report.
 		let served = active.feed_start().and_then(|(start, _)| start);
 		active.started = Some(served);
+		// One answered while another waits already serves every group from its start on, so the cache
+		// has no gap after it.
+		let served = served.into_iter().chain(active.fed_from()).min();
 		// Before the copy goes live, since a reader's live join resolves only then: where the
 		// publisher placed it, rather than at whichever group landed first.
 		if moved {
@@ -2001,7 +2047,7 @@ impl ServeLoop {
 					// buffer, but nothing else waits on it: a publisher blocked writing responses
 					// while it reads none of ours needs them read.
 					let flushing = match &mut self.sub {
-						Sub::Active(active) => match active.stream.writer.poll_flush(waiter) {
+						Sub::Active(active) => match active.stream.poll_flush(waiter) {
 							Poll::Ready(Ok(())) => false,
 							// The publisher stopped reading, as it does once it finishes the
 							// track. The update is dropped, and the responses decide how the

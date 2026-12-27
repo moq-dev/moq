@@ -21,7 +21,7 @@ Implementation guidance:
    - Copy `@moq/libav`'s `.wasm.` worker/wasm files into `dist/assets/` for packages depending on `@moq/libav`.
    - Port `js/publish/bundle.ts`'s `lazyMedia` assertion to inspect `result.metafile` (verifying `mediabunny` stays in a dynamic chunk and is never eagerly imported by `element`, `ui/element`, or `index`).
 3. **Private-dep declarations (`js/common/bundled.ts`) & `js/common/package.ts`**:
-   - Verify whether `Bun.build({ dts: true })` automatically emits reachable `.d.ts` files for bundled private workspace packages (`@moq/browser`, `@moq/ui`, `@moq/video`) into `dist/` without invoking `tsc`; simplify or retire `js/common/bundled.ts`'s `tsc` subprocess once verified (keeping `js/common/api.ts`'s `baseline` flow working against older `release` commits).
+   - Verify whether `Bun.build({ dts: true })` automatically emits reachable `.d.ts` files for the bundled private workspace package `@moq/browser` and its `./ui` and `./video` subpaths into `dist/` without invoking `tsc`; simplify or retire `js/common/bundled.ts`'s `tsc` subprocess once verified (keeping `js/common/api.ts`'s `baseline` flow working against older `release` commits).
    - Remove `tsc -b tsconfig.build.json`, `vite build && tsc -p tsconfig.build.json`, `js/watch/vite.config.ts`, `js/publish/vite.config.ts`, and `js/*/package.json` `typescript` / `vite` devDependencies where no longer used (note `doc/.vitepress/api` and `js/common/api.ts` still depend on `typedoc`'s own TypeScript dependency).
 4. **Verification gates (fail loud on regressions)**:
    - Every committed `js/*/api/*.api.md` report stays identical (verified by `bun js/common/api.ts check`).

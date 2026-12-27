@@ -399,6 +399,19 @@ export interface Finished {
 /**
  * The write side of an ordered stream of frames within a track.
  *
+ * @example
+ * ```ts
+ * import * as Moq from "@moq/net";
+ * const timescale = Moq.Time.Timescale.MILLI;
+ * const track = new Moq.Track.Producer("data", { timescale });
+ * const last = Moq.Time.Timestamp.now();
+ * const group = track.appendGroup({ payload: new Uint8Array([1]), timestamp: last });
+ * // This sample spans one tick. `last` is already in the track's timescale.
+ * group.finishAt(BigInt(Math.floor(last.value)) + 1n);
+ * track.finish();
+ * track.close();
+ * ```
+ *
  * @public
  */
 export class Producer {
@@ -733,6 +746,11 @@ export class Producer {
 
 		this.#attach(dst, true);
 		return makeConsumer(dst);
+	}
+
+	/** @internal Read the source's metadata without attaching a reader or copying frames. */
+	observe(created: Instant): Consumer {
+		return makeConsumer(this.#state, { created, unverified: false });
 	}
 
 	// Whether a reader at frame `from` may board this copy: it still holds the frame whole, from
@@ -1122,9 +1140,10 @@ export class Producer {
 	 * Ends the group without saying where it ends, returning it as {@link Finished}: every frame
 	 * written reaches its readers, but they can't tell the group is whole. Idempotent, as the
 	 * Rust `group::Producer::finish`.
-	 * @deprecated Use {@link finishAt} with the end: `start + 1n` on an untimed track, else the next
-	 * group's start, or the last frame's timestamp for the track's last group. Closing an
-	 * earlier group there makes later time seeks pass it by.
+	 * @deprecated Use {@link finishAt} with the end: `start + 1n` on an untimed track, the next
+	 * group's start for an earlier timed group, or the final frame's presentation end for the last
+	 * timed group. The last frame's timestamp is an accepted fallback, but a time seek can skip
+	 * content at that exact timestamp.
 	 */
 	finish(): Finished {
 		this.#end(null);
@@ -1137,6 +1156,12 @@ export class Producer {
 	 * `end` below the group's start, below its highest frame timestamp, or past the start of the
 	 * next group its track holds throws {@link TimestampMismatch}; one equal to any of them is
 	 * accepted.
+	 *
+	 * For the final timed group, use the end of the last frame's presentation. For a
+	 * one-tick frame whose timestamp is already in the track's timescale, use
+	 * `group.finishAt(BigInt(Math.floor(last.value)) + 1n)`. Ending at the timestamp
+	 * itself is allowed but can exclude that frame from time seeks. On an untimed track
+	 * use `group.finishAt(group.start + 1n)`. For earlier groups pass the next group's start.
 	 */
 	finishAt(end: bigint): Finished {
 		if (end < this.start || end < this.#highest(this.#state.latest)) throw new TimestampMismatch();
@@ -1243,7 +1268,10 @@ export class Producer {
 	}
 }
 
-let makeConsumer: (state: GroupState) => Consumer;
+// Each track dates and verifies the same source independently.
+type Observation = Pick<GroupState, "created" | "unverified">;
+
+let makeConsumer: (state: GroupState, observer?: Observation) => Consumer;
 
 // A replacement copy asked for on behalf of one consumer, settled or still out.
 interface FrameAttempt {
@@ -1511,6 +1539,7 @@ export class Consumer {
 	readonly start: bigint;
 
 	#state: GroupState;
+	readonly #observer?: Observation;
 	// The copy it was mirrored from, which that copy's cache evicts.
 	readonly #mirrored: GroupState;
 	#expiry?: Expiry;
@@ -1570,7 +1599,8 @@ export class Consumer {
 	// Wakes boarding on release and metadata completion when the last header drains.
 	#wake = new Signal(0);
 
-	private constructor(state: GroupState) {
+	private constructor(state: GroupState, observer?: Observation) {
+		this.#observer = observer;
 		this.#state = state;
 		this.#mirrored = state;
 		this.start = state.start;
@@ -1989,7 +2019,7 @@ export class Consumer {
 	}
 
 	static {
-		makeConsumer = (state) => new Consumer(state);
+		makeConsumer = (state, observer) => new Consumer(state, observer);
 		hooks.releaseGroupReader = (group, abort) => group.#release(abort);
 		hooks.groupDone = (group) => group.#done();
 		hooks.groupFinished = (group) => group.#state.closed;
@@ -2009,14 +2039,18 @@ export class Consumer {
 		hooks.readsMirrored = (group) => group.#state === group.#mirrored;
 		hooks.groupReads = (group, reads) => group.#mirrored.reads?.(reads);
 		hooks.groupTimestamp = (group) =>
-			group.#state.unverified || group.#state.offset !== 0 ? undefined : group.#state.firstTimestamp;
+			(group.#observer ?? group.#state).unverified || group.#state.offset !== 0
+				? undefined
+				: group.#state.firstTimestamp;
 		// Frame timestamps never decrease. A tail bounds earlier groups without placing frame zero.
-		hooks.groupMinimum = (group) => (group.#state.unverified ? undefined : group.#state.firstTimestamp);
-		hooks.groupLatest = (group) => (group.#state.unverified ? undefined : group.#state.latestTimestamp);
+		hooks.groupMinimum = (group) =>
+			(group.#observer ?? group.#state).unverified ? undefined : group.#state.firstTimestamp;
+		hooks.groupLatest = (group) =>
+			(group.#observer ?? group.#state).unverified ? undefined : group.#state.latestTimestamp;
 		hooks.unverifyGroup = (group) => {
-			group.#state.unverified = true;
+			(group.#observer ?? group.#state).unverified = true;
 		};
-		hooks.groupArrived = (group) => group.#state.created;
+		hooks.groupArrived = (group) => (group.#observer ?? group.#state).created;
 		hooks.skipGroupFrames = (group) => {
 			while (!group.#verdict.peek() && group.#readBufferedFrame(false, "stream")) {}
 		};
@@ -2030,9 +2064,9 @@ export class Consumer {
 		hooks.groupStarted = (group) =>
 			group.#state.frameCount > group.#state.offset || group.#state.closed.peek() !== undefined;
 		hooks.groupFate = (group) => {
-			const state = group.#state;
+			const fate = group.#state.closed;
 			return () => {
-				const closed = state.closed.peek();
+				const closed = fate.peek();
 				return closed instanceof Error ? closed : undefined;
 			};
 		};
@@ -2807,6 +2841,8 @@ export class Consumer {
 	// Release this reader, failing it with `abort` if given. Every reader owns its mirrored
 	// state, so closing that state drops its demand without touching the producer.
 	#release(abort: Error | undefined): void {
+		// A timeline owns no reader and must never close the source.
+		if (this.#observer) return;
 		// A copy failure recovery was continuing past ends with the abort instead.
 		if (abort && this.#recover && this.#state.closed.peek() instanceof Error) {
 			this.#fail(abort);

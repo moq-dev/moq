@@ -151,6 +151,12 @@ impl<R: poll::RecvStream> Reader<R> {
 		self.poll_value(waiter, 1, Take::Read, varint_len, |bytes| Decoder::new(bytes).varint())
 	}
 
+	/// True on FIN, false as soon as even one trailing byte arrives.
+	pub fn poll_fin(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool, Ended>> {
+		let lease = ready!(self.stream.poll_lease(waiter, 1)).map_err(|err| Ended::new(&err))?;
+		Poll::Ready(Ok(!lease.has_remaining()))
+	}
+
 	/// The varint the stream begins with, left there for the next read.
 	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Recv<u64>> {
 		self.poll_value(waiter, MAX_VARINT, Take::Leave, varint_len, |bytes| {

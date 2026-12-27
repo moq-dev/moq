@@ -147,4 +147,3 @@ Public API: none. Wire: none.
 
 - [#14462](https://github.com/moq-dev/moq/pull/14462) - separate full-cache relay livelock under seed 206
 - [#14463](https://github.com/moq-dev/moq/pull/14463) - added `KIO_SIM_SEED` support to `found_bugs_stay_fixed`
-- [/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md) - sibling warm-relay group-0 loss quest ([#14418](https://github.com/moq-dev/moq/issues/14418))

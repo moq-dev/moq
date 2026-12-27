@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
+#[cfg(target_os = "linux")]
+use test_env::sockets;
 
 use crate::{certificate, client, next_update, timed};
 
@@ -36,76 +38,6 @@ async fn assert_owner_stopped(quic: SocketAddr, http: SocketAddr) {
 		matches!(after, Err(_) | Ok(Err(_))),
 		"QUIC still accepted after the owner stopped"
 	);
-}
-
-/// The socket inodes this process holds bound to `port` of type `kind`: every
-/// UDP socket, but only a TCP listener, since accepted connections are not the
-/// owner's to close. The type matters because UDP and TCP number ports
-/// separately: the test's own QUIC client can hold the HTTP port's number.
-///
-/// Asked of this process's own descriptors, for two reasons. Rebinding the port
-/// races any concurrent process's ephemeral bind, which may take a freed port.
-/// And `/proc/net/udp` is served in chunks that skip entries while other
-/// processes churn sockets.
-#[cfg(target_os = "linux")]
-fn bound(kind: socket2::Type, port: u16) -> std::collections::HashSet<u64> {
-	use std::os::fd::FromRawFd;
-	use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-	let mut bound = std::collections::HashSet::new();
-	for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
-		let entry = entry.expect("read /proc/self/fd");
-		let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
-			continue;
-		};
-		// Duplicated rather than borrowed: another thread may close the original
-		// meanwhile, which fails the duplicate instead of pulling the descriptor
-		// out from under a borrow, and the copy pins the socket it names.
-		let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-		if dup < 0 {
-			continue;
-		}
-		// SAFETY: `dup` is a fresh descriptor that nothing else owns.
-		let file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) });
-		let Ok(meta) = file.metadata() else { continue };
-		if !meta.file_type().is_socket() {
-			continue;
-		}
-		let socket = socket2::SockRef::from(&file);
-		let owned = match socket.r#type() {
-			Ok(socket2::Type::DGRAM) => kind == socket2::Type::DGRAM,
-			Ok(socket2::Type::STREAM) => kind == socket2::Type::STREAM && socket.is_listener().unwrap_or(false),
-			_ => false,
-		};
-		let on_port = socket
-			.local_addr()
-			.ok()
-			.and_then(|addr| addr.as_socket())
-			.map(|addr| addr.port())
-			== Some(port);
-		if owned && on_port {
-			bound.insert(meta.ino());
-		}
-	}
-	bound
-}
-
-/// The inode of the socket at a `/proc/self/fd` entry, or `None` for anything else.
-#[cfg(target_os = "linux")]
-fn socket_inode(path: &std::path::Path) -> Option<u64> {
-	use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-	let meta = std::fs::metadata(path).ok()?;
-	meta.file_type().is_socket().then(|| meta.ino())
-}
-
-/// The inodes of every socket this process has open.
-#[cfg(target_os = "linux")]
-fn open_sockets() -> std::collections::HashSet<u64> {
-	std::fs::read_dir("/proc/self/fd")
-		.expect("read /proc/self/fd")
-		.filter_map(|entry| socket_inode(&entry.ok()?.path()))
-		.collect()
 }
 
 /// Fire the embedder stop and wait for `run` to return: the join every
@@ -330,8 +262,8 @@ async fn embed_and_stop(mut config: Config) {
 
 	#[cfg(target_os = "linux")]
 	let owned = {
-		let quic_sockets = bound(socket2::Type::DGRAM, quic.port());
-		let http_sockets = bound(socket2::Type::STREAM, http.port());
+		let quic_sockets = sockets::udp(quic);
+		let http_sockets = sockets::tcp_listeners(http);
 		assert!(!quic_sockets.is_empty(), "no QUIC socket found on {quic}");
 		assert!(!http_sockets.is_empty(), "no HTTP listener found on {http}");
 		&quic_sockets | &http_sockets
@@ -344,7 +276,11 @@ async fn embed_and_stop(mut config: Config) {
 	// Every worker and listener joined before `run` returned, so none of the
 	// owner's sockets are still open.
 	#[cfg(target_os = "linux")]
-	assert!(owned.is_disjoint(&open_sockets()), "the owner's sockets outlived `run`");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"the owner's sockets outlived `run`"
+	);
 	// A freed port can already belong to another test. Linux checks the owner's
 	// socket identities instead; probe only where that proof is unavailable.
 	#[cfg(not(target_os = "linux"))]
@@ -689,7 +625,7 @@ async fn cluster_listener_outlives_external_drain() {
 			.as_u16()
 	};
 	#[cfg(target_os = "linux")]
-	let sockets = bound(socket2::Type::DGRAM, internal.port());
+	let owned = sockets::udp(internal);
 	let trigger = relay.shutdown_trigger().clone();
 	let external = relay.shutdown().clone();
 	let ready = relay.ready();
@@ -746,7 +682,10 @@ async fn cluster_listener_outlives_external_drain() {
 	running.await.unwrap().unwrap();
 	assert_eq!(peers.tally().open, 0);
 	#[cfg(target_os = "linux")]
-	assert!(!sockets.is_empty() && sockets.is_disjoint(&open_sockets()));
+	{
+		assert!(!owned.is_empty());
+		assert_eq!(sockets::still_open(&owned), Default::default());
+	}
 	let _ = first.closed().await;
 	let _ = late.closed().await;
 }

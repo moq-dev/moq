@@ -2,7 +2,7 @@
 	"name": "@moq/json",
 	"type": "module",
 	"version": "0.22.3",
-	"description": "JSON publishing over MoQ tracks: snapshot/delta (RFC 7396 merge patch) objects, or append-log NDJSON streams.",
+	"description": "JSON over MoQ tracks with merge-patch snapshots, append-only streams, and sliding windows.",
 	"keywords": [
 		"moq",
 		"json",

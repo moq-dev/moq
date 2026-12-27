@@ -1,6 +1,6 @@
+import * as Video from "@moq/browser/video";
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import * as Video from "@moq/video";
 import type { Decoder } from "./decoder.ts";
 import { measureLead } from "./refresh.ts";
 

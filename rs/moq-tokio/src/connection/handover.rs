@@ -254,10 +254,89 @@ async fn the_send_estimate_follows_the_serving_session() {
 	assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
 }
 
+/// New addresses reach the loop at any point: before its first dial, while a session serves, and
+/// during a dial, which gives way to them. A session whose address stays listed is left alone.
+#[tokio::test(start_paused = true)]
+async fn set_addrs_moves_the_loop() {
+	const WAIT: Duration = Duration::from_secs(120);
+	let url = |name: &str| -> url::Url { format!("https://{name}.test/").parse().unwrap() };
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let config = crate::connect::Config {
+		version: vec![version],
+		..Default::default()
+	};
+	let mut client = config.init(Default::default()).unwrap();
+	let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+	client.dialer = Some(Arc::new(move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
+		let dialed = dialed.clone();
+		Box::pin(async move {
+			let hangs = addr.url().host_str() == Some("hangs.test");
+			let mut config = memory::Config::default();
+			config.protocol = Some(version.alpn().to_string());
+			let (client, server) = memory::pair(config);
+			let now = moq_net::clock::Instant::now();
+			let serve = moq_net::Server::new().with_versions(version.into());
+			if hangs {
+				dialed.send((addr.url().clone(), None)).unwrap();
+				std::future::pending::<()>().await;
+			}
+			let (session, server) = tokio::try_join!(
+				async {
+					let (session, driver) = moq.connect(now, client).await?;
+					tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
+					Ok::<_, moq_net::Error>(session)
+				},
+				async {
+					let (session, driver) = serve.accept(now, server).await?;
+					tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
+					Ok(session)
+				}
+			)?;
+			dialed.send((addr.url().clone(), Some(server))).unwrap();
+			Ok(crate::client::Dialed::new(session, crate::Transport::Quic, None))
+		})
+	}));
+
+	let connecting = client.connect(url("replaced"));
+	connecting.set_addrs(url("first"));
+	let connection = kio::clock::timeout(WAIT, connecting).await.unwrap().unwrap();
+	let (first, _first) = dials.recv().await.unwrap();
+	assert_eq!(first, url("first"));
+
+	connection.set_addrs(Addrs::new(url("first")).or(url("fallback")));
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert!(dials.try_recv().is_err(), "left an address still listed");
+
+	connection.set_addrs(url("hangs"));
+	let (hangs, _) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
+	assert_eq!(hangs, url("hangs"));
+	assert_eq!(connection.connects(), 1);
+	assert!(
+		connection.transport().is_some(),
+		"stopped serving before a replacement did"
+	);
+
+	connection.set_addrs(url("second"));
+	let (second, _second) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
+	assert_eq!(second, url("second"));
+	kio::clock::timeout(WAIT, async {
+		let monitor = connection.monitor();
+		let mut state = monitor.state();
+		while connection.connects() != 2 {
+			state = monitor.state_changed(state.revision).await.unwrap();
+		}
+	})
+	.await
+	.unwrap();
+}
+
 use std::hash::{Hash, Hasher};
 
 use klaw::{Disabled, Explore, Fair, Machine, Property};
-use moq_net::reconnect::model::{Event, Model, Write};
+use moq_net::reconnect::{
+	TargetSwitch,
+	model::{Event, Model, Race, TargetList, Write},
+};
 
 #[derive(PartialEq, Eq)]
 struct Connection {
@@ -399,8 +478,7 @@ impl Machine for Connection {
 					kio::clock::Instant::ZERO,
 				),
 				Write::Migrating(id, deadline) => {
-					let fixed = self.policy.expiring() == Some(id);
-					self.state.migrating(&id, deadline, fixed, Some(address(id)));
+					self.state.migrating(&id, deadline, Some(address(id)));
 				}
 				Write::Retired => {
 					self.state.retired();
@@ -435,11 +513,8 @@ impl Machine for Connection {
 		if serving.is_some_and(|live| live.observed_address != Some(address(live.session))) {
 			return Err("ServingAddress");
 		}
-		// Closing the connection holds a session still serving to its deadline only while that runs.
-		if let Some(old) = lifecycle.predecessor()
-			&& serving.is_some_and(|live| live.session == old.session)
-			&& old.fixed != (self.policy.expiring() == Some(old.session))
-		{
+		// Our handover never ends the only session serving.
+		if serving.is_some_and(|live| self.policy.expiring() == Some(live.session)) {
 			return Err("ServingDeadline");
 		}
 		self.policy.check(
@@ -488,8 +563,8 @@ fn check_handover(init: Connection, restart: Restart) {
 	for id in 0..2 {
 		properties.push(Property::leads_to(
 			"HandoverCompletes",
-			// One this side left serves on until a successor is established, and again if that
-			// successor closes, so only a running cap promises an end.
+			// One serves on until a successor is established, and again if that successor closes,
+			// so only a running cap promises an end.
 			move |m: &Connection| m.policy.expiring() == Some(id),
 			move |m| m.policy.expiring() != Some(id),
 		));
@@ -543,6 +618,36 @@ fn direct() {
 #[test]
 fn dials() {
 	check(Restart::Redial, true);
+}
+
+/// The caller replaces its targets twice, at any point between two polls.
+fn check_updates(restart: Restart, dials: bool, switch: TargetSwitch, race: Race) {
+	let init = Connection {
+		policy: Model::new(restart, dials).with_target_updates(switch, 2, race),
+		state: State::default(),
+	};
+	update_witnesses(init.clone(), dials, switch, race);
+	eprintln!("{:?}", klaw::checker(init).check().unwrap());
+}
+
+#[test]
+fn target_updates_keep() {
+	check_updates(Restart::Handoff, false, TargetSwitch::Keep, Race::Handover);
+}
+
+#[test]
+fn target_updates_keep_probing() {
+	check_updates(Restart::Redial, true, TargetSwitch::Keep, Race::Probe);
+}
+
+#[test]
+fn target_updates_failback() {
+	check_updates(Restart::Redial, true, TargetSwitch::Failback, Race::Handover);
+}
+
+#[test]
+fn target_updates_failback_probing() {
+	check_updates(Restart::Handoff, false, TargetSwitch::Failback, Race::Probe);
 }
 
 // Keep non-vacuity checks on the same events the search can actually take.
@@ -634,18 +739,24 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		}
 	}
 
-	// A completion can arrive after Retired but before its queued Offline.
+	// Without a successor only its peer ends it. A completion can arrive after Retired but
+	// before its queued Offline.
+	assert_eq!(second.policy.expiring(), None);
 	let mut expired = second.clone();
-	assert_eq!(expired.walk(&[Retire, Poll]), [Write::Retired]);
+	assert_eq!(expired.walk(&[Close(0), Poll]), [Write::Retired]);
 	assert!(matches!(expired.state.lifecycle, Lifecycle::Offline { .. }));
 	assert_eq!(expired.walk(&[CONNECT, Poll, Accept, Poll]), [Write::Established(0)]);
 
 	assert_eq!(second.walk(&[CONNECT, Accept, Poll]), [Write::Established(1)]);
+	// Its handover ends it while the successor serves, and no longer once that closed.
+	assert_eq!(second.policy.expiring(), Some(0));
+	assert_eq!(second.clone().walk(&[Retire, Poll]), [Write::Retired]);
 	let mut returned = second.clone();
 	assert!(matches!(
-		returned.walk(&[Close(1), Poll, Poll])[..],
+		returned.walk(&[Retire, Close(1), Poll, Poll])[..],
 		[Write::Migrating(0, _), Write::Retrying]
 	));
+	assert_eq!(returned.policy.expiring(), None);
 	assert_eq!(returned.state.lifecycle.live().unwrap().info, 0);
 	// An idle predecessor closes only once its successor has synced, so a successor lost
 	// before then hands serving back.
@@ -664,7 +775,7 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		[Write::Migrating(1, _)]
 	));
 	assert_eq!(second.policy.predecessor(), Some(1));
-	assert_eq!(second.walk(&[Retire, Poll]), [Write::Retired]);
+	assert_eq!(second.walk(&[Close(1), Poll]), [Write::Retired]);
 	assert_eq!(second.policy.predecessor(), None);
 
 	// A handover asked for keeps the session serving, uncapped, until its successor does, and
@@ -713,6 +824,65 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 	start.walk(&[Goaway(0, B), Poll]);
 	start.dial(dials);
 	assert_eq!(start.walk(&[Failed]), [Write::Retrying]);
+}
+
+/// Each way an update moves a session, or doesn't, is one the search reaches.
+fn update_witnesses(mut start: Connection, dials: bool, switch: TargetSwitch, race: Race) {
+	use Event::*;
+	use moq_net::reconnect::model::B;
+	let connect = Connected {
+		silent: false,
+		fallback: race == Race::Probe,
+	};
+	let migrates = |writes: &[Write], id| matches!(writes, [Write::Migrating(old, _)] if *old == id);
+
+	// A dial in flight for the old list is dropped, one yet to be signed unseen.
+	if dials {
+		start
+			.clone()
+			.walk(&[Poll, SetTargets(TargetList::B), Poll, Sign(true), Poll, connect]);
+	}
+	start.dial(dials);
+	let mut dialing = start.clone();
+	dialing.walk(&[SetTargets(TargetList::BA), Poll]);
+	dialing.dial(dials);
+	dialing.walk(&[Failed]);
+	if dials {
+		dialing.walk(&[Sign(true), Poll]);
+	}
+	assert_eq!(dialing.walk(&[connect, Accept, Poll]), [Write::Established(0)]);
+
+	// A session yet to be established is replaced without a handover.
+	let mut pending = start.clone();
+	pending.walk(&[connect, SetTargets(TargetList::B)]);
+	pending.dial(dials);
+	assert_eq!(pending.walk(&[connect, Accept, Poll]), [Write::Established(0)]);
+
+	start.walk(&[connect, Accept, Poll, Healthy]);
+	// Adding a fallback moves nothing, removing the target does, and a preferred one only under
+	// `Failback`.
+	assert!(start.clone().walk(&[SetTargets(TargetList::AB), Poll]).is_empty());
+	assert!(migrates(&start.clone().walk(&[SetTargets(TargetList::B), Poll]), 0));
+	let preferred = start.clone().walk(&[SetTargets(TargetList::BA), Poll]);
+	match switch {
+		TargetSwitch::Failback => assert!(migrates(&preferred, 0)),
+		_ => assert!(preferred.is_empty()),
+	}
+	// A session its peer redirected here stays, even behind the address that sent it.
+	let mut redirected = start.clone();
+	assert!(migrates(&redirected.walk(&[Goaway(0, B), Poll]), 0));
+	redirected.dial(dials);
+	redirected.walk(&[connect, Accept, Poll, Close(0), Poll]);
+	assert!(redirected.walk(&[SetTargets(TargetList::AB), Poll]).is_empty());
+	if race == Race::Probe {
+		// A probe in flight outlives an update that keeps its session, and no other.
+		start.walk(&[ProbeDue]);
+		start.dial(dials);
+		let mut kept = start.clone();
+		kept.walk(&[SetTargets(TargetList::AB)]);
+		assert!(migrates(&kept.walk(&[Probed(true)]), 0));
+		assert!(migrates(&start.walk(&[SetTargets(TargetList::B), Poll, Poll]), 0));
+	}
 }
 
 /// Complete a WebSocket dial in the poll between Retired and Offline(None).

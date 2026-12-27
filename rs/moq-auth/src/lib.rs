@@ -10,8 +10,11 @@
 //! - [`Client`]: drives a lease over HTTP against `--auth-url` or over a custom transport.
 //! - `serve::Server` (the `serve` feature): the reference server behind `moq auth serve`, holding the
 //!   policy a relay used to: keys, public rules, an mTLS grant, tiers, and limits.
-//! - [`Claims`], [`Key`], and [`KeySet`]: the JWT a client presents in its query, with
-//!   the keys that sign and verify it. `moq auth generate|sign|verify` is the CLI.
+//! - [`Claims`], [`Key`], and [`KeySet`]: JWT claims and the keys that sign and verify them.
+//!   Pass the signed JWT in `tokens`. With no JWT in the URL, `moq-tokio` sends the first
+//!   token in SETUP when the negotiated version supports it. If any offered version needs
+//!   the URL fallback, the client also sets `?jwt=` before dialing.
+//!   Use `moq auth generate|sign|verify` from the CLI.
 //!
 //! Grants and claims name paths with [`Prefixes`] from `moq-net`, re-exported here:
 //! `foo` is `foo` and everything beneath it, and the empty prefix is everything. A grant

@@ -217,8 +217,7 @@ pub(super) fn then(earlier: LiveUpdate, mut later: LiveUpdate) -> LiveUpdate {
 /// close: they reach the reply, held until it starts.
 pub(super) struct RequestServe<R: Request> {
 	shared: Arc<Shared>,
-	// Taken to abort.
-	stream: Option<Stream<Transport, Version>>,
+	pub(super) reply: Reply,
 	pub(super) state: RequestState<R::Message, R>,
 	// Counted in `Shared::owed` until the reply is delivered, so a draining close waits for it.
 	owing: bool,
@@ -247,6 +246,77 @@ pub(super) struct RequestServe<R: Request> {
 	tell: Option<Box<(super::super::Tell, WritePath)>>,
 }
 
+/// The request's stream, by how far its reply is.
+pub(super) enum Reply {
+	Open(Stream<Transport, Version>),
+	/// The FIN is sent, and the peer may not have all of the reply yet.
+	Closing {
+		reader: Reader<crate::transport::boxed::RecvStream, Version>,
+		closing: Closing<crate::transport::boxed::SendStream, Version>,
+	},
+	/// Aborted, or its FIN failed.
+	Gone,
+}
+
+impl Reply {
+	pub(super) fn reader(&mut self) -> &mut Reader<crate::transport::boxed::RecvStream, Version> {
+		match self {
+			Self::Open(stream) => &mut stream.reader,
+			Self::Closing { reader, .. } => reader,
+			Self::Gone => unreachable!("read after the stream ended"),
+		}
+	}
+
+	fn writer(&mut self) -> &mut Writer<crate::transport::boxed::SendStream, Version> {
+		match self {
+			Self::Open(stream) => &mut stream.writer,
+			_ => unreachable!("written after the reply finished"),
+		}
+	}
+
+	/// Flush the reply and send its FIN. Ready at once when that is done already.
+	pub(super) fn poll_finish(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		let Self::Open(stream) = self else {
+			return Poll::Ready(Ok(()));
+		};
+		ready!(stream.writer.poll_flush(waiter))?;
+		let Self::Open(Stream { writer, reader }) = std::mem::replace(self, Self::Gone) else {
+			unreachable!("matched above");
+		};
+		*self = Self::Closing {
+			reader,
+			closing: writer.closing()?,
+		};
+		Poll::Ready(Ok(()))
+	}
+
+	/// Resolves once the peer acknowledges a finished reply, or the stream dies.
+	pub(super) fn poll_acked(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		match self {
+			Self::Closing { closing, .. } => closing.poll(waiter),
+			_ => unreachable!("waited on before the reply finished"),
+		}
+	}
+
+	/// Reset what the peer has yet to acknowledge, handing back the requester's half.
+	pub(super) fn abort(&mut self, err: &Error) -> Option<Reader<crate::transport::boxed::RecvStream, Version>> {
+		match std::mem::replace(self, Self::Gone) {
+			Self::Open(Stream { writer, reader }) => {
+				writer.abort(err);
+				Some(reader)
+			}
+			Self::Closing { reader, closing } => {
+				// The peer has all of it, and resetting the FIN alone could turn a clean end into a loss.
+				if !closing.acknowledged() {
+					closing.abort(err);
+				}
+				Some(reader)
+			}
+			Self::Gone => None,
+		}
+	}
+}
+
 /// What a subscription holds of its session, released on drop.
 pub(super) struct Subscribed {
 	id: u64,
@@ -270,12 +340,9 @@ pub(super) enum RequestState<M, R> {
 	Hold {
 		// Held for what serving it took (TRACK: the query).
 		_request: R,
-		finished: bool,
-		acked: bool,
 	},
 	/// FIN and wait for the acknowledgement.
 	Finish {
-		finished: bool,
 		/// The group a reply carried, which resets the stream if it expires first.
 		stale: Option<group::Consumer>,
 	},
@@ -287,7 +354,7 @@ impl<R: Request> RequestServe<R> {
 		let _working = R::DATA.then(|| shared.session.work().start());
 		Self {
 			shared,
-			stream: Some(stream),
+			reply: Reply::Open(stream),
 			state: RequestState::Decode,
 			owing: true,
 			subscription: None,
@@ -336,12 +403,9 @@ impl<R: Request> RequestServe<R> {
 			Err(err) if matches!(self.state, RequestState::Decode) => Poll::Ready(Err(err)),
 			Err(err) => {
 				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} ended", R::KIND);
-				self.stream.take().expect("stream present").writer.abort(&err);
+				self.reply.abort(&err);
 				self.settle();
-				let ended = RequestState::Finish {
-					finished: true,
-					stale: None,
-				};
+				let ended = RequestState::Finish { stale: None };
 				let RequestState::Serve(request) = std::mem::replace(&mut self.state, ended) else {
 					return Poll::Ready(Ok(()));
 				};
@@ -365,7 +429,7 @@ impl<R: Request> RequestServe<R> {
 			if self.budget.poll_yield(waiter).is_pending() {
 				// A reply that never stalls only parks here, so bill what was delivered: unsettled
 				// frames would otherwise pile up for the whole transfer.
-				if let Some(stream) = &mut self.stream {
+				if let Reply::Open(stream) = &mut self.reply {
 					stream.writer.poll_settle(waiter);
 				}
 				return Poll::Pending;
@@ -397,28 +461,21 @@ impl<R: Request> RequestServe<R> {
 						// completed for nobody. A request that never started moves its name into
 						// the log context, as `start` would.
 						self.gate = None;
-						if let RequestState::Resolve { mut msg, .. } = std::mem::replace(
-							&mut self.state,
-							RequestState::Finish {
-								finished: false,
-								stale: None,
-							},
-						) {
+						if let RequestState::Resolve { mut msg, .. } =
+							std::mem::replace(&mut self.state, RequestState::Finish { stale: None })
+						{
 							self.track = R::take_track(&mut msg);
 						}
 					}
-				} else if let Poll::Ready(closed) =
-					self.stream.as_mut().expect("stream present").writer.poll_closed(waiter)
-				{
+				} else if let Poll::Ready(closed) = self.reply.writer().poll_closed(waiter) {
 					return Poll::Ready(Err(closed.err().unwrap_or(Error::Stream(StreamError::Cancel))));
 				}
 			}
 
-			let stream = self.stream.as_mut().expect("stream present");
 			match &mut self.state {
 				RequestState::Decode => {
 					let version = self.shared.version;
-					let msg = ready!(stream.reader.poll_recv_with(waiter, |r| R::decode(r, version)))
+					let msg = ready!(self.reply.reader().poll_recv_with(waiter, |r| R::decode(r, version)))
 						.required(&self.shared.session)?;
 					self.history = Some(R::Update::state(&msg, version));
 					let (broadcast, track) = R::target(&msg);
@@ -482,13 +539,9 @@ impl<R: Request> RequestServe<R> {
 						admission.selected().expect("unlisted selection")
 					};
 					// Any placeholder but `Decode`, so a failed start is answered on the stream.
-					let RequestState::Resolve { mut msg, .. } = std::mem::replace(
-						&mut self.state,
-						RequestState::Finish {
-							finished: false,
-							stale: None,
-						},
-					) else {
+					let RequestState::Resolve { mut msg, .. } =
+						std::mem::replace(&mut self.state, RequestState::Finish { stale: None })
+					else {
 						unreachable!()
 					};
 					self.track = R::take_track(&mut msg);
@@ -503,66 +556,48 @@ impl<R: Request> RequestServe<R> {
 					self.state = RequestState::Serve(request);
 				}
 				RequestState::Serve(request) => {
+					let writer = self.reply.writer();
 					// Before the reply, which nothing may ever feed. One at a time, so a peer that
 					// stalled hears where the track comes from now.
 					if let Some((tell, write)) = self.tell.as_deref_mut() {
-						while stream.writer.poll_flush(waiter)?.is_ready()
+						while writer.poll_flush(waiter)?.is_ready()
 							&& let Poll::Ready(path) = tell.poll(waiter)
 						{
-							write(&mut stream.writer, path)?;
+							write(writer, path)?;
 						}
 					}
-					let step = request.poll(&self.shared, &mut stream.writer, waiter);
+					let step = request.poll(&self.shared, writer, waiter);
 					// Parked, perhaps right after writing a frame: an acknowledgement then wakes
 					// this to bill it.
 					if step.is_pending() {
-						stream.writer.poll_settle(waiter);
+						writer.poll_settle(waiter);
 					}
 					// Any update that waited may have applied.
 					self.count_ranges()?;
 					if ready!(step)?.is_break() {
-						let RequestState::Serve(request) = std::mem::replace(
-							&mut self.state,
-							RequestState::Finish {
-								finished: false,
-								stale: None,
-							},
-						) else {
+						let RequestState::Serve(request) =
+							std::mem::replace(&mut self.state, RequestState::Finish { stale: None })
+						else {
 							unreachable!()
 						};
 						if R::HOLDS {
-							self.state = RequestState::Hold {
-								_request: request,
-								finished: false,
-								acked: false,
-							};
+							self.state = RequestState::Hold { _request: request };
 						} else {
-							self.state = RequestState::Finish {
-								finished: false,
-								stale: request.stale(),
-							};
+							self.state = RequestState::Finish { stale: request.stale() };
 						}
 					}
 				}
-				RequestState::Hold { finished, acked, .. } => {
-					if !*finished {
-						// A reply blocked on flow control may never unblock, so a requester
-						// leaving before it is out cancels it and lets go of the request.
-						if stream.writer.poll_flush(waiter)?.is_pending() {
-							let closed = ready!(self.poll_closed(waiter));
-							self.state = RequestState::Finish {
-								finished: false,
-								stale: None,
-							};
-							closed?;
-							return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
-						}
-						stream.writer.finish()?;
-						*finished = true;
+				RequestState::Hold { .. } => {
+					// A reply blocked on flow control may never unblock, so a requester
+					// leaving before it is out cancels it and lets go of the request.
+					if self.reply.poll_finish(waiter)?.is_pending() {
+						let closed = ready!(self.poll_closed(waiter));
+						self.state = RequestState::Finish { stale: None };
+						closed?;
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					// The reply is the peer's once acknowledged; the hold itself owes nothing.
-					let delivered = *acked || stream.writer.poll_close(waiter).is_ready();
-					*acked = delivered;
+					let delivered = self.reply.poll_acked(waiter).is_ready();
 					if delivered {
 						self.settle();
 					}
@@ -570,26 +605,19 @@ impl<R: Request> RequestServe<R> {
 					// session in poll_requester before we let go of the request.
 					let _ = ready!(self.poll_closed(waiter));
 					self.gate = None;
-					self.state = RequestState::Finish {
-						finished: true,
-						stale: None,
-					};
+					self.state = RequestState::Finish { stale: None };
 					if delivered {
 						return Poll::Ready(Ok(()));
 					}
 				}
 				RequestState::Owed(_) => unreachable!("polled apart, without a stream"),
-				RequestState::Finish { finished, .. } => {
+				RequestState::Finish { .. } => {
 					// Those bytes hold the connection until acknowledged, so a reply gone stale
 					// while it waits is reset rather than left to stall the streams behind it.
-					if !*finished {
-						let Poll::Ready(flushed) = stream.writer.poll_flush(waiter) else {
-							return self.poll_stale(waiter);
-						};
-						flushed?;
-						stream.writer.finish()?;
-						*finished = true;
-					}
+					let Poll::Ready(finished) = self.reply.poll_finish(waiter) else {
+						return self.poll_stale(waiter);
+					};
+					finished?;
 					// Only transport teardown remains once the subscriber has settled its tail.
 					// A transport ACK does not say the application read the tail, and a
 					// receiver may drop unread bytes on close: the subscriber FINs once its
@@ -598,8 +626,7 @@ impl<R: Request> RequestServe<R> {
 						ready!(self.poll_closed(waiter))?;
 					}
 					self.gate = None;
-					let stream = self.stream.as_mut().expect("stream present");
-					return match stream.writer.poll_close(waiter) {
+					return match self.reply.poll_acked(waiter) {
 						Poll::Ready(closed) => Poll::Ready(closed),
 						Poll::Pending => self.poll_stale(waiter),
 					};
@@ -611,8 +638,7 @@ impl<R: Request> RequestServe<R> {
 	/// Read the requester's next message while we answer: an update, or `None` once it FINs
 	/// its send direction.
 	fn poll_requester(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Resolved<R>>, Error>> {
-		let stream = self.stream.as_mut().expect("stream present");
-		let update = ready!(stream.reader.poll_recv::<R::Update>(waiter)).optional(&self.shared.session)?;
+		let update = ready!(self.reply.reader().poll_recv::<R::Update>(waiter)).optional(&self.shared.session)?;
 		let Some(update) = update else {
 			return Poll::Ready(Ok(None));
 		};
@@ -652,6 +678,10 @@ impl<R: Request> RequestServe<R> {
 		let RequestState::Finish { stale: Some(group), .. } = &mut self.state else {
 			return Poll::Pending;
 		};
+		// As in [`Reply::abort`].
+		if matches!(&self.reply, Reply::Closing { closing, .. } if closing.acknowledged()) {
+			return Poll::Pending;
+		}
 		match group.poll_expired(waiter) {
 			true => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			false => Poll::Pending,

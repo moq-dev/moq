@@ -523,7 +523,8 @@ impl From<kuic_sock::shard::Socket> for Bound {
 
 /// Everything both the [`Socket`] handle and in-flight ops keep alive.
 pub(crate) struct SockShared {
-	io: UdpSocket,
+	/// `None` once [`abandon`](Self::abandon)ed.
+	io: RefCell<Option<UdpSocket>>,
 	/// The worker, as the I/O built on this socket carries it.
 	owner: Owner,
 	/// This socket's slot in a steered reuseport group, if it is in one.
@@ -546,6 +547,30 @@ pub(crate) struct SockShared {
 }
 
 impl SockShared {
+	/// Close the socket under operations teardown could not finish. They stay leaked along with
+	/// the buffers they point the kernel at, which would otherwise hold the port for the rest of
+	/// the process. The kernel keeps its own reference for each operation until the ring closes.
+	///
+	/// Only once the worker has stopped: nothing may name the descriptor again.
+	pub(crate) fn abandon(&self) {
+		self.io.take();
+	}
+
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.io.borrow().as_ref().ok_or_else(Shared::gone_error)?.local_addr()
+	}
+
+	/// The descriptor to stage an operation on, which only a running worker does.
+	fn fd(&self) -> types::Fd {
+		types::Fd(
+			self.io
+				.borrow()
+				.as_ref()
+				.expect("a running worker's socket")
+				.as_raw_fd(),
+		)
+	}
+
 	/// Whether the worker loop that would drive this socket is gone: dropped
 	/// outright, or torn down while handles keep the shared state alive.
 	fn worker_gone(&self) -> bool {
@@ -884,7 +909,7 @@ impl Socket {
 			.tx_pool_bytes
 			.add(u64::from(tx_count) * config.tx_buffer_len as u64);
 		let sock = Rc::new(SockShared {
-			io,
+			io: RefCell::new(Some(io)),
 			owner: Owner::new(shared),
 			shard,
 			metrics: shared.metrics.clone(),
@@ -916,7 +941,7 @@ impl Socket {
 
 	/// The bound local address.
 	pub fn local_addr(&self) -> io::Result<SocketAddr> {
-		self.shared.io.local_addr()
+		self.shared.local_addr()
 	}
 
 	/// The worker driving this socket, which everything built on it runs on.
@@ -1054,7 +1079,9 @@ impl Drop for Socket {
 	fn drop(&mut self) {
 		self.shared.closed.set(true);
 		let rx = self.shared.rx.borrow();
-		if let (Some(key), Some(shared)) = (rx.armed, self.shared.owner.upgrade()) {
+		// A stopped worker already cancelled every receive, and submits nothing more.
+		let running = self.shared.owner.upgrade().filter(|shared| !shared.stopped());
+		if let (Some(key), Some(shared)) = (rx.armed, running) {
 			drop(rx);
 			// Fire-and-forget: the cancel's own CQE is consumed by the worker,
 			// and the receive's terminal CQE releases the socket state. Failing
@@ -1070,7 +1097,7 @@ impl Drop for Socket {
 impl std::fmt::Debug for Socket {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Socket")
-			.field("addr", &self.shared.io.local_addr())
+			.field("addr", &self.shared.local_addr())
 			.finish()
 	}
 }
@@ -1355,6 +1382,12 @@ pub(crate) struct SendOp {
 	payload: Payload,
 }
 
+impl SendOp {
+	pub(crate) fn sock(&self) -> &SockShared {
+		&self.sock
+	}
+}
+
 impl Drop for SendOp {
 	fn drop(&mut self) {
 		self.sock.complete_tx(self.id);
@@ -1419,9 +1452,7 @@ fn send_one(
 		resent,
 		payload,
 	}));
-	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
-		.build()
-		.user_data(key);
+	let entry = opcode::SendMsg::new(staging.sock.fd(), hdr_ptr).build().user_data(key);
 	if let Err(err) = shared.push(&entry) {
 		// Dropping the send can wake a new submitter inline.
 		let op = shared.ops.borrow_mut().remove(key as usize);
@@ -1553,7 +1584,7 @@ pub(crate) fn arm_recv(shared: &Rc<Shared>, sock: &Rc<SockShared>) {
 		});
 		rx.armed = Some(key);
 		let bgid = rx.ring.as_ref().expect("a multishot socket has a buffer ring").bgid;
-		opcode::RecvMsgMulti::new(types::Fd(sock.io.as_raw_fd()), &*rx.hdr, bgid)
+		opcode::RecvMsgMulti::new(sock.fd(), &*rx.hdr, bgid)
 			.build()
 			.user_data(key)
 	} else {
@@ -1591,9 +1622,7 @@ pub(crate) fn arm_recv(shared: &Rc<Shared>, sock: &Rc<SockShared>) {
 			one: Some(one),
 		});
 		rx.armed = Some(key);
-		opcode::RecvMsg::new(types::Fd(sock.io.as_raw_fd()), hdr_ptr)
-			.build()
-			.user_data(key)
+		opcode::RecvMsg::new(sock.fd(), hdr_ptr).build().user_data(key)
 	};
 
 	drop(rx);

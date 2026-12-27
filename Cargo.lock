@@ -4398,7 +4398,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "socket2 0.6.7",
  "swole",
  "tempfile",
  "test-env",
@@ -7822,6 +7821,8 @@ name = "test-env"
 version = "0.0.1"
 dependencies = [
  "klaw",
+ "libc",
+ "socket2 0.6.7",
  "workspace-hack",
 ]
 

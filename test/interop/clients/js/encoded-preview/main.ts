@@ -1,7 +1,7 @@
 /** Real WebCodecs preview across config changes and controlled codec failures. @module */
+import { Distributor } from "@moq/browser/video";
 import { Signals } from "@moq/publish";
 import { Transcode } from "../../../../../js/publish/src/preview-transcode";
-import { Distributor } from "../../../../../js/video/src/fanout";
 
 const NativeEncoder = VideoEncoder,
 	NativeDecoder = VideoDecoder;

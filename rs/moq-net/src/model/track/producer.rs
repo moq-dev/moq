@@ -242,6 +242,24 @@ impl Writer<'_> {
 		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
+	/// `groups` were given up: an answer waiting for the cache to show one of them waits for
+	/// nothing any more, so readers take the cache as it is, its live edge still where the answer
+	/// put it. Wakes no reader otherwise.
+	fn pass_answered(state: &mut kio::Mut<'_, TrackState>, groups: &ops::Range<u64>) {
+		if let Feed::Answered { from } = state.data.upstream.feed
+			&& groups.contains(&from)
+			&& (state
+				.data
+				.lookup
+				.range(..=from)
+				.rev()
+				.any(|(_, slot)| slot.holds_whole())
+				|| state.skipped(from))
+		{
+			state.go_live(Some(from));
+		}
+	}
+
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
 	/// whole: none for a repeat of the last verdict, which reported them.
 	pub(super) fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
@@ -249,11 +267,13 @@ impl Writer<'_> {
 			return RangeSet::new();
 		};
 		if state.repeats(&groups, &Hole::Skip) {
+			Self::pass_answered(&mut state, &groups);
 			return RangeSet::new();
 		}
 		// Every key is skipped or finished here already: nothing changes, so no reader wakes.
 		let left = state.unnamed(&groups, &Hole::Skip);
 		if state.finished_all(&left) {
+			Self::pass_answered(&mut state, &groups);
 			state.remember(groups, Hole::Skip);
 			return left;
 		}
@@ -264,6 +284,7 @@ impl Writer<'_> {
 			}
 			None => state.skip_groups(groups.clone()),
 		};
+		Self::pass_answered(&mut state, &groups);
 		state.remember(groups, Hole::Skip);
 		state.charge_debt();
 		let deferred = state.deferred();
@@ -282,12 +303,14 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return;
 		};
+		Self::pass_answered(&mut state, &groups);
 		writers.retain(|group| !state.data.lookup.get(&group.start).is_some_and(Slot::finished_whole));
 		// Dropped already: nothing changes, so no reader wakes.
 		if writers.is_empty() && state.drop_recorded(&groups) {
 			return;
 		}
-		state.account_dropped(groups);
+		state.account_dropped(groups.clone());
+		Self::pass_answered(&mut state, &groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
@@ -319,7 +342,9 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
-		let (runs, open) = Self::give_up_held(&mut state, groups, &hole, hole.stale_budget().is_none());
+		Self::pass_answered(&mut state, &groups);
+		let (runs, open) = Self::give_up_held(&mut state, groups.clone(), &hole, hole.stale_budget().is_none());
+		Self::pass_answered(&mut state, &groups);
 		drop(state);
 		Self::abort_open(open, &hole);
 		runs
@@ -454,7 +479,7 @@ pub struct Producer {
 	pub(super) broadcast: Arc<broadcast::Info>,
 	pub(super) state: kio::Producer<TrackState>,
 	pub(super) prev_subscription: Option<Subscription>,
-	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
+	pub(super) seen_demand: SeenDemand,
 	// Shared with every clone and every `Requests`: its `Drop` is the teardown.
 	pub(super) alive: Arc<Alive>,
 }
@@ -499,7 +524,7 @@ impl Producer {
 			state,
 			broadcast,
 			prev_subscription: None,
-			seen_demand: None,
+			seen_demand: Default::default(),
 			alive,
 		}
 	}
@@ -994,7 +1019,8 @@ impl Producer {
 	}
 
 	/// Have this received copy's readers ask no fills below the start its publisher resolved
-	/// from the budget, for a wire whose fills and timestamps cannot bound them by it.
+	/// from the budget, for a wire whose fills and timestamps cannot bound them by it, except an
+	/// unlimited reader once the feed's end is known.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_from_start(&self) {
 		if let Ok(mut state) = self.modify() {
@@ -1008,6 +1034,7 @@ impl Producer {
 	/// reader's time start this copy cannot place among its own groups resolves to the range
 	/// asked from it: a start at or before the time names the group containing it, one past the
 	/// time starts the range there, and no start says no group at or before the time is left.
+	/// One naming a group [skipped since it was asked](Self::skipped_since) is not to be reported.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn time_starts(&self, starts: impl IntoIterator<Item = (u64, Option<u64>)>) {
 		let mut merged: BTreeMap<u64, TimeStart> = BTreeMap::new();
@@ -1018,13 +1045,54 @@ impl Producer {
 			}
 			held.past |= start.is_none_or(|start| start > time);
 		}
-		if let Ok(mut state) = self.modify()
-			&& state.data.upstream.time_starts != merged
-		{
-			state.answer_tail(&merged);
+		if let Ok(mut state) = self.modify() {
+			let answered = state.tail_answers(&merged);
+			// An ended copy's probe may repeat what the live subscription said before the end.
+			if answered.is_empty() && state.data.upstream.time_starts == merged {
+				return;
+			}
+			state.answer_tail(answered);
 			state.data.upstream.time_starts = merged;
 			state.data.upstream.placing += 1;
 		}
+	}
+
+	/// The revision of the groups given up, which [`Self::skipped_since`] compares from.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn drops_revision(&self) -> u64 {
+		self.state.read().data.drops.changes.revision()
+	}
+
+	/// How often an answer [`Self::time_starts`] reported was withdrawn, as the publisher skipped the
+	/// group it names: one that still stands is reported again.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn retractions(&self) -> u64 {
+		self.state.read().subscriptions.lock().retractions()
+	}
+
+	/// Whether the publisher may have skipped `group` since drops `revision`: an answer from a range asked
+	/// then may name it as it was before, while a group below contains the time. One from a range
+	/// asked later rightly names it: where the group below ends.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn skipped_since(&self, group: u64, revision: u64) -> bool {
+		self.state.read().skipped_since(group, revision)
+	}
+
+	/// Watch exactly `groups`, those the session's answers name, so [`Self::skipped_since`] is exact for
+	/// each from here on: a skip the copy has no room to remember is still heard, and no other passes
+	/// for it.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn watch_skips(&self, groups: impl IntoIterator<Item = u64>) {
+		self.state.read().data.drops.watch_skips(groups);
+	}
+
+	/// Report the demand to the session again even if it reads the same, as an answer some reader
+	/// may wait on places nobody.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn ask_again(&self) {
+		let subscriptions = self.state.read().subscriptions.clone();
+		let mut wakes = subscriptions.lock().retract();
+		wakes.wake();
 	}
 
 	/// Fail the readers of this lite-07 copy waiting now on time start `time` with `err`, as its
@@ -1713,7 +1781,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn seen_subscription(&mut self, seen: Option<Subscription>) {
 		self.prev_subscription = seen;
-		self.seen_demand = None;
+		self.seen_demand.revision = None;
 	}
 
 	/// How long a subscriber session's tail waits for a late group: `budget`, bounded by how
@@ -2490,7 +2558,7 @@ pub(super) fn poll_combined_changed(
 	subs: &SubscriptionsLock,
 	bound: Option<Duration>,
 	prev: &mut Option<Subscription>,
-	seen: &mut Option<(u64, Option<Duration>)>,
+	seen: &mut SeenDemand,
 	waiter: &kio::Waiter,
 ) -> Poll<Option<Subscription>> {
 	subs.lock().poll_changed(bound, prev, seen, waiter)

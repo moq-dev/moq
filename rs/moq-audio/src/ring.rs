@@ -353,9 +353,14 @@ impl Producer {
 		self.resuming = from.resuming;
 	}
 
-	/// Queue the comfort noise that starts the next utterance one latency out,
-	/// once the reader reaches what is queued now.
-	fn schedule(&mut self) {
+	/// A positioned bus knows the gap to play after the queued tail. Both
+	/// ends are locked until the accompanying write has been pushed.
+	pub(crate) fn resume_after(&mut self, gap: usize) {
+		self.schedule(Some(gap));
+	}
+
+	/// Play the explicit bus gap or top the device up to its latency.
+	fn schedule(&mut self, gap: Option<usize>) {
 		// The resampler's tail belongs to the audio before the silence.
 		if let Some(convert) = &mut self.convert {
 			let before = convert.emitted;
@@ -370,7 +375,7 @@ impl Producer {
 		let frames = loop {
 			let state = self.shared.resume.load(Ordering::Acquire);
 			let queued = self.written.wrapping_sub(self.shared.consumed.load(Ordering::Acquire));
-			let frames = self.shared.queue().saturating_sub(queued);
+			let frames = gap.unwrap_or_else(|| self.shared.queue().saturating_sub(queued));
 			if state & PENDING == 0 {
 				break frames;
 			}
@@ -421,7 +426,7 @@ impl Producer {
 
 	fn queue(&mut self, input: &[f32], hole: bool) -> Push {
 		if input.len() >= self.channels && std::mem::take(&mut self.resuming) {
-			self.schedule();
+			self.schedule(None);
 		}
 
 		let frames = input.len() / self.channels;
@@ -822,6 +827,17 @@ impl Consumer {
 		self.period = period;
 		self.read_period(output, now, demand)
 	}
+
+	/// A bus waits for a dry write's position without advancing the ring.
+	/// A pending resume keeps its declared silence through this wait.
+	pub(crate) fn fill_lead(&mut self, output: &mut [f32]) {
+		if self.declared() && self.resume().is_some() {
+			self.comfort.fill(output);
+		} else {
+			output.fill(0.0);
+		}
+	}
+
 	fn read_period(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
 		let read = self.read_frames(output, now, demand);
 		if self.holes.is_some() && self.stretch.is_some() {

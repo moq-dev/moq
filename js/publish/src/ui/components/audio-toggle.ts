@@ -1,5 +1,5 @@
+import { controlButton } from "@moq/browser/ui";
 import type { Effect } from "@moq/signals";
-import { controlButton } from "@moq/ui";
 import type MoqPublish from "../../element.ts";
 import { icon, micOff, microphone } from "../icons.ts";
 

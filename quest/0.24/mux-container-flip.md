@@ -15,7 +15,7 @@ Decided 2026-12-22 (maintainer, `/quest-import` of [#13161](https://github.com/m
 Verified locations on `origin/main` (note: `rs/moq-mux/src/container/rotation.rs` and container rotation support come from [#13159](https://github.com/moq-dev/moq/pull/13159), and `Muxer::with_rotation` / `mp4::Track::rotation` come from [Carry video rotation in fMP4 Muxer (HLS export) and mp4 Reader](/quest/0.24/hls-and-mp4-reader-rotation.md)):
 
 - `rs/hang/src/catalog/video/mod.rs`: `Video.rotation` (lines 64-67), `Video.flip` (lines 69-73), `VideoProperties.flip` (line 85: "Flip horizontally after rotation, or clear the explicit value when absent"), and `Video::set_properties` (lines 177-183).
-- `js/video/src/presentation.ts`: `Presentation` (lines 1-9) and `canvasPresentationTransform` (lines 54-78), which rotates clockwise first (lines 61-74) and applies horizontal flip via `flipMatrix` afterward (line 76).
+- `js/browser/src/video/presentation.ts`: `Presentation` (lines 1-9) and `canvasPresentationTransform` (lines 54-78), which rotates clockwise first (lines 61-74) and applies horizontal flip via `flipMatrix` afterward (line 76).
 - `rs/moq-mux/src/container/mkv/import.rs`: `matroska_projection` (lines 1480-1505 on `origin/main`; [#13159](https://github.com/moq-dev/moq/pull/13159) allows flat `ProjectionPoseRoll` while continuing to refuse nonzero yaw/pitch and roll on spherical video).
 - `rs/moq-mux/src/container/fmp4/muxer.rs` and `rs/moq-mux/src/container/mp4/index.rs`: extended by `/quest/0.22.0/hls-and-mp4-reader-rotation.md` with `Muxer::with_rotation` and `mp4::Track::rotation`.
 

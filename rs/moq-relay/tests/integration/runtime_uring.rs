@@ -323,7 +323,7 @@ async fn uring_workers_report_link_facts() {
 /// The shutdown trigger drains sessions the io_uring workers serve as it does
 /// the shared runtime's: an established session and one arriving mid-drain
 /// are each sent a GOAWAY and leave, and `run` then returns with the worker
-/// threads joined and the port free.
+/// threads joined and every listener socket closed.
 #[tokio::test]
 async fn uring_workers_drain_on_the_trigger() {
 	const DRAIN: Duration = Duration::from_secs(2);
@@ -340,17 +340,20 @@ async fn uring_workers_drain_on_the_trigger() {
 	config.drain_timeout = Some((DRAIN).into());
 	config.auth.public.clear();
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let port = relay.quic_addr().expect("workers bound an address").port();
+	let addr = relay.quic_addr().expect("workers bound an address");
 	let trigger = relay.shutdown_trigger().clone();
 	let mut admissions = relay.admissions().expect("embedded admission");
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
 
+	let owned = test_env::sockets::udp(addr);
+	assert_eq!(owned.len(), usize::from(WORKERS), "one listener socket per worker");
+
 	// One-shot, so a session leaves on its GOAWAY rather than migrating, and
 	// closing cleanly shows it was one.
 	let client = client();
-	let url: url::Url = format!("moql://127.0.0.1:{port}/drain").parse().expect("parse url");
+	let url: url::Url = format!("moql://{addr}/drain").parse().expect("parse url");
 
 	let connecting = tokio::spawn(connect(client.clone(), url.clone()));
 	let first = admissions.next().await.expect("first admission");
@@ -395,13 +398,17 @@ async fn uring_workers_drain_on_the_trigger() {
 	drop(arrival);
 
 	// `run` joins the worker threads before returning, so returning at all is
-	// the clean join; the rebind proves every worker let go of the port.
+	// the clean join; the sockets prove every worker let go of the port.
 	kio::clock::timeout(TIMEOUT, running)
 		.await
 		.expect("run did not return after the drain window")
 		.expect("run panicked")
 		.expect("run returned an error after the drain");
-	std::net::UdpSocket::bind(("127.0.0.1", port)).expect("a worker still holds the QUIC port");
+	assert_eq!(
+		test_env::sockets::still_open(&owned),
+		Default::default(),
+		"a listener socket outlived `run`"
+	);
 }
 
 /// One HTTP/1.1 GET against `addr`, returning the response body.

@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MISSING_README_ALLOWLIST = {"moq-audio", "moq-hls", "moq-json", "moq-stats", "moq-watch", "moq-webrtc"}
 GENERIC_DESCRIPTIONS = {"Media over QUIC"}
 RELATIVE_LINK = re.compile(r"\]\(\s*(?!https?://|mailto:|#|<)[^)]+\)")
 BLOB_IMAGE = re.compile(r'<img\b[^>]*\bsrc=["\']https?://github\.com/[^"\']*/blob/', re.I)
@@ -55,8 +54,6 @@ def main() -> None:
         readme_name = values["readme"].strip('"') if values["readme"] else "README.md"
         readme = manifest.parent / readme_name
         if not readme.is_file():
-            if name in MISSING_README_ALLOWLIST:
-                continue
             fail(f"{name}: missing {readme}")
         check_readme(readme, name)
 

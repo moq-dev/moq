@@ -1,10 +1,10 @@
+import { rotateDimensions } from "@moq/browser/video";
 import { Duration, now } from "@moq/clock";
 import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { end, type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
@@ -173,6 +173,15 @@ function longestGroup(effect: Effect, renditions: ReadonlyMap<string, Rendition<
  * producer (usually an encoder) fills the catalog config and encodes into its track.
  * The broadcast owns only its own network/catalog wiring, so {@link close} does not close the
  * renditions' producers.
+ *
+ * @example
+ * ```ts
+ * import { Broadcast } from "@moq/publish";
+ * import { type Connection, Path } from "@moq/net";
+ * declare const connection: Connection;
+ * const broadcast = new Broadcast({ origin: connection.origin, name: Path.from("alice.hang") });
+ * // Call broadcast.close() when publishing ends.
+ * ```
  */
 export class Broadcast {
 	/** The catalog track name served to subscribers. */

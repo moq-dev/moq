@@ -593,6 +593,127 @@ test("the encoder reports a worklet that failed to load, until a source captures
 	}
 });
 
+test("retry rebuilds a graph that failed to load, once for every rendition sharing it", async () => {
+	const failures = [new Error("offline"), new Error("still offline")];
+	const [first, second] = failures;
+	let loads = 0;
+	using webaudio = installGatedWebAudio(async () => {
+		const failure = failures[loads++];
+		if (failure) throw failure;
+	});
+	using _codecs = installFailableAudioEncoder();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+
+	webaudio.gesture();
+	const capture = new Capture({ source: fakeSource() as never });
+	const encoders = [new Encoder("audio/hd", { capture }), new Encoder("audio/sd", { capture })];
+	const retry = async () => {
+		for (const encoder of encoders) encoder.retry();
+		await settle(10);
+	};
+	const errors = () => encoders.map((encoder) => encoder.out.error.peek());
+	try {
+		await settle(10);
+		expect(errors()).toEqual([first, first]);
+
+		await retry();
+		expect(webaudio.contexts).toHaveLength(2);
+		expect(errors()).toEqual([second, second]);
+
+		await retry();
+		expect(webaudio.contexts).toHaveLength(3);
+		expect(errors()).toEqual([undefined, undefined]);
+		expect(capture.blocked.peek()).toBeUndefined();
+		const ready = Promise.all(encoders.map((encoder) => encoder.out.catalog.changed()));
+		webaudio.worklets.at(-1)?.render();
+		await ready;
+
+		// Healthy, so there is nothing to rebuild.
+		await retry();
+		capture.retry();
+		await settle(10);
+		expect(webaudio.contexts).toHaveLength(3);
+	} finally {
+		for (const encoder of encoders) encoder.close();
+		capture.close();
+		await settle();
+	}
+});
+
+test("retry rebuilds a graph whose context can't be built", async () => {
+	using webaudio = installGatedWebAudio();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	const Working = globalThis.AudioContext;
+	const failure = new Error("no output device");
+	globalThis.AudioContext = class {
+		constructor() {
+			throw failure;
+		}
+	} as never;
+
+	const capture = new Capture({ source: fakeSource() as never });
+	try {
+		await settle();
+		expect(capture.failure.peek()).toBe(failure);
+
+		globalThis.AudioContext = Working;
+		capture.retry();
+		await settle();
+		// Rebuilt on a page nobody has clicked, so now it waits for that.
+		expect(capture.failure.peek()).toBeUndefined();
+		expect(capture.blocked.peek()).toBe("gesture");
+		webaudio.gesture();
+		await settle();
+		expect(capture.blocked.peek()).toBeUndefined();
+		webaudio.worklets[0].render();
+		expect(capture.out.format.peek()).toBeDefined();
+	} finally {
+		capture.close();
+		await settle();
+	}
+});
+
+// The graph that captured before an interruption is the one that failed, at the rate still wanted.
+test("retry replaces a running graph that fails to resume", async () => {
+	using webaudio = installGatedWebAudio();
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	webaudio.gesture();
+	const capture = new Capture({ source: fakeSource() as never });
+	const Working = globalThis.AudioWorkletNode;
+	try {
+		await settle();
+		webaudio.worklets[0].render();
+		const frames = capture.out.frames.peek();
+		expect(frames).toBeDefined();
+
+		const failure = new Error("InvalidStateError");
+		globalThis.AudioWorkletNode = class {
+			constructor() {
+				throw failure;
+			}
+		} as never;
+		webaudio.contexts[0].transition("interrupted");
+		await settle();
+		webaudio.contexts[0].transition("running");
+		await settle();
+		expect(capture.failure.peek()).toBe(failure);
+		expect(capture.out.format.peek()).toBeUndefined();
+
+		globalThis.AudioWorkletNode = Working;
+		capture.retry();
+		await settle();
+		expect(webaudio.contexts).toHaveLength(2);
+		webaudio.worklets.at(-1)?.render();
+		await settle();
+		expect(capture.failure.peek()).toBeUndefined();
+		expect(capture.out.format.peek()).toBeDefined();
+		expect(capture.out.frames.peek()).toBe(frames);
+	} finally {
+		capture.close();
+		await settle();
+	}
+});
+
 test("a replacement graph that fails to load leaves the live track running and unreported", async () => {
 	let load = () => Promise.resolve();
 	using webaudio = installGatedWebAudio(() => load());

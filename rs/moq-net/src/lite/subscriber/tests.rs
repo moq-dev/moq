@@ -121,7 +121,8 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		order: crate::track::Order::Descending,
 		stream: Stream::open(&crate::driver::Transport::new(session.clone()), Version::Lite04)
 			.await
-			.unwrap(),
+			.unwrap()
+			.into(),
 		id: 0,
 		max_delay: Some(Duration::ZERO),
 		drop_budget: None,
@@ -142,6 +143,9 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		parked: false,
 		starts: Default::default(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: None,
 		wanted: None,
@@ -449,16 +453,11 @@ async fn an_unanswered_join_does_not_feed_older_groups() {
 	assert!(active.fed().covers(10));
 }
 
-/// A placed join under a max age may be answered past groups the publisher still holds,
-/// stale for it alone, so its answer places no history reader at its group; one with no
-/// max age skips nothing, so it does, unless it was asked under one before a retune.
+/// A placed join starts no lower than its position, whatever max age it asks, so its answer
+/// never places a reader from that time: a group before it may still contain the time.
 #[kio::test]
-async fn only_an_unbounded_placed_join_answers_for_history() {
-	for (max, retuned_from, placed) in [
-		(Some(Duration::ZERO), None, None),
-		(None, None, Some(20)),
-		(None, Some(Duration::ZERO), None),
-	] {
+async fn a_placed_join_answers_for_no_history() {
+	for max in [Some(Duration::ZERO), None] {
 		let tail = kio::Producer::new(Tail::default());
 		let Sub::Active(mut active) = feed_sub(&tail).await else {
 			unreachable!("feed_sub is active")
@@ -475,7 +474,6 @@ async fn only_an_unbounded_placed_join_answers_for_history() {
 			}],
 		);
 		active.starts = [(0, Some(20))].into();
-		active.join_budgets = retuned_from.map(|asked| (0, asked)).into_iter().collect();
 		let info = track::Info::default().with_timescale(None).with_max_age(None);
 		let serving = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
 		serving.received();
@@ -503,7 +501,7 @@ async fn only_an_unbounded_placed_join_answers_for_history() {
 			None => None,
 			Some(res) => panic!("not a group: {:?}", res.map(|item| item.is_some())),
 		};
-		assert_eq!(read, placed, "max {max:?}, retuned from {retuned_from:?}");
+		assert_eq!(read, None, "max {max:?}");
 	}
 }
 
@@ -582,7 +580,8 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			order: crate::track::Order::Descending,
 			stream: Stream::open(&crate::driver::Transport::new(h.session.clone()), Version::Lite04)
 				.await
-				.unwrap(),
+				.unwrap()
+				.into(),
 			id: 0,
 			max_delay: Some(Duration::ZERO),
 			drop_budget: None,
@@ -603,6 +602,9 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			parked: false,
 			starts: Default::default(),
 			join_budgets: Default::default(),
+			asked: Default::default(),
+			withdrawn: Default::default(),
+			doubts: Default::default(),
 			declared: None,
 			end: None,
 			wanted: None,
@@ -1151,7 +1153,7 @@ async fn the_owed_floor_follows_the_demand() {
 	let mut sub = SubStream {
 		answers: Default::default(),
 		order: crate::track::Order::Descending,
-		stream,
+		stream: stream.into(),
 		id: 0,
 		max_delay: Some(Duration::ZERO),
 		drop_budget: None,
@@ -1172,6 +1174,9 @@ async fn the_owed_floor_follows_the_demand() {
 		parked: false,
 		starts: Default::default(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
@@ -1275,7 +1280,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 	let mut sub = SubStream {
 		answers: Default::default(),
 		order: crate::track::Order::Descending,
-		stream,
+		stream: stream.into(),
 		id: 0,
 		max_delay: Some(Duration::ZERO),
 		drop_budget: None,
@@ -1296,6 +1301,9 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		parked: false,
 		starts: [(0, Some(4))].into(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: None,
 		wanted: None,
@@ -1350,7 +1358,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 	let mut sub = SubStream {
 		answers: Default::default(),
 		order: crate::track::Order::Descending,
-		stream,
+		stream: stream.into(),
 		id: 0,
 		max_delay: Some(Duration::ZERO),
 		drop_budget: None,
@@ -1371,6 +1379,9 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		parked: false,
 		starts: [(0, Some(4))].into(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
 		wanted: None,
@@ -3395,7 +3406,8 @@ async fn serving_over(
 		order: crate::track::Order::Descending,
 		stream: Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
-			.unwrap(),
+			.unwrap()
+			.into(),
 		id: 0,
 		max_delay: Some(budget),
 		drop_budget: Some(budget),
@@ -3416,6 +3428,9 @@ async fn serving_over(
 		parked: false,
 		starts: Default::default(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: None,
 		wanted: None,
@@ -4263,7 +4278,7 @@ async fn held_track_drop_preserves_fin() {
 	let serve = serve_over(session, version);
 	let mut stream = Stream::open(&serve.subscriber.session, version).await.unwrap();
 	stream.writer.encode(&lite::ControlType::Track).await.unwrap();
-	drop(HeldTrack(stream));
+	drop(HeldTrack::new(stream));
 
 	let mut track = Stream::accept(&mut peer, version).await.unwrap();
 	assert_eq!(
@@ -4300,7 +4315,7 @@ async fn recovery_drop_before_start_preserves_fin() {
 			}))
 			.await
 			.unwrap();
-		stream.writer.finish().unwrap();
+		let _closing = stream.writer.closing().unwrap();
 		kio::wait(|w| recovery.poll(w)).await.unwrap();
 		drop(recovery);
 
@@ -5718,6 +5733,8 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 		probes: Default::default(),
 		next_probe: 0,
 		placed: Default::default(),
+		asked: Default::default(),
+		doubts: Default::default(),
 		closed: serve_loop.closed,
 	};
 	// A reader holds the finished copy.
@@ -5732,7 +5749,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 	let mut running = TrackServeRun {
 		serve,
 		state: TrackRunState::Finish {
-			writer: None,
+			closing: None,
 			reader: None,
 			_working: crate::session::Work::default().start(),
 		},
@@ -5809,6 +5826,8 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 		probes: Default::default(),
 		next_probe: 0,
 		placed: Default::default(),
+		asked: Default::default(),
+		doubts: Default::default(),
 		closed: serve_loop.closed,
 	};
 	let reader = broadcast
@@ -6735,7 +6754,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	let mut sub = Sub::Active(SubStream {
 		answers: Default::default(),
 		order: crate::track::Order::Descending,
-		stream: Stream::open(&transport, version).await.unwrap(),
+		stream: Stream::open(&transport, version).await.unwrap().into(),
 		id: 0,
 		max_delay: Some(Duration::ZERO),
 		drop_budget: None,
@@ -6756,6 +6775,9 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		parked: false,
 		starts: Default::default(),
 		join_budgets: Default::default(),
+		asked: Default::default(),
+		withdrawn: Default::default(),
+		doubts: Default::default(),
 		declared: None,
 		end: None,
 		wanted: None,
@@ -7792,7 +7814,7 @@ async fn an_abandoned_setup_releases_its_track_and_registration() {
 		let mut serving = ServeLoop::new(&serve, request, Default::default());
 		let reader = serving.serving.subscribe(None);
 		let held = Stream::open(&serve.subscriber.session, Version::Lite07).await.unwrap();
-		serving.held = Some(HeldTrack(held));
+		serving.held = Some(HeldTrack::new(held));
 		if stage == "credit" {
 			*opening.write().ok().expect("gate live") = false;
 		}
@@ -7898,7 +7920,7 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 	let request = broadcast.reserve_track("audio").unwrap();
 	let mut serving = ServeLoop::new(&serve, request, Default::default());
 	let held = Stream::open(&serve.subscriber.session, Version::Lite07).await.unwrap();
-	serving.held = Some(HeldTrack(held));
+	serving.held = Some(HeldTrack::new(held));
 	let wire = Wire {
 		subscription: Subscription::default(),
 		demand: Some(Subscription::default()),
@@ -7974,7 +7996,7 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 		let mut serving = ServeLoop::new(&serve, request, Default::default());
 		assert!(requester.poll_ok(&kio::Waiter::noop()).is_ready());
 		let held = Stream::open(&serve.subscriber.session, Version::Lite07).await.unwrap();
-		serving.held = Some(HeldTrack(held));
+		serving.held = Some(HeldTrack::new(held));
 		let wire = Wire {
 			subscription: Subscription::default(),
 			demand: Some(Subscription::default()),
@@ -8312,7 +8334,7 @@ async fn a_dropped_final_group_is_recovered_independently_of_the_finished_feed()
 			"the original subscription FINs without waiting for recovery: {finished:?}"
 		);
 		assert_eq!(kio::clock::now(), now, "no grace passed");
-		feed.writer.finish().unwrap();
+		let _closing = feed.writer.closing().unwrap();
 
 		assert!(
 			reader.poll_recv_group(&waiter).is_pending(),
@@ -8524,6 +8546,63 @@ async fn a_subscribe_reset_with_skip_retracts_no_group() {
 			matches!(cut, Err(Error::Stream(crate::StreamError::Internal))),
 			"{version:?}: {cut:?}"
 		);
+	}
+}
+
+/// A live read and a bounded one share the upstream SUBSCRIBE, so its reset ends both, each with the
+/// publisher's own error: a copy given up as merely dropped would be asked of the same source again,
+/// past a refusal, and never of a standby.
+#[kio::test]
+async fn a_subscribe_reset_ends_live_and_bounded_reads_with_its_error() {
+	use crate::StreamError;
+	use crate::track::{Range, Start};
+	use crate::transport::poll::{SendStream as _, Session as _};
+	for code in [
+		StreamError::Unauthorized,
+		StreamError::NotFound,
+		StreamError::Unroutable,
+		StreamError::MalformedTrack,
+	] {
+		let (session, peer) = crate::transport::memory::pair(Default::default());
+		let serve = serve_over(session, Version::Lite07);
+		let broadcast = crate::broadcast::Info::new().produce();
+		let mut serving = ServeLoop::new(
+			&serve,
+			broadcast.reserve_track("video").unwrap(),
+			crate::track::Info::timed(),
+		);
+		let live = Range::from(Start::LATEST);
+		let bounded = Range::groups(0..1);
+		let mut readers = [vec![live], vec![bounded], vec![live, bounded]].map(|ranges| {
+			serving
+				.serving
+				.subscribe(Some(Subscription::default().with_ranges(ranges)))
+		});
+		assert!(serving.poll(&serve, &kio::Waiter::noop()).is_pending());
+		let Sub::Active(active) = &serving.sub else {
+			panic!("the SUBSCRIBE is on the wire");
+		};
+		let (open, capped): (Vec<_>, Vec<_>) = active.live.iter().partition(|(_, range)| range.end.is_none());
+		assert!(!open.is_empty() && !capped.is_empty(), "one SUBSCRIBE carries both");
+
+		let (mut send, _recv) = kio::wait(|waiter| peer.poll_accept_bi(waiter)).await.unwrap();
+		send.reset(code.to_code());
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		assert!(poll_run(&mut running, &kio::Waiter::noop()).is_ready(), "{code:?}");
+		for reader in &mut readers {
+			let end = reader.recv_group().now_or_never().expect("the track ended").map(|_| ());
+			assert!(
+				matches!(&end, Err(Error::Stream(got)) if *got == code),
+				"{code:?}: {end:?}"
+			);
+		}
 	}
 }
 
@@ -11393,4 +11472,5 @@ mod finished_probes;
 mod judging_model;
 mod relay_model;
 mod repeats;
+mod retracted_answers;
 mod tail_model;

@@ -149,13 +149,15 @@ impl Default for Backoff {
 pub struct Handover {
 	/// What to do with the URI the GOAWAY names. Defaults to [`Redirect::SameHost`].
 	pub redirect: Redirect,
-	/// The longest the old session keeps serving after a GOAWAY. Defaults to 10 s.
+	/// The longest the old session keeps serving beside its replacement. Defaults to 10 s.
 	///
-	/// It closes sooner, once its replacement is up and holds its peer's initial
-	/// announcements, and it carries no subscription or fetch. A GOAWAY naming a shorter
-	/// deadline wins, since the peer force-closes at its own deadline regardless, but a longer
-	/// one does not extend it. Leaving a fallback has no peer deadline: the old session serves
-	/// until its replacement is established, and this counts from then.
+	/// Counts from when the replacement is established, and starts over with the next one if it
+	/// closes. A deadline the peer's GOAWAY names ends it sooner. Until a replacement is
+	/// established the old session serves on, unless its peer closes it or the redials give up
+	/// (see [`Backoff::timeout`]).
+	///
+	/// The old session closes sooner, once its replacement is up and holds its peer's initial
+	/// announcements, and it carries no subscription or fetch.
 	pub handover: Duration,
 }
 
@@ -165,13 +167,6 @@ impl Default for Handover {
 			redirect: Redirect::default(),
 			handover: Duration::from_secs(10),
 		}
-	}
-}
-
-impl Handover {
-	/// The handover window for a GOAWAY naming `deadline`: whichever is sooner.
-	fn handover(&self, deadline: Option<Duration>) -> Duration {
-		deadline.map_or(self.handover, |deadline| deadline.min(self.handover))
 	}
 }
 
@@ -232,6 +227,19 @@ impl Default for Config {
 			pinned: false,
 		}
 	}
+}
+
+/// Whether [`Reconnect::set_targets`] moves a live session whose target is still listed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "test-support", derive(Hash))]
+pub enum TargetSwitch {
+	/// Keep the session. The next redial walks the new list.
+	#[default]
+	Keep,
+	/// Hand over when an update lists a target ahead of the session's own that was not ahead of
+	/// it before, such as a restored primary.
+	Failback,
 }
 
 /// One of a peer's addresses, as the caller dials it.
@@ -312,7 +320,7 @@ pub enum Failure {
 	Taken,
 }
 
-/// Invalid input to [`Reconnect::new`] or [`Reconnect::direct`].
+/// Invalid input to [`Reconnect::new`], [`Reconnect::direct`], or [`Reconnect::set_targets`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -395,7 +403,8 @@ pub enum Action<A, E> {
 	/// Carries the live session, even when a GOAWAY will move it on the next poll.
 	Established(Box<Session>),
 	/// Drop the dial or probe in flight: it ran out its deadline, which already counted as
-	/// its failure, or the predecessor's peer redirected while it headed for that peer.
+	/// its failure, the predecessor's peer redirected while it headed for that peer, or
+	/// [`Reconnect::set_targets`] replaced what it was for.
 	Abandon,
 	/// The [`predecessor`](Reconnect::predecessor) serves while a replacement is dialed: the
 	/// live session got a GOAWAY or left a fallback and now drains as it, or the replacement
@@ -484,16 +493,18 @@ struct Core<A, E, S, P, D, C> {
 	io: C,
 	retry_from_startup: bool,
 	config: Config,
+	/// The addresses the next walk dials: the `configured` ones, or the one a peer redirected to.
 	targets: Vec<A>,
-	// The addresses the caller configured, which a failed walk to a redirect returns to.
-	// None until a GOAWAY redirect replaces `targets`.
-	configured: Option<Vec<A>>,
+	/// The caller's current addresses, which a failed walk to a redirect returns to.
+	configured: Vec<A>,
+	/// While `targets` is a peer's redirect, the configured address that led to that peer.
+	redirect_origin: Option<A>,
 	/// Why the last attempt or session ended since one was last established, which the next
 	/// [`Dial`] reports.
 	failure: Option<E>,
 	retry: Retry<E>,
 	redirects: Redirects,
-	phase: Phase<S, P, D>,
+	phase: Phase<A, S, P, D>,
 	/// The latest failure of the walk under way that a retry may repair, with [`Verdict::Busy`]
 	/// once any address was busy, else [`Verdict::Retry`].
 	walk: Option<(E, Verdict)>,
@@ -505,12 +516,19 @@ struct Core<A, E, S, P, D, C> {
 	/// later takes the latest tokens anyway, so it clears this.
 	requested: bool,
 	/// An old session kept serving after a handover so its in-flight groups finish.
-	predecessor: Option<Predecessor<S>>,
+	predecessor: Option<Predecessor<A, S>>,
 	queue: VecDeque<Change<E>>,
+	/// Whether an update moves a live session back to an earlier target.
+	target_switch: TargetSwitch,
+	/// An update dropped the dial or probe in flight, which the caller has yet to hear.
+	abandon: bool,
+	/// An update replaced the targets since the last walk began, so the next one starts at the
+	/// first with a fresh retry window.
+	renewed: bool,
 }
 
 #[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
-enum Phase<S, P, D> {
+enum Phase<A, S, P, D> {
 	/// Walk the targets, unless the tokens ended.
 	Start,
 	/// Ask the caller to dial the target at `index`.
@@ -524,7 +542,7 @@ enum Phase<S, P, D> {
 		pending: P,
 	},
 	Dialing(Dialing),
-	Live(Box<Live<S, P, D>>),
+	Live(Box<Live<A, S, P, D>>),
 	Backoff {
 		until: Instant,
 		/// After a restart's wait, the retry window counts from its end.
@@ -541,13 +559,52 @@ struct Dialing {
 }
 
 #[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
-struct Live<S, P, D> {
+struct Live<A, S, P, D> {
 	session: S,
 	since: Instant,
-	index: usize,
+	/// Where `target` is in the policy's targets. `None` once an update left it out, even one
+	/// listing its `origin`.
+	index: Option<usize>,
+	/// The address dialed.
+	target: A,
+	/// The configured address that led here, which a peer may have redirected to `target`.
+	origin: A,
+	/// An update gave this session up, by listing neither address or by [`TargetSwitch::Failback`].
+	/// It serves until a successor can be dialed, and its peer's redirects no longer count.
+	superseded: bool,
+	/// While superseded, the configured addresses ahead of `origin` that are no reason to leave,
+	/// as they were ahead before. Otherwise that is every one ahead of it.
+	skipped: Option<Vec<A>>,
 	stage: Stage,
 	/// Set while the session runs on a fallback transport.
 	probe: Option<Probe<P, D>>,
+}
+
+impl<A: Clone + PartialEq, S, P, D> Live<A, S, P, D> {
+	/// Judge this session by the caller's `configured` targets, which replaced `old`.
+	fn update(&mut self, old: &[A], configured: &[A], switch: TargetSwitch) {
+		let mut skipped = self.skipped.take().unwrap_or_else(|| {
+			let ahead = old.iter().take_while(|target| **target != self.origin);
+			ahead.cloned().collect()
+		});
+		self.index = configured.iter().position(|target| *target == self.target);
+		if self.index.is_some() && self.origin != self.target {
+			// The list names the redirected address itself. Neither the one that sent us here nor
+			// any the old list already put ahead of it is newly preferred.
+			skipped.push(std::mem::replace(&mut self.origin, self.target.clone()));
+			if let Some(at) = old.iter().position(|target| *target == self.target) {
+				skipped.extend_from_slice(&old[..at]);
+			}
+		}
+		let listed = configured.iter().position(|target| *target == self.origin);
+		// One that left the list and returned is newly preferred, whether or not this session's
+		// own address stayed.
+		let ahead = &configured[..listed.unwrap_or(configured.len())];
+		skipped.retain(|target| ahead.contains(target));
+		let failback = switch == TargetSwitch::Failback && ahead.iter().any(|target| !skipped.contains(target));
+		self.superseded = listed.is_none() || failback;
+		self.skipped = self.superseded.then_some(skipped);
+	}
 }
 
 #[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
@@ -682,6 +739,32 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		}
 		self
 	}
+
+	/// Replace the configured targets, keeping the policy, its credentials, and its live session.
+	///
+	/// A live session stays while the list still names its target, or the one whose peer
+	/// redirected it there. Otherwise, or when [`TargetSwitch::Failback`] prefers another, it
+	/// serves until a successor from the new list is established, as in any handover. Its own
+	/// peer's redirects no longer count then.
+	///
+	/// With no live session, the new list is walked at once: a dial in flight is dropped with
+	/// [`Action::Abandon`], and a backoff ends. That walk gets a fresh [`Backoff::timeout`].
+	///
+	/// The list replaces a peer's redirect being followed too, but setting the list already
+	/// configured does nothing. Fails on an empty list, changing nothing.
+	pub fn set_targets(&mut self, targets: Vec<A>) -> Result<(), ConfigError>
+	where
+		A: PartialEq,
+	{
+		self.core.set_targets(targets)
+	}
+
+	/// Choose whether [`set_targets`](Self::set_targets) moves a live session back to a newly
+	/// preferred target. Defaults to [`TargetSwitch::Keep`].
+	pub fn with_target_switch(mut self, switch: TargetSwitch) -> Self {
+		self.core.target_switch = switch;
+		self
+	}
 }
 
 impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reconnect<A, E> {
@@ -743,15 +826,15 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 
 	/// The session draining after a handover, and the deadline its handover ends by.
 	///
-	/// A peer's GOAWAY fixes the deadline. After leaving a fallback the handover runs only while
-	/// an established replacement serves, so from [`Action::Migrating`] until the next
-	/// [`Action::Established`] the deadline bounds nothing and may be past.
+	/// The handover runs only while an established replacement serves, so from
+	/// [`Action::Migrating`] until the next [`Action::Established`] the deadline bounds nothing and
+	/// may be past.
 	// TODO(0.23): return no deadline then.
 	pub fn predecessor(&self) -> Option<(&Session, Instant)> {
 		self.core
 			.predecessor
 			.as_ref()
-			.map(|predecessor| (&predecessor.session.session, predecessor.cap.at()))
+			.map(|predecessor| (&predecessor.session.session, predecessor.cap.at))
 	}
 
 	/// Advance to `now`, returning what the caller must do next.
@@ -880,8 +963,9 @@ where
 		Ok(Self {
 			retry: Retry::new(Pacing::new(&config.backoff).initial, now),
 			config,
+			configured: targets.clone(),
 			targets,
-			configured: None,
+			redirect_origin: None,
 			io,
 			failure: None,
 			redirects: Redirects::default(),
@@ -892,12 +976,77 @@ where
 			requested: false,
 			predecessor: None,
 			queue: VecDeque::new(),
+			target_switch: TargetSwitch::Keep,
+			abandon: false,
+			renewed: false,
 		})
+	}
+
+	/// Replace the configured targets; see [`Reconnect::set_targets`].
+	fn set_targets(&mut self, targets: Vec<A>) -> Result<(), ConfigError>
+	where
+		A: PartialEq,
+	{
+		if targets.is_empty() {
+			return Err(ConfigError::Empty);
+		}
+		if self.configured == targets {
+			return Ok(());
+		}
+		let old = std::mem::replace(&mut self.configured, targets);
+		self.targets.clone_from(&self.configured);
+		self.redirect_origin = None;
+		self.redirects.reset();
+		self.walk = None;
+		self.renewed = true;
+
+		match &mut self.phase {
+			Phase::Live(live) => {
+				live.update(&old, &self.configured, self.target_switch);
+				if live.superseded && !live.stage.established() {
+					// It serves nothing yet, so there is nothing to hand over.
+					self.io.timeout(&live.session);
+					self.phase = Phase::Start;
+				} else if live.superseded
+					&& !self.config.once
+					&& let Some(probe) = &mut live.probe
+					&& matches!(probe.state, Probing::Dialing { .. })
+				{
+					// Due at once, in case another update takes the session back.
+					probe.state = Probing::Due(Instant::ZERO);
+					self.abandon = true;
+				}
+			}
+			Phase::Dialing(_) => {
+				self.phase = Phase::Start;
+				self.abandon = true;
+			}
+			// Nothing is in flight for the caller, so there is nothing to abandon.
+			Phase::Next { .. } | Phase::Signing { .. } | Phase::Backoff { .. } => self.phase = Phase::Start,
+			Phase::Start | Phase::Done => {}
+		}
+
+		// A predecessor's late redirect stands in for the next walk, so it counts only while the
+		// caller lists that peer and this update did not start a walk of its own.
+		let kept = matches!(&self.phase, Phase::Live(live) if !live.superseded);
+		if let Some(predecessor) = self.predecessor.as_mut() {
+			if self.configured.contains(&predecessor.target) {
+				predecessor.origin = predecessor.target.clone();
+			}
+			if !kept || !self.configured.contains(&predecessor.origin) {
+				predecessor.redirect = None;
+			}
+		}
+		Ok(())
 	}
 
 	/// Advance to `now`, returning what the caller must do next.
 	fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Step<A, E, C::Handle> {
 		loop {
+			if self.abandon {
+				self.abandon = false;
+				return Step::Abandon;
+			}
 			if let Some(action) = self.queue.pop_front() {
 				return Step::Publish(action);
 			}
@@ -941,7 +1090,10 @@ where
 			let handover = self.predecessor.as_ref().and_then(|predecessor| predecessor.cap.due());
 
 			match &mut self.phase {
-				Phase::Start => self.start(),
+				Phase::Start => {
+					self.renew(now);
+					self.start()
+				}
 				Phase::Next { index } => {
 					let index = *index;
 					match self.dial(now, index) {
@@ -1032,10 +1184,10 @@ where
 					}
 					// A handover asked for while this session's dial or a predecessor was still under
 					// way, now that neither is. A session waiting out a restart keeps it for the
-					// redial its peer's close brings.
-					if self.requested
+					// redial its peer's close brings, but one an update superseded leaves regardless.
+					let superseded = live.superseded && !self.config.once;
+					if (superseded || self.requested && !matches!(live.stage, Stage::Handoff))
 						&& live.stage.established()
-						&& !matches!(live.stage, Stage::Handoff)
 						&& self.predecessor.is_none()
 					{
 						self.hand_over(now);
@@ -1053,10 +1205,14 @@ where
 						&& now >= *at
 					{
 						let err = self.io.expired(failure.clone());
-						let index = live.index;
+						let index = live.index.filter(|_| !self.renewed);
 						self.io.timeout(&live.session);
 						self.phase = Phase::Start;
-						self.attempt_failed(now, index, err, Verdict::Retry);
+						match index {
+							Some(index) => self.attempt_failed(now, index, err, Verdict::Retry),
+							// The walk that led here was replaced, so the new one starts.
+							None => self.failure = Some(err),
+						}
 						continue;
 					}
 					let deadline = deadline.map(|(at, _)| *at);
@@ -1118,11 +1274,17 @@ where
 			unreachable!("checked above");
 		};
 		self.walk = None;
+		let target = self.targets[dialing.index].clone();
+		let origin = self.redirect_origin.clone().unwrap_or_else(|| target.clone());
 		self.phase = Phase::Live(Box::new(Live {
 			stage: Stage::Pending(dialing.deadline),
 			session,
 			since: now,
-			index: dialing.index,
+			index: Some(dialing.index),
+			target,
+			origin,
+			superseded: false,
+			skipped: None,
 			probe: None,
 		}));
 	}
@@ -1160,8 +1322,17 @@ where
 			return false;
 		}
 		let presented = presented.take();
-		tracing::info!(peer = %ShownPeer(self.io.url(&self.targets[live.index])), "preferred transport reachable; leaving the fallback");
-		let (index, _) = self.leave(now);
+		tracing::info!(peer = %ShownPeer(self.io.url(&live.target)), "preferred transport reachable; leaving the fallback");
+		let (index, target, origin) = (live.index, live.target.clone(), live.origin.clone());
+		self.leave(now);
+		self.renew(now);
+		// The caller lists only the address whose peer sent us to this one, so dial this one as
+		// that redirect.
+		let index = index.unwrap_or_else(|| {
+			self.targets = vec![target];
+			self.redirect_origin = Some(origin);
+			0
+		});
 		// Only now, once the fallback stops taking new work: a probe that never gets through
 		// leaves the serving session's tokens and their grants alone.
 		self.io.commit(presented.as_ref());
@@ -1196,8 +1367,7 @@ where
 	fn hand_over(&mut self, now: Instant) {
 		self.requested = false;
 		tracing::info!("handing the session over");
-		let (_, healthy) = self.leave(now);
-		if !healthy {
+		if !self.leave(now) {
 			// Paced like a restart: the delay escalates while sessions stay young, and the retry
 			// window counts only from the redial, since nothing failed.
 			self.back_off(now, None, true, "handing over a young session after backoff");
@@ -1206,9 +1376,9 @@ where
 
 	/// The established live session leaves for a successor the caller dials, from
 	/// [`Phase::Start`] unless it sets another phase: it sends its own GOAWAY and drains as the
-	/// predecessor, which serves until the successor is established. Returns the live session's
-	/// target and whether it served past the healthy bar.
-	fn leave(&mut self, now: Instant) -> (usize, bool) {
+	/// predecessor, which serves until the successor is established. Returns whether the live
+	/// session served past the healthy bar.
+	fn leave(&mut self, now: Instant) -> bool {
 		let Phase::Live(old) = std::mem::replace(&mut self.phase, Phase::Start) else {
 			unreachable!("only a live session leaves");
 		};
@@ -1226,26 +1396,33 @@ where
 		// Its peer may still redirect us while it drains, which `follow` acts on. A fixed
 		// target never moves, so it needs no watch.
 		let redirect = self.io.urls().and_then(|urls| {
-			let target = &self.targets[old.index];
-			(!matches!(old.stage, Stage::Handoff) && !(urls.fixed)(target)).then(|| (urls.url)(target).clone())
+			let target = &old.target;
+			(!old.superseded && !matches!(old.stage, Stage::Handoff) && !(urls.fixed)(target))
+				.then(|| (urls.url)(target).clone())
 		});
 		self.predecessor = Some(Predecessor {
-			cap: Cap::Ours {
-				at: now.saturating_add(self.config.goaway.handover),
-				running: false,
-			},
+			cap: Cap::new(now.saturating_add(self.config.goaway.handover), None),
 			session: old.session,
 			closing: false,
 			redirect,
+			target: old.target,
+			origin: old.origin,
 		});
 		self.queue.push_back(Change::Migrating);
-		(old.index, healthy)
+		healthy
 	}
 
 	/// Report that the dial asked for failed with `err`, judged as `verdict`.
 	fn failed(&mut self, now: Instant, err: E, verdict: Verdict) {
 		if matches!(self.phase, Phase::Dialing(_)) {
 			self.fail(now, err, verdict);
+		}
+	}
+
+	/// Give the walk about to start a fresh retry window if an update replaced its targets.
+	fn renew(&mut self, now: Instant) {
+		if std::mem::take(&mut self.renewed) {
+			self.retry = Retry::new(Pacing::new(&self.config.backoff).initial, now);
 		}
 	}
 
@@ -1267,14 +1444,14 @@ where
 		let Phase::Live(live) = &self.phase else {
 			unreachable!("only a live session probes");
 		};
-		let index = live.index;
+		let target = live.target.clone();
 		let deadline = self.config.timeout.map(|timeout| now.saturating_add(timeout));
 		// The serving session is fine, so the probe reports no failure.
-		if let Some(pending) = self.io.request(self.io.url(&self.targets[index])?, None) {
+		if let Some(pending) = self.io.request(self.io.url(&target)?, None) {
 			self.set_probe(Probing::Signing { deadline, pending });
 			return None;
 		}
-		let (attempt, presented) = self.io.attempt(self.targets[index].clone(), None);
+		let (attempt, presented) = self.io.attempt(target, None);
 		Some(self.probing(attempt, presented, deadline))
 	}
 
@@ -1284,7 +1461,6 @@ where
 		let Phase::Live(live) = &self.phase else {
 			unreachable!("only a live session probes");
 		};
-		let index = live.index;
 		let Some(Probe {
 			state: Probing::Signing { deadline, pending },
 			..
@@ -1296,7 +1472,7 @@ where
 		let answer = std::task::ready!(self.io.answer(pending, waiter));
 		match answer {
 			Ok(tokens) => {
-				let (attempt, presented) = self.io.attempt(self.targets[index].clone(), Some(tokens));
+				let (attempt, presented) = self.io.attempt(live.target.clone(), Some(tokens));
 				Poll::Ready(Some(self.probing(attempt, presented, deadline)))
 			}
 			Err(err) => {
@@ -1451,9 +1627,8 @@ where
 		self.retry.last = Some(err);
 		// A redirect target that no longer answers is dropped: the next walk dials the
 		// configured addresses, which may still answer.
-		if let Some(configured) = self.configured.take() {
-			self.targets = configured;
-		}
+		self.targets.clone_from(&self.configured);
+		self.redirect_origin = None;
 		// No URL here: with several targets there isn't one to name, and each attempt
 		// already logged the address it tried.
 		self.back_off(now, self.config.backoff.timeout, false, "reconnecting after backoff");
@@ -1484,8 +1659,8 @@ where
 		tracing::info!(peer = %Shown(&target), "draining predecessor's peer redirected; following");
 		// No loop scoring here: only a session we left leads here, and the probe's backoff or the
 		// handover's pacing paces those. The session this dial lands on is scored when it ends.
-		let redirected = std::mem::replace(&mut self.targets, vec![(self.io.urls()?.assign)(target)]);
-		self.configured.get_or_insert(redirected);
+		self.targets = vec![(self.io.urls()?.assign)(target)];
+		self.redirect_origin = Some(predecessor.origin.clone());
 		// A walk of the replaced targets gives way to one of the new target.
 		if matches!(
 			self.phase,
@@ -1514,13 +1689,15 @@ where
 			unreachable!("only a live session ends");
 		};
 		let tenure = now.saturating_duration_since(live.since);
-		let url = self.io.url(&self.targets[live.index]).cloned();
+		let target = live.target.clone();
+		let url = self.io.url(&target).cloned();
 		let pacing = Pacing::new(&self.config.backoff);
 		// The connected target owns the policy, including when connecting once. A refused
 		// redirect is terminal: the peer is leaving and named somewhere we won't go, so
-		// redialing the old address or a fallback would ignore it.
+		// redialing the old address or a fallback would ignore it. Once an update gave the
+		// session up, the caller's targets say where to go instead.
 		let assigned = match (&ended, &url) {
-			(Ended::Goaway(msg), Some(url)) => {
+			(Ended::Goaway(msg), Some(url)) if !live.superseded => {
 				match self.config.goaway.redirect.target(msg.uri(), url, self.config.pinned) {
 					Ok(assigned) => assigned,
 					Err(failure) => return self.done(Err(failure.into())),
@@ -1528,12 +1705,7 @@ where
 			}
 			_ => None,
 		};
-		if assigned.is_some()
-			&& self
-				.io
-				.urls()
-				.is_some_and(|urls| (urls.fixed)(&self.targets[live.index]))
-		{
+		if assigned.is_some() && self.io.urls().is_some_and(|urls| (urls.fixed)(&target)) {
 			return self.done(Err(Failure::Fixed.into()));
 		}
 
@@ -1577,8 +1749,8 @@ where
 		// to this session.
 		let url = match (assigned, self.io.urls()) {
 			(Some(target), Some(urls)) => {
-				let redirected = std::mem::replace(&mut self.targets, vec![(urls.assign)(target.clone())]);
-				self.configured.get_or_insert(redirected);
+				self.targets = vec![(urls.assign)(target.clone())];
+				self.redirect_origin = Some(live.origin.clone());
 				Some(target)
 			}
 			_ => url,
@@ -1593,11 +1765,16 @@ where
 			self.io.retire(&old.session);
 		}
 		self.predecessor = Some(Predecessor {
-			cap: Cap::Peer(now.saturating_add(self.config.goaway.handover(msg.timeout()))),
+			cap: Cap::new(
+				now.saturating_add(self.config.goaway.handover),
+				msg.timeout().map(|timeout| now.saturating_add(timeout)),
+			),
 			session: live.session,
 			closing: false,
 			// Its GOAWAY was just acted on.
 			redirect: None,
+			target,
+			origin: live.origin,
 		});
 		self.queue.push_back(Change::Migrating);
 
@@ -1968,61 +2145,65 @@ impl<E> Retry<E> {
 }
 
 /// When a predecessor's handover ends.
+///
+/// It runs only while a successor serves. Until one does, only the predecessor's peer ends it, by
+/// closing it: an in-place upgrade or a slow dial must not leave nothing serving.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Cap {
-	/// The peer's GOAWAY fixed it: that session ends whatever replaces it.
-	Peer(Instant),
-	/// This side left a session its peer would keep, so it runs only while a successor serves.
-	/// Stopped, `at` is the soonest it could end.
-	Ours { at: Instant, running: bool },
+struct Cap {
+	/// When the handover ends. While it is stopped, the soonest it could.
+	at: Instant,
+	/// The deadline the peer's GOAWAY named, which a running handover never outlasts. None for one
+	/// that named none, as every GOAWAY over moq-lite, or for a session this side left.
+	peer: Option<Instant>,
+	running: bool,
 }
 
 impl Cap {
-	fn at(&self) -> Instant {
-		match self {
-			Self::Peer(at) | Self::Ours { at, .. } => *at,
+	/// One not running yet, which `at` is the soonest end of.
+	fn new(at: Instant, peer: Option<Instant>) -> Self {
+		let at = earliest(Some(at), peer).unwrap_or(at);
+		Self {
+			at,
+			peer,
+			running: false,
 		}
 	}
 
-	/// The instant to end the handover at, once one is set.
+	/// The instant to end the handover at, while it runs.
 	fn due(&self) -> Option<Instant> {
-		match self {
-			Self::Peer(at) | Self::Ours { at, running: true } => Some(*at),
-			Self::Ours { running: false, .. } => None,
-		}
+		self.running.then_some(self.at)
 	}
 
 	/// The successor was established at `now`.
 	fn start(&mut self, now: Instant, handover: Duration) {
-		match self {
-			Self::Peer(_) => kio::sim_sometimes!("a session told GOAWAY serves until its replacement does"),
-			Self::Ours { at, running } => {
-				*at = now.saturating_add(handover);
-				*running = true;
-			}
-		}
+		kio::sim_sometimes!("a drained session serves until its replacement does");
+		*self = Self {
+			running: true,
+			..Self::new(now.saturating_add(handover), self.peer)
+		};
 	}
 
 	/// The successor closed, so the predecessor serves on until another is established.
 	fn stop(&mut self) {
-		if let Self::Ours { running, .. } = self {
-			*running = false;
-		}
+		self.running = false;
 	}
 }
 
 /// An old session kept serving after a handover so its in-flight groups finish.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Predecessor<S> {
+struct Predecessor<A, S> {
 	session: S,
 	cap: Cap,
 	/// Whether [`Self::poll_idle`] started the graceful close.
 	closing: bool,
 	/// Watches for a redirect from the peer, set when we left this session.
 	redirect: Option<Url>,
+	/// The address dialed, and the configured one that led there, as for [`Live`].
+	target: A,
+	origin: A,
 }
 
-impl<S> Predecessor<S> {
+impl<A, S> Predecessor<A, S> {
 	/// Close the old session gracefully once it carries no subscription or fetch.
 	///
 	/// Only while a replacement serves and has synced: until then everything new still lands

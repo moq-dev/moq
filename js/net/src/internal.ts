@@ -1190,12 +1190,13 @@ export interface StagedTrack {
  * budget picked that start. On a wire whose fills and timestamps cannot judge an older group
  * against that budget (`fillsFromStart`, lite-06), readers fill nothing below the start, and a
  * widened budget reaches lower groups through the feed's re-offer. Anywhere else, a reader fills
- * below the start only the groups its ranges name.
+ * below the start only the groups its ranges name. Once the feed's end is known it re-offers nothing,
+ * so a reader asking for unlimited history fills below the start on any wire.
  */
 export interface FillStarts {
 	/** The wire's start is resolved from the subscriber's budget: lite SUBSCRIBE_START from lite-06. */
 	resolvesStart?: boolean;
-	/** Readers ask no fills below the start at all. */
+	/** Readers ask no fills below the start while the feed runs, and only unlimited ones after. */
 	fillsFromStart?: boolean;
 }
 
@@ -1575,6 +1576,30 @@ interface Hooks {
 	 * Mirrors the Rust `track::Producer::time_starts`; assigned by `track.ts`.
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
+	/**
+	 * The revision of the groups given up, which {@link skippedSince} compares from. Mirrors the Rust
+	 * `Producer::drops_revision`.
+	 */
+	dropsRevision: (producer: Producer) => number;
+	/**
+	 * Whether the publisher may have skipped `group` since drops `revision`: an answer from a range asked then may
+	 * name it as it was before, while a group below contains the time. One from a range asked later
+	 * rightly names it: where the group below ends. Mirrors the Rust `Producer::skipped_since`.
+	 */
+	skippedSince: (producer: Producer, group: bigint, revision: number) => boolean;
+	/**
+	 * Watch exactly `groups`, those the session's answers name, so {@link skippedSince} is exact for each
+	 * from here on: a skip the copy has no room to remember is still heard, and no other passes for it.
+	 * Mirrors the Rust `Producer::watch_skips`.
+	 */
+	watchSkips: (producer: Producer, groups: Iterable<bigint>) => void;
+	/** Bump {@link retractions}. Mirrors the Rust `Producer::ask_again`. */
+	askAgain: (producer: Producer) => void;
+	/**
+	 * Bumped as an answer {@link timeStarts} reported is withdrawn, as the publisher skipped the group it
+	 * names: one that still stands is reported again, and any other time asked afresh.
+	 */
+	retractions: (producer: Producer) => Getter<number>;
 	/**
 	 * Record the oldest group the upstream publisher said it holds, as it answered a live range of a
 	 * lite-07 copy reaching back past every group: where a reader's live join starts. Undefined while
@@ -2086,6 +2111,11 @@ interface Hooks {
 	 * readers saw as a clean end. Mirrors the Rust crate-private `track::Consumer::aborted`.
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
+	/**
+	 * Whether a subscriber's copy closed with an error, even past an end that already settled its public
+	 * `closed` cleanly; see {@link cutTrack}. Assigned by `track.ts`.
+	 */
+	cutOff: (subscriber: Subscriber) => boolean;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
 	givenUp: (subscriber: Subscriber, key: bigint, lost?: boolean) => { error?: Error; changed: Getter<unknown>[] };
 	/**

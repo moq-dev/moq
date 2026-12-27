@@ -128,7 +128,11 @@ fn offer(hops: &[u64]) -> Route {
 
 impl Victim {
 	fn new(setup: wire::Setup, edit: impl FnOnce(Config) -> Config) -> Self {
-		let (peer, session) = memory::pair(Default::default());
+		Self::new_with_transport(setup, edit, Default::default())
+	}
+
+	fn new_with_transport(setup: wire::Setup, edit: impl FnOnce(Config) -> Config, transport: memory::Config) -> Self {
+		let (peer, session) = memory::pair(transport);
 		once(&peer, wire::stream::SETUP, &setup);
 		Self::over(peer, session, edit)
 	}
@@ -404,6 +408,73 @@ fn control_streams_out_of_line_close_the_link() {
 		act(&mut victim);
 		victim.violated();
 	}
+}
+
+#[test]
+fn trailing_bytes_after_goaway_close_the_link() {
+	let mut victim = Victim::new(wire::Setup::default(), |config| config);
+	victim.auth_all();
+	victim.poll().unwrap();
+	let mut stream = open(&victim.peer, wire::stream::GOAWAY);
+	send(
+		&mut stream,
+		&wire::Goaway {
+			uri: String::new(),
+			timeout: None,
+		},
+	);
+	write(&mut stream, &[0]);
+	stream.finish().unwrap();
+	assert!(victim.violated().contains("trailing bytes after GOAWAY"));
+}
+
+#[test]
+fn only_fin_can_end_a_decoded_goaway() {
+	for reset in [false, true] {
+		let mut victim = Victim::new(wire::Setup::default(), |config| config);
+		victim.auth_all();
+		let mut stream = open(&victim.peer, wire::stream::GOAWAY);
+		send(
+			&mut stream,
+			&wire::Goaway {
+				uri: String::new(),
+				timeout: None,
+			},
+		);
+		victim.poll().unwrap();
+		assert!(matches!(victim.link.draining().poll(&noop()), Poll::Ready(Ok(_))));
+		if reset {
+			stream.reset(0);
+		} else {
+			// The first byte of a longer varint is already a violation, even without FIN.
+			write(&mut stream, &[0x80]);
+		}
+		victim.violated();
+	}
+}
+
+#[test]
+fn a_finished_goaway_releases_its_stream_credit() {
+	let mut victim = Victim::new_with_transport(
+		wire::Setup::default(),
+		|config| config,
+		memory::Config {
+			max_concurrent_uni_streams: Some(1),
+			..Default::default()
+		},
+	);
+	victim.auth_all();
+	victim.poll().unwrap();
+	once(
+		&victim.peer,
+		wire::stream::GOAWAY,
+		&wire::Goaway {
+			uri: String::new(),
+			timeout: None,
+		},
+	);
+	victim.poll().unwrap();
+	assert!(victim.peer.poll_open_uni(&noop(), Default::default()).is_ready());
 }
 
 /// A Route Stream for a service nobody here knows, or runs, is refused alone.

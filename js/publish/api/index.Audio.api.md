@@ -59,6 +59,7 @@ export namespace Audio {
 		readonly muted: Signal<boolean>;
 		readonly name: string;
 		readonly out: Readonlys<Audio.EncoderOutput>;
+		retry(): void;
 		readonly volume: Signal<number>;
 	}
 	export type EncoderInput = {

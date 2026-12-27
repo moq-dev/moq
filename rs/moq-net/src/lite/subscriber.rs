@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
 	Error, Path, Timescale, Timestamp, bandwidth,
-	coding::{Decode as _, Encode as _, Reader, Recv, Stream},
+	coding::{Decode as _, Encode as _, Reader, Recv, Stream, Writer},
 	lite,
 	track::{Position, Subscription},
 	util::SendCell,

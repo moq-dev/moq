@@ -218,7 +218,7 @@
 	color: #000;
 }
 
-/* Publish-only status pills; the base card styles come from @moq/ui. */
+/* Publish-only status pills; the base card styles come from @moq/browser/ui. */
 .stat-status--active {
 	color: var(--color-green-500);
 	background: var(--color-green-900);

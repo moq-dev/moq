@@ -92,10 +92,56 @@ pub(super) fn wire_span(mut subscription: Subscription) -> Subscription {
 	span
 }
 
+/// A Subscribe Stream, whose send half ends first when a subscriber wants nothing more.
+pub(super) struct SubscribeStream {
+	/// `None` once our FIN went out: no update follows it.
+	pub(super) writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
+	pub(super) reader: Reader<crate::transport::boxed::RecvStream, Version>,
+}
+
+impl From<Stream<Transport, Version>> for SubscribeStream {
+	fn from(stream: Stream<Transport, Version>) -> Self {
+		Self {
+			writer: Some(stream.writer),
+			reader: stream.reader,
+		}
+	}
+}
+
+impl SubscribeStream {
+	/// Poll until every buffered update hit the stream, at once when none can follow our FIN.
+	pub(super) fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		match &mut self.writer {
+			Some(writer) => writer.poll_flush(waiter),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Whether an update may still be buffered: none waits, and our FIN has not gone out.
+	pub(super) fn is_ready(&self) -> bool {
+		self.writer.as_ref().is_some_and(Writer::is_flushed)
+	}
+
+	/// Queue our FIN, which arrives whether or not the stream is kept.
+	pub(super) fn finish(&mut self) -> Result<(), Error> {
+		match self.writer.take() {
+			Some(writer) => writer.closing().map(drop),
+			None => Ok(()),
+		}
+	}
+
+	/// Reset an unfinished send half with `err`.
+	pub(super) fn abort_writer(&mut self, err: &Error) {
+		if let Some(writer) = self.writer.take() {
+			writer.abort(err);
+		}
+	}
+}
+
 /// The at-most-one live upstream subscription: its control stream plus the params
 /// echoed in every SUBSCRIBE_UPDATE.
 pub(super) struct SubStream {
-	pub(super) stream: Stream<Transport, Version>,
+	pub(super) stream: SubscribeStream,
 	pub(super) answers: super::super::Answers,
 	pub(super) id: u64,
 	/// The `Subscriber Max Age` a wire before lite-07 carries, echoed in every
@@ -159,6 +205,13 @@ pub(super) struct SubStream {
 	/// The narrowest max age each live join range was asked under before the one it asks now, by
 	/// Range ID: an update never reopens a group the publisher dropped under it.
 	pub(super) join_budgets: std::collections::BTreeMap<u64, Duration>,
+	/// The [`track::Producer::drops_revision`] each live range was asked at, by Range ID: the
+	/// SUBSCRIBE's ranges, then each update's.
+	pub(super) asked: std::collections::BTreeMap<u64, u64>,
+	/// The Range IDs whose SUBSCRIBE_START named a group the publisher skipped since they were
+	/// asked, so it places no time (see [`Self::withdraw`]).
+	pub(super) withdrawn: std::collections::BTreeSet<u64>,
+	pub(super) doubts: Doubts,
 	/// What [`Self::declare`] last declared on the copy, so an unchanged one is not declared
 	/// again: each declaration restarts the grace of the gaps above it.
 	pub(super) declared: Option<(Option<u64>, bool)>,
@@ -184,6 +237,54 @@ pub(super) struct SubStream {
 pub(super) struct HeldRefresh {
 	pub(super) wanted: u64,
 	pub(super) before: u64,
+}
+
+/// The answers a copy withdrew, as the publisher skipped the group each names since its range was
+/// asked. The copy [watches](track::Producer::watch_skips) that group from the answer on, so the same
+/// answer from a range asked later stands until the group itself is skipped, whatever else is. That
+/// happens once, so a time is asked again at most twice for each group it is placed at: once in doubt,
+/// as a skip the copy had no room to remember may have named the group, and once for certain.
+#[derive(Default)]
+pub(super) struct Doubts {
+	/// The start last withdrawn by time, watched while the time is asked again.
+	times: std::collections::BTreeMap<u64, u64>,
+	/// The [`track::Producer::retractions`] last seen.
+	retractions: u64,
+}
+
+/// The group an answer names as the one containing `time`: none when it starts past it.
+fn containing(time: u64, start: Option<u64>) -> Option<u64> {
+	start.filter(|start| *start <= time)
+}
+
+impl Doubts {
+	/// Watch the groups `answers` name for their times, and those withdrawn: call it before each pass
+	/// over them, so a withdrawn one is watched before its time is asked again.
+	pub(super) fn watch(&self, serving: &track::Producer, answers: impl Iterator<Item = (u64, Option<u64>)>) {
+		let named = answers.filter_map(|(time, start)| containing(time, start));
+		serving.watch_skips(named.chain(self.times.values().copied()));
+	}
+
+	/// Whether the answer placing `time` at `start`, from a range asked at drops `asked`, names as
+	/// the group containing it one [skipped since](track::Producer::skipped_since).
+	pub(super) fn withdraw(&mut self, serving: &track::Producer, time: u64, start: Option<u64>, asked: u64) -> bool {
+		let Some(start) = containing(time, start).filter(|start| serving.skipped_since(*start, asked)) else {
+			return false;
+		};
+		self.times.insert(time, start);
+		true
+	}
+
+	/// Whether the copy withdrew a report since the last call, which the answers that stand repeat.
+	pub(super) fn retracted(&mut self, serving: &track::Producer) -> bool {
+		let retractions = serving.retractions();
+		std::mem::replace(&mut self.retractions, retractions) != retractions
+	}
+
+	/// Forget the times `keep` refuses.
+	pub(super) fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+		self.times.retain(|time, _| keep(*time));
+	}
 }
 
 impl SubStream {
@@ -224,7 +325,16 @@ impl SubStream {
 		Some((start, self.started.is_none()))
 	}
 
-	/// Tell the copy where the publisher started each live range: one asked from a group, or
+	/// The lowest start the publisher reported so far for a range feeding the copy with no end: the
+	/// feed serves every group from there on, wherever the ranges still unanswered start.
+	pub(super) fn fed_from(&self) -> Option<u64> {
+		(self.live.iter())
+			.filter(|(id, range)| range.end.is_none() && self.feeds(*id))
+			.filter_map(|(id, _)| *self.starts.get(&id)?)
+			.min()
+	}
+
+	/// Tell the copy where the publisher started each live range: one asked from a time, or
 	/// from the oldest group as time 0, which a reader's time start there resolves to when the
 	/// copy can't place it among its groups; and [`Self::oldest`]. Lite-07 only, where each
 	/// range's start is reported.
@@ -232,28 +342,12 @@ impl SubStream {
 		if !self.live.reports_starts() {
 			return;
 		}
+		let revision = serving.drops_revision();
+		let withdrawn = self.withdraw(serving);
 		let mut times = Vec::new();
-		for (id, range) in self.live.iter() {
-			let Some(&start) = self.starts.get(&id) else {
+		for (id, range) in self.live.iter().filter(|(id, _)| !self.withdrawn.contains(id)) {
+			let (Some(&start), Some(asked)) = (self.starts.get(&id), asked_from(range)) else {
 				continue;
-			};
-			let asked = match range.start {
-				Some(lite::Anchor::Time(time)) => time,
-				// A max age, now or under a retune since, may start it past groups the publisher
-				// still holds, as stale for this join alone, so its answer proves nothing of history.
-				// Its readers are placed already.
-				Some(lite::Anchor::Joined { at, max }) => {
-					let asked = self.join_budgets.get(&id).copied().unwrap_or(Duration::MAX);
-					if asked.min(crate::track::budget(max)) < Duration::MAX {
-						continue;
-					}
-					at.group
-				}
-				None => 0,
-				// It says which groups the publisher holds behind the live edge, not where a time is.
-				Some(lite::Anchor::Live { .. }) => continue,
-				// Position (Absolute) matches the exact group only, never proving time containment.
-				Some(lite::Anchor::Absolute(_)) => continue,
 			};
 			// Whether a range with no group to deliver says its publisher held none at or before
 			// its reach: only one whose end takes in the group containing its time, which a
@@ -272,6 +366,41 @@ impl SubStream {
 		}
 		serving.time_starts(times);
 		serving.report_oldest(self.oldest());
+		// A skip recorded meanwhile found none of these to withdraw.
+		if withdrawn || serving.drops_revision() != revision {
+			serving.ask_again();
+		}
+	}
+
+	/// Note `revision` as when the ranges just added were asked.
+	fn asked_at(&mut self, revision: u64) {
+		let live = &self.live;
+		self.asked.retain(|id, _| live.get(*id).is_some());
+		for (id, _) in live.iter() {
+			self.asked.entry(id).or_insert(revision);
+		}
+		let times: std::collections::BTreeSet<u64> = live.iter().filter_map(|(_, range)| asked_from(range)).collect();
+		self.doubts.retain(|time| times.contains(&time));
+	}
+
+	/// Withdraw each answer naming, as the group containing its time, one the publisher
+	/// [skipped](track::Producer::skipped_since) since the range was asked, whichever the copy
+	/// heard first, so no [report](Self::report_starts) repeats it. Returns whether any was.
+	pub(super) fn withdraw(&mut self, serving: &track::Producer) -> bool {
+		let answers = (self.live.iter()).filter_map(|(id, range)| Some((asked_from(range)?, *self.starts.get(&id)?)));
+		self.doubts.watch(serving, answers);
+		let before = self.withdrawn.len();
+		for (id, range) in self.live.iter() {
+			let asked = self.asked.get(&id).copied().unwrap_or(0);
+			if let Some(time) = asked_from(range)
+				&& let Some(&start) = self.starts.get(&id)
+				&& !self.withdrawn.contains(&id)
+				&& self.doubts.withdraw(serving, time, start, asked)
+			{
+				self.withdrawn.insert(id);
+			}
+		}
+		self.withdrawn.len() != before
 	}
 
 	/// The oldest group the publisher said it holds, answering the live ranges that reach back
@@ -566,8 +695,8 @@ impl SubStream {
 	/// probe asking for what a demand range does still takes a range of its own, so each Range
 	/// ID stays the demand's, a probe, or a fill's. A live join asked under another max age
 	/// alone is retuned in place, keeping its answer, unless it asked only the latest group and
-	/// now reaches further back. Returns the edit, and whether it changed the demand's or the
-	/// fills' ranges.
+	/// now reaches further back. A [withdrawn](Self::withdraw) probe is asked afresh. Returns the
+	/// edit, and whether it changed the demand's or the fills' ranges.
 	pub(super) fn edit(
 		&mut self,
 		ranges: &[lite::Range],
@@ -588,16 +717,16 @@ impl SubStream {
 		let keyed: Vec<_> = (ranges.iter().enumerate())
 			.map(|(index, range)| (kind(index), *range))
 			.collect();
-		let (fill_ids, probe_ids) = (&self.fill_ids, &self.probe_ids);
+		let (fill_ids, probe_ids, withdrawn) = (&self.fill_ids, &self.probe_ids, &self.withdrawn);
 		let kind_of = |id: u64| match (fill_ids.contains(&id), probe_ids.contains(&id)) {
 			(true, _) => Kind::Fill,
+			(_, true) if withdrawn.contains(&id) => Kind::Withdrawn,
 			(_, true) => Kind::Probe,
 			_ => Kind::Demand,
 		};
-		// Before a retune moves it: the publisher may answer, or drop a group, under the max age
-		// asked until then.
+		// Before a retune moves it: the publisher may drop a group under the max age asked until then.
 		for (id, range) in self.live.iter() {
-			if let Some(lite::Anchor::Live { max, .. } | lite::Anchor::Joined { max, .. }) = range.start {
+			if let Some(lite::Anchor::Live { max, .. }) = range.start {
 				let asked = self.join_budgets.entry(id).or_insert(Duration::MAX);
 				*asked = (*asked).min(crate::track::budget(max));
 			}
@@ -607,6 +736,7 @@ impl SubStream {
 		let last = self.starts.last_key_value().map(|(&id, _)| id);
 		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
+		self.withdrawn.retain(|id| live.get(*id).is_some());
 		if self.started.is_some() {
 			self.fill_ids.retain(|id| live.get(*id).is_some());
 			self.probe_ids.retain(|id| live.get(*id).is_some());
@@ -618,7 +748,7 @@ impl SubStream {
 			match kind {
 				Kind::Fill => _ = self.fill_ids.insert(id),
 				Kind::Probe => _ = self.probe_ids.insert(id),
-				Kind::Demand => {}
+				Kind::Demand | Kind::Withdrawn => {}
 			}
 		}
 		let changed = !(self.live.iter().map(|(id, _)| id))
@@ -641,12 +771,35 @@ pub(super) fn starts_past(range: &lite::Range, start: u64) -> bool {
 	}
 }
 
+/// The time the live range `range` asks from, which its answer places: 0 for the oldest group.
+/// `None` for one whose answer says nothing of the group containing a time.
+fn asked_from(range: &lite::Range) -> Option<u64> {
+	match range.start {
+		Some(lite::Anchor::Time(time)) => Some(time),
+		None => Some(0),
+		// It says which groups the publisher holds behind the live edge, not where a time is.
+		Some(lite::Anchor::Live { .. }) => None,
+		// A position, or a join placed at one, starts no lower than itself, so its answer says
+		// nothing of the group before it, which may still contain that time.
+		Some(lite::Anchor::Absolute(_) | lite::Anchor::Joined { .. }) => None,
+	}
+}
+
 /// The probes to ask for `asks`, each a time start the copy's readers wait on, beside the
-/// demand's `ranges`: a demand range from the same time answers it already.
-pub(super) fn probes(asks: &[u64], ranges: &[lite::Range]) -> Vec<lite::Range> {
+/// demand's `ranges`: a demand range from the same time answers it already, unless `active`
+/// withdrew that answer.
+pub(super) fn probes(asks: &[u64], ranges: &[lite::Range], active: Option<&SubStream>) -> Vec<lite::Range> {
 	if asks.is_empty() {
 		return Vec::new();
 	}
+	let withdrawn: std::collections::HashSet<u64> = (active.into_iter())
+		.flat_map(|active| {
+			active
+				.withdrawn
+				.iter()
+				.filter_map(|id| asked_from(active.live.get(*id)?))
+		})
+		.collect();
 	let answered: std::collections::HashSet<u64> = (ranges.iter())
 		.filter_map(|range| match range.start {
 			Some(lite::Anchor::Time(time)) => Some(time),
@@ -654,7 +807,7 @@ pub(super) fn probes(asks: &[u64], ranges: &[lite::Range]) -> Vec<lite::Range> {
 		})
 		.collect();
 	(asks.iter())
-		.filter(|time| !answered.contains(time))
+		.filter(|time| !answered.contains(time) || withdrawn.contains(time))
 		.map(|&time| probe(time))
 		.collect()
 }
@@ -745,6 +898,8 @@ pub(super) enum Kind {
 	Demand,
 	/// Where the publisher starts a time start the copy's readers wait on.
 	Probe,
+	/// A probe whose answer the publisher retracted, which no range asked for keeps.
+	Withdrawn,
 	/// A fill's groups.
 	Fill,
 }
@@ -855,6 +1010,10 @@ impl TrackServe {
 			(None, Sub::Active(active)) if !fills.is_empty() => active.demand.clone(),
 			(pref, _) => pref,
 		};
+		let pref = pref.map(|pref| match &*sub {
+			Sub::Active(active) => self.keep_resumed(active.id, pref),
+			Sub::None => self.borrow_head(pref, &producer.consume()),
+		});
 		let idle = producer.idle_newest().filter(|_| opening);
 		let request = self.wire_request(pref, idle);
 		// The demand's ranges and the fills' groups, widened together until they fit.
@@ -884,10 +1043,17 @@ impl TrackServe {
 				range_fills.retire_skipped(&groups);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out
 				// go once an answer lets the readers waiting on others go.
-				if let Sub::Active(active) = &*sub {
-					active.coalesce_joins(&mut demand_ranges);
-				}
-				let probes = probes(asks, &demand_ranges);
+				let active = match sub {
+					Sub::Active(active) => {
+						if active.withdraw(producer) | active.doubts.retracted(producer) {
+							active.report_starts(producer);
+						}
+						active.coalesce_joins(&mut demand_ranges);
+						Some(&*active)
+					}
+					Sub::None => None,
+				};
+				let probes = probes(asks, &demand_ranges, active);
 				// A probe asks on behalf of the demand's readers, at what the demand asks as a whole.
 				let policy = demand.as_ref().map(Subscription::policy).unwrap_or_default();
 				let probes = probes.into_iter().map(|probe| probe.with_policy(policy)).collect();
@@ -986,6 +1152,7 @@ impl TrackServe {
 						// on one still owed.
 						let fills = ranges.len() - demand_ranges.len() - probes;
 						let (edit, changed) = active.edit(&ranges, (probes, fills))?;
+						active.asked_at(producer.drops_revision());
 						// Before the update reaches the wire, as the SUBSCRIBE did.
 						producer.judge_under(narrowest(&active.live));
 						producer.report_oldest(active.oldest());
@@ -1058,12 +1225,12 @@ impl TrackServe {
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.
-						active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+						active.stream.abort_writer(&Error::Stream(crate::StreamError::Cancel));
 						active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
-					} else if active.stream.writer.is_flushed() {
+					} else if active.stream.is_ready() {
 						// A FIN would cut short an update still waiting on credit: dropping the
 						// stream resets it instead.
-						let _ = active.stream.writer.finish_and_release();
+						let _ = active.stream.finish();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
 				}
@@ -1158,10 +1325,10 @@ impl TrackServe {
 	}
 
 	/// Open the SUBSCRIBE for `pref` alongside the TRACK still waiting on its TRACK_INFO,
-	/// registered with its copy pending. `None` when it asks for nothing.
-	pub(super) fn pipeline(&self, pref: Subscription) -> Result<Option<Pipelined>, Error> {
+	/// registered with `copy` pending. `None` when it asks for nothing.
+	pub(super) fn pipeline(&self, pref: Subscription, copy: &track::Consumer) -> Result<Option<Pipelined>, Error> {
 		// A copy not accepted yet caches nothing.
-		let Some(mut request) = self.wire_request(Some(pref.clone()), None) else {
+		let Some(mut request) = self.wire_request(Some(self.borrow_head(pref.clone(), copy)), None) else {
 			return Ok(None);
 		};
 		if self.subscriber.version.has_ranges() {
@@ -1169,7 +1336,7 @@ impl TrackServe {
 			let budget = fit::Budget::new(self.subscriber.version, fields, 0, request.ranges.len());
 			request.ranges = fit::fit(request.ranges, &Default::default(), None, &Default::default(), budget)?.0;
 		}
-		let establish = self.register(request, None);
+		let establish = self.register(request, copy, None);
 		Ok(Some(Pipelined {
 			pref,
 			state: PipelinedState::Opening(establish),
@@ -1211,6 +1378,7 @@ impl TrackServe {
 		};
 		let mut establish = self.register(
 			request,
+			&producer.consume(),
 			Some(Accepted {
 				recovery: None,
 				producer: producer.clone(),
@@ -1221,6 +1389,7 @@ impl TrackServe {
 		establish.demand_ranges = demand_ranges;
 		establish.probes = probes;
 		establish.fill_groups = fills.clone();
+		establish.asked = producer.drops_revision();
 		establish
 	}
 
@@ -1262,7 +1431,9 @@ impl TrackServe {
 	/// immediately, so a late insert races the group stream (a group whose id isn't
 	/// in the map yet is dropped, stalling the track forever). The caller
 	/// deregisters `id` if the establish fails.
-	pub(super) fn register(&self, request: Request, copy: Option<Accepted>) -> Establish {
+	///
+	/// It feeds `track`, accepted already as `copy` says or still pending.
+	pub(super) fn register(&self, request: Request, track: &track::Consumer, copy: Option<Accepted>) -> Establish {
 		let Request {
 			subscription,
 			ranges,
@@ -1299,7 +1470,7 @@ impl TrackServe {
 			true => None,
 			false => self
 				.subscriber
-				.hand_over(self, id, subscription.start().unwrap_or(0), &ranges),
+				.hand_over(self, id, subscription.start().unwrap_or(0), &ranges, track),
 		};
 
 		let session = self.subscriber.session.clone();
@@ -1316,6 +1487,7 @@ impl TrackServe {
 			demand_ranges: ranges.clone(),
 			probes: 0,
 			fill_groups: Default::default(),
+			asked: 0,
 			fills_changed: false,
 			subscription,
 			ranges,
@@ -1353,7 +1525,7 @@ impl TrackServe {
 			}
 			Begin::None => {
 				if let Sub::Active(active) = sub {
-					kio::wait(|waiter| active.stream.writer.poll_flush(waiter)).await?;
+					kio::wait(|waiter| active.stream.poll_flush(waiter)).await?;
 				}
 			}
 		}
@@ -1374,7 +1546,8 @@ pub(super) enum Begin {
 /// the live ranges. The caller flushes. It reopens nothing: every drop the publisher sent,
 /// a stale one included, stays final on the subscription.
 pub(super) fn buffer_update(active: &mut SubStream, ranges: lite::RangeEdit) -> Result<(), Error> {
-	active.stream.writer.buffer(&lite::SubscribeUpdate {
+	let writer = active.stream.writer.as_mut().expect("no update follows our FIN");
+	writer.buffer(&lite::SubscribeUpdate {
 		wanted_group: active.wanted,
 		priority: active.priority,
 		max_delay: active.max_delay,
@@ -1437,6 +1610,8 @@ pub(super) struct Establish {
 	pub(super) fills_changed: bool,
 	/// The groups it asks for fills.
 	fill_groups: rangemap::RangeSet<u64>,
+	/// See [`SubStream::asked`]: 0 for one sent before its copy, which holds nothing yet.
+	asked: u64,
 	/// The ranges the SUBSCRIBE carries: the demand's, its probes, then the fills'.
 	ranges: Vec<lite::Range>,
 	/// See [`Request::max_age`].
@@ -1495,10 +1670,11 @@ impl Establish {
 		stream.writer.buffer(&lite::ControlType::Subscribe)?;
 		stream.writer.buffer(&msg)?;
 		wait!(Send => stream.writer.poll_flush(waiter))?;
-		if self.fin {
-			stream.writer.finish()?;
-		}
 		if self.serve.subscriber.version.has_track_stream() {
+			let mut stream = SubscribeStream::from(stream);
+			if self.fin {
+				stream.finish()?;
+			}
 			return Poll::Ready(Ok(self.activate(stream, false)));
 		}
 
@@ -1517,7 +1693,7 @@ impl Establish {
 				"expected SUBSCRIBE_OK",
 			)));
 		}
-		Poll::Ready(Ok(self.activate(stream, true)))
+		Poll::Ready(Ok(self.activate(stream.into(), true)))
 	}
 
 	/// Give up on the SUBSCRIBE, resetting it with `err` if it reached the wire.
@@ -1537,7 +1713,7 @@ impl Establish {
 	}
 
 	/// The live subscription, `answered` once the publisher's first response arrived.
-	fn activate(&self, stream: Stream<Transport, Version>, answered: bool) -> SubStream {
+	fn activate(&self, stream: SubscribeStream, answered: bool) -> SubStream {
 		let policy = self.policy();
 		let demand = self.demand_ranges.len();
 		let probes = demand + self.probes;
@@ -1568,6 +1744,9 @@ impl Establish {
 			parked: self.parked,
 			starts: Default::default(),
 			join_budgets: Default::default(),
+			asked: (0..self.ranges.len() as u64).map(|id| (id, self.asked)).collect(),
+			withdrawn: Default::default(),
+			doubts: Default::default(),
 			declared: None,
 			end: None,
 			wanted: None,
@@ -1617,9 +1796,9 @@ impl Pipelined {
 	pub(super) fn abort(self, serve: &TrackServe, err: &Error) {
 		match self.state {
 			PipelinedState::Opening(establish) => establish.abort(err),
-			PipelinedState::Open(active) => {
+			PipelinedState::Open(mut active) => {
 				serve.subscriber.remove_subscribe(active.id);
-				active.stream.writer.abort(err);
+				active.stream.abort_writer(err);
 			}
 		}
 	}

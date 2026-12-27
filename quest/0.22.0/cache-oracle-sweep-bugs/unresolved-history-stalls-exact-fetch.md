@@ -19,7 +19,7 @@ Boundaries and non-goals:
   an empty result or dropping it; a genuinely absent group/range fetched on the
   same path must still return the protocol's correct end or error.
 - Keep separate from [#14418](https://github.com/moq-dev/moq/issues/14418)
-  ([warm-relay-aborted-successor-history](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md)),
+  (warm-relay-aborted-successor-history),
   [#14200](https://github.com/moq-dev/moq/issues/14200) (expired finished-track
   fetch hang, fixed in [#14304](https://github.com/moq-dev/moq/pull/14304)),
   and [#14397](https://github.com/moq-dev/moq/issues/14397) (sparse-tail
@@ -143,4 +143,3 @@ Public API: none. Wire: none.
 - [#14198](https://github.com/moq-dev/moq/issues/14198) - earlier unplaced-read stall class
 - [#14200](https://github.com/moq-dev/moq/issues/14200) - distinct expired finished-track fetch hang (fixed in [#14304](https://github.com/moq-dev/moq/pull/14304))
 - [#14377](https://github.com/moq-dev/moq/pull/14377) - completeness oracle PR where seed 42 exposed this bug
-- [/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md) - distinct aborted-successor start-placement bug ([#14418](https://github.com/moq-dev/moq/issues/14418))

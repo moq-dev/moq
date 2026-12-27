@@ -38,25 +38,16 @@ export interface Handover {
 	redirect?: Redirect;
 
 	/**
-	 * How long the old session keeps serving after the GOAWAY while the replacement dials
-	 * (default: 10000ms). A cap: a shorter deadline from the peer wins, a longer one does not
-	 * extend it.
+	 * How long the old session may keep serving beside its replacement (default: 10000ms), from
+	 * when the replacement is established, and again with the next one if it closes. A deadline the
+	 * peer's GOAWAY names ends it sooner. Until a replacement is established the old session serves
+	 * on, unless its peer closes it or the redials give up.
 	 */
 	handover?: Duration;
 }
 
 /** The handover cap when the caller names none. */
 export const DEFAULT_HANDOVER = Duration.millis(10_000);
-
-/**
- * How long a drained session may keep serving: the cap, lowered to the peer's deadline when
- * it named a positive one. Absence is not a zero-length handover.
- *
- * @internal
- */
-export function handover(cap: Duration, timeout?: Duration): Duration {
-	return timeout !== undefined && !timeout.isZero() ? cap.min(timeout) : cap;
-}
 
 /**
  * The URL a redirect is judged against. A WebSocket fallback that won the race is the host

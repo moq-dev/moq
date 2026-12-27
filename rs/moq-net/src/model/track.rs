@@ -49,7 +49,7 @@ pub(crate) use demand::Audience;
 pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
-use demand::{Seat, SubscriptionsLock};
+use demand::{Seat, SeenDemand, SubscriptionsLock};
 
 mod admits;
 pub(super) use admits::{Admits, Front};
@@ -1139,7 +1139,7 @@ mod upstream;
 pub(super) use carry::{Carries, Carry};
 use copies::Copies;
 use drops::Drops;
-pub(super) use drops::MAX_FINAL_RUNS;
+pub(crate) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
 #[cfg(feature = "async")]

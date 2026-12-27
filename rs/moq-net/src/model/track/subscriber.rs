@@ -157,12 +157,14 @@ impl Taking<'_> {
 					&& match &self.drift {
 						None => !record.written_off.contains(&key),
 						Some(drift) => {
-							let budget = drift.budget.at(key);
-							(!record.written_off.contains(&key) || record.skipped.widens(key, budget))
+							let budget = drift.asked.at(key);
+							// As [`Cursor::reoffer`] offers it.
+							(!record.written_off.contains(&key)
+								|| record.skipped.widens(key, budget, drift.bound, u64::MAX))
 								&& cursor
 									.state
 									.read()
-									.gives_up(key, &drift.edge, drift.asked.at(key), cursor.filter.joined.at())
+									.gives_up(key, &drift.edge, budget, cursor.filter.joined.at())
 									.is_none()
 						}
 					}
@@ -205,17 +207,22 @@ impl Republish {
 		let Some(published) = self.published.upgrade() else {
 			return;
 		};
-		let (ranges, placed, revision) = {
+		let (ranges, placed, session, revision) = {
 			let current = preferences.read();
 			let placed = placed_of(&current, current.ranges().map(|(key, _)| key));
-			(current.ranges().collect::<Vec<_>>(), placed, current.revision)
+			(
+				current.ranges().collect::<Vec<_>>(),
+				placed,
+				current.session,
+				current.revision,
+			)
 		};
 		if published.read().revision >= revision {
 			return;
 		}
 		let state = self.state.read();
 		let placed = |key: u64| placed.get(&key).copied();
-		let window = Window::keyed_placed(ranges, placed, state.latest_live(), &*state);
+		let window = Window::keyed_placed(ranges, placed, session, state.latest_live(), &*state);
 		drop(state);
 		if let Ok(mut current) = published.write()
 			&& current.revision < revision
@@ -760,7 +767,7 @@ impl Subscriber {
 		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
 		// read ends asks below the start with no landing: only what it has yet to judge there is
 		// unasked. Below a start that is not resolved it asks only for ranges naming a group there,
-		// as `Misses::judge` does.
+		// or for unlimited history once the feed's end is known, as `Misses::judge` does.
 		let upstream = &state.data.upstream;
 		let named = cursor.filter.window.named();
 		let asks = match upstream.start {
@@ -770,12 +777,16 @@ impl Subscriber {
 			}),
 		};
 		if upstream.anchors.received()
-			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
+			&& state.data.max_key.is_none_or(|newest| newest < groups.start)
 			&& !state.outcome.is_released()
 		{
-			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
 			let window = &cursor.filter.window;
-			let asked = (state.fills_below(named).filter(|_| window.end().is_some()))
+			let budget = window.budget();
+			let mut end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
+			if !asks {
+				end = end.min(upstream.start.key().unwrap_or(0));
+			}
+			let asked = (state.fills_below(named, &budget).filter(|_| window.end().is_some()))
 				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
 			let mut unasked = Vec::new();
 			let mut from = groups.start;
@@ -787,8 +798,10 @@ impl Subscriber {
 				}
 			}
 			unasked.push(asked..end);
-			let runs = (unasked.into_iter())
+			let left_out = state.unasked(groups.start..end.max(groups.start), named, &budget);
+			let runs = (unasked.iter())
 				.filter(|run| !run.is_empty())
+				.flat_map(|run| left_out.gaps(run))
 				.map(|run| run.start..=run.end - 1);
 			if first_open(runs, |key| state.hole_end(key, true)).is_some() {
 				return true;
@@ -857,7 +870,7 @@ impl Subscriber {
 				handed = true;
 				let group = resume.take_unordered(*candidate, &mut logical.record.delivered)?;
 				logical.record.skipped.forget(group.start..group.start + 1);
-				logical.record.give_up_passed();
+				logical.record.settle_passed();
 				Ok(group)
 			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
@@ -1016,7 +1029,7 @@ impl Subscriber {
 				}
 				record.delivered.insert(key);
 				resume.forget_past_budget(&mut record.delivered);
-				record.give_up_passed();
+				record.settle_passed();
 			}
 		}
 	}
@@ -1237,6 +1250,7 @@ impl Subscriber {
 		let asked = cursor.filter.window.budget();
 		let floor = cursor.floor().max(unread.start);
 		let budget = asked.clone().clamped(state.max_age_bound());
+		let edge = state.drift_edge(&cursor.servable());
 		let local = unread
 			.after_expiry
 			.map(|waiter| (cursor.servable().below(unread.end), waiter));
@@ -1245,24 +1259,24 @@ impl Subscriber {
 				&& super::super::subscription::before_end(key, unread.end)
 				&& cursor.filter.window.contains(key)
 				&& !unread.delivered.contains(key)
-				// A finite budget skips the cache below its floor at once, so it is not unread.
-				&& key >= state.cache_floor(asked.at(key))
-				&& local.as_ref().is_none_or(|(servable, waiter)| {
-					key >= cursor.next_key
-						&& state.arrival(key, servable).is_some()
-						&& state
-							.poll_stale(
-								key,
-								&cursor.servable(),
-								match state.keeps(key, cursor.filter.joined.at()) {
-									true => state.max_age_bound().unwrap_or(Duration::MAX),
-									false => budget.at(key),
-								},
-								None,
-								waiter,
-							)
-							.is_none()
-				})
+				&& state
+					.gives_up(key, &edge, asked.at(key), cursor.filter.joined.at())
+					.is_none() && local.as_ref().is_none_or(|(servable, waiter)| {
+				key >= cursor.next_key
+					&& state.arrival(key, servable).is_some()
+					&& state
+						.poll_stale(
+							key,
+							&cursor.servable(),
+							match state.keeps(key, cursor.filter.joined.at()) {
+								true => state.max_age_bound().unwrap_or(Duration::MAX),
+								false => budget.at(key),
+							},
+							None,
+							waiter,
+						)
+						.is_none()
+			})
 		};
 		// What a widening owes, the walk has yet to take in, or lifting the local cap would:
 		// a group past it is unread, not gone.
@@ -2299,10 +2313,12 @@ impl Subscriber {
 	pub(in super::super) fn resolve_ranges(&self, subscription: &Subscription) -> Vec<Option<Resolved>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
+				// Released first: the preferences lock is only ever taken before the track's.
+				let session = cursor.subscription.read().session;
 				let state = cursor.state.read();
 				let ranges = (0..).zip(subscription.ranges.iter().copied());
 				let placed = |key| subscription.placed.get(&key).copied();
-				Window::keyed_placed(ranges, placed, state.latest_live(), &*state).resolved()
+				Window::keyed_placed(ranges, placed, session, state.latest_live(), &*state).resolved()
 			}
 			Inner::Resume(..) => Vec::new(),
 		}
@@ -3089,7 +3105,7 @@ pub struct Request {
 
 	// The previous subscription that was combined, used to detect changes.
 	pub(super) prev_subscription: Option<Subscription>,
-	pub(super) seen_demand: Option<(u64, Option<Duration>)>,
+	pub(super) seen_demand: SeenDemand,
 
 	// Shared with the accepted [`Producer`] and every [`Requests`]: its `Drop` is the
 	// teardown, and it stays inert until a producer is minted.
@@ -3176,7 +3192,7 @@ impl Request {
 			broadcast,
 			state,
 			prev_subscription: None,
-			seen_demand: None,
+			seen_demand: Default::default(),
 			alive,
 			_dynamic: dynamic,
 			stats: stats::Scope::default(),
@@ -3359,7 +3375,7 @@ impl Request {
 				broadcast: self.broadcast,
 				state: self.state,
 				prev_subscription: None,
-				seen_demand: None,
+				seen_demand: Default::default(),
 				alive: self.alive,
 			}),
 			_dynamic: self._dynamic,

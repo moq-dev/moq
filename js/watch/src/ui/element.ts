@@ -6,10 +6,10 @@
  * @module
  */
 
+import { isFullscreen } from "@moq/browser/ui";
+import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import { isFullscreen } from "@moq/ui";
-import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../element.ts";
 import { bufferingIndicator } from "./components/buffering-indicator.ts";
 import { centerPlay } from "./components/center-play.ts";

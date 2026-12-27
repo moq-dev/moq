@@ -161,12 +161,12 @@ async function run(open: Open, chunks: Uint8Array[], count: number): Promise<{ t
 	return { total: total * 1e6, first: first * 1e6 };
 }
 
-/** Decode the protocol's frames in groups of `count`, returning ns per frame and the mean µs to the first frame. */
+/** Return mean and median ns per frame across groups of `count`, and mean µs to the first frame. */
 async function measure(
 	protocol: Protocol,
 	chunks: Uint8Array[],
 	count: number,
-): Promise<{ ns: number; first: number }> {
+): Promise<{ ns: number; median: number; first: number }> {
 	const groups = Math.max(1, Math.floor(protocol.frames / count));
 	const { open, close } = await protocol.subscribe();
 
@@ -175,13 +175,19 @@ async function measure(
 
 	let elapsed = 0;
 	let first = 0;
+	const perGroup = new Float64Array(groups);
 	for (let index = 0; index < groups; index++) {
 		const result = await run(open, chunks, count);
 		elapsed += result.total;
 		first += result.first;
+		perGroup[index] = result.total / count;
 	}
 	close();
-	return { ns: elapsed / (groups * count), first: first / groups / 1000 };
+
+	// A host stall in one group should show up in the CSV mean without deciding the batching check.
+	perGroup.sort();
+	const median = (perGroup[Math.floor((groups - 1) / 2)] + perGroup[Math.floor(groups / 2)]) / 2;
+	return { ns: elapsed / (groups * count), median, first: first / groups / 1000 };
 }
 
 console.log("protocol,frame_bytes,chunk_bytes,frames_per_chunk,ns_per_frame,first_frame_us");
@@ -201,10 +207,10 @@ for (const protocol of [lite, ietf]) {
 			row(frameSize, chunkSize, perChunk, result);
 
 			if (single === undefined) {
-				single = result.ns;
-			} else if (perChunk >= 10 && result.ns > single * maxBatchedRatio) {
+				single = result.median;
+			} else if (perChunk >= 10 && result.median > single * maxBatchedRatio) {
 				throw new Error(
-					`${protocol.name}: ${frameSize} byte frames at ${perChunk.toFixed(1)} per chunk cost ${result.ns.toFixed(0)} ns/frame, over ${maxBatchedRatio}x the ${single.toFixed(0)} ns of one per chunk`,
+					`${protocol.name}: ${frameSize} byte frames at ${perChunk.toFixed(1)} per chunk cost a median of ${result.median.toFixed(0)} ns/frame, over ${maxBatchedRatio}x the single-frame median of ${single.toFixed(0)} ns/frame`,
 				);
 			}
 		}

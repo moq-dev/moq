@@ -17,16 +17,7 @@ import { Attempt, History } from "./diagnostics.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
-import {
-	afterDial,
-	DEFAULT_HANDOVER,
-	dialed,
-	type Goaway,
-	type Handover,
-	handover,
-	pinnedTransport,
-	target,
-} from "./goaway.ts";
+import { afterDial, DEFAULT_HANDOVER, dialed, type Goaway, type Handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Opened } from "./session.ts";
 import { egress, type Probe, type Sample, sampling } from "./stats.ts";
@@ -57,8 +48,8 @@ type Live = { connection: Opened; connected: Instant };
 type Draining = {
 	connection: Opened;
 	next?: URL;
-	// Runs the handover window while a replacement serves, set only on a session we left.
-	window?: { start(): void; stop(): void };
+	// Runs the handover window while a replacement serves.
+	window: { start(): void; stop(): void };
 	// Stops waiting for it to carry nothing and its replacement to sync.
 	unsettle?: () => void;
 };
@@ -179,7 +170,11 @@ export type ReloadProps = Omit<
 	/** Whether to reload the connection when it disconnects (default: true). */
 	enabled?: boolean | Signal<boolean>;
 
-	/** The URL of the relay server. */
+	/**
+	 * The URL of the relay server. A reactive URL already replaces the single browser target
+	 * without recreating the connection. Browser transports do not expose a multi-target address
+	 * list, so there is no separate live address-list API here.
+	 */
 	url?: URL | Signal<URL | undefined>;
 
 	/** Backoff settings for the reconnect loop; every field falls back to its default. */
@@ -819,11 +814,11 @@ export class Reload {
 					}
 					if (this.#established(live)) {
 						// The replacement serves now; a predecessor keeps draining its groups in flight,
-						// from here for its handover window if we left it ourselves.
+						// from here for its handover window.
 						this.#serve(connection);
 						const draining = this.#draining;
 						if (draining) {
-							draining.window?.start();
+							draining.window.start();
 							this.#retireSynced(draining, connection);
 						}
 						this.#failure.set(undefined);
@@ -898,7 +893,7 @@ export class Reload {
 						current = undefined;
 						// A predecessor still draining serves again, so this is no outage.
 						if (this.established.peek() === connection) {
-							this.#draining?.window?.stop();
+							this.#draining?.window.stop();
 							this.#serve(this.#draining?.connection);
 						}
 						this.#applyPending();
@@ -912,7 +907,7 @@ export class Reload {
 					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
 					const at = dialed(dialing, connection.transport, socket);
 					const before = this.#redirect.peek();
-					if (!this.#migrate(connection, at, ended, attempt, reached !== undefined || handing)) {
+					if (!this.#migrate(connection, at, ended, attempt)) {
 						reached?.transport.close();
 						return;
 					}
@@ -1066,7 +1061,7 @@ export class Reload {
 	 * to go next and leave the old session serving until it drains. Returns false when the
 	 * redirect is refused, which ends the sequence rather than redialing.
 	 */
-	#migrate(connection: Opened, dialing: URL, drain: Goaway, attempt: Attempt, ours = false): boolean {
+	#migrate(connection: Opened, dialing: URL, drain: Goaway, attempt: Attempt): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
 		const pinned = pinnedTransport(connection.transport, this.#pinned);
 
@@ -1091,19 +1086,21 @@ export class Reload {
 
 		// A newer GOAWAY retires an older predecessor rather than serving from two.
 		this.#endDraining();
-		const draining: Draining = { connection };
-		this.#draining = draining;
-		// The handover window caps the session's close even once the loop retired it. A session we
-		// left has no peer deadline, so its window runs only while a replacement serves.
+		// The window runs only while a replacement serves, no longer than the deadline the peer
+		// named. Until then only the peer ends the session, by closing it: a slow dial must not
+		// leave nothing serving. It caps the session's close even once the loop retired it.
+		const drained = now();
 		let disarm = () => {};
 		const start = () => {
-			disarm = after(handover(this.#goaway.handover, drain.timeout), () => {
+			const left = drain.timeout?.saturatingSub(now().since(drained));
+			const window = this.#goaway.handover;
+			disarm = after(left ? window.min(left) : window, () => {
 				if (this.#retire(draining)) attempt.record("session_failed", "drain timed out");
 				connection.abort();
 			});
 		};
-		if (ours) draining.window = { start, stop: () => disarm() };
-		else start();
+		const draining: Draining = { connection, window: { start, stop: () => disarm() } };
+		this.#draining = draining;
 		void connection.closed.then(() => {
 			disarm();
 			this.#retire(draining);
@@ -1178,7 +1175,7 @@ export class Reload {
 	#linger(connection: Opened): void {
 		wireOf(connection).leave();
 		this.#lingering.add(connection);
-		const disarm = after(handover(this.#goaway.handover), () => connection.abort());
+		const disarm = after(this.#goaway.handover, () => connection.abort());
 		void Promise.resolve(connection.closed).then(() => {
 			disarm();
 			this.#lingering.delete(connection);

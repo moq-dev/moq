@@ -54,6 +54,7 @@ impl Output for Mix {
 			start: self.start,
 			exact: stream.stretch.is_zero(),
 			pending: Vec::new(),
+			pending_padding: 0,
 			end: None,
 			cut: Cut::default(),
 		})
@@ -76,6 +77,8 @@ pub struct Channel {
 	exact: bool,
 	/// What was written since the last [`due`](Sink::due).
 	pending: Vec<u8>,
+	/// Leading frames in `pending` that are startup or hole padding.
+	pending_padding: usize,
 	/// The bus position the last placed write ends at, at least.
 	end: Option<i128>,
 	cut: Cut,
@@ -101,6 +104,12 @@ impl Cut {
 }
 
 impl Channel {
+	pub(super) fn write_padding(&mut self, samples: &[u8]) -> Result<usize, Error> {
+		let frames = self.write(samples)?;
+		self.pending_padding += frames;
+		Ok(frames)
+	}
+
 	/// The bus position sounding at `at`, to the nearest frame.
 	fn position(&self, at: Instant) -> i128 {
 		let nanos = match at.checked_duration_since(self.start) {
@@ -156,9 +165,9 @@ impl Sink for Channel {
 			return Ok(());
 		};
 		let from = position + skip;
-		let written = self
-			.channel
-			.write_within(from as u64, &pending[skip as usize * self.stride..])? as i128;
+		let pending = &pending[skip as usize * self.stride..];
+		let padding = std::mem::take(&mut self.pending_padding).saturating_sub(skip as usize);
+		let written = self.channel.write_within(from as u64, pending, padding)? as i128;
 		self.cut.wrote((length - written) as u64);
 		self.end = Some(match self.exact {
 			// Its head may have been cut instead, but never its tail.

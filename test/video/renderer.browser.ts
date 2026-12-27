@@ -1,5 +1,5 @@
 /**
- * The `@moq/video` renderer in headless Chromium: paint through WebGPU, lose the device with no
+ * The `@moq/browser/video` renderer in headless Chromium: paint through WebGPU, lose the device with no
  * adapter to replace it, check the renderer reports an `InvalidStateError`, then check a fresh canvas
  * paints through Canvas2D. Once against the renderer directly and once through `<moq-publish>`,
  * which swaps its own canvas.

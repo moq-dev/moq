@@ -1738,7 +1738,8 @@ class Reader implements ResumeSource {
 	 * gap past the reader's budget was already forgotten as handed out. A lowered cursor asks
 	 * through {@link #backfill} itself. A time start the resume point raised is asked from its time,
 	 * so the backfill places it at the group holding it, as the route would for a plain reader.
-	 * Mirrors the Rust `Reader::backfill_gaps`.
+	 * Mirrors the Rust `Reader::backfill_gaps`, except that it still asks for a gap declared skipped
+	 * after a group already read.
 	 */
 	#backfillGaps(delivered: Delivered): void {
 		if (!this.#resumed) return;
@@ -2856,6 +2857,8 @@ class Reader implements ResumeSource {
 		// The serving copy drained a complete track: that is its end, whichever route would
 		// serve it next. Once the track ended, a copy let go held nothing more.
 		if (serving ? ended === null : this.#ended) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
+		// Cut off with history still owed, which an ended read asks no later route for.
+		if (this.#ended && ended instanceof Error) return this.#fail(ended);
 		if (ended instanceof Error) {
 			// A copy it replaced finished the track and the reader owes nothing below that end:
 			// the track ended cleanly whoever serves it now. Mirrors the Rust front. The failing
@@ -3086,8 +3089,12 @@ class Reader implements ResumeSource {
 		this.#copies = this.#copies.filter((copy) => {
 			if (!copy.replaced) {
 				if (!this.#ended || copy.lease > 0) return true;
+				// Cut off past the clean end, which only a read that reaches the cut can tell.
+				if (typeof copy.done !== "number" && hooks.cutOff(copy.sub)) return true;
 				const start = max(cursor.start, copy.floor ?? 0n);
 				if (!hooks.spent(copy.sub, start, undefined, delivered)) return true;
+				// An ended copy may still fetch the history its feed never brought.
+				if (copy.sub.closed.peek() === null && hooks.owes(copy.sub, start, UNBOUNDED)) return true;
 				// A group read from a copy it replaced may still continue from it.
 				if (this.#backs(copy, true, grace(Duration.millis(this.#budget())))) return true;
 				// What its terminal read judged gone after the last take is reported all the same.

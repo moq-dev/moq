@@ -8,8 +8,42 @@
 //! - Unix domain socket via the `unix://` scheme (qmux, peer-credential aware; unix-only)
 //!
 //! Every transport is compiled in, and the URL scheme or config picks one at runtime.
+//! `moq-tokio` enables `moq-net/async` unconditionally and has no `async` feature of its own.
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
 //! [`mdns`] finds peers on the local network.
+//!
+//! ## Connect to a local server
+//!
+//! This loopback example accepts one client. In a service, check each request's grants
+//! and spawn a task per admitted peer so the listener can accept the next one.
+//!
+//! ```
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> anyhow::Result<()> {
+//! # kio::clock::host_time();
+//! let socket = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse()?).await?;
+//! let url = url::Url::parse(&format!("ws://{}", socket.local_addr()?))?;
+//! let mut config = moq_tokio::server::Config::default();
+//! config.websocket = Some(socket);
+//! let mut listener = config.init_streams()?.listen().await?;
+//! let server = async {
+//!     for _ in 0..1 {
+//!         let session = listener.accept().await?.ok().await?;
+//!         session.closed().await; // Dropping the last handle would disconnect the peer.
+//!     }
+//!     Ok::<(), moq_tokio::Error>(())
+//! };
+//! let client = async {
+//!     let client = moq_tokio::connect::Config::default().init(Default::default())?;
+//!     let connection = client.connect(url).await?;
+//!     connection.close().await?;
+//!     client.close().await;
+//!     Ok::<(), moq_tokio::Error>(())
+//! };
+//! tokio::try_join!(server, client)?;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! Each listener and dialer can override the process-default rustls provider. See
 //! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU

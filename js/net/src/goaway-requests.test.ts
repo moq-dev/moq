@@ -5,7 +5,7 @@ import { useManualClock } from "./clock.test-util.ts";
 import { accept } from "./connection/accept.ts";
 import { connect } from "./connection/connect.ts";
 import type { Goaway as Received } from "./connection/goaway.ts";
-import { GoAway } from "./ietf/goaway.ts";
+import { captureGoaway } from "./ietf/goaway.test-util.ts";
 import type { Session } from "./ietf/session.ts";
 import { Subscriber } from "./ietf/subscriber.ts";
 import { ALPN, Version as IetfVersion } from "./ietf/version.ts";
@@ -15,7 +15,7 @@ import { ALPN_06, ALPN_07, Version as LiteVersion } from "./lite/version.ts";
 import { createMockTransportPair, frameText, type MockTransport, textFrame, waitFor } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { Stream, Writer } from "./stream.ts";
+import { Stream } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -37,55 +37,6 @@ async function waitUntil(pred: () => boolean): Promise<void> {
 	}
 }
 
-/** Bytes of one GOAWAY, framed the way the setup stream carries it. */
-async function encodeIetfGoaway(): Promise<Uint8Array> {
-	const chunks: Uint8Array[] = [];
-	const writable = new WritableStream<Uint8Array>({
-		write(chunk) {
-			chunks.push(Uint8Array.from(chunk));
-		},
-	});
-	const writer = new Writer(writable, IetfVersion.DRAFT_22);
-	await writer.u53(GoAway.id);
-	await new GoAway({ newSessionUri: "" }).encode(writer, IetfVersion.DRAFT_22);
-	const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-	const bytes = new Uint8Array(size);
-	let offset = 0;
-	for (const chunk of chunks) {
-		bytes.set(chunk, offset);
-		offset += chunk.byteLength;
-	}
-	return bytes;
-}
-
-/**
- * The server's setup uni is locked inside the connection. Wrap the first one so the test
- * can append a GOAWAY after SETUP without taking the writer's lock.
- */
-function captureFirstUni(transport: MockTransport): { inject(bytes: Uint8Array): Promise<void> } {
-	const original = transport.createUnidirectionalStream.bind(transport);
-	let write: ((bytes: Uint8Array) => Promise<void>) | undefined;
-	let captured = false;
-	transport.createUnidirectionalStream = async (options) => {
-		const writable = await original(options);
-		if (captured) return writable;
-		captured = true;
-		const writer = writable.getWriter();
-		write = (bytes) => writer.write(bytes);
-		return new WritableStream<Uint8Array>({
-			write: (chunk) => writer.write(chunk),
-			close: () => writer.close(),
-			abort: (reason) => writer.abort(reason),
-		});
-	};
-	return {
-		inject: (bytes) => {
-			if (!write) throw new Error("setup stream was not opened");
-			return write(bytes);
-		},
-	};
-}
-
 async function sendLiteGoaway(server: WebTransport, version: LiteVersion = LiteVersion.DRAFT_06): Promise<void> {
 	const stream = await Stream.open(server, { version });
 	await stream.writer.u53(StreamId.Goaway);
@@ -102,8 +53,7 @@ async function sendLiteGoaway(server: WebTransport, version: LiteVersion = LiteV
 async function handover(kind: "lite" | "ietf"): Promise<void> {
 	const protocol = kind === "lite" ? ALPN_06 : ALPN.DRAFT_22;
 	const pair = createMockTransportPair(protocol);
-	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;
-	const goawayBytes = kind === "ietf" ? await encodeIetfGoaway() : undefined;
+	const inject = kind === "ietf" ? captureGoaway(pair.server) : undefined;
 
 	const consume = new OriginProducer();
 	const publish = new OriginProducer();
@@ -160,7 +110,7 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 
 		const opened = pair.client.sendStreams.bidi.length;
 
-		if (inject && goawayBytes) await inject.inject(goawayBytes);
+		if (inject) await inject();
 		else await sendLiteGoaway(pair.server);
 		await client.draining;
 
@@ -290,8 +240,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 	const clock = manual();
 	const protocol = kind === "lite" ? ALPN_06 : ALPN.DRAFT_22;
 	const pair = createMockTransportPair(protocol);
-	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;
-	const goawayBytes = kind === "ietf" ? await encodeIetfGoaway() : undefined;
+	const inject = kind === "ietf" ? captureGoaway(pair.server) : undefined;
 
 	const consume = new OriginProducer();
 	const publish = new OriginProducer();
@@ -328,7 +277,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		const video = front.track("video").subscribe().ordered();
 		expect(await video.readFrame().then(frameText)).toBe("one");
 
-		if (inject && goawayBytes) await inject.inject(goawayBytes);
+		if (inject) await inject();
 		else await sendLiteGoaway(pair.server);
 		await client.draining;
 
@@ -410,8 +359,7 @@ async function staleDemotion(kind: "lite-06" | "lite-07" | "ietf"): Promise<void
 	const protocol = kind === "lite-06" ? ALPN_06 : kind === "lite-07" ? ALPN_07 : ALPN.DRAFT_22;
 	const pair = createMockTransportPair(protocol);
 	const stale = probing(pair.client);
-	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;
-	const goawayBytes = kind === "ietf" ? await encodeIetfGoaway() : undefined;
+	const inject = kind === "ietf" ? captureGoaway(pair.server) : undefined;
 
 	const consume = new OriginProducer();
 	const publish = new OriginProducer();
@@ -461,7 +409,7 @@ async function staleDemotion(kind: "lite-06" | "lite-07" | "ietf"): Promise<void
 			["update", Path.from("room"), false],
 		]);
 
-		if (inject && goawayBytes) await inject.inject(goawayBytes);
+		if (inject) await inject();
 		else await sendLiteGoaway(pair.server, kind === "lite-07" ? LiteVersion.DRAFT_07 : LiteVersion.DRAFT_06);
 		await client.draining;
 		const drained = [await routes.next(), await routes.next()];

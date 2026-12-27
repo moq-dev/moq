@@ -17,6 +17,8 @@
 //! ```
 
 pub mod schedule;
+#[cfg(target_os = "linux")]
+pub mod sockets;
 
 use std::ffi::{OsStr, OsString};
 use std::process::Command;

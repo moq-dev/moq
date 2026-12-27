@@ -52,12 +52,25 @@ impl TrackState {
 		}
 		if let Some(placed) = (self.data.upstream.time_starts.get(&time)).and_then(|reported| reported.containing(time))
 		{
-			return placed;
+			// The group it names may have ended short of the time since.
+			return match placed {
+				Containing::At(key) if let Some(slot) = self.data.lookup.get(&key) => {
+					Containing::At(slot.reached(key, time))
+				}
+				placed => placed,
+			};
 		}
 		match held {
 			None if self.never_produced(0..time.saturating_add(1)) => Containing::Before,
 			_ => Containing::Unknown,
 		}
+	}
+
+	/// Whether the group held at `key` spans `time`, a time past its start: `None` when nothing
+	/// held here proves it either way, as in [`Self::containing_received`].
+	pub(in crate::model::track) fn spans(&self, key: u64, time: u64) -> Option<bool> {
+		let slot = self.data.lookup.get(&key).filter(|slot| slot.places(time))?;
+		Some(slot.reached(key, time) == key)
 	}
 
 	/// The first key past the group held at `key` that its own End does not give up: its End

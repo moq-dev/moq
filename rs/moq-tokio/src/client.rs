@@ -292,6 +292,7 @@ impl Config {
 			link: None,
 			credentials: Credentials::default(),
 			policy,
+			target_switch: moq_net::reconnect::TargetSwitch::Keep,
 			client_cert,
 			pace,
 			websocket: config.websocket,
@@ -332,6 +333,8 @@ pub struct Client {
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
 	pub(crate) policy: moq_net::reconnect::Config,
+	/// How live connections react to caller-provided target updates.
+	pub(crate) target_switch: moq_net::reconnect::TargetSwitch,
 	/// Whether dials present an mTLS client certificate, refusing schemes that can't.
 	client_cert: bool,
 	/// The resolved Happy Eyeballs timings, used by the `tcp://`, `tls://`, and
@@ -463,6 +466,14 @@ impl Client {
 	/// Defaults to true. Each clone can choose its own reconnect policy.
 	pub fn with_reconnect(mut self, reconnect: bool) -> Self {
 		self.policy.once = !reconnect;
+		self
+	}
+
+	/// Choose how a live connection reacts when [`Connection::set_addrs`](crate::Connection::set_addrs)
+	/// replaces its addresses. Defaults to [`TargetSwitch::Keep`](moq_net::reconnect::TargetSwitch::Keep),
+	/// which moves it only once its own address is gone.
+	pub fn with_target_switch(mut self, switch: moq_net::reconnect::TargetSwitch) -> Self {
+		self.target_switch = switch;
 		self
 	}
 
@@ -1805,7 +1816,7 @@ tls.insecure = true
 
 		assert_eq!(dialed.info.transport, crate::Transport::WebTransport);
 		drop(dialed);
-		accepted.await.unwrap().expect("server handshake failed");
+		let (_server, _session) = accepted.await.unwrap().expect("server handshake failed");
 	}
 
 	/// QUIC wins while the fallback handshake is held until QUIC connects.

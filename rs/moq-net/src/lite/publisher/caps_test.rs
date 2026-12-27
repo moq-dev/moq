@@ -211,7 +211,7 @@ async fn a_second_probe_stream_ends_the_first() {
 		}
 	}
 
-	second.writer.finish().unwrap();
+	let _closing = second.writer.closing().unwrap();
 	peer.turn();
 	assert_eq!(current.read().as_bps(), 0);
 }

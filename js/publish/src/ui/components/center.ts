@@ -1,5 +1,5 @@
+import * as DOM from "@moq/browser/ui/dom";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element.ts";
 import type { SourceType } from "../../element.ts";
 import { camera, cameraOff, file, icon, screen } from "../icons.ts";

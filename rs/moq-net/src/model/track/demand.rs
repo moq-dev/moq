@@ -120,6 +120,9 @@ pub(super) struct Subscriptions {
 	epoch: u64,
 	/// One past the highest key written, which a pending refresh asks for.
 	next: u64,
+	/// Bumped as the publisher retracts a group its answers placed time starts at (see
+	/// [`Self::retract`]).
+	retractions: u64,
 	/// Bumped whenever [`Self::waiters`] are woken, so unchanged polls skip [`Self::combined`].
 	revision: u64,
 	waiters: kio::WaiterList,
@@ -201,6 +204,14 @@ pub(super) enum Requested {
 	Done,
 	/// Waiting on the pending request of this epoch.
 	Waiting(u64),
+}
+
+/// What a watcher last saw of the demand; see [`Subscriptions::poll_changed`].
+#[derive(Clone, Debug, Default)]
+pub(super) struct SeenDemand {
+	/// The revision, and the bound it was clamped to. `None` to compare it afresh.
+	pub(super) revision: Option<(u64, Option<Duration>)>,
+	retractions: u64,
 }
 
 /// Everything the aggregate holds besides its ranges.
@@ -299,6 +310,18 @@ impl Subscriptions {
 		}
 	}
 
+	/// The publisher skipped a group its answers placed time starts at, so those waiting on one
+	/// need it asked again: report the demand to its watchers even if it reads the same.
+	pub(super) fn retract(&mut self) -> kio::WaiterList {
+		self.retractions += 1;
+		self.wake()
+	}
+
+	/// The [retractions](Self::retract) so far.
+	pub(super) fn retractions(&self) -> u64 {
+		self.retractions
+	}
+
 	/// The refusals so far, which a reader beginning to wait on a time start notes.
 	pub(super) fn refusals(&self) -> u64 {
 		self.refusals
@@ -391,16 +414,17 @@ impl Subscriptions {
 		&mut self,
 		bound: Option<Duration>,
 		prev: &mut Option<Subscription>,
-		seen: &mut Option<(u64, Option<Duration>)>,
+		seen: &mut SeenDemand,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Subscription>> {
-		if *seen == Some((self.revision, bound)) {
+		if seen.revision == Some((self.revision, bound)) {
 			waiter.register(&mut self.waiters);
 			return Poll::Pending;
 		}
 		let next = clamp_combined(self.combined(), bound);
-		*seen = Some((self.revision, bound));
-		if next != *prev {
+		seen.revision = Some((self.revision, bound));
+		let retracted = std::mem::replace(&mut seen.retractions, self.retractions) != self.retractions;
+		if next != *prev || (retracted && next.is_some()) {
 			*prev = next.clone();
 			Poll::Ready(next)
 		} else {

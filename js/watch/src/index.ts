@@ -7,6 +7,8 @@
  * @primaryExport
  * @module
  */
+
+export { type Fanout, latestFrame } from "@moq/browser/video";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/clock | @moq/clock}, the time units this package's signatures take. */
 export * as Clock from "@moq/clock";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/hang | @moq/hang}, the media layer. */
@@ -19,7 +21,6 @@ export * as Msf from "@moq/msf";
 export * as Net from "@moq/net";
 /** Re-export of {@link https://www.npmjs.com/package/@moq/signals | @moq/signals}, the reactive primitives used throughout this package. */
 export * as Signals from "@moq/signals";
-export { type Fanout, latestFrame } from "@moq/video";
 export { assets } from "./assets.ts";
 /** Audio rendition selection, decoding, and playback.
  * @deprecated Import `* as Audio` from `@moq/watch/audio` before 0.23.

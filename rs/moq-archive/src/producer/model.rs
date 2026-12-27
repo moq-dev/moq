@@ -1,9 +1,10 @@
-//! One track, a fixed atomic write order and a monotone LIST prefix. A lost
-//! response is a crash after the write, a refused PUT a crash before it.
+//! One track, a fixed atomic write order and a monotone LIST prefix. Model
+//! recorder crashes before or after a write, including a lost response.
+//! Track-local store refusals skip the track marker and are tested separately.
 //! The host restarts failed runs and reopens failed readers. After the track
 //! end commits the source never continues it (that would revoke the end).
 use super::{Config, Held, Seal, resume, seal, track};
-use crate::layout::{self, At, End};
+use crate::layout::{At, End};
 use klaw::{Disabled, Explore, Fair, Machine, Property};
 use object_store::path::Path;
 
@@ -128,10 +129,7 @@ impl Machine for Archive {
 								return Err(Disabled);
 							}
 							let reached = if self.media && self.listed >= Media { 4 } else { 0 };
-							let held = Held {
-								end: None,
-								reached: moq_net::track::Position::group(reached),
-							};
+							let held = Held::Unfinished(moq_net::track::Position::group(reached));
 							let (End::Finish(at), mode) = held.marker(finish, &Config::default()).unwrap();
 							if mode == object_store::PutMode::Create
 								&& self.assumption != Assumption::Overwrite
@@ -254,7 +252,6 @@ fn lifecycle_and_dvr_restart() {
 	for mask in 0..8 {
 		let records: Vec<_> = (0..3)
 			.filter(|&seq| mask & (1 << seq) == 0 || !track::superseded(seq, 3))
-			.map(|seq| (seq, Path::from(layout::skip_name(seq).unwrap())))
 			.collect();
 		assert_eq!(resume::next_skip(&records).unwrap(), 3);
 	}

@@ -341,11 +341,11 @@ pub struct Handover {
 	)]
 	pub redirect: Redirect,
 
-	/// The longest the old session keeps serving after a GOAWAY, e.g. "10s" or
-	/// "500ms". It closes sooner, once its replacement is up and it carries no
-	/// subscription or fetch. A GOAWAY naming a shorter deadline wins, since the peer
-	/// force-closes at its own deadline regardless, but a longer one does not extend
-	/// it. Defaults to 10 seconds; zero closes the old session at once.
+	/// The longest the old session keeps serving beside its replacement after a GOAWAY,
+	/// e.g. "10s" or "500ms". It closes sooner, once it carries no subscription or fetch
+	/// or at a deadline the GOAWAY names. Until a replacement is up it serves on, unless
+	/// the peer closes it or the redials give up. Defaults to 10 seconds; zero closes the
+	/// old session as soon as it is replaced.
 	#[usage(
 		name = "connect-goaway-handover",
 		long,
@@ -498,10 +498,8 @@ struct Migrating<E> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Draining<S, I> {
 	session: S,
+	/// Runs only while a replacement serves.
 	deadline: kio::clock::Instant,
-	/// Whether its peer's GOAWAY set the deadline, which then holds even while this session still
-	/// serves. One we left runs only while a replacement serves.
-	fixed: bool,
 	info: I,
 }
 
@@ -575,13 +573,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 	}
 
 	/// Returns whether a failed replacement handed back to its predecessor.
-	fn migrating(
-		&mut self,
-		session: &S,
-		deadline: kio::clock::Instant,
-		fixed: bool,
-		observed_address: Option<SocketAddr>,
-	) -> bool {
+	fn migrating(&mut self, session: &S, deadline: kio::clock::Instant, observed_address: Option<SocketAddr>) -> bool {
 		self.lifecycle_revision += 1;
 		// Only a live session migrates: a GOAWAY or a probe needs one, and so does a
 		// replacement closing on top of a predecessor.
@@ -604,7 +596,6 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 				live.predecessor = Some(Box::new(Draining {
 					session: session.clone(),
 					deadline,
-					fixed,
 					info: live.info.clone(),
 				}));
 				false
@@ -744,12 +735,10 @@ impl Shared {
 			.filter(|predecessor| predecessor.session == *session)
 			.and_then(|predecessor| predecessor.info.watch.clone());
 		let observed_address = watch.and_then(|watch| watch.observed_address());
-		let goaway = session.draining().poll(&kio::Waiter::noop());
-		let fixed = matches!(goaway, Poll::Ready(Ok(_)));
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		if state.migrating(session, deadline, fixed, observed_address) {
+		if state.migrating(session, deadline, observed_address) {
 			// The closed replacement's estimates are gone. Its predecessor may have none until a
 			// [`Forward`] has it sample again, which that forward does not report.
 			let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
@@ -1167,6 +1156,8 @@ pub struct Snapshot {
 pub struct Connection {
 	task: std::sync::Arc<Task>,
 	state: kio::Consumer<State>,
+	/// Caller-owned target updates consumed by the reconnect task.
+	addrs: kio::Producer<Addrs>,
 	/// The auth handle every session of the loop is built on.
 	auth: moq_net::auth::Handle,
 	/// The tokens every dial of the loop presents.
@@ -1298,6 +1289,11 @@ impl Connecting {
 	pub fn auth(&self) -> moq_net::auth::Handle {
 		self.connection.auth()
 	}
+
+	/// Replace the addresses being dialed; see [`Connection::set_addrs`].
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
+		self.connection.set_addrs(addrs);
+	}
 }
 
 impl kio::Task for Connecting {
@@ -1408,6 +1404,8 @@ impl Connecting {
 
 impl Connection {
 	fn new(mut client: Client, addrs: Addrs) -> Self {
+		let addrs_updates = kio::Producer::new(addrs.clone());
+		let addrs_rx = addrs_updates.consume();
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
 		let (fixed, dials) = match &client.credentials {
@@ -1461,7 +1459,7 @@ impl Connection {
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
-			let res = crate::panic::isolate(Self::run(shared, client, policy))
+			let res = crate::panic::isolate(Self::run(shared, client, policy, addrs, addrs_rx))
 				.await
 				.unwrap_or(Err(Error::Panic));
 			if let Err(err) = res {
@@ -1483,6 +1481,7 @@ impl Connection {
 				holds: kio::Producer::default(),
 			}),
 			state,
+			addrs: addrs_updates,
 			auth,
 			tokens,
 			send_bandwidth,
@@ -1516,6 +1515,26 @@ impl Connection {
 			session.abort(err);
 		}
 		self.task.handle.abort();
+	}
+
+	/// Replace the addresses this connection dials, such as after a discovery refresh, keeping its
+	/// credentials, bandwidth reservations, and live session.
+	///
+	/// The live session stays while `addrs` still lists its address, or the one whose peer
+	/// redirected it there. Otherwise it serves until a session at one of the new addresses
+	/// replaces it. [`Client::with_target_switch`] can also move it to a newly preferred address.
+	/// With no live session, the new addresses are dialed at once.
+	///
+	/// A [pinned](crate::connect::Addr::pinned) address is the same one only with the same socket
+	/// addresses in the same order, so sort those a resolver returns. Setting the current list
+	/// again does nothing.
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
+		let addrs = addrs.into();
+		if let Ok(mut current) = self.addrs.write()
+			&& *current != addrs
+		{
+			*current = addrs;
+		}
 	}
 
 	/// Stop the loop for every clone, closing the live session (and any predecessor
@@ -1573,12 +1592,9 @@ impl Connection {
 		let deadline = kio::clock::now().saturating_add(timeout);
 		let holds = self.task.holds.consume();
 		self.end(|session, predecessor| {
-			// A predecessor that still serves, its replacement not yet connected, drains as the
-			// live session rather than closing on its handover deadline. A distinct one closes
-			// by its handover deadline, but no later than this drain's.
-			let predecessor = predecessor
-				.filter(|(predecessor, _)| session.as_ref() != Some(predecessor))
-				.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
+			// One finishing beside its replacement closes by its handover deadline, but no later
+			// than this drain's.
+			let predecessor = predecessor.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
 			let session = async move {
 				let Some(session) = session else {
 					return Ok(());
@@ -1631,8 +1647,8 @@ impl Connection {
 	}
 
 	/// Refuse redials for every clone and stop the loop, returning the live session
-	/// and any predecessor still finishing a handover, with its deadline. Until its
-	/// replacement connects, the predecessor is the live session itself.
+	/// and any predecessor finishing a handover beside it, with its deadline. While it
+	/// has no replacement, the predecessor is the live session itself.
 	fn stop(
 		&self,
 	) -> (
@@ -1651,9 +1667,9 @@ impl Connection {
 			let predecessor = state
 				.lifecycle
 				.predecessor()
-				// One we left that still serves closes as the live session: its window runs only
-				// while a replacement serves, so its deadline says nothing, and may be past.
-				.filter(|predecessor| session.as_ref() != Some(&predecessor.session) || predecessor.fixed)
+				// One that still serves closes as the live session: its handover runs only while a
+				// replacement serves, so its deadline says nothing, and may be past.
+				.filter(|predecessor| session.as_ref() != Some(&predecessor.session))
 				.map(|predecessor| (predecessor.session.clone(), predecessor.deadline));
 			// A published session owns its graceful close. With no session to
 			// drain, issue the transport close before abort drops a pending SETUP.
@@ -1681,6 +1697,7 @@ impl Connection {
 	) -> crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>> {
 		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
 			.map_err(|_| Error::BackoffHealthy)?
+			.with_target_switch(client.target_switch)
 			.with_tokens(tokens.clone());
 		Ok(match dials {
 			Some(dials) => policy.with_dials(dials),
@@ -1693,6 +1710,8 @@ impl Connection {
 		shared: &Shared,
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
+		initial_addrs: Addrs,
+		addrs: kio::Consumer<Addrs>,
 	) -> crate::Result<()> {
 		// What failed in the dial in flight, for the error if it runs out its deadline.
 		let record = crate::failover::Record::default();
@@ -1719,10 +1738,26 @@ impl Connection {
 		// Whether a dial failed since the last session, which tells a failed walk from a
 		// session that ended too soon.
 		let mut dial_failed = false;
+		// Keep the constructor's value separate from the producer snapshot. A caller can publish
+		// an update immediately after `connect`, before this task gets its first poll.
+		let mut current_addrs = initial_addrs;
 
 		loop {
 			let action = kio::wait(|waiter| {
 				loop {
+					if let Poll::Ready(Ok(updated)) = addrs.poll(waiter, |value| {
+						if **value != current_addrs {
+							Poll::Ready((**value).clone())
+						} else {
+							Poll::Pending
+						}
+					}) {
+						policy
+							.set_targets(updated.as_slice().to_vec())
+							.expect("addresses are never empty");
+						current_addrs = updated;
+						continue;
+					}
 					if let Some((_, attempt)) = dial.as_mut()
 						&& let Poll::Ready(res) = waiter.poll_future(attempt.as_mut())
 					{
@@ -3436,7 +3471,7 @@ mod tests {
 			.unwrap()
 			.with_subscriber(subscriber.clone());
 		let url: Url = format!("tcp://{HOST}:1/").parse().unwrap();
-		let _connection = client.connect(url);
+		let connection = client.connect(url);
 
 		let session_a = accepted_a.recv().await.unwrap();
 
@@ -3469,6 +3504,8 @@ mod tests {
 			.recv()
 			.await
 			.expect("never redialed through the fresh resolve");
+		// The handover runs from here, so the clock must not move first.
+		replaced(&connection.monitor()).await;
 
 		append(&track, b"g1");
 		let mut g1 = sub.recv_group().await.unwrap().unwrap();
@@ -3542,13 +3579,7 @@ mod tests {
 		outlast_fast().await;
 		session_a.goaway(moq_net::goaway::Goaway::new()).unwrap();
 		let session_b = kio::clock::timeout(WAIT, accepted_b.recv()).await.unwrap().unwrap();
-		let mut state = monitor.state();
-		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
-			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-				.await
-				.unwrap()
-				.unwrap();
-		}
+		let state = kio::clock::timeout(WAIT, replaced(&monitor)).await.unwrap();
 
 		// The redial after B's drop fails, so no new session can replace the handed-back one
 		// before the checks read it; a failed redial still reports Migrating.
@@ -3587,6 +3618,15 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(g1.start, 1, "the drained session stopped delivering");
+	}
+
+	/// Wait until a second session replaced the first, returning the state that shows it.
+	async fn replaced(monitor: &Monitor) -> Observation {
+		let mut state = monitor.state();
+		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
+			state = monitor.state_changed(state.revision).await.unwrap();
+		}
+		state
 	}
 
 	/// A subscription to a track `origin` publishes, read through `subscriber`, so the
@@ -3892,7 +3932,7 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		kio::clock::timeout(WAIT, accepted.recv())
+		let _replacement = kio::clock::timeout(WAIT, accepted.recv())
 			.await
 			.expect("never redialed after the close")
 			.unwrap();

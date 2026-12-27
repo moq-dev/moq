@@ -140,7 +140,8 @@ pub(super) enum SubFillState {
 	Active {
 		/// Held only until TRACK_INFO lands and installs the FillTarget on TrackEntry.
 		request: Option<track::GroupFill>,
-		stream: Stream<Transport, Version>,
+		/// Our FIN went out with the SUBSCRIBE, so only the responses are left.
+		reader: Reader<crate::transport::boxed::RecvStream, Version>,
 		frame_end: Option<u64>,
 		started: bool,
 		ended: bool,
@@ -244,8 +245,8 @@ impl SubFillRun {
 				stream.writer.abort(&err);
 				stream.reader.abort(&err);
 			}
-			SubFillState::Active { mut stream, .. } => {
-				stream.reader.abort(&err);
+			SubFillState::Active { mut reader, .. } => {
+				reader.abort(&err);
 			}
 			SubFillState::Open { .. } | SubFillState::Drain { .. } | SubFillState::Done => {}
 		}
@@ -279,8 +280,8 @@ impl Drop for SubFillRun {
 				stream.writer.abort(abort);
 				stream.reader.abort(abort);
 			}
-			SubFillState::Active { mut stream, .. } => {
-				stream.reader.abort(abort);
+			SubFillState::Active { mut reader, .. } => {
+				reader.abort(abort);
 			}
 			SubFillState::Open { .. } | SubFillState::Drain { .. } | SubFillState::Done => {}
 		}
@@ -313,8 +314,8 @@ impl kio::Task for SubFillRun {
 						stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					}
-					SubFillState::Active { mut stream, .. } => {
-						stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
+					SubFillState::Active { mut reader, .. } => {
+						reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					}
 					SubFillState::Open { .. } | SubFillState::Drain { .. } | SubFillState::Done => {}
 				}
@@ -425,29 +426,30 @@ impl kio::Task for SubFillRun {
 						self.finish_err(err);
 						return Poll::Ready(());
 					}
-					if let Err(err) = stream.writer.finish_and_release() {
-						self.finish_err(err);
-						return Poll::Ready(());
-					}
 					let SubFillState::Send {
 						request,
-						stream,
+						stream: Stream { writer, reader },
 						frame_end,
 					} = std::mem::replace(&mut self.state, SubFillState::Done)
 					else {
 						unreachable!()
 					};
+					let closed = writer.closing();
 					self.state = SubFillState::Active {
 						request,
-						stream,
+						reader,
 						frame_end,
 						started: false,
 						ended: false,
 					};
+					if let Err(err) = closed {
+						self.finish_err(err);
+						return Poll::Ready(());
+					}
 				}
 				SubFillState::Active {
 					request,
-					stream,
+					reader,
 					frame_end,
 					started,
 					ended,
@@ -467,7 +469,7 @@ impl kio::Task for SubFillRun {
 							}
 						}
 					}
-					let res = match ready!(self.answers.poll(&mut stream.reader, waiter)) {
+					let res = match ready!(self.answers.poll(reader, waiter)) {
 						Ok(res) => res,
 						Err(looped) => {
 							self.finish_err(looped.into());

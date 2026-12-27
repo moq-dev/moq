@@ -844,11 +844,12 @@ impl Serving {
 		tokio::join!(
 			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
 			OptionFuture::from(predecessor.map(|(old, until)| async move {
-				let until = deadline.min(until);
-				// Only the last serving session needs to stay for accepted clients.
+				// Only the last serving session needs to stay for accepted clients. Its handover
+				// waits for a replacement that will not come, so only this drain bounds it.
 				if live.is_none() {
-					return self.shutdown.drain_dialed(old, until).await;
+					return self.shutdown.drain_dialed(old, deadline).await;
 				}
+				let until = deadline.min(until);
 				tokio::select! {
 					biased;
 					_ = old.closed() => {}

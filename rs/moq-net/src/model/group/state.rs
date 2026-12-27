@@ -467,6 +467,11 @@ impl Handoff {
 		self.read(|head| head.extent, GroupState::extent)
 	}
 
+	/// Whether the failed copy has released a head for recovery.
+	pub(in crate::model) fn salvaged(&self) -> bool {
+		self.salvaged.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+	}
+
 	pub(super) fn read<R>(
 		&self,
 		salvaged: impl FnOnce(&Arc<Head>) -> R,

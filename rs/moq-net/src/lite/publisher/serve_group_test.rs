@@ -1865,6 +1865,85 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 }
 
+/// Cancelling a group stream after its FIN takes back bytes the peer lacks, but never the FIN
+/// alone, which is a clean end.
+#[kio::test]
+async fn cancelling_after_the_fin_spares_what_was_acknowledged() {
+	for version in [Version::Lite06, Version::Lite07] {
+		for all_acked in [true, false] {
+			let session = SinkSession::new(Log::default()).with_unacked_fin();
+			let log = session.log.clone();
+			log.ack(0);
+			let subscription = Subscription {
+				session: crate::driver::Transport::new(session.clone()),
+				id: 0,
+				track_name: "test".into(),
+				priority: PriorityQueue::default(),
+				publisher: 0,
+				group: None,
+				steer: kio::Producer::new(Steer::default()).consume(),
+				steer_seen: Steer::default(),
+				version,
+				stamp: Stamp::new(version, Some(crate::Timescale::MILLI)),
+				outcomes: Default::default(),
+				object_records: false,
+				meta: false,
+			};
+			let track = track_producer("test");
+			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
+				.unwrap();
+			let consumer = group.consume();
+			group.finish().unwrap();
+
+			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+			let mut serve = Box::pin(subscription.serve_group(0, 0, handle, consumer));
+			assert!(futures_util::poll!(serve.as_mut()).is_pending());
+			assert_eq!(log.trail().last(), Some(&(0, Sent::Finish)));
+
+			let written = log.writes.lock().unwrap().len() as u64;
+			log.ack(written - u64::from(!all_acked));
+			drop(serve);
+			let expected = match all_acked {
+				true => vec![],
+				false => vec![StreamError::Cancel.to_code()],
+			};
+			assert_eq!(log.resets(), expected, "{version}, all_acked: {all_acked}");
+		}
+	}
+}
+
+/// Whether a stream lost after its FIN still tells a lite-07 subscriber which group it carried:
+/// a reset of this side's delivers a held header, while an eviction may have beaten it.
+#[test]
+fn a_lost_stream_accounts_for_the_header_it_delivers() {
+	let evicted = Error::Stream(StreamError::Evicted);
+	let cancelled = Error::Stream(StreamError::Cancel);
+	for held in [false, true] {
+		for held_acked in [false, true] {
+			for (preempted, failed, expected) in [
+				(true, Some(&cancelled), held),
+				(false, None, held),
+				(false, Some(&evicted), held_acked),
+				(false, Some(&cancelled), true),
+			] {
+				let fate = StreamFate {
+					held,
+					held_acked,
+					preempted,
+				};
+				assert_eq!(
+					accounts(Version::Lite07, failed, fate),
+					expected,
+					"{fate:?}, {failed:?}"
+				);
+				assert!(!accounts(Version::Lite06, failed, fate), "it accounts for no group");
+			}
+		}
+	}
+}
+
 /// The transport keeps scheduling a finished stream's retransmissions until the
 /// FIN is acknowledged, so queue and SUBSCRIBE_UPDATE reorders still reach it.
 #[kio::test]
@@ -2436,6 +2515,71 @@ async fn lite07_start_names_each_resolved_range_start() {
 		starts(&sent),
 		[(0, Some(4000)), (1, Some(1000)), (2, None), (3, None), (4, Some(0))]
 	);
+}
+
+/// A scoped drop of an aborted successor lets a warm copy re-advertise its held history.
+#[kio::test]
+async fn lite07_re_advertises_held_history_after_an_aborted_successor() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	write_group(&mut track, 0, 0);
+	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	track.set_idle();
+	track.judge_under(Duration::from_secs(1));
+	track
+		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	track.skip_groups(1..2_000);
+	track.drop_received(2_000..2_001, Vec::new());
+
+	let ranges = [
+		live_at(Duration::from_secs(1), 0, Order::Descending),
+		history_at(0, Order::Descending),
+	];
+	let bounds = Bounds::new(&ranges, None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	run.steerings = Steerings::new(Version::Lite07, &ranges);
+	settle_run(&mut run, &mut writer).await;
+	let sent = responses(&mut writer, &log).await;
+	assert_eq!(starts(&sent), [(0, Some(0)), (1, Some(0))]);
+	assert_eq!(group_headers(&session, Version::Lite07), [0]);
+}
+
+/// An absent history group never becomes a fabricated start after an aborted successor.
+#[kio::test]
+async fn lite07_does_not_fabricate_history_after_an_aborted_successor() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	track.set_idle();
+	track.judge_under(Duration::from_secs(1));
+	track
+		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	track.skip_groups(1..2_000);
+	track.drop_received(2_000..2_001, Vec::new());
+
+	let ranges = [
+		live_at(Duration::from_secs(1), 0, Order::Descending),
+		history_at(0, Order::Descending),
+	];
+	let bounds = Bounds::new(&ranges, None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	run.steerings = Steerings::new(Version::Lite07, &ranges);
+	settle_run(&mut run, &mut writer).await;
+	let sent = responses(&mut writer, &log).await;
+	assert_eq!(starts(&sent), [], "sent={sent:?}");
+	assert!(group_headers(&session, Version::Lite07).is_empty());
 }
 
 /// A time range ending before the first group held, or a relay's probe of one time, starts

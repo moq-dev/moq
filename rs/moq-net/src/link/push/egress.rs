@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
 	Error, Path, StreamError,
-	coding::{Reader, Recv, Writer},
+	coding::{Closing, Reader, Recv, Writer},
 	group,
 	lite::{GroupWriter, Version, push},
 	priority::{self, Priority, PriorityHandle},
@@ -47,17 +47,29 @@ enum Stage {
 
 /// The Publish Stream, once it is open.
 struct Opened {
-	writer: Writer<SendStream, Version>,
 	reader: Reader<RecvStream, Version>,
 	sending: Phase,
 }
 
 enum Phase {
 	/// The peer's answer is awaited.
-	Asked,
-	Sending(Box<Outflow>),
+	Asked(Writer<SendStream, Version>),
+	Sending(Writer<SendStream, Version>, Box<Outflow>),
 	/// Every group is delivered or given up, and the peer has yet to say it is done too.
-	Finished,
+	Finished(Closing<SendStream, Version>),
+	/// Between two phases.
+	Over,
+}
+
+impl Phase {
+	/// Reset what the peer does not have yet, saying why.
+	fn abort(self, err: &Error) {
+		match self {
+			Self::Asked(writer) | Self::Sending(writer, _) => writer.abort(err),
+			Self::Finished(closing) => closing.abort(err),
+			Self::Over => {}
+		}
+	}
 }
 
 /// How many groups may wait to be reported lost before no more are opened, for a peer that stops
@@ -155,7 +167,7 @@ impl Egress {
 	fn stop(&mut self, err: &StreamError) {
 		self.call.side.handoff.end(End::Cut(err.clone()));
 		if let Stage::Open(mut open) = std::mem::replace(&mut self.stage, Stage::Closed) {
-			open.writer.stop(&err.clone().into());
+			open.sending.abort(&err.clone().into());
 			open.reader.abort(err.clone());
 		}
 	}
@@ -181,9 +193,8 @@ impl Egress {
 			metadata: Ok(self.shared.exit.role.say(&offer.metadata)),
 		})?;
 		self.stage = Stage::Open(Box::new(Opened {
-			writer,
 			reader,
-			sending: Phase::Asked,
+			sending: Phase::Asked(writer),
 		}));
 		Ok(())
 	}
@@ -218,36 +229,40 @@ impl Egress {
 					}
 				}
 				Stage::Open(open) => {
-					let Opened {
-						writer,
-						reader,
-						sending,
-					} = &mut **open;
+					let Opened { reader, sending } = &mut **open;
 					let step = match sending {
-						Phase::Asked => ready!(poll_asked(writer, reader, waiter)),
-						Phase::Sending(outflow) => ready!(outflow.poll(&self.shared, writer, reader, waiter)),
-						Phase::Finished => ready!(poll_finished(writer, reader, waiter)),
+						Phase::Asked(writer) => ready!(poll_asked(writer, reader, waiter)),
+						Phase::Sending(writer, outflow) => ready!(outflow.poll(&self.shared, writer, reader, waiter)),
+						Phase::Finished(_) => ready!(poll_finished(reader, waiter)),
+						Phase::Over => unreachable!("replaced before the next poll"),
 					};
 					match step {
 						Step::Take(tune) => {
+							let Phase::Asked(writer) = std::mem::replace(sending, Phase::Over) else {
+								unreachable!("only an answer takes the track");
+							};
 							let outflow = Outflow::new(&self.shared, self.id, &self.call, tune);
-							*sending = Phase::Sending(Box::new(outflow));
+							*sending = Phase::Sending(writer, Box::new(outflow));
 							// Reading already, so nothing sent from now on is missed.
 							self.call.side.handoff.tune(tune);
 						}
 						Step::Refuse(code) => {
 							handoff_refuse(&self.call, code);
 							// The peer reads no more of it.
-							writer.stop(&StreamError::Cancel.into());
+							std::mem::replace(sending, Phase::Over).abort(&StreamError::Cancel.into());
 							self.stage = Stage::Closed;
 						}
-						Step::Drained => match writer.finish() {
-							Ok(()) => *sending = Phase::Finished,
-							Err(err) => self.stop(&(&err).into()),
-						},
+						Step::Drained => {
+							let Phase::Sending(writer, _) = std::mem::replace(sending, Phase::Over) else {
+								unreachable!("only a track being sent drains");
+							};
+							match writer.closing() {
+								Ok(closing) => *sending = Phase::Finished(closing),
+								Err(err) => self.stop(&(&err).into()),
+							}
+						}
 						Step::Finish => {
 							self.call.side.handoff.finish();
-							writer.release();
 							self.stage = Stage::Closed;
 						}
 						Step::Cut(err) => self.stop(&err),
@@ -297,12 +312,9 @@ fn poll_asked(
 	})
 }
 
-/// Wait for the peer to say it has all of a track this end finished.
-fn poll_finished(
-	writer: &mut Writer<SendStream, Version>,
-	reader: &mut Reader<RecvStream, Version>,
-	waiter: &kio::Waiter,
-) -> Poll<Step> {
+/// Wait for the peer to say it has all of a track this end finished. Whether it acknowledged the
+/// FIN or stopped the stream, its answer still says how it went.
+fn poll_finished(reader: &mut Reader<RecvStream, Version>, waiter: &kio::Waiter) -> Poll<Step> {
 	loop {
 		return match reader.poll_recv::<Tune>(waiter) {
 			// It crossed the FIN, and changes nothing any more.
@@ -312,11 +324,7 @@ fn poll_finished(
 			Poll::Ready(Recv::Truncated(_) | Recv::Malformed(_)) => {
 				Poll::Ready(Step::Violation("a malformed PUBLISH_UPDATE"))
 			}
-			// Acknowledged or stopped, the answer still says how it went.
-			Poll::Pending => {
-				let _ = writer.poll_flush(waiter);
-				Poll::Pending
-			}
+			Poll::Pending => Poll::Pending,
 		};
 	}
 }

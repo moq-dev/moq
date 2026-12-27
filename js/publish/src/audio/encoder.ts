@@ -206,8 +206,9 @@ export type EncoderProps = Inputs<EncoderInput> & {
 export type EncoderOutput = {
 	/**
 	 * Why nothing is encoding: a fatal encoder error, an invalid setting, a codec that failed to load or
-	 * probe, or a capture that failed to start. Cleared by a new capture source or format, or new encoder
-	 * settings. A capture that fails to change while its last format still delivers is not reported.
+	 * probe, or a capture that failed to start. Cleared by a new capture source or format, new encoder
+	 * settings, or {@link Encoder.retry}, which can't clear an invalid setting. A capture that fails to
+	 * change while its last format still delivers is not reported.
 	 */
 	error: Getter<Error | undefined>;
 	/**
@@ -351,6 +352,9 @@ export class Encoder {
 	// The resolution runs that threw for their current inputs (e.g. invalid codec settings), oldest
 	// first, so no config is coming until one reruns.
 	#failures = new Signal<{ error: Error }[]>([]);
+
+	// Bumped by {@link retry} to rerun a failed codec load or probe with the same inputs.
+	#retries = new Signal(0);
 
 	// Why the capture can't deliver. Only reported: a capture that recovers resumes the same track.
 	#uncaptured = new Signal<Error | undefined>(undefined);
@@ -774,6 +778,8 @@ export class Encoder {
 			this.#config.set(undefined);
 			return;
 		}
+
+		effect.get(this.#retries);
 
 		const resolved = resolve(captured, codec);
 		// Set before the config is listed, so the catalog's first listing declares it.
@@ -1607,6 +1613,8 @@ export class Encoder {
 						// Expired history is a real gap, unlike a loss of demand: end the epoch where the
 						// encoded audio stops, so its last frame isn't stretched across the gap.
 						if (backlog.takeEvicted()) cut();
+						// All in one turn. This burst does not cause the silences heard at a rendition switch: they
+						// are as frequent when it is paced across turns or dropped entirely (measured in #14526).
 						for (;;) {
 							const entry = backlog.peek();
 							if (!entry) break;
@@ -1726,6 +1734,17 @@ export class Encoder {
 		if (failure.peek()) return;
 		failure.set(asError(error));
 		this.#sink.live.peek()?.track.close();
+	}
+
+	/**
+	 * Retry after a failure with the same capture and settings, rebuilding a capture graph that failed to
+	 * start, which every rendition sharing the capture then uses. Does nothing unless `out.error` is set.
+	 */
+	retry(): void {
+		// These can fail together, and one call clears them all.
+		if (this.#fatal.peek()) this.#rearm();
+		if (this.#failures.peek().length > 0) this.#retries.update((n) => n + 1);
+		if (this.#uncaptured.peek()) this.in.capture.peek()?.retry();
 	}
 
 	/**

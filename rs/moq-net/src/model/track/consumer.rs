@@ -653,8 +653,33 @@ impl Consumer {
 		}
 	}
 
+	/// The hand-off of the frames held of group `key` from its first: those of the copy cached, or
+	/// lent for one still to arrive.
+	#[cfg(feature = "async")]
+	fn held_head(&self, key: u64) -> Option<(u64, Arc<group::Handoff>)> {
+		let held = |handoff: Arc<group::Handoff>| Some((handoff.extent()?.frames_from_first()?, handoff));
+		(self.peek_group(key).and_then(|group| held(group.handoff())))
+			.or_else(|| self.with_state(|state| state?.read().loan(key)).and_then(held))
+	}
+
+	/// How many frames of group `key` it holds from the first, or was lent for one still to arrive.
+	#[cfg(feature = "async")]
+	pub(crate) fn head_frames(&self, key: u64) -> Option<u64> {
+		self.held_head(key).map(|(frames, _)| frames)
+	}
+
+	/// Take the head `from`, another copy of the track, holds of group `key` for one that arrives
+	/// here past its first frame, returning how many frames wait for it: `None` when `from` holds
+	/// none, or this copy needs none or has no room.
+	#[cfg(feature = "async")]
+	pub(crate) fn borrow_head(&self, key: u64, from: &Self) -> Option<u64> {
+		let (_, head) = from.held_head(key)?;
+		self.lend_head(key, &head);
+		self.lent_frames(key)
+	}
+
 	/// How many frames of group `key` wait here for a copy that starts past its first to take.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(feature = "async")]
 	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
 		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
@@ -1155,6 +1180,14 @@ impl Consumer {
 			.unwrap_or(end)
 	}
 
+	/// Whether the group cached at `key` spans `time`; see [`TrackState::spans`].
+	pub(in super::super) fn spans(&self, key: u64, time: u64) -> Option<bool> {
+		if let Some(serving) = self.serving() {
+			return serving.spans(key, time);
+		}
+		self.with_state(|state| state?.read().spans(key, time))
+	}
+
 	/// The runs of `keys` outside the span of every group held whole, where one may still start.
 	pub(in super::super) fn outside_spans(&self, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
 		if let Some(serving) = self.serving() {
@@ -1348,6 +1381,16 @@ impl Consumer {
 			return serving.max_age_bound();
 		}
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().max_age_bound()))
+	}
+
+	/// The group its cache cannot be judged below for a finite budget, 0 when it can be
+	/// throughout; see [`TrackState::cache_floor`].
+	pub(crate) fn live_floor(&self) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.live_floor();
+		}
+		self.with_state(|state| state?.read().data.upstream.live_floor)
+			.unwrap_or(0)
 	}
 
 	/// Like [`Self::max_age_bound`], distinguishing an unresolved track (`None`) from a resolved

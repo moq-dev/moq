@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc c443c74044d087822aa18f1202b5106aec905b52dbe5fc307ae900b041b18609 # shrinks to ops = [(2, 0, 1)], wire = true, starts = [(0, 2, None)]
 cc 9f25beb5f5012b3975089a5fa29ffdf0eafecf7b9a39677b6a40249575717545 # shrinks to ops = [], wire = true, starts = [(0, None, None)]
+cc b5029352a54e071b3e5d56ed4358578080447b585c3fb9746b31c6b154ca25bf # shrinks to ops = [(1, 1, 4)], wire = true, starts = [(4, Some(1))]
+cc e86d63f98417195dbef83c7286895e900850e72a38c3af29382dc87ece0c36c8 # shrinks to ops = [(1, 13, 5)], wire = true, starts = [(23, Some(13)), (23, None)]

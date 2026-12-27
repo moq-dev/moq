@@ -78,9 +78,9 @@ impl EndOfTrack {
 		writer.buffer_varint(0)?;
 		writer.buffer_varint(END_OF_TRACK)?;
 		wait!(Flush => writer.poll_flush(waiter))?;
-		// Keeps the stream, and its rank, until the acknowledgement, like `settle`.
-		writer.finish()?;
-		Poll::Ready(wait!(Close => writer.poll_close(waiter)))
+		// Keeps the stream, and its rank, until the acknowledgement.
+		let mut closing: Closing<Ranked<crate::transport::boxed::SendStream>, Version> = writer.closing()?;
+		Poll::Ready(wait!(Close => closing.poll(waiter)))
 	}
 }
 
@@ -250,7 +250,7 @@ pub(super) enum GroupState {
 	/// Every frame is written and the FIN sent: wait for the acknowledgement so a
 	/// late cancel or expiry can still reset the stream.
 	Closed {
-		writer: Writer<crate::transport::boxed::SendStream, Version>,
+		closing: CancelUnacked<crate::transport::boxed::SendStream, Version>,
 	},
 	Done,
 }
@@ -499,8 +499,8 @@ impl GroupServe {
 			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 		}
 		// A REQUEST_UPDATE can move the subscriber priority while this stream is open, and
-		// the session's other group streams can move its rank. Serve and Closed, the only
-		// states holding a writer, apply the change; Open reads the current rank once it
+		// the session's other group streams can move its rank. The states holding a stream
+		// apply the change; Open reads the current rank once it
 		// gets its stream.
 		let mut moved = self.rank.poll_moved(waiter);
 		loop {
@@ -840,33 +840,30 @@ impl GroupServe {
 					};
 					match res {
 						Ok(()) => {
-							let mut writer = writer;
-							match writer.finish() {
-								Ok(()) => {
-									let _ = self.fate.set(Fate::Finished);
-									self.state = GroupState::Closed { writer };
-								}
-								Err(err) => return Poll::Ready(Err(err)),
-							}
+							let closing = CancelUnacked::new(writer.closing()?);
+							let _ = self.fate.set(Fate::Finished);
+							self.state = GroupState::Closed { closing };
 						}
 						Err(err) => return Poll::Ready(Err(err)),
 					}
 				}
-				GroupState::Closed { writer } => {
+				GroupState::Closed { closing } => {
 					if let Some(priority) = moved.take() {
-						writer.set_priority(priority);
+						closing.set_priority(priority);
 					}
 					// Wait until everything is acknowledged by the peer so we can still
-					// cancel the stream. poll_close releases the stream on completion so
-					// the Drop fallback cannot reset the acknowledged stream.
-					let res = match writer.poll_close(waiter) {
+					// cancel the stream.
+					let res = match closing.poll(waiter) {
 						Poll::Ready(res) => res,
-						// Free stale bytes from the send window, including any END_OF_TRACK:
-						// dropping the writer resets the stream. A bare FIN holds no bytes, and
-						// resetting it can turn clean EOF into loss.
-						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
-							self.state = GroupState::Done;
-							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
+						// Free stale bytes from the send window, including any END_OF_TRACK. A bare
+						// FIN holds no bytes, and resetting it can turn clean EOF into loss.
+						Poll::Pending if self.group.poll_expired(waiter) && !closing.acknowledged() => {
+							let err = Error::Stream(StreamError::Old);
+							if let GroupState::Closed { closing } = std::mem::replace(&mut self.state, GroupState::Done)
+							{
+								closing.abort(&err);
+							}
+							return Poll::Ready(Err(err));
 						}
 						Poll::Pending => return Poll::Pending,
 					};

@@ -244,7 +244,7 @@ impl AnnouncePrefix {
 		}
 
 		// Streaming announce updates.
-		Poll::Ready(wait!(Run => {
+		wait!(Run => 'run: {
 			// A draining peer usually stops announcing, and a stale one says nothing at all,
 			// so react to the signal itself; waiting for another message would leave the
 			// route primary until the session finally closed.
@@ -279,11 +279,10 @@ impl AnnouncePrefix {
 						// The publisher FINed: it has nothing (more) to announce for this
 						// prefix (e.g. a publish-only peer). That's a clean completion of
 						// this announce stream, not a session error, so finish our side
-						// and return Ok. Tearing down only the announce stream is correct
+						// below and return Ok. Tearing down only the announce stream is correct
 						// since no further progress can be made, but we must not
 						// propagate an error that would kill the whole connection.
-						stream.writer.finish_and_release().ok();
-						return Poll::Ready(Ok(()));
+						break 'run Poll::Ready(());
 					}
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => break,
@@ -293,7 +292,9 @@ impl AnnouncePrefix {
 			// above. Each route parks on its own waker, so the rest cost nothing.
 			self.announced.poll_serve(&self.subscriber, waiter);
 			Poll::Pending
-		}))
+		});
+		let _ = stream.writer.closing();
+		Poll::Ready(Ok(()))
 	}
 }
 

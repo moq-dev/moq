@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
+import { Distributor } from "@moq/browser/video";
 import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Distributor } from "@moq/video";
 import { Encoder } from "./encoder.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.

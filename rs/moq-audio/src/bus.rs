@@ -226,11 +226,24 @@ enum Queue {
 	/// A [`Positioned`] channel's interleaved samples, the first of which is
 	/// mixed at the bus's next position. Filled under the mixer's lock, so a
 	/// write sees exactly where the mix is.
-	Positioned(VecDeque<f32>),
+	Positioned {
+		data: VecDeque<f32>,
+		/// One tag per queued frame, bounded by the same reach as the PCM.
+		frames: VecDeque<FrameKind>,
+		comfort: crate::comfort::Comfort,
+	},
 	/// A [`Positioned`] channel with a stretch bound, which plays onto the
 	/// positions its writes are due at. Filled under the mixer's lock, as a
 	/// positioned queue is.
 	Stretched(Box<Stretching>),
+}
+
+/// Exact placement can queue several gaps before the mixer reaches them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+	Media,
+	Padding,
+	Comfort,
 }
 
 /// A stretched channel's ring, whose frame clock runs `origin` behind the
@@ -289,9 +302,12 @@ impl Feed {
 	fn skip(&mut self, frames: usize, samples: usize, from: u64, to: u64) {
 		let empty = match &mut self.queue {
 			Queue::Live { ring, .. } => ring.skip_live(frames),
-			Queue::Positioned(queue) => {
-				queue.drain(..samples.min(queue.len()));
-				queue.is_empty()
+			Queue::Positioned {
+				data, frames: kinds, ..
+			} => {
+				data.drain(..samples.min(data.len()));
+				kinds.drain(..frames.min(kinds.len()));
+				data.is_empty()
 			}
 			Queue::Stretched(stretching) => stretching.skip(from, to),
 		};
@@ -324,7 +340,9 @@ impl Feed {
 			}
 			Queue::Stretched(stretching) => {
 				let lead = (stretching.start.saturating_sub(position) as usize * channels).min(output.len());
-				output[..lead].fill(0.0);
+				if lead > 0 {
+					stretching.ring.fill_lead(&mut output[..lead]);
+				}
 				let output = &mut output[lead..];
 				if !output.is_empty() {
 					let now = stretching.clock(position + (lead / channels) as u64);
@@ -333,13 +351,34 @@ impl Feed {
 					self.dry.read(matches!(read, ring::Read::Underflow { .. }));
 				}
 			}
-			Queue::Positioned(queue) => {
-				let queued = queue.len().min(output.len());
-				for (out, sample) in output.iter_mut().zip(queue.drain(..queued)) {
+			Queue::Positioned { data, frames, comfort } => {
+				let queued = data.len().min(output.len());
+				for (out, sample) in output.iter_mut().zip(data.drain(..queued)) {
 					*out = sample;
 				}
+				let mut played = &mut output[..queued];
+				while !played.is_empty() {
+					let kind = frames[0];
+					let count = frames
+						.iter()
+						.take(played.len() / channels)
+						.take_while(|&&k| k == kind)
+						.count();
+					frames.drain(..count);
+					let (run, rest) = played.split_at_mut(count * channels);
+					match kind {
+						FrameKind::Media => comfort.played(run),
+						FrameKind::Comfort => comfort.fill(run),
+						FrameKind::Padding => {}
+					}
+					played = rest;
+				}
 				self.dry.read(queued < output.len());
-				output[queued..].fill(0.0);
+				if queued < output.len() && self.dry.silent {
+					comfort.fill(&mut output[queued..]);
+				} else {
+					output[queued..].fill(0.0);
+				}
 			}
 		}
 	}
@@ -628,8 +667,13 @@ impl Bus {
 		}
 		let channels = self.inner.config.layout.channels() as usize;
 		if stretch.is_zero() {
-			let samples = frames(sample_rate, REACH) * channels;
-			let port = self.open(input, strip, Queue::Positioned(VecDeque::with_capacity(samples)))?;
+			let capacity = frames(sample_rate, REACH);
+			let queue = Queue::Positioned {
+				data: VecDeque::with_capacity(capacity * channels),
+				frames: VecDeque::with_capacity(capacity),
+				comfort: crate::comfort::Comfort::new(sample_rate, channels),
+			};
+			let port = self.open(input, strip, queue)?;
 			return Ok(Positioned {
 				port,
 				stretch: None,
@@ -637,7 +681,7 @@ impl Bus {
 			});
 		}
 
-		let (prod, cons) = ring::channel(
+		let (mut prod, mut cons) = ring::channel(
 			channels,
 			sample_rate,
 			sample_rate,
@@ -649,9 +693,10 @@ impl Bus {
 				// window, then as much as a write may reach past the clock.
 				capacity: stretch + WINDOW + REACH,
 				correction: ring::Correction::Stretch,
-				comfort: false,
+				comfort: true,
 			},
 		);
+		prod.tag_device(&mut cons);
 		// Writes land before the first advance, as an exact channel's do.
 		cons.start();
 		let stretching = Stretching {
@@ -1481,7 +1526,7 @@ impl Positioned {
 	///
 	/// Refuses a NaN or infinite sample, as [`Live::write`] does.
 	pub fn write(&mut self, position: u64, data: &[u8]) -> Result<(), Error> {
-		self.place(position, data, false).map(|_| ())
+		self.place(position, data, false, 0).map(|_| ())
 	}
 
 	/// The next frame the bus mixes, or `None` once the bus is gone.
@@ -1519,7 +1564,12 @@ impl Positioned {
 	/// no underrun until the write after a [`resume`](Self::resume).
 	pub(crate) fn silence(&mut self) {
 		self.resuming = false;
-		self.port.feed(|feed| feed.dry.silent = true);
+		self.port.feed(|feed| {
+			feed.dry.silent = true;
+			if let Some(stretched) = &mut self.stretch {
+				stretched.prod.silence();
+			}
+		});
 	}
 
 	/// The next write ends the silence declared before it.
@@ -1552,13 +1602,14 @@ impl Positioned {
 	/// already holds is cut. Either way, so is the tail past the bus's reach or
 	/// the channel's room. Checked under the mixer's lock, so the bus advancing
 	/// meanwhile only leaves more room.
-	pub(crate) fn write_within(&mut self, position: u64, data: &[u8]) -> Result<usize, Error> {
-		self.place(position, data, true)
+	/// The first `padding` frames are generated silence, excluded from the measured background.
+	pub(crate) fn write_within(&mut self, position: u64, data: &[u8], padding: usize) -> Result<usize, Error> {
+		self.place(position, data, true, padding)
 	}
 
 	/// Mix `data` at `position`, refusing it whole or, when `within`, cutting what
 	/// does not fit. Returns how many input frames were mixed.
-	fn place(&mut self, position: u64, data: &[u8], within: bool) -> Result<usize, Error> {
+	fn place(&mut self, position: u64, data: &[u8], within: bool, mut padding: usize) -> Result<usize, Error> {
 		let pcm = self.port.pcm(data)?;
 		let pcm = match &self.port.remix {
 			Some(remix) => remix.process(&pcm).into(),
@@ -1625,22 +1676,38 @@ impl Positioned {
 				}
 				stretching.restart(position.max(next));
 			}
+			if self.resuming {
+				// A queued tail plays before the pause. A dry queue already
+				// waits for the write at `start`, outside the ring.
+				let gap = position.saturating_sub(stretching.due.max(stretching.start).max(next));
+				stretched.prod.resume_after(gap as usize);
+			}
 			feed.dry.wrote(std::mem::take(&mut self.resuming));
-			let _ = stretched.prod.push(pcm);
+			let (quiet, media) = pcm.split_at(padding.min(frames as usize) * channels);
+			if !quiet.is_empty() {
+				stretched.prod.push_pcm(quiet, true);
+			}
+			if !media.is_empty() {
+				stretched.prod.push(media);
+			}
 			stretching.due = position + frames;
 			let due = stretching.clock(stretching.due);
 			stretched.prod.due_frame(due, stretched.bound);
 			return Ok(frames as usize);
 		}
 
-		let Queue::Positioned(queue) = &mut feed.queue else {
+		let Queue::Positioned {
+			data, frames: kinds, ..
+		} = &mut feed.queue
+		else {
 			unreachable!("a positioned channel feeds a positioned queue");
 		};
-		let end = next + (queue.len() / channels) as u64;
+		let end = next + kinds.len() as u64;
 		if within && position < end {
 			// The head the bus already mixed, or that overlaps this channel's audio.
 			let cut = (end - position).min(frames);
 			pcm = &pcm[cut as usize * channels..];
+			padding = padding.saturating_sub(cut as usize);
 			frames -= cut;
 			position = end;
 		}
@@ -1657,9 +1724,19 @@ impl Positioned {
 				"bus position {position} overlaps this channel's audio, which runs to {end}"
 			)));
 		}
+		let gap = (position - end) as usize;
+		let kind = if self.resuming && feed.dry.silent {
+			FrameKind::Comfort
+		} else {
+			FrameKind::Padding
+		};
 		feed.dry.wrote(std::mem::take(&mut self.resuming));
-		queue.extend(std::iter::repeat_n(0.0, (position - end) as usize * channels));
-		queue.extend(pcm.iter().copied());
+		data.extend(std::iter::repeat_n(0.0, gap * channels));
+		data.extend(pcm.iter().copied());
+		let padding = padding.min(frames as usize);
+		kinds.extend(std::iter::repeat_n(kind, gap));
+		kinds.extend(std::iter::repeat_n(FrameKind::Padding, padding));
+		kinds.extend(std::iter::repeat_n(FrameKind::Media, frames as usize - padding));
 		Ok(frames as usize)
 	}
 
@@ -1717,7 +1794,7 @@ fn queued(bus: &Weak<Inner>, strip: StripKey, id: u64) -> bool {
 		.and_then(|source| source.channels.iter().find(|feed| feed.id == id));
 	feed.is_some_and(|feed| match &feed.queue {
 		Queue::Live { ring, .. } => ring.available() > 0,
-		Queue::Positioned(queue) => !queue.is_empty(),
+		Queue::Positioned { data, .. } => !data.is_empty(),
 		Queue::Stretched(stretching) => stretching.ring.available() > 0,
 	})
 }

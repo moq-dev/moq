@@ -3,12 +3,16 @@ import { Duration, yieldNow } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import type { Grant, Request } from "../auth.ts";
 import { useManualClock } from "../clock.test-util.ts";
+// Loaded up front: a moq-transport session imports it on first use, which a Manual clock cannot wait out.
+import "../ietf/connection.ts";
+import { captureGoaway } from "../ietf/goaway.test-util.ts";
 import { ALPN } from "../ietf/version.ts";
 import { AnnounceStream } from "../lite/announce_stream.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
+import { Stream } from "../stream.ts";
 import { Timestamp } from "../time.ts";
 import { wireOf } from "../wire.ts";
 import { accept } from "./accept.ts";
@@ -29,6 +33,8 @@ afterEach(() => {
 interface Dial {
 	server: WebTransport;
 	closed: boolean;
+	/** Send a GOAWAY, naming a deadline where the wire carries one. */
+	goaway: (timeout?: Duration) => Promise<void>;
 }
 
 const manual = useManualClock();
@@ -58,7 +64,8 @@ function relay({ serving, consume, accepted, protocol = Lite.ALPN_07 }: RelayPro
 		const pair = createMockTransportPair(protocol);
 		const index = dials.length;
 		const publish = serving?.(index) ?? origin;
-		const dial: Dial = { server: pair.server, closed: false };
+		const goaway = protocol === ALPN.DRAFT_22 ? captureGoaway(pair.server) : () => liteGoaway(pair.server);
+		const dial: Dial = { server: pair.server, closed: false, goaway };
 		dials.push(dial);
 		const closed = () => {
 			dial.closed = true;
@@ -73,6 +80,26 @@ function relay({ serving, consume, accepted, protocol = Lite.ALPN_07 }: RelayPro
 	};
 	globalThis.WebTransport = stub as typeof WebTransport;
 	return { dials, origin };
+}
+
+async function liteGoaway(server: WebTransport): Promise<void> {
+	const stream = await Stream.open(server, { version: Lite.Version.DRAFT_07 });
+	await stream.writer.u53(Lite.StreamId.Goaway);
+	await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_07);
+}
+
+/** Lets the installed transport's dials be refused for a while. */
+function refusable(): { refusing: boolean } {
+	const gate = { refusing: false };
+	const serve = globalThis.WebTransport;
+	const stub: unknown = function RefusingWebTransport(to: string | URL) {
+		if (!gate.refusing) return new serve(to);
+		const refused = Promise.reject(new Error("refused"));
+		refused.catch(() => {});
+		return { ready: refused, closed: refused, close() {} };
+	};
+	globalThis.WebTransport = stub as typeof WebTransport;
+	return gate;
 }
 
 // Run the mock sessions, letting time pass only once they settle, until `pred` holds.
@@ -305,16 +332,8 @@ test("a predecessor serving again after its synced successor closed is not retir
 test("a successor that closes stops the window of the session we left", async () => {
 	const clock = manual();
 	const served = new OriginProducer();
-	let refusing = false;
 	const { dials } = relay({ serving: (dial) => (dial === 0 ? served : new OriginProducer()) });
-	const serve = globalThis.WebTransport;
-	const stub: unknown = function RefusingWebTransport(to: string | URL) {
-		if (!refusing) return new serve(to);
-		const refused = Promise.reject(new Error("refused"));
-		refused.catch(() => {});
-		return { ready: refused, closed: refused, close() {} };
-	};
-	globalThis.WebTransport = stub as typeof WebTransport;
+	const gate = refusable();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const reload = new Reload({
 		url,
@@ -331,7 +350,7 @@ test("a successor that closes stops the window of the session we left", async ()
 		await elapse(clock, () => dials.length === 2 && reload.established.peek() !== first);
 
 		// The only session serving outlives the window its closed successor started.
-		refusing = true;
+		gate.refusing = true;
 		dials[1]?.server.close();
 		await elapse(clock, () => reload.established.peek() === first);
 		for (let i = 0; i < 20; i++) await clock.advance(Duration.secs(1));
@@ -339,7 +358,7 @@ test("a successor that closes stops the window of the session we left", async ()
 		expect(dials[0]?.closed).toBe(false);
 
 		// The next successor starts it again.
-		refusing = false;
+		gate.refusing = false;
 		await elapse(clock, () => dials.length === 3 && reload.established.peek() !== first);
 		const replaced = clock.now();
 		await elapse(clock, () => dials[0]?.closed === true);
@@ -347,6 +366,121 @@ test("a successor that closes stops the window of the session we left", async ()
 	} finally {
 		reload.close();
 		warn.mockRestore();
+	}
+});
+
+// moq-lite's GOAWAY carries no deadline, though its sender may still enforce one by closing.
+for (const [version, protocol, timeout] of [
+	["moq-transport-22", ALPN.DRAFT_22, Duration.secs(60)],
+	[Lite.ALPN_07, Lite.ALPN_07, undefined],
+] as const) {
+	test(`a session drained over ${version} serves until replaced`, async () => {
+		const clock = manual();
+		const served = new OriginProducer();
+		const { dials } = relay({ protocol, serving: (dial) => (dial === 0 ? served : new OriginProducer()) });
+		const gate = refusable();
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const window = Duration.secs(5);
+		const reload = new Reload({
+			url,
+			websocket: { enabled: false },
+			versions: [version],
+			goaway: { handover: window },
+		});
+		try {
+			await elapse(clock, () => reload.established.peek() !== undefined);
+			const first = reload.established.peek();
+			busy(first, served);
+			await clock.advance(Duration.secs(2));
+
+			// Nothing replaces it for far longer than the window.
+			gate.refusing = true;
+			await dials[0]?.goaway(timeout);
+			for (let i = 0; i < 20; i++) await clock.advance(Duration.secs(1));
+			expect(reload.established.peek()).toBe(first);
+			expect(dials[0]?.closed).toBe(false);
+
+			// A replacement starts the window, and closing within it stops it.
+			gate.refusing = false;
+			await elapse(clock, () => dials.length === 2 && reload.established.peek() !== first);
+			await clock.advance(Duration.secs(2));
+			gate.refusing = true;
+			dials[1]?.server.close();
+			await elapse(clock, () => reload.established.peek() === first);
+			for (let i = 0; i < 10; i++) await clock.advance(Duration.secs(1));
+			expect(reload.established.peek()).toBe(first);
+			expect(dials[0]?.closed).toBe(false);
+
+			// The next replacement starts it again.
+			gate.refusing = false;
+			await elapse(clock, () => dials.length === 3 && reload.established.peek() !== first);
+			const replaced = clock.now();
+			await elapse(clock, () => dials[0]?.closed === true);
+			expect(clock.now().since(replaced)).toEqual(window);
+		} finally {
+			reload.close();
+			warn.mockRestore();
+		}
+	});
+}
+
+test("a drained session nothing replaces ends once the redials give up", async () => {
+	const clock = manual();
+	const served = new OriginProducer();
+	const { dials } = relay({ serving: () => served });
+	const gate = refusable();
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const timeout = Duration.secs(20);
+	const reload = new Reload({
+		url,
+		websocket: { enabled: false },
+		backoff: { timeout },
+		goaway: { handover: Duration.secs(1) },
+	});
+	try {
+		await elapse(clock, () => reload.established.peek() !== undefined);
+		busy(reload.established.peek(), served);
+		await clock.advance(Duration.secs(2));
+
+		gate.refusing = true;
+		const drained = clock.now();
+		await dials[0]?.goaway();
+		await elapse(clock, () => dials[0]?.closed === true);
+		expect(clock.now().since(drained).ge(timeout)).toBe(true);
+		expect(reload.error.peek()).toBeDefined();
+		expect(reload.established.peek()).toBeUndefined();
+	} finally {
+		reload.close();
+		warn.mockRestore();
+	}
+});
+
+test("the peer's deadline ends a drained session within its replacement's window", async () => {
+	const clock = manual();
+	const served = new OriginProducer();
+	const { dials } = relay({
+		protocol: ALPN.DRAFT_22,
+		serving: (dial) => (dial === 0 ? served : new OriginProducer()),
+	});
+	const reload = new Reload({
+		url,
+		websocket: { enabled: false },
+		versions: ["moq-transport-22"],
+		goaway: { handover: Duration.secs(5) },
+	});
+	try {
+		await elapse(clock, () => reload.established.peek() !== undefined);
+		const first = reload.established.peek();
+		busy(first, served);
+		await clock.advance(Duration.secs(2));
+		const sent = clock.now();
+		await dials[0]?.goaway(Duration.secs(3));
+		await elapse(clock, () => dials.length === 2 && reload.established.peek() !== first);
+		await elapse(clock, () => dials[0]?.closed === true);
+		expect(clock.now().since(sent)).toEqual(Duration.secs(3));
+		expect(dials[1]?.closed).toBe(false);
+	} finally {
+		reload.close();
 	}
 });
 

@@ -288,9 +288,6 @@ interface SubscribeEntry {
 	timeFloors?: Map<bigint, bigint>;
 	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
 	startsChanged: Signal<number>;
-	// The narrowest max in milliseconds each placed live join range was ever asked under, by Range ID:
-	// an update never reopens a group the publisher dropped under it.
-	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
 	// What `#declareFeed` last declared, so an unchanged one is not declared again.
@@ -324,6 +321,13 @@ interface SubscribeEntry {
 	// readers wait on, asking only where the publisher starts it, and one for each live join they
 	// wait on that no unanswered range asks. Like a fill's, it says nothing of where the live feed is.
 	probeIds: Set<bigint>;
+	// The `hooks.dropsRevision` each live range an update added was asked at, by Range ID: the SUBSCRIBE's
+	// go out before the copy holds anything. Mirrors the Rust `SubStream::asked`.
+	askedAt: Map<bigint, number>;
+	// The Range IDs whose SUBSCRIBE_START named a group the publisher skipped since they were asked, so it
+	// places no time (see `withdraw`). Mirrors the Rust `SubStream::withdrawn`.
+	withdrawn: Set<bigint>;
+	doubts: Doubts;
 	// The groups the fills' ranges ask for, as last sent: widened with the demand's ranges until
 	// they fit, so a run may cover more than the fills ask.
 	fillGroups: readonly Run[];
@@ -1835,8 +1839,15 @@ export class Subscriber {
 		const requested = hooks.requested(entry.track);
 		const released = hooks.trackReleased(entry.track);
 		const scoped = hooks.hasScopedDrops(entry.track);
+		const retractions = hooks.retractions(entry.track);
 		const probes = new Map<bigint, TimeProbe>();
 		const answers = new Map<bigint, bigint | undefined>();
+		// The `hooks.dropsRevision` each time was last asked at.
+		const askedAt = new Map<bigint, number>();
+		const doubts = new Doubts();
+		// Whether an answer placing `time` names a group the publisher skipped since it was asked.
+		const withdrawn = (time: bigint, start: bigint | undefined) =>
+			doubts.withdraw(entry.track, time, start, askedAt.get(time) ?? 0);
 		try {
 			while (released.peek() === undefined) {
 				if (this.#quicClosed.peek()) throw await closeError(this.#quic);
@@ -1852,8 +1863,18 @@ export class Subscriber {
 					return;
 				const current = requested.peek();
 				const priority = rangesPolicy(current === undefined ? [] : wireHeld(current).ranges).priority;
-				let moved = false;
+				let moved = doubts.retracted(entry.track);
 				let refused = false;
+				doubts.retain(asks);
+				const started = [...probes].map(([time, { start }]) => [time, start.peek()?.group] as const);
+				doubts.watch(entry.track, [...started, ...answers]);
+				// One whose answer names a group the publisher skipped since is asked again.
+				for (const [time, start] of answers) {
+					if (!withdrawn(time, start)) continue;
+					moved = answers.delete(time) || moved;
+					probes.get(time)?.recovery.cancel();
+					probes.delete(time);
+				}
 				for (const time of answers.keys()) {
 					if (!asks.has(time)) moved = answers.delete(time) || moved;
 				}
@@ -1866,6 +1887,12 @@ export class Subscriber {
 					const done = probe.done.peek();
 					const start = probe.start.peek();
 					if (asks.has(time) && !answers.has(time)) {
+						// Asked again below, whether or not its group ever lands.
+						if (start && withdrawn(time, start.group)) {
+							probe.recovery.cancel();
+							probes.delete(time);
+							continue;
+						}
 						if (
 							start &&
 							(start.group === undefined || start.group > time || probe.recovery.arrived() || done)
@@ -1893,17 +1920,20 @@ export class Subscriber {
 						refused = true;
 						continue;
 					}
+					askedAt.set(time, hooks.dropsRevision(entry.track));
 					const start = new Once<{ group: bigint | undefined }>();
 					const done = new Once<Refused[]>();
 					const recovery = this.#recover(broadcast, consumed, entry, { time, start }, priority);
 					void recovery.done.then((refused) => done.set(refused));
 					probes.set(time, { recovery, start, done });
 				}
+				for (const time of askedAt.keys()) if (!answers.has(time) && !probes.has(time)) askedAt.delete(time);
 				if (moved) hooks.timeStarts(entry.track, answers);
 				// A refusal may leave other probes without readers. Recheck before parking.
 				if (refused) continue;
 				await Signal.race(
 					requested,
+					retractions,
 					released,
 					demand.wanted,
 					entry.fillsChanged,
@@ -2143,11 +2173,13 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinBudgets: new Map(),
 			sent: 0,
 			stream: { kind: "setup" },
 			fillIds: new Set(),
 			probeIds: new Set(),
+			askedAt: new Map(),
+			withdrawn: new Set(),
+			doubts: new Doubts(),
 			fillGroups: [],
 			fillsChanged: new Signal(0),
 			broadcast: msg.broadcast,
@@ -2775,7 +2807,6 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinBudgets: new Map(),
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
@@ -2788,6 +2819,9 @@ export class Subscriber {
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
+			askedAt: new Map(),
+			withdrawn: new Set(),
+			doubts: new Doubts(),
 			fillGroups: [],
 			fillsChanged: new Signal(0),
 		};
@@ -3477,6 +3511,9 @@ export class Subscriber {
 		let sentPriority = msg.priority;
 		// The time starts the readers waited on as the last update went out.
 		let sentAsks: bigint[] = [];
+		// The retractions of what placed them by then: each has the ones still waiting asked again.
+		const retractions = hooks.retractions(track);
+		let sentRetractions = retractions.peek();
 		// The terms the publisher last heard; an update restating them tells it nothing.
 		let live = new SubscribeUpdate({
 			priority: msg.priority,
@@ -3513,6 +3550,7 @@ export class Subscriber {
 			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
 			// Lite-07 asks upstream to place each time start the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
+			const retracted = retractions.peek();
 			// Lite-07 asks the held fills' groups through the same subscription, each at the fills' own
 			// priority and order; a wire before it carries one policy, the demand's or the more urgent
 			// fills'.
@@ -3534,11 +3572,19 @@ export class Subscriber {
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
 					(fillGroups.length === 0 || fills?.maxDelay === sentFillMaxDelay) &&
 					sameList(asks, sentAsks) &&
+					retracted === sentRetractions &&
 					this.#sameSubscription(current, lastSent))
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
 				const next = await race([
-					Signal.race(hooks.requested(track), pending, edge, entry.fillsChanged, entry.startsChanged),
+					Signal.race(
+						hooks.requested(track),
+						retractions,
+						pending,
+						edge,
+						entry.fillsChanged,
+						entry.startsChanged,
+					),
 					stopped,
 				]);
 				if (next === null) return;
@@ -3600,21 +3646,19 @@ export class Subscriber {
 						fillPolicy,
 					),
 				);
+				if (withdraw(entry) || retracted !== sentRetractions) this.#reportStarts(entry);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out go
 				// once an answer lets the readers waiting on others go. Each asks on behalf of the
 				// demand's readers, at what the demand asks as a whole.
-				const asked = probes(asks, fitted.ranges).map((probe) => withPolicy(probe, demandPolicy));
+				const asked = probes(asks, fitted.ranges, entry).map((probe) => withPolicy(probe, demandPolicy));
 				const probed = Fit.fitAfter(budget, [...fitted.ranges, ...fillRanges], asked);
 				// The demand's ranges, then the probes, then the fills'.
-				const kindOf = (id: bigint): RangeKind =>
-					entry.fillIds.has(id) ? "fill" : entry.probeIds.has(id) ? "probe" : "demand";
-				// Before a retune moves it: the publisher may drop a group under the max asked until then.
-				for (const [id, range] of entry.live.entries()) {
-					const joined = range.start?.joined;
-					if (joined === undefined) continue;
-					const asked = entry.joinBudgets.get(id) ?? NO_MAX_DELAY;
-					entry.joinBudgets.set(id, Math.min(asked, wireBudget(joined.max)));
-				}
+				const kindOf = (id: bigint): RangeKind => {
+					if (entry.fillIds.has(id)) return "fill";
+					if (!entry.probeIds.has(id)) return "demand";
+					return entry.withdrawn.has(id) ? "withdrawn" : "probe";
+				};
+				const assigned = entry.live.next();
 				const edited = entry.live.edit([...fitted.ranges, ...probed, ...fillRanges], {
 					probes: probed.length,
 					fills: fillRanges.length,
@@ -3622,7 +3666,11 @@ export class Subscriber {
 				});
 				edit = edited;
 				for (const id of entry.starts.keys()) if (!entry.live.get(id)) entry.starts.delete(id);
-				for (const id of entry.joinBudgets.keys()) if (!entry.live.get(id)) entry.joinBudgets.delete(id);
+				for (const id of entry.withdrawn) if (!entry.live.get(id)) entry.withdrawn.delete(id);
+				for (const id of entry.askedAt.keys()) if (!entry.live.get(id)) entry.askedAt.delete(id);
+				const revision = hooks.dropsRevision(entry.track);
+				for (let id = assigned; id < entry.live.next(); id++) entry.askedAt.set(id, revision);
+				entry.doubts.retain(new Set([...entry.live.entries()].map(([, range]) => askedFrom(range))));
 				// Before the update reaches the wire, as the SUBSCRIBE did.
 				hooks.judgeUnder(entry.track, narrowest(entry.live));
 				for (const id of entry.fillIds) if (!entry.live.get(id)) entry.fillIds.delete(id);
@@ -3703,41 +3751,32 @@ export class Subscriber {
 			sentFillMaxDelay = fills?.maxDelay;
 			sentPriority = priority;
 			sentAsks = asks;
+			sentRetractions = retracted;
 		}
 	}
 
 	#reportStarts(entry: SubscribeEntry): void {
-		// Where the publisher started each live range asked from a group's start, a placed join's with no
-		// max age, or from the oldest group as time 0, which a reader's time start there resolves to
-		// when the copy can't place it among its groups; and the oldest group it holds and how far it
+		// Where the publisher started each live range asked from a time, or from the oldest group as time
+		// 0, which a reader's time start there resolves to when the copy can't place it among its
+		// groups; and the oldest group it holds and how far it
 		// follows the live edge, where a reader's live join starts. Mirrors the Rust
 		// `SubStream::report_starts`.
+		const withdrawn = withdraw(entry);
 		const times: [bigint, bigint | undefined][] = [];
 		for (const id of entry.live.ids()) {
 			const range = entry.live.get(id);
-			if (range === undefined || !entry.starts.has(id)) continue;
+			if (range === undefined || !entry.starts.has(id) || entry.withdrawn.has(id)) continue;
 			// Undefined for a range with no group to deliver.
 			const at = entry.starts.get(id);
-			// It says which groups the publisher holds behind the live edge, not where a time is.
-			if (range.start?.live !== undefined) continue;
-			// A max age, now or under a retune since, may start a placed join past groups the publisher
-			// still holds, as stale for it alone, so its answer proves nothing of history. Its readers
-			// are placed already.
-			const joined = range.start?.joined;
-			if (
-				joined !== undefined &&
-				Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(joined.max)) < NO_MAX_DELAY
-			)
-				continue;
-			// An exact-group Position start is not a time-containment query.
-			if (range.start?.absolute !== undefined) continue;
-			const asked = range.start?.time ?? joined?.absolute ?? 0n;
+			const asked = askedFrom(range);
+			if (asked === undefined) continue;
 			// One with no group to deliver says nothing of its time unless it reaches it.
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}
 		hooks.timeStarts(entry.track, times);
 		hooks.reportOldest(entry.track, oldest(entry));
 		hooks.reportLatest(entry.track, latest(entry));
+		if (withdrawn) hooks.askAgain(entry.track);
 	}
 
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
@@ -4026,7 +4065,7 @@ export class Subscriber {
 				throw new StreamError(StreamCode.DeliveryTimeout, { message: "stalled" });
 			});
 			const end = await race([
-				entry.filling === "range" ? untilAbandoned(producer, frames) : frames,
+				entry.filling === "range" ? untilAbandoned(producer, frames, track) : frames,
 				quiet,
 				...feed,
 			]);
@@ -4414,19 +4453,28 @@ async function untilClosed<T>(group: netGroup.Producer, step: Promise<T>): Promi
 }
 
 // Resolve once no reader wants `group`, or it closed.
-async function groupUnwanted(group: netGroup.Producer): Promise<void> {
+async function groupUnwanted(group: netGroup.Producer, range?: track.Producer): Promise<void> {
 	const demand = group.demand();
-	while (demand.wanted.peek() && demand.closed.peek() === undefined) {
-		await Signal.race(demand.wanted, demand.closed);
+	while (demand.closed.peek() === undefined) {
+		if (demand.wanted.peek()) {
+			await Signal.race(demand.wanted, demand.closed);
+			continue;
+		}
+		// A switching reader may discard a duplicate header. Its first frame can
+		// still date an earlier group, as long as someone reads the track.
+		if (!range || hooks.groupSpan(group).started) return;
+		const readers = range.demand();
+		if (!readers.wanted.peek() || readers.closed.peek() !== undefined) return;
+		await Signal.race(demand.closed, readers.wanted, readers.closed, hooks.groupWrites(group));
 	}
 }
 
 // Like untilClosed, but also cancels once every reader has left. Demand is level-triggered, so a
 // caller that coalesces onto the group before the check re-arms it.
-async function untilAbandoned<T>(group: netGroup.Producer, step: Promise<T>): Promise<T> {
+async function untilAbandoned<T>(group: netGroup.Producer, step: Promise<T>, range?: track.Producer): Promise<T> {
 	const idle: unique symbol = Symbol("idle");
 	for (;;) {
-		const value = await untilClosed(group, race([step, groupUnwanted(group).then((): typeof idle => idle)]));
+		const value = await untilClosed(group, race([step, groupUnwanted(group, range).then((): typeof idle => idle)]));
 		if (value !== idle) return value as T;
 		if (!group.demand().wanted.peek()) {
 			// Close here rather than where the error lands, so no fetch coalesces onto the group
@@ -4553,15 +4601,103 @@ function followsLive(range: WireRange): boolean {
 }
 
 // The probes to ask for `asks`, each a time start the copy's readers wait on, beside the demand's
-// `ranges`: a demand range from the same time answers it already. Mirrors the Rust `probes`.
-function probes(asks: readonly bigint[], ranges: readonly WireRange[]): WireRange[] {
+// `ranges`: a demand range from the same time answers it already, unless `entry` withdrew that answer.
+// Mirrors the Rust `probes`.
+function probes(asks: readonly bigint[], ranges: readonly WireRange[], entry: SubscribeEntry): WireRange[] {
 	if (asks.length === 0) return [];
 	const answered = new Set<bigint>();
 	for (const { start } of ranges) {
 		const time = start?.time;
 		if (time !== undefined) answered.add(time);
 	}
+	for (const id of entry.withdrawn) {
+		const time = entry.live.get(id)?.start?.time;
+		if (time !== undefined) answered.delete(time);
+	}
 	return asks.filter((time) => !answered.has(time)).map(probe);
+}
+
+// The time the live range `range` asks from, which its answer places: 0 for the oldest group.
+// Undefined for one whose answer says nothing of the group containing a time. Mirrors the Rust
+// `asked_from`.
+function askedFrom(range: WireRange): bigint | undefined {
+	// It says which groups the publisher holds behind the live edge, not where a time is.
+	if (range.start?.live !== undefined) return undefined;
+	// A position, or a join placed at one, starts no lower than itself, so its answer says nothing of the
+	// group before it, which may still contain that time.
+	if (range.start?.absolute !== undefined || range.start?.joined !== undefined) return undefined;
+	return range.start?.time ?? 0n;
+}
+
+// The group an answer names as the one containing `time`: undefined when it starts past it. Mirrors the Rust
+// `containing`.
+function containing(time: bigint, start: bigint | undefined): bigint | undefined {
+	return start !== undefined && start <= time ? start : undefined;
+}
+
+// The answers a copy withdrew, as the publisher skipped the group each names since its range was asked. The
+// copy watches that group from the answer on (see `hooks.watchSkips`), so the same answer from a range asked
+// later stands until the group itself is skipped, whatever else is. That happens once, so a time is asked
+// again at most twice for each group it is placed at: once in doubt, as a skip the copy had no room to
+// remember may have named the group, and once for certain. Mirrors the Rust `Doubts`.
+class Doubts {
+	// The start last withdrawn by time, watched while the time is asked again.
+	#times = new Map<bigint, bigint>();
+	// The `hooks.retractions` last seen.
+	#retractions = 0;
+
+	// Watch the groups `answers` name for their times, and those withdrawn: call it before each pass over
+	// them, so a withdrawn one is watched before its time is asked again.
+	watch(track: track.Producer, answers: Iterable<readonly [bigint, bigint | undefined]>): void {
+		const named = [...this.#times.values()];
+		for (const [time, start] of answers) {
+			const group = containing(time, start);
+			if (group !== undefined) named.push(group);
+		}
+		hooks.watchSkips(track, named);
+	}
+
+	// Whether the answer placing `time` at `start`, from a range asked at drops `asked`, names as the group
+	// containing it one skipped since; see `hooks.skippedSince`.
+	withdraw(track: track.Producer, time: bigint, start: bigint | undefined, asked: number): boolean {
+		const group = containing(time, start);
+		if (group === undefined || !hooks.skippedSince(track, group, asked)) return false;
+		this.#times.set(time, group);
+		return true;
+	}
+
+	// Whether the copy withdrew a report since the last call, which the answers that stand repeat.
+	retracted(track: track.Producer): boolean {
+		const last = this.#retractions;
+		this.#retractions = hooks.retractions(track).peek();
+		return this.#retractions !== last;
+	}
+
+	// Forget the times outside `kept`.
+	retain(kept: ReadonlySet<bigint | undefined>): void {
+		for (const time of this.#times.keys()) if (!kept.has(time)) this.#times.delete(time);
+	}
+}
+
+// Withdraw each answer naming, as the group containing its time, one the publisher skipped since the range
+// was asked, whichever the copy heard first, so no report repeats it. Returns whether any was. Mirrors the
+// Rust `SubStream::withdraw`.
+function withdraw(entry: SubscribeEntry): boolean {
+	const answers: [bigint, bigint | undefined][] = [];
+	for (const [id, start] of entry.starts) {
+		const range = entry.live.get(id);
+		const time = range && askedFrom(range);
+		if (time !== undefined) answers.push([time, start]);
+	}
+	entry.doubts.watch(entry.track, answers);
+	const before = entry.withdrawn.size;
+	for (const [id, start] of entry.starts) {
+		const range = entry.live.get(id);
+		const time = range && askedFrom(range);
+		if (time === undefined || entry.withdrawn.has(id)) continue;
+		if (entry.doubts.withdraw(entry.track, time, start, entry.askedAt.get(id) ?? 0)) entry.withdrawn.add(id);
+	}
+	return entry.withdrawn.size !== before;
 }
 
 // The narrowest max in milliseconds among the live joins of `live`, {@link NO_MAX_DELAY} for none:

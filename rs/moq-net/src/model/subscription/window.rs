@@ -90,6 +90,14 @@ pub(in crate::model) trait Holdings {
 		Reach::Held(None)
 	}
 
+	/// The time a live join starts at, `latest` being the latest group: `budget` behind the live
+	/// edge, where a history handler can look it up. `None` for a join that reaches back as
+	/// [`Self::reach`] says.
+	fn cutoff(&self, latest: u64, budget: Duration) -> Option<u64> {
+		let _ = (latest, budget);
+		None
+	}
+
 	/// Whether an upstream has yet to say which group is the latest for a live join ending at
 	/// `end`: no answer so far follows the live edge that far, or the track ended with its final
 	/// group unknown here.
@@ -102,6 +110,13 @@ pub(in crate::model) trait Holdings {
 	/// even in the history a handler serves.
 	fn never_produced(&self, keys: ops::Range<u64>) -> bool {
 		keys.is_empty()
+	}
+
+	/// Whether every key in `keys` is gone for good, skipped or dropped by whoever serves the
+	/// history, so a live join has nothing to wait for there. A time start still asks: only a
+	/// skip proves which group contains it.
+	fn gone(&self, keys: ops::Range<u64>) -> bool {
+		self.never_produced(keys)
 	}
 }
 
@@ -133,13 +148,30 @@ pub(in crate::model) enum Containing {
 /// What the track's history answered a time start's lookup with; see [`Window::found`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
-	/// Where the range starts: the group containing the time, or that group's End once it ended
-	/// whole at or before the time.
+	/// The group containing the time.
 	Group(u64),
+	/// The last group to start by the time ended whole here, at or before it, so the time lies in
+	/// the pause past it. A time start starts there, and a live join at the time itself: its
+	/// budget already gave that group up.
+	Ended(u64),
 	/// No group starts from `floor`, the oldest key the lookup asked from, through the time.
 	Dropped { floor: u64 },
 	/// Nothing answered: no handler was left to.
 	Unanswered,
+	/// The lookup was refused, or outlived the budget of the live joins waiting on it. Places
+	/// those joins alone, by the groups held; a time start still has no answer.
+	GaveUp,
+}
+
+impl Found {
+	/// The answer of the group at `key`, the last to start by the time, a range from which starts
+	/// at `start`: there, or at its End.
+	pub fn from_start(key: u64, start: u64) -> Self {
+		match start > key {
+			true => Self::Ended(start),
+			false => Self::Group(key),
+		}
+	}
 }
 
 /// The times a hop's [`Holdings::containing`] can't place, as up to four runs, sorted: every
@@ -501,6 +533,9 @@ pub(in crate::model) struct Window {
 	/// The group each range already placed was placed at, by key: see
 	/// [`Subscription::placed`](super::Subscription::placed).
 	placed: BTreeMap<u64, u64>,
+	/// Whether the ranges are a session's, whose live joins reach back to the oldest group: its
+	/// peer reads their start as that, whatever `max` its later readers ask.
+	session: bool,
 	/// The groups the spans cover, shared with what reads them.
 	groups: Cover,
 	/// The part of `groups` a miss may ask for: see [`Self::missable`].
@@ -513,6 +548,8 @@ pub(in crate::model) struct Window {
 	named: BTreeMap<u64, usize>,
 	/// How many spans reach back to the oldest group instead of naming one.
 	unnamed: usize,
+	/// How many live joins look up their cutoff: see [`Looking::live`].
+	joining: usize,
 	/// The keys of the time-start ranges among those, so [`Self::unplaced_times`] visits no
 	/// other span.
 	reached_back: BTreeSet<u64>,
@@ -548,9 +585,11 @@ struct Span {
 #[derive(Clone, Copy, Debug)]
 enum Resolution {
 	Placed,
+	/// A live join gave up waiting for its history lookup and must not ask it again.
+	GaveUp,
 	/// Read from the requested time until a group places it.
 	Waiting,
-	/// Read nothing until the track's history answers.
+	/// Read nothing until the track's history answers, unless a live join looks it up.
 	Looking(Looking),
 }
 
@@ -560,6 +599,10 @@ enum Resolution {
 struct Looking {
 	time: u64,
 	floor: u64,
+	/// Whether a live join looks up its cutoff. It reads every group its budget leaves fresh
+	/// meanwhile, so a slow lookup holds back no live group, nor one arriving below the cutoff
+	/// that covers it.
+	live: bool,
 }
 
 impl Window {
@@ -576,13 +619,15 @@ impl Window {
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) -> Self {
-		Self::keyed_placed(ranges, |_| None, latest, holdings)
+		Self::keyed_placed(ranges, |_| None, false, latest, holdings)
 	}
 
-	/// [`Self::keyed`], each range starting at the group `placed` of its key gives, if any.
+	/// [`Self::keyed`], each range starting at the group `placed` of its key gives, if any, and
+	/// whether they are a `session`'s.
 	pub fn keyed_placed(
 		ranges: impl IntoIterator<Item = (u64, Range)>,
 		placed: impl Fn(u64) -> Option<u64>,
+		session: bool,
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) -> Self {
@@ -606,11 +651,13 @@ impl Window {
 			waited: None,
 			reaching: BTreeSet::new(),
 			placed,
+			session,
 			groups: Cover::default(),
 			missable: Cover::default(),
 			covered: None,
 			named: BTreeMap::new(),
 			unnamed: 0,
+			joining: 0,
 			reached_back: BTreeSet::new(),
 			revision: 0,
 			changed: None,
@@ -1086,9 +1133,14 @@ impl Window {
 	fn start_span(&mut self, key: u64, time: u64, start: u64, floored: bool, holdings: &impl Holdings) {
 		let mut span = self.spans.remove(&key).expect("a waiting span");
 		self.uncount(key, &span);
-		(span.start, span.floored) = (start, floored);
-		span.resolution = unresolved(time, start, floored, holdings)
-			.map_or(Resolution::Placed, |floor| Resolution::Looking(Looking { time, floor }));
+		let look_up = !matches!(span.resolution, Resolution::GaveUp);
+		(span.start, span.floored, span.resolution) = (start, floored, Resolution::Placed);
+		let live = self.ranges[&key].is_live();
+		if look_up && let Some(floor) = unresolved(time, start, floored, live, holdings) {
+			span.look_up(time, floor, live);
+		} else if live {
+			span.pass_pause(time, holdings);
+		}
 		self.count(key, span);
 	}
 
@@ -1130,7 +1182,7 @@ impl Window {
 	/// The lowest group a range names, `None` when none does or an anchor waits.
 	/// Unlike [`Self::start`], a range reaching back to the oldest group names nothing.
 	pub fn named(&self) -> Option<u64> {
-		match self.is_pending() || self.unplaced() {
+		match self.is_pending() || self.unplaced() || self.joining > 0 {
 			true => None,
 			false => self.lowest_named(),
 		}
@@ -1372,10 +1424,52 @@ impl Window {
 		self.looking.range((time, 0)..=(time, u64::MAX)).next().is_some()
 	}
 
-	/// A live group arrived while a lookup was out. Keep asking if an intervening gap
-	/// could still hold a closer group.
-	pub fn found_live(&mut self, time: u64, start: u64, holdings: &impl Holdings) -> bool {
-		unresolved(time, start, true, holdings).is_none() && self.found(time, Found::Group(start), holdings)
+	/// The widest budget among the live joins looking up `time`, `None` when none is.
+	pub fn joining(&self, time: u64) -> Option<Duration> {
+		(self.looking.range((time, 0)..=(time, u64::MAX)))
+			.map(|(_, key)| &self.ranges[key])
+			.filter(|range| range.is_live())
+			.map(Range::budget)
+			.max()
+	}
+
+	/// The last group to start by `time` is the one at `key`, whose span has yet to say whether it
+	/// contains the time. Until it does, the live joins looking the time up read only what lands
+	/// past it: it may have ended before their cutoff. Returns whether the groups in range moved.
+	pub fn hold_back(&mut self, time: u64, key: u64) -> bool {
+		let joins: Vec<u64> = (self.looking.range((time, 0)..=(time, u64::MAX)))
+			.map(|(_, join)| *join)
+			.filter(|join| self.ranges[join].is_live())
+			.collect();
+		for &join in &joins {
+			let mut span = self.spans.remove(&join).expect("a span looking up its start");
+			self.uncount(join, &span);
+			span.start = key.saturating_add(1);
+			self.count(join, span);
+		}
+		if joins.is_empty() {
+			return false;
+		}
+		self.covered = None;
+		true
+	}
+
+	/// Whether the groups held, filled ones included, and the keys gone now tell where the live
+	/// joins looking up `time` start, so they need no answer.
+	pub fn joined(&self, time: u64, holdings: &impl Holdings) -> bool {
+		let (start, floored) = match holdings.containing(time, self.budget().widest()) {
+			Containing::At(start) => (start, true),
+			Containing::Before => (0, false),
+			Containing::Unknown => return false,
+		};
+		unresolved(time, start, floored, true, holdings).is_none()
+	}
+
+	/// A live group arrived at `key` while a lookup was out, a range from `time` starting at
+	/// `start`. Keep asking if an intervening gap could still hold a closer group.
+	pub fn found_live(&mut self, time: u64, key: u64, start: u64, holdings: &impl Holdings) -> bool {
+		unresolved(time, start, true, false, holdings).is_none()
+			&& self.found(time, Found::from_start(key, start), holdings)
 	}
 
 	/// The lookup of time start `time` answered: its spans start where the answer says,
@@ -1383,13 +1477,15 @@ impl Window {
 	/// they start where the groups held say, as with no handler at all, unless the cache since
 	/// evicted the group their floor was past and a handler is back: then the history may
 	/// hold the answer below that floor, so they look it up again from lower down. Each
-	/// look-up again needs another eviction, so it ends. Returns whether the groups in range
-	/// moved.
+	/// look-up again needs another eviction, so it ends. Given up, its live joins start where
+	/// the groups held say too, and it looks up nothing again. Returns whether the groups in
+	/// range moved.
 	pub fn found(&mut self, time: u64, found: Found, holdings: &impl Holdings) -> bool {
 		let keys: Vec<u64> = self
 			.looking
 			.range((time, 0)..=(time, u64::MAX))
 			.map(|(_, key)| *key)
+			.filter(|key| found != Found::GaveUp || self.ranges[key].is_live())
 			.collect();
 		if keys.is_empty() {
 			return false;
@@ -1397,29 +1493,47 @@ impl Window {
 		for key in keys {
 			let mut span = self.spans.remove(&key).expect("a span looking up its start");
 			self.uncount(key, &span);
-			let asked = span.lookup().floor;
+			let Looking { floor: asked, live, .. } = span.lookup();
 			(span.start, span.floored, span.resolution) = match found {
 				Found::Group(group) => (group, true, Resolution::Placed),
+				Found::Ended(end) if live => {
+					// One the feed brought since the answer may contain the time.
+					let start = match holdings.containing(time, self.ranges[&key].budget()) {
+						Containing::At(start) if start > end && holdings.next_start(start) == Some(start) => start,
+						_ => time,
+					};
+					(start, true, Resolution::Placed)
+				}
+				Found::Ended(end) => (end, true, Resolution::Placed),
 				// A floor is one past where the groups held placed it, which then holds it; from 0,
 				// no group starts at or before it, so the span reads from the time on.
 				Found::Dropped { floor } => (floor.checked_sub(1).unwrap_or(time), true, Resolution::Placed),
-				Found::Unanswered => match holdings.containing(time, self.ranges[&key].budget()) {
+				Found::Unanswered | Found::GaveUp => match holdings.containing(time, self.ranges[&key].budget()) {
 					Containing::At(start) => (start, true, Resolution::Placed),
 					// Still nothing held to place it: wait on a group again, as with no handler.
-					Containing::Unknown if !holdings.complete() => (0, false, Resolution::Waiting),
+					Containing::Unknown if !holdings.complete() => (
+						0,
+						false,
+						matches!(found, Found::GaveUp if live)
+							.then_some(Resolution::GaveUp)
+							.unwrap_or(Resolution::Waiting),
+					),
 					_ => (0, false, Resolution::Placed),
 				},
 			};
 			if let Found::Unanswered = found {
 				let floor = match span.floored {
-					true => unresolved(time, span.start, true, holdings),
+					true => unresolved(time, span.start, true, live, holdings),
 					// Nothing held at or before the time any more, maybe nothing at all: the group
 					// containing it may start anywhere below the floor asked.
 					false => holdings.looks_up().then_some(0),
 				};
 				if let Some(floor) = floor.filter(|floor| *floor < asked) {
-					span.resolution = Resolution::Looking(Looking { time, floor });
+					span.look_up(time, floor, live);
 				}
+			}
+			if live && matches!(found, Found::Unanswered | Found::GaveUp) {
+				span.pass_pause(time, holdings);
 			}
 			self.count(key, span);
 		}
@@ -1442,6 +1556,7 @@ impl Window {
 		self.rankings = self.rankings.wrapping_add(1);
 		self.named.clear();
 		self.unnamed = 0;
+		self.joining = 0;
 		self.reached_back.clear();
 		let keys: Vec<u64> = self
 			.ranges
@@ -1462,16 +1577,23 @@ impl Window {
 		let budget = range.budget();
 		// Every end includes its group.
 		let end = range.end.and_then(|end| end.checked_add(1));
-		let group = self.placed.get(&key).copied();
 		// Placed already where an earlier copy resolved it, or at an exact group (lite-07
 		// Position): never an earlier group.
-		let anchor = range.time().filter(|_| group.is_none());
-		let placed = match (group, range.start) {
-			(Some(group), _) => Placed::At(group, true),
+		let group = self.placed.get(&key).copied();
+		// A live join past the latest group alone starts from a time too, where a handler can
+		// look one up, rather than read the whole history to give most of it up.
+		let anchor = match range.start {
+			_ if group.is_some() => None,
+			Start::Live { .. } if self.session || range.is_latest() => None,
+			Start::Live { .. } => latest.and_then(|latest| holdings.cutoff(latest, budget)),
+			_ => range.time(),
+		};
+		let placed = match (group, anchor, range.start) {
+			(Some(group), ..) => Placed::At(group, true),
+			(None, Some(time), _) => start(time, latest, budget, holdings),
+			(None, None, Start::Live { .. }) => live(&range, latest, holdings),
 			// Nothing sits below group 0, so the oldest start needs no latest group.
-			(None, Start::Oldest) => Placed::At(0, false),
-			(None, Start::Time(time)) => start(time, latest, budget, holdings),
-			(None, Start::Live { .. }) => live(&range, latest, holdings),
+			(None, None, _) => Placed::At(0, false),
 		};
 		let (start, floored) = match placed {
 			Placed::At(start, floored) => (start, floored),
@@ -1487,20 +1609,25 @@ impl Window {
 			}
 			// With a history handler the lookup alone places the start, even on an empty track.
 			Placed::Waiting => {
-				let resolution = anchor
-					.filter(|_| holdings.looks_up())
-					.map_or(Resolution::Waiting, |time| {
-						Resolution::Looking(Looking { time, floor: 0 })
-					});
-				self.count(key, Span::new(anchor, 0, end, false, budget, resolution));
+				let mut span = Span::new(anchor, 0, end, false, budget, Resolution::Waiting);
+				if let Some(time) = anchor.filter(|_| holdings.looks_up()) {
+					span.look_up(time, 0, range.is_live());
+				}
+				self.count(key, span);
 				return;
 			}
 		};
+		let mut span = Span::new(anchor, start, end, floored, budget, Resolution::Placed);
 		// A time start the groups held can't place reads nothing until its lookup answers.
-		let resolution = anchor
-			.and_then(|time| unresolved(time, start, floored, holdings).map(|floor| Looking { time, floor }))
-			.map_or(Resolution::Placed, Resolution::Looking);
-		self.count(key, Span::new(anchor, start, end, floored, budget, resolution));
+		if let Some(time) = anchor {
+			let live = range.is_live();
+			if let Some(floor) = unresolved(time, start, floored, live, holdings) {
+				span.look_up(time, floor, live);
+			} else if live {
+				span.pass_pause(time, holdings);
+			}
+		}
+		self.count(key, span);
 	}
 
 	/// Whether a time start waits on the groups held, or a live join on an upstream, to place it.
@@ -1537,6 +1664,7 @@ impl Window {
 		}
 		if let Resolution::Looking(looking) = span.resolution {
 			self.looking.insert((looking.time, key));
+			self.joining += usize::from(looking.live);
 		}
 		if let Some(time) = span.waits_on() {
 			self.waiting.insert((time, key));
@@ -1575,6 +1703,7 @@ impl Window {
 		}
 		if let Resolution::Looking(looking) = span.resolution {
 			self.looking.remove(&(looking.time, key));
+			self.joining -= usize::from(looking.live);
 		}
 		if let Some(time) = span.waits_on() {
 			self.waiting.remove(&(time, key));
@@ -1583,6 +1712,33 @@ impl Window {
 }
 
 impl Span {
+	/// Look up its start `time` from `floor`. A live join names no group meanwhile, as one
+	/// waiting on a group doesn't.
+	fn look_up(&mut self, time: u64, floor: u64, live: bool) {
+		if live {
+			(self.start, self.floored) = (0, false);
+		}
+		self.resolution = Resolution::Looking(Looking { time, floor, live });
+	}
+
+	/// Placed by the groups held in the pause past a whole group, a live join looking up `time`
+	/// starts there once nothing can start in between: its budget already gave that group up.
+	/// Until then it reads what lands in between, naming no group and asking no miss there.
+	fn pass_pause(&mut self, time: u64, holdings: &impl Holdings) {
+		// No group held starts at a whole one's End, or it would hold the time itself.
+		if !self.floored
+			|| !matches!(self.resolution, Resolution::Placed)
+			|| self.start >= time
+			|| holdings.next_start(self.start) == Some(self.start)
+		{
+			return;
+		}
+		match holdings.gone(self.start..time.saturating_add(1)) {
+			true => self.start = time,
+			false => self.floored = false,
+		}
+	}
+
 	/// Only spans in the lookup index reach this path.
 	fn lookup(&self) -> Looking {
 		let Resolution::Looking(looking) = self.resolution else {
@@ -1593,7 +1749,8 @@ impl Span {
 
 	/// The time start it waits on the groups held to place, if any.
 	fn waits_on(&self) -> Option<u64> {
-		self.anchor.filter(|_| matches!(self.resolution, Resolution::Waiting))
+		self.anchor
+			.filter(|_| matches!(self.resolution, Resolution::Waiting | Resolution::GaveUp))
 	}
 
 	fn new(
@@ -1621,10 +1778,12 @@ impl Span {
 	/// group the answer may start it at through its end: any from the floor asked, or the
 	/// group held just below it, which a lookup finding none from the floor places it at.
 	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
-	/// stale before the answer places it.
+	/// stale before the answer places it. A live join reads down to 0 meanwhile, under no wider
+	/// budget than its own.
 	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
-		let Resolution::Looking(looking) = self.resolution else {
-			return self.groups.clone();
+		let looking = match self.resolution {
+			Resolution::Looking(looking) if !looking.live => looking,
+			_ => return self.groups.clone(),
 		};
 		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
 		let first = looking.floor.saturating_sub(1);
@@ -1633,9 +1792,11 @@ impl Span {
 
 	/// The groups it reads, and those of them a miss may ask for: from its start through its
 	/// end once it knows where it starts, from its time while it waits on its time start, and
-	/// none while it looks its start up.
+	/// none while it looks its start up, but for a live join, which reads any group its budget
+	/// leaves fresh meanwhile, past one it [holds back](Window::hold_back), and asks a miss from
+	/// its cutoff on.
 	fn reads(&self) -> (Option<ops::RangeInclusive<u64>>, Option<ops::RangeInclusive<u64>>) {
-		if matches!(self.resolution, Resolution::Looking(_)) {
+		if matches!(self.resolution, Resolution::Looking(Looking { live: false, .. })) {
 			return (None, None);
 		}
 		let Some(last) = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1)) else {
@@ -1644,7 +1805,7 @@ impl Span {
 		// A span waiting on its time start reads from that time meanwhile, and may ask a miss
 		// there, as one reaching back past every group held does: whichever group contains
 		// it starts at or before it, so every group from there on is in range.
-		if matches!(self.resolution, Resolution::Waiting) {
+		if matches!(self.resolution, Resolution::Waiting | Resolution::GaveUp) {
 			return match self.anchor {
 				Some(time) if time <= last => (Some(time..=last), Some(time..=last)),
 				_ => (None, None),
@@ -1653,10 +1814,10 @@ impl Span {
 		if last < self.start {
 			return (None, None);
 		}
-		// A time start before every group held reaches back to the group containing it,
-		// which is unknown here, so it asks no miss below its time: every key from there
-		// on is in range, the key at the time itself being the containing group if it
-		// exists.
+		// A time start before every group held, or a live join looking its cutoff up, reaches back
+		// to the group containing it, which is unknown here, so it asks no miss below its time:
+		// every key from there on is in range, the key at the time itself being the containing
+		// group if it exists.
 		let reach = match (self.anchor, self.floored) {
 			(Some(time), false) => time,
 			_ => self.start,
@@ -1757,12 +1918,15 @@ fn start(time: u64, latest: Option<u64>, budget: Duration, holdings: &impl Holdi
 /// asks from, when the groups held can't tell which group contains it and a handler may: it
 /// is before every group held, or a group the cache evicted may start after `start`, where the
 /// groups held placed it, or at `start` itself when that is a whole group's End, and still at
-/// or before `time`. Keys the producer skipped hold none.
-fn unresolved(time: u64, start: u64, floored: bool, holdings: &impl Holdings) -> Option<u64> {
+/// or before `time`. Keys the producer skipped hold none, nor any gone for a `live` join.
+fn unresolved(time: u64, start: u64, floored: bool, live: bool, holdings: &impl Holdings) -> Option<u64> {
 	if !holdings.looks_up() {
 		return None;
 	}
 	if !floored {
+		if live && holdings.gone(0..time.saturating_add(1)) {
+			return None;
+		}
 		return holdings.next_start(0).map(|_| 0);
 	}
 	// Past a group held at the start, or one starting at the time, which contains it whatever
@@ -1774,7 +1938,11 @@ fn unresolved(time: u64, start: u64, floored: bool, holdings: &impl Holdings) ->
 	};
 	let after = holdings.next_start(next)?;
 	let gap = next..after.min(time.saturating_add(1));
-	(!holdings.never_produced(gap)).then_some(next)
+	let empty = match live {
+		true => holdings.gone(gap),
+		false => holdings.never_produced(gap),
+	};
+	(!empty).then_some(next)
 }
 
 #[cfg(test)]

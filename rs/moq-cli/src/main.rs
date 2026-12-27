@@ -85,17 +85,26 @@ fn decoder(name: &str) -> moq_video::decode::Backend {
 }
 
 /// Everything needed to build MoQ clients/servers.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Net {
 	/// The shared QUIC tuning, handed to whichever roles this process builds.
 	quic: moq_tokio::quic::Config,
+	/// What clients dial from in place of real sockets.
+	#[cfg(test)]
+	sim: Option<moq_tokio::client::Sim>,
 }
 
 impl Net {
 	/// A client dialing with `moq`'s template and presenting its `--connect-token`s.
 	fn client(&self, moq: &MoqSide) -> anyhow::Result<moq_tokio::Client> {
-		let client = moq.client.clone().init(self.quic.clone())?;
-		Ok(client.with_credentials(moq.target.tokens.clone()))
+		let mut config = moq_tokio::client::Config::default();
+		config.connect = moq.client.clone();
+		config.quic = self.quic.clone();
+		#[cfg(test)]
+		{
+			config.sim = self.sim.clone();
+		}
+		Ok(config.init()?.with_credentials(moq.target.tokens.clone()))
 	}
 
 	fn server(
@@ -517,6 +526,8 @@ fn main() -> anyhow::Result<()> {
 	let mode = runtime_for_network_stages(&stages);
 	let net = Net {
 		quic: cli.moq.quic.clone(),
+		#[cfg(test)]
+		sim: None,
 	};
 	let moq = cli.moq;
 

@@ -3205,6 +3205,82 @@ test("lite draft-07: a range reaching back waits for the copy's start", async ()
 	}
 });
 
+// A copy that finished before its upstream said where the feed starts answers a range from the oldest
+// group at the oldest, not where another range had delivery start. Mirrors the Rust `Unstarted::start`.
+test("lite draft-07: a finished copy starts an oldest range at the oldest group", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		maxAge: Duration.millis(3_600_000),
+		ranges: [{ start: { absolute: 5000n }, end: { absolute: 6001n } }],
+	});
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.startTrack(sub.track, { start: 5000n });
+		hooks.timeStarts(sub.track, [[5000n, 5000n]]);
+		sub.serve(5000n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 0n, start: 5000n },
+		});
+		expect(await sub.servedSequence()).toBe(5000n);
+		hooks.startTrack(sub.track, { requested: 0n });
+		await replayUpdate({ priority: 0, ranges: [{ end: { absolute: 5501n } }], remove: [] }).encode(
+			sub.client.writer,
+			version,
+		);
+		await flush();
+		sub.track.finish();
+		for (;;) {
+			const response = await decodeSubscribeResponse(sub.client.reader, version);
+			if (!("start" in response)) continue;
+			expect([response.start.id, response.start.start]).toEqual([1n, 0n]);
+			break;
+		}
+	} finally {
+		await sub.close();
+	}
+});
+
+// A time before every group its upstream has left starts its range at the time, not at the lower group
+// the copy's feed starts at. Mirrors the Rust `Unstarted::reach`.
+test("lite draft-07: a time before every group starts its range there", async () => {
+	const version = Version.DRAFT_07;
+	const ranges = [{ start: { time: 10n } }, { start: { absolute: 5n } }];
+	const sub = await servedSubscription({ version, ranges });
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.timeStarts(sub.track, [[10n, undefined]]);
+		// Where the other range asked, though it has no group there either.
+		hooks.startTrack(sub.track, { start: 5n });
+		hooks.answerEdge(sub.track);
+		sub.serve(12n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 0n, start: 10n },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
+// A relay's copy whose feed starts past the only range's end answers it with no group, though no group
+// ever comes to resolve delivery. Mirrors the Rust `TrackRun::resolve_held`.
+test("lite draft-07: a range placed with no group is answered without one arriving", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, ranges: [{ start: { time: 10n }, end: { time: 20n } }] });
+	try {
+		hooks.receiveTrack(sub.track);
+		hooks.startTrack(sub.track, { start: 30n, requested: 10n });
+		hooks.answerEdge(sub.track);
+		hooks.timeStarts(sub.track, [[10n, undefined]]);
+		hooks.skipTrackGroups(sub.track, 0n, 15n);
+		const response = await decodeSubscribeResponse(sub.client.reader, version);
+		if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+		expect([response.start.id, response.start.start]).toEqual([0n, undefined]);
+	} finally {
+		await sub.close();
+	}
+});
+
 // An update before any SUBSCRIBE_START retires the range the SUBSCRIBE carried and adds two on a
 // relay's copy, whose upstream placed one of them: that one is answered at once, where it was
 // placed, without waiting on the other. Mirrors the Rust

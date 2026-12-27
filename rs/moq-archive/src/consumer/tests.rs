@@ -1721,7 +1721,7 @@ async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 
 	let broadcast = broadcast::Info::new().produce();
 	let (indexes, _run) = open(&store, &broadcast, Config::default().with_cache(0)).await;
-	assert_eq!(indexes["video"].lock().unwrap().len(), 2);
+	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
 	assert_eq!(
 		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
 		[1000, 2000]

@@ -26,29 +26,42 @@ let
   # The packages .github/workflows/cache.yml publishes. Each output is a
   # regular Cargo derivation and can be substituted independently.
   runtime = {
-    moq-relay = crates.outputs.moq-relay.overrideAttrs (_: {
-      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
-      postInstall = caBundle;
-    });
-    moq-cli = crates.outputs.moq-cli.overrideAttrs (_: {
-      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
-      postInstall = caBundle + ''
-        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
-        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
-      '';
-      meta.mainProgram = "moq";
-    });
-    moq-boy = crates.outputs.moq-boy.overrideAttrs (_: {
-      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
-      postInstall = ''
-        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
-        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
-        install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
-      '';
-    });
-    moq-shaper = crates.outputs.moq-shaper.overrideAttrs (_: {
-      RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
-    });
+    moq-relay = crates.outputs.moq-relay.overrideAttrs (
+      finalAttrs: prevAttrs: {
+        RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+        postInstall = caBundle;
+      }
+    );
+    moq-cli = crates.outputs.moq-cli.overrideAttrs (
+      finalAttrs: prevAttrs: {
+        RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+        postInstall =
+          caBundle
+          + ''
+            install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
+            install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
+          ''
+          + final.lib.optionalString (final.lib.elem "openh264" (finalAttrs.buildFeatures or [ ])) ''
+            install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq/LICENSE-OPENH264
+          '';
+        meta.mainProgram = "moq";
+      }
+    );
+    moq-boy = crates.outputs.moq-boy.overrideAttrs (
+      finalAttrs: prevAttrs: {
+        RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+        postInstall = ''
+          install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
+          install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
+          install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
+        '';
+      }
+    );
+    moq-shaper = crates.outputs.moq-shaper.overrideAttrs (
+      finalAttrs: prevAttrs: {
+        RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
+      }
+    );
     moq-bench = crates.outputs.moq-bench;
   };
 

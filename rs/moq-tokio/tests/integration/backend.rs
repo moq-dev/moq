@@ -521,6 +521,15 @@ async fn quic_client_close_drains_finished_track() {
 	let _ = grants.await;
 }
 
+/// Wait until a second session replaced `connection`'s first.
+async fn replaced(connection: &moq_tokio::Connection) {
+	let monitor = connection.monitor();
+	let mut seen = monitor.state();
+	while seen.connects < 2 || !matches!(seen.phase, moq_tokio::connection::Phase::Connected { .. }) {
+		seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
+	}
+}
+
 /// A GOAWAY leaves the old session serving its subscriptions after the replacement
 /// connects, and a close then drains that predecessor too rather than dropping it.
 #[tokio::test]
@@ -540,11 +549,7 @@ async fn quic_client_close_drains_migrated_predecessor() {
 		subscribed_tx.send(()).unwrap();
 
 		// Once the replacement is live, only the predecessor serves the subscription.
-		let monitor = connection.monitor();
-		let mut seen = monitor.state();
-		while seen.connects < 2 || !matches!(seen.phase, moq_tokio::connection::Phase::Connected { .. }) {
-			seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
-		}
+		replaced(&connection).await;
 		migrated_tx.send(()).unwrap();
 
 		broadcast.write(&large_payload());
@@ -599,12 +604,8 @@ async fn quic_client_close_keeps_predecessor_handover() {
 		broadcast.subscribed().await;
 		subscribed_tx.send(()).unwrap();
 
-		// Close while the old session is still inside its handover window.
-		let monitor = connection.monitor();
-		let mut seen = monitor.state();
-		while !matches!(seen.phase, moq_tokio::connection::Phase::Migrating { .. }) {
-			seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
-		}
+		// The handover window opens once the replacement is live. Close inside it.
+		replaced(&connection).await;
 		let start = kio::clock::now();
 		let err = connection.close().await.expect_err("the predecessor cannot drain");
 		let elapsed = start.elapsed();
@@ -624,6 +625,12 @@ async fn quic_client_close_keeps_predecessor_handover() {
 	let _received = tokio::spawn(async move { track.recv_group().await.map(|group| group.is_some()) });
 	within("the subscription", subscribed_rx).await.expect("client");
 	first.goaway(moq_net::goaway::Goaway::new()).expect("send goaway");
+	let request = within("the replacement", server.accept()).await.expect("accept");
+	let _second = request
+		.with_subscriber(moq_tokio::origin::spawn())
+		.ok()
+		.await
+		.expect("session");
 
 	let (err, elapsed) = client.join().await;
 	// The one second close window would have ended it with a timeout instead.

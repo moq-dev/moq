@@ -8,68 +8,15 @@
 use std::net::UdpSocket;
 
 use moq_tokio::worker::{self, Workers};
+use test_env::sockets;
 
 const WORKERS: u16 = 4;
 
-/// The socket inodes this process holds bound to `addr`, of which there must be
-/// at least one: every UDP socket, but only a TCP listener.
-///
-/// Asked of this process's own descriptors, for two reasons. Rebinding the port
-/// races any concurrent process's ephemeral bind, which may take a freed port.
-/// And `/proc/net/udp` is served in chunks that skip entries while other
-/// processes churn sockets.
+/// The UDP sockets this process holds bound to `addr`, of which there must be at least one.
 fn bound(addr: std::net::SocketAddr) -> std::collections::HashSet<u64> {
-	use std::os::fd::FromRawFd;
-	use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-	let mut bound = std::collections::HashSet::new();
-	for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
-		let entry = entry.expect("read /proc/self/fd");
-		let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
-			continue;
-		};
-		// Duplicated rather than borrowed: another thread may close the original
-		// meanwhile, which fails the duplicate instead of pulling the descriptor
-		// out from under a borrow, and the copy pins the socket it names.
-		let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-		if dup < 0 {
-			continue;
-		}
-		// SAFETY: `dup` is a fresh descriptor that nothing else owns.
-		let file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) });
-		let Ok(meta) = file.metadata() else { continue };
-		if !meta.file_type().is_socket() {
-			continue;
-		}
-		let socket = socket2::SockRef::from(&file);
-		let owned = match socket.r#type() {
-			Ok(socket2::Type::DGRAM) => true,
-			Ok(socket2::Type::STREAM) => socket.is_listener().unwrap_or(false),
-			_ => false,
-		};
-		let on_addr = socket.local_addr().ok().and_then(|local| local.as_socket()) == Some(addr);
-		if owned && on_addr {
-			bound.insert(meta.ino());
-		}
-	}
+	let bound = sockets::udp(addr);
 	assert!(!bound.is_empty(), "this process holds no socket on {addr}");
 	bound
-}
-
-/// The inode of the socket at a `/proc/self/fd` entry, or `None` for anything else.
-fn socket_inode(path: &std::path::Path) -> Option<u64> {
-	use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-	let meta = std::fs::metadata(path).ok()?;
-	meta.file_type().is_socket().then(|| meta.ino())
-}
-
-/// The inodes of every socket this process has open.
-fn open_sockets() -> std::collections::HashSet<u64> {
-	std::fs::read_dir("/proc/self/fd")
-		.expect("read /proc/self/fd")
-		.filter_map(|entry| socket_inode(&entry.ok()?.path()))
-		.collect()
 }
 
 /// A self-signed certificate on disk.
@@ -145,7 +92,11 @@ async fn dropping_the_workers_releases_the_port() {
 	let owned = bound(addr);
 	group.shutdown().await;
 
-	assert!(owned.is_disjoint(&open_sockets()), "workers left the port bound");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"workers left the port bound"
+	);
 }
 
 /// Stopping a group closes its sessions on the wire. The endpoint driver dies
@@ -329,7 +280,11 @@ async fn dropping_unserved_workers_releases_the_port() {
 	let owned = bound(addr);
 	drop(workers);
 
-	assert!(owned.is_disjoint(&open_sockets()), "workers left the port bound");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"workers left the port bound"
+	);
 }
 
 /// The group holds one port, so an ephemeral request resolves to one port that
@@ -354,7 +309,11 @@ async fn an_ephemeral_port_is_shared_by_the_group() {
 	// group is alive and succeeds once every member has let go.
 	moq_tokio::bind::udp(moq_tokio::bind::Udp::new(addr)).expect_err("the group must hold its port");
 	workers.shutdown().await;
-	assert!(owned.is_disjoint(&open_sockets()), "the group must release its port");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"the group must release its port"
+	);
 }
 
 /// `SO_REUSEPORT` groups by address and UID, so a second group on a served
@@ -557,7 +516,7 @@ async fn dropping_a_server_keeps_its_socket() {
 
 	group.shutdown().await;
 	assert!(
-		sockets.is_disjoint(&open_sockets()),
+		sockets::still_open(&sockets).is_empty(),
 		"stopping the group releases every socket"
 	);
 }
@@ -640,7 +599,7 @@ async fn an_ending_member_stops_its_siblings() {
 
 		group.shutdown().await;
 		assert!(
-			owned.is_disjoint(&open_sockets()),
+			sockets::still_open(&owned).is_empty(),
 			"{end:?}: the group must release its port"
 		);
 	}
@@ -672,7 +631,11 @@ async fn shutdown_with_work_in_flight_joins() {
 			.expect("shutdown must stop every member");
 	}
 
-	assert!(owned.is_disjoint(&open_sockets()), "shutdown must release the port");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"shutdown must release the port"
+	);
 }
 
 /// Dropping the owner with work in flight stops every worker without joining
@@ -706,7 +669,7 @@ async fn dropping_the_group_with_work_in_flight_stops() {
 	}
 
 	assert!(
-		owned.is_disjoint(&open_sockets()),
+		sockets::still_open(&owned).is_empty(),
 		"dropping the group must release the port"
 	);
 }
@@ -796,13 +759,21 @@ fn shutting_down_outside_a_runtime_joins_the_workers() {
 		bind_workers(listen_config(&cert, &key, 0), Default::default(), config(WORKERS)).expect("bind workers");
 	let owned = bound(workers.local_addr());
 	pollster::block_on(workers.shutdown());
-	assert!(owned.is_disjoint(&open_sockets()), "the workers left the port bound");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"the workers left the port bound"
+	);
 
 	let workers =
 		bind_workers(listen_config(&cert, &key, 0), Default::default(), config(WORKERS)).expect("bind workers");
 	let owned = bound(workers.local_addr());
 	pollster::block_on(workers.split().shutdown());
-	assert!(owned.is_disjoint(&open_sockets()), "the group left the port bound");
+	assert_eq!(
+		sockets::still_open(&owned),
+		Default::default(),
+		"the group left the port bound"
+	);
 }
 
 /// A group whose member was taken before it was served would leave that member's

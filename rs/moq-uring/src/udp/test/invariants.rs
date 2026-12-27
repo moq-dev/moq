@@ -37,7 +37,7 @@ impl Scenario for Step {
 		waiter.register(&mut tx.waiters);
 		metrics.tx_pool_in_use_bytes.add(2);
 		let sock = Rc::new(SockShared {
-			io: bind(),
+			io: RefCell::new(Some(bind())),
 			owner: Owner::detached(),
 			shard: None,
 			metrics,
@@ -62,7 +62,7 @@ impl Scenario for Step {
 				sock: sock.clone(),
 				id,
 				expect: 1,
-				to: sock.io.local_addr().unwrap(),
+				to: sock.local_addr().unwrap(),
 				train: None,
 				resent: false,
 				payload: Payload::Data,

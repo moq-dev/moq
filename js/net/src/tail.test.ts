@@ -9,7 +9,7 @@ import * as Ietf from "./ietf/index.ts";
 import { NO_MAX_DELAY } from "./internal.ts";
 import { MAX_RUNS, GRACE as TAIL_GRACE_MS } from "./ledger.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, frameText, manual, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -93,7 +93,9 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 // declared an end past the groups it produced, and the Stream Count lets the subscriber stop
 // waiting for streams at once.
 test.each([Ietf.ALPN.DRAFT_22])("%s: END_OF_TRACK carries the declared end", async (alpn) => {
-	using clock = manual();
+	// Installed past the body: the reader keeps its copy until the session's teardown closes it.
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
 	const { video, reader, close } = await session(alpn);
 	try {
 		video.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
