@@ -277,6 +277,15 @@ export class Decoder {
 		this.#out.timestamp.set(undefined);
 	}
 
+	// A promotion can be undone before #runActive observes it, so release it here.
+	#deactivate(): void {
+		const active = this.#active.peek();
+		if (!active) return;
+		if (active.consumer) this.#retired = { path: active.broadcast.path, consumer: active.consumer };
+		this.#active.set(undefined);
+		active.close();
+	}
+
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
@@ -430,23 +439,18 @@ export class Decoder {
 		// Nothing is selected without a source, but a failure stays latched.
 		const deselect = () => {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
+			this.#deactivate();
+			this.#clock.reset();
 		};
 
 		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// Keep the picture until the media at the new origin replaces it.
 			deselect();
-			this.#active.set(undefined);
-			this.#clock.reset();
 			return;
 		}
 
 		if (!enabled || !broadcast || !track || !playback) {
 			deselect();
-			// Close the active track when disabled (e.g. paused or not visible).
-			// The pending cleanup won't do this because it was already promoted to #active.
-			this.#active.set(undefined);
-			// Nothing arrives until it resumes, so its arrivals stop holding the clock.
-			this.#clock.reset();
 			// Pause and visibility keep the picture while the broadcast is active. Disconnecting
 			// the broadcast or removing every rendition releases it.
 			if (!broadcast || !effect.get(broadcast.out.active) || (enabled && !track)) {
@@ -459,8 +463,6 @@ export class Decoder {
 		if (!active || !key) {
 			deselect();
 			// Going offline should clear the last rendered frame.
-			this.#active.set(undefined);
-			this.#clock.reset();
 			this.#clearCurrentFrame();
 			this.#out.buffered.set([]);
 			return;
@@ -549,7 +551,7 @@ export class Decoder {
 			if (!this.#active.peek()) this.#clock.reset();
 		});
 
-		// Once promoted, #runActive closes it.
+		// Once promoted, #deactivate closes it.
 		effect.cleanup(() => {
 			if (this.#active.peek() !== rendition) rendition.close();
 		});
@@ -573,7 +575,8 @@ export class Decoder {
 				if (!caughtUp({ playhead: pendingTimestamp, active: effect.get(current.timestamp) })) return;
 			}
 
-			// Promote the rendition; #runActive will be in charge of it now.
+			// Release the outgoing rendition before promoting its replacement.
+			this.#deactivate();
 			this.#active.set(rendition);
 			// A replacement has already played its handoff picture while it was pending.
 			const frame = rendition.frame.peek();
@@ -592,16 +595,11 @@ export class Decoder {
 			return;
 		}
 
-		effect.cleanup(() => {
-			if (active.consumer) this.#retired = { path: active.broadcast.path, consumer: active.consumer };
-			active.close();
-		});
-
 		effect.run((inner) => {
 			const fault = inner.get(active.fault);
-			if (!fault) return;
+			if (!fault || active !== this.#active.peek()) return;
 			const recovering = this.#recordFault(active, fault);
-			this.#active.set(undefined);
+			this.#deactivate();
 			// A pending replacement carries video's timeline on; its parked frames must stay.
 			if (!this.#pending(this.#selection.peek(), undefined)) this.#clock.reset();
 			// Another rendition of the same stream takes over from this picture.
@@ -613,7 +611,7 @@ export class Decoder {
 		effect.run((inner) => {
 			const frame = inner.get(active.frame);
 			if (!frame) return; // A promoted track holds the previous picture until its first frame.
-			if (active.fault.peek()) return;
+			if (active !== this.#active.peek() || active.fault.peek()) return;
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
@@ -737,6 +735,7 @@ export class Decoder {
 		this.#clearCurrentFrame();
 		this.#frames.close();
 		this.#signals.close();
+		this.#deactivate();
 	}
 }
 
