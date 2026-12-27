@@ -6,6 +6,7 @@
  * @module
  */
 
+import { HTMLElement as BrowserHTMLElement, stylesheet } from "@moq/browser";
 import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
@@ -17,7 +18,7 @@ import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
 
 /** Importable without a DOM. Keep the native base in declarations. @internal */
-const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+const HTMLElement = globalThis.HTMLElement ?? BrowserHTMLElement;
 
 // How long the chrome lingers after the pointer stops moving while previewing.
 const HIDE = Duration.millis(2800);
@@ -38,10 +39,8 @@ export default class MoqPublishUi extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
-		const sheet = new view.CSSStyleSheet();
-		sheet.replaceSync(styles);
-		this.#root.adoptedStyleSheets = [sheet];
+		const sheet = stylesheet(this.ownerDocument, styles);
+		if (sheet) this.#root.adoptedStyleSheets = [sheet];
 
 		this.#updatePublish();
 		this.#observer.observe(this, { childList: true });

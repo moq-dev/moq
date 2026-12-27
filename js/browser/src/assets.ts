@@ -28,7 +28,7 @@ export class Directory {
 		try {
 			absolute = new URL(url);
 		} catch {
-			directory(new URL(url, "https://assets.invalid/"));
+			directory(new URL(url, "https://assets.invalid/page"));
 			this.#url = url;
 			return;
 		}

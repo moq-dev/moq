@@ -11,8 +11,10 @@ import * as Path from "../path.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
+import type { FetchState } from "../wire.ts";
 import { wireOf } from "../wire.ts";
 import { Fetch, FetchHeader, FetchOk, type FetchType } from "./fetch.ts";
+import { selectFetch } from "./fetch_serve.ts";
 import { decodeFetchObject, EndOfRange, FetchFrame, objectDeltaBias } from "./object.ts";
 import { Publisher } from "./publisher.ts";
 import { RequestError } from "./request.ts";
@@ -31,6 +33,17 @@ const ALPNS: Record<IetfVersion, string> = {
 	[Version.DRAFT_23]: ALPN.DRAFT_23,
 };
 const EVERY_DRAFT = VERSIONS.map((version) => [ALPNS[version], version] as const);
+
+function liveFetchState(overrides: Partial<FetchState> = {}): FetchState {
+	return {
+		isLive: true,
+		sourced: true,
+		skippedBelow: () => 0n,
+		keys: () => [],
+		group: () => undefined,
+		...overrides,
+	};
+}
 
 /** A publisher serving the broadcast "test" over `version`. */
 function fixture(version: IetfVersion) {
@@ -219,6 +232,23 @@ test.each(EVERY_DRAFT)("%s: a range FETCH is served in ascending group order fro
 	}
 });
 
+test.each(EVERY_DRAFT)(
+	"%s: a live range FETCH refuses an end past the live edge before finding the last group",
+	async (_, version) => {
+		const fx = fixture(version);
+		try {
+			const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+			for (const key of [2n, 3n, 7n]) writeAt(track, key, "a");
+
+			const request = fetchRequest(fx, rangeType(version, [2n, 0n], [1_000_000_000n, 0n]));
+			await request.task;
+			expect(await refusalCode(request.wire(), version)).toBe(0x3);
+		} finally {
+			fx.close();
+		}
+	},
+);
+
 test.each(EVERY_DRAFT)("%s: a range FETCH fills the groups the cache lacks", async (_, version) => {
 	const fx = fixture(version);
 	try {
@@ -257,22 +287,42 @@ test.each(EVERY_DRAFT)("%s: a range FETCH fills the groups the cache lacks", asy
 	}
 });
 
-test.each(EVERY_DRAFT)("%s: a range FETCH ends where its fill handler skips the rest", async (_, version) => {
+test.each(EVERY_DRAFT)("%s: a live range FETCH with no known edge is refused before filling", async (_, version) => {
 	const fx = fixture(version);
 	try {
-		// Nothing is cached or live: the handler's storage is all there is.
+		// A live sourced track with no cached, latest, or reported group cannot bound the peer's end.
 		const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
 		using requests = track.requests();
 		const request = fetchRequest(fx, rangeType(version, [1n, 0n], [6n, 0n]));
+		await request.task;
+		expect(await refusalCode(request.wire(), version)).toBe(0x3);
+		expect(await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)])).toBeUndefined();
+	} finally {
+		fx.close();
+	}
+});
+
+test("a reported live group bounds an explicit FETCH without a cached edge", () => {
+	const range = {
+		kind: "explicit" as const,
+		start: { group: 1n, object: 0n },
+		end: { group: 4n, object: 0n },
+	};
+	expect(selectFetch(range, liveFetchState({ reported: { group: 4n, frame: 0 } }))).toEqual(range);
+});
+
+test.each(EVERY_DRAFT)("%s: a single-group FETCH reaches an empty sourced track", async (_, version) => {
+	const fx = fixture(version);
+	try {
+		const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+		using requests = track.requests();
+		const request = fetchRequest(fx, rangeType(version, [4n, 0n], [4n, 0n]));
 		const fill = defined(await requests.requestedFill());
 		const group = defined(fill.accept(4n));
 		group.writeFrame({ payload: new TextEncoder().encode("f"), timestamp: Timestamp.unscaled(4n) });
 		group.finish();
-		await yieldNow();
-		requests.skipGroups(1n, 4n);
-		requests.skipGroups(5n, 7n);
 		fill.close();
-		expect(await readFetch(fx)).toEqual(ending(version, ["none 3", "4/0 f", "end 4"]));
+		expect(await readFetch(fx)).toEqual(ending(version, ["4/0 f", "end 4"]));
 		await request.task;
 	} finally {
 		fx.close();
@@ -491,8 +541,9 @@ for (const version of VERSIONS) {
 		const failed = [video.fetchGroup(1n), video.fetchGroup(9n)].map((read) => read.catch((error) => error));
 		const info = video.info().catch((error) => error);
 		const refuse = await fx.refuseStatus();
-		const fetches = [await fx.fetch(), await fx.fetch()];
 		await refuse();
+		// Refuse before the fill pump dequeues its first request, exercising the microtask race.
+		const fetches = [await fx.fetch(), await fx.fetch()];
 		for (const [i, { stream }] of fetches.entries()) {
 			await stream.writer.u53(RequestError.id);
 			await new RequestError({ errorCode: 0x10, reasonPhrase: "missing" }).encode(stream.writer, version);

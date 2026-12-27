@@ -19,7 +19,7 @@ test("browser helpers load without browser globals", async () => {
 	const directory = new Directory();
 	directory.set("/moq/");
 	expect(directory.url).toBeUndefined();
-	for (const invalid of ["moq", "/moq/?", "/moq/#", "/moq/?cache=1", "/moq/#fragment"]) {
+	for (const invalid of ["", "moq", "/moq/?", "/moq/#", "/moq/?cache=1", "/moq/#fragment"]) {
 		expect(() => directory.set(invalid)).toThrow("no query or fragment");
 	}
 

@@ -1409,7 +1409,12 @@ export class Subscriber {
 				for (;;) {
 					const learned = learning.track.peek();
 					if (learned) return learned;
-					if (learning.fetches.peek() === 0) throw answer;
+					if (learning.fetches.peek() === 0) {
+						// #runFills starts beside TRACK_STATUS. Give its already-queued first fill one
+						// microtask to become a job before treating the refusal as final.
+						await yieldNow();
+						if (learning.fetches.peek() === 0) throw answer;
+					}
 					await Signal.race(learning.track, learning.fetches);
 				}
 			};
