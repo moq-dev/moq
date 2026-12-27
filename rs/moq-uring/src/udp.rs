@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use kio::clock::Wall;
+use kio::clock::{Instant, Wall};
 
 use io_uring::{cqueue, opcode, types};
 
@@ -538,7 +538,7 @@ pub(crate) struct SockShared {
 	/// datagrams go out alone: the route or driver cannot segment.
 	gso: Cell<bool>,
 	/// When a lost send was last logged, so a flood of them logs once per interval.
-	lost_logged: Cell<Option<kio::clock::Instant>>,
+	lost_logged: Cell<Option<Instant>>,
 	/// Receive parse failures are peer-driven too, so keep their warning interval separate.
 	recv_warnings: RecvWarnings,
 	closed: Cell<bool>,
@@ -696,14 +696,13 @@ impl SockShared {
 /// Independent of lost sends, but shared by every malformed receive on the socket.
 #[derive(Default)]
 struct RecvWarnings {
-	last: Cell<Option<kio::clock::Instant>>,
+	last: Cell<Option<Instant>>,
 	total: Cell<u64>,
 	suppressed: Cell<u64>,
 }
 
 impl RecvWarnings {
-	fn dropped(&self, reason: &'static str) {
-		let now = kio::clock::now();
+	fn dropped(&self, reason: &'static str, now: Instant) {
 		let dropped = self.total.get().saturating_add(1);
 		self.total.set(dropped);
 		if self
@@ -1650,6 +1649,7 @@ pub(crate) fn on_recv(
 	one: Option<Box<OneshotRecv>>,
 	cqe: Cqe,
 	terminal: bool,
+	now: Instant,
 ) {
 	if terminal {
 		sock.rx.borrow_mut().armed = None;
@@ -1683,8 +1683,8 @@ pub(crate) fn on_recv(
 	}
 
 	let received = match one {
-		None => on_recv_multi(sock, cqe),
-		Some(one) => on_recv_oneshot(&sock.recv_warnings, *one, cqe),
+		None => on_recv_multi(sock, cqe, now),
+		Some(one) => on_recv_oneshot(&sock.recv_warnings, *one, cqe, now),
 	};
 	match received {
 		Ok((_, Some(queued))) => {
@@ -1721,7 +1721,7 @@ pub(crate) fn on_recv(
 
 /// Bookkeeping for one multishot completion: the provided buffer it names,
 /// consumed whole. Returns the buffer id and the packet, if any.
-fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe) -> Result<(u16, Option<Queued>), i32> {
+fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe, now: Instant) -> Result<(u16, Option<Queued>), i32> {
 	let mut rx = sock.rx.borrow_mut();
 	let rx = &mut *rx;
 	let Some(bid) = cqueue::buffer_select(cqe.flags) else {
@@ -1737,15 +1737,16 @@ fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe) -> Result<(u16, Option<Queued>
 
 	let slice = &buf.data[..len];
 	let Ok(out) = types::RecvMsgOut::parse(slice, &rx.hdr) else {
-		sock.recv_warnings.dropped("malformed multishot recvmsg completion");
+		sock.recv_warnings
+			.dropped("malformed multishot recvmsg completion", now);
 		return Ok((bid, None));
 	};
 	if out.is_payload_truncated() || out.is_control_data_truncated() {
-		sock.recv_warnings.dropped("truncated multishot receive");
+		sock.recv_warnings.dropped("truncated multishot receive", now);
 		return Ok((bid, None));
 	}
 	let Some(from) = decode_addr(out.name_data()) else {
-		sock.recv_warnings.dropped("unparseable multishot source address");
+		sock.recv_warnings.dropped("unparseable multishot source address", now);
 		return Ok((bid, None));
 	};
 	let payload = out.payload_data();
@@ -1772,12 +1773,17 @@ fn on_recv_multi(sock: &Rc<SockShared>, cqe: Cqe) -> Result<(u16, Option<Queued>
 /// Bookkeeping for one oneshot completion: the claimed buffer holds only the
 /// payload; address and control came back through our own msghdr. A dropped
 /// packet leaves `claimed` for the caller's recycle to clear.
-fn on_recv_oneshot(warnings: &RecvWarnings, one: OneshotRecv, cqe: Cqe) -> Result<(u16, Option<Queued>), i32> {
+fn on_recv_oneshot(
+	warnings: &RecvWarnings,
+	one: OneshotRecv,
+	cqe: Cqe,
+	now: Instant,
+) -> Result<(u16, Option<Queued>), i32> {
 	let bid = one.bid;
 	let len = cqe.result as usize;
 
 	if one.hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-		warnings.dropped("truncated oneshot receive");
+		warnings.dropped("truncated oneshot receive", now);
 		return Ok((bid, None));
 	}
 	let name = {
@@ -1786,7 +1792,7 @@ fn on_recv_oneshot(warnings: &RecvWarnings, one: OneshotRecv, cqe: Cqe) -> Resul
 		unsafe { std::slice::from_raw_parts(ptr, (one.hdr.msg_namelen as usize).min(NAME_LEN)) }
 	};
 	let Some(from) = decode_addr(name) else {
-		warnings.dropped("unparseable oneshot source address");
+		warnings.dropped("unparseable oneshot source address", now);
 		return Ok((bid, None));
 	};
 	if len == 0 {

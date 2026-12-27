@@ -1006,8 +1006,8 @@ test("the last track out of the pool stops its sweep", async () => {
 	await later;
 });
 
-// Each pair leaves a pool sweeping, then outlasts its sweep in a guarded test that installs no
-// clock, which fails if the sweep still runs. See `cache.test-util.ts`.
+// Advance the Manual past its sweep. For the host clock the preload itself checks for a live
+// timer after cache.test-util.ts has unregistered the track, without a second timer to outlast it.
 describe("a sweep never outlives its test", () => {
 	const leak = () => {
 		const producer = pooled(new cache.Pool({ expiry: Duration.millis(100) }));
@@ -1024,15 +1024,8 @@ describe("a sweep never outlives its test", () => {
 		await manual.advance(Duration.secs(1));
 	});
 
-	// Unset when the later test is selected alone: no pool was left behind to outlast.
-	let outlasted: Promise<void> | undefined;
-	test("a pool on the host clock is left behind", () => {
+	test("the cache preload cancels a host sweep before the timer guard checks it", () => {
 		hostTime(); // the case under test
 		leak();
-		// Due after the sweep, so the host fires it second.
-		outlasted = sleep(Duration.millis(100));
-	});
-	test("a later test outlasts its host sweep", async () => {
-		await outlasted;
 	});
 });

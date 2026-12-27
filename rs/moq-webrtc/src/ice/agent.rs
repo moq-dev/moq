@@ -113,6 +113,7 @@ pub struct Agent {
 	/// kept routed to WebRTC on a shared port until ICE moves or the connection ends.
 	selected: Option<(SocketAddr, Pin)>,
 	driver: Driver<Event>,
+	send_failures: super::SendFailures,
 	/// The peer's ICE password, to rebuild its answers to checks (see [`super::answer`]).
 	peer_password: Option<String>,
 	/// An ICE-lite agent's own checks, which str0m sends none of (see [`super::lite`]).
@@ -131,12 +132,14 @@ struct Driver<E> {
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
 	outbox: VecDeque<Outgoing>,
-	send_failures: super::SendFailures,
 	phase: Phase,
 }
 
 /// A datagram to send: its contents, destination, and the local IP to send from.
 type Outgoing = (Vec<u8>, SocketAddr, Option<IpAddr>);
+
+/// A failed immediate or queued send names the destination for the agent's log.
+type SendResult = Result<(), (SocketAddr, std::io::Error)>;
 
 #[derive(Debug)]
 enum Action<'a, E> {
@@ -156,7 +159,6 @@ impl<E> Driver<E> {
 			events: VecDeque::new(),
 			timeout: now,
 			outbox: VecDeque::new(),
-			send_failures: Default::default(),
 			phase: Phase::Establishing {
 				started: now,
 				closing: false,
@@ -209,7 +211,13 @@ impl<E> Driver<E> {
 		}
 	}
 
-	fn transmit(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>, result: Poll<std::io::Result<()>>) {
+	fn transmit(
+		&mut self,
+		data: &[u8],
+		dst: SocketAddr,
+		ip: Option<IpAddr>,
+		result: Poll<std::io::Result<()>>,
+	) -> SendResult {
 		match result {
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
@@ -217,16 +225,14 @@ impl<E> Driver<E> {
 			Poll::Pending => {
 				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
 			}
-			Poll::Ready(Ok(())) => {}
-			Poll::Ready(Err(err)) => self.send_failures.report(dst, err),
+			Poll::Ready(result) => return result.map_err(|err| (dst, err)),
 		}
+		Ok(())
 	}
 
-	fn complete_send(&mut self, result: std::io::Result<()>) {
+	fn complete_send(&mut self, result: std::io::Result<()>) -> SendResult {
 		let (_, dst, _) = self.outbox.pop_front().expect("pending send");
-		if let Err(err) = result {
-			self.send_failures.report(dst, err);
-		}
+		result.map_err(|err| (dst, err))
 	}
 
 	fn ice(&mut self, state: IceConnectionState) {
@@ -255,6 +261,14 @@ impl<E> Driver<E> {
 	}
 }
 
+impl super::SendFailures {
+	fn sent(&mut self, result: SendResult) {
+		if let Err((dst, err)) = result {
+			self.report(Instant::now(), dst, err);
+		}
+	}
+}
+
 impl Agent {
 	/// Drive `rtc` over `socket`.
 	#[cfg(test)]
@@ -270,6 +284,7 @@ impl Agent {
 			raw_packets,
 			rtc,
 			driver: Driver::new(now),
+			send_failures: Default::default(),
 			socket,
 			socket_v6,
 			selected: None,
@@ -375,7 +390,7 @@ impl Agent {
 				}
 				Action::Send((data, dst, ip)) => {
 					let result = self.socket.sender.send(data, *dst, *ip).await;
-					self.driver.complete_send(result);
+					self.send_failures.sent(self.driver.complete_send(result));
 					continue;
 				}
 				Action::Close => {
@@ -518,7 +533,7 @@ impl Agent {
 		}
 		let dst = to_family(dst, self.socket_v6);
 		let result = self.socket.sender.try_send(data, dst, ip);
-		self.driver.transmit(data, dst, ip, result);
+		self.send_failures.sent(self.driver.transmit(data, dst, ip, result));
 	}
 
 	/// Pin `remote`, the pair ICE now sends on, releasing the pair it replaced.

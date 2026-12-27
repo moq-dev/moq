@@ -643,10 +643,8 @@ struct Stream {
 	started: bool,
 	/// When a lost packet broke the video's reference chain, so it waits for a keyframe.
 	held: Option<kio::clock::Instant>,
-	/// How often packet loss has forced this stream to wait for a keyframe.
-	loss_events: u64,
-	/// How many RTP packets those loss events have dropped in total.
-	lost_packets: u64,
+	/// Packet losses that forced a wait for a keyframe, across pauses.
+	losses: Losses,
 	/// The timestamp of the keyframe the video last started on. A picture displayed before it, such
 	/// as an open-GOP CRA's leading picture, references what came before, so it never publishes.
 	opened: Option<i64>,
@@ -655,6 +653,50 @@ struct Stream {
 	fresh: bool,
 	/// Where the stream's RTP time zero is on the wall clock.
 	clock: StreamClock,
+}
+
+#[derive(Default)]
+struct Losses {
+	events: u64,
+	packets: u64,
+	warnings: WarnLimit,
+}
+
+impl Losses {
+	fn record(&mut self, stream_id: usize, loss: u16, now: kio::clock::Instant) {
+		self.events = self.events.saturating_add(1);
+		self.packets = self.packets.saturating_add(u64::from(loss));
+		if let Some(suppressed) = self.warnings.record(now) {
+			tracing::warn!(
+				stream_id,
+				loss,
+				loss_events = self.events,
+				lost_packets = self.packets,
+				suppressed,
+				"RTP packets lost, waiting for the next keyframe"
+			);
+		}
+	}
+}
+
+#[derive(Default)]
+struct WarnLimit {
+	last_emit: Option<kio::clock::Instant>,
+	suppressed: u64,
+}
+
+impl WarnLimit {
+	fn record(&mut self, now: kio::clock::Instant) -> Option<u64> {
+		if self
+			.last_emit
+			.is_some_and(|last| now - last < std::time::Duration::from_secs(60))
+		{
+			self.suppressed = self.suppressed.saturating_add(1);
+			return None;
+		}
+		self.last_emit = Some(now);
+		Some(std::mem::take(&mut self.suppressed))
+	}
 }
 
 /// Evidence for placing an RTP clock before publishing its first frame.
@@ -689,8 +731,7 @@ impl Stream {
 			last: None,
 			started: false,
 			held: None,
-			loss_events: 0,
-			lost_packets: 0,
+			losses: Losses::default(),
 			opened: None,
 			fresh: true,
 			clock: StreamClock::Unplaced {
@@ -1069,13 +1110,9 @@ impl Ingest {
 			{
 				resume.after = Some(position.group);
 			}
-			*slot = slot.take().map(|old| {
-				let loss_events = old.loss_events;
-				let lost_packets = old.lost_packets;
-				let mut stream = Stream::new(old.track, old.resume);
-				stream.loss_events = loss_events;
-				stream.lost_packets = lost_packets;
-				stream
+			*slot = slot.take().map(|old| Stream {
+				losses: old.losses,
+				..Stream::new(old.track, old.resume)
 			});
 		}
 		Ok(())
@@ -1307,22 +1344,9 @@ impl Ingest {
 					// video until the next keyframe rather than publish a broken chain. This
 					// access unit is damaged too, even when it is a keyframe, so drop it.
 					if stream.started && stream.held.is_none() {
-						stream.loss_events = stream.loss_events.saturating_add(1);
-						stream.lost_packets = stream.lost_packets.saturating_add(u64::from(loss));
-						let loss_events = stream.loss_events;
-						if loss_events.is_power_of_two() {
-							let suppressed = (loss_events / 2).saturating_sub(1);
-							let lost_packets = stream.lost_packets;
-							tracing::warn!(
-								stream_id,
-								loss,
-								loss_events,
-								lost_packets,
-								suppressed,
-								"RTP packets lost, waiting for the next keyframe"
-							);
-						}
-						stream.held = Some(kio::clock::now());
+						let now = kio::clock::now();
+						stream.losses.record(stream_id, loss, now);
+						stream.held = Some(now);
 					}
 					video.reset();
 					return Ok(None);

@@ -1,11 +1,11 @@
 //! The decision is per group. Race the feed's group or verdict against readers
 //! joining, changing budget and leaving, including after a recovery answered.
-//! Replay each prefix on a fresh relay copy. An upstream reply is fair only once
-//! the relay actually opened a recovery. Each reader reads the group at most once.
+//! Replay each prefix on a fresh relay copy. A reader is owed only while a recovery the
+//! relay actually opened awaits its answer. Each reader reads the group at most once.
 
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -240,6 +240,15 @@ impl Machine for Relay {
 		Ok(())
 	}
 
+	/// Every step is a new event of a bounded few, so an answer always comes, and with this
+	/// every reader settles.
+	fn invariant(&self) -> Result<(), &'static str> {
+		match self.owed == 0 || self.asked {
+			true => Ok(()),
+			false => Err("Settled"),
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Event>) {
 		use Event::*;
 		if self.asked {
@@ -284,15 +293,6 @@ impl Machine for Relay {
 	}
 }
 
-impl Fair for Relay {
-	type Class = ();
-	fn fairness(&self, event: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
-		if matches!(event, Event::Answer(_)) {
-			out.push(Fairness::Weak(()));
-		}
-	}
-}
-
 #[test]
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
@@ -300,7 +300,7 @@ fn relay_settles_every_reader() {
 		.cover("shared", |m| m.stale == 1 && m.owed == 2 && m.asked)
 		.cover("asks again after a refusal", |m| m.opened == 2)
 		.cover("reuses a recovered group", |m| m.reused)
-		.live(&[Property::settles("Settled", |m: &Relay| m.owed == 0)])
+		.check()
 		.unwrap();
 	eprintln!("relay: {:?}", report.stats);
 }

@@ -1,6 +1,7 @@
 use super::*;
-use std::task::{Context, Poll};
-use test_env::schedule::{Scenario, Signal};
+use klaw::Tasks;
+use std::task::Poll;
+use test_env::schedule::Scenario;
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -20,9 +21,8 @@ impl Scenario for Step {
 				(Some(tx), Some(rx))
 			})
 			.unzip();
-		let (signal, waker) = Signal::new();
-		let mut cx = Context::from_waker(&waker);
-		let mut racing = Some(Box::pin(race(
+		let mut tasks = Tasks::new();
+		let racing = tasks.spawn(race(
 			Candidates::fixed(addresses),
 			Duration::ZERO,
 			Attempts::default(),
@@ -37,8 +37,8 @@ impl Scenario for Step {
 					}
 				}
 			},
-		)));
-		assert!(racing.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
+		));
+		assert!(tasks.poll(racing).unwrap().is_pending());
 		let mut successes = [false; 2];
 		for step in trace {
 			match *step {
@@ -47,23 +47,21 @@ impl Scenario for Step {
 					successes[i] = success;
 				}
 				Drive => {
-					assert!(signal.take());
-					if let Poll::Ready(result) = racing.as_mut().unwrap().as_mut().poll(&mut cx) {
+					if let Poll::Ready(result) = tasks.poll(racing).unwrap() {
 						match result {
-							Ok(i) => assert!(successes[i]),
+							Ok(i) => assert!(successes[*i]),
 							Err(TestError::All(failed)) => {
 								assert_eq!(successes, [false; 2]);
 								assert_eq!(failed.iter().map(|f| f.addr).collect::<Vec<_>>(), addresses);
 							}
 							_ => unreachable!(),
 						}
-						drop(racing.take());
 					}
 				}
-				Cancel => drop(racing.take()),
+				Cancel => tasks.cancel(racing).unwrap(),
 			}
 		}
-		if racing.is_none() {
+		if tasks.is_settled() {
 			assert!(tx.iter().flatten().all(oneshot::Sender::is_closed));
 			return true;
 		}
@@ -75,7 +73,7 @@ impl Scenario for Step {
 		if tx.iter().all(Option::is_some) {
 			enabled.push(Cancel);
 		}
-		if signal.take() {
+		if tasks.is_ready(racing) {
 			enabled.push(Drive);
 		}
 		false

@@ -1,6 +1,6 @@
 /** Capture diagnostic uses the real browser and worklet, with each format override isolated. */
 import { expect, test } from "bun:test";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 test("capture format override matrix", async () => {

@@ -418,16 +418,16 @@
         # Move back upstream once one tags both.
         uniffi-bindgen-cpp = pkgs.rustPlatform.buildRustPackage rec {
           pname = "uniffi-bindgen-cpp";
-          version = "0.11.0-kixelated.8+v0.32.2";
+          version = "0.11.0-kixelated.9+v0.32.2";
 
           src = pkgs.fetchFromGitHub {
             owner = "kixelated";
             repo = "uniffi-bindgen-cpp";
             rev = "v${version}";
-            hash = "sha256-ziqwP54PsSOmOzZXax6WZDtrnEtwzyMhTHD1g7aPraM=";
+            hash = "sha256-c8ZwLXuG5Naz/Rnj50l6v5gIbhqpWjIJafSECnzQFc0=";
           };
 
-          cargoHash = "sha256-jWMxmzxU815OhdDnoVfIdOkOC+HijX/gs6BOdDIDTyY=";
+          cargoHash = "sha256-KLethafscQaGKH8m3Ks856FYAUfEl78MJDIotOCHKGg=";
 
           # The workspace's other member is the fixture crate, which pulls the
           # uniffi examples in from git; build only the generator.

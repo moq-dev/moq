@@ -9,19 +9,26 @@ use crate::peer::{LATENCY, Net, Offer};
 #[test]
 #[tracing_test::traced_test]
 fn throttles_immediate_and_queued_send_failures_together() {
+	let clock = kio::clock::Deadlines::new(Instant::ZERO);
+	let _entered = clock.enter();
 	let mut driver = Driver::<()>::new(Instant::ZERO);
+	let mut failures = crate::ice::SendFailures::default();
 	let dst = "127.0.0.1:9000".parse().unwrap();
+	let error = || Err(std::io::ErrorKind::Other.into());
 	for _ in 0..500 {
-		driver.transmit(&[1], dst, None, Poll::Ready(Err(std::io::ErrorKind::Other.into())));
-		driver.transmit(&[2], dst, None, Poll::Pending);
-		driver.complete_send(Err(std::io::ErrorKind::Other.into()));
+		failures.sent(driver.transmit(&[1], dst, None, Poll::Ready(error())));
+		failures.sent(driver.transmit(&[2], dst, None, Poll::Pending));
+		failures.sent(driver.complete_send(error()));
 	}
+	failures.sent(driver.transmit(&[3], dst, None, Poll::Pending));
+	clock.advance(Instant::ZERO.saturating_add(Duration::from_secs(60)));
+	failures.sent(driver.complete_send(error()));
 	assert!(driver.outbox.is_empty());
 	logs_assert(|lines| {
 		let warnings: Vec<_> = lines.iter().filter(|line| line.contains("send failed")).collect();
-		assert_eq!(warnings.len(), 10);
+		assert_eq!(warnings.len(), 2);
 		assert!(warnings[0].contains("dst=127.0.0.1:9000 failures=1 suppressed=0"));
-		assert!(warnings[9].contains("failures=512 suppressed=255"));
+		assert!(warnings[1].contains("failures=1001 suppressed=999"));
 		Ok(())
 	});
 }

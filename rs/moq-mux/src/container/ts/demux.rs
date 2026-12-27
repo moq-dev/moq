@@ -134,7 +134,7 @@ impl Demux {
 		let mut pat = None;
 		self.sections.clear();
 		if pid == Pid::PAT {
-			pat = self.pat.push(pkt);
+			pat = self.pat.push(pkt, arrival);
 		} else if let Some(si) = &mut self.si
 			&& SI_PIDS.contains(&pid)
 		{
@@ -238,7 +238,7 @@ impl Demux {
 
 	/// PAT sections dropped for a bad CRC.
 	pub fn pat_crc_error(&self) -> u64 {
-		self.pat.errors.0
+		self.pat.errors.total
 	}
 
 	/// Input held for the next push: at most a partial packet once drained.

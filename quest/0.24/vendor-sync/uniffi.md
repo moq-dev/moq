@@ -37,7 +37,7 @@ with public advisories:
 |---|---|---|
 | mozilla/uniffi-rs | `a9921d39b` (base `v0.32.2`) | [`584e99cf`](https://github.com/mozilla/uniffi-rs/commit/584e99cffb10f9c2a40b61f4b50ef3ee97dba2ff) |
 | NordSecurity/uniffi-bindgen-go | `v0.10.0-kixelated.3+v0.32.0` | [`0b7fb4ce`](https://github.com/NordSecurity/uniffi-bindgen-go/commit/0b7fb4ceef12021bd7f790cc516fa9133e001813) |
-| livekit/uniffi-bindgen-cpp | `v0.11.0-kixelated.8+v0.32.2` | [`20bef754`](https://github.com/livekit/uniffi-bindgen-cpp/commit/20bef754391023df147267482513c35120dee343) |
+| livekit/uniffi-bindgen-cpp | `v0.11.0-kixelated.9+v0.32.2` | [`20bef754`](https://github.com/livekit/uniffi-bindgen-cpp/commit/20bef754391023df147267482513c35120dee343) |
 
 For Mozilla's
 [GHSA-mrxp-mvfr-53r7](https://github.com/mozilla/uniffi-rs/security/advisories/GHSA-mrxp-mvfr-53r7),

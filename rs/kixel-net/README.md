@@ -55,7 +55,7 @@ has a [separate proof](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/ver
   family delays the old withdrawal, GOAWAY and close against epoch 2.
   Another uses the same epoch on both streams and races staleness, recovery
   and either close. The driver confirms service immediately. A flush can
-  split any receive burst and is weakly fair while outstanding.
+  split any receive burst, and work waits only where one is due.
 - `copies` takes one router through every order in which client, grant and
   mesh sessions start, end and lose one claim filed at two nested paths,
   turn draining, and close and reopen. A flat list of claims says what an end
@@ -71,8 +71,8 @@ has a [separate proof](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/ver
   It pops one or two messages and varies the next revision's flush to cover
   both sides of the conversion threshold. The reference peer applies
   every unbatched change. A revocation retires unsent snapshots but keeps
-  marker responses. Every prefix is also drained and compared. The writer
-  is weakly fair while there is output.
+  marker responses. Every prefix is also drained and compared. Output
+  drains within a flush and a pop per change pushed.
 
 A failure prints the shortest event prefix or a lasso. Replay it from the
 named fixture using the printed steps (`P` is the publisher), or step through

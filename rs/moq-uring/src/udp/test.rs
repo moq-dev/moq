@@ -1,12 +1,12 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
-#[tokio::test]
+#[test]
 #[tracing_test::traced_test]
-async fn throttles_truncated_receives_and_reports_suppressed_drops() {
-	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+fn throttles_truncated_receives_and_reports_suppressed_drops() {
+	let mut clock = kio::clock::Manual::new();
 	let warnings = RecvWarnings::default();
-	let receive = |flags| {
+	let receive = |flags, now| {
 		// SAFETY: all-zero is valid for these C headers. No pointer is dereferenced.
 		let mut one: OneshotRecv = unsafe { std::mem::zeroed() };
 		one.hdr.msg_flags = flags;
@@ -15,20 +15,20 @@ async fn throttles_truncated_receives_and_reports_suppressed_drops() {
 			result: 1,
 			flags: 0,
 		};
-		let (bid, packet) = on_recv_oneshot(&warnings, one, cqe).unwrap();
+		let (bid, packet) = on_recv_oneshot(&warnings, one, cqe, now).unwrap();
 		assert_eq!(bid, 0);
 		assert!(packet.is_none());
 	};
-	receive(libc::MSG_TRUNC);
+	receive(libc::MSG_TRUNC, clock.now());
 	for _ in 0..999 {
-		receive(libc::MSG_CTRUNC);
+		receive(libc::MSG_CTRUNC, clock.now());
 	}
 	clock.advance(LOST_LOG_INTERVAL - Duration::from_nanos(1));
-	receive(0); // Missing source address shares the same budget.
+	receive(0, clock.now()); // Missing source address shares the same budget.
 	clock.advance(Duration::from_nanos(1));
-	receive(libc::MSG_TRUNC);
+	receive(libc::MSG_TRUNC, clock.now());
 	clock.advance(LOST_LOG_INTERVAL);
-	receive(0);
+	receive(0, clock.now());
 	logs_assert(|lines| {
 		let warnings: Vec<_> = lines
 			.iter()

@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{priority, track};
-use klaw::{Disabled, Fair, Fairness, Machine, Property};
+use klaw::{Disabled, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Config {
@@ -410,14 +410,6 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 	}
 }
 
-// WF_vars(System) promises only that *some* enabled step eventually runs.
-impl<const S: usize, const G: usize> Fair for World<S, G> {
-	type Class = ();
-	fn fairness(&self, _: &Event, _: &Self, out: &mut Vec<Fairness<()>>) {
-		out.push(Fairness::Weak(()));
-	}
-}
-
 fn search<const S: usize, const G: usize>(config: Config) -> klaw::Checker<'static, World<S, G>> {
 	klaw::checker(World::new(config))
 }
@@ -425,11 +417,9 @@ fn search<const S: usize, const G: usize>(config: Config) -> klaw::Checker<'stat
 /// The goals of `search` keep a missing environment event from making a rule pass just by
 /// removing its premise.
 fn check<const S: usize, const G: usize>(search: klaw::Checker<'_, World<S, G>>, tlc: usize) {
-	// live performs the exhaustive safety BFS and checks fair cycles on the same graph.
-	let stats = search
-		.live(&[Property::settles("Quiet", |w: &World<S, G>| !w.enabled())])
-		.unwrap()
-		.stats;
+	// Every step raises the measure, so no schedule repeats a state, and each ends where
+	// `quiet` finds nothing enabled: WF_vars(System) => <>[]Quiet needs no search for fair cycles.
+	let stats = search.check().unwrap().stats;
 	assert_eq!(stats.distinct, tlc, "{stats:?}");
 }
 

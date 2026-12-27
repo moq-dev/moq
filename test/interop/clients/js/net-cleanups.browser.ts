@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createServer } from "vite";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 test("public net consumers and lite probes work in native browser streams", async () => {

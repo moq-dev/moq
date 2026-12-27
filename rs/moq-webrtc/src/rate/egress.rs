@@ -343,7 +343,7 @@ impl Egress {
 				if !audio {
 					self.cancel_wait();
 				}
-				self.send_failures.report(packet.dst, err);
+				self.send_failures.report(now, packet.dst, err);
 			}
 		}
 		if finished_audio {

@@ -17,7 +17,8 @@ beforeEach(() => {
 	installed = clock.install();
 });
 afterEach(() => {
-	installed.close();
+	// Finish the connection and its sessions on the clock that started them.
+	onTestFinished(installed.close);
 });
 
 import type { RemoteProps } from "./remote.ts";

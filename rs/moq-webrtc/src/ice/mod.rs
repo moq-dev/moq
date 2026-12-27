@@ -51,17 +51,38 @@ pub(crate) use answer::Answer;
 pub(crate) use answer::ffmpeg_reply;
 pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};
 
+#[derive(Default)]
+struct WarnLimit {
+	last_emit: Option<kio::clock::Instant>,
+	suppressed: u64,
+}
+
+impl WarnLimit {
+	fn record(&mut self, now: kio::clock::Instant) -> Option<u64> {
+		if self
+			.last_emit
+			.is_some_and(|last| now - last < std::time::Duration::from_secs(60))
+		{
+			self.suppressed = self.suppressed.saturating_add(1);
+			return None;
+		}
+		self.last_emit = Some(now);
+		Some(std::mem::take(&mut self.suppressed))
+	}
+}
+
 /// Keep one count per send path, regardless of how often the peer changes address.
 #[derive(Default)]
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
-pub(crate) struct SendFailures(u64);
+pub(crate) struct SendFailures {
+	failures: u64,
+	warnings: WarnLimit,
+}
 
 impl SendFailures {
-	pub(crate) fn report(&mut self, dst: std::net::SocketAddr, err: std::io::Error) {
-		self.0 = self.0.saturating_add(1);
-		let failures = self.0;
-		if failures.is_power_of_two() {
-			let suppressed = (failures / 2).saturating_sub(1);
+	pub(crate) fn report(&mut self, now: kio::clock::Instant, dst: std::net::SocketAddr, err: std::io::Error) {
+		self.failures = self.failures.saturating_add(1);
+		let failures = self.failures;
+		if let Some(suppressed) = self.warnings.record(now) {
 			tracing::warn!(%err, %dst, failures, suppressed, "send failed");
 		}
 	}

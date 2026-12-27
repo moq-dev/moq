@@ -3,7 +3,11 @@ import type { Backend } from "./backend.ts";
 // The bun test preload sets `test` while each test runs; `real` is its hostTime() opt-out,
 // and `denied` latches the first blocked read so swallowed errors (such as inside effects) still fail the test.
 export type TestGuard = { real: boolean; denied?: string };
-export const guard: { test?: TestGuard } = {};
+export const guard: {
+	test?: TestGuard;
+	// The test preload replaces this to track host timers across internal reschedules.
+	schedule?: (check: () => void, delay: number, armed?: string) => ReturnType<typeof setTimeout>;
+} = {};
 
 function denyHostRead(owner?: TestGuard): void {
 	const test = guard.test;
@@ -47,7 +51,7 @@ export const host: Backend = {
 		// after its test ended didn't make the test wait.
 		const owner = guard.test;
 		// Read at arm time, since the failure's own stack only names the host callback.
-		const armed = owner && !owner.real ? new Error("armed").stack : undefined;
+		const armed = owner ? new Error("host.arm created here").stack : undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let active = true;
 		const check = () => {
@@ -64,7 +68,8 @@ export const host: Backend = {
 				}
 			} else {
 				// Hosts clamp oversized delays to 1ms and may round shorter ones down.
-				timer = setTimeout(check, Math.min(Math.ceil(left / 1_000_000), 2_147_483_647));
+				const delay = Math.min(Math.ceil(left / 1_000_000), 2_147_483_647);
+				timer = guard.schedule ? guard.schedule(check, delay, armed) : setTimeout(check, delay);
 				if (!ref) unref(timer);
 			}
 		};

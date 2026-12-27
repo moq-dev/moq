@@ -1,7 +1,7 @@
 // Exercises the installed package end to end over a real QUIC session: connect, subscribe,
 // read a frame through a future, a continuation, and (on C++20) a coroutine, cancel pending
 // reads, and observe errors as returned values. Built with exceptions and RTTI disabled. With an
-// argument, it commits one fault instead (see fault).
+// argument, it commits one fault instead (see fault and truncated_bytes).
 
 #include <moq/moq.hpp>
 
@@ -9,6 +9,7 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -174,6 +175,48 @@ void timestamp_roundtrip()
 	auto frame = ok(untimed_consumer->read_frame().get(), "read unscaled");
 	CHECK(frame && frame->timestamp.value == 3 && !frame->timestamp.scale);
 	ok(broadcast->close(), "close timestamp broadcast");
+}
+
+// Byte buffers cross the binding unchanged in both directions, whatever they hold and however long.
+void byte_payloads()
+{
+	std::vector<uint8_t> all(256);
+	for (size_t i = 0; i < all.size(); ++i) {
+		all[i] = static_cast<uint8_t>(i);
+	}
+	// A 1080p RGBA frame. 251 is prime, so a shifted or repeated block never matches.
+	std::vector<uint8_t> large(1920 * 1080 * 4);
+	for (size_t i = 0; i < large.size(); ++i) {
+		large[i] = static_cast<uint8_t>(i % 251);
+	}
+
+	auto broadcast = ok(moq::BroadcastProducer::init(), "bytes broadcast");
+	auto track = ok(broadcast->publish_track("bytes", std::nullopt), "publish bytes track");
+	auto consumer = ok(track->consume(std::nullopt), "consume bytes track");
+	uint64_t key = 0;
+	for (const std::vector<uint8_t> &payload :
+	     {std::vector<uint8_t>{}, {0}, {1, 0, 2, 0}, {0xc3, 0xa9, 0xff, 0x80}, all, large}) {
+		ok(track->write_frame({payload, moq::Timestamp{key++, std::nullopt}}), "write bytes");
+		auto frame = ok(consumer->read_frame().get(), "read bytes");
+		CHECK(frame && frame->payload == payload);
+	}
+	ok(broadcast->close(), "close bytes broadcast");
+}
+
+// Reads a buffer shorter than the length it declares, which must abort rather than return what is
+// there. Exits 0 on that abort, which prints why.
+int truncated_bytes()
+{
+	std::signal(SIGABRT, [](int) { std::_Exit(0); });
+	std::vector<uint8_t> raw{0, 0, 0, 4, 1, 2, 3};
+	RustBuffer buffer{};
+	buffer.capacity = raw.size();
+	buffer.len = raw.size();
+	buffer.data = raw.data();
+	uniffi::RustStream stream(&buffer);
+	auto read = moq::uniffi::FfiConverterBytes::read(stream);
+	std::fprintf(stderr, "read %zu of 4 bytes from a truncated buffer\n", read.size());
+	return 1;
 }
 
 // A group finishes at its known end, and an end below its start is refused.
@@ -400,10 +443,14 @@ int fault(int argc, const char *mode)
 
 int main(int argc, char **argv)
 {
+	if (argc > 1 && std::strcmp(argv[1], "truncated-bytes") == 0) {
+		return truncated_bytes();
+	}
 	if (argc > 1) {
 		return fault(argc, argv[1]);
 	}
 	timestamp_roundtrip();
+	byte_payloads();
 	group_finish_at();
 	track_refresh();
 	datagram_tracks();

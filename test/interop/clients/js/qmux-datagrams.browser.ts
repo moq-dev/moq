@@ -1,9 +1,9 @@
 /** A QMux session over Chromium's native `WebSocketStream` sends every datagram on an idle socket. */
 import { expect, test } from "bun:test";
 import { hostTime } from "@moq/clock/test";
-import { createServer } from "vite";
 import { Session, selectSubprotocol } from "../../../../js/qmux/src/index.ts";
 import { BunSocketStream } from "../../../qmux/bun-socket.ts";
+import { createServer } from "./fixture-server";
 import { launch } from "./harness";
 
 const PROTOCOL = "qmux-datagrams";

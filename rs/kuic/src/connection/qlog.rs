@@ -28,12 +28,34 @@ pub struct QlogStream {
 struct Output {
 	streamer: QlogStreamer,
 	errors: u64,
+	warnings: WarnLimit,
+}
+
+#[derive(Default)]
+struct WarnLimit {
+	last_emit: Option<Instant>,
+	suppressed: u64,
+}
+
+impl WarnLimit {
+	fn record(&mut self, now: Instant) -> Option<u64> {
+		if self.last_emit.is_some_and(|last| now - last < Duration::from_secs(60)) {
+			self.suppressed = self.suppressed.saturating_add(1);
+			return None;
+		}
+		self.last_emit = Some(now);
+		Some(std::mem::take(&mut self.suppressed))
+	}
 }
 
 impl QlogStream {
 	pub(crate) fn new(streamer: QlogStreamer, start: Instant) -> Self {
 		Self {
-			output: Arc::new(Mutex::new(Output { streamer, errors: 0 })),
+			output: Arc::new(Mutex::new(Output {
+				streamer,
+				errors: 0,
+				warnings: WarnLimit::default(),
+			})),
 			start,
 		}
 	}
@@ -47,11 +69,11 @@ impl QlogStream {
 		let mut output = self.output.lock().unwrap();
 		if let Err(err) = output.streamer.add_event(event) {
 			output.errors = output.errors.saturating_add(1);
-			let errors = output.errors;
-			drop(output);
-			if errors.is_power_of_two() {
-				let suppressed = (errors / 2).saturating_sub(1);
-				warn!(%err, errors, suppressed, "could not emit qlog event");
+			if let Some(suppressed) = output.warnings.record(now) {
+				let errors = output.errors;
+				drop(output);
+				// The server logs its first packet before the connection driver has a span.
+				warn!(%err, errors, suppressed, cid = %orig_dst_cid, "could not emit qlog event");
 			}
 		}
 	}

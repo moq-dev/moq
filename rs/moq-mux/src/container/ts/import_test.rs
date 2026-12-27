@@ -13,7 +13,9 @@ use super::import::pcr;
 #[tracing_test::traced_test]
 fn throttles_psi_warnings_once_per_input_even_with_shared_pmts() {
 	use super::import::test::{MP2, corrupt, pat_section, pmt_section, psi_packets};
-	let _clock = crate::clock::mock();
+	use kio::clock::{Deadlines, Instant, Manual};
+	let clock = Deadlines::with_wall(Instant::ZERO, Manual::WALL_START);
+	let _entered = clock.enter();
 	let mut pat_cc = 0;
 	let mut pmt_cc = 0;
 	let pat = pat_section(&[(1, 0x100), (2, 0x100)]);
@@ -42,22 +44,29 @@ fn throttles_psi_warnings_once_per_input_even_with_shared_pmts() {
 	programs.decode_at(&data, None).unwrap();
 	assert_eq!(programs.stats().crc_error, 36);
 
+	clock.advance(Instant::ZERO.saturating_add(std::time::Duration::from_secs(60)));
+	let mut more = psi_packets(0, &mut pat_cc, &[], &bad_pat);
+	more.extend(psi_packets(0x100, &mut pmt_cc, &[], &bad_pmts));
+	import.decode_at(&more, None).unwrap();
+	programs.decode_at(&more, None).unwrap();
+	assert_eq!(import.stats().crc_error, 40);
+	assert_eq!(programs.stats().crc_error, 40);
+
 	logs_assert(|lines| {
 		let warnings: Vec<_> = lines
 			.iter()
 			.filter(|line| line.contains("dropped a PSI section"))
 			.collect();
-		for (pid, milestones) in [(0, 4), (256, 5)] {
+		assert_eq!(warnings.len(), 8);
+		for (pid, recovered) in [(0, "errors=10 suppressed=8"), (256, "errors=28 suppressed=26")] {
 			let counts: Vec<_> = warnings
 				.iter()
 				.filter(|line| line.contains(&format!("pid={pid} ")))
 				.collect();
-			assert_eq!(counts.len(), 2 * milestones);
-			for (line, total) in counts.iter().zip([1, 2, 4, 8, 16].into_iter().take(milestones).cycle()) {
-				assert!(line.contains(&format!("errors={total} ")));
-			}
+			assert_eq!(counts.len(), 4);
+			assert!(counts[..2].iter().all(|line| line.contains("errors=1 suppressed=0")));
+			assert!(counts[2..].iter().all(|line| line.contains(recovered)));
 		}
-		assert_eq!(warnings.iter().filter(|line| line.contains("suppressed=7")).count(), 2);
 		Ok(())
 	});
 }
