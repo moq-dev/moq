@@ -33,6 +33,7 @@ type Admitted = Arc<Mutex<Vec<(moq_auth::Request, lease::Producer)>>>;
 struct Running {
 	urls: Vec<(Transport, Url)>,
 	admitted: Admitted,
+	tunnels: Option<moq_relay::kixel::Tunnels>,
 	trigger: moq_relay::shutdown::Trigger,
 	task: tokio::task::JoinHandle<()>,
 	_dir: tempfile::TempDir,
@@ -81,12 +82,14 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 		}
 	});
 	let trigger = relay.shutdown_trigger().clone();
+	let tunnels = relay.cluster().tunnels().cloned();
 	let ready = relay.ready();
 	let task = tokio::spawn(async move { relay.run().await.expect("the relay failed") });
 	ready.wait().await.expect("relay ready");
 	Running {
 		urls: urls.map(|(transport, url)| (transport, url.parse().unwrap())).into(),
 		admitted,
+		tunnels,
 		trigger,
 		task,
 		_dir: dir,
@@ -260,6 +263,214 @@ async fn push(near: &End, at: &str, listener: &push::Listener, payload: &'static
 	within(async { tokio::join!(here, there) }).await.1
 }
 
+/// Make an open track suitable for a bridge to fill.
+fn open_track() -> moq_net::track::Producer {
+	moq_net::broadcast::Info::new()
+		.produce()
+		.create_track(
+			"stderr",
+			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
+		.unwrap()
+}
+
+/// Make a finished track with one group.
+fn one_group(payload: &'static [u8]) -> moq_net::track::Producer {
+	let source = open_track();
+	source
+		.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, payload))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let _ = source.clone().finish().unwrap();
+	source
+}
+
+/// Push a finished track from a client and verify the listener sees its identity and epoch.
+async fn push_with_identity(
+	near: &End,
+	at: &str,
+	listener: &push::Listener,
+	payload: &'static [u8],
+	identity: moq_net::Identity,
+	epoch: u64,
+) {
+	let source = one_group(payload);
+	let offer = push::Offer::new(Path::new(at).unwrap(), source.name())
+		.with_identity(identity.clone())
+		.with_epoch(epoch);
+	let here = async {
+		loop {
+			match near.pusher.publish(offer.clone(), &source).unwrap().closed().await {
+				Err(push::Error::Refused(push::RefuseCode::UNROUTABLE)) => tokio::task::yield_now().await,
+				ended => return ended.unwrap(),
+			}
+		}
+	};
+	let there = async {
+		let incoming = listener.accept().await;
+		assert_eq!(incoming.offer().identity, identity);
+		assert_eq!(incoming.offer().epoch, epoch);
+		let mut taken = incoming.accept(push::Tune::default());
+		let mut group = taken.recv_group().await.unwrap().expect("a group");
+		assert_eq!(group.read_frame().await.unwrap().expect("a frame").payload, payload);
+		assert!(group.read_frame().await.unwrap().is_none());
+		assert!(taken.recv_group().await.unwrap().is_none());
+	};
+	within(async { tokio::join!(here, there) }).await;
+}
+
+/// Push a finished track from the relay itself and verify the listener sees its identity and epoch.
+async fn relay_push_with_identity(
+	tunnels: &moq_relay::kixel::Tunnels,
+	at: &str,
+	listener: &push::Listener,
+	payload: &'static [u8],
+	identity: moq_net::Identity,
+	epoch: u64,
+	metadata: Metadata,
+) {
+	let source = one_group(payload);
+	let expected_metadata = if metadata.is_empty() {
+		Metadata::new([("service", "relay")]).unwrap()
+	} else {
+		metadata.clone()
+	};
+	let mut offer = push::Offer::new(Path::new(at).unwrap(), source.name())
+		.with_identity(identity.clone())
+		.with_epoch(epoch);
+	offer.metadata = metadata;
+	let here = async {
+		loop {
+			match tunnels.publish(&offer, &source).await {
+				Ok(publish) => return publish.closed().await.unwrap(),
+				Err(push::Error::Refused(push::RefuseCode::UNROUTABLE)) => tokio::task::yield_now().await,
+				Err(err) => panic!("relay push failed: {err}"),
+			}
+		}
+	};
+	let there = async {
+		let incoming = listener.accept().await;
+		assert_eq!(incoming.offer().identity, identity);
+		assert_eq!(incoming.offer().epoch, epoch);
+		assert_eq!(incoming.offer().metadata, expected_metadata);
+		let mut taken = incoming.accept(push::Tune::default());
+		let mut group = taken.recv_group().await.unwrap().expect("a group");
+		assert_eq!(group.read_frame().await.unwrap().expect("a frame").payload, payload);
+		assert!(group.read_frame().await.unwrap().is_none());
+		assert!(taken.recv_group().await.unwrap().is_none());
+	};
+	within(async { tokio::join!(here, there) }).await;
+}
+
+/// Publish from a client once the relay has learned the listener claim.
+async fn client_publish(near: &End, offer: &push::Offer, track: &moq_net::track::Producer) -> push::Publish {
+	within(async {
+		loop {
+			match near.pusher.publish(offer.clone(), track) {
+				Ok(publish) => return publish,
+				Err(push::Error::Refused(push::RefuseCode::UNROUTABLE)) => tokio::task::yield_now().await,
+				Err(err) => panic!("client push failed: {err}"),
+			}
+		}
+	})
+	.await
+}
+
+/// Recover a pushed track's tune from the subscription a forwarded producer observes.
+fn push_tune(subscription: &moq_net::track::Subscription) -> Option<push::Tune> {
+	let range = subscription.ranges.first()?;
+	let max_delay = match range.start {
+		moq_net::track::Start::Live { max, .. } => max,
+		moq_net::track::Start::Oldest | moq_net::track::Start::Time(_) => None,
+		_ => None,
+	};
+	Some(
+		push::Tune::default()
+			.with_priority(range.priority)
+			.with_order(range.order)
+			.with_max_delay(max_delay),
+	)
+}
+
+/// Forward one pushed track through an embedding program to an unlinked relay.
+///
+/// This is deliberately the small amount of glue an embedder owns. It rebuilds the track from the
+/// incoming subscriber, carries the offer's identity and epoch, follows live tune changes, and
+/// crosses refusals and closes in both directions.
+async fn forward_push(incoming: push::Incoming, output: moq_relay::kixel::Tunnels) -> Result<(), push::Error> {
+	let incoming_offer = incoming.offer();
+	let mut offer = push::Offer::new(incoming_offer.path.clone(), incoming_offer.track.clone())
+		.with_identity(incoming_offer.identity.clone())
+		.with_epoch(incoming_offer.epoch);
+	offer.metadata = incoming_offer.metadata.clone();
+	let info = incoming.info().clone();
+	let track = moq_net::broadcast::Info::new()
+		.produce()
+		.create_track(offer.track.clone(), info)
+		.expect("a fresh forwarded track");
+	let publish = match output.publish(&offer, &track).await {
+		Ok(publish) => publish,
+		Err(push::Error::Refused(code)) => {
+			incoming.refuse(code);
+			return Err(push::Error::Refused(code));
+		}
+		Err(err) => {
+			drop(incoming);
+			return Err(err);
+		}
+	};
+	let mut tune = publish.accepted().await?;
+	let mut source = incoming.accept(tune);
+	let mut demand = track.clone();
+
+	loop {
+		tokio::select! {
+			changed = demand.subscription_changed() => match changed {
+				Ok(Some(subscription)) => {
+					if let Some(next) = push_tune(&subscription)
+						&& next != tune
+					{
+						tune = next;
+						source.update(next);
+					}
+				}
+				Ok(None) | Err(_) => {
+					drop(demand);
+					drop(source);
+					return publish.closed().await;
+				}
+			},
+			ended = publish.closed() => {
+				drop(demand);
+				drop(source);
+				return ended;
+			}
+			group = source.recv_group() => match group {
+				Ok(Some(mut group)) => {
+					let first = group.read_frame().await.unwrap().expect("a frame");
+					let mut forwarded = track.append_group(first).unwrap();
+					while let Some(frame) = group.read_frame().await.unwrap() {
+						forwarded.write_frame(frame).unwrap();
+					}
+					forwarded.finish().unwrap();
+
+				}
+				Ok(None) => {
+					drop(demand);
+					let _finished = track.clone().finish().unwrap();
+					return publish.closed().await;
+				}
+				Err(_) => {
+					drop(demand);
+					drop(track);
+					return publish.closed().await;
+				}
+			},
+		}
+	}
+}
+
 /// A claim reaches the relay a moment after the end that made it returns, and nothing says when.
 async fn reached(near: &End, accepts: &Acceptor) {
 	let path = accepts.claim().prefix.clone();
@@ -359,6 +570,311 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 async fn tunnels_and_pushes_cross_every_transport() {
 	kio::clock::host_time(); // real sockets
 	every_transport(|_| {}).await;
+}
+
+#[tokio::test]
+async fn an_embedded_relay_listens_and_publishes_pushes() {
+	kio::clock::host_time(); // real sockets
+	let relay = spawn(|config| {
+		config.kixel.metadata.insert("service".to_owned(), "relay".to_owned());
+	})
+	.await;
+	let url = relay
+		.urls
+		.iter()
+		.find(|(transport, _)| *transport == Transport::Quic)
+		.expect("QUIC listener")
+		.1
+		.clone();
+	let publisher = End::new(&url, "/publisher").await;
+	let listener = End::new(&url, "/listener").await;
+	let tunnels = relay.tunnels.as_ref().expect("kixel tunnels");
+
+	// The embedding program can wait for a remote listener without opening any groups first.
+	let presence = listener
+		.pushes
+		.listen(push::Claim::new(Path::new("remote").unwrap()))
+		.unwrap();
+	let remote = Path::new("remote/x").unwrap();
+	assert!(within(tunnels.listening(&remote, false)).await);
+	drop(presence);
+	assert!(!within(tunnels.listening(&remote, true)).await);
+
+	// A client's longer prefix wins over the embedding program's broader claim. Wait until its
+	// claim is known before adding the broader one, so the route choice cannot race the push.
+	let client = listener
+		.pushes
+		.listen(push::Claim::new(Path::new("app/db").unwrap()))
+		.unwrap();
+	let longer = Path::new("app/db/item").unwrap();
+	assert!(within(tunnels.listening(&longer, false)).await);
+	let embedded = tunnels.listen(push::Claim::new(Path::new("app").unwrap())).unwrap();
+	push_with_identity(
+		&publisher,
+		"app/other",
+		&embedded,
+		b"embedded",
+		moq_net::Identity::random(),
+		7,
+	)
+	.await;
+	push_with_identity(
+		&publisher,
+		longer.as_str(),
+		&client,
+		b"longer",
+		moq_net::Identity::random(),
+		8,
+	)
+	.await;
+	assert!(embedded.poll_accept(&kio::Waiter::noop()).is_pending());
+
+	// The same listener also receives a push published by the embedding program, unchanged.
+	relay_push_with_identity(
+		tunnels,
+		"app/db/relay",
+		&client,
+		b"relay",
+		moq_net::Identity::random(),
+		9,
+		Metadata::default(),
+	)
+	.await;
+	relay_push_with_identity(
+		tunnels,
+		"app/db/relay-override",
+		&client,
+		b"relay override",
+		moq_net::Identity::random(),
+		10,
+		Metadata::new([("service", "caller")]).unwrap(),
+	)
+	.await;
+
+	relay.trigger.start();
+	within(relay.task).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_embedded_program_bridges_pushes_between_unlinked_relays() {
+	kio::clock::host_time(); // real sockets
+	let left = spawn(|_| {}).await;
+	let right = spawn(|_| {}).await;
+	let left_url = left
+		.urls
+		.iter()
+		.find(|(transport, _)| *transport == Transport::Quic)
+		.expect("left QUIC listener")
+		.1
+		.clone();
+	let right_url = right
+		.urls
+		.iter()
+		.find(|(transport, _)| *transport == Transport::Quic)
+		.expect("right QUIC listener")
+		.1
+		.clone();
+	let source = End::new(&left_url, "/source").await;
+	let destination = End::new(&right_url, "/destination").await;
+	let left_tunnels = left.tunnels.as_ref().expect("left kixel tunnels").clone();
+	let right_tunnels = right.tunnels.as_ref().expect("right kixel tunnels").clone();
+	// A refusal from the unlinked destination crosses the embedding program back to the source.
+	let bridge = left_tunnels
+		.listen(push::Claim::new(Path::new("bridge").unwrap()))
+		.unwrap();
+	let refused_bridge = {
+		let output = right_tunnels.clone();
+		tokio::spawn(async move { forward_push(bridge.accept().await, output).await })
+	};
+	let refused_source = one_group(b"refused");
+	let refused_offer = push::Offer::new(Path::new("bridge/refused").unwrap(), refused_source.name());
+	let refused = client_publish(&source, &refused_offer, &refused_source).await;
+	let refused_result = within(refused_bridge).await.unwrap();
+	assert!(matches!(
+		refused_result,
+		Err(push::Error::Refused(push::RefuseCode::UNROUTABLE))
+	));
+	assert!(matches!(
+		within(refused.closed()).await,
+		Err(push::Error::Refused(push::RefuseCode::UNROUTABLE))
+	));
+
+	let listener = destination
+		.pushes
+		.listen(push::Claim::new(Path::new("bridge").unwrap()))
+		.unwrap();
+	let reachable = Path::new("bridge/live").unwrap();
+	assert!(within(right_tunnels.listening(&reachable, false)).await);
+
+	// The bridge rebuilds the track, preserves the offer metadata, and sends retunes back to the
+	// source after the destination changes priority.
+	let bridge = left_tunnels
+		.listen(push::Claim::new(Path::new("bridge").unwrap()))
+		.unwrap();
+	let mut source_track = open_track();
+	let identity = moq_net::Identity::random();
+	let offer = push::Offer::new(reachable.clone(), source_track.name())
+		.with_identity(identity.clone())
+		.with_epoch(11);
+	let output = right_tunnels.clone();
+	let bridge_task = tokio::spawn(async move { forward_push(bridge.accept().await, output).await });
+	let source_publish = client_publish(&source, &offer, &source_track).await;
+	let incoming = within(listener.accept()).await;
+	assert_eq!(incoming.offer().identity, identity);
+	assert_eq!(incoming.offer().epoch, 11);
+	let low = push::Tune::default().with_priority(-3);
+	let mut taken = incoming.accept(low);
+	assert_eq!(source_publish.accepted().await.unwrap(), low);
+	let initial = within(source_track.subscription_changed()).await.unwrap().unwrap();
+	assert_eq!(push_tune(&initial), Some(low));
+
+	source_track
+		.append_group(moq_net::frame::Frame::new(
+			moq_net::Timestamp::ZERO,
+			b"first".as_slice(),
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = taken.recv_group().await.unwrap().expect("first forwarded group");
+	assert_eq!(
+		group.read_frame().await.unwrap().expect("first frame").payload,
+		b"first".as_slice()
+	);
+	assert!(group.read_frame().await.unwrap().is_none());
+
+	let high = push::Tune::default().with_priority(9);
+	taken.update(high);
+	let changed = within(source_track.subscription_changed()).await.unwrap().unwrap();
+	assert_eq!(push_tune(&changed), Some(high));
+	source_track
+		.append_group(moq_net::frame::Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"second".as_slice(),
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = taken.recv_group().await.unwrap().expect("second forwarded group");
+	assert_eq!(
+		group.read_frame().await.unwrap().expect("second frame").payload,
+		b"second".as_slice()
+	);
+	assert!(group.read_frame().await.unwrap().is_none());
+	assert_eq!(source_publish.accepted().await.unwrap(), high);
+
+	let _finished = source_track.clone().finish().unwrap();
+	assert!(taken.recv_group().await.unwrap().is_none());
+	assert!(source_publish.closed().await.is_ok());
+	assert!(within(bridge_task).await.unwrap().is_ok());
+
+	// Dropping the destination's accepted subscriber cuts the bridge and the source push.
+	let bridge = left_tunnels
+		.listen(push::Claim::new(Path::new("bridge").unwrap()))
+		.unwrap();
+	let destination_close = open_track();
+	let destination_offer = push::Offer::new(Path::new("bridge/destination-close").unwrap(), destination_close.name());
+	let output = right_tunnels.clone();
+	let bridge_task = tokio::spawn(async move { forward_push(bridge.accept().await, output).await });
+	let source_publish = client_publish(&source, &destination_offer, &destination_close).await;
+	let incoming = listener.accept().await;
+	let taken = incoming.accept(push::Tune::default());
+	assert!(source_publish.accepted().await.is_ok());
+	drop(taken);
+	assert!(matches!(source_publish.closed().await, Err(push::Error::Reset(_))));
+	assert!(matches!(within(bridge_task).await.unwrap(), Err(push::Error::Reset(_))));
+
+	// Dropping the source producer cuts the other direction, so the destination subscriber sees it.
+	let bridge = left_tunnels
+		.listen(push::Claim::new(Path::new("bridge").unwrap()))
+		.unwrap();
+	let source_close = open_track();
+	let source_offer = push::Offer::new(Path::new("bridge/source-close").unwrap(), source_close.name());
+	let output = right_tunnels.clone();
+	let bridge_task = tokio::spawn(async move { forward_push(bridge.accept().await, output).await });
+	let source_publish = client_publish(&source, &source_offer, &source_close).await;
+	let incoming = listener.accept().await;
+	let mut taken = incoming.accept(push::Tune::default());
+	assert!(source_publish.accepted().await.is_ok());
+	drop(source_close);
+	assert!(taken.recv_group().await.is_err());
+	assert!(matches!(source_publish.closed().await, Err(push::Error::Reset(_))));
+	assert!(matches!(within(bridge_task).await.unwrap(), Err(push::Error::Reset(_))));
+
+	left.trigger.start();
+	right.trigger.start();
+	within(left.task).await.unwrap();
+	within(right.task).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_an_embedded_listener_withdraws_waiting_pushes_but_not_accepted_ones() {
+	kio::clock::host_time(); // real sockets
+	let relay = spawn(|_| {}).await;
+	let tunnels = relay.tunnels.as_ref().expect("kixel tunnels");
+
+	let waiting_listener = tunnels.listen(push::Claim::new(Path::new("waiting").unwrap())).unwrap();
+	let waiting_path = Path::new("waiting/track").unwrap();
+	assert!(within(tunnels.listening(&waiting_path, false)).await);
+	let waiting_track = open_track();
+	let waiting_offer = push::Offer::new(waiting_path.clone(), waiting_track.name());
+	let waiting = within(tunnels.publish(&waiting_offer, &waiting_track)).await.unwrap();
+	drop(waiting_listener);
+	assert!(!within(tunnels.listening(&waiting_path, true)).await);
+	let waiting_closed = waiting.closed().await;
+	assert!(
+		matches!(waiting_closed, Err(push::Error::Refused(push::RefuseCode::REFUSED))),
+		"waiting push ended as {waiting_closed:?}"
+	);
+
+	let listener = tunnels.listen(push::Claim::new(Path::new("live").unwrap())).unwrap();
+	let live_path = Path::new("live/track").unwrap();
+	assert!(within(tunnels.listening(&live_path, false)).await);
+	let live_track = open_track();
+	let live_offer = push::Offer::new(live_path, live_track.name());
+	let live_push = within(tunnels.publish(&live_offer, &live_track)).await.unwrap();
+	let incoming = listener.accept().await;
+	let mut taken = incoming.accept(push::Tune::default());
+
+	live_track
+		.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"kept".as_slice()))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = taken.recv_group().await.unwrap().expect("accepted group");
+	assert_eq!(
+		group.read_frame().await.unwrap().expect("accepted frame").payload,
+		b"kept".as_slice()
+	);
+	assert!(group.read_frame().await.unwrap().is_none());
+
+	drop(listener);
+	assert!(!within(tunnels.listening(&Path::new("live/other").unwrap(), true)).await);
+	live_track
+		.append_group(moq_net::frame::Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"after-drop".as_slice(),
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+	let mut group = taken.recv_group().await.unwrap().expect("group after listener drop");
+	assert_eq!(
+		group
+			.read_frame()
+			.await
+			.unwrap()
+			.expect("frame after listener drop")
+			.payload,
+		b"after-drop".as_slice()
+	);
+	assert!(group.read_frame().await.unwrap().is_none());
+	let _finished = live_track.clone().finish().unwrap();
+	assert!(taken.recv_group().await.unwrap().is_none());
+	assert!(live_push.closed().await.is_ok());
+
+	relay.trigger.start();
+	within(relay.task).await.unwrap();
 }
 
 #[cfg(uring)]

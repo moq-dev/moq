@@ -22,7 +22,7 @@ use kixel_net::{
 	stream::{self, Acceptor, Claim, Dial, Dialed, Error, Role, Switch},
 	transport::poll::Boxable,
 };
-use moq_net::link::push;
+use moq_net::{link::push, track};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -46,9 +46,9 @@ pub struct Config {
 	)]
 	pub enabled: bool,
 
-	/// What this relay says of itself on the tunnels it dials for itself, as an auth server's
-	/// `metadata` does of a client on theirs. At most 64 entries and 4,096 bytes of keys and
-	/// values, with no empty key and no control characters. Set it in the config file.
+	/// What this relay says of itself on the tunnels it dials for itself and tracks it pushes, as an
+	/// auth server's `metadata` does of a client on theirs. At most 64 entries and 4,096 bytes of
+	/// keys and values, with no empty key and no control characters. Set it in the config file.
 	#[usage(skip)]
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
 	pub metadata: BTreeMap<String, String>,
@@ -438,8 +438,43 @@ impl Tunnels {
 	}
 
 	/// How a listener takes links; see [`Resolved::listen`].
-	pub(crate) fn listen(&self, client: u64, peer: NonZeroU64) -> moq_tokio::link::Config {
+	pub(crate) fn link(&self, client: u64, peer: NonZeroU64) -> moq_tokio::link::Config {
 		self.resolved.listen(client, peer)
+	}
+
+	/// Listen for tracks pushed at or below a path.
+	///
+	/// The path is absolute, like [`Self::dial`]. Dropping the listener withdraws its claim and
+	/// refuses tracks that nobody has taken yet.
+	pub fn listen(&self, claim: push::Claim) -> Result<push::Listener, push::Error> {
+		self.pushes.listen(claim)
+	}
+
+	/// Whether a listener is reachable at `path`, once it differs from `was`.
+	///
+	/// The path is absolute, like [`Self::dial`]. A listener that goes away keeps tracks it already
+	/// accepted alive. Their [`push::Publish`] reports when they end.
+	#[kio::wrapper]
+	pub fn poll_listening(&self, path: &moq_net::Path, was: bool, waiter: &kio::Waiter) -> std::task::Poll<bool> {
+		self.pushes.poll_listening(path, was, waiter)
+	}
+
+	/// Push `track` to whoever listens at the offer's absolute path. An offer with empty metadata
+	/// uses this relay's configured [`Config::metadata`].
+	///
+	/// The offer's publisher [`Identity`](moq_net::Identity) and `epoch` pass through unchanged.
+	#[kio::wrapper]
+	pub fn poll_publish(
+		&self,
+		offer: &push::Offer,
+		track: &track::Producer,
+		waiter: &kio::Waiter,
+	) -> std::task::Poll<Result<push::Publish, push::Error>> {
+		let mut offer = offer.clone();
+		if offer.metadata.is_empty() {
+			offer.metadata = self.resolved.metadata.clone();
+		}
+		self.pushes.poll_publish(&offer, track, waiter)
 	}
 
 	fn scoped(&self, granted: &auth::Granted, roles: Roles, limits: Limits) -> Carried {

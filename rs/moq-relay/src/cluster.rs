@@ -218,7 +218,7 @@ impl Cluster {
 	/// How a listener whose clients may send `window` bytes takes links, if it does.
 	pub(crate) fn links(&self, window: u64) -> Option<moq_tokio::link::Config> {
 		let tunnels = self.shared.tunnels.as_ref()?;
-		Some(tunnels.listen(window, self.shared.peer_quic.receive_window))
+		Some(tunnels.link(window, self.shared.peer_quic.receive_window))
 	}
 
 	/// The origin ID used by this relay on the wire.
