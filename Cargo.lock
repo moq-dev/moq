@@ -3289,12 +3289,11 @@ dependencies = [
 
 [[package]]
 name = "klaw"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fafea5c51de2045cbad74726a14f5511391f256517118bdfaedcc7c92d80c14"
+checksum = "df65f3de13a13b90fd07a8e999071b65a1ad247412b54d05b9c06bec9d41a460"
 dependencies = [
  "hashbrown 0.17.2",
- "siphasher",
 ]
 
 [[package]]
@@ -3386,9 +3385,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261bbb629f30ba5083d345c677d9c9edee4ae9e77dd0b017092d5c885e539f52"
+checksum = "43632ce4a11ac3dee9b8872b5c9dd8c4667d85039ffcd1824eb0763e3f925251"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -6073,9 +6072,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
 dependencies = [
  "unicode-ident",
 ]
@@ -6191,7 +6190,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "web-transport-proto 0.6.4",
- "web-transport-trait",
+ "web-transport-trait 0.5.3",
 ]
 
 [[package]]
@@ -6220,7 +6219,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "web-transport-trait",
+ "web-transport-trait 0.6.0",
  "workspace-hack",
 ]
 
@@ -6245,9 +6244,9 @@ dependencies = [
 
 [[package]]
 name = "quick_cache"
-version = "0.8.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
+checksum = "9bf42689db56e1988eb14837165702f166f594d42935d3a6e60b9038584a9506"
 dependencies = [
  "equivalent",
  "foldhash",
@@ -6540,7 +6539,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http",
+ "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8205,6 +8204,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tower-http"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
+dependencies = [
+ "async-compression",
+ "bitflags 2.13.2",
+ "bytes",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "percent-encoding",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "tower-layer"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9064,6 +9087,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-transport-trait"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e32505d93effcb380fbde9f7fd8ac7c4d764a607974259f8aa6777e30e3d078c"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "webm-iterable"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9730,7 +9762,7 @@ dependencies = [
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "tower",
- "tower-http",
+ "tower-http 0.7.1",
  "tracing",
  "tracing-core",
  "tracing-subscriber",
