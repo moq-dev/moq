@@ -195,11 +195,26 @@ impl Rig {
 	/// One whose first session is established and past the healthy bar. A busy one carries a
 	/// subscription until the rig drops.
 	async fn healthy(config: Config, busy: bool) -> Self {
+		Self::healthy_over(config, busy, Link::default()).await
+	}
+
+	/// [`Self::healthy`], its first session over a wire whose GOAWAY carries a deadline.
+	async fn healthy_deadline(config: Config, busy: bool) -> Self {
+		let link = Link {
+			version: "moq-transport-22".parse().unwrap(),
+			..Default::default()
+		};
+		Self::healthy_over(config, busy, link).await
+	}
+
+	async fn healthy_over(config: Config, busy: bool, link: Link) -> Self {
 		let mut rig = Self::new(config);
 		rig.expect(&["dial"]).await;
 		match busy {
-			true => rig.connect_busy().await,
-			false => rig.connect().await,
+			true => rig.connect_busy(link).await,
+			false => {
+				rig.connect_over(link).await;
+			}
 		}
 		rig.expect(&["established"]).await;
 		kio::clock::sleep(config.backoff.healthy * 2).await;
@@ -239,12 +254,12 @@ impl Rig {
 	}
 
 	/// Connect the dial in flight to a peer whose broadcast the client subscribes to.
-	async fn connect_busy(&mut self) {
+	async fn connect_busy(&mut self, link: Link) {
 		let (publisher, route, track) = feed();
 		let subscriber = origin(2);
 		let dial = crate::Client::new().with_subscriber(subscriber.clone());
 		let serve = crate::Server::new().with_publisher(publisher.consume());
-		let (client, server, _) = pair(dial, serve, Link::default()).await;
+		let (client, server, _) = pair(dial, serve, link).await;
 		let mut sub = subscribe(&subscriber).await;
 		let group = track
 			.append_group(Frame::new(crate::Timestamp::ZERO, b"live".as_ref()))
@@ -261,6 +276,12 @@ impl Rig {
 			"" => goaway::Goaway::new(),
 			uri => goaway::Goaway::redirect(uri),
 		};
+		self.servers.last().expect("a session").goaway(goaway).unwrap();
+	}
+
+	/// Have the latest session's peer send a GOAWAY closing it after `timeout`.
+	fn drain(&self, timeout: Duration) {
+		let goaway = goaway::Goaway::new().with_timeout(Some(timeout));
 		self.servers.last().expect("a session").goaway(goaway).unwrap();
 	}
 
@@ -1292,7 +1313,7 @@ async fn a_failback_waits_for_a_draining_predecessor() {
 	for taken_back in [false, true] {
 		let mut rig = Rig::over(policy(config(INITIAL, None), &[FIRST]).with_target_switch(TargetSwitch::Failback));
 		rig.expect(&["dial"]).await;
-		rig.connect_busy().await;
+		rig.connect_busy(Link::default()).await;
 		rig.expect(&["established"]).await;
 		kio::clock::sleep(Duration::from_secs(2)).await;
 		rig.goaway("");
@@ -1544,29 +1565,29 @@ async fn a_healthy_goaway_hands_over_to_the_redirect() {
 	assert_eq!(machine.targets(), [url(a)]);
 }
 
-/// A replacement the peer has not yet accepted does not serve: a predecessor that retires
+/// A replacement the peer has not yet accepted does not serve: a predecessor whose peer closes it
 /// meanwhile leaves the connection offline, and the replacement reports
 /// [`Action::Established`] only once the peer answers, however long that takes.
 #[kio::test]
 async fn an_unanswered_replacement_does_not_serve() {
-	const HANDOVER: Duration = Duration::from_millis(500);
+	const DRAIN: Duration = Duration::from_secs(5);
 	let mut config = Config::default();
-	config.goaway.handover = HANDOVER;
-	let mut rig = Rig::healthy(config, false).await;
-	rig.goaway("");
+	config.goaway.handover = Duration::from_millis(500);
+	let mut rig = Rig::healthy_deadline(config, false).await;
+	rig.drain(DRAIN);
+	let drained = kio::clock::now();
 	rig.expect(&["migrating", "dial"]).await;
 	let link = Link {
 		withhold: true,
 		..Default::default()
 	};
 	let mut requests = rig.connect_over(link).await.unwrap();
-	let connected = kio::clock::now();
 	let offline = rig.expect(&["retired", "offline"]).await;
 	assert!(matches!(offline, Action::Offline(None)), "{offline:?}");
 	assert_eq!(
-		kio::clock::now() - connected,
-		HANDOVER,
-		"the idle predecessor closed early"
+		kio::clock::now() - drained,
+		DRAIN,
+		"the only serving session closed early"
 	);
 	kio::clock::sleep(config.backoff.healthy * 10).await;
 	assert!(rig.waits().is_some(), "established by uptime");
@@ -1578,35 +1599,78 @@ async fn an_unanswered_replacement_does_not_serve() {
 	rig.expect(&["established"]).await;
 }
 
-/// Our handover window caps the peer's GOAWAY deadline, and a predecessor retiring while no
-/// replacement serves leaves the connection offline: a replacement that connects right then does
-/// not serve until it is established, so the offline already queued is still reported first.
+/// A drained session with no replacement up serves until its peer closes it, however long past our
+/// window, and retiring then leaves the connection offline: a replacement that connects right then
+/// does not serve until it is established, so the offline already queued is still reported first.
 #[kio::test]
-async fn the_handover_takes_the_earlier_deadline() {
-	const HANDOVER: Duration = Duration::from_millis(500);
-	let mut config = Config::default();
-	config.goaway.handover = HANDOVER;
-	let mut rig = Rig::healthy(config, false).await;
-	let hour = goaway::Goaway::new().with_timeout(Some(Duration::from_secs(3600)));
-	rig.servers[0].goaway(hour).unwrap();
-	let drained = kio::clock::now();
-	rig.expect(&["migrating", "dial", "retired"]).await;
-	assert_eq!(
-		kio::clock::now() - drained,
-		HANDOVER,
-		"a longer peer deadline must not extend our cap"
-	);
-	rig.connect().await;
-	rig.expect(&["offline", "established"]).await;
-	assert!(rig.machine.session().is_some());
+async fn an_unreplaced_session_serves_until_its_peer_closes_it() {
+	const DRAIN: Duration = Duration::from_secs(5);
+	for named in [true, false] {
+		let mut config = Config::default();
+		config.goaway.handover = Duration::from_millis(500);
+		let mut rig = match named {
+			true => Rig::healthy_deadline(config, true).await,
+			false => Rig::healthy(config, true).await,
+		};
+		rig.drain(DRAIN);
+		let drained = kio::clock::now();
+		rig.expect(&["migrating", "dial", "retired"]).await;
+		assert_eq!(kio::clock::now() - drained, DRAIN);
+		rig.connect().await;
+		rig.expect(&["offline", "established"]).await;
+		assert!(rig.machine.session().is_some());
+	}
+}
 
-	let goaway = Handover::default();
-	assert_eq!(goaway.handover(None), Duration::from_secs(10), "no deadline: ours");
-	assert_eq!(
-		goaway.handover(Some(Duration::from_secs(3))),
-		Duration::from_secs(3),
-		"a shorter peer deadline wins: it force-closes then anyway"
-	);
+/// A drained session whose replacement never answers serves past our window, but no longer than
+/// the redials: giving up lets it go.
+#[kio::test]
+async fn an_unreplaced_session_ends_once_the_redials_give_up() {
+	const WINDOW: Duration = Duration::from_secs(60);
+	let mut config = config(INITIAL, Some(WINDOW));
+	config.goaway.handover = Duration::from_millis(500);
+	let mut rig = Rig::healthy(config, true).await;
+	rig.goaway("");
+	let drained = kio::clock::now();
+	rig.expect(&["migrating", "dial"]).await;
+	loop {
+		let action = next(&mut rig.machine).await;
+		if rig.machine.predecessor().is_none() {
+			let after = drained.elapsed();
+			assert!(after >= WINDOW, "let go after {after:?}, at {}", name(&action));
+		}
+		if let Action::Done(ended) = action {
+			let exhausted = matches!(ended, Err(TestError::Policy(Failure::Exhausted { .. })));
+			assert!(exhausted, "{ended:?}");
+			break;
+		}
+	}
+	assert!(rig.machine.predecessor().is_none());
+}
+
+/// Once a replacement serves, a predecessor that never empties ends at the sooner of our window
+/// from then and the deadline its peer named.
+#[kio::test]
+async fn a_replaced_session_ends_at_the_sooner_deadline() {
+	const HANDOVER: Duration = Duration::from_secs(2);
+	const SLOW: Duration = Duration::from_secs(5);
+	for drain in [Duration::from_secs(6), Duration::from_secs(3600)] {
+		let mut config = Config::default();
+		config.goaway.handover = HANDOVER;
+		let mut rig = Rig::healthy_deadline(config, true).await;
+		rig.drain(drain);
+		let drained = kio::clock::now();
+		rig.expect(&["migrating", "dial"]).await;
+		kio::clock::sleep(SLOW).await;
+		rig.connect().await;
+		rig.expect(&["established"]).await;
+		let window = kio::clock::now().saturating_add(HANDOVER);
+		let ends = window.min(drained.saturating_add(drain));
+		assert_eq!(rig.machine.predecessor().unwrap().1, ends);
+		rig.expect(&["retired"]).await;
+		assert_eq!(kio::clock::now(), ends);
+		assert!(rig.machine.session().is_some(), "the replacement serves");
+	}
 }
 
 /// Under [`Restart::Handoff`] a healthy session's empty-URI GOAWAY redials the same address once,
@@ -1801,9 +1865,9 @@ async fn a_probe_waits_for_a_draining_predecessor() {
 }
 
 /// A replacement that closes while the predecessor still carries a subscription hands serving
-/// back to it as [`Action::Migrating`], never [`Action::Offline`]. The handover of a session its
-/// peer drains still bounds it. One this side left has no other serving, so its window, which the
-/// closed replacement started, stops until another is established, however late the policy polls.
+/// back to it as [`Action::Migrating`], never [`Action::Offline`]. Its window, which the closed
+/// replacement started, stops until another is established, however late the policy polls and
+/// whichever side drained it.
 #[kio::test]
 async fn a_closed_replacement_hands_back_to_the_serving_predecessor() {
 	for ours in [false, true] {
@@ -1818,33 +1882,24 @@ async fn a_closed_replacement_hands_back_to_the_serving_predecessor() {
 		rig.connect().await;
 		rig.expect(&["established"]).await;
 		rig.close().await;
-		if ours {
-			kio::clock::sleep(handover * 2).await;
-		}
+		kio::clock::sleep(handover * 2).await;
 		let action = rig.expect(&["migrating", "retrying"]).await;
 		assert!(matches!(action, Action::Retrying(TestError::Net(_))), "{action:?}");
 		assert!(rig.machine.session().is_none(), "the replacement is gone");
-		let (predecessor, deadline) = rig.machine.predecessor().expect("the predecessor still drains");
+		let (predecessor, _) = rig.machine.predecessor().expect("the predecessor still drains");
 		assert!(
 			predecessor.poll_idle(&kio::Waiter::noop()).is_pending(),
 			"it still serves"
 		);
 		rig.expect(&["dial"]).await;
-		if ours {
-			kio::clock::sleep(handover * 2).await;
-			rig.waits();
-			assert!(!is_closed(&rig.clients[0]), "the only serving session was retired");
-			rig.connect().await;
-			rig.expect(&["established"]).await;
-			let established = kio::clock::now();
-			rig.expect(&["retired"]).await;
-			assert_eq!(kio::clock::now(), established.saturating_add(handover));
-		} else {
-			rig.expect(&["retired"]).await;
-			assert!(kio::clock::now() >= deadline);
-			let action = rig.expect(&["offline"]).await;
-			assert!(matches!(action, Action::Offline(None)), "{action:?}");
-		}
+		kio::clock::sleep(handover * 2).await;
+		rig.waits();
+		assert!(!is_closed(&rig.clients[0]), "the only serving session was retired");
+		rig.connect().await;
+		rig.expect(&["established"]).await;
+		let established = kio::clock::now();
+		rig.expect(&["retired"]).await;
+		assert_eq!(kio::clock::now(), established.saturating_add(handover));
 	}
 }
 

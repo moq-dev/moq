@@ -738,7 +738,7 @@ impl Model {
 
 	/// When the predecessor's handover ends, as [`Reconnect::predecessor`] reports it.
 	pub fn deadline(&self) -> Option<Instant> {
-		self.core.predecessor.as_ref().map(|p| p.cap.at())
+		self.core.predecessor.as_ref().map(|p| p.cap.at)
 	}
 
 	/// A young session the restarting process must close before redial.
@@ -920,8 +920,10 @@ impl Model {
 			*until = now().saturating_add(core.retry.delay);
 		}
 		// A stopped cap's instant is only reported, and starting it sets a new one.
-		if let Some(Cap::Ours { at, running: false }) = core.predecessor.as_mut().map(|p| &mut p.cap) {
-			*at = now().saturating_add(core.config.goaway.handover);
+		if let Some(p) = &mut core.predecessor
+			&& !p.cap.running
+		{
+			p.cap.at = now().saturating_add(core.config.goaway.handover);
 		}
 		// Whether a predecessor carries nothing or its successor has synced is read only while
 		// that successor serves, until the graceful close starts.
@@ -1075,9 +1077,7 @@ impl Model {
 				// The replacement walk has yet to find anyone busy.
 				self.busy &= live;
 			}
-			Event::Retire => match &mut core.predecessor.as_mut().unwrap().cap {
-				Cap::Peer(at) | Cap::Ours { at, .. } => *at = now(),
-			},
+			Event::Retire => core.predecessor.as_mut().unwrap().cap.at = now(),
 			_ => match &mut core.phase {
 				Phase::Backoff { until, .. } => *until = now(),
 				Phase::Signing { pending, .. } if matches!(event, Event::Sign(_)) => {
@@ -1268,7 +1268,7 @@ impl Model {
 			Step::Publish(change) => Some(match change {
 				Change::Migrating => {
 					let p = core.predecessor.as_ref().unwrap();
-					Write::Migrating(p.session, p.cap.at())
+					Write::Migrating(p.session, p.cap.at)
 				}
 				Change::Retired => Write::Retired,
 				Change::Offline(err) => {

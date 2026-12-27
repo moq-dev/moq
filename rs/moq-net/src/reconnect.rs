@@ -149,13 +149,15 @@ impl Default for Backoff {
 pub struct Handover {
 	/// What to do with the URI the GOAWAY names. Defaults to [`Redirect::SameHost`].
 	pub redirect: Redirect,
-	/// The longest the old session keeps serving after a GOAWAY. Defaults to 10 s.
+	/// The longest the old session keeps serving beside its replacement. Defaults to 10 s.
 	///
-	/// It closes sooner, once its replacement is up and holds its peer's initial
-	/// announcements, and it carries no subscription or fetch. A GOAWAY naming a shorter
-	/// deadline wins, since the peer force-closes at its own deadline regardless, but a longer
-	/// one does not extend it. Leaving a fallback has no peer deadline: the old session serves
-	/// until its replacement is established, and this counts from then.
+	/// Counts from when the replacement is established, and starts over with the next one if it
+	/// closes. A deadline the peer's GOAWAY names ends it sooner. Until a replacement is
+	/// established the old session serves on, unless its peer closes it or the redials give up
+	/// (see [`Backoff::timeout`]).
+	///
+	/// The old session closes sooner, once its replacement is up and holds its peer's initial
+	/// announcements, and it carries no subscription or fetch.
 	pub handover: Duration,
 }
 
@@ -165,13 +167,6 @@ impl Default for Handover {
 			redirect: Redirect::default(),
 			handover: Duration::from_secs(10),
 		}
-	}
-}
-
-impl Handover {
-	/// The handover window for a GOAWAY naming `deadline`: whichever is sooner.
-	fn handover(&self, deadline: Option<Duration>) -> Duration {
-		deadline.map_or(self.handover, |deadline| deadline.min(self.handover))
 	}
 }
 
@@ -831,15 +826,15 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 
 	/// The session draining after a handover, and the deadline its handover ends by.
 	///
-	/// A peer's GOAWAY fixes the deadline. After leaving a fallback the handover runs only while
-	/// an established replacement serves, so from [`Action::Migrating`] until the next
-	/// [`Action::Established`] the deadline bounds nothing and may be past.
+	/// The handover runs only while an established replacement serves, so from
+	/// [`Action::Migrating`] until the next [`Action::Established`] the deadline bounds nothing and
+	/// may be past.
 	// TODO(0.23): return no deadline then.
 	pub fn predecessor(&self) -> Option<(&Session, Instant)> {
 		self.core
 			.predecessor
 			.as_ref()
-			.map(|predecessor| (&predecessor.session.session, predecessor.cap.at()))
+			.map(|predecessor| (&predecessor.session.session, predecessor.cap.at))
 	}
 
 	/// Advance to `now`, returning what the caller must do next.
@@ -1406,10 +1401,7 @@ where
 				.then(|| (urls.url)(target).clone())
 		});
 		self.predecessor = Some(Predecessor {
-			cap: Cap::Ours {
-				at: now.saturating_add(self.config.goaway.handover),
-				running: false,
-			},
+			cap: Cap::new(now.saturating_add(self.config.goaway.handover), None),
 			session: old.session,
 			closing: false,
 			redirect,
@@ -1773,7 +1765,10 @@ where
 			self.io.retire(&old.session);
 		}
 		self.predecessor = Some(Predecessor {
-			cap: Cap::Peer(now.saturating_add(self.config.goaway.handover(msg.timeout()))),
+			cap: Cap::new(
+				now.saturating_add(self.config.goaway.handover),
+				msg.timeout().map(|timeout| now.saturating_add(timeout)),
+			),
 			session: live.session,
 			closing: false,
 			// Its GOAWAY was just acted on.
@@ -2150,46 +2145,47 @@ impl<E> Retry<E> {
 }
 
 /// When a predecessor's handover ends.
+///
+/// It runs only while a successor serves. Until one does, only the predecessor's peer ends it, by
+/// closing it: an in-place upgrade or a slow dial must not leave nothing serving.
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Cap {
-	/// The peer's GOAWAY fixed it: that session ends whatever replaces it.
-	Peer(Instant),
-	/// This side left a session its peer would keep, so it runs only while a successor serves.
-	/// Stopped, `at` is the soonest it could end.
-	Ours { at: Instant, running: bool },
+struct Cap {
+	/// When the handover ends. While it is stopped, the soonest it could.
+	at: Instant,
+	/// The deadline the peer's GOAWAY named, which a running handover never outlasts. None for one
+	/// that named none, as every GOAWAY over moq-lite, or for a session this side left.
+	peer: Option<Instant>,
+	running: bool,
 }
 
 impl Cap {
-	fn at(&self) -> Instant {
-		match self {
-			Self::Peer(at) | Self::Ours { at, .. } => *at,
+	/// One not running yet, which `at` is the soonest end of.
+	fn new(at: Instant, peer: Option<Instant>) -> Self {
+		let at = earliest(Some(at), peer).unwrap_or(at);
+		Self {
+			at,
+			peer,
+			running: false,
 		}
 	}
 
-	/// The instant to end the handover at, once one is set.
+	/// The instant to end the handover at, while it runs.
 	fn due(&self) -> Option<Instant> {
-		match self {
-			Self::Peer(at) | Self::Ours { at, running: true } => Some(*at),
-			Self::Ours { running: false, .. } => None,
-		}
+		self.running.then_some(self.at)
 	}
 
 	/// The successor was established at `now`.
 	fn start(&mut self, now: Instant, handover: Duration) {
-		match self {
-			Self::Peer(_) => kio::sim_sometimes!("a session told GOAWAY serves until its replacement does"),
-			Self::Ours { at, running } => {
-				*at = now.saturating_add(handover);
-				*running = true;
-			}
-		}
+		kio::sim_sometimes!("a drained session serves until its replacement does");
+		*self = Self {
+			running: true,
+			..Self::new(now.saturating_add(handover), self.peer)
+		};
 	}
 
 	/// The successor closed, so the predecessor serves on until another is established.
 	fn stop(&mut self) {
-		if let Self::Ours { running, .. } = self {
-			*running = false;
-		}
+		self.running = false;
 	}
 }
 

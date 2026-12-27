@@ -341,11 +341,11 @@ pub struct Handover {
 	)]
 	pub redirect: Redirect,
 
-	/// The longest the old session keeps serving after a GOAWAY, e.g. "10s" or
-	/// "500ms". It closes sooner, once its replacement is up and it carries no
-	/// subscription or fetch. A GOAWAY naming a shorter deadline wins, since the peer
-	/// force-closes at its own deadline regardless, but a longer one does not extend
-	/// it. Defaults to 10 seconds; zero closes the old session at once.
+	/// The longest the old session keeps serving beside its replacement after a GOAWAY,
+	/// e.g. "10s" or "500ms". It closes sooner, once it carries no subscription or fetch
+	/// or at a deadline the GOAWAY names. Until a replacement is up it serves on, unless
+	/// the peer closes it or the redials give up. Defaults to 10 seconds; zero closes the
+	/// old session as soon as it is replaced.
 	#[usage(
 		name = "connect-goaway-handover",
 		long,
@@ -498,10 +498,8 @@ struct Migrating<E> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Draining<S, I> {
 	session: S,
+	/// Runs only while a replacement serves.
 	deadline: kio::clock::Instant,
-	/// Whether its peer's GOAWAY set the deadline, which then holds even while this session still
-	/// serves. One we left runs only while a replacement serves.
-	fixed: bool,
 	info: I,
 }
 
@@ -575,13 +573,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 	}
 
 	/// Returns whether a failed replacement handed back to its predecessor.
-	fn migrating(
-		&mut self,
-		session: &S,
-		deadline: kio::clock::Instant,
-		fixed: bool,
-		observed_address: Option<SocketAddr>,
-	) -> bool {
+	fn migrating(&mut self, session: &S, deadline: kio::clock::Instant, observed_address: Option<SocketAddr>) -> bool {
 		self.lifecycle_revision += 1;
 		// Only a live session migrates: a GOAWAY or a probe needs one, and so does a
 		// replacement closing on top of a predecessor.
@@ -604,7 +596,6 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 				live.predecessor = Some(Box::new(Draining {
 					session: session.clone(),
 					deadline,
-					fixed,
 					info: live.info.clone(),
 				}));
 				false
@@ -744,12 +735,10 @@ impl Shared {
 			.filter(|predecessor| predecessor.session == *session)
 			.and_then(|predecessor| predecessor.info.watch.clone());
 		let observed_address = watch.and_then(|watch| watch.observed_address());
-		let goaway = session.draining().poll(&kio::Waiter::noop());
-		let fixed = matches!(goaway, Poll::Ready(Ok(_)));
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		if state.migrating(session, deadline, fixed, observed_address) {
+		if state.migrating(session, deadline, observed_address) {
 			// The closed replacement's estimates are gone. Its predecessor may have none until a
 			// [`Forward`] has it sample again, which that forward does not report.
 			let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
@@ -1603,12 +1592,9 @@ impl Connection {
 		let deadline = kio::clock::now().saturating_add(timeout);
 		let holds = self.task.holds.consume();
 		self.end(|session, predecessor| {
-			// A predecessor that still serves, its replacement not yet connected, drains as the
-			// live session rather than closing on its handover deadline. A distinct one closes
-			// by its handover deadline, but no later than this drain's.
-			let predecessor = predecessor
-				.filter(|(predecessor, _)| session.as_ref() != Some(predecessor))
-				.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
+			// One finishing beside its replacement closes by its handover deadline, but no later
+			// than this drain's.
+			let predecessor = predecessor.map(|(predecessor, handover)| (predecessor, handover.min(deadline)));
 			let session = async move {
 				let Some(session) = session else {
 					return Ok(());
@@ -1661,8 +1647,8 @@ impl Connection {
 	}
 
 	/// Refuse redials for every clone and stop the loop, returning the live session
-	/// and any predecessor still finishing a handover, with its deadline. Until its
-	/// replacement connects, the predecessor is the live session itself.
+	/// and any predecessor finishing a handover beside it, with its deadline. While it
+	/// has no replacement, the predecessor is the live session itself.
 	fn stop(
 		&self,
 	) -> (
@@ -1681,9 +1667,9 @@ impl Connection {
 			let predecessor = state
 				.lifecycle
 				.predecessor()
-				// One we left that still serves closes as the live session: its window runs only
-				// while a replacement serves, so its deadline says nothing, and may be past.
-				.filter(|predecessor| session.as_ref() != Some(&predecessor.session) || predecessor.fixed)
+				// One that still serves closes as the live session: its handover runs only while a
+				// replacement serves, so its deadline says nothing, and may be past.
+				.filter(|predecessor| session.as_ref() != Some(&predecessor.session))
 				.map(|predecessor| (predecessor.session.clone(), predecessor.deadline));
 			// A published session owns its graceful close. With no session to
 			// drain, issue the transport close before abort drops a pending SETUP.
@@ -3485,7 +3471,7 @@ mod tests {
 			.unwrap()
 			.with_subscriber(subscriber.clone());
 		let url: Url = format!("tcp://{HOST}:1/").parse().unwrap();
-		let _connection = client.connect(url);
+		let connection = client.connect(url);
 
 		let session_a = accepted_a.recv().await.unwrap();
 
@@ -3518,6 +3504,8 @@ mod tests {
 			.recv()
 			.await
 			.expect("never redialed through the fresh resolve");
+		// The handover runs from here, so the clock must not move first.
+		replaced(&connection.monitor()).await;
 
 		append(&track, b"g1");
 		let mut g1 = sub.recv_group().await.unwrap().unwrap();
@@ -3591,13 +3579,7 @@ mod tests {
 		outlast_fast().await;
 		session_a.goaway(moq_net::goaway::Goaway::new()).unwrap();
 		let session_b = kio::clock::timeout(WAIT, accepted_b.recv()).await.unwrap().unwrap();
-		let mut state = monitor.state();
-		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
-			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-				.await
-				.unwrap()
-				.unwrap();
-		}
+		let state = kio::clock::timeout(WAIT, replaced(&monitor)).await.unwrap();
 
 		// The redial after B's drop fails, so no new session can replace the handed-back one
 		// before the checks read it; a failed redial still reports Migrating.
@@ -3636,6 +3618,15 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(g1.start, 1, "the drained session stopped delivering");
+	}
+
+	/// Wait until a second session replaced the first, returning the state that shows it.
+	async fn replaced(monitor: &Monitor) -> Observation {
+		let mut state = monitor.state();
+		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
+			state = monitor.state_changed(state.revision).await.unwrap();
+		}
+		state
 	}
 
 	/// A subscription to a track `origin` publishes, read through `subscriber`, so the

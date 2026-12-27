@@ -67,7 +67,7 @@ enum PeerError {
 pub struct PeerLinkConfig {
 	/// Retry pacing and the limit on persistent failures, including at startup.
 	pub backoff: moq_net::reconnect::Backoff,
-	/// How long a draining peer can serve while its replacement connects.
+	/// How long a draining peer can serve beside its replacement once that connects.
 	pub handover: Duration,
 	/// How to handle every GOAWAY. Defaults to [`moq_net::reconnect::Restart::Handoff`].
 	pub restart: moq_net::reconnect::Restart,

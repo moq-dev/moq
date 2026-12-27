@@ -478,8 +478,7 @@ impl Machine for Connection {
 					kio::clock::Instant::ZERO,
 				),
 				Write::Migrating(id, deadline) => {
-					let fixed = self.policy.expiring() == Some(id);
-					self.state.migrating(&id, deadline, fixed, Some(address(id)));
+					self.state.migrating(&id, deadline, Some(address(id)));
 				}
 				Write::Retired => {
 					self.state.retired();
@@ -514,11 +513,8 @@ impl Machine for Connection {
 		if serving.is_some_and(|live| live.observed_address != Some(address(live.session))) {
 			return Err("ServingAddress");
 		}
-		// Closing the connection holds a session still serving to its deadline only while that runs.
-		if let Some(old) = lifecycle.predecessor()
-			&& serving.is_some_and(|live| live.session == old.session)
-			&& old.fixed != (self.policy.expiring() == Some(old.session))
-		{
+		// Our handover never ends the only session serving.
+		if serving.is_some_and(|live| self.policy.expiring() == Some(live.session)) {
 			return Err("ServingDeadline");
 		}
 		self.policy.check(
@@ -567,8 +563,8 @@ fn check_handover(init: Connection, restart: Restart) {
 	for id in 0..2 {
 		properties.push(Property::leads_to(
 			"HandoverCompletes",
-			// One this side left serves on until a successor is established, and again if that
-			// successor closes, so only a running cap promises an end.
+			// One serves on until a successor is established, and again if that successor closes,
+			// so only a running cap promises an end.
 			move |m: &Connection| m.policy.expiring() == Some(id),
 			move |m| m.policy.expiring() != Some(id),
 		));
@@ -743,18 +739,24 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		}
 	}
 
-	// A completion can arrive after Retired but before its queued Offline.
+	// Without a successor only its peer ends it. A completion can arrive after Retired but
+	// before its queued Offline.
+	assert_eq!(second.policy.expiring(), None);
 	let mut expired = second.clone();
-	assert_eq!(expired.walk(&[Retire, Poll]), [Write::Retired]);
+	assert_eq!(expired.walk(&[Close(0), Poll]), [Write::Retired]);
 	assert!(matches!(expired.state.lifecycle, Lifecycle::Offline { .. }));
 	assert_eq!(expired.walk(&[CONNECT, Poll, Accept, Poll]), [Write::Established(0)]);
 
 	assert_eq!(second.walk(&[CONNECT, Accept, Poll]), [Write::Established(1)]);
+	// Its handover ends it while the successor serves, and no longer once that closed.
+	assert_eq!(second.policy.expiring(), Some(0));
+	assert_eq!(second.clone().walk(&[Retire, Poll]), [Write::Retired]);
 	let mut returned = second.clone();
 	assert!(matches!(
-		returned.walk(&[Close(1), Poll, Poll])[..],
+		returned.walk(&[Retire, Close(1), Poll, Poll])[..],
 		[Write::Migrating(0, _), Write::Retrying]
 	));
+	assert_eq!(returned.policy.expiring(), None);
 	assert_eq!(returned.state.lifecycle.live().unwrap().info, 0);
 	// An idle predecessor closes only once its successor has synced, so a successor lost
 	// before then hands serving back.
@@ -773,7 +775,7 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 		[Write::Migrating(1, _)]
 	));
 	assert_eq!(second.policy.predecessor(), Some(1));
-	assert_eq!(second.walk(&[Retire, Poll]), [Write::Retired]);
+	assert_eq!(second.walk(&[Close(1), Poll]), [Write::Retired]);
 	assert_eq!(second.policy.predecessor(), None);
 
 	// A handover asked for keeps the session serving, uncapped, until its successor does, and

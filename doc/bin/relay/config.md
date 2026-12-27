@@ -207,7 +207,7 @@ tls.root = ["ca.pem"]                # Custom CAs for cluster dials, not auth (r
 tls.cert = "relay.pem"               # Client certificate for mTLS. Reloaded on change.
 tls.key = "relay.key"
 goaway.redirect = "same-host"        # "same-host" (default), "follow", or "ignore".
-goaway.handover = "10s"              # Max overlap while moving off a draining peer.
+goaway.handover = "10s"              # Max overlap with the replacement of a draining peer.
 ```
 
 ## \[cache]

@@ -156,12 +156,12 @@ test("a replacement that closes mid-handover hands back to the draining session"
 		replacement.server.close();
 		await elapse(clock, () => replacement.closed);
 		await elapse(clock, () => reload.established.peek() === first || reload.established.peek() === undefined);
-		// Nothing is down: the drained session still serves until its handover ends.
+		// Nothing is down: the drained session still serves until it is replaced.
 		expect(reload.established.peek()).toBe(first);
 		expect(reload.status.peek()).toBe("connected");
 		expect(drained.closed).toBe(false);
 
-		// Its handover still bounds it; then a redial serves.
+		// The next replacement serves, and bounds it again.
 		await elapse(clock, () => drained.closed);
 		expect(reload.established.peek()).not.toBe(first);
 	} finally {
@@ -169,7 +169,7 @@ test("a replacement that closes mid-handover hands back to the draining session"
 	}
 });
 
-test("a GOAWAY without a timeout hands over at the configured cap", async () => {
+test("a GOAWAY without a timeout hands over within the configured window", async () => {
 	const clock = manual();
 	const { dials, origin } = fleet();
 	const reload = new Reload({
@@ -190,7 +190,7 @@ test("a GOAWAY without a timeout hands over at the configured cap", async () => 
 		await goaway(drained.server, "");
 		await elapse(clock, () => dials.length === 2 && reload.status.peek() === "connected");
 
-		// Lite carries no deadline, which must read as "the cap", never as a zero handover.
+		// Lite carries no deadline, which must never read as a zero handover.
 		await elapse(clock, () => drained.closed);
 		expect(clock.now().since(sent).ge(handover)).toBe(true);
 	} finally {
