@@ -173,18 +173,36 @@ fn closing_the_session_parks_the_cameras() {
 
 #[test]
 fn a_lost_packet_drops_its_rendition_until_the_next_idr() {
+	let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+	let output = Output::default();
+	output.connect(KEY.connection, Arc::new(socket));
+	let send = |gate: &mut Gate, number: u64, keyframe: bool| {
+		assert!(gate.admit(0, keyframe));
+		let sent = output.try_send(
+			KEY.connection,
+			protocol::Frame {
+				id: KEY.id,
+				rendition: 0,
+				frame: number,
+				timestamp_us: number,
+				keyframe,
+				payload: Bytes::new(),
+			},
+		);
+		gate.sent(0, keyframe, &sent)
+	};
 	let mut gate = Gate::default();
-	assert!(gate.admit(0, false));
-	assert!(!gate.sent(0, false, &Sent::Queued));
-	// The worker had no room: rendition 0 breaks, rendition 1 does not.
-	assert!(gate.sent(0, false, &Sent::Full));
+	assert!(!send(&mut gate, 0, true));
+	assert!(!send(&mut gate, 1, false));
+	// The third frame overflows this rendition and requests an IDR.
+	assert!(send(&mut gate, 2, false));
 	assert!(!gate.admit(0, false));
 	assert!(gate.admit(1, false));
-	// A keyframe gets through, but only a queued one heals the chain.
-	assert!(gate.admit(0, true));
-	assert!(gate.sent(0, true, &Sent::Full));
+	// A dropped IDR requests another. Only a queued one heals the chain.
+	assert!(send(&mut gate, 3, true));
+	assert!(matches!(output.next(KEY.connection), Some(Event::Frame(frame)) if frame.frame == 0));
 	assert!(!gate.admit(0, false));
-	assert!(!gate.sent(0, true, &Sent::Queued));
+	assert!(!send(&mut gate, 4, true));
 	assert!(gate.admit(0, false));
 	// A departed worker neither breaks nor heals anything.
 	assert!(!gate.sent(1, false, &Sent::Gone));

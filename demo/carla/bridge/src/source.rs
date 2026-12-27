@@ -454,7 +454,7 @@ impl Drop for Job {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::fs::File;
 
 	use super::*;
@@ -472,7 +472,7 @@ mod tests {
 		File::open("/dev/null").unwrap().into()
 	}
 
-	fn source(stream: &Arc<Stream>) -> Source {
+	pub(crate) fn source(stream: &Arc<Stream>) -> Source {
 		let source = Source::new(stream.clone(), device(1), Size::new(64, 64), Format::Bgra8, 1).unwrap();
 		// SAFETY: nothing imports these stand-in descriptors on a GPU.
 		unsafe { source.import(0, handle(), handle(), 64 * 64 * 4, 0) }.unwrap();

@@ -13,7 +13,9 @@ as `u16 length | UTF-8`, a blob as `u32 length | bytes`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import socket
 import struct
 from dataclasses import dataclass
 from typing import Callable
@@ -218,15 +220,24 @@ class Bridge:
     async def connect(cls, path: str) -> Bridge:
         reader, writer = await asyncio.open_unix_connection(path, limit=MAX_MESSAGE)
         bridge = cls(reader, writer)
-        bridge._send(encode_hello())
-        hello = await read_event(reader)
-        if hello != Hello(VERSION):
-            raise BridgeError(f"expected hello {VERSION}, got {hello!r}")
+        try:
+            bridge._send(encode_hello())
+            hello = await read_event(reader)
+            if hello != Hello(VERSION):
+                raise BridgeError(f"expected hello {VERSION}, got {hello!r}")
+        except BaseException:
+            bridge.disconnect()
+            raise
         return bridge
 
     def disconnect(self) -> None:
         """Close the connection; the bridge stops every stream on it."""
-        self._writer.close()
+        if not self._writer.is_closing():
+            # close() alone defers EOF until the loop flushes buffered requests.
+            # The whole connection is ending, so no Close needs to reach CARLA.
+            with contextlib.suppress(OSError):
+                self._writer.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+            self._writer.close()
 
     def _send(self, message: bytes) -> None:
         # Control messages are tiny and rare; the transport buffers them.

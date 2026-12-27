@@ -4,31 +4,45 @@
 //! socket may still look open, so a new connection shuts the old one down and
 //! closes every stream it opened.
 
-use std::collections::HashMap;
-use std::io::{self, BufReader, BufWriter, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::Shared;
 use crate::protocol::{self, Event, MAX_RENDITIONS, Request, VERSION};
 use crate::stream::{Session, SessionId, Stream};
 
-/// Encoded messages queued for the worker: about two seconds of two
-/// renditions at 30 fps. Beyond that the worker is not keeping up, and a
-/// stream drops to its next IDR rather than queue without bound.
-const OUTPUT_DEPTH: usize = 128;
+/// The worker opens one stream at a time. Allow a whole Open's configs
+/// plus the handshake and a final error even if the writer hasn't run.
+const CONTROL_DEPTH: usize = MAX_RENDITIONS + 2;
+/// Two ticks of slack at the demo's 30 fps (about 67 ms). Budget separately
+/// for each (stream, rendition), with room for two trucks (sim/trucks.json)
+/// at the protocol's maximum rendition count even if stream ids churn.
+const PER_RENDITION: usize = 2;
+const FRAME_DEPTH: usize = 2 * MAX_RENDITIONS * PER_RENDITION;
 
-/// Where encoded frames go: the current connection's writer, if any.
+/// The connection and its queues change together. Only the writer waits for
+/// work, and it never holds the lock during encoding or socket I/O.
 #[derive(Default)]
 pub(crate) struct Output {
-	current: Mutex<Option<(u64, SyncSender<Bytes>)>>,
+	current: Mutex<Option<Worker>>,
+	ready: Condvar,
 }
 
+struct Worker {
+	key: u64,
+	socket: Arc<UnixStream>,
+	control: VecDeque<Event>,
+	frames: VecDeque<protocol::Frame>,
+	draining: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sent {
 	Queued,
 	/// The worker is behind; the message was dropped.
@@ -38,41 +52,105 @@ pub(crate) enum Sent {
 }
 
 impl Output {
-	fn sender(&self, connection: u64) -> Option<SyncSender<Bytes>> {
-		match &*self.current.lock() {
-			Some((current, sender)) if *current == connection => Some(sender.clone()),
-			_ => None,
+	pub(crate) fn connect(&self, key: u64, socket: Arc<UnixStream>) {
+		let previous = self.current.lock().replace(Worker {
+			key,
+			socket,
+			control: VecDeque::new(),
+			frames: VecDeque::new(),
+			draining: false,
+		});
+		if let Some(previous) = previous {
+			tracing::warn!("a new worker connected; dropping the previous one");
+			self.ready.notify_all();
+			let _ = previous.socket.shutdown(Shutdown::Both);
 		}
 	}
 
-	/// Queue a frame without waiting.
-	pub fn try_send(&self, connection: u64, event: &Event) -> Sent {
-		let Some(sender) = self.sender(connection) else {
+	pub fn shutdown(&self) {
+		let previous = self.current.lock().take();
+		if let Some(previous) = previous {
+			self.ready.notify_all();
+			let _ = previous.socket.shutdown(Shutdown::Both);
+		}
+	}
+
+	/// Reject new messages, but let the writer deliver a final protocol error.
+	fn finish(&self, key: u64) {
+		if let Some(worker) = self.current.lock().as_mut().filter(|w| w.key == key) {
+			worker.draining = true;
+			self.ready.notify_one();
+		}
+	}
+
+	/// A full control lane is fatal. Shut down this socket even if the writer
+	/// is blocked inside write_all and can't observe a queue closing.
+	pub fn send(&self, key: u64, event: Event) {
+		let mut current = self.current.lock();
+		let Some(worker) = current.as_mut().filter(|w| w.key == key && !w.draining) else {
+			return;
+		};
+		if worker.control.len() == CONTROL_DEPTH {
+			let socket = worker.socket.clone();
+			*current = None;
+			drop(current);
+			self.ready.notify_all();
+			let _ = socket.shutdown(Shutdown::Both);
+			tracing::warn!("worker control queue full; disconnected");
+			return;
+		}
+		worker.control.push_back(event);
+		self.ready.notify_one();
+	}
+
+	pub fn try_send(&self, key: u64, frame: protocol::Frame) -> Sent {
+		let mut current = self.current.lock();
+		let Some(worker) = current.as_mut().filter(|w| w.key == key && !w.draining) else {
 			return Sent::Gone;
 		};
-		match sender.try_send(event.encode()) {
-			Ok(()) => Sent::Queued,
-			Err(TrySendError::Full(_)) => Sent::Full,
-			Err(TrySendError::Disconnected(_)) => Sent::Gone,
+		let frames = &mut worker.frames;
+		if frames.len() == FRAME_DEPTH
+			|| frames
+				.iter()
+				.filter(|f| f.id == frame.id && f.rendition == frame.rendition)
+				.count() == PER_RENDITION
+		{
+			return Sent::Full;
 		}
+		frames.push_back(frame);
+		self.ready.notify_one();
+		Sent::Queued
 	}
 
-	/// Queue a message that must not be dropped, waiting for room.
-	pub fn send(&self, connection: u64, event: &Event) {
-		if let Some(sender) = self.sender(connection) {
-			let _ = sender.send(event.encode());
-		}
-	}
-
-	fn connect(&self, connection: u64, sender: SyncSender<Bytes>) {
-		*self.current.lock() = Some((connection, sender));
-	}
-
-	fn disconnect(&self, connection: u64) {
+	pub(crate) fn next(&self, key: u64) -> Option<Event> {
 		let mut current = self.current.lock();
-		if current.as_ref().is_some_and(|(current, _)| *current == connection) {
-			*current = None;
+		loop {
+			let worker = current.as_mut().filter(|w| w.key == key)?;
+			// Choose under the enqueue lock: a Config cannot slip between
+			// checking for controls and taking its first frame.
+			if let Some(event) = worker.control.pop_front() {
+				return Some(event);
+			}
+			if let Some(frame) = worker.frames.pop_front() {
+				return Some(Event::Frame(frame));
+			}
+			if worker.draining {
+				return None;
+			}
+			self.ready.wait(&mut current);
 		}
+	}
+
+	fn write(&self, key: u64, mut socket: &UnixStream) {
+		// The worker may be waiting for this event before it requests more.
+		while let Some(event) = self.next(key) {
+			if let Err(err) = socket.write_all(&event.encode()) {
+				tracing::warn!(%err, "worker write failed");
+				break;
+			}
+		}
+		self.current.lock().take_if(|worker| worker.key == key);
+		let _ = socket.shutdown(Shutdown::Both);
 	}
 }
 
@@ -97,29 +175,14 @@ pub(crate) fn listen(shared: &Arc<Shared>, listener: UnixListener) {
 }
 
 fn accept(shared: &Arc<Shared>, connection: u64, socket: UnixStream) -> Result<()> {
-	let (sender, receiver) = mpsc::sync_channel::<Bytes>(OUTPUT_DEPTH);
-	let reader = socket.try_clone().context("clone the worker socket")?;
-	let writer = socket.try_clone().context("clone the worker socket")?;
-	if let Some(previous) = shared.replace_connection(connection, socket) {
-		tracing::warn!("a new worker connected; dropping the previous one");
-		let _ = previous.shutdown(std::net::Shutdown::Both);
-	}
-	shared.output.connect(connection, sender);
+	let reader = Arc::new(socket);
+	let writer = reader.clone();
+	let output = shared.output.clone();
+	output.connect(connection, reader.clone());
 
 	std::thread::Builder::new()
 		.name("carla-bridge:write".into())
-		.spawn(move || {
-			let mut writer = BufWriter::new(writer);
-			// Ends once the connection is replaced or its reader finishes, after
-			// writing whatever was already queued, such as a final error.
-			while let Ok(message) = receiver.recv() {
-				if let Err(err) = write(&mut writer, &receiver, message) {
-					tracing::warn!(%err, "worker write failed");
-					break;
-				}
-			}
-			let _ = writer.get_ref().shutdown(std::net::Shutdown::Both);
-		})
+		.spawn(move || output.write(connection, &writer))
 		.context("start the worker writer")?;
 
 	let shared = shared.clone();
@@ -132,12 +195,12 @@ fn accept(shared: &Arc<Shared>, connection: u64, socket: UnixStream) -> Result<(
 				streams: HashMap::new(),
 				hello: false,
 			};
-			let result = connection.serve(&mut BufReader::new(reader));
+			let result = connection.serve(&mut BufReader::new(&*reader));
 			if let Err(err) = &result {
 				tracing::error!(err = format!("{err:#}"), "worker protocol error");
 				shared.output.send(
 					connection.key,
-					&Event::Error {
+					Event::Error {
 						id: 0,
 						message: format!("{err:#}"),
 					},
@@ -147,16 +210,6 @@ fn accept(shared: &Arc<Shared>, connection: u64, socket: UnixStream) -> Result<(
 		})
 		.context("start the worker reader")?;
 	Ok(())
-}
-
-/// Write `message` and everything queued behind it, then flush once, so a
-/// burst of packets costs one syscall rather than one each.
-fn write(writer: &mut BufWriter<UnixStream>, queue: &mpsc::Receiver<Bytes>, message: Bytes) -> io::Result<()> {
-	writer.write_all(&message)?;
-	while let Ok(message) = queue.try_recv() {
-		writer.write_all(&message)?;
-	}
-	writer.flush()
 }
 
 struct Connection<'a> {
@@ -179,8 +232,8 @@ impl Connection<'_> {
 		// A replaced connection's reader can still be mid-request. Holding the
 		// connection lock orders each request against a replacement, and a
 		// superseded connection may not touch the streams its successor owns.
-		let current = self.shared.connection.lock();
-		if current.as_ref().map(|(key, _)| *key) != Some(self.key) {
+		let current = self.shared.output.current.lock();
+		if current.as_ref().map(|worker| worker.key) != Some(self.key) {
 			bail!("superseded by a newer worker connection");
 		}
 		if !self.hello && !matches!(request, Request::Hello { .. }) {
@@ -195,9 +248,8 @@ impl Connection<'_> {
 					bail!("worker speaks protocol {version}, bridge speaks {VERSION}");
 				}
 				self.hello = true;
-				// Sending waits for queue room; never while a replacement waits.
 				drop(current);
-				self.shared.output.send(self.key, &Event::Hello { version: VERSION });
+				self.shared.output.send(self.key, Event::Hello { version: VERSION });
 			}
 			Request::Open { id, name, renditions } => {
 				if id == 0 {
@@ -245,7 +297,7 @@ impl Connection<'_> {
 
 	/// The worker is gone: stop every stream it opened.
 	fn finish(self) {
-		self.shared.output.disconnect(self.key);
+		self.shared.output.finish(self.key);
 		for (id, stream) in self.streams {
 			stream.close(SessionId {
 				connection: self.key,
@@ -289,35 +341,4 @@ fn validate(name: &str, renditions: &[protocol::Rendition]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn a_superseded_connection_changes_nothing() {
-		let dir = tempfile::tempdir().unwrap();
-		let bridge = crate::Bridge::listen(dir.path().join("bridge.sock")).unwrap();
-		// Not the current connection: another worker replaced it (here, none
-		// is current at all).
-		let mut stale = Connection {
-			shared: &bridge.shared,
-			key: u64::MAX,
-			streams: HashMap::new(),
-			hello: true,
-		};
-		let err = stale
-			.handle(Request::Open {
-				id: 1,
-				name: "truck1/front".into(),
-				renditions: vec![protocol::Rendition {
-					name: "sd".into(),
-					width: 426,
-					height: 240,
-					bitrate: 800_000,
-					framerate: 30,
-				}],
-			})
-			.unwrap_err();
-		assert!(err.to_string().contains("superseded"), "{err:#}");
-		assert!(bridge.shared.streams.lock().is_empty());
-	}
-}
+mod test;

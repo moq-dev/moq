@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -166,8 +167,13 @@ def test_sigterm_unwinds_like_ctrl_c(monkeypatch: pytest.MonkeyPatch) -> None:
     assert main_module.main(["--url", "http://localhost:4443"]) == 0
 
 
-def test_actors_are_destroyed_before_the_relay_session_closes(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """The actors outlive the process; a relay close that hangs must not stand between them and cleanup."""
+@pytest.mark.parametrize("failure", [None, "supervise", "session.open"])
+def test_bridge_eof_before_destroy_and_destroy_before_relay_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str | None
+) -> None:
+    """At the blocking destroy call, EOF must already be observable without another loop turn."""
+    worker, peer = socket.socketpair()
+    peer.setblocking(False)
     events: list[str] = []
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
@@ -190,50 +196,45 @@ def test_actors_are_destroyed_before_the_relay_session_closes(monkeypatch: pytes
             events.append("ready")
 
         def destroy(self) -> None:
+            assert peer.recv(1) == b""
             events.append("destroy")
 
     class FakeConnect:
         async def __aenter__(self):
             events.append("session.open")
+            if failure == "session.open":
+                raise RuntimeError(failure)
             return SimpleNamespace()
 
         async def __aexit__(self, *_exc) -> None:
             events.append("session.close")
 
-    async def fake_supervise(_client, _tasks, _clock, _watchdog) -> None:
+    async def fake_supervise(_client, tasks, _clock, _watchdog) -> None:
         events.append("supervise")
+        if failure == "supervise":
+            raise RuntimeError(failure)
 
-    class FakeBridge:
-        async def run(self) -> None:
-            await asyncio.Event().wait()
-
-        def disconnect(self) -> None:
-            events.append("bridge.disconnect")
-
-    async def fake_connect_bridge(_path: str) -> FakeBridge:
+    async def fake_connect_bridge(_path: str) -> main_module.Bridge:
         events.append("bridge.connect")
-        return FakeBridge()
+        return main_module.Bridge(*await asyncio.open_unix_connection(sock=worker))
 
     monkeypatch.setattr(main_module.World, "connect", staticmethod(lambda *_args: FakeWorld()))
     monkeypatch.setattr(main_module, "connect_bridge", fake_connect_bridge)
     monkeypatch.setattr(main_module.moq, "connect", lambda _url: FakeConnect(), raising=False)
     monkeypatch.setattr(main_module, "supervise", fake_supervise)
 
-    asyncio.run(main_module.run(parse_args(["--url", "http://localhost:4443"])))
+    with peer:
+        run = main_module.run(parse_args(["--url", "http://localhost:4443"]))
+        if failure is None:
+            asyncio.run(run)
+        else:
+            with pytest.raises(RuntimeError, match=failure):
+                asyncio.run(run)
 
-    assert events == [
-        "clock.start",
-        "sweep",
-        "spawn",
-        # The clock is only allowed to park once every truck is in the world:
-        # `sweep` and `spawn` both wait on ticks.
-        "ready",
-        # The cameras are in the world, so the simulator's bridge is listening.
-        "bridge.connect",
-        "session.open",
-        "supervise",
-        "destroy",
-        "session.close",
-        "bridge.disconnect",
-        "destroy",
-    ]
+    # Sweep and spawn need the clock. The bridge starts with the cameras.
+    assert events[:6] == ["clock.start", "sweep", "spawn", "ready", "bridge.connect", "session.open"]
+    if failure != "session.open":
+        assert events[6] == "supervise"
+        assert events[7:] == ["destroy", "session.close", "destroy"]
+    else:
+        assert events[6:] == ["destroy", "destroy"]

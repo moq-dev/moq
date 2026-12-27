@@ -234,13 +234,14 @@ async def run(args: argparse.Namespace) -> None:
         # Every truck is in the world, so the clock no longer needs to run for
         # its own sake: from here it follows viewer and driver demand.
         world.ready()
-        bridge = await connect_bridge(args.bridge_socket)
-        # The only reader of the bridge's events, so it runs before any stream
-        # opens. It ending, for any reason, ends the run: every truck's video
-        # shares the connection.
-        events = asyncio.create_task(bridge.run(), name="bridge")
-        try:
-            async with moq.connect(args.url) as client:
+        # Keep the relay open through cleanup, including when starting a truck
+        # fails. Closing a dead relay can hang, and actors outlive this process.
+        async with contextlib.AsyncExitStack() as relay:
+            bridge = await connect_bridge(args.bridge_socket)
+            # The sole reader must run before any stream opens.
+            events = asyncio.create_task(bridge.run(), name="bridge")
+            try:
+                client = await relay.enter_async_context(moq.connect(args.url))
                 try:
                     for truck in world.trucks:
                         route = client.route(broadcast_path(truck.name, args.camera), hidden=True)
@@ -265,19 +266,18 @@ async def run(args: argparse.Namespace) -> None:
 
                     await supervise(client, [*tasks, events], world.clock, watchdog)
                 finally:
-                    # Inside the session, so the tracks end cleanly for
-                    # subscribers rather than with the connection.
+                    # End the tracks cleanly while the relay is still connected.
                     for session in sessions:
                         session.stop_video()
-                    # Also inside the session, ahead of its close: the actors are
-                    # the one thing that outlives this process, so they go before
-                    # anything that could hang on a relay that has already gone,
-                    # and before systemd's stop timeout turns that hang into a kill.
+            finally:
+                events.cancel()
+                try:
+                    await asyncio.gather(events, return_exceptions=True)
+                finally:
+                    # Blocking actor destruction stops us draining frames. Signal
+                    # EOF first so the bridge can release every camera slot.
+                    bridge.disconnect()
                     world.destroy()
-        finally:
-            events.cancel()
-            await asyncio.gather(events, return_exceptions=True)
-            bridge.disconnect()
     finally:
         # A no-op on the way out of a completed run; this is for a sweep, a
         # spawn, or a connect that failed before the session was ever entered.

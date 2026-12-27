@@ -432,7 +432,7 @@ fn open(stream: &Stream, output: &Output, session: Session, device: Device) -> O
 			for (rendition, init) in configs.into_iter().enumerate() {
 				output.send(
 					key.connection,
-					&Event::Config {
+					Event::Config {
 						id: key.id,
 						rendition: rendition as u8,
 						init,
@@ -454,7 +454,7 @@ fn fail(stream: &Stream, output: &Output, key: SessionId, err: &anyhow::Error) {
 	stream.end(key);
 	output.send(
 		key.connection,
-		&Event::Error {
+		Event::Error {
 			id: key.id,
 			message: format!("{}: {err:#}", stream.name()),
 		},
@@ -601,20 +601,20 @@ impl Encoding {
 				if !self.gate.admit(planned.index, keyframe) {
 					continue;
 				}
-				let event = Event::Frame(protocol::Frame {
+				let packet = protocol::Frame {
 					id: key.id,
 					rendition: planned.index as u8,
 					frame: number,
 					timestamp_us,
 					keyframe,
 					payload: packet.payload,
-				});
-				let sent = output.try_send(key.connection, &event);
+				};
+				let sent = output.try_send(key.connection, packet);
 				if self.gate.sent(planned.index, keyframe, &sent) {
 					tracing::warn!(
 						stream = stream.name(),
 						frame = number,
-						"worker queue full; resuming at an IDR"
+						"worker frame queue full; requesting an IDR"
 					);
 					stream.resync(key, planned.index);
 				}

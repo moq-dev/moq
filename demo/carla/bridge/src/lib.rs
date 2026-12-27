@@ -65,7 +65,6 @@ pub(crate) struct Shared {
 	path: PathBuf,
 	output: Arc<Output>,
 	streams: Mutex<HashMap<String, Arc<Stream>>>,
-	connection: Mutex<Option<(u64, UnixStream)>>,
 	closing: AtomicBool,
 }
 
@@ -108,7 +107,6 @@ impl Bridge {
 			path,
 			output: Arc::default(),
 			streams: Mutex::default(),
-			connection: Mutex::default(),
 			closing: AtomicBool::new(false),
 		});
 		let listener = std::thread::Builder::new()
@@ -147,9 +145,7 @@ impl Drop for Bridge {
 		if let Some(listener) = self.listener.take() {
 			let _ = listener.join();
 		}
-		if let Some((_, socket)) = self.shared.connection.lock().take() {
-			let _ = socket.shutdown(std::net::Shutdown::Both);
-		}
+		self.shared.output.shutdown();
 		for stream in self.shared.streams.lock().drain().map(|(_, stream)| stream) {
 			stream.shutdown();
 		}
@@ -171,11 +167,6 @@ impl Shared {
 		let stream = Stream::spawn(name.to_owned(), self.output.clone())?;
 		streams.insert(name.to_owned(), stream.clone());
 		Ok(stream)
-	}
-
-	/// Make `socket` the worker connection, returning the one it replaces.
-	fn replace_connection(&self, key: u64, socket: UnixStream) -> Option<UnixStream> {
-		self.connection.lock().replace((key, socket)).map(|(_, socket)| socket)
 	}
 }
 
