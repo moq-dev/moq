@@ -251,6 +251,22 @@ describe("Window", () => {
 		expect(latest.start()).toBe(99n);
 	});
 
+	// An ended copy no feed brought a group asks which one was the last, whatever the join's max: a join
+	// left pending would wait on a first group that never comes. Mirrors the Rust
+	// `a_join_on_an_ended_empty_copy_asks_for_the_final_group`.
+	test("a join on an ended empty copy asks for the final group", () => {
+		for (const max of [0, 40, null]) {
+			const held = new Keys([]);
+			expect([new Window([live(max)], undefined, held).pending, max]).toEqual([true, max]);
+			held.awaits = true;
+			const window = new Window([live(max)], undefined, held);
+			expect([window.reaching, window.pending, max]).toEqual([true, false, max]);
+			held.awaits = false;
+			expect(window.settle(99n, held)).toBe(true);
+			expect(window.start()).toBe(max === 0 ? 99n : undefined);
+		}
+	});
+
 	// A live join keeps where it started under another max, except that one at the latest group alone
 	// starts over once it widens, reaching the groups below. Mirrors the Rust
 	// `a_join_at_the_latest_group_reaches_back_once_it_widens`.

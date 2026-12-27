@@ -2750,7 +2750,7 @@ export class Producer {
 			}
 		};
 		fillEdge = (producer) =>
-			!producer.#wire && producer.#state.info.peek()?.ietf !== undefined
+			(!producer.#wire && producer.#state.info.peek()?.ietf !== undefined) || producer.#complete()
 				? producer.#state.largest.peek()?.group
 				: undefined;
 		ownDroppedEdge = (producer) => producer.#ownDroppedEnd(producer.#received);
@@ -3296,6 +3296,9 @@ export class Producer {
 
 	*#landing(land: Land, belowStart = false): Generator<Run & { folds?: Instant }> {
 		if (this.#state.closed.peek() !== undefined) return;
+		// Its subscription over, only a fill brings what the feed left out, as the Rust
+		// `TrackState::immediate_misses` finds.
+		if (this.#state.end.peek()?.tail === "settled") return;
 		let start = land.start;
 		if (!land.floor) {
 			const lowest = this.#arrivals.lowest();
@@ -7697,6 +7700,7 @@ export class Subscriber {
 			// The misses past the budget, which no fill is asked for.
 			const old: DropRun[] = [];
 			const unjudged = this.#unjudged;
+			const ended = wireFed(producer) && this.#state.end.peek()?.tail === "settled";
 			// What the feed still owes, found in one pass for every run judged below.
 			let owing: (Run & { folds?: Instant })[] | undefined;
 			for (let at = runsFrom(unjudged, low); at < unjudged.length && unjudged[at].start < end; at++) {
@@ -7715,6 +7719,9 @@ export class Subscriber {
 						this.#wakeAt(run.folds.since(Instant.ZERO).asNanos());
 				}
 				for (const run of intersect(bounded?.awaited ?? [], from, to)) insertRun(accounted, run.start, run.end);
+				// Once the feed is over, the probe that places a time start also brings the group it finds there.
+				if (ended)
+					for (const time of this.#window.unresolvedIn(from, to)) insertRun(accounted, time, time + 1n);
 				const due = runGaps(accounted, from, to);
 				// The feed still owes every key of it, as it does each expired group it has yet to name in
 				// a long history: nothing to judge, so a probe costs little for each.

@@ -1720,6 +1720,8 @@ fn live(range: &Range, latest: Option<u64>, holdings: &impl Holdings) -> Placed 
 		// Nothing says yet which group the rest are judged against, unless every one is wanted.
 		_ if range.budget() < Duration::MAX && holdings.awaits_latest(range.end) => Placed::Reaching,
 		Reach::Unknown => Placed::Reaching,
+		// An ended copy without a group asks its upstream for the final one: none is coming.
+		Reach::Held(_) if latest.is_none() && holdings.awaits_latest(range.end) => Placed::Reaching,
 		Reach::Held(_) if latest.is_none() => Placed::Pending,
 		Reach::Held(oldest) => Placed::At(oldest.unwrap_or(0), oldest.is_some()),
 	}

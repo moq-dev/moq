@@ -1747,7 +1747,10 @@ function live(range: Range, latest: bigint | undefined, holdings: Holdings): Pla
 	// Nothing says yet which group the rest are judged against, unless every one is wanted.
 	if (budget < NO_MAX_DELAY && holdings.awaitsLatest?.(range.end)) return "reaching";
 	if (reach === "unknown") return "reaching";
-	if (latest === undefined) return "pending";
+	if (latest === undefined) {
+		// An ended copy without a group asks its upstream for the final one: none is coming.
+		return holdings.awaitsLatest?.(range.end) ? "reaching" : "pending";
+	}
 	return reach.held === "oldest" ? { group: 0n, floored: false } : { group: reach.held, floored: true };
 }
 

@@ -400,6 +400,26 @@ fn a_copy_reaches_back_as_far_as_its_upstream() {
 	assert_eq!(latest.start(), Some(99));
 }
 
+/// An ended copy no feed brought a group asks which one was the last, whatever the join's max: a
+/// join left pending would wait on a first group that never comes.
+#[test]
+fn a_join_on_an_ended_empty_copy_asks_for_the_final_group() {
+	for (max, start) in [
+		(Duration::ZERO, Some(99)),
+		(Duration::from_millis(40), None),
+		(Duration::MAX, None),
+	] {
+		let mut keys = Keys::new([]);
+		assert!(Window::new(&[live(max, None)], None, &keys).is_pending(), "{max:?}");
+		keys.awaits_latest = true;
+		let mut window = Window::new(&[live(max, None)], None, &keys);
+		assert!(window.is_reaching() && !window.is_pending(), "{max:?}");
+		keys.awaits_latest = false;
+		assert!(window.settle(Some(99), &keys), "{max:?}");
+		assert_eq!(window.start(), start, "{max:?}");
+	}
+}
+
 /// A live join keeps where it started under another max age, except that one at the latest
 /// group alone starts over once it widens, reaching the groups below.
 #[test]

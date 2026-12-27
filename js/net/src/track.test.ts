@@ -6262,7 +6262,7 @@ test("an open read asks for a sealed copy's final group before it ends", async (
 			return item?.kind === "group" ? item.group.start : item?.kind;
 		};
 		expect(await read()).toBe(0n);
-		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
 		if (ordered) expect(await read()).toBe("gap");
 		expect(await read()).toBe(2000n);
 		const next = read();
@@ -6290,7 +6290,7 @@ test("an open read asks for a sealed copy's final group after every group held",
 			const item = await items.nextItem();
 			return item?.kind === "group" ? item.group.start : item?.kind;
 		};
-		if (ordered) hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
+		hooks.dropTrackGroups(producer, 1n, 2000n, { reason: "drop" });
 		for (const item of ordered ? ([0n, "gap", 2000n] as const) : [0n, 2000n]) {
 			expect(hooks.requested(producer).asks()).toEqual([]);
 			expect(await read()).toBe(item);

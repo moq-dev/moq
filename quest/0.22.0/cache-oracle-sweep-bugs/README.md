@@ -44,7 +44,7 @@ The four issues split by root cause into five parallel child quests:
 3. [publisher-run-lost-wakeup](https://github.com/moq-dev/moq/pull/14463)
    (`[S]`, sub-case 4 of [#14365](https://github.com/moq-dev/moq/issues/14365)):
    lost publisher wakeup after eviction at `capacity = 0`.
-4. [warm-relay-empty-cache-hangs](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-empty-cache-hangs.md)
+4. [warm-relay-empty-cache-hangs](https://github.com/moq-dev/moq/pull/14499)
    (`[M]`, sub-cases 1–3 of [#14365](https://github.com/moq-dev/moq/issues/14365)):
    verifying sub-case 1 against landed
    [#14304](https://github.com/moq-dev/moq/pull/14304) and fixing the warm-relay
@@ -53,11 +53,7 @@ The four issues split by root cause into five parallel child quests:
    (`[M]`, closes [#14368](https://github.com/moq-dev/moq/issues/14368)): relay
    reporting `SUBSCRIBE_SKIP` for keys no publisher skipped (`Rule::Skipped`).
 
-All five children are parallel with respect to each other; only
-`warm-relay-empty-cache-hangs.md` waits on
-/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md
-so sub-case 1 is verified against [#14304](https://github.com/moq-dev/moq/pull/14304)
-once it lands rather than duplicated.
+All five children are parallel with respect to each other.
 
 Every child pins its shrunk script(s) under `vectors/cache-oracle/cases/` with
 no `KNOWN` entry in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and
@@ -79,7 +75,7 @@ also makes `found_bugs_stay_fixed` honor `KIO_SIM_SEED`.
 ### Final task (this epic README, after all five children land)
 
 [PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4 and
-`warm-relay-empty-cache-hangs.md` covers sub-cases 1–3. This epic closes
+[PR #14499](https://github.com/moq-dev/moq/pull/14499) covers sub-cases 1–3. This epic closes
 [#14365](https://github.com/moq-dev/moq/issues/14365) only after all four
 independent vectors pass together on the same head.
 

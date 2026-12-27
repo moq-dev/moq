@@ -31151,6 +31151,64 @@ async fn a_fetch_asks_a_group_its_feed_dropped() {
 	}
 }
 
+/// An unbounded read of a copy whose feed brought no group asks a fill for the one it dropped,
+/// though a full pool forgot the drop before the read: nothing else says a group exists.
+#[test]
+#[cfg(feature = "async")]
+fn a_read_asks_a_group_an_empty_copys_feed_dropped_even_once_forgotten() {
+	for forgotten in [false, true] {
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		producer.start_resolved(0).unwrap();
+		let dynamic = producer.requests();
+		producer.drop_received(0..1, Vec::new());
+		if forgotten {
+			producer.forget_lost();
+		}
+		let mut reader = producer.subscribe(replay());
+		assert_eq!(
+			read_now(&mut reader, false),
+			None,
+			"forgotten {forgotten}: the fill is out"
+		);
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.unwrap_or_else(|| panic!("forgotten {forgotten}: the dropped group is asked"))
+			.unwrap()
+			.expect("a live track");
+		assert_eq!(
+			(fill.start(), fill.end()),
+			(Position::group(0), 1),
+			"forgotten {forgotten}"
+		);
+		drop(fill.accept(0, Info::timed()).unwrap().expect("a fresh group"));
+	}
+}
+
+/// A drop a full pool forgot does not outlive what made it moot: past the track's end nothing
+/// exists to ask for, and a new subscription may deliver what its predecessor dropped.
+#[test]
+#[cfg(feature = "async")]
+fn a_forgotten_drop_goes_with_its_feed_and_the_end() {
+	for ended in [false, true] {
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		producer.start_resolved(0).unwrap();
+		let dynamic = producer.requests();
+		producer.drop_received(0..4, Vec::new());
+		producer.forget_lost();
+		if ended {
+			producer.finish_at(Position::group(0)).unwrap();
+		} else {
+			producer.supersede_stale();
+		}
+		let mut reader = producer.subscribe(replay());
+		assert_eq!(read_now(&mut reader, false), ended.then_some(None), "ended {ended}");
+		assert!(dynamic.requested_fill().now_or_never().is_none(), "ended {ended}");
+	}
+}
+
 /// An unbounded read of a sparse track asks a fill for a group its feed dropped above the
 /// newest held, though nothing arrives after it: another route can still deliver it.
 #[kio::test]

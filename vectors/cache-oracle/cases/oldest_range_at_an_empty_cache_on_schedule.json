@@ -1,0 +1,52 @@
+{
+	"pace": { "Racing": { "secs": 0, "nanos": 9000000 } },
+	"relays": 3,
+	"latency": { "secs": 0, "nanos": 6000000 },
+	"max_age": null,
+	"capacity": 0,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": { "group": 0, "past": 700 },
+						"end": { "group": 0, "past": 700 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": null,
+						"end": { "group": 0, "past": 0 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Range": {
+						"start": null,
+						"end": { "group": 0, "past": 0 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{ "Insert": { "at": 0, "end": "Whole" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Dropped" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } }
+	]
+}
