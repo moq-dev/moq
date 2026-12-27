@@ -224,8 +224,7 @@ async fn a_relay_moves_a_datagram_reader_to_the_next_route() {
 			let link = crate::route_change::priced_link(version, &origin, &relay, Some(hop * 1_000)).await;
 			replicas.push((origin, route, track, link));
 		}
-		let _downstream =
-			peer_with_latency(down.parse::<Version>().unwrap(), &relay, &reader, Duration::ZERO).await;
+		let _downstream = peer_with_latency(down.parse::<Version>().unwrap(), &relay, &reader, Duration::ZERO).await;
 		let consumer = reader.consume();
 		kio::clock::timeout(TIMEOUT, support::announced(&consumer, "room"))
 			.await

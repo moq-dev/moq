@@ -38,22 +38,24 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 } satisfies Record<keyof datagram.Info, true>) as (keyof datagram.Info)[];
 
-/** What the end of a source's track means for its reader. */
-type Verdict = "end" | "lose" | "retry";
+/** What the end of a source's track means for its reader: over as `end`, or not yet. */
+type Verdict = { end: Error | null } | "lose" | "retry";
 
 /**
  * Judge `source`'s track ending as `end`: over, or `lose` it until another source or news of this
  * one, or `retry` this one since only the stream failed. `delivered` marks a track some source
- * accepted. A source on its way out gives no verdict on the track.
+ * accepted. `retried` is the failure this source was asked again after, which stands when it no
+ * longer has the track. A source on its way out gives no verdict on the track.
  */
-function judge(source: Source, end: Error | null, delivered: boolean, retried: boolean): Verdict {
+function judge(source: Source, end: Error | null, delivered: boolean, retried?: Error): Verdict {
 	const leaving = source.from.closed.peek() !== undefined;
-	if (end === null) return leaving ? "lose" : "end";
+	if (end === null) return leaving ? "lose" : { end };
 	const absent = end instanceof StreamError && end.code === StreamCode.NotFound;
 	if (leaving && (retry(end) !== Retry.Never || absent)) return "lose";
-	if (unroutable(end)) return !source.local && (delivered || !source.claimLost()) ? "lose" : "end";
+	if (unroutable(end)) return !source.local && (delivered || !source.claimLost()) ? "lose" : { end };
 	if (closing(end)) return "lose";
-	return streamFailed(end) && source.carried && !source.local && !retried ? "retry" : "end";
+	if (retried) return { end: absent ? retried : end };
+	return streamFailed(end) && source.carried && !source.local ? "retry" : { end };
 }
 
 /** What the front keeps of one name while it is read. */
@@ -87,7 +89,7 @@ export class DatagramFront {
 		// Observers last: one joins only a track the source already has.
 		followers.sort((a, b) => Number(a.priority === undefined) - Number(b.priority === undefined));
 		for (const follower of followers) {
-			follower.retried = false;
+			follower.retried = undefined;
 			this.ask(follower);
 		}
 	}
@@ -206,9 +208,9 @@ export class DatagramFront {
 	}
 
 	#settle(follower: Follower, source: Source, end: Error | null): void {
-		const verdict = this.#concluded ? "end" : judge(source, end, follower.info !== undefined, follower.retried);
-		if (verdict === "end") {
-			this.end(follower, end);
+		const verdict = this.#concluded ? { end } : judge(source, end, follower.info !== undefined, follower.retried);
+		if (typeof verdict === "object") {
+			this.end(follower, verdict.end);
 			return;
 		}
 		follower.detach();
@@ -217,7 +219,7 @@ export class DatagramFront {
 			// News that came before the loss will not come again.
 			if (follower.asked === this.#moves) return;
 		} else {
-			follower.retried = true;
+			follower.retried = end ?? undefined;
 		}
 		this.ask(follower);
 	}
@@ -263,8 +265,8 @@ class Follower implements DatagramRoute {
 	ended?: Error | null;
 	/** The table's moves when it last asked. */
 	asked = 0;
-	/** Whether it already asked this source again after a failed stream. */
-	retried = false;
+	/** The failed stream it already asked this source again after. */
+	retried?: Error;
 	#front: DatagramFront;
 	/** Bumped as `upstream` or `ended` changes, waking a read with nothing to read. */
 	#changed = new Signal(0);

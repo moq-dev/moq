@@ -492,6 +492,27 @@ async fn an_end_is_judged_by_its_source() {
 	}
 }
 
+/// A publisher dropping its track resets the stream and has nothing to serve the retry, so the
+/// reset is how the track ended.
+#[kio::test]
+async fn a_retry_finding_nothing_reports_the_failure() {
+	let a = Upstream::new();
+	let requests = a.broadcast.requests();
+	let mut datagrams = requests.datagrams();
+	let rig = Rig::new(Some(&a));
+	let mut reader = rig.join();
+	let mut poll = || match datagrams.poll_requested(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(request)) => request,
+		_ => panic!("not asked for"),
+	};
+	let track = poll().accept(Info::default());
+	assert!(recv(&mut reader).is_pending());
+	track.abort(Error::Stream(StreamError::Internal));
+	assert!(recv(&mut reader).is_pending());
+	poll().reject(Error::Stream(StreamError::NotFound));
+	assert_eq!(stream(&failed(&mut reader)), Some(&StreamError::Internal));
+}
+
 /// A route that lost the track is asked again as the table moves, though the move came first.
 /// A claim that lost the path is not, for a track no source ever accepted.
 #[kio::test]
@@ -747,8 +768,8 @@ impl Sequence {
 		for _ in 0..steps {
 			self.step();
 			self.check();
-			// Each step has its own share of the simulator's ready budget.
-			kio::clock::sim::yield_now().await;
+			// Each step has its own share of the simulator's budgets, far within a datagram's age.
+			kio::clock::sleep(std::time::Duration::from_nanos(1)).await;
 		}
 		self.readers.clear();
 		self.check();
@@ -839,7 +860,8 @@ impl Sequence {
 					}
 				}
 				for track in &mut self.retired {
-					write(track, 1_000_000);
+					// One accepted once nobody wanted it is over already.
+					let _ = track.write(Datagram::new(Timestamp::unscaled(1_000_000), "stale"));
 				}
 			}
 			14 => {
@@ -918,6 +940,12 @@ impl Sequence {
 			}
 			assert!(!matches!(published, Published::Live(_)), "asked twice: {log:?}");
 			*published = Published::Asked(request);
+		}
+		// Withdrawn by its last reader, so the next one asks afresh.
+		if let Published::Asked(asked) = published
+			&& asked.poll_unused(&kio::Waiter::noop()).is_ready()
+		{
+			*published = Published::Nothing;
 		}
 		let wanted = self.readers.iter().filter_map(|read| read.priority).max();
 		match published {

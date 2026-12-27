@@ -729,7 +729,6 @@ type Delivered = (Datagram, Option<u64>);
 #[derive(Clone)]
 enum Track {
 	Direct(Weak),
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Routed(front::Reading),
 }
 

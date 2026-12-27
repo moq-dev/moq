@@ -82,8 +82,8 @@ struct State {
 	lost: Option<Result<()>>,
 	/// The [`Table::epoch`] and [`Table::moves`] it last asked under.
 	asked: (u64, u64),
-	/// Whether it already asked this source again after a failed stream.
-	retried: bool,
+	/// The failed stream it already asked this source again after.
+	retried: Option<Error>,
 }
 
 #[derive(Clone)]
@@ -114,7 +114,7 @@ impl State {
 			reader: kio::Mutex::new(None),
 			lost: None,
 			asked: (0, 0),
-			retried: false,
+			retried: None,
 		}
 	}
 
@@ -171,19 +171,20 @@ enum Verdict {
 	/// The route lost the track: wait for another source, or news of this one.
 	Lose(Result<()>),
 	/// Only the stream failed: ask the same source again.
-	Retry,
+	Retry(Error),
 }
 
 /// Judge a source's track ending as `result`, where `concluded` says none will replace it.
 /// `closing` marks a source on its way out, whose word is no verdict on the track, and
-/// `delivered` a track some source accepted.
+/// `delivered` a track some source accepted. `retried` is the failure this source was asked again
+/// after, which stands when it no longer has the track.
 fn judge(
 	source: Option<&Source>,
 	result: Result<()>,
 	closing: bool,
 	claim_lost: bool,
 	delivered: bool,
-	retried: bool,
+	retried: Option<&Error>,
 ) -> Verdict {
 	let Some(source) = source else {
 		return Verdict::End(result);
@@ -207,9 +208,10 @@ fn judge(
 	if err.closing() {
 		return Verdict::Lose(Err(err));
 	}
-	match err.stream_failed() && source.carried && !source.local && !retried {
-		true => Verdict::Retry,
-		false => Verdict::End(Err(err)),
+	match retried {
+		Some(failed) if absent => Verdict::End(Err(failed.clone())),
+		None if err.stream_failed() && source.carried && !source.local => Verdict::Retry(err),
+		_ => Verdict::End(Err(err)),
 	}
 }
 
@@ -461,7 +463,9 @@ impl Reading {
 			let left = state.detach();
 			state.upstream = Upstream::Asking;
 			state.lost = None;
-			state.retried &= state.asked.0 == table.epoch;
+			if state.asked.0 != table.epoch {
+				state.retried = None;
+			}
 			state.asked = (table.epoch, table.moves);
 			(
 				source.broadcast.clone(),
@@ -559,7 +563,9 @@ impl Reading {
 		drop(state);
 		// A source of the same identity claims the same track, so any difference is refused
 		// rather than reinterpreted.
-		entry.end(&mut dropped, |_| Some(Err(Error::Stream(crate::StreamError::NotSupported))));
+		entry.end(&mut dropped, |_| {
+			Some(Err(Error::Stream(crate::StreamError::NotSupported)))
+		});
 		table.tracks.remove(&self.name);
 		drop(table);
 		drop(dropped);
@@ -583,7 +589,7 @@ impl Reading {
 			closing,
 			table.claim_lost,
 			state.info.is_some(),
-			state.retried,
+			state.retried.as_ref(),
 		);
 		let (dropped, again) = match verdict {
 			Verdict::End(end) => {
@@ -600,8 +606,8 @@ impl Reading {
 				drop(state);
 				((left, None), again)
 			}
-			Verdict::Retry => {
-				state.retried = true;
+			Verdict::Retry(err) => {
+				state.retried = Some(err);
 				let left = state.detach();
 				drop(state);
 				((left, None), true)
@@ -709,7 +715,7 @@ impl Reading {
 				end: state.end.clone(),
 				lost: state.lost.clone(),
 				asked: state.asked,
-				retried: state.retried,
+				retried: state.retried.clone(),
 				alive: state.alive.clone(),
 				..State::new(state.stats.clone(), priority, None, state.info)
 			};

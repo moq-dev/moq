@@ -458,6 +458,20 @@ for (const [kind, leaving, end, after] of [
 	});
 }
 
+// A publisher dropping its track resets the stream and has nothing to serve the retry.
+test("a retry finding nothing reports the failure it followed", async () => {
+	const a = new Upstream();
+	const requests = a.requests();
+	const front = frontOf(a);
+	const reader = new Reading(join(front));
+	expect(await reader.next()).toBe("pending");
+	const failure = new StreamError(StreamCode.Internal);
+	hooks.abortDatagrams(requests[0].accept({}), failure);
+	expect(await reader.next()).toBe("pending");
+	requests[1].reject(new NotFound(NAME));
+	expect(await reader.next()).toBe(failure);
+});
+
 for (const [lost, delivered] of [
 	[false, false],
 	[false, true],
