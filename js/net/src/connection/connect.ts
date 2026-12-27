@@ -161,10 +161,55 @@ interface Offer {
 	setupToken: boolean;
 }
 
-// moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
-function hasSetupToken(name: string): boolean {
-	const version = VERSIONS[name];
-	return "ietf" in version || Lite.hasAuth(version.lite);
+/** Capabilities the negotiated version must provide. Omit any that are optional. */
+export interface Requirements {
+	/** AUTH streams to present and renew tokens and report grants during the session. */
+	auth?: true;
+	/** A connection credential in SETUP, even on versions without AUTH streams. */
+	setupToken?: true;
+	/** Named stream identities in announcements and track requests. */
+	identity?: true;
+	/**
+	 * Explicit opt-in to discover paths with a `.`-prefixed segment below the requested prefix.
+	 * The optional MoQ Hidden extension needs separate negotiation, so a moq-transport
+	 * version alone cannot guarantee this.
+	 */
+	hidden?: true;
+	/** A request path in SETUP on transports without a request URI. */
+	requestPath?: true;
+}
+
+type Capability = (version: (typeof VERSIONS)[string]) => boolean;
+
+const CAPABILITIES: Record<keyof Requirements, Capability> = {
+	auth: (v) => "lite" in v && Lite.hasAuth(v.lite),
+	setupToken: (v) => "ietf" in v || Lite.hasAuth(v.lite),
+	identity: (v) => "lite" in v && Lite.hasIdentity(v.lite),
+	hidden: (v) => "lite" in v && Lite.hasRoutes(v.lite),
+	requestPath: (v) => "ietf" in v || Lite.hasSetupStream(v.lite),
+};
+
+/**
+ * Filter the default offer or an explicit version list in preference order.
+ * Returns an empty array if no version meets every requirement. A connection rejects
+ * an empty list. Only an explicit list can include opt-in drafts.
+ *
+ * @example
+ * ```ts
+ * const versions = Moq.Versions.supporting({ auth: true, identity: true });
+ * const connection = new Moq.Connection({ url, versions });
+ * ```
+ */
+export function supporting(required: Requirements, versions?: readonly string[]): string[] {
+	const names = versions === undefined ? DEFAULT_VERSIONS : checkVersions(versions);
+	const tests: Capability[] = [];
+	for (const [key, value] of Object.entries(required)) {
+		if (!Object.hasOwn(CAPABILITIES, key)) throw new TypeError(`unknown version capability: ${key}`);
+		if (value === undefined) continue;
+		if (value !== true) throw new TypeError(`expected true for version capability: ${key}`);
+		tests.push(CAPABILITIES[key as keyof Requirements]);
+	}
+	return names.filter((name) => tests.every((test) => test(VERSIONS[name])));
 }
 
 function offer(versions?: readonly string[]): Offer {
@@ -178,7 +223,12 @@ function offer(versions?: readonly string[]): Offer {
 		if ("lite" in version) setup.push(version.lite);
 		qmux[version.alpn] = "ietf" in version ? "qmux-01" : null;
 	}
-	return { alpns: [...alpns], setup, qmux, setupToken: names.every(hasSetupToken) };
+	return {
+		alpns: [...alpns],
+		setup,
+		qmux,
+		setupToken: names.every((name) => CAPABILITIES.setupToken(VERSIONS[name])),
+	};
 }
 
 /** Copy a version list that can be offered, throwing a `TypeError` if it is empty or has an unsupported or duplicate name. */
@@ -330,8 +380,9 @@ export interface ConnectProps {
 	signal?: AbortSignal;
 
 	/**
-	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-07`. Defaults to every supported version except the partial `moq-transport-23`;
+	 * Protocol versions to offer on every transport, most preferred first. Use
+	 * `Versions.supporting({ auth: true })` to require in-band auth.
+	 * Defaults to every supported version except the partial `moq-transport-23`;
 	 * list every fallback you still want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
 	 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
 	 */

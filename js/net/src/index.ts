@@ -45,3 +45,5 @@ export type { Timed } from "./timed.ts";
 export * as Track from "./track_api.ts";
 /** QUIC varint encoding and decoding (RFC 9000 Section 16). */
 export * as Varint from "./varint_api.ts";
+/** Choose protocol versions by the capabilities a session needs. */
+export * as Versions from "./versions.ts";

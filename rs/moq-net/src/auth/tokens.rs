@@ -750,7 +750,7 @@ fn credential(url: &Url, tokens: &[Token]) -> (Option<String>, Option<String>) {
 /// picked could not carry it in SETUP.
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) fn locate(url: &Url, credential: &str, versions: &crate::Versions) -> Url {
-	match versions.iter().all(|version| version.has_setup_token()) {
+	match versions.iter().all(crate::Version::has_setup_token) {
 		true => url.clone(),
 		false => with_jwt(url, credential),
 	}

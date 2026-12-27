@@ -57,8 +57,8 @@ pub(crate) enum Draft {
 
 /// A MoQ protocol version, such as `moq-lite-06`.
 ///
-/// Opaque: parse it ([`FromStr`]), print it, and ask [`is_lite`](Self::is_lite) or
-/// [`alpn`](Self::alpn), so adding or dropping a draft is never an API change.
+/// Parse it ([`FromStr`]), print it, or use its capability predicates with
+/// [`Versions::supporting`] to choose what to offer without naming drafts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Version(pub(crate) Draft);
 
@@ -83,14 +83,27 @@ impl Version {
 		}
 	}
 
-	/// Whether the client's SETUP can carry its connection credential (see
-	/// `Client::with_token`, behind the `async` feature). Every moq-transport draft can;
-	/// moq-lite gained it in lite-07, so older versions need the credential in the URL.
-	pub(crate) fn has_setup_token(self) -> bool {
-		match self.0 {
-			Draft::Lite(version) => version.has_auth(),
-			Draft::Ietf(_) => true,
-		}
+	/// Whether AUTH streams can present and renew tokens and report grants during the session.
+	pub fn has_auth(&self) -> bool {
+		matches!(self.0, Draft::Lite(version) if version.has_auth())
+	}
+
+	/// Whether SETUP can carry the connection credential. This includes moq-transport,
+	/// even though it has no [AUTH streams](Self::has_auth).
+	pub fn has_setup_token(&self) -> bool {
+		matches!(self.0, Draft::Ietf(_)) || self.has_auth()
+	}
+
+	/// Whether announcements and track requests carry named stream identities across the hop.
+	pub fn has_identity(&self) -> bool {
+		matches!(self.0, Draft::Lite(version) if version.has_identity())
+	}
+
+	/// Whether discovery requests can opt into paths with a `.`-prefixed segment below
+	/// the requested prefix. This excludes moq-transport, where the peer must also
+	/// negotiate the MoQ Hidden extension.
+	pub fn has_hidden(&self) -> bool {
+		matches!(self.0, Draft::Lite(version) if version.has_routes())
 	}
 
 	/// Whether SETUP carries the request path, so a transport with no request URI (native
@@ -243,15 +256,27 @@ impl Versions {
 	/// are none. moq-transport negotiates only by ALPN.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn lite(&self) -> Option<Versions> {
-		let lite: Vec<Version> = self.0.iter().filter(|v| v.is_lite()).copied().collect();
-		(!lite.is_empty()).then_some(Versions(lite))
+		self.supporting(Version::is_lite)
+	}
+
+	/// Keep the versions that meet the requirements, in preference order.
+	/// Returns `None` if no version qualifies.
+	///
+	/// ```
+	/// use moq_net::{Version, Versions};
+	///
+	/// let versions = Versions::default().supporting(Version::has_auth).unwrap();
+	/// assert!(versions.iter().all(Version::has_setup_token));
+	/// ```
+	pub fn supporting(&self, requires: impl Fn(&Version) -> bool) -> Option<Versions> {
+		let versions: Vec<_> = self.iter().copied().filter(requires).collect();
+		(!versions.is_empty()).then_some(Versions(versions))
 	}
 
 	/// Return only versions present in both self and other, or `None` if the intersection is empty.
 	#[deprecated(note = "iterate the set and keep what the other contains")]
 	pub fn filter(&self, other: &Versions) -> Option<Versions> {
-		let filtered: Vec<Version> = self.0.iter().filter(|v| other.0.contains(v)).copied().collect();
-		(!filtered.is_empty()).then_some(Versions(filtered))
+		self.supporting(|version| other.contains(version))
 	}
 
 	/// Check if a specific version is in this set.

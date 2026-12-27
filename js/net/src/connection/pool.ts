@@ -59,8 +59,8 @@ export interface ConnectionProps {
 	share?: boolean;
 
 	/**
-	 * Protocol versions to offer, most preferred first, spelled like `moq-lite-06`; connections pool by
-	 * URL and this list. Pass a `Signal` to switch versions live.
+	 * Protocol versions to offer, most preferred first. Use `Versions.supporting({ auth: true })`
+	 * to require in-band auth. Connections pool by URL and this list. Pass a `Signal` to switch versions live.
 	 */
 	versions?: readonly string[] | Signal<readonly string[] | undefined>;
 

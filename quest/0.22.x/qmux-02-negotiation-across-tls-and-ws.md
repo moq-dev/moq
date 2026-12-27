@@ -38,6 +38,5 @@ Public API: none (or strictly additive helper on `moq_net::Version` if needed). 
 
 ## Related
 
-- [Replace hardcoded version predicates with capability queries](/quest/0.22.x/version-capability-filter.md) - sibling version-capability centralization in `moq-net`
 - [Pin versions from one source and align -wip ALPNs](/quest/0.22.x/single-source-pinning-and-wip-alpn.md) - prevents manual version/ALPN list drift
 - [Consolidate QMux core](/quest/0.24/qmux-consolidation/core.md) - future QMux architecture work

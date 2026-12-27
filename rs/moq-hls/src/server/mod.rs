@@ -1171,9 +1171,9 @@ mod tests {
 		.await;
 	}
 
-	/// A worker claiming `live` behind a lite-07 session into a proxying viewer origin, answering
-	/// each request with a job routed with `job`. Each job records the name of each track asked of
-	/// it, and answers its catalog.
+	/// A worker claims `live` over a session carrying named identities into a proxying viewer
+	/// origin. Each request starts a job routed with `job`, which records the name of each
+	/// track requested and answers its catalog.
 	struct Cold {
 		viewer: moq_net::origin::Producer,
 		jobs: Arc<Mutex<Vec<moq_net::origin::Route>>>,
@@ -1213,15 +1213,15 @@ mod tests {
 			let (viewer, driver) = moq_net::origin::Producer::new(config);
 			tokio::spawn(moq_net::clock::run(driver));
 
-			let version: moq_net::Version = "moq-lite-07".parse().unwrap();
-			let mut config = memory::Config::default();
-			config.protocol = Some(version.alpn().to_string());
-			let (client, server) = memory::pair(config);
+			let versions = moq_net::Versions::default()
+				.supporting(moq_net::Version::has_identity)
+				.expect("a version carrying named identities");
+			let (client, server) = memory::pair(Default::default());
 			let publisher = moq_net::Client::new()
-				.with_versions(version.into())
+				.with_versions(versions.clone())
 				.with_publisher(worker.consume());
 			let subscriber = moq_net::Server::new()
-				.with_versions(version.into())
+				.with_versions(versions)
 				.with_subscriber(viewer.clone());
 			// Each driver runs as soon as its handshake resolves: the accept waits on the client's SETUP.
 			let sessions = tokio::join!(
@@ -1245,9 +1245,7 @@ mod tests {
 		}
 	}
 
-	/// The first request for a cold on-demand path, resolved through a peer's claim across a
-	/// lite-07 session, serves the job the claim starts, not the claim's broadcast the job's own
-	/// route supersedes.
+	/// The first request for a cold path serves the job that supersedes the peer's claim.
 	#[tokio::test(start_paused = true)]
 	async fn a_cold_claims_first_request_serves_its_job() {
 		let cold = Cold::new(moq_net::origin::RouteOptions::hidden).await;

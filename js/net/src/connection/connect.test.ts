@@ -3,12 +3,14 @@ import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, Manual } from "@moq/clock/test";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
+import { Versions } from "../index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
 import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/version.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
 import { type ConnectProps, carried, connect as connectSession, reachable } from "./connect.ts";
+import { VERSIONS } from "./handshake.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -534,6 +536,49 @@ test("SETUP preserves a delayed session close code", async () => {
 		closed.resolve({ closeCode: 0, reason: "test cleanup" });
 		await result;
 	}
+});
+
+test("version capabilities agree with moq-net across all drafts", () => {
+	const all = Object.keys(VERSIONS);
+	const transport = ["moq-transport-23", "moq-transport-22", "moq-transport-20", "moq-transport-18"];
+	expect(Versions.supporting({ auth: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ identity: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ hidden: true }, all)).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ setupToken: true }, all)).toEqual(["moq-lite-07", ...transport]);
+	expect(Versions.supporting({ requestPath: true }, all)).toEqual([
+		"moq-lite-07",
+		"moq-lite-06",
+		"moq-lite-05",
+		...transport,
+	]);
+});
+
+test("a capability filter preserves preference and requires explicit opt-in", async () => {
+	onTestFinished(new Manual().install().close);
+	const versions = Versions.supporting({ setupToken: true });
+	expect((await offered(ALPN_07, { versions })).protocols).toEqual([
+		ALPN_07,
+		Ietf.ALPN.DRAFT_22,
+		Ietf.ALPN.DRAFT_20,
+		Ietf.ALPN.DRAFT_18,
+	]);
+	const custom = ["moq-transport-18", "moq-lite-06", "moq-transport-23"];
+	expect(Versions.supporting({ requestPath: true, setupToken: true }, custom)).toEqual([
+		"moq-transport-18",
+		"moq-transport-23",
+	]);
+	expect(Versions.supporting({ auth: true }, custom)).toEqual([]);
+	expect(Versions.supporting({ auth: true, requestPath: true })).toEqual(["moq-lite-07"]);
+	expect(Versions.supporting({ auth: undefined })).toEqual(Versions.supporting({}));
+});
+
+test("a capability filter rejects invalid input before narrowing the offer", () => {
+	expect(() => Versions.supporting({ auth: true }, ["moq-lite-06", "moq-lite-06"])).toThrow(TypeError);
+	expect(() => Versions.supporting({ auth: true }, ["unknown"])).toThrow(TypeError);
+	// @ts-expect-error Unknown requirements must also fail for JavaScript callers.
+	expect(() => Versions.supporting({ authh: true })).toThrow(TypeError);
+	// @ts-expect-error Optional requirements should be omitted.
+	expect(() => Versions.supporting({ auth: false })).toThrow(TypeError);
 });
 
 test("versions map to WebTransport ALPNs in order", async () => {
