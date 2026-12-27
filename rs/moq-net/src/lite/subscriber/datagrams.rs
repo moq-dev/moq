@@ -70,7 +70,7 @@ pub(super) enum DatagramState {
 	},
 	/// Our side finished: waiting for the publisher to read it.
 	Finish {
-		writer: crate::coding::Writer<crate::transport::boxed::SendStream, Version>,
+		closing: crate::coding::Closing<crate::transport::boxed::SendStream, Version>,
 	},
 	Done,
 }
@@ -318,20 +318,16 @@ impl DatagramServe {
 				}
 				DatagramState::Ending { applied, writer } => {
 					ready!(applied.poll_closed(waiter));
-					let Some(mut writer) = writer.take() else {
+					let Some(closing) = writer.take().and_then(|writer| writer.closing().ok()) else {
 						return Poll::Ready(Ok(()));
 					};
 					if !version.waits_for_subscriber_fin() {
-						let _ = writer.finish_and_release();
 						return Poll::Ready(Ok(()));
 					}
-					if writer.finish().is_err() {
-						return Poll::Ready(Ok(()));
-					}
-					self.state = DatagramState::Finish { writer };
+					self.state = DatagramState::Finish { closing };
 				}
-				DatagramState::Finish { writer } => {
-					let _ = ready!(writer.poll_close(waiter));
+				DatagramState::Finish { closing } => {
+					let _ = ready!(closing.poll(waiter));
 					return Poll::Ready(Ok(()));
 				}
 				DatagramState::Done => return Poll::Ready(Ok(())),

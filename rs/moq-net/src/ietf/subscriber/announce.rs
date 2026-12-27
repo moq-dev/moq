@@ -998,7 +998,7 @@ impl Subscriber {
 	/// closes its half.
 	pub(in crate::ietf::subscriber) fn unsubscribe_namespace(&self, request: NamespaceRequest) -> Option<Unsubscribe> {
 		let NamespaceRequest {
-			stream: Stream { mut writer, mut reader },
+			stream: Stream { writer, mut reader },
 			messages,
 			prefix,
 			request_id,
@@ -1020,7 +1020,7 @@ impl Subscriber {
 		// A FIN behind a renewal still buffered would cut it short, so that resets instead.
 		match super::request_stream::fin_cancels(self.version) && writer.is_flushed() {
 			true => {
-				let _ = writer.finish_and_release();
+				let _ = writer.closing();
 			}
 			false => writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}
@@ -1578,6 +1578,7 @@ pub(super) enum ServeNamespaceState {
 	/// Delivering the last message, then ending with `result`.
 	Deliver {
 		deliver: super::request_stream::Deliver,
+		_reader: Reader<crate::transport::boxed::RecvStream, Version>,
 		result: Result<(), Error>,
 	},
 	Done,
@@ -1725,10 +1726,7 @@ impl ServePublishNamespace {
 							}
 							// End the advertisement, leaving the session up: an OK cut short by the grant
 							// ending is still buffered, and goes out ahead of the FIN.
-							self.state = ServeNamespaceState::Deliver {
-								deliver: super::request_stream::Deliver::new(),
-								result: Err(refusal.error),
-							};
+							self.state = self.deliver(Err(refusal.error));
 							continue;
 						}
 					};
@@ -1745,10 +1743,7 @@ impl ServePublishNamespace {
 						// Refused, then the advertisement ends, leaving the session up.
 						Withdraw::Cancel(refusal) => {
 							self.this.buffer_error(stream, &refusal.error, &refusal.reason)?;
-							ServeNamespaceState::Deliver {
-								deliver: super::request_stream::Deliver::new(),
-								result: Ok(()),
-							}
+							self.deliver(Ok(()))
 						}
 					};
 				}
@@ -1771,8 +1766,7 @@ impl ServePublishNamespace {
 					return Poll::Ready(Ok(()));
 				}
 				ServeNamespaceState::Deliver { deliver, .. } => {
-					let stream = self.stream.as_mut().expect(SERVE_STREAM);
-					let delivered = ready!(deliver.poll(waiter, &mut stream.writer));
+					let delivered = ready!(deliver.poll(waiter));
 					let ServeNamespaceState::Deliver { result, .. } =
 						std::mem::replace(&mut self.state, ServeNamespaceState::Done)
 					else {
@@ -1786,6 +1780,16 @@ impl ServePublishNamespace {
 		}
 	}
 
+	/// End the request with what is buffered on its stream, then with `result`.
+	fn deliver(&mut self, result: Result<(), Error>) -> ServeNamespaceState {
+		let Stream { writer, reader } = self.stream.take().expect(SERVE_STREAM);
+		ServeNamespaceState::Deliver {
+			deliver: super::request_stream::Deliver::new(writer),
+			_reader: reader,
+			result,
+		}
+	}
+
 	/// Decide what the request is owed before anything waits.
 	pub(in crate::ietf::subscriber) fn start(
 		&mut self,
@@ -1796,10 +1800,7 @@ impl ServePublishNamespace {
 		let stream = self.stream.as_mut().expect(SERVE_STREAM);
 		if let Some(error) = super::namespace::refusal(&msg.track_namespace, this.version) {
 			stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-			return Ok(ServeNamespaceState::Deliver {
-				deliver: super::request_stream::Deliver::new(),
-				result: Ok(()),
-			});
+			return Ok(self.deliver(Ok(())));
 		}
 		let path = msg.track_namespace.to_owned();
 

@@ -92,10 +92,56 @@ pub(super) fn wire_span(mut subscription: Subscription) -> Subscription {
 	span
 }
 
+/// A Subscribe Stream, whose send half ends first when a subscriber wants nothing more.
+pub(super) struct SubscribeStream {
+	/// `None` once our FIN went out: no update follows it.
+	pub(super) writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
+	pub(super) reader: Reader<crate::transport::boxed::RecvStream, Version>,
+}
+
+impl From<Stream<Transport, Version>> for SubscribeStream {
+	fn from(stream: Stream<Transport, Version>) -> Self {
+		Self {
+			writer: Some(stream.writer),
+			reader: stream.reader,
+		}
+	}
+}
+
+impl SubscribeStream {
+	/// Poll until every buffered update hit the stream, at once when none can follow our FIN.
+	pub(super) fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		match &mut self.writer {
+			Some(writer) => writer.poll_flush(waiter),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Whether an update may still be buffered: none waits, and our FIN has not gone out.
+	pub(super) fn is_ready(&self) -> bool {
+		self.writer.as_ref().is_some_and(Writer::is_flushed)
+	}
+
+	/// Queue our FIN, which arrives whether or not the stream is kept.
+	pub(super) fn finish(&mut self) -> Result<(), Error> {
+		match self.writer.take() {
+			Some(writer) => writer.closing().map(drop),
+			None => Ok(()),
+		}
+	}
+
+	/// Reset an unfinished send half with `err`.
+	pub(super) fn abort_writer(&mut self, err: &Error) {
+		if let Some(writer) = self.writer.take() {
+			writer.abort(err);
+		}
+	}
+}
+
 /// The at-most-one live upstream subscription: its control stream plus the params
 /// echoed in every SUBSCRIBE_UPDATE.
 pub(super) struct SubStream {
-	pub(super) stream: Stream<Transport, Version>,
+	pub(super) stream: SubscribeStream,
 	pub(super) answers: super::super::Answers,
 	pub(super) id: u64,
 	/// The `Subscriber Max Age` a wire before lite-07 carries, echoed in every
@@ -1179,12 +1225,12 @@ impl TrackServe {
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.
-						active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+						active.stream.abort_writer(&Error::Stream(crate::StreamError::Cancel));
 						active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
-					} else if active.stream.writer.is_flushed() {
+					} else if active.stream.is_ready() {
 						// A FIN would cut short an update still waiting on credit: dropping the
 						// stream resets it instead.
-						let _ = active.stream.writer.finish_and_release();
+						let _ = active.stream.finish();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
 				}
@@ -1479,7 +1525,7 @@ impl TrackServe {
 			}
 			Begin::None => {
 				if let Sub::Active(active) = sub {
-					kio::wait(|waiter| active.stream.writer.poll_flush(waiter)).await?;
+					kio::wait(|waiter| active.stream.poll_flush(waiter)).await?;
 				}
 			}
 		}
@@ -1500,7 +1546,8 @@ pub(super) enum Begin {
 /// the live ranges. The caller flushes. It reopens nothing: every drop the publisher sent,
 /// a stale one included, stays final on the subscription.
 pub(super) fn buffer_update(active: &mut SubStream, ranges: lite::RangeEdit) -> Result<(), Error> {
-	active.stream.writer.buffer(&lite::SubscribeUpdate {
+	let writer = active.stream.writer.as_mut().expect("no update follows our FIN");
+	writer.buffer(&lite::SubscribeUpdate {
 		wanted_group: active.wanted,
 		priority: active.priority,
 		max_delay: active.max_delay,
@@ -1623,10 +1670,11 @@ impl Establish {
 		stream.writer.buffer(&lite::ControlType::Subscribe)?;
 		stream.writer.buffer(&msg)?;
 		wait!(Send => stream.writer.poll_flush(waiter))?;
-		if self.fin {
-			stream.writer.finish()?;
-		}
 		if self.serve.subscriber.version.has_track_stream() {
+			let mut stream = SubscribeStream::from(stream);
+			if self.fin {
+				stream.finish()?;
+			}
 			return Poll::Ready(Ok(self.activate(stream, false)));
 		}
 
@@ -1645,7 +1693,7 @@ impl Establish {
 				"expected SUBSCRIBE_OK",
 			)));
 		}
-		Poll::Ready(Ok(self.activate(stream, true)))
+		Poll::Ready(Ok(self.activate(stream.into(), true)))
 	}
 
 	/// Give up on the SUBSCRIBE, resetting it with `err` if it reached the wire.
@@ -1665,7 +1713,7 @@ impl Establish {
 	}
 
 	/// The live subscription, `answered` once the publisher's first response arrived.
-	fn activate(&self, stream: Stream<Transport, Version>, answered: bool) -> SubStream {
+	fn activate(&self, stream: SubscribeStream, answered: bool) -> SubStream {
 		let policy = self.policy();
 		let demand = self.demand_ranges.len();
 		let probes = demand + self.probes;
@@ -1748,9 +1796,9 @@ impl Pipelined {
 	pub(super) fn abort(self, serve: &TrackServe, err: &Error) {
 		match self.state {
 			PipelinedState::Opening(establish) => establish.abort(err),
-			PipelinedState::Open(active) => {
+			PipelinedState::Open(mut active) => {
 				serve.subscriber.remove_subscribe(active.id);
-				active.stream.writer.abort(err);
+				active.stream.abort_writer(err);
 			}
 		}
 	}

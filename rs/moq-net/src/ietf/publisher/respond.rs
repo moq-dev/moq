@@ -20,6 +20,8 @@ pub(super) enum FetchServe {
 		_track: track::Consumer,
 		answered: Answered,
 	},
+	/// Refused, once the peer has the refusal.
+	Reject(super::super::request_stream::Reject),
 	Done,
 }
 
@@ -41,6 +43,8 @@ pub(super) struct FetchOpen {
 
 /// How a [`FetchOpen`] leaves its request stream.
 pub(super) enum FetchEnd {
+	/// Deliver the buffered refusal.
+	Reject,
 	/// Nothing more to say on it.
 	Done,
 	/// Reset it with the error: no REQUEST_ERROR can follow FETCH_OK.
@@ -114,7 +118,8 @@ pub(super) enum FetchState {
 		track: track::Consumer,
 		respond: FetchRespond,
 	},
-	Reject(super::request_stream::Deliver),
+	/// The refusal is buffered.
+	Reject,
 	/// Between two steps.
 	Done,
 }
@@ -144,6 +149,9 @@ impl FetchServe {
 		loop {
 			*self = match std::mem::replace(self, FetchServe::Done) {
 				FetchServe::Open(mut open) => match open.poll(waiter) {
+					Poll::Ready(Ok(FetchEnd::Reject)) => {
+						FetchServe::Reject(super::request_stream::Reject::buffered(open.stream, Ok(())))
+					}
 					Poll::Ready(Ok(FetchEnd::Done)) => return Poll::Ready(Ok(())),
 					Poll::Ready(Ok(FetchEnd::Abort(err))) => {
 						open.stream.writer.abort(&err);
@@ -162,6 +170,13 @@ impl FetchServe {
 						return Poll::Pending;
 					}
 				},
+				FetchServe::Reject(mut reject) => {
+					let res = reject.poll(waiter);
+					if res.is_pending() {
+						*self = FetchServe::Reject(reject);
+					}
+					return res;
+				}
 				FetchServe::Close { _track, mut answered } => {
 					// The peer dropping the stream first is a normal end.
 					if answered.closing.poll(waiter).is_pending() {
@@ -181,7 +196,7 @@ impl FetchOpen {
 	/// Refuse the request with `error`, delivered on the following polls.
 	pub(in crate::ietf::publisher) fn refuse(&mut self, error: ietf::RequestError<'_>) -> Result<(), Error> {
 		self.stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-		self.state = FetchState::Reject(super::request_stream::Deliver::new());
+		self.state = FetchState::Reject;
 		Ok(())
 	}
 
@@ -190,7 +205,7 @@ impl FetchOpen {
 	pub(in crate::ietf::publisher) fn reject(&mut self, err: &Error, reason: &str) -> Result<(), Error> {
 		let kind = request::Kind::Fetch;
 		super::request_stream::buffer_error(&mut self.stream.writer, kind, err, reason, self.publisher.version)?;
-		self.state = FetchState::Reject(super::request_stream::Deliver::new());
+		self.state = FetchState::Reject;
 		Ok(())
 	}
 
@@ -749,10 +764,9 @@ impl FetchOpen {
 						Ok(()) => FetchEnd::Answered(track),
 					}));
 				}
-				FetchState::Reject(deliver) => {
-					let res = ready!(deliver.poll(waiter, &mut stream.writer));
+				FetchState::Reject => {
 					self.state = FetchState::Done;
-					return Poll::Ready(res.map(|()| FetchEnd::Done));
+					return Poll::Ready(Ok(FetchEnd::Reject));
 				}
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FetchState::Done => panic!("polled after it finished"),
@@ -981,16 +995,17 @@ impl FetchRespond {
 			writer.abort(&err);
 			return Poll::Ready(Err(err));
 		}
-		// Settle: the writer keeps the stream, and its rank, until the acknowledgement, or
-		// until the group expires with bytes unacknowledged, which resets it. Only the FIN
+		// Keeps the stream, and its rank, until the acknowledgement, or until the group expires
+		// with bytes unacknowledged, which resets it, as cancelling does. Only the FIN
 		// outstanding, it keeps waiting so the reader still sees clean EOF.
-		writer.finish()?;
-		let settled = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+		let mut closing: CancelUnacked<Ranked<crate::transport::boxed::SendStream>, Version> =
+			CancelUnacked::new(writer.closing()?);
+		let settled = wait!(Settle => match closing.poll(waiter) {
+			Poll::Pending if self.write.poll_stale(waiter) && !closing.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		if let Err(err) = &settled {
-			writer.abort(err);
+			closing.abort(err);
 		}
 		Poll::Ready(settled)
 	}

@@ -3,6 +3,7 @@ use crate::coding::Decode;
 use crate::frame::Frame;
 use crate::ietf::priority;
 use crate::lite::test_transport::SinkSession;
+use crate::model::ProduceTest;
 
 #[kio::test]
 async fn standalone_end_of_track_does_not_claim_end_of_group() {
@@ -54,11 +55,12 @@ async fn standalone_end_of_track_ranks_as_its_group() {
 	assert_eq!(log.priorities(), [254], "second, behind the higher priority");
 }
 
-/// Cancelled while its FIN waits for the acknowledgement, a ranked stream resets as it
-/// gives up its rank, rather than sending on with a send order the queue has reused.
+/// Cancelled while its FIN waits for the acknowledgement, a marker gives up its rank, but
+/// still arrives: it is all its stream carries, so nothing is worth taking back.
 #[kio::test]
-async fn a_ranked_stream_cancelled_after_its_fin_resets() {
+async fn an_end_of_track_cancelled_after_its_fin_arrives() {
 	let log = crate::lite::test_transport::Log::default();
+	log.ack(0);
 	let queue = PriorityQueue::default();
 	let track = track::Producer::new(
 		std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -85,7 +87,7 @@ async fn a_ranked_stream_cancelled_after_its_fin_resets() {
 		assert_eq!(rival.current(), 1, "the marker holds its rank until acknowledged");
 	}
 
-	assert_eq!(log.resets().len(), 1, "cancelling reset the unacknowledged stream");
+	assert!(log.resets().is_empty(), "cancelling left the marker to arrive");
 	assert_eq!(rival.current(), 0, "and released its rank");
 }
 
@@ -1034,7 +1036,8 @@ async fn expire_finished_group(all_acked: bool) {
 		futures_util::poll!(serving.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Old)))
 	));
-	assert_eq!(log.resets(), vec![crate::StreamError::Cancel.to_code()]);
+	let old = Version::Draft18.encode_stream_code(&StreamError::Old);
+	assert_eq!(log.resets(), vec![old]);
 }
 
 /// A stream parked on its FIN acknowledgement still follows each priority update.
@@ -1150,4 +1153,133 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	edge.finish().unwrap();
 
 	assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
+}
+
+/// Cancelling a subgroup stream after its FIN takes back bytes the peer lacks, but never the FIN
+/// alone, which is a clean end.
+#[kio::test]
+async fn cancelling_a_group_after_its_fin_spares_what_was_acknowledged() {
+	for all_acked in [true, false] {
+		let log = crate::lite::test_transport::Log::default();
+		log.ack(0);
+		let track = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		let mut subscriber = track.subscribe(None);
+		let mut group = track.append_next().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		let mut serve = GroupServe::new(
+			crate::driver::Transport::new(SinkSession::new(log.clone()).with_unacked_fin()),
+			ietf::GroupHeader {
+				track_alias: 0,
+				group_id: 0,
+				sub_group_id: 0,
+				publisher_priority: 0,
+				flags: Default::default(),
+			},
+			Rank::solo(kio::Producer::new(0).consume()),
+			subscriber.recv_group().await.unwrap().expect("the group"),
+			Version::Draft22,
+			GroupSlice::default(),
+		);
+		assert!(serve.poll_serve(&kio::Waiter::noop()).is_pending());
+		cancelled_after_fin(&log, all_acked, move || drop(serve));
+	}
+}
+
+/// Cancel what sent `log`'s only stream, its FIN unacknowledged and either `all_acked` of its
+/// bytes or all but the last.
+fn cancelled_after_fin(log: &crate::lite::test_transport::Log, all_acked: bool, cancel: impl FnOnce()) {
+	use crate::lite::test_transport::Sent;
+	assert_eq!(log.trail().last(), Some(&(0, Sent::Finish)), "waiting on its FIN");
+	let written = log.writes.lock().unwrap().len() as u64;
+	log.ack(written - u64::from(!all_acked));
+	cancel();
+	let expected = match all_acked {
+		true => vec![],
+		false => vec![Version::Draft22.encode_stream_code(&StreamError::Cancel)],
+	};
+	assert_eq!(log.resets(), expected, "all_acked: {all_acked}");
+}
+
+/// The same for a FETCH response and a subscription's fill. Reset or not, a ranked stream gives
+/// its rank back.
+#[kio::test]
+async fn cancelling_a_fetch_after_its_fin_spares_what_was_acknowledged() {
+	const START: Location = Location { group: 0, object: 0 };
+	for all_acked in [true, false] {
+		for filling in [false, true] {
+			let log = crate::lite::test_transport::Log::default();
+			log.ack(0);
+			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+			let publisher = Publisher::new(PublisherConfig::test(
+				crate::driver::Transport::new(SinkSession::new(log.clone()).with_unacked_fin()),
+				origin.consume(),
+				Version::Draft22,
+			));
+			let broadcast = crate::broadcast::Info::new().produce();
+			let track = broadcast.create_track("video", crate::track::Info::timed()).unwrap();
+			let mut group = track.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
+				.unwrap();
+			let served = group.consume();
+			group.finish().unwrap();
+			let consumer = broadcast.consume().track("video").unwrap();
+
+			let queue = PriorityQueue::default();
+			let ranking = Ranking {
+				queue: queue.clone(),
+				group: None,
+				request_id: RequestId(0),
+				priority: kio::Producer::new(0).consume(),
+				publisher: 0,
+				order: Order::Descending,
+			};
+			let mut rival = queue.insert(Priority::new(-1, 1, 0));
+			let mut serving: Box<dyn FnMut(&kio::Waiter) -> bool> = match filling {
+				true => {
+					let fill = FillServe::Range {
+						start: START,
+						last: 0,
+						until: None,
+					};
+					let mut fill = Fill {
+						run: RunFill::new(fill, consumer, RequestId(0)),
+						ranking,
+						opened: Default::default(),
+					};
+					Box::new(move |waiter| fill.poll(waiter, &publisher).is_ready())
+				}
+				false => {
+					let path = crate::Path::from_static("room");
+					let gate = crate::auth::Gate::new(publisher.auth.clone(), path, crate::auth::Direction::Publish);
+					let admitted = Admitted::new(gate, None, ranking);
+					let head = FetchGroupWrite::new(served, 0, GroupSlice::default(), Version::Draft22, 0).unwrap();
+					let range = FetchRange {
+						start: START,
+						end: START,
+					};
+					let write = FetchRangeWrite::new(&consumer, range, None, Some(head), None, Version::Draft22, 0);
+					let mut respond = FetchRespond::new(&publisher, &admitted, START, RequestId(0), write);
+					Box::new(move |waiter| respond.poll(waiter).is_ready())
+				}
+			};
+			for _ in 0..8 {
+				assert!(
+					!kio::wait(|waiter| Poll::Ready(serving(waiter))).await,
+					"the FIN is unacknowledged"
+				);
+				kio::clock::sleep(Duration::from_millis(1)).await;
+			}
+			assert_eq!(rival.current(), 1, "ranked until acknowledged");
+			cancelled_after_fin(&log, all_acked, move || drop(serving));
+			assert_eq!(rival.current(), 0, "and its rank is free again");
+		}
+	}
 }

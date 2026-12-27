@@ -3,7 +3,7 @@ use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
 	Error, Hop, SessionError, bandwidth,
-	coding::{Reader, Recv, ResetKind, Stream, Writer},
+	coding::{Closing, Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
 	util::Idle,
 };
@@ -978,8 +978,8 @@ impl SendSetup {
 		// Flushing the buffered SETUP, then FIN and wait for the acknowledgement (a
 		// reset racing the FIN would discard the unacked message).
 		wait!(Flush => writer.poll_flush(waiter))?;
-		writer.finish()?;
-		Poll::Ready(wait!(Close => writer.poll_closed(waiter)))
+		let mut closing: Closing<crate::transport::boxed::SendStream, Version> = writer.closing()?;
+		Poll::Ready(wait!(Close => closing.poll(waiter)))
 	}
 }
 
@@ -1071,14 +1071,21 @@ impl SendGoaway {
 			return Poll::Ready(());
 		}
 
-		// Keep the writer through FIN acknowledgement, since dropping it resets the stream.
-		let finished: Result<(), Error> =
-			wait!(Flush => stream.writer.poll_flush(waiter)).and_then(|()| stream.writer.finish());
-		let closed = wait!(Close => match finished {
-			Ok(()) => stream.writer.poll_closed(waiter),
-			Err(_) => Poll::Ready(Ok(())),
-		});
-		if let Err(err) = finished.and(closed) {
+		let flushed: Result<(), Error> = wait!(Flush => stream.writer.poll_flush(waiter));
+		let Stream { writer, reader } = stream;
+		// Dropping the reader stops the peer's half, so it waits for the message to land too.
+		let reader: Reader<crate::transport::boxed::RecvStream, Version> = reader;
+		let mut closing: Closing<crate::transport::boxed::SendStream, Version> =
+			match flushed.and_then(|()| writer.closing()) {
+				Ok(closing) => closing,
+				Err(err) => {
+					tracing::warn!(%err, "failed to send goaway");
+					return Poll::Ready(());
+				}
+			};
+		let closed = wait!(Close => closing.poll(waiter));
+		drop(reader);
+		if let Err(err) = closed {
 			tracing::warn!(%err, "failed to send goaway");
 		}
 		Poll::Ready(())

@@ -291,8 +291,8 @@ pub(super) enum TrackRunState {
 	/// on to the publisher's FIN in reply, so dropping our receive half never refuses it.
 	Finish {
 		/// `None` once the publisher acknowledged our FIN.
-		writer: Option<crate::coding::Writer<crate::transport::boxed::SendStream, Version>>,
-		reader: Option<crate::coding::Reader<crate::transport::boxed::RecvStream, Version>>,
+		closing: Option<crate::coding::Closing<crate::transport::boxed::SendStream, Version>>,
+		reader: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 		/// The subscription keeps the session busy until then.
 		_working: crate::session::Working,
 	},
@@ -371,9 +371,9 @@ impl TrackServeRun {
 				let _ = abort(serve_loop.serving, err.clone());
 				// Reset rather than finish, so the publisher reads why instead of a routine
 				// unsubscribe. A SUBSCRIBE still opening is on the wire too.
-				if let Sub::Active(active) = serve_loop.sub {
+				if let Sub::Active(mut active) = serve_loop.sub {
 					self.serve.subscriber.remove_subscribe(active.id);
-					active.stream.writer.abort(&err);
+					active.stream.abort_writer(&err);
 				}
 				if let ServeMode::Establish(establish) = serve_loop.mode {
 					establish.abort(&err);
@@ -398,24 +398,22 @@ impl TrackServeRun {
 		// On lite-07, a clean FIN means "deliver what was requested and close when done", so
 		// ending an unfinished subscription must abort it rather than FIN it.
 		if !finished && version.keeps_subscribe_open() {
-			active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+			active.stream.abort_writer(&Error::Stream(crate::StreamError::Cancel));
 			active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 			return false;
 		}
-		// A FIN would cut short an update still waiting on credit: dropping the stream resets it
-		// instead.
-		if !active.stream.writer.is_flushed() {
+		let Some(writer) = active.stream.writer.take() else {
 			return false;
-		}
+		};
+		// A FIN would cut short an update still waiting on credit, so that resets the stream instead.
+		let Ok(closing) = writer.closing() else {
+			return false;
+		};
 		if !finished || !version.waits_for_subscriber_fin() {
-			let _ = active.stream.writer.finish_and_release();
-			return false;
-		}
-		if active.stream.writer.finish().is_err() {
 			return false;
 		}
 		self.state = TrackRunState::Finish {
-			writer: Some(active.stream.writer),
+			closing: Some(closing),
 			reader: version.keeps_subscribe_open().then_some(active.stream.reader),
 			_working: active._working,
 		};
@@ -720,7 +718,7 @@ impl TrackServeRun {
 					}
 					return Poll::Ready(());
 				}
-				TrackRunState::Finish { writer, reader, .. } => {
+				TrackRunState::Finish { closing, reader, .. } => {
 					// Responses after the tail settled change nothing: read past them, yielding
 					// to the session's other tasks while a peer streams them.
 					let mut budget = kio::coop::Budget::new(32);
@@ -745,12 +743,12 @@ impl TrackServeRun {
 						}
 						ready!(budget.poll_yield(waiter));
 					}
-					if let Some(stream) = writer
-						&& stream.poll_close(waiter).is_ready()
+					if let Some(stream) = closing
+						&& stream.poll(waiter).is_ready()
 					{
-						*writer = None;
+						*closing = None;
 					}
-					if writer.is_some() || reader.is_some() {
+					if closing.is_some() || reader.is_some() {
 						return Poll::Pending;
 					}
 					self.state = TrackRunState::Done;
@@ -872,7 +870,7 @@ impl TrackInfoFetch {
 		// `track::Request::accept` stamps the track's real broadcast.
 		let mut info: track::Info = track::Info::from(info);
 		if !ietf {
-			return Poll::Ready(Ok((info, HeldTrack(stream))));
+			return Poll::Ready(Ok((info, HeldTrack::new(stream))));
 		}
 
 		// Reading the TRACK_PROPERTIES the `ietf` extension sends after TRACK_INFO.
@@ -887,7 +885,7 @@ impl TrackInfoFetch {
 			return Poll::Ready(Err(Error::from(refusal).into()));
 		}
 		info.properties = properties.0;
-		Poll::Ready(Ok((info, HeldTrack(stream))))
+		Poll::Ready(Ok((info, HeldTrack::new(stream))))
 	}
 }
 
@@ -917,11 +915,22 @@ pub(super) fn withdrawn(serve: &TrackServe, waiter: &kio::Waiter) -> bool {
 /// track for us until we FIN it, which dropping this does. Held until the SUBSCRIBE that
 /// follows has its first response, or until nobody wants this copy, so demand never
 /// lapses between the two streams at any hop.
-pub(super) struct HeldTrack(pub(super) Stream<Transport, Version>);
+pub(super) struct HeldTrack(
+	/// Taken by the drop.
+	Option<Stream<Transport, Version>>,
+);
+
+impl HeldTrack {
+	pub(super) fn new(stream: Stream<Transport, Version>) -> Self {
+		Self(Some(stream))
+	}
+}
 
 impl Drop for HeldTrack {
 	fn drop(&mut self) {
-		let _ = self.0.writer.finish_and_release();
+		if let Some(stream) = self.0.take() {
+			let _ = stream.writer.closing();
+		}
 	}
 }
 
@@ -2038,7 +2047,7 @@ impl ServeLoop {
 					// buffer, but nothing else waits on it: a publisher blocked writing responses
 					// while it reads none of ours needs them read.
 					let flushing = match &mut self.sub {
-						Sub::Active(active) => match active.stream.writer.poll_flush(waiter) {
+						Sub::Active(active) => match active.stream.poll_flush(waiter) {
 							Poll::Ready(Ok(())) => false,
 							// The publisher stopped reading, as it does once it finishes the
 							// track. The update is dropped, and the responses decide how the

@@ -1016,7 +1016,9 @@ impl SendSetup {
 				// a protocol violation the peer closes over.
 				SetupSend::Hold { writer, untriggered } => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish_and_release().ok();
+						if let SetupSend::Hold { writer, .. } = std::mem::replace(&mut self.step, SetupSend::Done) {
+							writer.closing().ok();
+						}
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
@@ -1062,7 +1064,9 @@ impl SendSetup {
 				}
 				SetupSend::Linger(writer) => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish_and_release().ok();
+						if let SetupSend::Linger(writer) = std::mem::replace(&mut self.step, SetupSend::Done) {
+							writer.closing().ok();
+						}
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {

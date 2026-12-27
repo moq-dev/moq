@@ -110,10 +110,12 @@ pub(super) enum ForwardState {
 	/// The origin is gone and everything is withdrawn: finish the stream and wait for
 	/// delivery, once a verification still holding the request's credit lets go of it.
 	Drain,
-	/// Ending the request with what is buffered on its stream, waiting for the peer to
-	/// acknowledge it.
-	Finish {
-		finished: bool,
+	/// Ending the request with what is buffered on its stream.
+	Finish,
+	/// Waiting for the peer to acknowledge the end.
+	Closing {
+		closing: Closing<crate::transport::boxed::SendStream, Version>,
+		_reader: Reader<crate::transport::boxed::RecvStream, Version>,
 	},
 }
 
@@ -201,17 +203,23 @@ impl ForwardNamespaces {
 					if ns.target.stream().is_none() {
 						return Poll::Ready(Ok(()));
 					}
-					self.state = ForwardState::Finish { finished: false };
+					self.state = ForwardState::Finish;
 				}
-				ForwardState::Finish { finished } => {
+				ForwardState::Finish => {
 					let stream = ns.target.stream().expect("finishing a stream");
 					ready!(stream.writer.poll_flush(waiter))?;
-					if !*finished {
-						// Dropping a finished writer resets it, which could discard what it carries.
-						stream.writer.finish()?;
-						*finished = true;
-					}
-					let res = ready!(stream.writer.poll_closed(waiter));
+					// What this loop advertised rides that stream, so nothing is left to withdraw.
+					let Target::Inline(stream) = std::mem::replace(&mut ns.target, Target::Requests) else {
+						unreachable!("flushed above");
+					};
+					let Stream { writer, reader } = *stream;
+					self.state = ForwardState::Closing {
+						closing: writer.closing()?,
+						_reader: reader,
+					};
+				}
+				ForwardState::Closing { closing, .. } => {
+					let res = ready!(closing.poll(waiter));
 					return Poll::Ready(self.end(publisher, ns, res));
 				}
 			}
@@ -417,7 +425,7 @@ impl ForwardNamespaces {
 				if let Some(error) = refusal {
 					let stream = ns.target.stream().expect("update has a stream");
 					stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-					self.state = ForwardState::Finish { finished: false };
+					self.state = ForwardState::Finish;
 					return Ok(None);
 				}
 				// A session token only adds to the scope, which filters discovery, so the update is
@@ -566,6 +574,7 @@ impl PublishNamespaces {
 pub(super) enum NamespaceServe {
 	/// Answering the request on its stream.
 	Open(NamespaceOpen),
+	Reject(super::request_stream::Reject),
 	/// Running the announce loop, whose [`Target`] carries the stream and which holds the
 	/// gate.
 	Run {
@@ -611,7 +620,8 @@ pub(super) enum NamespaceServeState {
 		/// Taken once buffered.
 		ok: Option<ietf::RequestOk>,
 	},
-	Reject(super::request_stream::Deliver),
+	/// The refusal is buffered.
+	Reject,
 	/// Between two steps.
 	Done,
 }
@@ -657,12 +667,22 @@ impl NamespaceServe {
 						let run = Box::new(NamespaceLoop::new(&publisher, announced, prefix, ns, initial));
 						NamespaceServe::Run { publisher, run }
 					}
-					Poll::Ready(res) => return Poll::Ready(res.map(drop)),
+					Poll::Ready(Ok(None)) => {
+						NamespaceServe::Reject(super::request_stream::Reject::buffered(open.stream, Ok(())))
+					}
+					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => {
 						*self = NamespaceServe::Open(open);
 						return Poll::Pending;
 					}
 				},
+				NamespaceServe::Reject(mut reject) => {
+					let res = reject.poll(waiter);
+					if res.is_pending() {
+						*self = NamespaceServe::Reject(reject);
+					}
+					return res;
+				}
 				NamespaceServe::Run { publisher, mut run } => {
 					let res = run.poll(waiter, &publisher);
 					*self = NamespaceServe::Run { publisher, run };
@@ -704,7 +724,7 @@ impl NamespaceOpen {
 	}
 
 	/// Ready once the request is acknowledged, with what the announce loop starts from, or
-	/// `None` once it ended without one.
+	/// `None` once its refusal is buffered instead.
 	pub(in crate::ietf) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Acknowledged>, Error>> {
 		loop {
 			let stream = &mut self.stream;
@@ -713,7 +733,7 @@ impl NamespaceOpen {
 				NamespaceServeState::Start(token) => {
 					if let Some(error) = super::namespace::refusal(&self.prefix, self.publisher.version) {
 						stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-						self.state = NamespaceServeState::Reject(super::request_stream::Deliver::new());
+						self.state = NamespaceServeState::Reject;
 						continue;
 					}
 					// Discovery is filtered by the scope rather than refused, so it goes on whatever
@@ -775,10 +795,9 @@ impl NamespaceOpen {
 						initial,
 					})));
 				}
-				NamespaceServeState::Reject(deliver) => {
-					let res = ready!(deliver.poll(waiter, &mut stream.writer));
+				NamespaceServeState::Reject => {
 					self.state = NamespaceServeState::Done;
-					return Poll::Ready(res.map(|()| None));
+					return Poll::Ready(Ok(None));
 				}
 
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]

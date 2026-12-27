@@ -26,7 +26,9 @@ use std::{
 
 use crate::{
 	Error, Hop, Hops, StreamError,
-	coding::{Decode, DecodeError, Decoder, Stream, StreamCodes as _, Writer},
+	coding::{
+		CancelUnacked, Closing, Decode, DecodeError, Decoder, Reader, Stream, StreamCodes as _, StreamFate, Writer,
+	},
 	lite,
 	priority::{Priority, PriorityHandle, PriorityQueue},
 	track::Order,
@@ -90,6 +92,9 @@ mod announce_test;
 /// blanket `Error::Stream(StreamError::Cancel)` from the writer's drop fallback loses the reason.
 #[cfg(test)]
 mod serve_group_test;
+
+#[cfg(all(test, feature = "_kixel"))]
+mod push_test;
 
 #[cfg(test)]
 mod tests;

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
 	Error, Path, StreamError,
-	coding::{Reader, Recv, Writer},
+	coding::{self, Reader, Recv, Writer},
 	group,
 	lite::{self, FrameIngest, Version, push},
 	priority, track,
@@ -30,10 +30,13 @@ pub(super) struct Inflow {
 	counted: kio::Shared<Counted>,
 }
 
+const OPEN: &str = "only the FIN takes the writer";
+
 /// The peer's PUBLISH.
 pub(super) struct Ingress {
 	shared: Arc<Shared>,
-	writer: Writer<SendStream, Version>,
+	/// Taken by the FIN.
+	writer: Option<Writer<SendStream, Version>>,
 	reader: Reader<RecvStream, Version>,
 	/// Where the peer pushes, once it said.
 	path: Option<Path>,
@@ -55,7 +58,7 @@ enum Stage {
 	/// The last word is on its way, and the FIN follows it.
 	Closing,
 	/// The peer may not have all of it yet.
-	Finished,
+	Finished(coding::Closing<SendStream, Version>),
 	Closed,
 }
 
@@ -90,7 +93,7 @@ impl Ingress {
 		let mut leg = Self {
 			_working: shared.exit.work.start(),
 			shared,
-			writer,
+			writer: Some(writer),
 			reader,
 			path: None,
 			id: None,
@@ -112,20 +115,28 @@ impl Ingress {
 	}
 
 	fn stop(&mut self, err: &StreamError) {
-		if let Stage::Placed(placed) = std::mem::replace(&mut self.stage, Stage::Closed) {
-			let Placed { side, track, .. } = *placed;
-			side.handoff.end(End::Cut(err.clone()));
-			// Fails only on a track that ended.
-			let _ = track.abort(err.clone().into());
+		let why: Error = err.clone().into();
+		match std::mem::replace(&mut self.stage, Stage::Closed) {
+			Stage::Placed(placed) => {
+				let Placed { side, track, .. } = *placed;
+				side.handoff.end(End::Cut(err.clone()));
+				// Fails only on a track that ended.
+				let _ = track.abort(why.clone());
+			}
+			Stage::Finished(closing) => closing.abort(&why),
+			_ => {}
 		}
-		self.writer.stop(&err.clone().into());
+		if let Some(writer) = self.writer.take() {
+			writer.abort(&why);
+		}
 		self.reader.abort(err.clone());
 	}
 
 	fn refuse(&mut self, code: RefuseCode) {
 		self.reader.abort(StreamError::Cancel);
 		// A refusal always fits a message.
-		self.stage = match self.writer.buffer(&push::Answer::Refuse(code)) {
+		let writer = self.writer.as_mut().expect(OPEN);
+		self.stage = match writer.buffer(&push::Answer::Refuse(code)) {
 			Ok(()) => Stage::Closing,
 			Err(_) => Stage::Closed,
 		};
@@ -194,7 +205,7 @@ impl Ingress {
 						Poll::Pending => {
 							// A publisher that hangs up meanwhile is not worth an answer.
 							let gone = matches!(self.reader.poll_has_more(waiter), Poll::Ready(Err(_)));
-							if !gone && self.writer.poll_closed(waiter).is_pending() {
+							if !gone && self.writer.as_mut().expect(OPEN).poll_closed(waiter).is_pending() {
 								return Poll::Pending;
 							}
 							self.stop(&StreamError::Cancel);
@@ -225,14 +236,15 @@ impl Ingress {
 						// Moot on a track that was aborted.
 						let _ = placed.track.finish_shared();
 					}
-					if ready!(self.writer.poll_flush(waiter)).is_err() {
+					let writer = self.writer.as_mut().expect(OPEN);
+					if ready!(writer.poll_flush(waiter)).is_err() {
 						self.stop(&StreamError::Cancel);
 						continue;
 					}
 					match placed.side.handoff.poll_tune(placed.told, waiter) {
 						Poll::Pending => {
 							// A publisher that stops listening for answers hangs up.
-							ready!(self.writer.poll_closed(waiter)).ok();
+							ready!(writer.poll_closed(waiter)).ok();
 							self.stop(&StreamError::Cancel);
 						}
 						Poll::Ready(Ok(tune)) => {
@@ -246,9 +258,9 @@ impl Ingress {
 										};
 										self.shared.inflows().insert(id, Some(inflow));
 									}
-									self.writer.buffer(&push::Answer::Ok(tune))
+									writer.buffer(&push::Answer::Ok(tune))
 								}
-								Some(_) => self.writer.buffer(&tune),
+								Some(_) => writer.buffer(&tune),
 							};
 							if told.is_err() {
 								// Only a max delay past 2^62 ms does not fit, which this end chose.
@@ -262,15 +274,16 @@ impl Ingress {
 					}
 				}
 				Stage::Closing => {
-					let flushed = ready!(self.writer.poll_flush(waiter));
+					let flushed = ready!(self.writer.as_mut().expect(OPEN).poll_flush(waiter));
+					let writer = self.writer.take().expect(OPEN);
 					// Fails only on a stream the peer stopped, which it need not read then.
-					match flushed.and_then(|()| self.writer.finish()) {
-						Ok(()) => self.stage = Stage::Finished,
+					match flushed.and_then(|()| writer.closing()) {
+						Ok(closing) => self.stage = Stage::Finished(closing),
 						Err(_) => self.stop(&StreamError::Cancel),
 					}
 				}
-				Stage::Finished => {
-					let _ = ready!(self.writer.poll_close(waiter));
+				Stage::Finished(closing) => {
+					let _ = ready!(closing.poll(waiter));
 					self.stage = Stage::Closed;
 				}
 				Stage::Closed => return Poll::Ready(Ok(())),

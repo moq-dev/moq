@@ -1278,7 +1278,8 @@ async fn an_answered_track_stream_holds_the_track_until_the_requester_closes() {
 
 				assert!(!drive(&mut serve).await, "{case}: ended before the requester closed");
 				assert!(
-					matches!(serve.state, RequestState::Hold { finished, .. } if finished != blocked),
+					matches!(serve.state, RequestState::Hold { .. })
+						&& matches!(serve.reply, Reply::Closing { .. }) != blocked,
 					"{case}: TRACK_INFO was not answered as expected"
 				);
 				assert!(track.demand().wanted(), "{case}: the track was let go");
@@ -3299,12 +3300,18 @@ async fn a_legacy_fetch_of_a_missing_group_resets() {
 }
 
 /// A FETCH whose group the publisher's max age gives up on partway resets as too old: a FIN
-/// would tell the requester the prefix it got is the whole group. One sent whole whose FIN
+/// would tell the requester the prefix it got is the whole group. One sent whole whose bytes
 /// the requester has yet to acknowledge resets too, so stale bytes stop holding the
-/// connection, as does one parked on the requester's flow control.
+/// connection, as does one parked on the requester's flow control. Once it has them all,
+/// only the FIN is left, which holds nothing and stays.
 #[kio::test]
 async fn an_expired_fetch_resets_rather_than_finishing() {
-	for (whole, window) in [(false, None), (true, None), (true, Some(4))] {
+	for (whole, window, acked) in [
+		(false, None, false),
+		(true, None, false),
+		(true, None, true),
+		(true, Some(4), false),
+	] {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
 		let track = broadcast
@@ -3330,7 +3337,10 @@ async fn an_expired_fetch_resets_rather_than_finishing() {
 			}
 		})
 		.await;
-		let case = format!("whole={whole} window={window:?}");
+		if !acked {
+			wire.session.log.ack(0);
+		}
+		let case = format!("whole={whole} window={window:?} acked={acked}");
 		assert!(!wire.drive().await, "{case}: the response is held");
 		assert!(wire.resets().is_empty(), "{case}");
 
@@ -3341,6 +3351,12 @@ async fn an_expired_fetch_resets_rather_than_finishing() {
 				.write_frame(Frame::new(crate::Timestamp::from_millis(ms).unwrap(), b"x".to_vec()))
 				.unwrap();
 			group.finish().unwrap();
+		}
+		if acked {
+			assert!(!wire.drive().await, "{case}: only the FIN is outstanding");
+			drop(wire.control);
+			assert!(wire.session.log.resets().is_empty(), "{case}");
+			continue;
 		}
 		assert!(wire.drive().await, "{case}: the max age ends the response");
 		assert_eq!(wire.resets(), vec![crate::StreamError::Old.to_code()], "{case}");

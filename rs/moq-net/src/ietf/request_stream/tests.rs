@@ -131,11 +131,11 @@ fn deliver_finishes_with_the_message_but_cancel_never_waits_for_credit() {
 			assert!(log.offers.lock().unwrap().is_empty());
 			assert_eq!(log.resets().len(), 1);
 		} else {
-			let mut deliver = Deliver::new();
-			assert!(deliver.poll(&waiter, &mut writer).is_pending());
+			let mut deliver = Deliver::new(writer);
+			assert!(deliver.poll(&waiter).is_pending());
 			*gate.write().ok().unwrap() = true;
-			assert!(matches!(deliver.poll(&waiter, &mut writer), Poll::Ready(Ok(()))));
-			drop(writer);
+			assert!(matches!(deliver.poll(&waiter), Poll::Ready(Ok(()))));
+			drop(deliver);
 			assert_eq!(log.trail(), [(0, Sent::Write(b"last".to_vec())), (0, Sent::Finish)]);
 			assert_eq!(*log.offers.lock().unwrap(), [(4, true), (4, true)]);
 		}

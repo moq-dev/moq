@@ -2276,21 +2276,27 @@ impl RunFill {
 		if let Err(err) = done {
 			return self.fail(writer, err);
 		}
-		// Keeps the stream, and its rank, until the acknowledgement: unlike [`Writer::close`],
-		// cancelling resets it as a cancelled group stream's is.
-		if let Err(err) = writer.finish() {
-			tracing::debug!(%err, fill = %self.request_id, "fill stream close failed");
-			return Poll::Ready(());
-		}
+		// Keeps the stream, and its rank, until the acknowledgement, resetting it as a cancelled
+		// group stream's is.
+		let mut closing: CancelUnacked<Ranked<crate::transport::boxed::SendStream>, Version> = match writer.closing() {
+			Ok(closing) => CancelUnacked::new(closing),
+			Err(err) => {
+				tracing::debug!(%err, fill = %self.request_id, "fill stream close failed");
+				return Poll::Ready(());
+			}
+		};
 		// Or until the group expires with bytes unacknowledged: stale bytes must not hold the
 		// connection, but a bare FIN holds none, and resetting it can turn clean EOF into loss.
-		let closed = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if write.poll_stale(waiter) && !writer.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
+		let closed = wait!(Settle => match closing.poll(waiter) {
+			Poll::Pending if write.poll_stale(waiter) && !closing.acknowledged() => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		match closed {
 			Ok(()) => tracing::debug!(fill = %self.request_id, "fill complete"),
-			Err(err) => return self.fail(writer, err),
+			Err(err) => {
+				tracing::debug!(%err, fill = %self.request_id, "fill failed, resetting its stream");
+				closing.abort(&err);
+			}
 		}
 		Poll::Ready(())
 	}
@@ -2319,19 +2325,14 @@ impl Fill {
 /// Deliver the refusal `buffered` on `stream`, all a refused request carries, logging a
 /// failure as `failed`. A counted request stays in `serve` until it ends.
 pub(super) fn deliver_refusal(
-	mut stream: Stream<Transport, Version>,
+	stream: Stream<Transport, Version>,
 	buffered: Result<(), Error>,
 	mut serve: Option<Serve>,
 	failed: &'static str,
 ) -> crate::util::BoxTask {
-	let mut buffered = buffered.err();
-	let mut deliver = super::request_stream::Deliver::new();
+	let mut reject = super::request_stream::Reject::buffered(stream, buffered);
 	Box::new(move |waiter: &kio::Waiter| {
-		let res = match buffered.take() {
-			Some(err) => Err(err),
-			None => ready!(deliver.poll(waiter, &mut stream.writer)),
-		};
-		if let Err(err) = res {
+		if let Err(err) = ready!(reject.poll(waiter)) {
 			tracing::debug!(%err, "{failed}");
 		}
 		drop(serve.take());

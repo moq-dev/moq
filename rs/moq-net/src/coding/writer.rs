@@ -152,11 +152,8 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.poll_buffer(waiter, false)
 	}
 
-	/// Flush the last buffered message and queue FIN with its last byte.
-	pub(crate) fn poll_flush_and_finish(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		self.poll_buffer(waiter, true)
-	}
-
+	/// Drain the write buffer, queueing the FIN with its last byte once `fin`. Only
+	/// [`Flushing`] asks for one, and it takes the stream from this writer as that returns.
 	fn poll_buffer(&mut self, waiter: &kio::Waiter, fin: bool) -> Poll<Result<(), Error>> {
 		loop {
 			let stream = self.stream.as_mut().unwrap();
@@ -256,30 +253,6 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.buffer.is_empty()
 	}
 
-	/// Mark the stream as finished.
-	///
-	/// Only valid once the buffer has flushed; the callers that finish
-	/// immediately after an `encode` are safe because `encode` flushes fully.
-	pub fn finish(&mut self) -> Result<(), Error> {
-		debug_assert!(self.buffer.is_empty(), "finish with unflushed bytes");
-		self.stream
-			.as_mut()
-			.unwrap()
-			.finish()
-			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))
-	}
-
-	/// Finish the stream and release it from this writer once the FIN is queued.
-	///
-	/// Use this when the writer is about to be dropped and no caller will poll for the
-	/// peer's acknowledgement. Releasing the stream preserves its queued FIN instead of
-	/// letting [`Drop`] replace it with a cancel reset.
-	pub(crate) fn finish_and_release(&mut self) -> Result<(), Error> {
-		self.finish()?;
-		self.release();
-		Ok(())
-	}
-
 	/// Abort the stream with the given error.
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
@@ -290,7 +263,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	}
 
 	/// [`Self::abort`] in place, for a writer its owner keeps: nothing more may be written. A no-op
-	/// on a stream [closed](Self::poll_close) or stopped already.
+	/// on a stream stopped already.
 	pub(crate) fn stop(&mut self, err: &Error) {
 		let code = self.version.encode_stream_code(&StreamError::from(err));
 		self.reset_stream(code);
@@ -302,17 +275,8 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.reset_stream(code);
 	}
 
-	/// Finish the stream and wait for the peer to acknowledge everything written.
-	///
-	/// [`Self::finish`] alone is not enough to deliver a final message. A stream that has sent
-	/// its FIN is still retransmitting unacknowledged data, and a RESET_STREAM from that state
-	/// discards it, so the [`Drop`] fallback below can throw away bytes the peer never read.
-	/// Consuming the writer is what removes that fallback, and waiting for the acknowledgement
-	/// is what makes the bytes safe.
-	///
-	/// A message still partly buffered resets the stream with `Error::Stream(StreamError::Cancel)` instead: a FIN
-	/// would hand the peer a truncated message, and flushing the rest could wait forever on
-	/// credit the peer withholds.
+	/// Finish the stream and wait for the peer to acknowledge everything written, as
+	/// [`Self::closing`] does for a caller that polls.
 	#[cfg(test)]
 	pub async fn close(self) -> Result<(), Error>
 	where
@@ -322,55 +286,83 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		kio::wait(|waiter| closing.poll(waiter)).await
 	}
 
-	/// Finish the stream, returning the wait for the peer's acknowledgement: [`Self::close`]
-	/// for a caller that polls.
-	pub fn closing(mut self) -> Result<Closing<S, V>, Error>
+	/// Queue the FIN, handing the stream to a [`Closing`] that waits for the peer's
+	/// acknowledgement.
+	///
+	/// A stream that has sent its FIN is still retransmitting unacknowledged data, and a
+	/// RESET_STREAM from that state discards it. Consuming the writer is what removes its [`Drop`]
+	/// reset, so dropping the [`Closing`] at once still delivers everything.
+	///
+	/// A message still partly buffered resets the stream with `Error::Stream(StreamError::Cancel)` instead: a FIN
+	/// would hand the peer a truncated message, and flushing the rest could wait forever on
+	/// credit the peer withholds. Use [`Self::flushing`] to wait for it.
+	pub fn closing(self) -> Result<Closing<S, V>, Error>
+	where
+		V: Clone,
+	{
+		self.close_with(|_| ()).map_err(|(err, ())| err)
+	}
+
+	/// Write what is buffered, then queue the FIN with its last byte.
+	pub(crate) fn flushing(self) -> Flushing<S, V> {
+		Flushing { writer: Some(self) }
+	}
+
+	/// [`Self::closing`], reading what `inspect` asks of a stream that failed before letting it go.
+	fn close_with<T>(mut self, inspect: impl FnOnce(&S) -> T) -> Result<Closing<S, V>, (Error, T)>
 	where
 		V: Clone,
 	{
 		if !self.is_flushed() {
-			self.abort(&Error::Stream(StreamError::Cancel));
-			return Err(Error::Stream(StreamError::Cancel));
+			let err = Error::Stream(StreamError::Cancel);
+			let code = self.version.encode_stream_code(&StreamError::Cancel);
+			let mut stream = self.take_stream().expect("only a live stream buffers");
+			stream.reset(code);
+			return Err((err, inspect(&stream)));
 		}
 		self.settle();
-		let version = self.version.clone();
-		let mut stream = self.stream.take();
-		if let Some(stream) = &mut stream {
-			stream
-				.finish()
-				.map_err(|err| version.transport_error_with(err, |err| self.log.report(err)))?;
+		if let Some(stream) = &mut self.stream
+			&& let Err(err) = stream.finish()
+		{
+			let err = self.version.transport_error_with(err, |err| self.log.report(err));
+			return Err(self.fail(err, inspect));
 		}
-		Ok(Closing {
-			log: std::mem::take(&mut self.log),
-			stream,
-			version,
-			written: self.written,
-			billing: self.billing.take(),
-		})
+		Ok(self.finished())
 	}
 
-	/// Resolves once the stream is closed, or the [Self::finish] is acknowledged by the peer.
+	/// Let go of a stream that failed with `err`, billing what it delivered. Its own drop ends it.
+	fn fail<T>(mut self, err: Error, inspect: impl FnOnce(&S) -> T) -> (Error, T) {
+		let stream = self.take_stream().expect("only a live stream fails");
+		(err, inspect(&stream))
+	}
+
+	/// Hand over a stream that took its FIN.
+	fn finished(mut self) -> Closing<S, V>
+	where
+		V: Clone,
+	{
+		Closing {
+			log: std::mem::take(&mut self.log),
+			version: self.version.clone(),
+			written: self.written,
+			state: match self.stream.take() {
+				Some(stream) => ClosingState::Open {
+					stream,
+					billing: self.billing.take(),
+				},
+				// [Stopped](Self::stop) already.
+				None => ClosingState::Done,
+			},
+		}
+	}
+
+	/// Resolves once the peer stops the unfinished stream, or it dies.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		self.poll_settle(waiter);
 		let closed = ready!(self.stream.as_mut().unwrap().poll_closed(waiter));
 		self.settle();
 		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
-	}
-
-	/// Poll-friendly [`Self::close`] for a finished writer: once the peer acknowledges
-	/// (or the stream dies), the stream is released so the [`Drop`] fallback cannot
-	/// reset an acknowledged stream with a spurious Cancel.
-	pub fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let res = ready!(self.poll_closed(waiter));
-		self.release();
-		Poll::Ready(res)
-	}
-
-	/// Let go of a stream [`Self::poll_closed`] found closed, so the [`Drop`] fallback cannot
-	/// reset it.
-	pub(crate) fn release(&mut self) {
-		self.take_stream();
 	}
 
 	/// Set the priority within the stream's send group, or session-wide when ungrouped.
@@ -419,14 +411,48 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 		self.stream.as_ref().is_some_and(|stream| stream.held())
 	}
 
-	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
-	pub(crate) fn held_acked(&self) -> bool {
-		self.stream.as_ref().is_some_and(|stream| stream.held_acked())
+	/// Why the unfinished stream ended, if it did, and what a reset now leaves the peer.
+	pub(crate) fn ending(&mut self) -> (Option<Error>, StreamFate)
+	where
+		V: StreamCodes,
+	{
+		let failed = match self.poll_closed(&kio::Waiter::noop()) {
+			Poll::Ready(closed) => closed.err(),
+			Poll::Pending => None,
+		};
+		(failed, self.stream.as_ref().map(StreamFate::of).unwrap_or_default())
 	}
 
-	/// Whether the session reset the stream to make room for a higher-ranked one.
-	pub(crate) fn preempted(&self) -> bool {
-		self.stream.as_ref().is_some_and(|stream| stream.preempted())
+	/// [`Self::closing`], saying on failure what the peer has of the stream. A preemption that beat
+	/// the FIN shows there, since both take the stream's lock.
+	pub(crate) fn closing_tracked(self) -> Result<Closing<crate::transport::boxed::SendStream, V>, (Error, StreamFate)>
+	where
+		V: StreamCodes + Clone,
+	{
+		self.close_with(StreamFate::of)
+	}
+}
+
+/// What the peer still learns from a stream that ended early.
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamFate {
+	/// [`Writer::hold`] marked the bytes every reset still delivers.
+	pub held: bool,
+	/// The peer acknowledged every byte held, false when nothing is.
+	pub held_acked: bool,
+	/// The session reset the stream to make room for a higher-ranked one.
+	pub preempted: bool,
+}
+
+#[cfg(feature = "async")]
+impl StreamFate {
+	fn of(stream: &crate::transport::boxed::SendStream) -> Self {
+		Self {
+			held: stream.held(),
+			held_acked: stream.held_acked(),
+			preempted: stream.preempted(),
+		}
 	}
 }
 
@@ -611,39 +637,227 @@ impl<O: 'static> Billing<O> {
 	}
 }
 
-/// A [`Writer`] whose stream has sent its FIN, waiting for the peer to acknowledge it.
+/// A [`Writer`] sending its last buffered bytes, with the FIN on the last of them.
 ///
-/// Dropping it never resets the stream, so what was written still arrives.
+/// Dropping it before then resets the stream, as dropping the writer does.
+pub(crate) struct Flushing<S: crate::transport::poll::SendStream, V> {
+	/// Taken once the FIN is queued, or the stream failed.
+	writer: Option<Writer<S, V>>,
+}
+
+impl<S: crate::transport::poll::SendStream, V: StreamCodes + Clone> Flushing<S, V> {
+	/// Resolves with the finished stream once it took every byte.
+	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<Closing<S, V>, Error>> {
+		self.poll_with(waiter, |_| ()).map(|res| res.map_err(|(err, ())| err))
+	}
+
+	fn poll_with<T>(
+		&mut self,
+		waiter: &kio::Waiter,
+		inspect: impl FnOnce(&S) -> T,
+	) -> Poll<Result<Closing<S, V>, (Error, T)>> {
+		let writer = self.writer.as_mut().expect("polled after it resolved");
+		// Nothing is left for the FIN to ride on.
+		let empty = writer.is_flushed();
+		let flushed = match empty {
+			true => Ok(()),
+			false => ready!(writer.poll_buffer(waiter, true)),
+		};
+		let writer = self.writer.take().expect("polled above");
+		Poll::Ready(match flushed {
+			Ok(()) if empty => writer.close_with(inspect),
+			Ok(()) => Ok(writer.finished()),
+			Err(err) => Err(writer.fail(err, inspect)),
+		})
+	}
+
+	/// See [`Writer::set_priority`].
+	#[cfg(feature = "_kixel")]
+	pub fn set_priority(&mut self, priority: i64) {
+		if let Some(writer) = &mut self.writer {
+			writer.set_priority(priority);
+		}
+	}
+
+	/// See [`Writer::abort`].
+	#[cfg(feature = "_kixel")]
+	pub fn abort(self, err: &Error) {
+		if let Some(writer) = self.writer {
+			writer.abort(err);
+		}
+	}
+}
+
+#[cfg(all(feature = "async", feature = "_kixel"))]
+impl<V: StreamCodes + Clone> Flushing<crate::transport::boxed::SendStream, V> {
+	/// [`Self::poll`], saying on failure what the peer has of the stream.
+	pub fn poll_tracked(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Closing<crate::transport::boxed::SendStream, V>, (Error, StreamFate)>> {
+		self.poll_with(waiter, StreamFate::of)
+	}
+
+	/// See [`Writer::ending`].
+	pub fn ending(&mut self) -> (Option<Error>, StreamFate) {
+		self.writer.as_mut().map(Writer::ending).unwrap_or_default()
+	}
+}
+
+/// A stream that took its FIN, waiting for the peer to acknowledge it.
+///
+/// Dropping it never resets the stream, so what was written still arrives. Wrap it in
+/// [`CancelUnacked`] where a dropped task should give up on that.
 pub struct Closing<S: crate::transport::poll::SendStream, V> {
 	log: crate::transport::boxed::ControlLog,
-	stream: Option<S>,
 	version: V,
 	written: u64,
-	billing: Option<Box<Billing<S::Offset>>>,
+	state: ClosingState<S>,
+}
+
+enum ClosingState<S: crate::transport::poll::SendStream> {
+	Open {
+		stream: S,
+		billing: Option<Box<Billing<S::Offset>>>,
+	},
+	/// Acknowledged, failed or reset: the stream is released and billed.
+	Done,
 }
 
 impl<S: crate::transport::poll::SendStream, V: StreamCodes> Closing<S, V> {
-	/// Resolves once the peer acknowledges everything written, or the stream dies.
+	/// Resolves once the peer acknowledges everything written, or the stream dies, releasing it
+	/// either way.
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let Some(stream) = &self.stream else {
+		self.poll_with(waiter, |_| ()).map(|res| res.map_err(|(err, ())| err))
+	}
+
+	fn poll_with<T>(&mut self, waiter: &kio::Waiter, inspect: impl FnOnce(&S) -> T) -> Poll<Result<(), (Error, T)>> {
+		let ClosingState::Open { stream, billing } = &mut self.state else {
 			return Poll::Ready(Ok(()));
 		};
-		if let Some(billing) = &mut self.billing {
+		if let Some(billing) = billing {
 			billing.poll(stream, self.written, waiter);
 		}
 		let closed = ready!(stream.poll_closed(waiter));
-		if let Some(billing) = self.billing.take() {
-			billing.finish(stream, self.written);
+		let stream = self.release().expect("polled above");
+		Poll::Ready(closed.map_err(|err| {
+			let err = self.version.transport_error_with(err, |err| self.log.report(err));
+			(err, inspect(&stream))
+		}))
+	}
+
+	/// Reset the stream with the given error, dropping what the peer has yet to acknowledge.
+	pub(crate) fn abort(mut self, err: &Error) {
+		let code = self.version.encode_stream_code(&StreamError::from(err));
+		if let Some(mut stream) = self.release() {
+			stream.reset(code);
 		}
-		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
+	}
+}
+
+impl<S: crate::transport::poll::SendStream, V> Closing<S, V> {
+	/// Whether the peer acknowledged every byte, independent of the FIN, so only an empty FIN is
+	/// left for a reset to lose.
+	pub(crate) fn acknowledged(&self) -> bool {
+		let ClosingState::Open { stream, .. } = &self.state else {
+			return true;
+		};
+		let offset = stream.offset();
+		matches!(stream.poll_acked(&kio::Waiter::noop(), &offset), Poll::Ready(Ok(())))
+	}
+
+	/// See [`Writer::set_priority`]: the transport still schedules its retransmissions.
+	pub(crate) fn set_priority(&mut self, priority: i64) {
+		if let ClosingState::Open { stream, .. } = &mut self.state {
+			stream.set_priority(priority);
+		}
+	}
+
+	/// See [`Writer::set_group`].
+	pub(crate) fn set_group(&mut self, group: &S::Group) {
+		if let ClosingState::Open { stream, .. } = &mut self.state {
+			stream.set_group(group);
+		}
+	}
+
+	/// Let go of the stream, billing what it delivered.
+	fn release(&mut self) -> Option<S> {
+		let ClosingState::Open { stream, billing } = std::mem::replace(&mut self.state, ClosingState::Done) else {
+			return None;
+		};
+		if let Some(billing) = billing {
+			billing.finish(&stream, self.written);
+		}
+		Some(stream)
+	}
+}
+
+#[cfg(feature = "async")]
+impl<V: StreamCodes> Closing<crate::transport::boxed::SendStream, V> {
+	/// [`Self::poll`], saying on failure what the peer has of the stream.
+	pub(crate) fn poll_tracked(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), (Error, StreamFate)>> {
+		self.poll_with(waiter, StreamFate::of)
+	}
+
+	/// What a reset of the stream now leaves the peer.
+	pub(crate) fn fate(&self) -> StreamFate {
+		match &self.state {
+			ClosingState::Open { stream, .. } => StreamFate::of(stream),
+			ClosingState::Done => StreamFate::default(),
+		}
 	}
 }
 
 impl<S: crate::transport::poll::SendStream, V> Drop for Closing<S, V> {
 	fn drop(&mut self) {
-		if let (Some(billing), Some(stream)) = (self.billing.take(), &self.stream) {
-			billing.finish(stream, self.written);
+		self.release();
+	}
+}
+
+/// A [`Closing`] whose drop resets the stream while the peer lacks some of its bytes: a media
+/// stream nobody wants any more must not hold the connection. Once it has them all, only the FIN
+/// is left, and resetting that could turn a clean end into a loss.
+pub(crate) struct CancelUnacked<S: crate::transport::poll::SendStream, V: StreamCodes> {
+	/// Taken by [`Self::abort`].
+	closing: Option<Closing<S, V>>,
+}
+
+impl<S: crate::transport::poll::SendStream, V: StreamCodes> CancelUnacked<S, V> {
+	pub fn new(closing: Closing<S, V>) -> Self {
+		Self { closing: Some(closing) }
+	}
+
+	/// Reset the stream with the given error if the peer lacks some of its bytes.
+	pub fn abort(mut self, err: &Error) {
+		self.cancel(err);
+	}
+
+	fn cancel(&mut self, err: &Error) {
+		if let Some(closing) = self.closing.take()
+			&& !closing.acknowledged()
+		{
+			closing.abort(err);
 		}
+	}
+}
+
+impl<S: crate::transport::poll::SendStream, V: StreamCodes> std::ops::Deref for CancelUnacked<S, V> {
+	type Target = Closing<S, V>;
+
+	fn deref(&self) -> &Self::Target {
+		self.closing.as_ref().expect("held until aborted")
+	}
+}
+
+impl<S: crate::transport::poll::SendStream, V: StreamCodes> std::ops::DerefMut for CancelUnacked<S, V> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		self.closing.as_mut().expect("held until aborted")
+	}
+}
+
+impl<S: crate::transport::poll::SendStream, V: StreamCodes> Drop for CancelUnacked<S, V> {
+	fn drop(&mut self) {
+		self.cancel(&Error::Stream(StreamError::Cancel));
 	}
 }
 
@@ -674,14 +888,6 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 }
 
 impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
-	/// Whether all bytes of the finished stream are acknowledged, independent of its FIN.
-	pub(crate) fn acknowledged(&self) -> bool {
-		debug_assert!(self.buffer.is_empty());
-		let stream = self.stream.as_ref().unwrap();
-		let offset = stream.offset();
-		matches!(stream.poll_acked(&kio::Waiter::noop(), &offset), Poll::Ready(Ok(())))
-	}
-
 	/// Let go of the stream, billing what it delivered.
 	fn take_stream(&mut self) -> Option<S> {
 		let stream = self.stream.take()?;

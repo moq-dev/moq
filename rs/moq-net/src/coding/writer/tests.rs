@@ -110,6 +110,13 @@ struct AckingState {
 	reset: bool,
 	waits: usize,
 	offsets: usize,
+	/// The bytes a peer lets the stream take, if it limits them.
+	window: Option<u64>,
+	fins: usize,
+	resets: Vec<u32>,
+	/// The peer acknowledged the FIN.
+	closed: bool,
+	refuse_fin: bool,
 }
 
 impl Acking {
@@ -191,8 +198,14 @@ impl crate::transport::poll::SendStream for Acking {
 	}
 
 	fn poll_write(&mut self, _: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		self.0.lock().unwrap().written += buf.len() as u64;
-		Poll::Ready(Ok(buf.len()))
+		let mut state = self.0.lock().unwrap();
+		let room = state.window.map_or(u64::MAX, |window| window - state.written);
+		if room == 0 {
+			return Poll::Pending;
+		}
+		let taken = buf.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+		state.written += taken as u64;
+		Poll::Ready(Ok(taken))
 	}
 
 	fn set_priority(&mut self, _: i64) {}
@@ -202,11 +215,18 @@ impl crate::transport::poll::SendStream for Acking {
 	}
 
 	fn finish(&mut self) -> Result<(), Self::Error> {
+		let mut state = self.0.lock().unwrap();
+		if state.refuse_fin {
+			return Err(Stopped(0));
+		}
+		state.fins += 1;
 		Ok(())
 	}
 
-	fn reset(&mut self, _: u32) {
-		self.0.lock().unwrap().reset = true;
+	fn reset(&mut self, code: u32) {
+		let mut state = self.0.lock().unwrap();
+		state.reset = true;
+		state.resets.push(code);
 	}
 
 	fn reset_at(&mut self, _: &u64, _: u32) {
@@ -214,8 +234,11 @@ impl crate::transport::poll::SendStream for Acking {
 	}
 
 	fn poll_closed(&self, _: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
-		if self.0.lock().unwrap().reset {
+		let state = self.0.lock().unwrap();
+		if state.reset {
 			Poll::Ready(Err(Stopped(0)))
+		} else if state.closed {
+			Poll::Ready(Ok(()))
 		} else {
 			Poll::Pending
 		}
@@ -944,11 +967,11 @@ fn viewer_lag_stop_after_fin_settles_partial_payload() {
 	writer.frame(10, Some(crate::Timestamp::ZERO));
 	writer.buffer_raw(&[0; 10]);
 	assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
-	writer.finish().unwrap();
+	let mut closing = writer.closing().unwrap();
 	stream.send(11);
 	stream.ack(5);
 	stream.preempt(11);
-	assert!(matches!(writer.poll_close(&kio::Waiter::noop()), Poll::Ready(Err(_))));
+	assert!(matches!(closing.poll(&kio::Waiter::noop()), Poll::Ready(Err(_))));
 	assert_eq!(billed(&registry), (4, 0));
 }
 
@@ -986,4 +1009,238 @@ fn viewer_lag_reset_preserves_late_acknowledgments() {
 		(traffic.dropped.frames, traffic.dropped.bytes, traffic.dropped.groups),
 		(1, 6, 1)
 	);
+}
+
+impl Acking {
+	fn set(&self, edit: impl FnOnce(&mut AckingState)) {
+		edit(&mut self.0.lock().unwrap());
+	}
+
+	fn fins(&self) -> usize {
+		self.0.lock().unwrap().fins
+	}
+
+	fn resets(&self) -> Vec<u32> {
+		self.0.lock().unwrap().resets.clone()
+	}
+
+	/// Whether every writer let go of the stream.
+	fn released(&self) -> bool {
+		std::sync::Arc::strong_count(&self.0) == 1
+	}
+}
+
+/// A stream that took a one-byte header and a frame of ten, all sent.
+fn sent() -> (Acking, Writer<Acking, crate::lite::Version>, crate::stats::Registry) {
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	writer.frame(10, Some(crate::Timestamp::ZERO));
+	writer.buffer_raw(&[0; 10]);
+	assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
+	stream.send(11);
+	(stream, writer, registry)
+}
+
+/// However a finished stream ends, it is let go of at once and billed once, and nothing done
+/// to its handle afterwards resets it.
+#[test]
+fn a_closing_releases_and_bills_its_stream_once() {
+	let waiter = kio::Waiter::noop();
+	for (acked, aborted) in [(true, true), (true, false), (false, true), (false, false)] {
+		let (stream, writer, registry) = sent();
+		let mut closing = writer.closing().unwrap();
+		assert_eq!(stream.fins(), 1);
+		assert!(closing.poll(&waiter).is_pending());
+		assert!(!closing.acknowledged());
+		assert!(!stream.released(), "held while the peer lacks some of it");
+
+		let delivered = match acked {
+			true => {
+				stream.ack(11);
+				stream.set(|state| state.closed = true);
+				assert!(matches!(closing.poll(&waiter), Poll::Ready(Ok(()))));
+				(10, 1)
+			}
+			false => {
+				stream.ack(5);
+				stream.preempt(11);
+				assert!(matches!(closing.poll(&waiter), Poll::Ready(Err(_))));
+				(4, 0)
+			}
+		};
+		assert!(stream.released(), "acked: {acked}");
+		assert_eq!(billed(&registry), delivered);
+
+		assert!(closing.acknowledged(), "a released stream has nothing to cancel");
+		closing.set_priority(1);
+		assert!(matches!(closing.poll(&waiter), Poll::Ready(Ok(()))));
+		match aborted {
+			true => closing.abort(&Error::Stream(StreamError::Old)),
+			false => drop(closing),
+		}
+		assert!(stream.resets().is_empty(), "acked: {acked}");
+		assert_eq!(billed(&registry), delivered, "billed once");
+	}
+}
+
+/// A stream that refuses its FIN is let go of with what it delivered billed.
+#[test]
+fn a_refused_fin_bills_what_was_delivered() {
+	for flushing in [false, true] {
+		let (stream, writer, registry) = sent();
+		stream.ack(5);
+		stream.set(|state| state.refuse_fin = true);
+		let refused = match flushing {
+			true => match writer.flushing().poll(&kio::Waiter::noop()) {
+				Poll::Ready(res) => res.err(),
+				Poll::Pending => panic!("nothing is buffered"),
+			},
+			false => writer.closing().err(),
+		};
+		assert!(refused.is_some(), "flushing: {flushing}");
+		assert!(stream.released(), "flushing: {flushing}");
+		assert_eq!(billed(&registry), (4, 0), "flushing: {flushing}");
+	}
+}
+
+/// Dropping a finished stream leaves it to arrive, while an abort takes back what has yet to,
+/// with the code asked for. Either bills what was delivered by then.
+#[test]
+fn only_an_abort_resets_a_closing() {
+	for err in [None, Some(StreamError::Old), Some(StreamError::Cancel)] {
+		let (stream, writer, registry) = sent();
+		stream.ack(5);
+		let closing = writer.closing().unwrap();
+		match &err {
+			Some(err) => closing.abort(&Error::Stream(err.clone())),
+			None => drop(closing),
+		}
+		let expected: Vec<u32> = err.iter().map(|err| err.to_code()).collect();
+		assert_eq!(stream.resets(), expected);
+		assert_eq!(stream.fins(), 1);
+		assert_eq!(billed(&registry), (4, 0));
+	}
+}
+
+/// A dropped media stream is cancelled while the peer lacks some of its bytes, never for the
+/// FIN alone, and an explicit reason is the only one sent.
+#[test]
+fn cancel_unacked_spares_a_bare_fin() {
+	for acked in [10, 11] {
+		for aborted in [false, true] {
+			let (stream, writer, _registry) = sent();
+			let closing = CancelUnacked::new(writer.closing().unwrap());
+			stream.ack(acked);
+			let code = match aborted {
+				true => {
+					closing.abort(&Error::Stream(StreamError::Old));
+					StreamError::Old.to_code()
+				}
+				false => {
+					drop(closing);
+					StreamError::Cancel.to_code()
+				}
+			};
+			let expected = match acked {
+				11 => vec![],
+				_ => vec![code],
+			};
+			assert_eq!(stream.resets(), expected, "acked {acked}, aborted {aborted}");
+		}
+	}
+}
+
+/// The FIN goes out once, with the last byte the stream takes, and until then dropping the
+/// writer resets it, as nothing may follow a message cut short but a reset.
+#[test]
+fn flushing_finishes_with_the_last_byte() {
+	let waiter = kio::Waiter::noop();
+	// The bytes taken at first, of eight.
+	for taken in [0, 3, 8] {
+		for cancelled in [false, true] {
+			let stream = Acking::default();
+			stream.set(|state| state.window = Some(taken));
+			let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
+			writer.buffer_raw(&[0; 8]);
+			let mut flushing = writer.flushing();
+			let closing = match flushing.poll(&waiter) {
+				Poll::Ready(closing) => {
+					assert_eq!(taken, 8);
+					closing.unwrap()
+				}
+				Poll::Pending => {
+					assert!(taken < 8);
+					assert_eq!(stream.fins(), 0, "taken {taken}");
+					if cancelled {
+						drop(flushing);
+						assert_eq!(stream.resets(), [StreamError::Cancel.to_code()], "taken {taken}");
+						assert_eq!(stream.fins(), 0);
+						continue;
+					}
+					stream.set(|state| state.window = None);
+					let Poll::Ready(closing) = flushing.poll(&waiter) else {
+						panic!("the window opened");
+					};
+					closing.unwrap()
+				}
+			};
+			assert_eq!(stream.fins(), 1, "taken {taken}");
+			assert_eq!(stream.0.lock().unwrap().written, 8);
+			drop(flushing);
+			drop(closing);
+			assert!(stream.resets().is_empty(), "taken {taken}");
+			assert!(stream.released());
+		}
+	}
+
+	// With nothing buffered, the FIN goes alone.
+	let stream = Acking::default();
+	let mut flushing = Writer::new(stream.clone(), crate::lite::Version::Lite05).flushing();
+	assert!(matches!(flushing.poll(&waiter), Poll::Ready(Ok(_))));
+	assert_eq!((stream.fins(), stream.resets()), (1, vec![]));
+
+	// An abort says why.
+	let stream = Acking::default();
+	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
+	writer.buffer_raw(&[0; 8]);
+	writer.flushing().abort(&Error::Stream(StreamError::Old));
+	assert_eq!((stream.fins(), stream.resets()), (0, vec![StreamError::Old.to_code()]));
+}
+
+/// Over a link with latency, a dropped [`Closing`] delivers its bytes in flight and the FIN,
+/// while an aborted one resets.
+#[kio::test]
+async fn a_dropped_closing_delivers_what_is_in_flight() {
+	use crate::transport::poll::{RecvStream as _, Session as _};
+	for aborted in [false, true] {
+		let mut config = crate::transport::memory::Config::default();
+		config.latency = std::time::Duration::from_millis(1);
+		let (local, peer) = crate::transport::memory::pair(config);
+		let stream = kio::wait(|w| local.poll_open_uni(w, Default::default())).await.unwrap();
+		let mut writer = Writer::new(stream, crate::lite::Version::Lite07);
+		writer.buffer_raw(b"payload");
+		let closing = kio::wait(|w| writer.poll_flush(w))
+			.await
+			.and_then(|()| writer.closing())
+			.unwrap();
+		assert!(!closing.acknowledged(), "still in flight");
+		match aborted {
+			true => closing.abort(&Error::Stream(StreamError::Old)),
+			false => drop(closing),
+		}
+
+		let mut recv = kio::wait(|w| peer.poll_accept_uni(w)).await.unwrap();
+		let mut read = Vec::new();
+		let end = loop {
+			match kio::wait(|w| recv.poll_read_chunk(w, 16)).await {
+				Ok(Some(chunk)) => read.extend_from_slice(&chunk),
+				Ok(None) => break None,
+				Err(err) => break crate::transport::Error::stream_error(&err),
+			}
+		};
+		match aborted {
+			true => assert_eq!(end, Some(StreamError::Old.to_code())),
+			false => assert_eq!((read.as_slice(), end), (&b"payload"[..], None)),
+		}
+	}
 }

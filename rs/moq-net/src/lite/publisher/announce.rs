@@ -277,25 +277,37 @@ impl AnnounceServe {
 		let (origin, announced, run): (origin::Consumer, origin::Feed, AnnounceRun) = self.start(prefix, exclude_hop);
 
 		// Streaming announce updates.
-		wait!(Run => {
+		let end = wait!(Run => {
 			let stream = self.stream.as_mut().expect("stream present");
 			let withdrawing = self.shared.withdrawal.poll(waiter).is_ready();
 			if withdrawing {
 				run.withdraw(stream, origin, announced)?;
 			}
-			let res = ready!(run.poll(stream, origin, announced, waiter, || protocol_violation(&self.shared.session,"unexpected bytes after ANNOUNCE_REQUEST")));
-			if let Err(err) = res {
-				Self::abort(&mut self.stream, origin.root(), err);
-			}
-			Poll::Ready(())
+			run.poll(stream, origin, announced, waiter, || protocol_violation(&self.shared.session,"unexpected bytes after ANNOUNCE_REQUEST"))
 		});
+		let root: crate::Path = origin.root().clone();
+		let Stream { writer, reader } = self.stream.take().expect("stream present");
+		// Held until the peer has the FIN, as the request it belongs to.
+		let reader: Reader<crate::transport::boxed::RecvStream, Version> = reader;
+		let mut closing: Result<Closing<crate::transport::boxed::SendStream, Version>, Error> = match end {
+			Ok(AnnounceEnd::Finished) => writer.closing(),
+			// The requester left, which cancels what is still going out.
+			Ok(AnnounceEnd::Left) => return Poll::Ready(Ok(())),
+			Err(err) => {
+				writer.abort(&err);
+				Err(err)
+			}
+		};
+		let closed = wait!(Close => match closing {
+			Ok(closing) => closing.poll(waiter),
+			Err(err) => Poll::Ready(Err(err.clone())),
+		});
+		drop(reader);
+		// Quiet, as the session may only be closing.
+		if let Err(err) = closed {
+			tracing::debug!(%err, prefix = %root, "announce stream ended");
+		}
 		Poll::Ready(Ok(()))
-	}
-
-	/// End the stream on an error, quietly when the session is only closing.
-	fn abort(stream: &mut Option<Stream<Transport, Version>>, prefix: &crate::Path, err: Error) {
-		tracing::debug!(%err, %prefix, "announce stream ended");
-		stream.take().expect("stream present").writer.abort(&err);
 	}
 
 	pub(super) fn start(&self, prefix: crate::Path, exclude_hop: Hop) -> (origin::Consumer, origin::Feed, AnnounceRun) {
@@ -380,9 +392,16 @@ pub(super) enum AnnouncePhase {
 	/// The version-specific initial burst has not been sent yet.
 	Init,
 	Running,
+	/// Every route is retracted, and the stream finishes once that is out.
 	Withdrawing,
-	/// The origin ended: FIN sent, waiting for the acknowledgement.
-	Closing,
+}
+
+/// How an [`AnnounceRun`] ends.
+pub(super) enum AnnounceEnd {
+	/// The requester closed its side.
+	Left,
+	/// Nothing is left to announce and all of it is flushed, so the FIN follows.
+	Finished,
 }
 
 impl AnnounceRun {
@@ -654,7 +673,7 @@ impl AnnounceRun {
 		announced: &mut origin::Feed,
 	) -> Result<(), Error> {
 		match self.phase {
-			AnnouncePhase::Withdrawing | AnnouncePhase::Closing => return Ok(()),
+			AnnouncePhase::Withdrawing => return Ok(()),
 			AnnouncePhase::Init => self.init(stream, origin, announced)?,
 			AnnouncePhase::Running => {}
 		}
@@ -677,7 +696,7 @@ impl AnnounceRun {
 		announced: &mut origin::Feed,
 		waiter: &kio::Waiter,
 		violation: impl FnOnce() -> Error,
-	) -> Poll<Result<(), Error>> {
+	) -> Poll<Result<AnnounceEnd, Error>> {
 		if matches!(self.phase, AnnouncePhase::Init) {
 			// Start from the grant the setup token earns, so the initial set never
 			// advertises something it would withdraw, or abort over, a moment later.
@@ -696,12 +715,7 @@ impl AnnounceRun {
 			ready!(stream.writer.poll_flush(waiter))?;
 
 			if matches!(self.phase, AnnouncePhase::Withdrawing) {
-				stream.writer.finish()?;
-				self.phase = AnnouncePhase::Closing;
-			}
-
-			if matches!(self.phase, AnnouncePhase::Closing) {
-				return stream.writer.poll_closed(waiter);
+				return Poll::Ready(Ok(AnnounceEnd::Finished));
 			}
 
 			// A grant change applies before the next update, so a route it no longer
@@ -716,7 +730,7 @@ impl AnnounceRun {
 
 			if let Poll::Ready(res) = stream.reader.poll_recv::<NoUpdate>(waiter) {
 				return Poll::Ready(match res {
-					Received::Ended => Ok(()),
+					Received::Ended => Ok(AnnounceEnd::Left),
 					Received::Reset(err, _) => Err(err),
 					Received::Malformed(_) | Received::Truncated(_) => Err(violation()),
 					Received::Message(never) => match never {},
@@ -753,11 +767,8 @@ impl AnnounceRun {
 						stream.writer.buffer(&lite::AnnounceBroadcast::Synced { prefix: 0 })?;
 						continue;
 					}
-					// The buffer is empty (flushed at the loop top), so FIN now and
-					// wait for the acknowledgement.
-					stream.writer.finish()?;
-					self.phase = AnnouncePhase::Closing;
-					continue;
+					// The buffer is empty (flushed at the loop top), so the FIN goes now.
+					return Poll::Ready(Ok(AnnounceEnd::Finished));
 				}
 			};
 

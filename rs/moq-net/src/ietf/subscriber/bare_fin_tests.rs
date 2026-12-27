@@ -117,7 +117,7 @@ async fn request_fins(session: Transport, mut peer: Transport) {
 				.await
 				.unwrap();
 		}
-		stream.writer.finish().unwrap();
+		let _closing = stream.writer.closing().unwrap();
 		kio::wait(|w| stream.reader.poll_closed(w)).await.unwrap();
 		serving.abort();
 	}

@@ -832,8 +832,6 @@ pub(super) struct Recovery {
 	/// Whether its range is final. Before lite-07 the subscription proves only the keys below
 	/// its start, so it asks open, then caps once at the first group that arrives.
 	capped: bool,
-	/// Lite-07: sent immediate FIN after SUBSCRIBE (one-shot, 1 RTT total).
-	one_shot: bool,
 	/// A finite Joined range can omit groups still fresh for another reader.
 	max_delay: Option<Duration>,
 	/// Retry each missing prefix once, unless wider demand arrives while it is in flight.
@@ -859,8 +857,6 @@ enum RecoveryState {
 	/// Open, recording its SUBSCRIBE_START and SUBSCRIBE_END as a subscription does.
 	Active {
 		sub: Box<SubStream>,
-		/// Whether our FIN went out.
-		finished: bool,
 		/// Once the publisher FINs unprompted, as a finished track's does before lite-07, the
 		/// tail it leaves: group streams it opened may still be landing.
 		draining: Option<Box<Settle>>,
@@ -960,7 +956,6 @@ impl Recovery {
 			id: establish.id,
 			groups,
 			capped,
-			one_shot,
 			max_delay: track::max_of(budget),
 			retry: false,
 			stall: None,
@@ -1040,17 +1035,8 @@ impl Recovery {
 			RecoveryState::Establish(est) => est.abort(&Error::Stream(StreamError::Cancel)),
 			RecoveryState::Active {
 				mut sub,
-				finished,
-				draining,
-			} => {
-				// Keep a FIN already sent; dropping an unfinished writer resets it instead.
-				if finished {
-					sub.stream.writer.release();
-				}
-				if draining.is_none() {
-					sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
-				}
-			}
+				draining: None,
+			} => sub.stream.reader.abort(&Error::Stream(StreamError::Cancel)),
 			_ => {}
 		}
 	}
@@ -1064,7 +1050,6 @@ impl Recovery {
 					Ok(active) => {
 						self.state = RecoveryState::Active {
 							sub: Box::new(active),
-							finished: self.one_shot,
 							draining: None,
 						}
 					}
@@ -1073,12 +1058,8 @@ impl Recovery {
 						self.end(StreamError::from(&err));
 					}
 				},
-				RecoveryState::Active {
-					sub: active,
-					finished,
-					draining,
-				} => {
-					if let Poll::Ready(Err(err)) = active.stream.writer.poll_flush(waiter) {
+				RecoveryState::Active { sub: active, draining } => {
+					if let Poll::Ready(Err(err)) = active.stream.poll_flush(waiter) {
 						tracing::debug!(%err, "recovery subscribe write failed");
 					}
 					// The publisher is done, so only its streams still landing are waited for,
@@ -1116,7 +1097,7 @@ impl Recovery {
 					// FIN once every group is accounted for and read, as a subscriber does once
 					// its tail settles, and the publisher FINs in reply; after any update, whose
 					// flush wakes this again.
-					if !*finished && active.stream.writer.is_flushed() {
+					if active.stream.is_ready() {
 						let groups = self.groups.clone();
 						// Before lite-07 a relay's start may be its source's, raised to the floor, which
 						// names no group: only a group that arrives proves one, so the range waits
@@ -1152,8 +1133,7 @@ impl Recovery {
 								continue;
 							}
 							Some(None) => {
-								let _ = active.stream.writer.finish();
-								*finished = true;
+								let _ = active.stream.finish();
 							}
 							None => {}
 						}
@@ -1207,7 +1187,7 @@ impl Recovery {
 								self.serving.report_largest(largest.position, largest.ended);
 							}
 							// Starting past the run answers all of it, so nothing more is asked.
-							if !self.capped && from >= groups.end && !*finished {
+							if !self.capped && from >= groups.end && active.stream.writer.is_some() {
 								self.capped = true;
 								cap(&self.groups, active)?;
 							}
@@ -1258,7 +1238,7 @@ impl Recovery {
 						// not order the bidi FIN behind uni Group Streams, so wait for any stream
 						// still arriving/reading before removing the subscription entry. Lite-07
 						// names every start without a grace timer.
-						Recv::Ended if *finished => {
+						Recv::Ended if active.stream.writer.is_none() => {
 							// START rules out delivery, but only FIN rules out a more specific
 							// verdict. Include refusals already handed to fills in earlier polls.
 							if version.has_skip()

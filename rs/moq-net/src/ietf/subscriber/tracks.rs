@@ -1023,7 +1023,7 @@ impl SubscribeTracks {
 					// PUBLISHes it made stay ours.
 					tracing::debug!(prefix = %crate::path::Rooted(this.origin.root(), prefix), "subscribe_tracks cancelled");
 					let SubscribeTracksState::Listing {
-						stream: Stream { mut writer, mut reader },
+						stream: Stream { writer, mut reader },
 						messages,
 						budget,
 						..
@@ -1039,7 +1039,7 @@ impl SubscribeTracks {
 					}
 					match request_stream::fin_cancels(this.version) {
 						true => {
-							let _ = writer.finish_and_release();
+							let _ = writer.closing();
 						}
 						false => writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 					}
@@ -1526,7 +1526,7 @@ impl Watch {
 		// A pause still held back would go out truncated behind a FIN.
 		match upstream.stream.writer.is_flushed() {
 			true => {
-				let _ = upstream.stream.writer.finish_and_release();
+				let _ = upstream.stream.writer.closing();
 			}
 			false => upstream.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}

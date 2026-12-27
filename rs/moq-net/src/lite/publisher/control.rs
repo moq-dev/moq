@@ -368,7 +368,9 @@ impl Publisher {
 		let mut run = AnnounceRun::new(crate::Path::default(), self_origin, version);
 		run.auth =
 			auth.map(|handle| crate::auth::Gate::new(handle, crate::Path::empty(), crate::auth::Direction::Publish));
-		kio::wait(|waiter| run.poll(stream, origin, announced, waiter, || Error::ProtocolViolation)).await
+		kio::wait(|waiter| run.poll(stream, origin, announced, waiter, || Error::ProtocolViolation))
+			.await
+			.map(drop)
 	}
 }
 
@@ -561,7 +563,7 @@ impl Control {
 /// credential. The stream lives as long as the token.
 pub(super) struct AuthServe {
 	shared: Arc<Shared>,
-	stream: Option<Stream<Transport, Version>>,
+	reply: Reply,
 	/// Shared with the app's [`crate::auth::Request`] / [`crate::auth::Issued`], or
 	/// filled in by the default acceptor.
 	serving: Option<crate::auth::Serving>,
@@ -571,8 +573,6 @@ pub(super) struct AuthServe {
 	/// This stream's share of the AUTH streams the peer may hold, or `None` past them, where
 	/// its token is refused unread.
 	slot: Option<crate::session::Slot>,
-	/// Our side is finished: FIN sent, waiting for the acknowledgement.
-	finished: bool,
 	unsupported: bool,
 }
 
@@ -603,10 +603,9 @@ impl AuthServe {
 		Ok(Self {
 			slot,
 			shared,
-			stream: Some(stream),
+			reply: Reply::Open(stream),
 			serving: None,
 			default: None,
-			finished: false,
 			unsupported: false,
 		})
 	}
@@ -618,8 +617,8 @@ impl AuthServe {
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
 				tracing::debug!(%err,"auth stream ended");
-				if let Some(mut stream) = self.stream.take() {
-					stream.abort(&err);
+				if let Some(mut reader) = self.reply.abort(&err) {
+					reader.abort(&err);
 				}
 				err
 			}
@@ -631,21 +630,15 @@ impl AuthServe {
 	}
 
 	pub(super) fn poll_serve(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let stream = self.stream.as_mut().expect("stream present");
-
 		if self.slot.is_none() {
-			ready!(stream.writer.poll_flush(waiter))?;
-			if !self.finished {
-				stream.writer.finish()?;
-				self.finished = true;
-			}
-			return stream.writer.poll_closed(waiter);
+			ready!(self.reply.poll_finish(waiter))?;
+			return self.reply.poll_acked(waiter);
 		}
 
 		let issue = match &self.serving {
 			Some(serving) => serving.issue.clone(),
 			None => {
-				let msg = match ready!(stream.reader.poll_recv::<lite::Auth>(waiter)) {
+				let msg = match ready!(self.reply.reader().poll_recv::<lite::Auth>(waiter)) {
 					Received::Message(msg) => msg,
 					Received::Reset(err, _) => return Poll::Ready(Err(err)),
 					Received::Ended | Received::Truncated(_) | Received::Malformed(_) => {
@@ -682,10 +675,10 @@ impl AuthServe {
 		};
 
 		loop {
+			let Reply::Open(stream) = &mut self.reply else {
+				return self.reply.poll_acked(waiter);
+			};
 			ready!(stream.writer.poll_flush(waiter))?;
-			if self.finished {
-				return stream.writer.poll_closed(waiter);
-			}
 
 			// The presenter withdrew the token, by FIN or by a cancelling reset, or its
 			// stream died.
@@ -702,8 +695,7 @@ impl AuthServe {
 				// That is why the token ended, whether or not our own FIN reaches a
 				// presenter that left.
 				issue.lock().peer.get_or_insert(Error::Stream(StreamError::Cancel));
-				stream.writer.finish()?;
-				self.finished = true;
+				ready!(self.reply.poll_finish(waiter))?;
 				continue;
 			}
 
@@ -731,8 +723,7 @@ impl AuthServe {
 				// The app is done with the grant, or refused the token: close our side.
 				None => {
 					drop(state);
-					stream.writer.finish()?;
-					self.finished = true;
+					ready!(self.reply.poll_finish(waiter))?;
 				}
 			}
 		}

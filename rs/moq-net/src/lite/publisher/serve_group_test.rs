@@ -1865,6 +1865,85 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 }
 
+/// Cancelling a group stream after its FIN takes back bytes the peer lacks, but never the FIN
+/// alone, which is a clean end.
+#[kio::test]
+async fn cancelling_after_the_fin_spares_what_was_acknowledged() {
+	for version in [Version::Lite06, Version::Lite07] {
+		for all_acked in [true, false] {
+			let session = SinkSession::new(Log::default()).with_unacked_fin();
+			let log = session.log.clone();
+			log.ack(0);
+			let subscription = Subscription {
+				session: crate::driver::Transport::new(session.clone()),
+				id: 0,
+				track_name: "test".into(),
+				priority: PriorityQueue::default(),
+				publisher: 0,
+				group: None,
+				steer: kio::Producer::new(Steer::default()).consume(),
+				steer_seen: Steer::default(),
+				version,
+				stamp: Stamp::new(version, Some(crate::Timescale::MILLI)),
+				outcomes: Default::default(),
+				object_records: false,
+				meta: false,
+			};
+			let track = track_producer("test");
+			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
+				.unwrap();
+			let consumer = group.consume();
+			group.finish().unwrap();
+
+			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+			let mut serve = Box::pin(subscription.serve_group(0, 0, handle, consumer));
+			assert!(futures_util::poll!(serve.as_mut()).is_pending());
+			assert_eq!(log.trail().last(), Some(&(0, Sent::Finish)));
+
+			let written = log.writes.lock().unwrap().len() as u64;
+			log.ack(written - u64::from(!all_acked));
+			drop(serve);
+			let expected = match all_acked {
+				true => vec![],
+				false => vec![StreamError::Cancel.to_code()],
+			};
+			assert_eq!(log.resets(), expected, "{version}, all_acked: {all_acked}");
+		}
+	}
+}
+
+/// Whether a stream lost after its FIN still tells a lite-07 subscriber which group it carried:
+/// a reset of this side's delivers a held header, while an eviction may have beaten it.
+#[test]
+fn a_lost_stream_accounts_for_the_header_it_delivers() {
+	let evicted = Error::Stream(StreamError::Evicted);
+	let cancelled = Error::Stream(StreamError::Cancel);
+	for held in [false, true] {
+		for held_acked in [false, true] {
+			for (preempted, failed, expected) in [
+				(true, Some(&cancelled), held),
+				(false, None, held),
+				(false, Some(&evicted), held_acked),
+				(false, Some(&cancelled), true),
+			] {
+				let fate = StreamFate {
+					held,
+					held_acked,
+					preempted,
+				};
+				assert_eq!(
+					accounts(Version::Lite07, failed, fate),
+					expected,
+					"{fate:?}, {failed:?}"
+				);
+				assert!(!accounts(Version::Lite06, failed, fate), "it accounts for no group");
+			}
+		}
+	}
+}
+
 /// The transport keeps scheduling a finished stream's retransmissions until the
 /// FIN is acknowledged, so queue and SUBSCRIBE_UPDATE reorders still reach it.
 #[kio::test]

@@ -516,6 +516,108 @@ fn final_write_leaves_the_preemption_list_only_when_drained() {
 	}
 }
 
+/// The FIN and a preemption take the stream's lock in turn, and whoever closes the stream learns
+/// which won, with what a reset left the peer.
+#[test]
+fn a_preemption_and_a_fin_settle_on_one_outcome() {
+	use crate::coding::{StreamFate, Writer};
+	let waiter = kio::Waiter::noop();
+	for preempted in [true, false] {
+		for (held, acked) in [(false, false), (true, false), (true, true)] {
+			let (a, b) = super::super::memory::pair(Default::default());
+			let session = Session::new(a);
+			let mut writer = Writer::new(open_group(&session, ungrouped(1)), crate::lite::Version::Lite07);
+			writer.buffer_raw(b"header");
+			assert!(matches!(writer.poll_flush(&waiter), Poll::Ready(Ok(()))));
+			if held {
+				writer.hold();
+			}
+			// Kept until the outcome is read: dropping it would stop the writer.
+			let _recv = acked.then(|| {
+				let Poll::Ready(Ok(mut recv)) = poll::Session::poll_accept_uni(&b, &waiter) else {
+					panic!("the peer accepts the stream");
+				};
+				assert!(matches!(
+					poll::RecvStream::poll_read_chunk(&mut recv, &waiter, 16),
+					Poll::Ready(Ok(Some(_)))
+				));
+				recv
+			});
+			writer.buffer_raw(b"frames");
+			assert!(matches!(writer.poll_flush(&waiter), Poll::Ready(Ok(()))));
+
+			// The scheduler picked the stream while it was still open.
+			let listed = session.open_streams().pop().unwrap().1;
+			let fate = StreamFate {
+				held,
+				held_acked: acked,
+				preempted,
+			};
+			if preempted {
+				assert!(listed.preempt());
+				let Err((_, lost)) = writer.closing_tracked() else {
+					panic!("the preemption came first");
+				};
+				assert_eq!(lost, fate);
+			} else {
+				let Ok(closing) = writer.closing_tracked() else {
+					panic!("the FIN came first");
+				};
+				assert!(!listed.preempt(), "a stale scheduler snapshot cannot reset the FIN");
+				assert_eq!(closing.fate(), fate);
+			}
+		}
+	}
+}
+
+/// A peer stopping a finished stream says no more than whether it had what the stream held.
+#[test]
+fn a_stopped_closing_says_whether_the_peer_has_what_it_held() {
+	use crate::coding::{StreamFate, Writer};
+	let waiter = kio::Waiter::noop();
+	for acked in [false, true] {
+		let (a, b) = super::super::memory::pair(Default::default());
+		let session = Session::new(a);
+		let mut writer = Writer::new(open_group(&session, ungrouped(1)), crate::lite::Version::Lite07);
+		writer.buffer_raw(b"header");
+		assert!(matches!(writer.poll_flush(&waiter), Poll::Ready(Ok(()))));
+		writer.hold();
+		writer.buffer_raw(b"frames");
+		assert!(matches!(writer.poll_flush(&waiter), Poll::Ready(Ok(()))));
+		let Ok(mut closing) = writer.closing_tracked() else {
+			panic!("nothing ended the stream");
+		};
+		assert!(closing.poll_tracked(&waiter).is_pending());
+
+		let Poll::Ready(Ok(mut recv)) = poll::Session::poll_accept_uni(&b, &waiter) else {
+			panic!("the peer accepts the stream");
+		};
+		if acked {
+			assert!(matches!(
+				poll::RecvStream::poll_read_chunk(&mut recv, &waiter, 6),
+				Poll::Ready(Ok(Some(_)))
+			));
+		}
+		poll::RecvStream::stop(&mut recv, crate::StreamError::Evicted.to_code());
+		let Poll::Ready(Err((err, fate))) = closing.poll_tracked(&waiter) else {
+			panic!("the peer stopped the stream");
+		};
+		assert_eq!(err.stream(), Some(&crate::StreamError::Evicted));
+		assert_eq!(
+			fate,
+			StreamFate {
+				held: true,
+				held_acked: acked,
+				preempted: false,
+			}
+		);
+		assert!(
+			matches!(closing.poll_tracked(&waiter), Poll::Ready(Ok(()))),
+			"let go of already"
+		);
+	}
+}
+
 #[test]
 fn lease_model_budget() {
 	use crate::model::pace::budget;
