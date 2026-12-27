@@ -33,6 +33,8 @@ pub struct Published {
 	/// When it was created.
 	pub at: Duration,
 	pub frames: Vec<Sample>,
+	/// When each frame became visible to the publisher.
+	pub frame_at: Vec<Duration>,
 	pub end: Option<Ended>,
 }
 
@@ -451,6 +453,7 @@ impl World {
 			Published {
 				at: self.now(),
 				frames: vec![(start, describe(&payload(start, 0, size)))],
+				frame_at: vec![self.now()],
 				end: None,
 			},
 		);
@@ -470,11 +473,13 @@ impl World {
 
 	fn write_to(&mut self, start: u64, size: usize) {
 		let above = self.above(start);
+		let written_at = self.now();
 		let published = self.truth.groups.get_mut(&start).unwrap();
 		let index = published.frames.len();
 		let time = (published.frames.last().unwrap().0 + 1).min(above - 1);
 		let payload = payload(start, index, size);
 		published.frames.push((time, describe(&payload)));
+		published.frame_at.push(written_at);
 		let group = self.open.get_mut(&start).unwrap();
 		group.write_frame(Frame::new(Self::scale(time), payload)).unwrap();
 	}
@@ -655,14 +660,18 @@ impl World {
 		let mut exchanges = Vec::new();
 		for (hop, relay) in self.warm.iter().enumerate() {
 			for pair in &relay.up {
-				exchanges.extend(wire::exchanges(&format!("warm relay {hop}"), &pair.client_transport));
+				exchanges.extend(wire::exchanges(
+					&format!("warm relay {hop}"),
+					&pair.client_transport,
+					self.epoch,
+				));
 			}
 		}
 		for (at, read) in self.reads.iter().enumerate() {
 			for (view, topology) in read.views.iter().zip(TOPOLOGIES) {
 				for (hop, pair) in view.links.lock().unwrap().iter().enumerate() {
 					let name = format!("read {at} {topology:?} hop {hop}");
-					exchanges.extend(wire::exchanges(&name, &pair.client_transport));
+					exchanges.extend(wire::exchanges(&name, &pair.client_transport, self.epoch));
 				}
 			}
 		}
@@ -713,11 +722,33 @@ impl Report {
 impl Published {
 	/// The last timestamp the group is known to cover.
 	pub fn reach(&self) -> u64 {
-		let last = self.frames.last().unwrap().0;
+		self.reach_at(Duration::MAX)
+	}
+
+	/// The last timestamp visible at `at`.
+	pub fn reach_at(&self, at: Duration) -> u64 {
+		let last = self
+			.frames
+			.iter()
+			.zip(&self.frame_at)
+			.filter(|(_, written)| **written <= at)
+			.map(|(frame, _)| frame.0)
+			.next_back()
+			.unwrap_or_default();
 		self.end
 			.as_ref()
+			.filter(|end| end.at <= at)
 			.and_then(|end| end.reach)
 			.map_or(last, |reach| reach.max(last))
+	}
+
+	pub fn newest_frame_at(&self, at: Duration) -> Option<u64> {
+		self.frames
+			.iter()
+			.zip(&self.frame_at)
+			.filter(|(_, written)| **written <= at)
+			.map(|(frame, _)| frame.0)
+			.max()
 	}
 }
 

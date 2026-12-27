@@ -21,9 +21,6 @@ Boundaries and non-goals:
   PRs [#14304](https://github.com/moq-dev/moq/pull/14304),
   [#14336](https://github.com/moq-dev/moq/pull/14336), and
   [#14351](https://github.com/moq-dev/moq/pull/14351).
-- Separate from
-  [/quest/0.22.0/cache-oracle-soundness/README.md](/quest/0.22.0/cache-oracle-soundness/README.md),
-  which fixes test-only oracle soundness checks rather than product bugs.
 - Changing the random sweep harness to continue past the first minimized failure
   is out of scope for these product fixes; file a separate harness issue if
   needed.
@@ -113,4 +110,3 @@ independent vectors pass together on the same head.
 ## Related
 
 - [/quest/0.22.0/cache-oracle-bugs/README.md](/quest/0.22.0/cache-oracle-bugs/README.md) - earlier cache-oracle regressions (#14198–#14203, #14261)
-- [/quest/0.22.0/cache-oracle-soundness/README.md](/quest/0.22.0/cache-oracle-soundness/README.md) - test-only oracle soundness fixes (#14254)

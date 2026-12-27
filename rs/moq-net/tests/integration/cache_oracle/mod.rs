@@ -142,6 +142,18 @@ fn attempt(
 	})
 }
 
+/// Compare a fixed replay's observed rules with the rules recorded for its open issue.
+fn fixed_expectation(
+	name: &str,
+	issue: &str,
+	excused: &BTreeSet<Rule>,
+	observed: &BTreeSet<Rule>,
+	check_fixed: bool,
+) -> Option<String> {
+	let fixed: Vec<_> = excused.difference(observed).copied().collect();
+	(check_fixed && !fixed.is_empty()).then(|| format!("{name} no longer breaks {fixed:?}: is {issue} fixed?"))
+}
+
 /// Run `cases` of `strategy` through `replay`, shrinking the first that fails. Past [`SWEEP`] of
 /// them, together they must reach every one of `sites`.
 fn sweep(replay: &Replay<Input, BTreeSet<Rule>>, strategy: impl Strategy<Value = Case>, sites: &[&str]) {
@@ -236,10 +248,8 @@ fn found_bugs_stay_fixed() {
 		let excused: BTreeSet<Rule> = rules.iter().copied().collect();
 		match coverage.observe(|| attempt(&replay, seed, case, &excused)) {
 			Ok(broke) => {
-				let fixed = excused.difference(&broke).filter(|rule| **rule != Rule::Woken);
-				let fixed: Vec<_> = fixed.filter(|_| default).collect();
-				if !fixed.is_empty() {
-					wrong.push(format!("{name} no longer breaks {fixed:?}: is {issue} fixed?"));
+				if let Some(fixed) = fixed_expectation(name, issue, &excused, &broke, default) {
+					wrong.push(fixed);
 				}
 			}
 			// Its panic is already printed, with the command that replays it.
@@ -253,6 +263,23 @@ fn found_bugs_stay_fixed() {
 	);
 	assert!(wrong.is_empty(), "{wrong:#?}");
 	coverage.verify();
+}
+
+#[test]
+fn probe_only_fixed_case_keeps_woken_expectation() {
+	let expected = BTreeSet::from([Rule::Woken]);
+	let observed = BTreeSet::new();
+	let result = fixed_expectation(
+		"probe",
+		"https://github.com/moq-dev/moq/issues/0",
+		&expected,
+		&observed,
+		true,
+	);
+	assert!(
+		result.is_some(),
+		"an empty probe observation must expose a missing Woken breach"
+	);
 }
 
 /// An evicted group already passed as stale must not reopen an unbounded refill loop.

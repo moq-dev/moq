@@ -3,36 +3,74 @@
 use std::time::Duration;
 
 use crate::support::lite07::varint;
-use crate::support::mock::MockSession;
+use crate::support::mock::{MockSession, WriteEvent};
+use moq_net::clock::Instant;
 
 const GROUP: u8 = 0;
 const SUBSCRIBE: u8 = 2;
 
+/// A decoded request message and when its first byte left the writer.
+#[derive(Clone, Debug)]
+pub struct Ask {
+	pub at: Duration,
+	pub order: usize,
+	pub retire: Vec<u64>,
+	pub ranges: Vec<Range>,
+	pub ages: Vec<(u64, Option<Duration>)>,
+}
+
+/// A range declaration in a SUBSCRIBE or SUBSCRIBE_UPDATE.
+#[derive(Clone, Debug)]
+pub struct Range {
+	pub id: u64,
+	pub start: Anchor,
+	pub end: Anchor,
+}
+
+/// The part of an anchor needed by the oracle to track its covered span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+	pub point: Option<u64>,
+	pub live: Option<Option<Duration>>,
+	pub kind: AnchorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorKind {
+	None,
+	Time,
+	Absolute,
+	Live,
+	Joined,
+}
+
 /// One SUBSCRIBE and what was answered on its stream.
 #[derive(Debug)]
 pub struct Exchange {
-	/// The link it crossed.
 	pub link: String,
-	/// The max age of each live join it ever asked for, `None` for one without a limit.
 	pub live: Vec<Option<Duration>>,
-	/// Whether an update retired a range.
-	pub retired: bool,
-	pub verdicts: Vec<Verdict>,
+	pub asks: Vec<Ask>,
+	pub verdicts: Vec<Timed<Verdict>>,
+}
+
+/// A message retained with its simulated send instant and cross-direction order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timed<T> {
+	pub at: Duration,
+	pub order: usize,
+	pub value: T,
 }
 
 /// A message on the way back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-	/// Where the range with this id starts, `None` for no group there.
 	Start(u64, Option<u64>),
-	/// The track's exclusive end.
 	End(u64),
 	Drop(std::ops::Range<u64>),
 	Skip(std::ops::Range<u64>),
 	Old(std::ops::Range<u64>, Duration),
 }
 
-/// The start of every group `sender` opened a stream for, in the order it did.
 pub fn groups(sender: &MockSession) -> Vec<u64> {
 	let streams = sender.uni_writes(GROUP);
 	let starts = streams.iter().filter_map(|stream| {
@@ -44,23 +82,32 @@ pub fn groups(sender: &MockSession) -> Vec<u64> {
 	starts.collect()
 }
 
-/// Every subscription `reader` made.
-pub fn exchanges(link: &str, reader: &MockSession) -> Vec<Exchange> {
-	let replies = reader.bidi_replies(SUBSCRIBE);
-	(reader.bidi_writes(SUBSCRIBE).into_iter().zip(replies))
-		.map(|(asked, answered)| {
-			let (live, retired) = asks(&asked).expect("a whole SUBSCRIBE and its updates");
+/// Every subscription `reader` made. Empty or reset replies remain exchanges.
+pub fn exchanges(link: &str, reader: &MockSession, epoch: Instant) -> Vec<Exchange> {
+	reader
+		.bidi_events(SUBSCRIBE)
+		.into_iter()
+		.map(|[asked, answered]| {
+			let (asks, live) = asks(&asked, epoch).unwrap_or_else(|| {
+				panic!(
+					"a whole SUBSCRIBE and its updates: {:?}",
+					asked
+						.iter()
+						.flat_map(|event| event.bytes.iter())
+						.copied()
+						.collect::<Vec<_>>()
+				)
+			});
 			Exchange {
 				link: link.to_string(),
 				live,
-				retired,
-				verdicts: verdicts(&answered),
+				asks,
+				verdicts: verdicts(&answered, epoch),
 			}
 		})
 		.collect()
 }
 
-/// A length-prefixed message off the front of `buf`, unless some of it is yet to be written.
 fn message<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
 	let size = varint(buf)? as usize;
 	take(buf, size)
@@ -72,95 +119,189 @@ fn take<'a>(buf: &mut &'a [u8], size: usize) -> Option<&'a [u8]> {
 	Some(head)
 }
 
-/// An `opt(i)` age in milliseconds.
+/// Decode complete length-prefixed messages and retain the first write that carried each one.
+fn messages(events: &[WriteEvent], epoch: Instant) -> Vec<(Duration, usize, Vec<u8>)> {
+	let mut events = events.to_vec();
+	events.sort_by_key(|event| event.order);
+	let mut bytes = Vec::new();
+	let mut marks = Vec::new();
+	let mut out = Vec::new();
+	for event in events {
+		for byte in event.bytes {
+			bytes.push(byte);
+			marks.push((event.at.saturating_duration_since(epoch), event.order));
+		}
+		loop {
+			let mut input = bytes.as_slice();
+			let Some(size) = varint(&mut input).map(|size| size as usize) else {
+				break;
+			};
+			let header = bytes.len() - input.len();
+			if input.len() < size {
+				break;
+			}
+			let at = marks[0];
+			out.push((at.0, at.1, input[..size].to_vec()));
+			bytes.drain(..header + size);
+			marks.drain(..header + size);
+		}
+	}
+	out
+}
+
+fn asks(events: &[WriteEvent], epoch: Instant) -> Option<(Vec<Ask>, Vec<Option<Duration>>)> {
+	let messages = messages(events, epoch);
+	let (at, order, subscribe) = messages.first()?.clone();
+	let mut body = subscribe.as_slice();
+	varint(&mut body)?;
+	message(&mut body)?;
+	message(&mut body)?;
+	take(&mut body, 1)?;
+	if varint(&mut body)? != 0 {
+		take(&mut body, 1)?;
+	}
+	message(&mut body)?;
+	let mut next = 0;
+	let mut live = Vec::new();
+	let initial_ranges = ranges(&mut body, &mut next, &mut live)?;
+	let mut asks = vec![Ask {
+		at,
+		order,
+		retire: Vec::new(),
+		ranges: initial_ranges,
+		ages: Vec::new(),
+	}];
+	for (at, order, update) in messages.into_iter().skip(1) {
+		let mut update = update.as_slice();
+		let mut retire = Vec::new();
+		for _ in 0..varint(&mut update)? {
+			retire.push(varint(&mut update)?);
+		}
+		let ranges = ranges(&mut update, &mut next, &mut live)?;
+		let mut ages = Vec::new();
+		for _ in 0..varint(&mut update)? {
+			let id = varint(&mut update)?;
+			take(&mut update, 2)?;
+			ages.push((id, age(&mut update)?));
+		}
+		asks.push(Ask {
+			at,
+			order,
+			retire,
+			ranges,
+			ages,
+		});
+	}
+	Some((asks, live))
+}
+
+fn ranges(body: &mut &[u8], next: &mut u64, live: &mut Vec<Option<Duration>>) -> Option<Vec<Range>> {
+	let mut ranges = Vec::new();
+	for _ in 0..varint(body)? {
+		take(body, 2)?;
+		let start = anchor(body)?;
+		let end = anchor(body)?;
+		if let Some(max) = start.live {
+			live.push(max);
+		}
+		ranges.push(Range { id: *next, start, end });
+		*next += 1;
+	}
+	Some(ranges)
+}
+
 fn age(buf: &mut &[u8]) -> Option<Option<Duration>> {
 	Some(varint(buf)?.checked_sub(1).map(Duration::from_millis))
 }
 
-/// The max ages of the live joins in a SUBSCRIBE and the updates after it, and whether one of
-/// those retired a range.
-fn asks(mut buf: &[u8]) -> Option<(Vec<Option<Duration>>, bool)> {
-	let mut live = Vec::new();
-	let mut retired = false;
-	let mut subscribe = message(&mut buf)?;
-	let body = &mut subscribe;
-	varint(body)?;
-	// The broadcast's path and identity, then when it was minted.
-	message(body)?;
-	message(body)?;
-	take(body, 1)?;
-	if varint(body)? != 0 {
-		take(body, 1)?;
-	}
-	message(body)?;
-	// The ranges by id, so a retune says which hold a live join.
-	let mut joins = Vec::new();
-	ranges(body, &mut joins, &mut live)?;
-	while !buf.is_empty() {
-		let mut update = message(&mut buf)?;
-		let body = &mut update;
-		for _ in 0..varint(body)? {
-			varint(body)?;
-			retired = true;
-		}
-		ranges(body, &mut joins, &mut live)?;
-		for _ in 0..varint(body)? {
-			let id = varint(body)?;
-			take(body, 2)?;
-			let max = age(body)?;
-			if joins[id as usize] {
-				live.push(max);
-			}
-		}
-	}
-	Some((live, retired))
-}
-
-fn ranges(body: &mut &[u8], joins: &mut Vec<bool>, live: &mut Vec<Option<Duration>>) -> Option<()> {
-	for _ in 0..varint(body)? {
-		take(body, 2)?;
-		let start = anchor(body)?;
-		joins.push(start.is_some());
-		live.extend(start);
-		anchor(body)?;
-	}
-	Some(())
-}
-
-/// An anchor's max age, if it joins live.
-fn anchor(body: &mut &[u8]) -> Option<Option<Option<Duration>>> {
+fn anchor(body: &mut &[u8]) -> Option<Anchor> {
 	Some(match varint(body)? {
-		0 => None,
-		1 => varint(body).map(|_| None)?,
+		0 => Anchor {
+			point: None,
+			live: None,
+			kind: AnchorKind::None,
+		},
+		1 => Anchor {
+			point: Some(varint(body)?),
+			live: None,
+			kind: AnchorKind::Time,
+		},
 		2 => {
+			let point = varint(body)?;
 			varint(body)?;
-			varint(body).map(|_| None)?
+			Anchor {
+				point: Some(point),
+				live: None,
+				kind: AnchorKind::Absolute,
+			}
 		}
 		3 => {
 			age(body)?;
-			Some(age(body)?)
+			Anchor {
+				point: None,
+				live: Some(age(body)?),
+				kind: AnchorKind::Live,
+			}
 		}
 		4 => {
+			let point = varint(body)?;
 			varint(body)?;
-			varint(body)?;
-			Some(age(body)?)
+			Anchor {
+				point: Some(point),
+				live: Some(age(body)?),
+				kind: AnchorKind::Joined,
+			}
 		}
 		other => panic!("anchor type {other}"),
 	})
 }
 
-fn verdicts(mut buf: &[u8]) -> Vec<Verdict> {
+fn verdicts(events: &[WriteEvent], epoch: Instant) -> Vec<Timed<Verdict>> {
 	let mut verdicts = Vec::new();
-	while let (Some(kind), Some(mut body)) = (varint(&mut buf), message(&mut buf)) {
+	for (at, order, kind, body) in answer_messages(events, epoch) {
+		let mut body = body.as_slice();
 		let mut next = || varint(&mut body).expect("a whole answer");
-		verdicts.push(match kind {
+		let value = match kind {
 			1 => Verdict::End(next()),
 			2 => Verdict::Drop(next()..next()),
 			3 => Verdict::Skip(next()..next()),
 			4 => Verdict::Start(next(), next().checked_sub(1)),
 			5 => Verdict::Old(next()..next(), Duration::from_millis(next())),
 			other => panic!("answer type {other}"),
-		});
+		};
+		verdicts.push(Timed { at, order, value });
 	}
+	verdicts.sort_by_key(|verdict| verdict.order);
 	verdicts
+}
+
+/// Decode the unidirectional answer messages, whose stream payload has no outer length prefix.
+fn answer_messages(events: &[WriteEvent], epoch: Instant) -> Vec<(Duration, usize, u64, Vec<u8>)> {
+	let mut events = events.to_vec();
+	events.sort_by_key(|event| event.order);
+	let mut bytes = Vec::new();
+	let mut marks = Vec::new();
+	for event in &events {
+		for byte in event.bytes.iter().copied() {
+			bytes.push(byte);
+			marks.push((event.at.saturating_duration_since(epoch), event.order));
+		}
+	}
+	let mut out = Vec::new();
+	let mut offset = 0;
+	while offset < bytes.len() {
+		let mut input = &bytes[offset..];
+		let Some(kind) = varint(&mut input) else { break };
+		let Some(size) = varint(&mut input).map(|size| size as usize) else {
+			break;
+		};
+		let header = bytes[offset..].len() - input.len();
+		if input.len() < size {
+			break;
+		}
+		let at = marks[offset];
+		out.push((at.0, at.1, kind, input[..size].to_vec()));
+		offset += header + size;
+	}
+	out
 }

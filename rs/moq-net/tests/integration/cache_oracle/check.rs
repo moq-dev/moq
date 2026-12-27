@@ -1,14 +1,14 @@
 //! The obligations each answer is held to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use moq_net::track::Start;
 use serde::{Deserialize, Serialize};
 
 use super::script::{Case, End, Pace, Tune};
-use super::wire::Verdict;
-use super::world::{Asked, Closed, Delivered, Published, Report, Request, Sample, TOPOLOGIES, Topology};
+use super::wire::{Anchor, AnchorKind, Ask, Range, Timed, Verdict};
+use super::world::{Asked, Closed, Delivered, Published, Report, Request, Sample, TOPOLOGIES, Topology, Truth};
 
 /// What an answer owes its reader and its publisher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -580,59 +580,317 @@ fn verdicts(case: &Case, report: &Report, breaches: &mut Breaches) {
 	let truth = &report.truth;
 	for exchange in &report.exchanges {
 		let link = &exchange.link;
-		// A publisher forgets giving up the starts no range holds any more, and answers afresh a
-		// range asking for them again.
-		let mut named = (!exchange.retired).then(Vec::new);
+		let mut ranges = BTreeMap::<u64, TrackedRange>::new();
+		let mut generations = BTreeMap::<u64, u64>::new();
+		let mut history = Vec::<RangeState>::new();
+		let mut given = Vec::<GivenUp>::new();
+		let mut retirements = BTreeSet::<(Duration, usize)>::new();
+		let mut starts = BTreeMap::<u64, usize>::new();
+		let mut events = Vec::<WireEvent<'_>>::new();
+		for ask in &exchange.asks {
+			events.push(WireEvent::Ask(ask));
+		}
 		for verdict in &exchange.verdicts {
-			match verdict {
-				Verdict::Start(..) => {}
-				Verdict::End(at) => {
-					let last = truth.groups.last_key_value().map_or(0, |(&start, _)| start + 1);
-					breaches.hold(truth.finished.is_some() && *at == last, Rule::Finished, || {
-						format!("{link}: ended the track at {at}, but its last group is below {last}")
-					});
-				}
-				Verdict::Skip(span) => breaches.hold(skipped(report, span), Rule::Skipped, || {
-					format!("{link}: skipped {span:?}, which no publisher did")
-				}),
-				Verdict::Drop(span) => once(link, named.as_mut(), span, breaches),
-				Verdict::Old(span, max_age) => {
-					once(link, named.as_mut(), span, breaches);
-					breaches.hold(exchange.live.iter().flatten().next().is_some(), Rule::Old, || {
-						format!("{link}: gave up {span:?} as old to a reader with no max age")
-					});
-					// A relay forwards what its upstream judged for a wider reader, but only of
-					// groups that old, or past the publisher's own max age, which no reader's outlasts.
-					let least = case.max_age.map_or(*max_age, |own| own.min(*max_age));
-					for &start in truth.groups.range(span.clone()).map(|(start, _)| start) {
-						let old = report.superseded(start).is_some_and(|age| age >= least);
-						breaches.hold(old, Rule::Old, || {
-							format!("{link}: gave up {start} past {max_age:?}, which it never was")
+			events.push(WireEvent::Verdict(verdict));
+		}
+		events.sort_by_key(WireEvent::order);
+		for event in events {
+			let at = match event {
+				WireEvent::Ask(ask) => ask.at,
+				WireEvent::Verdict(verdict) => verdict.at,
+			};
+			// Apply every retirement that has landed before judging this event. This
+			// also catches verdicts that crossed an in-flight update before the next ask.
+			let landed: Vec<_> = retirements.range(..=(at, event.order())).copied().collect();
+			for retired in landed {
+				retirements.remove(&retired);
+				let covered = coverage_at(&history, retired.0);
+				reconcile_given(&mut given, &covered, retired);
+			}
+			let covered = coverage_at(&history, at);
+			reconcile_given(&mut given, &covered, (at, event.order()));
+			match event {
+				WireEvent::Ask(ask) => {
+					let available_at = ask.at.saturating_add(case.latency);
+					for id in &ask.retire {
+						if ranges.remove(id).is_some()
+							&& let Some(state) = history
+								.iter_mut()
+								.rev()
+								.find(|state| state.range.id == *id && state.retired_at.is_none())
+						{
+							state.retired_at = Some((ask.order, available_at));
+							retirements.insert((available_at, ask.order));
+						}
+					}
+					for range in &ask.ranges {
+						let generation = generations
+							.entry(range.id)
+							.and_modify(|generation| *generation += 1)
+							.or_insert(0);
+						let tracked = TrackedRange::new(range, *generation);
+						history.push(RangeState {
+							range: tracked.clone(),
+							started_at: ask.order,
+							available_at,
+							retired_at: None,
+							ages: vec![(ask.order, available_at, range.start.live.flatten())],
 						});
+						ranges.insert(range.id, tracked);
+					}
+					for (id, age) in &ask.ages {
+						if let Some(range) = ranges.get(id)
+							&& let Some(state) = history.iter_mut().rev().find(|state| {
+								state.range.id == *id
+									&& state.range.generation == range.generation
+									&& state.retired_at.is_none()
+							}) {
+							state.ages.push((ask.order, available_at, *age));
+						}
 					}
 				}
+				WireEvent::Verdict(timed) => match &timed.value {
+					Verdict::Start(id, start) => {
+						let count = starts.entry(*id).or_default();
+						breaches.hold(*count == 0, Rule::Named, || {
+							format!("{link}: SUBSCRIBE_START named range {id} more than once")
+						});
+						*count += 1;
+						if let Some(start) = start
+							&& let Some(range) = ranges.get_mut(id)
+						{
+							range.floor = Some(*start);
+							if let Some(state) = history.iter_mut().rev().find(|state| {
+								state.range.id == *id
+									&& state.range.generation == range.generation
+									&& state.retired_at.is_none()
+							}) {
+								state.range.floor = Some(*start);
+							}
+						}
+					}
+					Verdict::End(at) => {
+						let last = truth.groups.last_key_value().map_or(0, |(&start, _)| start + 1);
+						breaches.hold(truth.finished.is_some() && *at == last, Rule::Finished, || {
+							format!("{link}: ended the track at {at}, but its last group is below {last}")
+						});
+					}
+					Verdict::Skip(span) => breaches.hold(skipped(report, span), Rule::Skipped, || {
+						format!("{link}: skipped {span:?}, which no publisher did")
+					}),
+					Verdict::Drop(span) => {
+						let covered = coverage_at(&history, timed.at);
+						record_given(link, span, &covered, timed.at, timed.order, &mut given, breaches)
+					}
+					Verdict::Old(span, max_age) => {
+						let covered = coverage_at(&history, timed.at);
+						record_given(link, span, &covered, timed.at, timed.order, &mut given, breaches);
+						let asked = reader_age(&history, truth, span, timed.at, timed.order);
+						breaches.hold(asked.is_some(), Rule::Old, || {
+							format!("{link}: gave up {span:?} as old to a reader with no max age")
+						});
+						// A relay forwards what its upstream judged for a wider reader, but only of
+						// groups that old, or past the publisher's own max age, which no reader's outlasts.
+						let least = asked.map(|_| case.max_age.map_or(*max_age, |own| own.min(*max_age)));
+						if let Some(asked) = asked {
+							breaches.hold(*max_age >= asked, Rule::Old, || {
+								format!(
+									"{link}: gave up {span:?} with max age {max_age:?}, narrower than the reader's {asked:?}"
+								)
+							});
+						}
+						if let Some(least) = least {
+							for &start in truth.groups.range(span.clone()).map(|(start, _)| start) {
+								let old = report.late(start) || report.old_at(start, timed.at, least);
+								breaches.hold(old, Rule::Old, || {
+									format!("{link}: gave up {start} past {max_age:?}, which it never was")
+								});
+							}
+						}
+					}
+				},
 			}
 		}
 	}
 }
 
-/// The ranges of a subscription are told of each start once, where `named` counts them.
-fn once(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrackedRange {
+	id: u64,
+	generation: u64,
+	start: Anchor,
+	end: Anchor,
+	floor: Option<u64>,
+}
+
+impl TrackedRange {
+	fn new(range: &Range, generation: u64) -> Self {
+		Self {
+			id: range.id,
+			generation,
+			start: range.start,
+			end: range.end,
+			floor: None,
+		}
+	}
+}
+
+#[derive(Clone, Debug)]
+struct RangeState {
+	range: TrackedRange,
+	started_at: usize,
+	available_at: Duration,
+	retired_at: Option<(usize, Duration)>,
+	ages: Vec<(usize, Duration, Option<Duration>)>,
+}
+
+#[derive(Clone, Debug)]
+struct GivenUp {
+	spans: Vec<std::ops::Range<u64>>,
+	created_at: Duration,
+	created_order: usize,
+}
+
+fn record_given(
 	link: &str,
-	named: Option<&mut Vec<std::ops::Range<u64>>>,
 	span: &std::ops::Range<u64>,
+	ranges: &[TrackedRange],
+	at: Duration,
+	order: usize,
+	given: &mut Vec<GivenUp>,
 	breaches: &mut Breaches,
 ) {
-	let Some(named) = named else {
-		return;
-	};
-	let twice = named
-		.iter()
-		.find(|named| named.start < span.end && span.start < named.end);
-	breaches.hold(twice.is_none(), Rule::Named, || {
-		format!("{link}: gave up {span:?} after {twice:?}")
+	let pieces = normalize(intersections(span, ranges));
+	let duplicate = given.iter().flat_map(|old| &old.spans).any(|old| {
+		pieces
+			.iter()
+			.any(|piece| old.start < piece.end && piece.start < old.end)
 	});
-	named.push(span.clone());
+	breaches.hold(!duplicate, Rule::Named, || {
+		format!("{link}: gave up {span:?} while it was still covered by a live range")
+	});
+	given.push(GivenUp {
+		spans: pieces,
+		created_at: at,
+		created_order: order,
+	});
+}
+
+fn intersections(span: &std::ops::Range<u64>, ranges: &[TrackedRange]) -> Vec<std::ops::Range<u64>> {
+	ranges
+		.iter()
+		.filter_map(|range| {
+			let start = span.start.max(range.floor.or(range.start.point).unwrap_or(span.start));
+			let end = match (range.end.kind, range.end.point) {
+				(AnchorKind::Time, Some(end)) => span.end.min(end.saturating_add(1)),
+				(_, Some(end)) => span.end.min(end),
+				(_, None) => span.end,
+			};
+			(start < end).then_some(start..end)
+		})
+		.collect()
+}
+
+fn reconcile_given(given: &mut [GivenUp], ranges: &[TrackedRange], at: (Duration, usize)) {
+	for old in given {
+		if (old.created_at, old.created_order) <= at {
+			old.spans = normalize(old.spans.iter().flat_map(|span| intersections(span, ranges)).collect());
+		}
+	}
+}
+
+fn normalize(mut spans: Vec<std::ops::Range<u64>>) -> Vec<std::ops::Range<u64>> {
+	spans.sort_unstable_by_key(|span| (span.start, span.end));
+	let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(spans.len());
+	for span in spans {
+		if let Some(last) = merged.last_mut()
+			&& span.start < last.end
+		{
+			last.end = last.end.max(span.end);
+		} else {
+			merged.push(span);
+		}
+	}
+	merged
+}
+
+fn reader_age(
+	history: &[RangeState],
+	truth: &Truth,
+	span: &std::ops::Range<u64>,
+	at: Duration,
+	order: usize,
+) -> Option<Duration> {
+	let windows: Vec<_> = truth
+		.groups
+		.range(span.clone())
+		.filter_map(|(&start, _)| {
+			let successor = truth.groups.range(start + 1..).map(|(_, group)| group.at).min()?;
+			(successor <= at).then_some((successor, at))
+		})
+		.collect();
+	let mut asked = None;
+	for state in history {
+		if state.started_at > order || state.available_at > at {
+			continue;
+		}
+		if windows.is_empty() {
+			if state.retired_at.is_some_and(|(_, retired)| retired <= at) {
+				continue;
+			}
+			if let Some(age) = state
+				.ages
+				.iter()
+				.rev()
+				.find(|(age_order, available, _)| *age_order <= order && *available <= at)
+				.and_then(|(_, _, age)| *age)
+			{
+				asked = Some(asked.map_or(age, |old: Duration| old.min(age)));
+			}
+			continue;
+		}
+		for (index, &(age_order, available, age)) in state.ages.iter().enumerate() {
+			let Some(age) = age else { continue };
+			if age_order > order || available > at {
+				continue;
+			}
+			let next_age = state.ages[index + 1..]
+				.iter()
+				.find_map(|(next_order, next_at, _)| (*next_order <= order && *next_at <= at).then_some(*next_at));
+			let end = next_age
+				.or_else(|| state.retired_at.map(|(_, retired)| retired))
+				.unwrap_or(Duration::MAX);
+			if windows
+				.iter()
+				.any(|(start, finish)| available <= *finish && end >= *start)
+			{
+				asked = Some(asked.map_or(age, |old: Duration| old.min(age)));
+			}
+		}
+	}
+	asked
+}
+
+fn coverage_at(history: &[RangeState], at: Duration) -> Vec<TrackedRange> {
+	history
+		.iter()
+		.filter(|state| state.available_at <= at && state.retired_at.is_none_or(|(_, retired)| at < retired))
+		.map(|state| state.range.clone())
+		.collect()
+}
+
+enum WireEvent<'a> {
+	Ask(&'a Ask),
+	Verdict(&'a Timed<Verdict>),
+}
+
+impl WireEvent<'_> {
+	fn order(&self) -> usize {
+		match self {
+			Self::Ask(ask) => ask.order,
+			Self::Verdict(verdict) => verdict.order,
+		}
+	}
 }
 
 /// Whether the publisher ruled out every start of `span`, by skipping it or by a group that
@@ -664,7 +922,7 @@ impl Report {
 		let link = self.link(index, topology);
 		let mut told = self.exchanges.iter().filter(|exchange| exchange.link == link);
 		told.find_map(|exchange| {
-			(exchange.verdicts.iter()).find_map(|verdict| match verdict {
+			(exchange.verdicts.iter()).find_map(|verdict| match &verdict.value {
 				Verdict::Start(0, start) => *start,
 				_ => None,
 			})
@@ -687,7 +945,7 @@ impl Report {
 		(self.exchanges.iter())
 			.filter(|exchange| exchange.link == link)
 			.flat_map(|exchange| &exchange.verdicts)
-			.any(|verdict| match verdict {
+			.any(|verdict| match &verdict.value {
 				Verdict::Drop(span) | Verdict::Old(span, _) => span.contains(&start),
 				_ => false,
 			})
@@ -696,7 +954,7 @@ impl Report {
 	/// Whether a warm relay's live join was never told where it starts on some subscription.
 	fn unplaced(&self) -> bool {
 		(self.exchanges.iter()).any(|exchange| {
-			let started = |verdict: &Verdict| matches!(verdict, Verdict::Start(..));
+			let started = |verdict: &Timed<Verdict>| matches!(verdict.value, Verdict::Start(..));
 			exchange.link.starts_with("warm") && !exchange.live.is_empty() && !exchange.verdicts.iter().any(started)
 		})
 	}
@@ -749,7 +1007,7 @@ impl Report {
 				&& exchange
 					.verdicts
 					.iter()
-					.any(|verdict| matches!(verdict, Verdict::Old(span, _) if span.contains(&start)))
+					.any(|verdict| matches!(&verdict.value, Verdict::Old(span, _) if span.contains(&start)))
 		})
 	}
 
@@ -758,7 +1016,7 @@ impl Report {
 		(self.exchanges.iter())
 			.filter(|exchange| exchange.link.to_lowercase().contains("warm"))
 			.flat_map(|exchange| &exchange.verdicts)
-			.any(|verdict| matches!(verdict, Verdict::Old(span, _) if span.contains(&start)))
+			.any(|verdict| matches!(&verdict.value, Verdict::Old(span, _) if span.contains(&start)))
 	}
 
 	/// Whether `read` starts from a time in the newest group, given up before it asked, with
@@ -801,6 +1059,54 @@ impl Report {
 			.max()?;
 		let media = Duration::from_millis(newest.saturating_sub(group.reach().min(newest)));
 		Some((self.ended.saturating_sub(arrived)).max(media))
+	}
+
+	/// Whether `start` had become old by the instant an OLD answer was sent.
+	fn old_at(&self, start: u64, at: Duration, max_age: Duration) -> bool {
+		let Some(group) = self.truth.groups.get(&start) else {
+			return true;
+		};
+		if group.at > at {
+			return false;
+		}
+		let Some(successor_at) = self
+			.truth
+			.groups
+			.range(start + 1..)
+			.filter(|(_, group)| group.live(at))
+			.map(|(_, group)| group.at)
+			.filter(|arrival| *arrival <= at)
+			.min()
+		else {
+			return false;
+		};
+		let Some(successor_start) = self
+			.truth
+			.groups
+			.range(start + 1..)
+			.filter(|(_, group)| group.live(at) && group.at <= at)
+			.map(|(&start, _)| start)
+			.min()
+		else {
+			return false;
+		};
+		let wall = at.saturating_sub(successor_at);
+		let newest = self
+			.truth
+			.groups
+			.values()
+			.filter(|group| group.live(at))
+			.filter_map(|group| group.newest_frame_at(at))
+			.max()
+			.unwrap_or_default();
+		let reach = group
+			.end
+			.as_ref()
+			.filter(|end| end.at <= at)
+			.and_then(|end| end.reach)
+			.unwrap_or(successor_start);
+		let media = Duration::from_millis(newest.saturating_sub(reach.min(newest)));
+		wall.max(media) >= max_age
 	}
 
 	/// Whether the group a history lookup placed the read's time in, a live join's reach back
@@ -962,7 +1268,7 @@ impl std::fmt::Display for Asked {
 mod test {
 	use moq_net::track::{Range, Subscription};
 
-	use super::super::wire::Exchange;
+	use super::super::wire::{Anchor, Ask, Exchange, Range as WireRange};
 	use super::super::world::{Answer, Ended, Truth};
 	use super::*;
 
@@ -1007,6 +1313,7 @@ mod test {
 				Published {
 					at,
 					frames: vec![(start, start.to_string())],
+					frame_at: vec![at],
 					end: Some(Ended {
 						at,
 						end: End::Whole,
@@ -1036,6 +1343,14 @@ mod test {
 
 	fn rules(breaches: Vec<Breach>) -> Vec<Rule> {
 		breaches.into_iter().map(|breach| breach.rule).collect()
+	}
+
+	fn timed(value: Verdict) -> Timed<Verdict> {
+		Timed {
+			at: Duration::from_secs(2),
+			order: 0,
+			value,
+		}
 	}
 
 	#[test]
@@ -1072,15 +1387,15 @@ mod test {
 		report.exchanges.push(Exchange {
 			link: "read 0 Warm hop 0".into(),
 			live: Vec::new(),
-			retired: false,
-			verdicts: vec![Verdict::Drop(0..1)],
+			asks: Vec::new(),
+			verdicts: vec![timed(Verdict::Drop(0..1))],
 		});
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed]);
 		case.capacity = Some(0);
 		assert!(judge(&case, &report).is_empty());
 
 		case.capacity = None;
-		report.exchanges[0].verdicts = vec![Verdict::Old(0..1, Duration::ZERO)];
+		report.exchanges[0].verdicts = vec![timed(Verdict::Old(0..1, Duration::ZERO))];
 		// A fetch has no live max age, so OLD itself is also unlawful.
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed, Rule::Old]);
 	}
@@ -1098,8 +1413,8 @@ mod test {
 		report.exchanges.push(Exchange {
 			link: "read 0 Warm hop 0".into(),
 			live: vec![Some(Duration::ZERO)],
-			retired: false,
-			verdicts: vec![Verdict::Start(0, Some(0))],
+			asks: Vec::new(),
+			verdicts: vec![timed(Verdict::Start(0, Some(0)))],
 		});
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed]);
 	}
@@ -1140,8 +1455,8 @@ mod test {
 		report.exchanges.push(Exchange {
 			link: "read 0 Warm hop 0".into(),
 			live: Vec::new(),
-			retired: false,
-			verdicts: vec![Verdict::Drop(0..1)],
+			asks: Vec::new(),
+			verdicts: vec![timed(Verdict::Drop(0..1))],
 		});
 		assert!(judge(&case, &report).is_empty());
 	}
@@ -1166,11 +1481,21 @@ mod test {
 			report.exchanges.push(Exchange {
 				link: format!("read 0 {topology:?} hop 0"),
 				live: vec![Some(Duration::ZERO)],
-				retired: false,
-				verdicts: vec![Verdict::Start(0, Some(0))],
+				asks: vec![Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![open_range(0)],
+					ages: Vec::new(),
+				}],
+				verdicts: vec![timed(Verdict::Start(0, Some(0)))],
 			});
 		}
-		report.exchanges[1].verdicts.push(Verdict::Old(0..1, Duration::ZERO));
+		report.exchanges[1].verdicts.push(Timed {
+			at: Duration::from_secs(20),
+			order: 1,
+			value: Verdict::Old(0..1, Duration::from_secs(10)),
+		});
 		let breaches = judge(&case, &report);
 		assert_eq!(breaches.len(), 1);
 		assert_eq!(breaches[0].rule, Rule::Owed);
@@ -1189,14 +1514,39 @@ mod test {
 		report.exchanges.push(Exchange {
 			link: "read 0 Warm hop 0".into(),
 			live: vec![Some(Duration::ZERO)],
-			retired: false,
-			verdicts: vec![Verdict::Start(0, Some(0))],
+			asks: vec![
+				Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![open_range(0)],
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(3),
+					order: 3,
+					retire: vec![0],
+					ranges: Vec::new(),
+					ages: Vec::new(),
+				},
+			],
+			verdicts: vec![timed(Verdict::Start(0, Some(0)))],
 		});
 		report.exchanges.push(Exchange {
 			link: "warm relay 1".into(),
 			live: vec![Some(Duration::ZERO)],
-			retired: false,
-			verdicts: vec![Verdict::Old(0..1, Duration::ZERO)],
+			asks: vec![Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			}],
+			verdicts: vec![Timed {
+				at: Duration::from_secs(20),
+				order: 1,
+				value: Verdict::Old(0..1, Duration::from_secs(10)),
+			}],
 		});
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed]);
 
@@ -1204,5 +1554,515 @@ mod test {
 		report.reads[0].hops = 2;
 		let breaches = judge(&case, &report);
 		assert!(breaches.is_empty());
+	}
+
+	fn open_range(id: u64) -> WireRange {
+		WireRange {
+			id,
+			start: Anchor {
+				point: None,
+				live: Some(Some(Duration::from_secs(10))),
+				kind: AnchorKind::Live,
+			},
+			end: Anchor {
+				point: None,
+				live: None,
+				kind: AnchorKind::None,
+			},
+		}
+	}
+
+	fn bounded_range(id: u64, start: u64, end: u64) -> WireRange {
+		WireRange {
+			id,
+			start: Anchor {
+				point: Some(start),
+				live: None,
+				kind: AnchorKind::Absolute,
+			},
+			end: Anchor {
+				point: Some(end),
+				live: None,
+				kind: AnchorKind::Absolute,
+			},
+		}
+	}
+
+	fn live_range(id: u64, age: Duration) -> WireRange {
+		WireRange {
+			id,
+			start: Anchor {
+				point: None,
+				live: Some(Some(age)),
+				kind: AnchorKind::Live,
+			},
+			end: Anchor {
+				point: None,
+				live: None,
+				kind: AnchorKind::None,
+			},
+		}
+	}
+
+	fn direct_verdicts(case: &Case, report: &Report) -> Vec<Rule> {
+		let mut breaches = Breaches::default();
+		verdicts(case, report, &mut breaches);
+		breaches.0.into_iter().map(|breach| breach.rule).collect()
+	}
+
+	#[test]
+	fn duplicate_given_up_span_before_retirement_is_named() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![
+				Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![open_range(0)],
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(3),
+					order: 3,
+					retire: vec![0],
+					ranges: Vec::new(),
+					ages: Vec::new(),
+				},
+			],
+			verdicts: vec![
+				timed(Verdict::Drop(0..1)),
+				Timed {
+					at: Duration::from_secs(2),
+					order: 2,
+					value: Verdict::Drop(0..1),
+				},
+			],
+		});
+		assert!(direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn duplicate_given_up_span_after_retune_is_named() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![],
+			verdicts: vec![],
+		});
+		let exchange = report.exchanges.last_mut().unwrap();
+		exchange.asks = vec![
+			Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			},
+			Ask {
+				at: Duration::from_secs(1),
+				order: 1,
+				retire: Vec::new(),
+				ranges: Vec::new(),
+				ages: vec![(0, Some(Duration::from_secs(5)))],
+			},
+		];
+		exchange.verdicts = vec![
+			timed(Verdict::Drop(0..1)),
+			Timed {
+				at: Duration::from_secs(2),
+				order: 3,
+				value: Verdict::Drop(0..1),
+			},
+		];
+		assert!(direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn duplicate_given_up_span_across_overlapping_ranges_is_named() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![],
+			verdicts: vec![],
+		});
+		let exchange = report.exchanges.last_mut().unwrap();
+		exchange.asks = vec![
+			Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			},
+			Ask {
+				at: Duration::from_secs(1),
+				order: 1,
+				retire: vec![0],
+				ranges: vec![open_range(1)],
+				ages: Vec::new(),
+			},
+		];
+		exchange.verdicts = vec![
+			timed(Verdict::Drop(0..1)),
+			Timed {
+				at: Duration::from_secs(2),
+				order: 3,
+				value: Verdict::Drop(0..1),
+			},
+		];
+		assert!(direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn given_up_span_reopens_after_a_crossing_retirement() {
+		let (mut case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		case.latency = Duration::from_millis(10);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![],
+			verdicts: vec![],
+		});
+		let exchange = report.exchanges.last_mut().unwrap();
+		exchange.asks = vec![
+			Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			},
+			Ask {
+				at: Duration::from_secs(1),
+				order: 1,
+				retire: vec![0],
+				ranges: Vec::new(),
+				ages: Vec::new(),
+			},
+			Ask {
+				at: Duration::from_millis(1005),
+				order: 3,
+				retire: Vec::new(),
+				ranges: vec![open_range(1)],
+				ages: Vec::new(),
+			},
+		];
+		exchange.verdicts = vec![
+			Timed {
+				at: Duration::from_millis(1005),
+				order: 2,
+				value: Verdict::Drop(0..1),
+			},
+			Timed {
+				at: Duration::from_millis(1020),
+				order: 4,
+				value: Verdict::Drop(0..1),
+			},
+		];
+		assert!(!direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn given_up_partial_coverage_reopens_only_the_uncovered_piece() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![
+				Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![bounded_range(0, 0, 100)],
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(1),
+					order: 2,
+					retire: Vec::new(),
+					ranges: vec![bounded_range(1, 50, 100)],
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(2),
+					order: 4,
+					retire: vec![0],
+					ranges: Vec::new(),
+					ages: Vec::new(),
+				},
+			],
+			verdicts: vec![
+				Timed {
+					at: Duration::from_millis(500),
+					order: 1,
+					value: Verdict::Drop(0..100),
+				},
+				Timed {
+					at: Duration::from_secs(3),
+					order: 5,
+					value: Verdict::Drop(0..50),
+				},
+			],
+		});
+		assert!(!direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn duplicate_given_up_span_at_inclusive_time_end_is_named() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![],
+			verdicts: vec![],
+		});
+		let exchange = report.exchanges.last_mut().unwrap();
+		exchange.asks = vec![Ask {
+			at: Duration::ZERO,
+			order: 0,
+			retire: Vec::new(),
+			ranges: vec![WireRange {
+				id: 0,
+				start: Anchor {
+					point: None,
+					live: None,
+					kind: AnchorKind::None,
+				},
+				end: Anchor {
+					point: Some(0),
+					live: None,
+					kind: AnchorKind::Time,
+				},
+			}],
+			ages: Vec::new(),
+		}];
+		exchange.verdicts = vec![
+			timed(Verdict::Drop(0..1)),
+			Timed {
+				at: Duration::from_secs(2),
+				order: 1,
+				value: Verdict::Drop(0..1),
+			},
+		];
+		assert!(direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn given_up_span_may_reopen_after_retirement() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![
+				Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![open_range(0)],
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(1),
+					order: 1,
+					retire: vec![0],
+					ranges: Vec::new(),
+					ages: Vec::new(),
+				},
+				Ask {
+					at: Duration::from_secs(2),
+					order: 2,
+					retire: Vec::new(),
+					ranges: vec![open_range(1)],
+					ages: Vec::new(),
+				},
+			],
+			verdicts: vec![
+				timed(Verdict::Drop(0..1)),
+				Timed {
+					at: Duration::from_secs(2),
+					order: 3,
+					value: Verdict::Drop(0..1),
+				},
+			],
+		});
+		assert!(!direct_verdicts(&case, &report).contains(&Rule::Named));
+	}
+
+	#[test]
+	fn duplicate_start_is_named_on_an_empty_read() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: Vec::new(),
+			asks: Vec::new(),
+			verdicts: vec![
+				timed(Verdict::Start(7, None)),
+				Timed {
+					at: Duration::from_secs(1),
+					order: 1,
+					value: Verdict::Start(7, None),
+				},
+			],
+		});
+		assert_eq!(direct_verdicts(&case, &report), [Rule::Named]);
+	}
+
+	#[test]
+	fn old_sent_before_max_age_is_old() {
+		let (mut case, mut report) = racing(
+			Request::Subscribe(Subscription::default()),
+			[answer(&[]), answer(&[]), answer(&[])],
+		);
+		case.max_age = Some(Duration::from_secs(10));
+		report.max_age = case.max_age;
+		report.ended = Duration::from_secs(20);
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			}],
+			verdicts: vec![Timed {
+				at: Duration::from_millis(2),
+				order: 1,
+				value: Verdict::Old(0..1, Duration::from_secs(10)),
+			}],
+		});
+		assert_eq!(direct_verdicts(&case, &report), [Rule::Old]);
+	}
+
+	#[test]
+	fn old_does_not_use_a_range_before_it_reaches_the_publisher() {
+		let (mut case, mut report) = racing(
+			Request::Subscribe(Subscription::default()),
+			[answer(&[]), answer(&[]), answer(&[])],
+		);
+		case.max_age = Some(Duration::from_secs(10));
+		case.latency = Duration::from_secs(1);
+		report.max_age = case.max_age;
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_secs(10))],
+			asks: vec![],
+			verdicts: vec![],
+		});
+		let exchange = report.exchanges.last_mut().unwrap();
+		exchange.asks = vec![Ask {
+			at: Duration::ZERO,
+			order: 0,
+			retire: Vec::new(),
+			ranges: vec![open_range(0)],
+			ages: Vec::new(),
+		}];
+		exchange.verdicts = vec![Timed {
+			at: Duration::from_millis(500),
+			order: 1,
+			value: Verdict::Old(0..1, Duration::from_secs(10)),
+		}];
+		assert_eq!(direct_verdicts(&case, &report), [Rule::Old]);
+	}
+
+	#[test]
+	fn old_uses_the_named_budget_for_group_age() {
+		let (mut case, mut report) = racing(
+			Request::Subscribe(Subscription::default()),
+			[answer(&[]), answer(&[]), answer(&[])],
+		);
+		case.max_age = None;
+		report.max_age = None;
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_millis(40))],
+			asks: vec![Ask {
+				at: Duration::ZERO,
+				order: 0,
+				retire: Vec::new(),
+				ranges: vec![open_range(0)],
+				ages: Vec::new(),
+			}],
+			verdicts: vec![Timed {
+				at: Duration::from_secs(2),
+				order: 1,
+				value: Verdict::Old(0..1, Duration::from_secs(10)),
+			}],
+		});
+		assert_eq!(direct_verdicts(&case, &report), [Rule::Old]);
+	}
+
+	#[test]
+	fn old_keeps_a_narrow_budget_through_a_retune() {
+		let (mut case, mut report) = racing(
+			Request::Subscribe(Subscription::default()),
+			[answer(&[]), answer(&[]), answer(&[])],
+		);
+		case.max_age = None;
+		report.max_age = None;
+		report.exchanges.push(Exchange {
+			link: "read 0 Direct hop 0".into(),
+			live: vec![Some(Duration::from_millis(40))],
+			asks: vec![
+				Ask {
+					at: Duration::ZERO,
+					order: 0,
+					retire: Vec::new(),
+					ranges: vec![live_range(0, Duration::from_millis(40))],
+					ages: vec![(0, Some(Duration::from_millis(40)))],
+				},
+				Ask {
+					at: Duration::from_secs(1),
+					order: 2,
+					retire: Vec::new(),
+					ranges: Vec::new(),
+					ages: vec![(0, Some(Duration::from_millis(200)))],
+				},
+			],
+			verdicts: vec![Timed {
+				at: Duration::from_secs(2),
+				order: 3,
+				value: Verdict::Old(0..1, Duration::from_millis(40)),
+			}],
+		});
+		assert!(direct_verdicts(&case, &report).is_empty());
+	}
+
+	#[test]
+	fn open_group_uses_the_successor_start_as_its_visible_reach() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.truth.groups.get_mut(&0).unwrap().end = None;
+		report.truth.groups.get_mut(&1).unwrap().at = Duration::from_secs(10);
+		assert!(!report.old_at(0, Duration::from_secs(10), Duration::from_secs(9)));
+		assert_eq!(case.max_age, None);
+	}
+
+	#[test]
+	fn old_uses_the_earliest_successor_arrival_for_a_late_insert() {
+		let (case, mut report) = racing(Request::Fetch(0, 0), [answer(&[]), answer(&[]), answer(&[])]);
+		report.truth.groups.get_mut(&0).unwrap().end = None;
+		for (start, at) in [(11, 50), (20, 20)] {
+			report.truth.groups.insert(
+				start,
+				Published {
+					at: Duration::from_millis(at),
+					frames: vec![(start, start.to_string())],
+					frame_at: vec![Duration::from_millis(at)],
+					end: Some(Ended {
+						at: Duration::from_millis(at),
+						end: End::Whole,
+						reach: Some(start + 1),
+					}),
+				},
+			);
+		}
+		assert!(report.old_at(0, Duration::from_millis(61), Duration::from_millis(40)));
+		assert_eq!(case.max_age, None);
 	}
 }
