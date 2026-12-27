@@ -107,6 +107,8 @@ pub(super) struct Reader {
 	pub(super) copies: Vec<Copy>,
 	/// The newest group handed out: a switch's boundary is never below it.
 	pub(super) newest: Option<u64>,
+	/// Borrow the newest group’s salvaged prefix while its reader still holds it for recovery.
+	pub(super) head: Weak<group::Handoff>,
 	/// The lowest group the reader knows the track to have, one handed out or that arrived on a
 	/// copy, kept past that copy being let go; see [`Reader::learn_first`].
 	pub(super) first: Option<u64>,
@@ -122,6 +124,9 @@ pub(super) struct Reader {
 	/// route changed, or the ranges did. Kept until the gaps are backfilled: see
 	/// [`Reader::backfill_gaps`].
 	pub(super) resumed: Option<Resumed>,
+	/// The time starts a route was last asked to place though every group from there was judged:
+	/// each is declared skipped, and no group handed out is known to hold it.
+	pub(super) unheld: BTreeSet<u64>,
 	/// What the serving route's backfills failed to get.
 	pub(super) refused: Option<Refused>,
 	/// The reader's ranges resolved; see [`Reader::window`].
@@ -730,12 +735,15 @@ impl Reader {
 	/// Where a new copy asked from group `key` resumes it: past the most frames of it a copy
 	/// holds from its first, which the reader already has or reads locally, and that copy's
 	/// hand-off. A route switch behind the same next hop then sends none of them again, only the
-	/// rest of a group still arriving, and nothing of a finished one. `None` while no copy holds
-	/// its first frame.
+	/// rest of a group still arriving, and nothing of a finished one. What a failed copy held of the
+	/// newest group handed out counts too, while a read of the group keeps it. `None` while
+	/// nothing holds its first frame.
 	pub(super) fn held_at(&self, key: Option<u64>) -> Option<(Position, Arc<group::Handoff>)> {
 		let key = key?;
+		let head = self.head.upgrade().filter(|_| self.newest == Some(key));
 		(self.copies.iter())
 			.filter_map(|copy| Some(copy.track.peek_group(key)?.handoff()))
+			.chain(head.filter(|handoff| handoff.salvaged()))
 			.filter_map(|handoff| Some((handoff.extent()?.frames_from_first()?, handoff)))
 			.max_by_key(|(frames, _)| *frames)
 			.map(|(frames, handoff)| (Position::new(key, frames), handoff))
@@ -855,6 +863,7 @@ impl Reader {
 			owed: &owed,
 			fed: &fed,
 			skipped: &skipped,
+			unheld: &self.unheld,
 			waiter,
 		};
 		let mut waits = false;
@@ -1572,12 +1581,24 @@ impl Reader {
 		!replaced && !delivered.contains(key)
 	}
 
+	/// The read of group `key` moved to the copy `handoff` hands off, whose head the next copy
+	/// resumes past if that one fails too.
+	pub(super) fn continues(&mut self, key: u64, handoff: &Arc<group::Handoff>) {
+		if self.newest == Some(key) {
+			self.head = Arc::downgrade(handoff);
+		}
+	}
+
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		if let Some(refused) = &mut self.refused {
 			refused.lost.remove(key..key.saturating_add(1));
 		}
-		self.newest = self.newest.max(Some(key));
+		let handoff = group.handoff();
+		if self.newest.is_none_or(|newest| key >= newest) {
+			self.newest = Some(key);
+			self.head = Arc::downgrade(&handoff);
+		}
 		self.first = Some(self.first.map_or(key, |first| first.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
 		// continues it, so it stays while the group is read; see [`Copy::retains`]. Recorded
@@ -1590,7 +1611,6 @@ impl Reader {
 		let out = Arc::new(());
 		self.out.push((key, Arc::downgrade(&out)));
 		let copy = &self.copies[index];
-		let handoff = group.handoff();
 		let filled = group.filled();
 		group.with_recover(Recover {
 			key,
@@ -1675,7 +1695,7 @@ impl Reader {
 		// supply another one. Keep its recovery lease without polling its empty range.
 		// A backfill must first place its time start, even below the local floor.
 		let spent = copy.end().is_some_and(|end| {
-			delivered.covers(self.groups.0..end) && !copy.places_raised(&self.window, delivered, end)
+			delivered.covers(self.groups.0..end) && !copy.places_raised(&self.window, delivered, &self.unheld, end)
 		});
 		// A copy that ran out cleanly still takes a group in flight below its end while the
 		// read stays open, as a cursor still reading it would.
@@ -3072,11 +3092,60 @@ impl Reader {
 		true
 	}
 
+	/// The parts of `groups` declared skipped right after a group the reader judged, in it or
+	/// below: no group starts there, so a route asked for one would send that group again, or
+	/// nothing once it ended before the run.
+	fn passed_skips(&self, delivered: &Delivered, groups: std::ops::Range<u64>) -> RangeSet<u64> {
+		// From the group judged last below `groups`, so a run reaching in is seen from its start.
+		let below = groups.start.checked_sub(1).and_then(|key| delivered.last_at(key));
+		let from = below.map_or(groups.start, |key| key + 1);
+		let follows = |key: u64| key.checked_sub(1).is_some_and(|below| delivered.judged(below..key));
+		(self.skipped_in(from..groups.end, &kio::Waiter::noop()).iter())
+			.filter(|run| follows(run.start) && run.end > groups.start)
+			.map(|run| run.start.max(groups.start)..run.end)
+			.collect()
+	}
+
+	/// Where a time start at `time`, which the resume point `resumed` raised, is placed without
+	/// asking a route, once the reader judged every group from there: at the group handed out
+	/// that holds it, when all from that group through `time` is declared skipped and a copy
+	/// proves its span reaches `time`. Never at a key declared skipped, which no group starts at.
+	/// `None` when only a route can say.
+	fn place_raised(&self, delivered: &Delivered, time: u64, resumed: u64) -> Option<u64> {
+		let span = time..resumed;
+		let judged = delivered.judged(span.clone());
+		if !judged && (self.passed_skips(delivered, span.clone()).gaps(&span)).any(|run| !delivered.judged(run)) {
+			return None;
+		}
+		let skipped = |groups: std::ops::Range<u64>| {
+			groups.is_empty()
+				|| (self
+					.skipped_in(groups.clone(), &kio::Waiter::noop())
+					.gaps(&groups)
+					.next())
+				.is_none()
+		};
+		// A copy may have closed the group without the End another holds, so none may say it stops short.
+		let spans = |key: u64| {
+			let mut said = (self.copies.iter())
+				.filter_map(|copy| copy.track.spans(key, time))
+				.peekable();
+			said.peek().is_some() && said.all(|spans| spans)
+		};
+		let read = delivered.read_at(time);
+		if let Some(read) = read.filter(|read| *read == time || (skipped(read + 1..time + 1) && spans(*read))) {
+			return Some(read);
+		}
+		// Handed out or passed whole, so none of it goes out wherever the range starts.
+		(judged && !skipped(time..time + 1)).then_some(time)
+	}
+
 	/// Ask the serving route for the groups below its copy's resume point that the reader
 	/// still lacks: a late or reordered one, one in flight on the route it replaced, or one
 	/// widened ranges newly cover, as one cursor on the logical track would still get. From
 	/// the lowest gap within the reader's ranges, so groups already handed out are not asked
-	/// for again below it. A gap past the reader's budget was already forgotten as handed out.
+	/// for again below it, past any [`Self::passed_skips`]. A gap past the reader's budget was already
+	/// forgotten as handed out.
 	/// A time start the resume point raised is asked from its time, so the backfill places it
 	/// at the group holding it, as the route would for a plain reader.
 	pub(super) fn backfill_gaps(&mut self, delivered: &mut Delivered, waiter: &kio::Waiter) {
@@ -3087,13 +3156,20 @@ impl Reader {
 		let raised = self.raised();
 		let resumed = self.copies.last().and_then(|copy| copy.floor);
 		// A raised start whose groups from its time the reader already holds or passed owes
-		// nothing under the resume point: placed at its time, it hands out what the group
-		// holding it would, as none under it goes out.
-		let owed: BTreeMap<u64, u64> = raised
-			.iter()
-			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.judged(**time..resumed)))
-			.map(|(key, time)| (*key, *time))
-			.collect();
+		// nothing under the resume point: placed here, it hands out what the group holding it
+		// would, as none under it goes out.
+		let (mut owed, mut settled) = (BTreeMap::new(), BTreeMap::new());
+		if let Some(resumed) = resumed {
+			for (key, time) in &raised {
+				match self.place_raised(delivered, *time, resumed) {
+					Some(start) => settled.insert(*key, start),
+					None => owed.insert(*key, *time),
+				};
+			}
+			self.unheld = (owed.values().copied())
+				.filter(|time| delivered.judged(*time..resumed))
+				.collect();
+		}
 		// Kept until a copy places the ranges, but those whose start the resume point raised,
 		// which only the backfill places: only then can the gaps they cover be judged.
 		if placed.is_none() && (raised.is_empty() || raised.len() != self.window.unsettled().len()) {
@@ -3104,17 +3180,14 @@ impl Reader {
 			}
 			return;
 		}
-		if owed.len() < raised.len() {
-			let mut placed = BTreeMap::new();
-			for (key, start) in raised.iter().filter(|(key, _)| !owed.contains_key(key)) {
-				let end = self.mirrored.ranges()[key].end.and_then(|end| end.checked_add(1));
-				let at = Resolved {
-					start: *start,
-					end,
-					floored: true,
-				};
-				placed.insert(*key, at);
-			}
+		if !settled.is_empty() {
+			let placed = (settled.into_iter())
+				.map(|(key, start)| {
+					let end = self.mirrored.ranges()[&key].end.and_then(|end| end.checked_add(1));
+					let floored = true;
+					(key, Resolved { start, end, floored })
+				})
+				.collect();
 			self.resolve(&placed);
 			// What the starts placed hold of the history a fold took unjudged is owed before the
 			// walk below judges the gaps.
@@ -3162,7 +3235,13 @@ impl Reader {
 				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, &serving, waiter))
 		};
 		let mut left = vec![Vec::new(); self.copies.len()];
-		let open = self.outside_spans(delivered.gaps(from..resumed).collect());
+		let mut open: RangeSet<u64> = delivered.gaps(from..resumed).collect();
+		if !open.is_empty() {
+			for run in self.passed_skips(delivered, from..resumed).iter() {
+				open.remove(run.clone());
+			}
+		}
+		let open = self.outside_spans(open);
 		let lowest = open.iter().find_map(|gap| {
 			gap.clone().find(|key| match drains(*key) {
 				Some(index) => {

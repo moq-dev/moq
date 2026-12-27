@@ -60,6 +60,13 @@ impl TrackState {
 		}
 	}
 
+	/// Whether the group held at `key` spans `time`, a time past its start: `None` when nothing
+	/// held here proves it either way, as in [`Self::containing_received`].
+	pub(in crate::model::track) fn spans(&self, key: u64, time: u64) -> Option<bool> {
+		let slot = self.data.lookup.get(&key).filter(|slot| slot.places(time))?;
+		Some(slot.reached(key, time) == key)
+	}
+
 	/// The first key past the group held at `key` that its own End does not give up: its End
 	/// once whole, even after the skip its GROUP_END recorded expired, else the next key.
 	pub(in crate::model::track) fn past_span(key: u64, slot: &Slot) -> u64 {

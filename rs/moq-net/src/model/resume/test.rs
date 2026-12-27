@@ -7075,6 +7075,132 @@ async fn a_time_start_under_the_resume_point_reads_the_group_holding_it() {
 	assert_eq!(drain(&mut sub, false), [10]);
 }
 
+/// A gap declared skipped right after a group already read is not asked of the next route, which
+/// would send that group again as the one holding every time in the gap. One not declared is.
+#[kio::test]
+async fn a_skip_after_a_read_group_is_not_asked_again() {
+	for skipped in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let from = Subscription::default().with_ranges([track::Range::groups(6..)]);
+		let mut sub = logical.consume().subscribe(from).now_or_never().unwrap().unwrap();
+		write(&a, 6);
+		write(&a, 8);
+		assert_eq!(drain(&mut sub, false), [8, 6]);
+		if skipped {
+			a.skip_groups(7..8);
+		}
+		let b = received_copy();
+		routes.serve(b.consume());
+		a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+		assert_eq!(drain(&mut sub, false), Vec::<u64>::new());
+		let asked = b.subscription().expect("subscribed").start();
+		assert_eq!(asked, Some(if skipped { 8 } else { 7 }), "skipped {skipped}");
+	}
+}
+
+/// How a reader came to count group 6 as handed out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Passed {
+	/// It read the group, which the next route holds too, ended where given.
+	Read(Option<u64>),
+	/// It read the group, which no copy holds any more.
+	Gone,
+	/// The group fell past its budget unread.
+	Folded,
+}
+
+/// A range starting at a group already read, or in the gap declared skipped after it while that
+/// group spans the start, is placed at that group without asking the next route. That route says
+/// where the start is once the group's End may come first, or the group was only counted as handed
+/// out. Either way the range starts where a plain reader of the route would, even once the record
+/// compacted the gap.
+#[kio::test]
+async fn a_start_in_a_skip_is_placed_at_the_group_read_before_it() {
+	let ways = [
+		Passed::Read(None),
+		Passed::Read(Some(7)),
+		Passed::Read(Some(9)),
+		Passed::Gone,
+		Passed::Folded,
+	];
+	for (passed, compacted) in ways.into_iter().flat_map(|passed| [(passed, false), (passed, true)]) {
+		for start in 6..10 {
+			let case = format!("{passed:?}, start {start}, compacted {compacted}");
+			let end = match passed {
+				Passed::Read(end) => end,
+				_ => None,
+			};
+			let skips = end.unwrap_or(7)..10;
+			let six = |track: &track::Producer| {
+				let mut group = track.create_empty(group::Info { start: 6 }).unwrap();
+				group.write_frame(Frame::new(ts(6), b"x".as_ref())).unwrap();
+				match end {
+					Some(end) => drop(group.finish_at(end).unwrap()),
+					None => drop(group.finish().unwrap()),
+				}
+			};
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = received_copy();
+			routes.serve(a.consume());
+			let from = |start| Subscription::default().with_ranges([track::Range::groups(start..)]);
+			let mut sub = logical.consume().subscribe(from(5)).now_or_never().unwrap().unwrap();
+			if passed != Passed::Folded {
+				six(&a);
+				assert_eq!(drain(&mut sub, false), [6], "{case}");
+			}
+			write(&a, 10);
+			assert_eq!(drain(&mut sub, false), [10], "{case}");
+			if passed == Passed::Folded {
+				let held = Cover::new(std::iter::once(5..=u64::MAX));
+				sub.record_mut().delivered.fold_below(7, Some(&held));
+			}
+			a.skip_groups(skips.clone());
+			if compacted {
+				sub.record_mut().delivered.compact_skip(skips.clone());
+			}
+
+			let b = received_copy();
+			b.skip_groups(skips);
+			if matches!(passed, Passed::Read(_)) {
+				six(&b);
+			}
+			routes.serve(b.consume());
+			a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+			assert_eq!(drain(&mut sub, false), Vec::<u64>::new(), "{case}");
+			sub.update(from(start)).unwrap();
+			assert_eq!(drain(&mut sub, false), Vec::<u64>::new(), "{case}");
+
+			let placed = |sub: &mut track::Subscriber| sub.resolved_range(0).map(|resolved| resolved.start);
+			let local = match passed {
+				Passed::Read(None) => true,
+				Passed::Read(_) | Passed::Gone => start == 6,
+				// Compacted too, everything from 6 was judged: none of it goes out again.
+				Passed::Folded => start == 6 && compacted,
+			};
+			let asked = b.subscription().expect("subscribed").start();
+			// A route holding the group answers from its cache at once, leaving nothing asked.
+			if local || !matches!(passed, Passed::Read(_)) {
+				assert_eq!(asked, Some(if local { 10 } else { start }), "{case}");
+			}
+			if !matches!(passed, Passed::Read(_)) {
+				assert_eq!(placed(&mut sub), local.then_some(6), "{case}");
+				six(&b);
+				assert_eq!(drain(&mut sub, false), Vec::<u64>::new(), "{case}");
+			}
+			let mut plain = b.consume().subscribe(from(start)).now_or_never().unwrap().unwrap();
+			drain(&mut plain, false);
+			let expected = placed(&mut plain);
+			let ended = end.filter(|end| start >= *end);
+			assert_eq!(expected, Some(ended.unwrap_or(6)), "{case}");
+			assert_eq!(placed(&mut sub), expected, "{case}");
+		}
+	}
+}
+
 /// As [`a_time_start_under_the_resume_point_reads_the_group_holding_it`], with the group
 /// holding the time still to land when the backfill learns no group sits between it and
 /// the resume point: the backfill is kept for it, below where it was asked from.

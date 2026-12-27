@@ -1762,7 +1762,8 @@ class Reader implements ResumeSource {
 	 * gap past the reader's budget was already forgotten as handed out. A lowered cursor asks
 	 * through {@link #backfill} itself. A time start the resume point raised is asked from its time,
 	 * so the backfill places it at the group holding it, as the route would for a plain reader.
-	 * Mirrors the Rust `Reader::backfill_gaps`.
+	 * Mirrors the Rust `Reader::backfill_gaps`, except that it still asks for a gap declared skipped
+	 * after a group already read.
 	 */
 	#backfillGaps(delivered: Delivered): void {
 		if (!this.#resumed) return;

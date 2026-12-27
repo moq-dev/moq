@@ -531,14 +531,23 @@ impl Copy {
 	/// asked once and kept until it answers. Owed even when no group can land on the live feed,
 	/// which may start above the whole backfill, or be left of a range read or skipped whole, and
 	/// once the track ended, since its wire may still place the range.
-	pub(super) fn places_raised(&self, window: &Window, delivered: &Delivered, end: u64) -> bool {
+	pub(super) fn places_raised(
+		&self,
+		window: &Window,
+		delivered: &Delivered,
+		unheld: &BTreeSet<u64>,
+		end: u64,
+	) -> bool {
 		self.backfill
 			&& !window.is_settled()
 			&& window
 				.unsettled()
 				.into_iter()
 				.filter_map(|key| window.range(key)?.time())
-				.any(|time| self.floor.is_some_and(|floor| floor <= time) && !delivered.judged(time..end))
+				.any(|time| {
+					self.floor.is_some_and(|floor| floor <= time)
+						&& (unheld.contains(&time) || !delivered.judged(time..end))
+				})
 	}
 
 	/// How a reader still needs this copy, once replaced.
@@ -581,7 +590,7 @@ impl Copy {
 					}) {
 					return Retains::Wait;
 				}
-				if self.places_raised(reader.window, reader.delivered, end)
+				if self.places_raised(reader.window, reader.delivered, reader.unheld, end)
 					&& !matches!(self.track.poll_complete(reader.waiter), Poll::Ready(Err(_)))
 				{
 					return Retains::Wait;
@@ -679,6 +688,8 @@ pub(super) struct Retain<'a> {
 	/// What the reader recorded skipped or a copy declared skipped, under the replaced copies'
 	/// caps: no copy waits for it.
 	pub(super) skipped: &'a RangeSet<u64>,
+	/// See [`Reader::unheld`].
+	pub(super) unheld: &'a BTreeSet<u64>,
 	pub(super) waiter: &'a kio::Waiter,
 }
 

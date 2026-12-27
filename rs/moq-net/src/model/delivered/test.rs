@@ -210,3 +210,72 @@ fn a_fold_joins_the_lowest_unjudged_runs_past_the_limit() {
 		assert!((0..edge).step_by(2).all(|key| !delivered.contains(key)));
 	}
 }
+
+/// [`Delivered::read_at`] names only a group that was handed out and that nothing owes again,
+/// against an exact record of both, whatever else was counted as handed out around it.
+#[test]
+fn read_at_names_only_groups_handed_out() {
+	use rand::{RngExt, SeedableRng};
+	let mut named = 0;
+	for seed in 0..if cfg!(miri) { 4 } else { 500 } {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+		let mut delivered = Delivered::default();
+		let mut read = std::collections::BTreeSet::new();
+		for step in 0..40 {
+			let start = rng.random_range(0..40);
+			let run = start..start + rng.random_range(1..6);
+			match rng.random_range(0..12) {
+				0 => delivered.fold_below(start, None),
+				1 => delivered.fold_below(start, Some(&Cover::new(std::iter::once(start / 2..=start)))),
+				2 => delivered.compact_skip(run),
+				3 => delivered.insert_run(run),
+				4 => delivered.pass_below(start),
+				5 => delivered.settle_below(start),
+				6 => {
+					read.retain(|key| !run.contains(key));
+					delivered.remove(run);
+				}
+				7 => {
+					for held in delivered.reopen(&Cover::new(std::iter::once(start..=run.end))) {
+						read.retain(|key| !held.contains(key));
+					}
+				}
+				_ => {
+					if delivered.insert(start) {
+						read.insert(start);
+					}
+				}
+			}
+			for key in 0..50 {
+				let Some(at) = delivered.read_at(key) else { continue };
+				named += 1;
+				assert!(
+					at <= key && read.contains(&at),
+					"seed {seed}, step {step}: {at} for {key}"
+				);
+				assert!(delivered.judged(at..at + 1), "seed {seed}, step {step}: {at} is owed");
+			}
+		}
+	}
+	assert!(named > 1_000 || cfg!(miri), "named {named}");
+}
+
+/// With only gaps closed between groups read, the newest group is still known read, and one read
+/// before a closed gap is too.
+#[test]
+fn read_at_finds_the_group_before_a_closed_gap() {
+	let mut delivered = Delivered::default();
+	delivered.insert(6);
+	assert_eq!([5, 6, 7].map(|key| delivered.read_at(key)), [None, Some(6), Some(6)]);
+	delivered.compact_skip(7..10);
+	assert_eq!([7, 9].map(|key| delivered.read_at(key)), [Some(6); 2]);
+
+	// An ordered read passes the gap as it hands out the next group.
+	let mut delivered = Delivered::default();
+	for key in [6, 10] {
+		delivered.pass_below(key);
+		delivered.insert(key);
+	}
+	assert_eq!(delivered.read_at(10), Some(10));
+	assert_eq!(delivered.read_at(6), None, "one span covers both gaps");
+}
