@@ -88,6 +88,25 @@ fn timestamp(frame: usize) -> Timestamp {
 	Timestamp::from_millis(frame as u64 * 20).unwrap()
 }
 
+/// Keep the frame count fixed so per-group allocations show up as the group size changes.
+/// Each keyframe flushes the previous batch, including the one-frame audio case.
+#[bench(args = [1, 8, 64], items = |_| 64)]
+fn buffered_audio(frames_per_group: usize) -> moq_mux::container::Finished<moq_mux::catalog::hang::Wire> {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let wire = moq_mux::catalog::hang::Wire::legacy(Kind::Audio);
+	let mut producer = moq_mux::container::Producer::new(track, wire).with_buffer(Duration::from_secs(2));
+	for index in 0..64 {
+		let frame = Frame::new(timestamp(index), Bytes::from_static(&[0xf8, 0xff, 0xfe]))
+			.with_keyframe(index % frames_per_group == 0)
+			.with_duration(Timestamp::from_millis(20).unwrap());
+		producer.write(frame).unwrap();
+	}
+	producer.finish().unwrap()
+}
+
 struct Fixture {
 	_published: Box<dyn std::any::Any>,
 	_origin: moq_net::origin::Producer,
