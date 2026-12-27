@@ -107,8 +107,9 @@ impl Log {
 	///
 	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
 	/// takes only levels and `target=level` directives, and errors on anything else.
-	/// To log QUIC above info, name the target explicitly, e.g.
-	/// `RUST_LOG=info,kuic=debug,moq_tokio::quic::driver=trace`.
+	/// Noisy dependencies stay capped at a level like `debug`, or when named, as in `rustls=debug`.
+	/// Only the QUIC stack logs past its cap when named exactly:
+	/// `RUST_LOG=info,kuic::=debug,moq_tokio::quic::driver=debug`. The broader `kuic=debug` does not.
 	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
@@ -175,7 +176,7 @@ impl Log {
 		#[cfg(not(feature = "env-filter"))]
 		let directives = targets(rust_log, self.level())?;
 
-		// Only plain QUIC target directives raise the ceiling. The full filter still
+		// Only plain directives that name QUIC raise the ceiling. The full filter still
 		// decides whether to log, including any span and field directives.
 		let overrides = rust_log
 			.unwrap_or_default()
@@ -184,7 +185,7 @@ impl Log {
 			.filter(|directive| !directive.contains(['[', '{']))
 			.filter_map(|directive| directive.parse::<Targets>().ok())
 			.flatten()
-			.filter(|(target, _)| is_quic(target))
+			.filter(|(target, _)| names_quic(target))
 			.collect();
 		Ok(directives.and_then(QuicCaps(overrides)))
 	}
@@ -461,7 +462,14 @@ fn is_quic(target: &str) -> bool {
 	in_module(target, "kuic") || in_module(target, "moq_tokio::quic::driver")
 }
 
-/// Broad levels stop at info for QUIC, even under a parent directive like `moq_tokio=trace`.
+/// Whether a `RUST_LOG` directive for `target` names the QUIC stack closely enough to lift its cap:
+/// `kuic::` or a module under it, not the broader `kuic`.
+fn names_quic(target: &str) -> bool {
+	target.starts_with("kuic::") || in_module(target, "moq_tokio::quic::driver")
+}
+
+/// Broad levels stop at info for QUIC, even under a parent directive like `kuic=trace` or
+/// `moq_tokio=trace`.
 #[derive(Debug)]
 struct QuicCaps(Targets);
 

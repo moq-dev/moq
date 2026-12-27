@@ -294,7 +294,7 @@ impl Cluster {
 		let session: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> =
 			Box::pin(self.run_remote_session(id, target, credential, dial, connected));
 		moq_tokio::panic::isolate(session)
-			.instrument(tracing::info_span!("conn", id))
+			.instrument(tracing::info_span!("conn", id, peer = %target.key))
 			.await
 			.context("cluster peer session panicked")?
 	}
@@ -533,7 +533,7 @@ impl Cluster {
 			Some(shared) => (shared, None),
 			None => {
 				let client = self.peer_config(true, Some(target))?.init()?;
-				let held = self.shared.dialers.hold(&client)?;
+				let held = self.shared.dialers.hold(&client, &target.key)?;
 				(client, Some(held))
 			}
 		};

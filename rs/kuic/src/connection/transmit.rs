@@ -1056,7 +1056,7 @@ impl<R: Route> Conn<R> {
 
 			let p = &mut self.paths[path];
 			self.qlog
-				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_dst_cid);
 		}
 
 		// Exhausting the packet spaces also catches a partial poll that drains the source.

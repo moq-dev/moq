@@ -329,7 +329,7 @@ impl<P: Copy> PacketBuilder<P> {
 
 		let len = buffer.len() - encode_start;
 		conn.qlog
-			.emit_packet_sent(self.exact_number, len, self.space, now, conn.orig_rem_cid);
+			.emit_packet_sent(self.exact_number, len, self.space, now, conn.orig_dst_cid);
 
 		(len, pad)
 	}

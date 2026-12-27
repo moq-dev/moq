@@ -6,7 +6,7 @@ use url::Url;
 
 use super::*;
 use super::{
-	dial::{DialCommands, DialMap, DialSource, DialersPhase, PeerTarget, lan_addresses},
+	dial::{ClientClose, DialCommands, DialMap, DialSource, DialersPhase, PeerTarget, lan_addresses},
 	mesh::Mesh,
 	peer::{PeerScope, is_legacy_peer, peer_url},
 	remote::Redial,
@@ -2089,7 +2089,12 @@ async fn an_undialable_late_peer_is_not_redialed() {
 	.expect("an undialable peer is still being redialed")
 	.expect("skipped");
 	let text = logs.text();
-	assert!(text.contains("can't be dialed"), "{text}");
+	let line = text.lines().find(|line| line.contains("can't be dialed"));
+	let span = line.and_then(|line| line.split_once("conn{id=")?.1.split_once('}'));
+	assert!(
+		span.is_some_and(|(fields, _)| fields.ends_with(" peer=ftp://peer.example/")),
+		"{text}"
+	);
 	assert!(!text.contains("private"), "{text}");
 }
 
@@ -2280,6 +2285,25 @@ async fn a_critical_failure_closes_the_dials() {
 	}
 }
 
+/// A client whose close fails is logged with the peer it dialed.
+#[tokio::test]
+async fn a_failed_client_close_names_its_peer() {
+	let logs = crate::connection::logs::Logs::default();
+	let _capture = logs.capture();
+	let dialers = Dialers::new();
+	match &mut *dialers.lock() {
+		DialersPhase::Open(state) => state.closing.push(ClientClose {
+			peer: PeerKey::canonicalize("https://user:pass@peer.example/?jwt=secret"),
+			close: Child::new("broken close", async { panic!("injected") }),
+		}),
+		DialersPhase::Closing(_) => panic!("closed"),
+	}
+	dialers.poll_closing(&kio::Waiter::noop());
+	let text = logs.text();
+	assert!(text.contains("peer=https://peer.example/"), "{text}");
+	assert!(!text.contains("secret") && !text.contains("pass"), "{text}");
+}
+
 /// A second close awaits the shutdown the first started, and still finishes it
 /// when the first caller gives up, so no caller returns while links are open.
 #[tokio::test]
@@ -2288,9 +2312,12 @@ async fn concurrent_closes_share_one_shutdown() {
 	// Stands in for a dropped guard's close, which holds the shutdown open.
 	let (background, closed) = tokio::sync::oneshot::channel::<()>();
 	match &mut *dialers.lock() {
-		DialersPhase::Open(state) => state.closing.push(Child::new("held close", async move {
-			let _ = closed.await;
-		})),
+		DialersPhase::Open(state) => state.closing.push(ClientClose {
+			peer: PeerKey::canonicalize("peer.example"),
+			close: Child::new("held close", async move {
+				let _ = closed.await;
+			}),
+		}),
 		DialersPhase::Closing(_) => panic!("closed"),
 	}
 	let first = tokio::spawn(crate::task::boxed({

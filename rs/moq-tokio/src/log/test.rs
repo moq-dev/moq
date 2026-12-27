@@ -52,6 +52,73 @@ fn a_cap_never_turns_a_target_up() {
 	);
 }
 
+/// The QUIC targets log past their cap only when a directive names them, through the whole
+/// subscriber, so it covers whichever filter this build has.
+#[test]
+fn only_a_named_quic_target_logs_past_its_cap() {
+	/// Whether each of the QUIC stack, its driver, `tungstenite`, `rustls` and `kuic_sock` logs at debug.
+	fn debugs(level: tracing::Level, rust_log: Option<&str>) -> [bool; 5] {
+		let written = Output::default();
+		let writer = written.clone();
+		let layer = output(move || writer.clone()).with_ansi(false);
+		let _guard = Log::new(level).subscriber(rust_log, layer).unwrap().set_default();
+		tracing::debug!(target: "kuic::connection", "QUIC");
+		tracing::debug!(target: "moq_tokio::quic::driver::connection", "DRIVER");
+		tracing::debug!(target: "tungstenite::handshake::client", "JWT");
+		tracing::debug!(target: "rustls::client", "TLS");
+		tracing::debug!(target: "kuic_sock::shard", "SOCK");
+		let written = written.take();
+		["QUIC", "DRIVER", "JWT", "TLS", "SOCK"].map(|message| written.contains(message))
+	}
+	use tracing::Level;
+
+	// Broad levels, and directives that only cover the QUIC targets by prefix, keep every cap.
+	for (level, rust_log) in [
+		(Level::DEBUG, None),
+		(Level::TRACE, None),
+		(Level::INFO, Some("debug")),
+		(Level::INFO, Some("trace")),
+		(Level::INFO, Some("trace,tungstenite=trace,rustls=debug")),
+		(Level::INFO, Some("trace,kuic=trace,moq_tokio=trace")),
+	] {
+		assert_eq!(
+			debugs(level, rust_log),
+			[false, false, false, false, true],
+			"{level} {rust_log:?}"
+		);
+	}
+
+	for (rust_log, expected) in [
+		("info,kuic::=debug", [true, false, false, false, false]),
+		("info,moq_tokio::quic::driver=debug", [false, true, false, false, false]),
+		(
+			"info,kuic::=debug,moq_tokio::quic::driver=debug,tungstenite=trace,rustls=trace",
+			[true, true, false, false, false],
+		),
+		("trace,kuic::=warn", [false, false, false, false, true]),
+		// A bare target means everything it logs.
+		("info,kuic::", [true, false, false, false, false]),
+		("info,kuic::connection=debug", [true, false, false, false, false]),
+	] {
+		assert_eq!(debugs(Level::INFO, Some(rust_log)), expected, "{rust_log}");
+	}
+}
+
+/// The span that names a connection in the QUIC stack's logs is on by default, though its
+/// target is capped.
+#[test]
+fn the_default_level_keeps_the_driver_span() {
+	let written = Output::default();
+	let writer = written.clone();
+	let _guard = Log::default()
+		.subscriber(None, output(move || writer.clone()).with_ansi(false))
+		.unwrap()
+		.set_default();
+	tracing::info_span!(target: "moq_tokio::quic::driver::connection", "drive", cid = 7)
+		.in_scope(|| tracing::warn!(target: "kuic::connection", "refused"));
+	assert!(written.take().contains("drive{cid=7}: kuic::connection: refused"));
+}
+
 #[test]
 fn tungstenite_never_logs_handshake_requests() {
 	for rust_log in [
@@ -100,7 +167,7 @@ fn quic_needs_an_explicit_target_above_info() {
 #[test]
 fn explicit_quic_directives_override_only_the_named_targets() {
 	for (rust_log, expected) in [
-		("info,kuic=debug", [true, true, false, false]),
+		("info,kuic=debug", [false, false, false, false]),
 		("info,kuic::=debug", [false, true, false, false]),
 		("info,kuic::connection=trace", [false, true, true, false]),
 		("info,moq_tokio::quic::driver=trace", [false, false, false, true]),
@@ -132,7 +199,7 @@ fn reloading_the_filter_keeps_caps() {
 		Some(LevelFilter::INFO)
 	);
 	let _guard = subscriber.set_default();
-	let rust_log = "info,tungstenite::handshake=trace,kuic=trace,moq_net=trace";
+	let rust_log = "info,tungstenite::handshake=trace,kuic::=trace,moq_net=trace";
 	handle.reload(log.filter(Some(rust_log)).unwrap()).unwrap();
 	tracing::debug!(target: "tungstenite::handshake::client", "Request: GET /?jwt=s3cret");
 	assert_eq!(written.take(), "");

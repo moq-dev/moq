@@ -223,8 +223,8 @@ pub(crate) struct Conn<R: Route> {
 	peer_params: TransportParameters,
 	/// Source ConnectionId of the first packet received from the peer
 	orig_rem_cid: ConnectionId,
-	/// Destination ConnectionId sent by the client on the first Initial
-	initial_dst_cid: ConnectionId,
+	/// Destination ConnectionId sent by the client on its first Initial, before any Retry
+	orig_dst_cid: ConnectionId,
 	/// The value that the server included in the Source Connection ID field of a Retry packet, if
 	/// one was received
 	retry_src_cid: Option<ConnectionId>,
@@ -306,6 +306,7 @@ impl<R: Route> Conn<R> {
 			grease_quic_bit,
 			transport_config: config,
 			init_cid,
+			orig_dst_cid,
 			loc_cid,
 			rem_cid,
 			remote,
@@ -380,7 +381,7 @@ impl<R: Route> Conn<R> {
 			key_phase_size,
 			peer_params: TransportParameters::default(),
 			orig_rem_cid: rem_cid,
-			initial_dst_cid: init_cid,
+			orig_dst_cid,
 			retry_src_cid: None,
 			endpoint_events: VecDeque::new(),
 			draining_reported: false,
@@ -744,6 +745,10 @@ impl<R: Route> Conn<R> {
 
 	pub fn is_drained(&self) -> bool {
 		self.state.is_drained()
+	}
+
+	pub fn orig_dst_cid(&self) -> ConnectionId {
+		self.orig_dst_cid
 	}
 
 	pub fn remote_address(&self) -> SocketAddr {

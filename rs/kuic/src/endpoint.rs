@@ -909,6 +909,7 @@ impl Endpoint {
 			crypto,
 			incoming_idx,
 			improper_drop_warner,
+			token,
 			..
 		} = incoming;
 		improper_drop_warner.dismiss();
@@ -920,6 +921,7 @@ impl Endpoint {
 			grease_quic_bit: self.config.grease_quic_bit,
 			transport_config: Arc::new(server_config.transport.clone()),
 			init_cid: dst_cid,
+			orig_dst_cid: token.orig_dst_cid,
 			loc_cid,
 			rem_cid: src_cid,
 			remote: addresses.remote,
@@ -1196,6 +1198,8 @@ impl Endpoint {
 				grease_quic_bit: self.config.grease_quic_bit,
 				transport_config,
 				init_cid,
+				// Only a client's connection starts here, so no Retry came before it
+				orig_dst_cid: init_cid,
 				loc_cid,
 				rem_cid,
 				remote: addresses.remote,

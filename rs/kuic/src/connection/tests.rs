@@ -101,7 +101,7 @@ fn large_initial_token_leaves_room_for_close() {
 			)
 			.unwrap();
 		let conn = conn.one();
-		let keys = conn.crypto.initial_keys(conn.initial_dst_cid, Side::Server);
+		let keys = conn.crypto.initial_keys(conn.orig_dst_cid, Side::Server);
 		let space = &mut conn.paths[route::OnlyPath].spaces[SpaceId::Initial];
 		for pn in (0..32).step_by(2) {
 			space.pending_acks.insert_one(pn, now);

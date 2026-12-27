@@ -518,11 +518,25 @@ pub(super) enum DialersPhase {
 pub(super) struct DialersState {
 	/// Client shared by non-LAN peers for static/API dials or a fixed port.
 	pub(super) shared_client: Option<moq_tokio::Client>,
-	pub(super) clients: HashMap<u64, moq_tokio::Client>,
+	pub(super) clients: HashMap<u64, (PeerKey, moq_tokio::Client)>,
 	next: u64,
 	/// The closes of clients whose [`Held`] guard dropped, polled by
 	/// [`Started::run`] and drained by the shutdown.
-	pub(super) closing: kio::Tasks<Child<()>>,
+	pub(super) closing: kio::Tasks<ClientClose>,
+}
+
+/// The close of the client that dialed `peer`.
+pub(super) struct ClientClose {
+	pub(super) peer: PeerKey,
+	pub(super) close: Child<()>,
+}
+
+impl kio::Task for ClientClose {
+	type Output = anyhow::Result<()>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Self::Output> {
+		self.close.poll(waiter)
+	}
 }
 
 impl DialersState {
@@ -549,16 +563,16 @@ impl Dialers {
 		self.state.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Keep `client` until [`Self::close`] or until the guard drops, which queues its
+	/// Keep `client`, which dials `peer`, until [`Self::close`] or until the guard drops, which queues its
 	/// close for [`Self::poll_closing`].
-	pub(super) fn hold(&self, client: &moq_tokio::Client) -> anyhow::Result<Held> {
+	pub(super) fn hold(&self, client: &moq_tokio::Client, peer: &PeerKey) -> anyhow::Result<Held> {
 		let mut phase = self.lock();
 		let DialersPhase::Open(state) = &mut *phase else {
 			anyhow::bail!("cluster closed");
 		};
 		let id = state.next;
 		state.next += 1;
-		state.clients.insert(id, client.clone());
+		state.clients.insert(id, (peer.clone(), client.clone()));
 		Ok(Held {
 			id,
 			dialers: self.clone(),
@@ -580,9 +594,9 @@ impl Dialers {
 	/// lifetime: an empty set is only drained for now.
 	pub(super) fn poll_closing(&self, waiter: &kio::Waiter) {
 		if let DialersPhase::Open(state) = &mut *self.lock() {
-			let _ = state.closing.poll_each(waiter, |_, res| {
+			let _ = state.closing.poll_each(waiter, |ClientClose { peer, .. }, res| {
 				if let Err(err) = res {
-					tracing::warn!(%err, "cluster client close failed");
+					tracing::warn!(%err, %peer, "cluster client close failed");
 				}
 			});
 		}
@@ -616,8 +630,8 @@ impl Dialers {
 		} = state;
 		// Issue each QUIC close synchronously, before stopping a dial can drop
 		// its connection and send the generic cancellation reason instead.
-		let closed =
-			futures_util::future::join_all(clients.into_values().chain(shared_client).map(moq_tokio::Client::close));
+		let clients = clients.into_values().map(|(_, client)| client).chain(shared_client);
+		let closed = futures_util::future::join_all(clients.map(moq_tokio::Client::close));
 		stop.send_replace(true);
 		async move {
 			closed.await;
@@ -641,12 +655,15 @@ impl Drop for Held {
 		let DialersPhase::Open(state) = &mut *phase else {
 			return;
 		};
-		let Some(client) = state.clients.remove(&self.id) else {
+		let Some((peer, client)) = state.clients.remove(&self.id) else {
 			return;
 		};
 		// `close` sends now, so the peer hears it before the cancel of the session the
 		// dial dropped beside this guard, which other tasks send.
-		state.closing.push(Child::new("cluster client close", client.close()));
+		state.closing.push(ClientClose {
+			peer,
+			close: Child::new("cluster client close", client.close()),
+		});
 	}
 }
 

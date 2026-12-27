@@ -875,6 +875,33 @@ async fn runner_yields_to_shutdown_even_without_backoff() {
 	assert_eq!(node.shutdown.drained().await.forced, 0);
 }
 
+/// Every retry of one link names the same peer, the ID its dials carry.
+#[kio::test]
+async fn runner_names_its_peer_when_it_retries() {
+	let logs = crate::logs::Logs::default();
+	let _capture = logs.capture();
+	let node = Node::new();
+	let link = node.cluster.peer_link(Link::Peer);
+	let mut dials = 0;
+	let mut config = cluster::PeerLinkConfig::default();
+	config.backoff.timeout = Some(Duration::from_secs(10));
+	let run = link.run(config, |_| {
+		dials += 1;
+		std::future::ready(Err(anyhow::anyhow!("offline")))
+	});
+	run.await.unwrap_err();
+	assert!(dials > 1);
+
+	let text = logs.text();
+	let peers: Vec<&str> = text
+		.lines()
+		.filter(|line| line.contains("retrying peer link"))
+		.map(|line| line.split_once("peer=").expect("a retry without its peer").1)
+		.collect();
+	assert!(peers.len() > 1, "{text}");
+	assert!(peers.iter().all(|peer| *peer == peers[0]), "{text}");
+}
+
 #[kio::test]
 async fn runner_waits_out_a_young_peer_even_when_goaway_names_a_uri() {
 	let (node, peer) = (Node::new(), Node::new());

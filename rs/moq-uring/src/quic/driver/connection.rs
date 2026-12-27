@@ -46,6 +46,8 @@ pub(crate) struct Inner {
 	/// congestion controller probes
 	pub(crate) probe: moq_net::transport::Probe,
 	pub(crate) state: RefCell<State>,
+	/// Names the connection in what kuic logs, entered by the driver and by packet ingress
+	pub(crate) span: tracing::Span,
 	/// The worker driving this connection, which anything layered on it
 	/// (the WebTransport handshake, say) runs on too.
 	pub(crate) owner: Owner,
@@ -495,7 +497,9 @@ pub(crate) fn launch(
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
 	record(&wire, &conn.stats());
+	let span = tracing::info_span!("drive", cid = %conn.orig_dst_cid());
 	let shared = Rc::new(Inner {
+		span: span.clone(),
 		wire,
 		remote: Default::default(),
 		probe: moq_net::transport::Probe::new(),
@@ -514,7 +518,13 @@ pub(crate) fn launch(
 		turn: 0,
 		trains: 0,
 	};
-	let future = async move { kio::wait(|waiter| driver.poll(waiter)).await };
+	let future = async move {
+		kio::wait(|waiter| {
+			let _span = span.enter();
+			driver.poll(waiter)
+		})
+		.await
+	};
 	(shared, future)
 }
 
