@@ -26,5 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - links to `doc/migrate/`
 - [flagship-examples](/quest/0.22.x/adoption/flagship-examples.md) - runnable standalone examples backing the guides

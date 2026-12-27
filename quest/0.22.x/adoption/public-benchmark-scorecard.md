@@ -31,4 +31,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [head-to-head-protocol-bench](/quest/0.22.x/adoption/head-to-head-protocol-bench.md) - adds MoQ vs WebRTC/WHEP vs LL-HLS and `hls.js`/`livekit-client` bundle comparisons
-- [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - cites headline numbers in `README.md`

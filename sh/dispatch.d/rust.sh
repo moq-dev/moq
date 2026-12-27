@@ -15,7 +15,7 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
 # A crate change can break a fence too, but selecting every rs/ diff cost the
 # queue a minute each; Weekly release's `just gate` catches that drift.
-module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$|\.rustfmt\.toml$)' \
+module rs_snippets '^(README\.md$|doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$|\.rustfmt\.toml$)' \
     tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over the crates in rs's selection that name a
 # platform (sh/rs/select.sh), so a platform-gated error

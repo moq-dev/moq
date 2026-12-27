@@ -169,6 +169,7 @@ run = 'python3 sh/js/workspace.py test --units $QUEST_UNITS'
 [tests.js-doc]
 tier = "pr"
 paths = [
+    "README.md",
     "doc/",
     "js/",
     "drafts/",

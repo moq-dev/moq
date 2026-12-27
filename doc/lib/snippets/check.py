@@ -22,7 +22,16 @@ def samples(lang):
     # Count only this language's fences, so prose edits never invalidate a prelude.
     tree, tags = ("rs", ("rust", "rs")) if lang == "rust" else ("js", ("ts", "typescript"))
     files = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "doc/*.md", f"{tree}/*/README.md"],
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "README.md",
+            "doc/*.md",
+            f"{tree}/*/README.md",
+        ],
         encoding="utf-8",
     )
     for path in files.splitlines():

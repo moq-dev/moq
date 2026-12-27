@@ -29,7 +29,7 @@ Start with the [web components](#web-components) for media playback or publishin
 
 ## Web components
 
-No framework or build step required:
+No framework or build step required. This page plays a public test stream and publishes your camera:
 
 ```html
 <script type="module">
@@ -37,14 +37,16 @@ No framework or build step required:
     import "https://esm.sh/@moq/publish/element";
 </script>
 
-<moq-publish url="https://relay.example.com/anon" name="room/alice.hang" source="camera">
-    <video muted autoplay></video>
-</moq-publish>
-
-<moq-watch url="https://relay.example.com/anon" name="room/alice.hang">
+<moq-watch url="https://cdn.moq.dev/demo" name="bbb.hang" muted>
     <canvas></canvas>
 </moq-watch>
+
+<moq-publish url="https://cdn.moq.dev/anon" name="my-room/camera.hang" source="camera">
+    <video muted autoplay></video>
+</moq-publish>
 ```
+
+Anything on `/anon` is public, so pick your own name. To watch your camera, point a `<moq-watch>` at the same `url` and `name`.
 
 With a bundler, run `bun add @moq/watch @moq/publish` and import `/element` (and optionally `/ui` for controls). Every HTML attribute mirrors a reactive JS property, and the underlying pipelines (`broadcast`, `video`, `audio`, `signals`) are exposed directly. See [Framework Integration](/lib/js/frameworks) for React, Next.js, Vue, Nuxt, and Svelte examples.
 

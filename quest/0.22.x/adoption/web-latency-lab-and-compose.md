@@ -35,7 +35,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384) - downstream issue to host `lab.html` publicly at `moq.dev/lab`
-- [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - links `demo/compose.yml` and the lab from `README.md`
 
 ## Closes
 
