@@ -19,9 +19,9 @@ pass together on the same head before closing it.
 Boundaries and non-goals:
 
 - Separate from the earlier cache-oracle regressions, [#14198](https://github.com/moq-dev/moq/issues/14198)–[#14203](https://github.com/moq-dev/moq/issues/14203)
-  and [#14261](https://github.com/moq-dev/moq/issues/14261), which [#14304](https://github.com/moq-dev/moq/pull/14304),
-  [#14336](https://github.com/moq-dev/moq/pull/14336), and
-  [#14351](https://github.com/moq-dev/moq/pull/14351) fix.
+  and [#14261](https://github.com/moq-dev/moq/issues/14261), which [#14304](https://github.com/moq-dev/moq/pull/14304)
+  and [#14336](https://github.com/moq-dev/moq/pull/14336) fix, but for #14261: a relay that
+  dropped an idle track copy judges the next one by its own arrivals.
 - Changing the random sweep harness to continue past the first minimized failure
   is out of scope for these product fixes; file a separate harness issue if
   needed.

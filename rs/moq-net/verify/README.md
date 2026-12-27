@@ -51,8 +51,7 @@ quest gate just test resume-reader
 - [`release_model`](../src/model/resume/test/release_model.rs) has the cache let go of a group past its max age: a reader holding it reads on, and a new one asks the serving route again.
 
 A live reader can join after a reset and drain a settled tail even when the whole copy fails.
-This needs no transition in [FailoverChain](failover/FailoverChain.tla), where one reader follows
-the track from the start and no group goes stale, or in `reader_model`, where groups arrive whole.
+This needs no transition in `reader_model`, where groups arrive whole.
 [`a_received_end_settles_only_past_an_unfinished_group`](../src/model/track/test.rs) checks the
 two readers across cache expiry. [The QUIC relay test](../../moq-relay/tests/integration/quic_sim.rs)
 checks the reset and clean close on the wire.

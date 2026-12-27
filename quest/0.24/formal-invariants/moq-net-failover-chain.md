@@ -2,7 +2,7 @@
 
 ## Goal
 
-`moq-net`'s multi-hop relay failover, standby demotion, and source-closure-versus-copy-failure state machines (`rs/moq-net/src/model/{front,origin,standby,resume,group,track}.rs` and `rs/moq-net/src/lite/subscriber.rs`) run directly as pure `klaw` / `klaw::live` checks in `cargo nextest` covering every safety and liveness case formerly modeled in `FailoverChain.tla` plus source-closure-before-copy-failure ordering, with every unverified implicit invariant on this path extracted and proved or refuted with a counterexample fix/quest. (The 235-commit-stale `FailoverChain.tla` and `verify-failover` skill are deleted ahead of `0.24` by `/quest/0.22.0/revert-carry-and-retire-failover-tla.md`.)
+`moq-net`'s multi-hop relay failover, standby demotion, and source-closure-versus-copy-failure state machines (`rs/moq-net/src/model/{front,origin,standby,resume,group,track}.rs` and `rs/moq-net/src/lite/subscriber.rs`) run directly as pure `klaw` / `klaw::live` checks in `cargo nextest` covering every safety and liveness case formerly modeled in `FailoverChain.tla` plus source-closure-before-copy-failure ordering, with every unverified implicit invariant on this path extracted and proved or refuted with a counterexample fix/quest. (The 235-commit-stale `FailoverChain.tla` and `verify-failover` skill were deleted ahead of `0.24` in [moq-dev/moq#14591](https://github.com/moq-dev/moq/pull/14591); read them with `git show 6d5ce4c513:rs/moq-net/verify/failover/FailoverChain.tla`.)
 
 Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization; `js/net` relies on shared vectors and interop until a measured `rattle2` replacement exists); no new TLA+ models; coordinate with [route-forward-states](/quest/0.24/route-forward-states.md) rather than duplicating its refactor.
 
@@ -24,12 +24,11 @@ Reusable commits from closed [moq-dev/moq#12660](https://github.com/moq-dev/moq/
 - `d81adde4fc` (`test(net): prove resume and failover with klaw`): the `Front::step` replay harness and `klaw::live` `Property::leads_to` wiring in `rs/moq-net/src/model/formal_model.rs` (plus the comment updates in `rs/moq-net/tests/integration/failover_chain.rs` and `rs/moq-net/verify/README.md`) are a minimal structural reference only; its `FrontState` drove a single linear 6-step path with no route failover or source-closure-vs-copy-failure interleaving, so rebuild the machine around real multi-route failover and source-closure ordering.
 
 Documentation checklist (once the `klaw` / `klaw::live` checks and their mutants/witnesses pass):
-- Point `rs/moq-net/verify/README.md` and `rs/moq-net/tests/integration/failover_chain.rs` to the new Rust `klaw` check (deleting any leftover `FailoverChain.tla` / `verify-failover` artifacts if `/quest/0.22.0/revert-carry-and-retire-failover-tla.md` has not already removed them).
+- Point `rs/moq-net/verify/README.md` and `rs/moq-net/tests/integration/failover_chain.rs` to the new Rust `klaw` check.
 
 Public API: none. Wire: none.
 
 ## Related
 
-- [Revert #14351 (Carry side-table) and delete stale FailoverChain.tla](/quest/0.22.0/revert-carry-and-retire-failover-tla.md) - removes the stale TLA+ spec and skill ahead of `0.24`
 - [Writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - replaces per-viewer `resume::Reader` with writer-side `TrackLog` failover; retarget this multi-hop `klaw` check onto `TrackLog` if that quest lands first
 - [A route's forwarding and advertising decide reachability in one place](/quest/0.24/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes

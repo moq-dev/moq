@@ -1100,6 +1100,16 @@ impl Report {
 				.any(|read| read.hops >= hops && read.follows(Topology::Warm, at))
 	}
 
+	/// Whether the relay `hops` past the publisher had no live feed at some point of `span`, so it may
+	/// have dropped its copy of the track and all it knew.
+	fn unfed(&self, hops: usize, span: std::ops::Range<Duration>) -> bool {
+		// Only these end a feed.
+		let left = self.reads.iter().filter_map(|read| read.cancelled);
+		let ends = left.chain(self.truth.finished).chain(self.truth.vanished);
+		ends.chain([span.start])
+			.any(|at| span.contains(&at) && !self.fed(hops, at))
+	}
+
 	/// Whether something past group `start` was a whole `max_age` old by `at`, which gives it up on
 	/// a hop that never heard of a group inserted between them since.
 	fn outlived(&self, start: u64, at: Duration, max_age: Duration) -> bool {
@@ -1152,13 +1162,15 @@ impl Report {
 				.iter()
 				.filter(move |(arrived, _)| *arrived <= at)
 		};
-		// One still open when the hop let its feed go is reset there, and arrives anew after.
+		// One still open when the hop let its feed go is reset there, and arrives anew after. So does a
+		// whole one, once the hop dropped the copy it came in.
 		let reset = move |arrived: Duration, start: u64| {
 			let open = self.truth.groups[&start]
 				.end
 				.as_ref()
 				.is_none_or(|end| end.at > arrived);
-			open && arrivals().any(|(again, key)| *key == start && *again > arrived)
+			arrivals()
+				.any(|(again, key)| *key == start && *again > arrived && (open || self.unfed(hops, arrived..*again)))
 		};
 		// One that came less than a max age ago is not cut short here yet, whatever it was above.
 		let stands = move |arrived: Duration, key: u64| {
@@ -1324,6 +1336,34 @@ mod test {
 		read.tunes[0].2.push(Topology::Warm);
 		read.answers[2].groups.extend(answer(&[1]).groups);
 		assert!(judge(&case, &report).is_empty());
+	}
+
+	/// A relay dates a successor by the copy it holds: a copy dropped between readers takes the
+	/// first arrival with it, and one a reader kept fed does not.
+	#[test]
+	fn a_dropped_copy_forgets_when_a_successor_arrived() {
+		let sub = Subscription::default();
+		let (_, mut report) = racing(Request::Subscribe(sub), [answer(&[1]), answer(&[1]), answer(&[1])]);
+		let secs = Duration::from_secs;
+		report.reads[0].at = Duration::ZERO;
+		report.arrivals[0] = vec![(secs(1), 1), (secs(6), 0), (secs(10), 1)];
+		let held = |report: &Report| report.unspent(1, 0, secs(10), secs(1)).next().is_some();
+		assert!(!held(&report), "the feed never stopped, so the first arrival stands");
+
+		report.reads[0].cancelled = Some(secs(2));
+		assert!(held(&report), "the reader left, and the copy with it");
+		assert!(
+			!report.unfed(1, secs(1)..secs(2)),
+			"the feed ends as the reader leaves, not before"
+		);
+
+		report.reads[0].cancelled = None;
+		report.truth.finished = Some(secs(3));
+		assert!(held(&report), "a finished track has no feed to hold its copy");
+
+		// Without a second arrival the first is all there is, however long ago the copy went.
+		report.arrivals[0].pop();
+		assert!(!held(&report));
 	}
 
 	#[test]

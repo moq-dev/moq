@@ -355,14 +355,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Warm needs a runner of its own. The rest leg takes every other
-        # config, so a new one is checked without editing this list. A new
-        # leg goes last, since each leg's cache key holds its index.
+        # A spec outside these paths needs a leg of its own. A new leg goes
+        # last, since each leg's cache key holds its index.
         include:
           - name: warm
             paths: rs/kixel-net/verify/warm
-          - name: rest
-            paths: ":!rs/kixel-net/verify/warm"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -163,12 +163,10 @@ impl TrackState {
 			self.trim_stamps(key);
 		}
 		if self.data.eviction.departed.range(below..key).next().is_none() {
-			self.data.eviction.departed.insert(
-				key,
-				Departed {
-					arrived: slot.superseded_at(),
-				},
-			);
+			self.data
+				.eviction
+				.departed
+				.insert(key, Departed { arrived: slot.arrived });
 			self.forget_departed_above(key);
 		}
 	}
@@ -528,7 +526,7 @@ impl TrackState {
 		let arrival = self.arrival(key, servable);
 		match self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
 			Some((gone, record)) => Some((gone, record.arrived)),
-			None => arrival.map(|slot| (slot.group.start, slot.superseded_at())),
+			None => arrival.map(|slot| (slot.group.start, slot.arrived)),
 		}
 	}
 
@@ -580,7 +578,7 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 	) -> Option<crate::clock::Instant> {
 		let Some(superseded) = superseded else {
-			return arrival.map(Slot::superseded_at);
+			return arrival.map(|slot| slot.arrived);
 		};
 		let mut last = superseded.0.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(recorded) = &*last
@@ -592,10 +590,10 @@ impl TrackState {
 		}
 		*last = arrival.map(|slot| Successor {
 			key: slot.group.start,
-			arrived: slot.superseded_at(),
+			arrived: slot.arrived,
 			fate: slot.group.fate(),
 		});
-		arrival.map(Slot::superseded_at)
+		arrival.map(|slot| slot.arrived)
 	}
 
 	/// Whether the group at `key` has drifted further behind `edge` than `budget`
