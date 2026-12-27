@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Real-browser transport and media benchmarks against a temporary relay.
 #
-#     bench/browser/run.sh [BASE] [--smoke] [--rounds N] [--scenarios transport,cmaf,media,racing,stats]
+#     bench/browser/run.sh [BASE] [--smoke] [--rounds N] [--warmup N] [--timeout SECONDS]
+#                          [--scenarios micro,transport,cmaf,media,racing,stats]
+#
+# With no --scenarios, everything runs: the in-memory microbenchmarks (micro),
+# this harness's own tests, and every relay scenario. --scenarios runs only what
+# it names: no harness tests, and no relay when it names only micro.
 #
 # Variants, each bundled from the same page sources:
 #   current  this checkout, the reference
@@ -12,8 +17,9 @@
 # --smoke checks correctness only, so it drops the aa and copy controls and
 # runs each micro benchmark once.
 #
-# The run directory is always kept: report.json, gzipped Chrome traces, and the
-# relay log and page consoles. See bench/browser/README.md.
+# The run directory is always kept: each microbenchmark's JSON and, from the relay
+# scenarios, report.json, gzipped Chrome traces, the relay log and page consoles.
+# See bench/browser/README.md.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -24,10 +30,19 @@ source "$WORKSPACE/test/lib/harness.sh"
 
 RERUN="$(harness_env BENCH_PROFILE RELAY_BIN BROWSER_BIN)just bench-browser$(harness_argv "$@")"
 
+# The arguments joined by commas.
+join() {
+    local IFS=,
+    echo "$*"
+}
+
 ARGS=("$@")
 BASE=
 SMOKE=
 DRIVER=()
+SCENARIOS=
+# The last argument only a relay scenario reads.
+RELAY_ONLY=
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --smoke)
@@ -40,7 +55,12 @@ while [[ $# -gt 0 ]]; do
                 echo "error: $1 requires a value" >&2
                 exit 2
             fi
-            DRIVER+=("$1" "$2")
+            if [[ $1 == --scenarios ]]; then
+                SCENARIOS="$2"
+            else
+                DRIVER+=("$1" "$2")
+                RELAY_ONLY="$1"
+            fi
             shift 2
             ;;
         -*)
@@ -53,10 +73,39 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             }
             BASE="$1"
+            RELAY_ONLY="base revision $1"
             shift
             ;;
     esac
 done
+
+# Selected before anything is built, so a typo fails at once and nothing unselected can fail the run.
+# `micro` runs here; driver.ts runs the rest against the relay.
+MICRO=1
+SELECTED=(transport cmaf media racing stats)
+if [[ -n $SCENARIOS ]]; then
+    MICRO=
+    SELECTED=()
+    if [[ ",$SCENARIOS," == *,,* ]]; then
+        echo "error: --scenarios has an empty name: $SCENARIOS" >&2
+        exit 2
+    fi
+    IFS=, read -ra requested <<<"$SCENARIOS"
+    for name in "${requested[@]}"; do
+        case "$name" in
+            micro) MICRO=1 ;;
+            transport | cmaf | media | racing | stats) SELECTED+=("$name") ;;
+            *)
+                echo "error: unknown scenario: $name (expected micro, transport, cmaf, media, racing or stats)" >&2
+                exit 2
+                ;;
+        esac
+    done
+    if [[ ${#SELECTED[@]} -eq 0 && -n $RELAY_ONLY ]]; then
+        echo "error: $RELAY_ONLY applies only to relay scenarios; use bench/browser/micro.ts to compare microbenchmarks" >&2
+        exit 2
+    fi
+fi
 
 # Evidence outlives the run, under the benchmark artifact root rather than $TMPDIR.
 export HARNESS_RUNS="${HARNESS_RUNS:-$WORKSPACE/target/bench/browser}"
@@ -84,7 +133,7 @@ done
 
 # ── build ───────────────────────────────────────────────────────────────────
 # One relay serves every variant: these benchmarks measure the browser, not the relay.
-if [[ -z $RELAY ]]; then
+if [[ ${#SELECTED[@]} -gt 0 && -z $RELAY ]]; then
     echo "building moq-relay ($PROFILE)..."
     flag=()
     [[ "$PROFILE" == "debug" ]] || flag=(--profile "$PROFILE")
@@ -107,10 +156,18 @@ if [[ -n $SMOKE ]]; then
     names=current
 fi
 # The in-memory paths share Chromium installation and artifact retention with this lane.
-for benchmark in frames drift ledger bandwidth replay resume-history buffered; do
-    bun micro.ts --bench "$benchmark" --out "$HARNESS_RUN/$benchmark.json" "${micro[@]}"
-done
-bun test ./fixture.test.ts ./summary.test.ts ./consoles.browser.ts
+ran=()
+if [[ -n $MICRO ]]; then
+    for benchmark in frames drift ledger bandwidth replay resume-history buffered; do
+        bun micro.ts --bench "$benchmark" --out "$HARNESS_RUN/$benchmark.json" "${micro[@]}"
+        ran+=("$benchmark")
+    done
+fi
+if [[ -z $SCENARIOS ]]; then
+    bun test ./fixture.test.ts ./summary.test.ts ./consoles.browser.ts
+fi
+[[ ${#SELECTED[@]} -gt 0 ]] || exit 0
+
 if [[ -n $BASE_COMMIT ]]; then
     # Bundled then removed at once: the run directory keeps evidence, not a checkout.
     base="$HARNESS_RUN/base"
@@ -148,7 +205,8 @@ fi
 # Spawned so a SIGTERM reaches teardown while the shell waits, instead of after the driver.
 status=0
 harness_spawn driver - bun driver.ts --relay "$url" --dist "$HARNESS_RUN/dist" --out "$HARNESS_RUN" \
-    --variants "$names" ${DRIVER[@]+"${DRIVER[@]}"}
+    --variants "$names" --scenarios "$(join "${SELECTED[@]}")" --micro "$(join ${ran[@]+"${ran[@]}"})" \
+    ${DRIVER[@]+"${DRIVER[@]}"}
 harness_wait "$HARNESS_PID" || status=$?
 if [[ $status -ne 0 ]]; then
     echo "── relay log tail ($HARNESS_RUN/relay.log) ──" >&2

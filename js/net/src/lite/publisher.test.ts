@@ -32,6 +32,7 @@ import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
 import { LATEST, topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type * as Track from "../track.ts";
+import { createOptions } from "../transport.test-util.ts";
 import { RESERVED } from "../util/key.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcast, ownClaim } from "./announce.ts";
@@ -5202,7 +5203,7 @@ async function saturatedGroup() {
 	// rather than rejecting it, whatever we asked for.
 	const requested: unknown[] = [];
 	pair.server.createUnidirectionalStream = async (options?: unknown) => {
-		requested.push(options);
+		requested.push(createOptions(options));
 		opening();
 		await slot;
 		return groupStream;

@@ -30,3 +30,9 @@ export function fakeTransport(members: Partial<WebTransport> = {}): WebTransport
 	};
 	return { ...idle, ...members };
 }
+
+/** What a transport reads from a create's options, which come through a getter it may never call. */
+export function createOptions(options: unknown): { sendOrder?: number; waitUntilAvailable?: boolean } {
+	const { sendOrder, waitUntilAvailable } = options as ReturnType<typeof createOptions>;
+	return { sendOrder, waitUntilAvailable };
+}

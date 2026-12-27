@@ -445,6 +445,28 @@ export interface Lines {
 	probe?: Getter<Probe>;
 }
 
+/**
+ * What a create asks of the transport, noting whether the transport reads `waitUntilAvailable`.
+ *
+ * A class rather than a literal with its own getter: V8 keeps a literal getter's closure in the
+ * hidden class it caches for the literal, which would hold the last session here after it closed.
+ */
+class CreateOptions {
+	sendOrder?: number;
+	readonly #wait: boolean;
+	readonly #read: () => void;
+
+	constructor(wait: boolean, read: () => void) {
+		this.#wait = wait;
+		this.#read = read;
+	}
+
+	get waitUntilAvailable(): boolean {
+		this.#read();
+		return this.#wait;
+	}
+}
+
 const sessions = new WeakMap<WebTransport, Lines>();
 
 /** The lines `quic`'s opens wait in, and its open group streams, shared by everything opening on it. */
@@ -458,13 +480,13 @@ export function lines(quic: WebTransport): Lines {
 	let silent = !websocket && isFirefox();
 	// `@types/web` doesn't declare `waitUntilAvailable` yet. 0 is the transport's default order,
 	// so it is left unset.
-	const options = (sendOrder: number, wait: boolean) => ({
-		...(sendOrder === 0 ? {} : { sendOrder }),
-		get waitUntilAvailable() {
+	const options = (sendOrder: number, wait: boolean) => {
+		const options = new CreateOptions(wait, () => {
 			silent = false;
-			return wait;
-		},
-	});
+		});
+		if (sendOrder !== 0) options.sendOrder = sendOrder;
+		return options;
+	};
 	const closed = quic.closed;
 	const unused = () => toTransport(StreamCode.Cancel, "unused stream");
 	const rtt = async () => {
