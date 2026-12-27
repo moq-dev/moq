@@ -5,6 +5,31 @@ use bytes::Bytes;
 use super::*;
 use crate::stream::Work;
 
+#[test]
+fn accept_backs_off_until_recovery_or_shutdown() {
+	let shared = Shared {
+		path: Default::default(),
+		output: Arc::default(),
+		streams: Mutex::default(),
+		closing: false.into(),
+	};
+	let (socket, _peer) = UnixStream::pair().unwrap();
+	let error = || Err(io::Error::other("accept failed"));
+	let mut incoming = [error(), error(), Ok(socket)].into_iter();
+	let mut pauses = Vec::new();
+	assert!(next_worker(&shared, &mut incoming, |delay| pauses.push(delay)).is_some());
+	assert_eq!(pauses, [Duration::from_millis(100); 2]);
+
+	let mut incoming = [error(), error()].into_iter();
+	assert!(
+		next_worker(&shared, &mut incoming, |_| {
+			shared.closing.store(true, std::sync::atomic::Ordering::Release);
+		})
+		.is_none()
+	);
+	assert_eq!(incoming.len(), 1);
+}
+
 fn frame(id: u32, rendition: u8, number: u64) -> protocol::Frame {
 	protocol::Frame {
 		id,

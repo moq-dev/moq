@@ -9,6 +9,7 @@ use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::{Condvar, Mutex};
@@ -155,23 +156,38 @@ impl Output {
 }
 
 pub(crate) fn listen(shared: &Arc<Shared>, listener: UnixListener) {
+	let mut incoming = listener.incoming();
 	let mut connection = 0u64;
-	for socket in listener.incoming() {
-		if shared.closing() {
-			break;
-		}
-		let socket = match socket {
-			Ok(socket) => socket,
-			Err(err) => {
-				tracing::error!(%err, "accept a worker");
-				continue;
-			}
-		};
+	while let Some(socket) = next_worker(shared, &mut incoming, std::thread::park_timeout) {
 		connection += 1;
 		if let Err(err) = accept(shared, connection, socket) {
 			tracing::error!(err = format!("{err:#}"), "start a worker connection");
 		}
 	}
+}
+
+fn next_worker(
+	shared: &Shared,
+	incoming: &mut impl Iterator<Item = io::Result<UnixStream>>,
+	mut pause: impl FnMut(Duration),
+) -> Option<UnixStream> {
+	while !shared.closing() {
+		let socket = incoming.next()?;
+		// The connection waking a blocked accept during shutdown isn't a worker.
+		if shared.closing() {
+			break;
+		}
+		match socket {
+			Ok(socket) => return Some(socket),
+			Err(err) => {
+				tracing::error!(%err, "accept a worker");
+				// Bound persistent failures to ten reports per second, and
+				// recheck shutdown before blocking on another accept.
+				pause(Duration::from_millis(100));
+			}
+		}
+	}
+	None
 }
 
 fn accept(shared: &Arc<Shared>, connection: u64, socket: UnixStream) -> Result<()> {

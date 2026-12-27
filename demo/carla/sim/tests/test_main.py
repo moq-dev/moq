@@ -3,10 +3,12 @@ import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from moq_carla_sim import main as main_module
+from moq_carla_sim.bridge import encode_hello
 from moq_carla_sim.main import broadcast_path, default_trucks, driver_prefix, parse_args
 from moq_carla_sim.watchdog import Heartbeat
 
@@ -238,3 +240,62 @@ def test_bridge_eof_before_destroy_and_destroy_before_relay_close(
         assert events[7:] == ["destroy", "session.close", "destroy"]
     else:
         assert events[6:] == ["destroy", "destroy"]
+
+
+@pytest.mark.parametrize("stall", ["hello", "relay", "config"])
+def test_startup_timeout_disconnects_before_destroy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stall: str
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    world = Mock(trucks=[SimpleNamespace(name="truck1")])
+    monkeypatch.setattr(main_module.World, "connect", lambda *_: world)
+    monkeypatch.setattr(main_module, "Watchdog", Mock())
+    relay = Mock()
+    reached = []
+
+    class Connect:
+        async def __aenter__(self):
+            reached.append("relay")
+            if stall == "relay":
+                await never_fails()
+            return relay
+
+        async def __aexit__(self, *_exc):
+            world.destroy.assert_called()
+            reached.append("closed")
+
+    monkeypatch.setattr(main_module.moq, "connect", lambda _: Connect(), raising=False)
+
+    async def scenario(peer: socket.socket, worker: socket.socket) -> None:
+        # Preconnect so the zero deadline expires at the stalled await, without
+        # timing socket setup or relying on the host's scheduling latency.
+        reader, writer = await asyncio.open_unix_connection(sock=worker)
+
+        async def connected(*_args, **_kwargs):
+            world.ready.assert_called_once()
+            reached.append("hello")
+            if stall != "hello":
+                reader.feed_data(bytes.fromhex("03000000810100"))
+            return reader, writer
+
+        monkeypatch.setattr(asyncio, "open_unix_connection", connected)
+        peer.setblocking(False)
+        requests = bytearray()
+
+        def destroy() -> None:
+            while data := peer.recv(4096):
+                requests.extend(data)
+            assert requests.startswith(encode_hello())
+
+        world.destroy.side_effect = destroy
+        with pytest.raises(TimeoutError):
+            await main_module.run(parse_args(["--carla-timeout", "0"]))
+        world.destroy.assert_called()
+        assert (len(requests) > len(encode_hello())) == (stall == "config")
+        assert (
+            reached == {"hello": ["hello"], "relay": ["hello", "relay"], "config": ["hello", "relay", "closed"]}[stall]
+        )
+
+    worker, peer = socket.socketpair()
+    with peer:
+        asyncio.run(scenario(peer, worker))

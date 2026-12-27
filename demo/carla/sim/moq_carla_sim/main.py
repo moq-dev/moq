@@ -65,7 +65,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--location", default=None, help="human-readable label echoed in telemetry")
     parser.add_argument("--carla-host", default="127.0.0.1")
     parser.add_argument("--carla-port", type=int, default=2000)
-    parser.add_argument("--carla-timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--carla-timeout",
+        type=float,
+        default=30.0,
+        help="seconds per CARLA RPC, bridge hello, relay connection and truck video setup (default: %(default)s)",
+    )
     parser.add_argument("--traffic-manager-port", type=int, default=8000)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
@@ -237,17 +242,23 @@ async def run(args: argparse.Namespace) -> None:
         # Keep the relay open through cleanup, including when starting a truck
         # fails. Closing a dead relay can hang, and actors outlive this process.
         async with contextlib.AsyncExitStack() as relay:
-            bridge = await connect_bridge(args.bridge_socket)
+            # The parked clock still beats and supervise hasn't armed the loop
+            # watchdog yet. Give each handshake and each truck's encoder probe
+            # the same deadline as a CARLA RPC, outside the cleanup paths.
+            async with asyncio.timeout(args.carla_timeout):
+                bridge = await connect_bridge(args.bridge_socket)
             # The sole reader must run before any stream opens.
             events = asyncio.create_task(bridge.run(), name="bridge")
             try:
-                client = await relay.enter_async_context(moq.connect(args.url))
+                async with asyncio.timeout(args.carla_timeout):
+                    client = await relay.enter_async_context(moq.connect(args.url))
                 try:
                     for truck in world.trucks:
                         route = client.route(broadcast_path(truck.name, args.camera), hidden=True)
-                        video = await bridge.open(
-                            bridge_stream(truck.name, args.camera), renditions(camera), route.broadcast
-                        )
+                        async with asyncio.timeout(args.carla_timeout):
+                            video = await bridge.open(
+                                bridge_stream(truck.name, args.camera), renditions(camera), route.broadcast
+                            )
                         session = TruckSession(truck, route, video, args.location, map_name, world.clock)
                         sessions.append(session)
                         log.info(

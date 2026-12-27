@@ -209,8 +209,7 @@ fn a_lost_packet_drops_its_rendition_until_the_next_idr() {
 	assert!(gate.admit(1, false));
 }
 
-#[test]
-fn demand_wakes_the_encoder_thread_without_a_frame() {
+fn stream() -> (Stream, mpsc::Receiver<Work>) {
 	let (work, rx) = mpsc::channel();
 	let stream = Stream {
 		name: "truck".into(),
@@ -218,6 +217,57 @@ fn demand_wakes_the_encoder_thread_without_a_frame() {
 		work,
 		thread: Mutex::new(None),
 	};
+	(stream, rx)
+}
+
+#[test]
+fn a_failed_producer_rejects_open_without_a_probe() {
+	let (stream, rx) = stream();
+	let session = stream.state.lock().session.take().unwrap();
+	stream.fail_producer(10, "copy failed");
+	stream.open(session);
+	assert!(matches!(rx.try_recv(), Ok(Work::Fail(KEY, message)) if message.contains("copy failed")));
+	assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn last_detach_releases_encoders_but_preserves_the_configured_session() {
+	let (stream, rx) = stream();
+	let device = Device {
+		device_uuid: [1; 16],
+		driver_uuid: [0; 16],
+		render_node: None,
+	};
+	stream.state.lock().device = Some(device);
+	stream.demand(KEY, 3).unwrap();
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	assert_eq!(stream.state.lock().take_demand(), Some((KEY, 3)));
+	stream.plan(20, stream.generation(), 1).unwrap();
+
+	stream.detach(10);
+	assert!(rx.try_recv().is_err());
+	stream.detach(20);
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	let (key, mask) = stream.state.lock().take_demand().unwrap();
+	assert_eq!((key, mask), (KEY, 0));
+	let mut encoders = [Some(()), Some(())];
+	reconcile(&mut encoders, mask, |_| unreachable!()).unwrap();
+	assert_eq!(encoders, [None, None]);
+
+	// Demand changes while detached must not reopen encoders either.
+	stream.demand(KEY, 2).unwrap();
+	assert!(matches!(rx.try_recv(), Ok(Work::Demand)));
+	assert_eq!(stream.state.lock().take_demand(), Some((KEY, 0)));
+	stream.attach(30, device, HD, Arc::default()).unwrap();
+	assert!(rx.try_recv().is_err(), "reattach must not send another Open or Config");
+	let plan = stream.plan(30, stream.generation(), 2).unwrap();
+	assert_eq!((plan.session, plan.demand), (KEY, 2));
+	assert_eq!(planned(&plan), vec![(1, true)]);
+}
+
+#[test]
+fn demand_wakes_the_encoder_thread_without_a_frame() {
+	let (stream, rx) = stream();
 	let live = Arc::new(());
 	let mut encoders = [None, None];
 	let mut opens = 0;

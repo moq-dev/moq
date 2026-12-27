@@ -140,9 +140,10 @@ impl Bridge {
 impl Drop for Bridge {
 	fn drop(&mut self) {
 		self.shared.closing.store(true, Ordering::Release);
-		// Wake the blocking accept; it sees `closing` and exits.
-		let _ = UnixStream::connect(&self.shared.path);
 		if let Some(listener) = self.listener.take() {
+			// Wake either an accept error backoff or a blocking accept.
+			listener.thread().unpark();
+			let _ = UnixStream::connect(&self.shared.path);
 			let _ = listener.join();
 		}
 		self.shared.output.shutdown();

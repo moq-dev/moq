@@ -342,6 +342,34 @@ def test_an_open_racing_a_bridge_error_fails_instead_of_hanging(bridge_socket) -
     asyncio.run(scenario())
 
 
+def test_open_timeout_finishes_partially_advertised_tracks(bridge_socket) -> None:
+    async def scenario() -> None:
+        client, reader, writer, server = await _connected(bridge_socket)
+        run = asyncio.create_task(client.run())
+        deadline = asyncio.timeout(None)
+
+        class Partial(FakeBroadcast):
+            def video(self, init, target) -> FakeTrack:
+                # Expire on the next loop turn, with HD still outstanding.
+                deadline.reschedule(asyncio.get_running_loop().time())
+                return super().video(init, target)
+
+        broadcast = Partial()
+        writer.write(_config(1, 0, b"sd"))
+        with pytest.raises(TimeoutError):
+            async with deadline:
+                await client.open("truck1/front", [SD, HD], broadcast)
+        assert broadcast.tracks["sd"].finished
+        assert (await _request(reader))[0] == 0x02
+        assert await _request(reader) == (0x05, struct.pack("<I", 1))
+        client.disconnect()
+        await asyncio.gather(run, return_exceptions=True)
+        writer.close()
+        server.close()
+
+    asyncio.run(scenario())
+
+
 def test_finishing_a_stream_twice_closes_it_once(bridge_socket) -> None:
     async def scenario() -> None:
         client, reader, writer, server = await _connected(bridge_socket)

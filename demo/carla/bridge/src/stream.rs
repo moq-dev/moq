@@ -185,11 +185,14 @@ impl Stream {
 
 	pub fn detach(&self, id: u64) {
 		let mut state = self.state.lock();
-		if let Some(attached) = state.sources.iter().find(|source| source.id == id) {
-			attached.wanted.store(false, Ordering::Release);
-		}
-		state.sources.retain(|source| source.id != id);
+		let Some(index) = state.sources.iter().position(|source| source.id == id) else {
+			return;
+		};
+		state.sources.remove(index).wanted.store(false, Ordering::Release);
 		state.retarget();
+		if state.sources.is_empty() {
+			self.wake_demand(&mut state);
+		}
 	}
 
 	/// A camera's producer can no longer feed it: stop wanting its pictures and
@@ -215,12 +218,10 @@ impl Stream {
 		state.demand = 0;
 		state.resync = 0;
 		state.retarget();
-		let failed = state.failed.clone();
-		drop(state);
-		let key = session.key;
-		self.send(Work::Open(session));
-		if let Some(message) = failed {
-			self.send(Work::Fail(key, message));
+		if let Some(message) = &state.failed {
+			self.send(Work::Fail(session.key, message.clone()));
+		} else {
+			self.send(Work::Open(session));
 		}
 	}
 
@@ -254,13 +255,17 @@ impl Stream {
 		// skipped while idle are not references anything can use.
 		state.resync |= renditions & !state.demand;
 		state.demand = renditions;
-		// Parking the camera leaves no next frame to release its encoders.
+		state.retarget();
+		self.wake_demand(&mut state);
+		Ok(())
+	}
+
+	// Parking or detaching the last camera leaves no next frame to release its encoders.
+	fn wake_demand(&self, state: &mut State) {
 		if !state.demand_pending {
 			state.demand_pending = true;
 			self.send(Work::Demand);
 		}
-		state.retarget();
-		Ok(())
 	}
 
 	pub fn keyframe(&self, key: SessionId, rendition: u8) -> Result<()> {
@@ -286,9 +291,15 @@ impl Stream {
 }
 
 impl State {
+	// Keep the worker's subscription mask and configs across a detach. The
+	// first frame after reattachment reconciles its encoders before encoding.
+	fn encoder_demand(&self) -> u8 {
+		if self.sources.is_empty() { 0 } else { self.demand }
+	}
+
 	fn take_demand(&mut self) -> Option<(SessionId, u8)> {
 		self.demand_pending = false;
-		Some((self.session.as_ref()?.key, self.demand))
+		Some((self.session.as_ref()?.key, self.encoder_demand()))
 	}
 
 	fn renditions(&self, key: SessionId) -> Result<usize> {
@@ -423,7 +434,7 @@ fn open(stream: &Stream, output: &Output, session: Session, device: Device) -> O
 			// Demand can arrive before the first camera supplies its device.
 			let state = stream.state.lock();
 			state.renditions(key).ok()?;
-			let demand = state.demand;
+			let demand = state.encoder_demand();
 			drop(state);
 			if let Err(err) = opened.set_demand(demand) {
 				fail(stream, output, key, &err);

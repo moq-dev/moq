@@ -266,7 +266,13 @@ class Bridge:
         stream = BridgeStream(self, id, name, renditions, broadcast)
         self._streams[id] = stream
         self._send(encode_open(id, name, renditions))
-        await stream.advertised()
+        try:
+            await stream.advertised()
+        except asyncio.CancelledError:
+            # A startup deadline can expire after only some tracks were
+            # advertised, before a TruckSession owns their cleanup.
+            stream.finish()
+            raise
         return stream
 
     async def run(self) -> None:
