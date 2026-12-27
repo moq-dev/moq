@@ -73,6 +73,9 @@ while the path is offline.
 Use fingerprints with `Server.CertFingerprints()` when
 pinning a generated self-signed certificate.
 
+`Client.Session().Transport()` returns the negotiated transport, or `nil` while
+disconnected or after the session closes. A reconnect can change the transport.
+
 `Client.Session().Stats()` returns a connection stats snapshot. Fields are nil
 when the transport backend does not report that metric yet.
 

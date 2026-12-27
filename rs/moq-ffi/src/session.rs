@@ -11,6 +11,7 @@ use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::{Poisonable, Task};
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
+use crate::server::MoqTransport;
 
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
 ///
@@ -920,6 +921,7 @@ enum Inner {
 #[derive(Clone)]
 struct Accepted {
 	session: moq_net::Session,
+	transport: MoqTransport,
 }
 
 impl std::ops::Deref for Accepted {
@@ -931,19 +933,19 @@ impl std::ops::Deref for Accepted {
 
 impl Accepted {
 	fn state(&self) -> MoqConnectionState {
-		let mut closed = std::pin::pin!(self.closed::<()>());
-		let result = std::future::Future::poll(
-			closed.as_mut(),
-			&mut std::task::Context::from_waker(std::task::Waker::noop()),
-		);
-		let (revision, phase) = match result {
+		let (revision, phase) = match self.poll_closed(&kio::Waiter::noop()) {
 			std::task::Poll::Pending => (
 				0,
 				MoqConnectionPhase::Connected {
 					version: self.session.version().to_string(),
 				},
 			),
-			std::task::Poll::Ready(result) => (1, MoqConnectionPhase::Closed { failure: result.err() }),
+			std::task::Poll::Ready(error) => (
+				1,
+				MoqConnectionPhase::Closed {
+					failure: Some(error.into()),
+				},
+			),
 		};
 		MoqConnectionState {
 			revision,
@@ -1028,10 +1030,11 @@ impl MoqSession {
 	/// Wrap a server-accepted session (see `MoqServer::accept`).
 	pub(crate) fn accepted(
 		session: moq_net::Session,
+		transport: MoqTransport,
 		publish: crate::origin::Origin,
 		subscribe: crate::origin::Origin,
 	) -> Self {
-		Self::build(Inner::Session(Accepted { session }), publish, subscribe)
+		Self::build(Inner::Session(Accepted { session, transport }), publish, subscribe)
 	}
 
 	fn mint_allocator(inner: &Inner) -> moq_net::bandwidth::Allocator {
@@ -1095,6 +1098,18 @@ impl Drop for MoqSession {
 
 #[uniffi::export]
 impl MoqSession {
+	/// The negotiated transport, or `None` while disconnected or after the session closes.
+	/// A client may use a different transport after reconnecting.
+	pub fn transport(&self) -> Option<MoqTransport> {
+		match &self.inner {
+			Inner::Connection(connection) => connection.transport().map(MoqTransport::from),
+			Inner::Session(session) => session
+				.poll_closed(&kio::Waiter::noop())
+				.is_pending()
+				.then_some(session.transport),
+		}
+	}
+
 	/// Wait until the session is over.
 	///
 	/// A client session resolves when its connection stops for good: `Err` with the

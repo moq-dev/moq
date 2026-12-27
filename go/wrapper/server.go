@@ -9,7 +9,7 @@ import (
 	"moq.dev/moq/internal/bridge"
 )
 
-// Transport is the network transport carrying an incoming session.
+// Transport is the network transport carrying a session.
 type Transport = ffi.MoqTransport
 
 const (

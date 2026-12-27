@@ -1272,6 +1272,8 @@ class SmokeTest {
                     )
                     .use {
                         val (implementation, session) = accepted.await()
+                        assertEquals(Transport.WEB_TRANSPORT, it.session.transport())
+                        assertEquals(Transport.WEB_TRANSPORT, session.transport())
                         assertTrue(
                             implementation?.startsWith("moq-kt/") == true,
                             "advertised: $implementation",

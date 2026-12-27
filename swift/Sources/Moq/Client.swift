@@ -148,6 +148,12 @@ public final class Session: Sendable {
         ffi.state()
     }
 
+    /// The negotiated transport, or `nil` while disconnected or after the session closes.
+    /// A client may use a different transport after reconnecting.
+    public var transport: Transport? {
+        ffi.transport()
+    }
+
     /// Wait for a revision different from `after`; independent callers retain their own revisions.
     public func stateChanged(after: UInt64) async throws -> ConnectionState {
         try await ffi.stateChanged(after: after)

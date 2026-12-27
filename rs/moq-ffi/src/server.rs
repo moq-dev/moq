@@ -503,7 +503,7 @@ struct RequestState {
 	consume: Option<Arc<MoqOriginProducer>>,
 }
 
-/// The network transport carrying an incoming session.
+/// The network transport carrying a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum MoqTransport {
 	/// Raw QUIC, negotiating a MoQ ALPN directly.
@@ -671,6 +671,7 @@ impl MoqRequest {
 		publish: Option<Arc<MoqOriginProducer>>,
 		consume: Option<Arc<MoqOriginProducer>>,
 	) -> Result<Arc<MoqSession>, MoqError> {
+		let transport = self.transport;
 		// Foreign runtime threads can have a 512 KiB stack. Keep the transport
 		// handshake out of the nested Task::run futures polled on that stack.
 		self.task
@@ -691,7 +692,9 @@ impl MoqRequest {
 						.map_err(|err| MoqError::Connect {
 							reason: format!("{err}"),
 						});
-					answering.settle(session.map(|session| Arc::new(MoqSession::accepted(session, publish, subscribe))))
+					answering.settle(
+						session.map(|session| Arc::new(MoqSession::accepted(session, transport, publish, subscribe))),
+					)
 				})
 			})
 			.await

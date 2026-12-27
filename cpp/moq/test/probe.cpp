@@ -489,6 +489,8 @@ int main(int argc, char **argv)
 	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
 	auto served = ok(serving.get(), "request accept");
+	CHECK(session->transport() == moq::Transport::kWebTransport);
+	CHECK(served->transport() == moq::Transport::kWebTransport);
 
 	auto tokens = session->tokens();
 	CHECK(tokens);

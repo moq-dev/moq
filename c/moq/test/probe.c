@@ -360,6 +360,10 @@ static void minted_identity(void)
 	moq_task_free(accept_task);
 	moq_task_free(connect_task);
 	moq_task_free(serve_task);
+	moq_optional_transport client_transport = moq_session_transport(session);
+	CHECK(client_transport.has_value && client_transport.value == MOQ_TRANSPORT_WEB_TRANSPORT);
+	moq_optional_transport server_transport = moq_session_transport(served);
+	CHECK(server_transport.has_value && server_transport.value == MOQ_TRANSPORT_WEB_TRANSPORT);
 
 	moq_origin_consumer *consumer = moq_session_consume(session);
 	moq_announce_config announce_config = moq_announce_config_default();

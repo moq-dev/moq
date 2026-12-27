@@ -30,6 +30,9 @@ cargo install uniffi-bindgen-cpp --locked \
 
 Every generated type lives in `namespace moq`. Objects are `std::shared_ptr`; records and enums are values.
 
+`session->transport()` returns the negotiated `std::optional<moq::Transport>`.
+It is empty while disconnected or after the session closes. A reconnect can change the transport.
+
 - A fallible call returns `moq::expected<T>`, the bundled `tl::expected` at every standard, so bindings built at C++17 link with code built at C++23. With exceptions off, `value()` on an error aborts with a message.
 - An async call returns `moq::Future<T>`. Block on it with `get()` or `wait_for()`, attach a continuation with `std::move(future).then(executor, callback)`, which returns a `moq::Continuation`, or `co_await` it on C++20.
 - `moq::Error` is a value holding a `std::variant` of its cases, and `to_string()` gives Rust's `Display` message. Nothing throws. A Rust panic inside a call aborts with a message on stderr, and so does reading an invalid future (see [Cancellation](#cancellation)). A panic in owned background work reaches the next call on that object as a task error; other objects keep running.

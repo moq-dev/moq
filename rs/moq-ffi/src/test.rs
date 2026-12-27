@@ -1,6 +1,6 @@
 use super::origin::*;
 use super::producer::*;
-use super::server::{MoqServer, MoqServerConfig, MoqServerTls};
+use super::server::{MoqServer, MoqServerConfig, MoqServerTls, MoqTransport};
 use super::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
@@ -9049,6 +9049,42 @@ async fn a_pending_connect_blocks_no_other_on_its_client() {
 	assert!(matches!(err, Some(MoqError::Cancelled)), "{err:?}");
 }
 
+/// A WebSocket-only listener forces the HTTP dial to fall back from WebTransport.
+#[tokio::test]
+async fn session_transport_reports_websocket_fallback() {
+	crate::ffi::start_host_clock();
+	let websocket = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse().unwrap())
+		.await
+		.unwrap();
+	let addr = websocket.local_addr().unwrap();
+	let mut config = moq_tokio::server::Config::default();
+	config.websocket = Some(websocket);
+	let mut listener = config.init_streams().unwrap().listen().await.unwrap();
+	let client = MoqClient::new(MoqClientConfig {
+		tls: insecure_tls(),
+		websocket: MoqWebSocketConfig {
+			delay: Some(Duration::ZERO),
+			..Default::default()
+		},
+		once: true,
+		..Default::default()
+	})
+	.unwrap();
+	let accept = async {
+		let request = listener.accept().await.unwrap();
+		assert_eq!(request.transport(), moq_tokio::Transport::WebSocket);
+		request.ok().await.unwrap()
+	};
+	let (session, _peer) = kio::clock::timeout(TIMEOUT, async {
+		tokio::join!(client.connect(format!("http://{addr}")), accept)
+	})
+	.await
+	.expect("WebSocket fallback timed out");
+	let session = session.unwrap();
+	assert_eq!(session.transport(), Some(MoqTransport::WebSocket));
+	session.cancel(0);
+}
+
 /// The accepting side of a session reports its own lifecycle, and the client reads the
 /// peer's close of a connected session as an outage it redials.
 #[tokio::test]
@@ -9095,9 +9131,12 @@ async fn session_state_reports_an_accepted_session() {
 	let connected = session.state();
 	assert!(matches!(connected.phase, MoqConnectionPhase::Connected { .. }));
 	assert_eq!(connected.connects, 1);
+	assert_eq!(session.transport(), Some(MoqTransport::WebTransport));
 	let initial_accepted = accepted.state();
 	assert!(matches!(initial_accepted.phase, MoqConnectionPhase::Connected { .. }));
 	assert_eq!(initial_accepted.connects, 1);
+	assert_eq!(accepted.transport(), Some(request.transport()));
+	assert_eq!(accepted.transport(), session.transport());
 	let ending = accepted.state_changed(initial_accepted.revision);
 	tokio::pin!(ending);
 	assert!(
@@ -9107,6 +9146,7 @@ async fn session_state_reports_an_accepted_session() {
 	);
 	accepted.cancel(0);
 	let terminal = kio::clock::timeout(TIMEOUT, ending).await.unwrap().unwrap();
+	assert_eq!(accepted.transport(), None);
 	assert!(matches!(
 		terminal.phase,
 		MoqConnectionPhase::Closed { failure: Some(_) }
@@ -9125,7 +9165,13 @@ async fn session_state_reports_an_accepted_session() {
 	.unwrap()
 	.unwrap();
 	assert_eq!(dropped.connects, 1);
+	assert_eq!(session.transport(), None);
 	session.cancel(0);
+	kio::clock::timeout(TIMEOUT, session.closed())
+		.await
+		.expect("client close timed out")
+		.expect("client close failed");
+	assert_eq!(session.transport(), None);
 	accepted.cancel(0);
 	server.cancel();
 }
@@ -9242,6 +9288,7 @@ async fn client_reconnects_and_resumes_announcements() {
 	.expect("reconnect status timed out")
 	.expect("reconnect status errored");
 	assert!(cs.stats().version.is_some(), "the reconnect reports its version");
+	assert_eq!(cs.transport(), Some(MoqTransport::WebTransport));
 
 	assert_eq!(status.connects, 2, "phase and count come from one observation");
 
@@ -10333,7 +10380,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.await
 			.unwrap();
 		tokio::spawn(moq_net::clock::run(driver));
-		Arc::new(MoqSession::accepted(session, a.clone(), a))
+		Arc::new(MoqSession::accepted(session, MoqTransport::Unknown, a.clone(), a))
 	};
 	let accept = async {
 		let (session, driver) = moq_net::Server::new()
@@ -10344,7 +10391,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.await
 			.unwrap();
 		tokio::spawn(moq_net::clock::run(driver));
-		Arc::new(MoqSession::accepted(session, b.clone(), b))
+		Arc::new(MoqSession::accepted(session, MoqTransport::Unknown, b.clone(), b))
 	};
 	tokio::join!(connect, accept)
 }
