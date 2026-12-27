@@ -154,7 +154,7 @@ impl Addrs {
 	}
 }
 
-/// The dial socket when `--connect-bind` is unset: an ephemeral dual-stack port.
+/// Preferred dial socket when `--connect-bind` is unset.
 fn default_bind() -> net::SocketAddr {
 	"[::]:0".parse().unwrap()
 }
@@ -368,7 +368,8 @@ mod test;
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port.
+	/// Send from this local UDP address. Defaults to an ephemeral dual-stack port,
+	/// or IPv4 when IPv6 is unavailable. An explicit address must bind as given.
 	///
 	/// With port 0, each failed dial round gives the reconnecting connection a fresh port
 	/// for its next round. Established sessions keep their sockets; a nonzero port never
@@ -610,7 +611,7 @@ impl Config {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Resolved {
-	/// The local address a dial sends from.
+	/// The requested local address, before accounting for an IPv4-only host.
 	pub bind: net::SocketAddr,
 	/// The Happy Eyeballs stagger between address attempts.
 	pub race: std::time::Duration,

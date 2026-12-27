@@ -232,14 +232,12 @@ impl Candidates {
 	/// full answer is still outstanding.
 	pub(crate) fn resolve(host: url::Host<&str>, port: u16, delay: Duration) -> Self {
 		let domain = match host {
-			// A literal needs no resolver, and handing one to `getaddrinfo` just
-			// gets it back.
-			url::Host::Ipv4(ip) => return Self::fixed([SocketAddr::new(ip.into(), port)]),
-			url::Host::Ipv6(ip) => return Self::fixed([SocketAddr::new(ip.into(), port)]),
+			url::Host::Ipv4(ip) => return Self::literal(ip.into(), port),
+			url::Host::Ipv6(ip) => return Self::literal(ip.into(), port),
 			// A non-special scheme (`moqt://192.0.2.1`) parses its host as a domain,
 			// so the literal check can't be left to the URL parser.
 			url::Host::Domain(domain) => match domain.parse::<IpAddr>() {
-				Ok(ip) => return Self::fixed([SocketAddr::new(ip, port)]),
+				Ok(ip) => return Self::literal(ip, port),
 				Err(_) => domain,
 			},
 		};
@@ -261,6 +259,20 @@ impl Candidates {
 			delay: Some(delay),
 			..Default::default()
 		}
+	}
+
+	/// On Apple an AF_UNSPEC lookup without AI_NUMERICHOST lets getaddrinfo
+	/// synthesize the network's NAT64 address for an IPv4 literal. An IPv4-only
+	/// query would race it with the very address that needs translating.
+	fn literal(ip: IpAddr, port: u16) -> Self {
+		#[cfg(target_vendor = "apple")]
+		if ip.is_ipv4() && !ip.is_loopback() {
+			return Self {
+				full: Query::start(&ip.to_string(), port, Lookup::Full),
+				..Self::default()
+			};
+		}
+		Self::fixed([SocketAddr::new(ip, port)])
 	}
 
 	/// The addresses to dial when they are already known, in the caller's order.
@@ -715,14 +727,13 @@ mod tests {
 		assert_eq!(drain(candidates).await, addrs(&["1.2.3.4:443"]));
 	}
 
-	/// An IP literal is dialed as-is. `https` parses one into `Host::Ipv4`, while
-	/// a non-special scheme like `moqt` hands back a `Host::Domain` that happens
-	/// to be numeric; both have to skip the resolver.
+	/// Loopback and IPv6 literals never need a resolver, even on Apple.
 	#[tokio::test]
 	async fn ip_literals_skip_the_resolver() {
 		let cases = [
-			("https://192.0.2.1", "192.0.2.1:443"),
-			("moqt://192.0.2.1", "192.0.2.1:443"),
+			("https://127.0.0.1", "127.0.0.1:443"),
+			("moqt://127.42.0.1", "127.42.0.1:443"),
+			("https://[::1]", "[::1]:443"),
 			("https://[2001:db8::1]", "[2001:db8::1]:443"),
 			("moqt://[2001:db8::1]", "[2001:db8::1]:443"),
 		];
@@ -730,7 +741,31 @@ mod tests {
 		for (url, want) in cases {
 			let url = url::Url::parse(url).unwrap();
 			let candidates = Candidates::resolve(url.host().unwrap(), 443, DEFAULT_RESOLUTION_DELAY);
+			assert!(!candidates.full.pending() && !candidates.ipv4.pending(), "{url}");
 			assert_eq!(drain(candidates).await, vec![addr(want)], "{url}");
+		}
+	}
+
+	/// Both URL representations of IPv4 must follow the host's NAT64 policy.
+	#[tokio::test]
+	async fn ipv4_literals_follow_the_platform() {
+		kio::clock::host_time();
+		#[cfg(target_vendor = "apple")]
+		let expected = {
+			let hints = Lookup::Full.hints();
+			assert_eq!(hints.address, libc::AF_UNSPEC);
+			assert_eq!(hints.flags & libc::AI_NUMERICHOST, 0);
+			resolve("192.0.2.1", 4443, Lookup::Full).unwrap()
+		};
+		#[cfg(not(target_vendor = "apple"))]
+		let expected = addrs(&["192.0.2.1:4443"]);
+		assert!(!expected.is_empty());
+		for scheme in ["https", "moqt"] {
+			let url = url::Url::parse(&format!("{scheme}://192.0.2.1")).unwrap();
+			let candidates = Candidates::resolve(url.host().unwrap(), 4443, DEFAULT_RESOLUTION_DELAY);
+			assert_eq!(candidates.full.pending(), cfg!(target_vendor = "apple"));
+			assert!(!candidates.ipv4.pending());
+			assert_eq!(drain(candidates).await, expected, "{url}");
 		}
 	}
 

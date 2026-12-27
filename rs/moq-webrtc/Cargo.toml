@@ -37,7 +37,7 @@ kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-mux = { workspace = true, features = ["async"] }
-moq-net = { workspace = true }
+moq-net = { workspace = true, features = ["_loopback"] }
 # `RedactedUrl` keeps a dialed URL's query token and userinfo out of the logs.
 moq-tokio = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
@@ -50,6 +50,9 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Disable ICMP resets on client and server media sockets.

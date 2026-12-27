@@ -6,6 +6,25 @@ use str0m::rtp::rtcp::SenderInfo;
 
 use super::*;
 
+#[tokio::test]
+async fn dual_stack_client_advertises_both_loopbacks_on_its_port() {
+	kio::clock::host_time();
+	let socket = bind_udp(Default::default()).unwrap();
+	let port = socket.locals()[0].port();
+	assert_ne!(port, 0);
+	if socket.locals().len() == 2 {
+		assert_eq!(
+			socket.locals(),
+			&[
+				SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+				SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+			]
+		);
+	} else {
+		assert_eq!(socket.locals(), &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+	}
+}
+
 /// A video line drops its frames until its first keyframe, asking for one at once and then
 /// at most once an interval, and forwards everything after it; a line without PLI waits
 /// without asking.

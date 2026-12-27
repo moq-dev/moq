@@ -4592,6 +4592,7 @@ dependencies = [
  "url",
  "usage-rs",
  "web-transport-proto 0.8.0",
+ "windows-sys 0.101.0",
  "workspace-hack",
 ]
 
@@ -4767,6 +4768,7 @@ dependencies = [
  "kongest",
  "kuic",
  "kuic-sock",
+ "libc",
  "moq-crypto",
  "moq-mux",
  "moq-net",

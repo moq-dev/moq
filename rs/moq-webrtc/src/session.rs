@@ -1055,15 +1055,56 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
-pub async fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
-	let udp = UdpSocket::bind(("0.0.0.0", 0)).await?;
+pub fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
+	let (_, udp) = client_udp()?;
+	// ICE pairs by family. Advertise both loopbacks only if the kernel actually
+	// cleared IPV6_V6ONLY on the wildcard socket.
+	let advertise = if kuic_sock::bind::udp_is_dual_stack(&udp) {
+		&moq_net::loopback::ADDRS[..]
+	} else {
+		&[]
+	};
+	let locals = advertised_candidates(advertise, udp.local_addr()?)?;
+	udp.set_nonblocking(true)?;
+	let udp = UdpSocket::from_std(udp)?;
 	#[cfg(windows)]
 	ignore_icmp_unreachable(&udp)?;
 	let udp = Arc::new(udp);
-	let locals = advertised_candidates(&[], udp.local_addr()?)?;
 	let mut socket = crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?;
 	socket.policy = policy;
 	Ok(socket)
+}
+
+/// Bind the default client socket, falling back to IPv4 only when IPv6 is
+/// unavailable. The selected wildcard family is retained by the caller.
+fn client_udp() -> std::io::Result<(SocketAddr, std::net::UdpSocket)> {
+	let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+	match kuic_sock::bind::udp(kuic_sock::bind::Udp::new(v6)) {
+		Ok(socket) => Ok((v6, socket)),
+		Err(err) if unavailable_family(&err) => {
+			tracing::debug!(%err, "IPv6 unavailable, binding the WebRTC client socket on IPv4");
+			let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+			Ok((v4, kuic_sock::bind::udp(kuic_sock::bind::Udp::new(v4))?))
+		}
+		Err(err) => Err(err),
+	}
+}
+
+fn unavailable_family(err: &std::io::Error) -> bool {
+	#[cfg(unix)]
+	const UNSUPPORTED: &[i32] = &[libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];
+	#[cfg(windows)]
+	const UNSUPPORTED: &[i32] = &[
+		windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT,
+		windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT,
+	];
+	#[cfg(not(any(unix, windows)))]
+	const UNSUPPORTED: &[i32] = &[];
+
+	matches!(
+		err.kind(),
+		std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+	) || err.raw_os_error().is_some_and(|code| UNSUPPORTED.contains(&code))
 }
 
 /// Windows reports an ICMP port unreachable (`WSAECONNRESET`) or TTL expired

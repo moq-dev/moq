@@ -10,7 +10,7 @@
 
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::Once;
 use std::time::Duration;
 
@@ -130,6 +130,29 @@ pub fn udp(options: Udp) -> io::Result<UdpSocket> {
 	Ok(socket.into())
 }
 
+/// An absent address family or protocol. Errors such as a busy port, permission
+/// denial or file descriptor exhaustion must still fail the bind.
+#[cfg(any(test, target_vendor = "apple"))]
+fn family_unavailable(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	const UNSUPPORTED: &[i32] = &[libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];
+	#[cfg(windows)]
+	const UNSUPPORTED: &[i32] = {
+		use windows_sys::Win32::Networking::WinSock::{WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT};
+		&[WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT]
+	};
+	#[cfg(not(any(unix, windows)))]
+	const UNSUPPORTED: &[i32] = &[];
+
+	matches!(err.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+		|| err.raw_os_error().is_some_and(|code| UNSUPPORTED.contains(&code))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn bind_socket(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
+	socket.bind(&addr.into())
+}
+
 /// Bind `socket`, keeping a dual-stack ephemeral port free on the IPv4 side too.
 ///
 /// macOS picks a dual-stack ephemeral port checking only IPv6 sockets, so it can hand out
@@ -141,21 +164,38 @@ pub fn udp(options: Udp) -> io::Result<UdpSocket> {
 /// sequential allocator only does once it has offered the whole range. The probe and
 /// `socket` must not set `SO_REUSEADDR`, which narrows the BSD conflict check to the exact
 /// address.
+#[cfg(target_vendor = "apple")]
 fn bind_socket(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
-	let mut addr = match addr {
+	let addr = match addr {
 		SocketAddr::V6(addr) if addr.port() == 0 && socket.only_v6().is_ok_and(|only| !only) => addr,
 		_ => return socket.bind(&addr.into()),
 	};
-	let ipv4 = addr.ip().to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED);
+	let ipv4 = addr.ip().to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+	let kind = socket.r#type()?;
+	bind_ephemeral(socket, addr, || {
+		let probe = Socket::new(Domain::IPV4, kind, None)?;
+		probe.bind(&std::net::SocketAddrV4::new(ipv4, 0).into())?;
+		Ok(probe.local_addr()?.as_socket_ipv4().expect("AF_INET socket").port())
+	})
+}
+
+#[cfg(target_vendor = "apple")]
+fn bind_ephemeral(
+	socket: &Socket,
+	addr: std::net::SocketAddrV6,
+	mut probe: impl FnMut() -> io::Result<u16>,
+) -> io::Result<()> {
 	let mut taken = std::collections::HashSet::new();
 	loop {
-		let probe = Socket::new(Domain::IPV4, socket.r#type()?, None)?;
-		probe.bind(&SocketAddrV4::new(ipv4, 0).into())?;
-		let probed = probe.local_addr()?.as_socket().ok_or(io::ErrorKind::AddrNotAvailable)?;
-		drop(probe);
-		addr.set_port(probed.port());
-		match socket.bind(&addr.into()) {
-			Err(err) if err.kind() == io::ErrorKind::AddrInUse && taken.insert(probed.port()) => {}
+		let port = match probe() {
+			Ok(port) => port,
+			Err(err) if family_unavailable(&err) => return socket.bind(&addr.into()),
+			Err(err) => return Err(err),
+		};
+		let mut candidate = addr;
+		candidate.set_port(port);
+		match socket.bind(&candidate.into()) {
+			Err(err) if err.kind() == io::ErrorKind::AddrInUse && taken.insert(port) => {}
 			result => return result,
 		}
 	}
@@ -377,19 +417,29 @@ fn make_dual_stack(socket: &Socket, addr: SocketAddr) {
 mod tests {
 	use super::*;
 
+	#[cfg(target_vendor = "apple")]
+	#[test]
+	fn an_unavailable_ipv4_probe_leaves_the_ipv6_port_ephemeral() {
+		let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+		socket.set_only_v6(false).unwrap();
+		let addr = "[::]:0".parse().unwrap();
+		let held = UdpSocket::bind("[::1]:0").unwrap();
+		let taken = held.local_addr().unwrap().port();
+		let mut ports = [Ok(taken), Err(io::Error::from_raw_os_error(libc::EAFNOSUPPORT))].into_iter();
+		bind_ephemeral(&socket, addr, || ports.next().unwrap()).unwrap();
+		assert!(ports.next().is_none());
+		let bound = socket.local_addr().unwrap().as_socket_ipv6().unwrap();
+		assert_ne!(bound.port(), 0);
+		assert_ne!(bound.port(), taken);
+	}
+
 	/// Skip a test when the host has no IPv6 stack (some CI sandboxes and
 	/// containers). Creating or binding an IPv6 socket then fails with an
 	/// address-family error, which is an environment limitation rather than a
 	/// bug in the dual-stack logic. The dual-stack assertion only has meaning
 	/// once a socket exists, so there's nothing to verify when IPv6 is absent.
 	fn skip_if_no_ipv6(err: &std::io::Error) -> bool {
-		// EAFNOSUPPORT / EADDRNOTAVAIL / EPROTONOSUPPORT on Unix, and the WSA*
-		// equivalents on Windows. The matching ErrorKinds round out the rest.
-		const NO_IPV6_ERRNOS: &[i32] = &[97, 99, 93, 10047, 10049, 10043];
-		let no_ipv6 = matches!(
-			err.kind(),
-			std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
-		) || err.raw_os_error().is_some_and(|code| NO_IPV6_ERRNOS.contains(&code));
+		let no_ipv6 = family_unavailable(err);
 		if no_ipv6 {
 			eprintln!("skipping: host has no IPv6 support ({err})");
 		}
