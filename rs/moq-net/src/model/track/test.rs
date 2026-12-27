@@ -3055,6 +3055,31 @@ async fn a_frameless_successor_ages_its_predecessor() {
 	}
 }
 
+/// A publisher waiting for FIN acknowledgement still needs to arm its wall deadline
+/// when the first successor arrives, even if the cache already shed the sent group.
+#[test]
+fn a_successor_wakes_an_evicted_group() {
+	let budget = Duration::from_secs(1);
+	let mut producer = track_producer_aged(budget);
+	elapse(&producer, budget);
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+	let key = append_frozen(&mut producer);
+	let mut held = subscriber.assert_group();
+	let (woken, waiter) = Flag::waiter();
+	assert!(matches!(held.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+	assert!(matches!(held.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
+	evict(&producer, key);
+	assert!(!held.poll_expired(&waiter));
+	assert!(!woken.take());
+
+	append_frozen(&mut producer);
+	assert!(woken.take(), "the successor starts the expiry clock");
+	assert!(!held.poll_expired(&waiter));
+	elapse(&producer, budget);
+	assert!(woken.take(), "the deadline wakes the publisher");
+	assert!(held.poll_expired(&waiter));
+}
+
 /// A handed-out group stays judgeable after the cache evicts it, and its successor too:
 /// under a budget past the cache window, a stream still waiting on it (a FIN never
 /// acknowledged) is convicted once its successor's arrival plus the budget passes, not

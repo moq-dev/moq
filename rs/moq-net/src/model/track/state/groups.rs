@@ -501,8 +501,7 @@ impl TrackState {
 			.rev()
 			.find(|(_, slot)| slot.is_shown() && (!stamped || slot.group.timestamp().is_some()))
 			.map(|(below, _)| *below);
-		let oldest = self.data.lookup.first_key_value().map_or(key, |(oldest, _)| *oldest);
-		self.cache.wakes().landed(below, key, oldest);
+		self.cache.wakes().landed(below, key);
 	}
 
 	/// Content at `key` became readable: an answer waiting on it now shows, and so does the

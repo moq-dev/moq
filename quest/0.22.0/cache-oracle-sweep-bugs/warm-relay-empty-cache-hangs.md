@@ -19,10 +19,8 @@ Pin all three shrunk scripts as independent JSON files under
 `vectors/cache-oracle/cases/` with no `KNOWN` entry in
 `rs/moq-net/tests/integration/cache_oracle/mod.rs`.
 
-Boundaries and non-goals: sub-case 4 (lost wakeup in `lite/publisher/run.rs`)
-lives in
-[/quest/0.22.0/cache-oracle-sweep-bugs/publisher-run-lost-wakeup.md](/quest/0.22.0/cache-oracle-sweep-bugs/publisher-run-lost-wakeup.md),
-and the epic README closes [#14365](https://github.com/moq-dev/moq/issues/14365)
+[PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4
+(the publisher's lost wakeup). The epic README closes [#14365](https://github.com/moq-dev/moq/issues/14365)
 once all four vectors pass together. No public API or wire-format changes
 (`phase = "additive"`, `just api-diff --deny --changed=origin/main` passes).
 
@@ -146,4 +144,3 @@ Public API: none. Wire: none.
 
 - [#14365](https://github.com/moq-dev/moq/issues/14365) - sub-cases 1–3 (closed by epic README once all four vectors pass)
 - [#14304](https://github.com/moq-dev/moq/pull/14304) - open max-age fix overlapping sub-case 1
-- [/quest/0.22.0/cache-oracle-sweep-bugs/publisher-run-lost-wakeup.md](/quest/0.22.0/cache-oracle-sweep-bugs/publisher-run-lost-wakeup.md) - sub-case 4 of [#14365](https://github.com/moq-dev/moq/issues/14365)

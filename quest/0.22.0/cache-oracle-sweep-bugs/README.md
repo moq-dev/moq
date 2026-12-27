@@ -41,9 +41,9 @@ The four issues split by root cause into five parallel child quests:
 2. [full-cache-relay-spin](/quest/0.22.0/cache-oracle-sweep-bugs/full-cache-relay-spin.md)
    (`[M]`, closes [#14330](https://github.com/moq-dev/moq/issues/14330)): full
    cache relay livelock spinning 32,768 polls with zero simulated time passing.
-3. [publisher-run-lost-wakeup](/quest/0.22.0/cache-oracle-sweep-bugs/publisher-run-lost-wakeup.md)
+3. [publisher-run-lost-wakeup](https://github.com/moq-dev/moq/pull/14463)
    (`[S]`, sub-case 4 of [#14365](https://github.com/moq-dev/moq/issues/14365)):
-   lost wakeup in `rs/moq-net/src/lite/publisher/run.rs` at `capacity = 0`.
+   lost publisher wakeup after eviction at `capacity = 0`.
 4. [warm-relay-empty-cache-hangs](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-empty-cache-hangs.md)
    (`[M]`, sub-cases 1–3 of [#14365](https://github.com/moq-dev/moq/issues/14365)):
    verifying sub-case 1 against landed
@@ -70,23 +70,18 @@ passing the replay alone does not prove `@moq/net` is unaffected; inspect the
 mirrored JS code directly (and add a focused JS test when the path exists)
 before concluding JS is unaffected.
 
-Note on CI coverage for schedule-dependent vectors: `just ci` runs
-`found_bugs_stay_fixed` only under default FIFO/seed-6 without `KIO_SIM_PROBE`,
-and `test/cache-oracle.sh:17` selects only `cache_oracle::a_*`. Each
-schedule-dependent child (`full-cache-relay-spin.md`,
-`publisher-run-lost-wakeup.md`, `warm-relay-empty-cache-hangs.md`) therefore
-pairs its pinned vector with a focused deterministic Rust test that runs in
-normal `just ci`, and the first of those children to land updates
-`found_bugs_stay_fixed` (`rs/moq-net/tests/integration/cache_oracle/mod.rs:241-256`)
-to honor `env("KIO_SIM_SEED", SEED)`.
+`just ci` runs `found_bugs_stay_fixed` only under default FIFO/seed-6 without
+`KIO_SIM_PROBE`, and `test/cache-oracle.sh` selects only `cache_oracle::a_*`.
+Pair each schedule-dependent vector with a focused deterministic Rust test
+that runs in normal `just ci`. [PR #14463](https://github.com/moq-dev/moq/pull/14463)
+also makes `found_bugs_stay_fixed` honor `KIO_SIM_SEED`.
 
 ### Final task (this epic README, after all five children land)
 
-Because [#14365](https://github.com/moq-dev/moq/issues/14365) spans two parallel
-children (`publisher-run-lost-wakeup.md` and `warm-relay-empty-cache-hangs.md`),
-this epic owns `## Closes` for [#14365](https://github.com/moq-dev/moq/issues/14365)
-so it closes only after all four of its independent vectors pass together on the
-same head:
+[PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4 and
+`warm-relay-empty-cache-hangs.md` covers sub-cases 1–3. This epic closes
+[#14365](https://github.com/moq-dev/moq/issues/14365) only after all four
+independent vectors pass together on the same head.
 
 1. Verify `found_bugs_stay_fixed` honors `env("KIO_SIM_SEED", SEED)` and update
    `test/cache-oracle.sh` to replay `found_bugs_stay_fixed` under the nightly

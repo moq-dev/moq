@@ -2493,9 +2493,8 @@ impl Cursor {
 			// cannot stand in for a fresh gap above the floor.
 			for (run, budget) in drift.judged(state, groups.clone()) {
 				let parked = self.find_unanswered(state, run, |owed| {
-					// Parked first, so a successor's first frame, which wakes only landing waiters,
-					// judges it again. As a held group: never cached, it may lie below the oldest
-					// group cached, where landing waiters are forgotten.
+					// Park before judging so the owed group itself landing or its successor's
+					// first frame wakes the read, even below the oldest cached group.
 					state.cache.wakes().watch_held(owed.start, waiter);
 					if let Some(kind) = state.poll_stale(owed.start, &drift.edge.servable, budget, None, waiter) {
 						let named = drift.named_for(owed.start, kind);

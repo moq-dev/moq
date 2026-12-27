@@ -225,7 +225,8 @@ fn found_bugs_stay_fixed() {
 	let cases = std::fs::read_dir(PathBuf::from(root).join(CASES)).expect("the shared cases");
 	let mut cases: Vec<PathBuf> = cases.map(|case| case.unwrap().path()).collect();
 	cases.sort();
-	let scheduled = ["KIO_SIM_SCHEDULE", "KIO_SIM_PROBE"].map(std::env::var_os);
+	let seed = env("KIO_SIM_SEED", SEED);
+	let scheduled = ["KIO_SIM_SEED", "KIO_SIM_SCHEDULE", "KIO_SIM_PROBE"].map(std::env::var_os);
 	let default = scheduled.iter().all(Option::is_none);
 	let mut coverage = Assertions::new(RECOVERY);
 	let mut wrong = Vec::new();
@@ -234,7 +235,7 @@ fn found_bugs_stay_fixed() {
 		let case = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap_or_else(|err| panic!("{name}: {err}"));
 		let (issue, rules) = known.remove(name).unwrap_or_default();
 		let excused: BTreeSet<Rule> = rules.iter().copied().collect();
-		match coverage.observe(|| attempt(&replay, SEED, case, &excused)) {
+		match coverage.observe(|| attempt(&replay, seed, case, &excused)) {
 			Ok(broke) => {
 				let fixed = excused.difference(&broke).filter(|rule| **rule != Rule::Woken);
 				let fixed: Vec<_> = fixed.filter(|_| default).collect();
