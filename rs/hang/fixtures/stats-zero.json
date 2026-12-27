@@ -5,6 +5,8 @@
 		"lostBytes": 0,
 		"lostPackets": 0,
 		"sentBytes": 0,
+		"creditStalls": 0,
+		"creditStalled": 0,
 		"uptime": 0,
 		"age": 0
 	},

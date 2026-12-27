@@ -22,6 +22,22 @@ for (const [name, roundTrip] of [
 	});
 }
 
+test("transport names round trip and unknown names leave other measurements intact", () => {
+	for (const transport of ["quic", "webtransport", "websocket", "tcp", "tls", "unix"]) {
+		const input = { transport: { transport } };
+		expect(Stats.toJSON(Stats.SnapshotSchema.parse(input))).toEqual(input);
+	}
+	for (const schema of [Stats.SnapshotSchema, Echo.SnapshotSchema]) {
+		const legacy = { transport: { rate: 123 } };
+		expect(wire(schema.parse(legacy))).toEqual(legacy);
+		const report = schema.parse({ transport: { transport: "future", creditStalls: 2, creditStalled: 35 } });
+		expect(report.transport?.transport).toBeUndefined();
+		expect(report.transport?.creditStalled).toEqual(Duration.millis(35));
+		expect(wire(report)).toEqual({ transport: { creditStalls: 2, creditStalled: 35 } });
+		expect(() => schema.parse({ transport: { transport: 1 } })).toThrow();
+	}
+});
+
 test("missing rendition counters mean zero while parsing preserves omission", () => {
 	const input = { renditions: { reset: {} } };
 	const stats = Stats.SnapshotSchema.parse(input);
@@ -60,6 +76,9 @@ test("optional null measurements mean unavailable rather than measured zero", ()
 					lostBytes: null,
 					lostPackets: null,
 					sentBytes: null,
+					creditStalls: null,
+					creditStalled: null,
+					transport: null,
 					uptime: null,
 					age: null,
 				},
@@ -113,6 +132,9 @@ test("shared invalid counters refuse instead of rounding", async () => {
 		{ frames: Number.NaN },
 	])
 		expect(() => Echo.RenditionSchema.parse(value)).toThrow();
+	for (const field of ["creditStalls", "creditStalled"])
+		for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"])
+			expect(() => Stats.TransportSchema.parse({ [field]: value })).toThrow();
 	for (const value of [{ rtt: -1 }, { rate: 0.5 }, { lostBytes: Number.MAX_SAFE_INTEGER + 1 }])
 		expect(() => Stats.TransportSchema.parse(value)).toThrow();
 });

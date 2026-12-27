@@ -29,7 +29,7 @@ import {
 } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Opened } from "./session.ts";
-import { egress, estimates, type Probe, type Sample } from "./stats.ts";
+import { egress, type Probe, type Sample, sampling } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
 
@@ -608,7 +608,7 @@ export class Reload {
 			effect.set(this.#sample, undefined);
 			if (!effect.get(reserved(this.allocator)) && !effect.get(this.#sample.wanted)) return;
 			const connection = effect.get(this.established);
-			if (!connection || !estimates(connection)) return;
+			if (!connection || !sampling(connection)) return;
 
 			// The queue belongs to one session's path, so each session starts its own.
 			const budget = new Budget();

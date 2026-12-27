@@ -47,6 +47,7 @@ export type BroadcastInput = {
 	sample: Getter<Connection.Sample | undefined>;
 	stats: Getter<boolean>;
 	thumbnail?: Getter<boolean>;
+	transport?: Getter<Connection.Transport | undefined>;
 };
 
 export type BroadcastOutput = {

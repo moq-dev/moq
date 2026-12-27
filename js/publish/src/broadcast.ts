@@ -89,6 +89,8 @@ export type BroadcastInput = {
 	probe: Getter<Moq.Connection.Probe | undefined>;
 	/** Transport counters observed while the report has a subscriber. */
 	sample: Getter<Moq.Connection.Sample | undefined>;
+	/** The wire transport carrying the reporting connection. */
+	transport?: Getter<Moq.Connection.Transport | undefined>;
 
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
@@ -232,6 +234,7 @@ export class Broadcast {
 			stats: getter(props?.stats ?? false),
 			probe: getter(props?.probe),
 			sample: getter(props?.sample),
+			transport: getter(props?.transport),
 			echoPath: getter(props?.echoPath),
 			thumbnail: getter(props?.thumbnail ?? true),
 			onDemand: getter(props?.onDemand ?? "retain"),
@@ -489,7 +492,13 @@ export class Broadcast {
 			if (stats && rendition.config.peek() !== undefined) renditions[rendition.name] = stats;
 		}
 		return {
-			transport: Report.transport("send", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			transport: Report.transport(
+				"send",
+				this.#started,
+				this.in.probe.peek(),
+				this.in.sample.peek(),
+				this.in.transport?.peek(),
+			),
 			renditions,
 		};
 	}

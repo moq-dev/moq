@@ -7,7 +7,7 @@ import * as Lite from "../lite/index.ts";
 import { createMockTransportPair, type MockTransport } from "../mock.ts";
 import { type AcceptProps, accept as acceptSession, type ConnectProps, connect as connectSession } from "./index.ts";
 import { Reload } from "./reload.ts";
-import { canEstimate, estimates, type TransportStats, transportStats } from "./stats.ts";
+import { canEstimate, estimates, sampling, type TransportStats, transportStats } from "./stats.ts";
 
 const manual = useManualClock();
 
@@ -87,6 +87,7 @@ test("stats() exposes WebSocket credit stalls without enabling rate estimates", 
 		pair.client.stats = { creditStalls: 2, creditStalled: Duration.millis(17) };
 		expect(await client.stats()).toMatchObject(pair.client.stats);
 		expect(estimates(client)).toBe(false);
+		expect(sampling(client)).toBe(true);
 	} finally {
 		client.abort();
 		server.abort();
@@ -231,6 +232,32 @@ test("Reload exposes its established session stats and probe only while connecte
 		await yieldNow();
 		expect(reload.probe.peek()).toBeUndefined();
 	} finally {
+		reload.close();
+		globalThis.WebTransport = original;
+	}
+});
+
+test("Reload samples WebSocket credit stalls for observers", async () => {
+	const original = globalThis.WebTransport;
+	const pair = createMockTransportPair(Lite.ALPN_06, {
+		stats: { creditStalls: 2, creditStalled: Duration.millis(17) },
+	});
+	Object.assign(pair.client, { transport: "websocket" });
+	globalThis.WebTransport = function StubWebTransport() {
+		return pair.client;
+	} as unknown as typeof WebTransport;
+	const url = new URL("https://example.com/");
+	const reload = new Reload({ enabled: true, url, websocket: { enabled: false } });
+	const stop = reload.sample.subscribe(() => {});
+	try {
+		await accept(pair.server, url);
+		while (reload.sample.peek()?.creditStalls === undefined) await yieldNow();
+		expect(reload.sample.peek()).toMatchObject({
+			creditStalls: 2,
+			creditStalled: Duration.millis(17),
+		});
+	} finally {
+		stop();
 		reload.close();
 		globalThis.WebTransport = original;
 	}

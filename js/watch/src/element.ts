@@ -384,6 +384,7 @@ export default class MoqWatch extends HTMLElement {
 			name: this.#echo,
 			probe,
 			sample,
+			transport: follow(new Derived([active], (connection) => connection.transport)),
 			sources: this.#player.feedbackSources,
 		});
 		this.signals.cleanup(() => echo.close());

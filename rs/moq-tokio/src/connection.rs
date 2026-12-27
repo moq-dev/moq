@@ -1128,22 +1128,25 @@ impl Monitor {
 		self.state.read().lifecycle.failure().cloned()
 	}
 
-	/// Snapshot statistics and protocol together, or `None` while disconnected.
+	/// Snapshot statistics, transport and protocol together, or `None` while disconnected.
 	pub fn snapshot(&self) -> Option<Snapshot> {
 		let state = self.state.read();
-		let session = &state.lifecycle.live()?.session;
+		let live = state.lifecycle.live()?;
 		Some(Snapshot {
-			stats: session.stats(),
-			version: session.version(),
+			stats: live.session.stats(),
+			transport: live.info.transport,
+			version: live.session.version(),
 		})
 	}
 }
 
-/// Statistics and protocol sampled from the same live connection.
+/// Statistics, transport and protocol sampled from the same live connection.
 #[non_exhaustive]
 pub struct Snapshot {
 	/// Transport statistics at the time of the snapshot.
 	pub stats: moq_net::session::Stats,
+	/// The network transport carrying the session that supplied these statistics.
+	pub transport: crate::Transport,
 	/// Protocol negotiated by the connection that supplied these statistics.
 	pub version: Version,
 }

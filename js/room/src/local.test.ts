@@ -1,4 +1,5 @@
 import { expect, mock, test } from "bun:test";
+import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import type { OnDemand, Video } from "@moq/publish";
 import { type Getter, Signal } from "@moq/signals";
@@ -228,11 +229,12 @@ test("a read-only switch is refused before anything captures", () => {
 	expect(sources).toHaveLength(0);
 });
 
-test("stats, probe, sample and echoPath reach both broadcasts", () => {
+test("stats, probe, sample, transport and echoPath reach both broadcasts", () => {
 	broadcasts.length = 0;
 	const stats = new Signal(true);
 	const probe = new Signal(undefined);
 	const sample = new Signal(undefined);
+	const transport = new Signal<Moq.Connection.Transport | undefined>("websocket");
 	const echoPath = new Signal(Path.normalizeRelative("viewers"));
 	const local = new Local({
 		origin: new Signal(undefined),
@@ -240,6 +242,7 @@ test("stats, probe, sample and echoPath reach both broadcasts", () => {
 		stats,
 		probe,
 		sample,
+		transport,
 		echoPath,
 	});
 	try {
@@ -248,6 +251,7 @@ test("stats, probe, sample and echoPath reach both broadcasts", () => {
 			expect(props.stats).toBe(stats);
 			expect(props.probe).toBe(probe);
 			expect(props.sample).toBe(sample);
+			expect(props.transport).toBe(transport);
 			expect(props.echoPath).toBe(echoPath);
 		}
 	} finally {

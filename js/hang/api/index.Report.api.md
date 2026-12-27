@@ -17,6 +17,6 @@ export namespace Report {
 		readonly track: Track.Producer;
 		update(value: I): void;
 	}
-	export function transport(direction: Report.Direction, started: Instant, probe?: Connection.Probe, sample?: Connection.Sample): Stats.SnapshotInput["transport"];
+	export function transport(direction: Report.Direction, started: Instant, probe?: Connection.Probe, sample?: Connection.Sample, transport?: Stats.Transport["transport"]): Stats.SnapshotInput["transport"];
 }
 ```

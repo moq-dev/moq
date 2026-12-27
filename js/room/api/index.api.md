@@ -45,6 +45,7 @@ export type LocalInput = {
 	probe?: Getter<Connection.Probe | undefined>;
 	sample?: Getter<Connection.Sample | undefined>;
 	stats?: Getter<boolean>;
+	transport?: Getter<Connection.Transport | undefined>;
 };
 
 export type LocalOutput = {

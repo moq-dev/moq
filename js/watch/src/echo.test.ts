@@ -73,7 +73,15 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		name: "alice",
 		probe: { rtt: Duration.millis(20), estimatedRecvRate: 3_000_000 },
 		// A viewer reports the rate it receives at, and not its own uplink's.
-		sample: { at: now(), bytesSent: 12, estimatedSendRate: 9_000_000, packetsLost: 0 },
+		transport: "websocket",
+		sample: {
+			at: now(),
+			bytesSent: 12,
+			estimatedSendRate: 9_000_000,
+			packetsLost: 0,
+			creditStalls: 0,
+			creditStalled: Duration.millis(0),
+		},
 		sources: [
 			source("room/live.hang", { video: { frames: 2, bytes: 20 } }),
 			source("room/live.hang", { audio: { underruns: 1 } }),
@@ -98,6 +106,9 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 				rtt: Duration.millis(20),
 				rate: 3_000_000,
 				lostPackets: 0,
+				transport: "websocket",
+				creditStalls: 0,
+				creditStalled: Duration.millis(0),
 			},
 			renditions: { video: { frames: 2, bytes: 20 }, audio: { underruns: 1 } },
 		});

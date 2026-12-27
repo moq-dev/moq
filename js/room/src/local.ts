@@ -36,6 +36,8 @@ export type LocalInput = {
 	probe?: Getter<Moq.Connection.Probe | undefined>;
 	/** Transport counters the stats tracks report; see {@link Publish.BroadcastInput.sample}. */
 	sample?: Getter<Moq.Connection.Sample | undefined>;
+	/** The wire transport the stats tracks report; see {@link Publish.BroadcastInput.transport}. */
+	transport?: Getter<Moq.Connection.Transport | undefined>;
 	/**
 	 * Where viewers may publish feedback, relative to each broadcast; see
 	 * {@link Publish.BroadcastInput.echoPath}. Both broadcasts share it: `viewers` solicits feedback
@@ -172,6 +174,7 @@ export class Local {
 			onDemand: getter(props.onDemand ?? "retain"),
 			probe: getter(props.probe),
 			sample: getter(props.sample),
+			transport: getter(props.transport),
 			echoPath: getter(props.echoPath),
 		};
 		this.enabled = knob("enabled", props.enabled);
@@ -254,6 +257,7 @@ export class Local {
 			stats: this.in.stats,
 			probe: this.in.probe,
 			sample: this.in.sample,
+			transport: this.in.transport,
 			echoPath: this.in.echoPath,
 			onDemand: props.camera?.onDemand !== undefined ? getter(props.camera.onDemand) : this.in.onDemand,
 		});
@@ -271,6 +275,7 @@ export class Local {
 			stats: this.in.stats,
 			probe: this.in.probe,
 			sample: this.in.sample,
+			transport: this.in.transport,
 			echoPath: this.in.echoPath,
 			onDemand: props.screen?.onDemand !== undefined ? getter(props.screen.onDemand) : this.in.onDemand,
 		});
