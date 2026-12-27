@@ -1,7 +1,10 @@
 use anyhow::{Result, ensure};
-use std::process::Command;
+use std::{path::Path, process::Command};
+
 mod harness;
 mod jobs;
+#[path = "../../libmoq/header.rs"]
+mod libmoq_header;
 mod ports;
 mod sdk;
 
@@ -10,6 +13,10 @@ mod test;
 
 #[derive(usage_rs::Subcommands)]
 enum Task {
+	/// Generate libmoq's C header without compiling libmoq.
+	LibmoqHeader {
+		include: std::path::PathBuf,
+	},
 	/// Locate the host binary so callers can stage it before starting children.
 	Path,
 	Harness(harness::Args),
@@ -32,6 +39,10 @@ fn run(command: &mut Command) -> Result<()> {
 
 fn main() -> Result<()> {
 	match Cli::parse().task {
+		Task::LibmoqHeader { include } => {
+			libmoq_header::generate(Path::new("rs/libmoq"), &include);
+			Ok(())
+		}
 		Task::Path => {
 			println!("{}", std::env::current_exe()?.display());
 			Ok(())

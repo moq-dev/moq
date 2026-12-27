@@ -12,7 +12,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -138,6 +137,20 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Diagnostics quote Unicode, which a Windows pipe's locale encoding refuses.
     sys.stdout.reconfigure(encoding="utf-8")
-    Path(".tmp").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=".tmp") as directory:
-        sys.exit(check(args.language, Path(directory).resolve().relative_to(Path.cwd())))
+    tmp = Path(".tmp/rs-snippets" if args.language == "rust" else ".tmp/ts-snippets")
+    tmp.mkdir(parents=True, exist_ok=True)
+    # Direct invocations share the same stable paths. Keep the lock until
+    # the compiler has finished reading the generated examples.
+    with (tmp / ".lock").open("w") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        suffix = ".rs" if args.language == "rust" else ".ts"
+        for path in tmp.glob(f"sample*{suffix}"):
+            path.unlink()
+        sys.exit(check(args.language, tmp))
