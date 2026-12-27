@@ -616,7 +616,6 @@ impl Refusal {
 	}
 
 	/// Whether the source has no track of the name.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_absent(&self) -> bool {
 		matches!(self, Self::Absent)
 	}
