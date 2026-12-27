@@ -1167,6 +1167,8 @@ pub struct Snapshot {
 pub struct Connection {
 	task: std::sync::Arc<Task>,
 	state: kio::Consumer<State>,
+	/// Caller-owned target updates consumed by the reconnect task.
+	addrs: kio::Producer<Addrs>,
 	/// The auth handle every session of the loop is built on.
 	auth: moq_net::auth::Handle,
 	/// The tokens every dial of the loop presents.
@@ -1298,6 +1300,11 @@ impl Connecting {
 	pub fn auth(&self) -> moq_net::auth::Handle {
 		self.connection.auth()
 	}
+
+	/// Replace the addresses being dialed; see [`Connection::set_addrs`].
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
+		self.connection.set_addrs(addrs);
+	}
 }
 
 impl kio::Task for Connecting {
@@ -1408,6 +1415,8 @@ impl Connecting {
 
 impl Connection {
 	fn new(mut client: Client, addrs: Addrs) -> Self {
+		let addrs_updates = kio::Producer::new(addrs.clone());
+		let addrs_rx = addrs_updates.consume();
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
 		let (fixed, dials) = match &client.credentials {
@@ -1461,7 +1470,7 @@ impl Connection {
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
-			let res = crate::panic::isolate(Self::run(shared, client, policy))
+			let res = crate::panic::isolate(Self::run(shared, client, policy, addrs, addrs_rx))
 				.await
 				.unwrap_or(Err(Error::Panic));
 			if let Err(err) = res {
@@ -1483,6 +1492,7 @@ impl Connection {
 				holds: kio::Producer::default(),
 			}),
 			state,
+			addrs: addrs_updates,
 			auth,
 			tokens,
 			send_bandwidth,
@@ -1516,6 +1526,26 @@ impl Connection {
 			session.abort(err);
 		}
 		self.task.handle.abort();
+	}
+
+	/// Replace the addresses this connection dials, such as after a discovery refresh, keeping its
+	/// credentials, bandwidth reservations, and live session.
+	///
+	/// The live session stays while `addrs` still lists its address, or the one whose peer
+	/// redirected it there. Otherwise it serves until a session at one of the new addresses
+	/// replaces it. [`Client::with_target_switch`] can also move it to a newly preferred address.
+	/// With no live session, the new addresses are dialed at once.
+	///
+	/// A [pinned](crate::connect::Addr::pinned) address is the same one only with the same socket
+	/// addresses in the same order, so sort those a resolver returns. Setting the current list
+	/// again does nothing.
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
+		let addrs = addrs.into();
+		if let Ok(mut current) = self.addrs.write()
+			&& *current != addrs
+		{
+			*current = addrs;
+		}
 	}
 
 	/// Stop the loop for every clone, closing the live session (and any predecessor
@@ -1681,6 +1711,7 @@ impl Connection {
 	) -> crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>> {
 		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
 			.map_err(|_| Error::BackoffHealthy)?
+			.with_target_switch(client.target_switch)
 			.with_tokens(tokens.clone());
 		Ok(match dials {
 			Some(dials) => policy.with_dials(dials),
@@ -1693,6 +1724,8 @@ impl Connection {
 		shared: &Shared,
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
+		initial_addrs: Addrs,
+		addrs: kio::Consumer<Addrs>,
 	) -> crate::Result<()> {
 		// What failed in the dial in flight, for the error if it runs out its deadline.
 		let record = crate::failover::Record::default();
@@ -1719,10 +1752,26 @@ impl Connection {
 		// Whether a dial failed since the last session, which tells a failed walk from a
 		// session that ended too soon.
 		let mut dial_failed = false;
+		// Keep the constructor's value separate from the producer snapshot. A caller can publish
+		// an update immediately after `connect`, before this task gets its first poll.
+		let mut current_addrs = initial_addrs;
 
 		loop {
 			let action = kio::wait(|waiter| {
 				loop {
+					if let Poll::Ready(Ok(updated)) = addrs.poll(waiter, |value| {
+						if **value != current_addrs {
+							Poll::Ready((**value).clone())
+						} else {
+							Poll::Pending
+						}
+					}) {
+						policy
+							.set_targets(updated.as_slice().to_vec())
+							.expect("addresses are never empty");
+						current_addrs = updated;
+						continue;
+					}
 					if let Some((_, attempt)) = dial.as_mut()
 						&& let Poll::Ready(res) = waiter.poll_future(attempt.as_mut())
 					{

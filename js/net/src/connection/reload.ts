@@ -179,7 +179,11 @@ export type ReloadProps = Omit<
 	/** Whether to reload the connection when it disconnects (default: true). */
 	enabled?: boolean | Signal<boolean>;
 
-	/** The URL of the relay server. */
+	/**
+	 * The URL of the relay server. A reactive URL already replaces the single browser target
+	 * without recreating the connection. Browser transports do not expose a multi-target address
+	 * list, so there is no separate live address-list API here.
+	 */
 	url?: URL | Signal<URL | undefined>;
 
 	/** Backoff settings for the reconnect loop; every field falls back to its default. */

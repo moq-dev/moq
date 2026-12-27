@@ -100,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 - Pass credentials via `Client::with_credentials` (or `Connection::tokens().set(...)` to rotate in band) rather than `?jwt=` in the URL.
+- Update discovered addresses in place with `connection.set_addrs(addrs)`, which moves the live session only if its address left the list. `Client::with_target_switch(TargetSwitch::Failback)` also returns it to a restored preferred address.
 - Supported URL schemes: `https://` (WebTransport + WebSocket fallback), `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://`, `tcp://`/`tls://`/`unix://`, and `http://` (localhost dev only).
 - Call `session.close().await` then `Client::close` for a graceful drain before exiting.
 - Runnable examples: [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs) and [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs). See [QUIC tuning](/bin/relay/config#quic).

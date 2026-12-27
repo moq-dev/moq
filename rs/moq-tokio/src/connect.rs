@@ -62,8 +62,8 @@ impl Addr {
 	/// Dial only these addresses, retaining the URL for TLS and request authority.
 	///
 	/// Returns an error for an empty list, unsupported scheme, or missing host. Fixed addresses
-	/// survive reconnects; peer redirects are refused. Create a new connection to
-	/// refresh DNS and apply the caller's address policy again.
+	/// survive reconnects; peer redirects are refused. Use [`Connection::set_addrs`](crate::Connection::set_addrs)
+	/// to replace the fixed addresses on a live connection.
 	pub fn pinned(url: Url, addrs: impl IntoIterator<Item = net::SocketAddr>) -> Result<Self, Error> {
 		if !matches!(url.scheme(), "https" | "wss" | "moqt" | "moql") {
 			return Err(Error::UnsupportedScheme(url.scheme().to_owned()));
