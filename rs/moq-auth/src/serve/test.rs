@@ -612,6 +612,42 @@ async fn certificate_rules_scope_by_the_nearest_named_certificate() {
 	assert_eq!(policy.decide(&malformed).await.unwrap_err(), Denial::MalformedChain);
 }
 
+#[tokio::test]
+async fn certificate_revocation_is_fail_closed_across_the_chain() {
+	let mut mtls = rules(&["publish"], &["subscribe"]);
+	mtls = mtls.with_push(prefixes(&["push"])).with_listen(prefixes(&["listen"]));
+
+	let leaf = with_chain(request("/"), "leaf", &[]);
+	let policy = Policy {
+		mtls,
+		mtls_link: Some(Link::Peer),
+		certificates: certificates([("leaf", Rule::revoked())]),
+		..Default::default()
+	};
+	let response = handle(State(Server::new(policy.clone()).unwrap()), Json(leaf.clone())).await;
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(policy.decide(&leaf).await.unwrap_err(), Denial::Revoked);
+
+	for revoked in ["intermediate", "root"] {
+		let policy = Policy {
+			mtls: rules(&["shared"], &["shared"]),
+			certificates: certificates([
+				(
+					"leaf",
+					Rule {
+						publish: Some(prefixes(&["affiliate"]).into()),
+						..Default::default()
+					},
+				),
+				(revoked, Rule::revoked()),
+			]),
+			..Default::default()
+		};
+		let session = with_chain(request("/"), "leaf", &["intermediate", "root"]);
+		assert_eq!(policy.decide(&session).await.unwrap_err(), Denial::Revoked, "{revoked}");
+	}
+}
+
 /// An update narrows or revokes a live session at its next re-check, and one the
 /// server would refuse leaves the current policy answering.
 #[tokio::test]

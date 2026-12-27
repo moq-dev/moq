@@ -64,7 +64,6 @@ They count only on a connection that carries [pushes](/bin/relay/cluster#pushes)
 
 - They take bare prefixes and no bitrate cap, and no verb implies another.
 - JWT claims and key scopes can grant these rights, as in `moq auth sign --push inbox`.
-- In `moq auth serve`, use `--public-push` and `--public-listen` for anonymous sessions or `--mtls-push` and `--mtls-listen` for verified certificates. In TOML, set `push` and `listen` under `[public]` or `[mtls]`.
 - Relays 0.22.0 through 0.22.6 refuse the entire grant if it includes either field. Earlier relays ignore them. Upgrade relays, auth servers, and verifiers before granting these rights. `moq auth serve` does not check relay versions.
 
 ### Connection metadata
@@ -219,9 +218,13 @@ cert = "/etc/moq/relay.pem"
 key = "/etc/moq/relay.key"
 ```
 
-In the TOML file watched by `moq auth serve`, key each certificate rule by the SHA-256 hash of a leaf, intermediate, or root. The match nearest the leaf wins. Each omitted role inherits its server-wide `[mtls]` grant. Set a role to `[]` to deny it, or all four to `[]` to revoke the certificate.
+Set default rights in `[mtls]` or with flags such as `--mtls-publish '' --mtls-subscribe '' --mtls-link peer` for a relay mesh. In the TOML file watched by `moq auth serve`, key each certificate rule by its SHA-256 fingerprint.
 
-The `push` and `listen` keys in certificate rules require `moq` (`moq-cli`) 0.22.12 or later. On older versions, omit both keys or the server will reject the file on reload.
+**To revoke a certificate, set `revoked = true`.** The server refuses any verified chain containing that leaf, intermediate, or root, even if the leaf has its own grant or the `[mtls]` defaults change. A relay that reports only the leaf allows only leaf revocation. With `--revalidate`, live sessions pick up a change at their next revalidation. Otherwise, call `moq auth revalidate` to ask the relay to re-check live sessions.
+
+Otherwise, the rule nearest the leaf wins. Omitted roles inherit the server-wide defaults. Existing rules with `publish = []` and `subscribe = []` still deny access when they win and no other roles grant access.
+
+Upgrade the auth server before adding `revoked`. Older versions reject the unknown key and keep the previous policy on reload. Replace the example fingerprints with your own.
 
 ```toml
 # moq auth serve /etc/moq/auth.toml
@@ -236,16 +239,11 @@ link = "peer"
 [mtls.certificates.3f2a...]    # Scope an intermediate CA or specific leaf
 publish = { path = ["affiliate-a"], rate = 20000000 }
 subscribe = ["affiliate-a"]
-push = []
-listen = []
 link = "none"
 tier = "affiliate-a"
 
 [mtls.certificates.9c41...]    # Revoke a single leaf certificate
-publish = []
-subscribe = []
-push = []
-listen = []
+revoked = true
 ```
 
 `link` marks another relay, and nothing else. It raises the session to peer limits, shows it hidden routes, drains it after clients, and, with `dial` or `push`, trusts it on who opened the tunnels or sent the pushes it carries for others. `--mtls-link` covers every certificate, so a device that is not a relay needs its own rule with `link = "none"`.

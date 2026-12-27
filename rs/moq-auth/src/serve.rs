@@ -132,7 +132,7 @@ impl From<RuleLink> for Option<Link> {
 /// What sessions presenting one certificate, or any certificate issued under it, are
 /// granted in place of the server-wide mTLS grant. Each field left `None` inherits
 /// the server-wide value; patterns that are set replace the shared ones, never add to them.
-/// To revoke a certificate, set every role to empty: one left `None` still grants the shared one.
+/// Use [`Rule::revoked()`] to refuse any chain containing this certificate.
 ///
 /// `#[non_exhaustive]`, so start from [`Rule::default`] and set the fields.
 #[serde_with::skip_serializing_none]
@@ -152,6 +152,20 @@ pub struct Rule {
 	pub link: Option<RuleLink>,
 	/// The tier stamped on its grants.
 	pub tier: Option<String>,
+	/// Refuse the session if this certificate appears anywhere in the verified chain.
+	/// This overrides all grants, including rules closer to the leaf.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub revoked: bool,
+}
+
+impl Rule {
+	/// Revoke this certificate and every certificate issued under it.
+	pub fn revoked() -> Self {
+		Self {
+			revoked: true,
+			..Default::default()
+		}
+	}
 }
 
 /// The decisions the server answers with, evaluated in order and stopping at the
@@ -188,8 +202,8 @@ pub struct Policy {
 	/// device that is not one its own rule with [`RuleLink::None`].
 	pub mtls_link: Option<Link>,
 	/// Rules for particular certificates, keyed by the fingerprint of a certificate in a
-	/// session's [`chain`](crate::Peer::chain). The rule naming the certificate nearest
-	/// the leaf applies; a certificate no rule names gets [`mtls`](Self::mtls).
+	/// session's [`chain`](crate::Peer::chain). Any revocation refuses the chain.
+	/// Otherwise the rule nearest the leaf applies, or [`mtls`](Self::mtls) if none match.
 	pub certificates: BTreeMap<Fingerprint, Rule>,
 
 	/// The tier stamped on every grant.
@@ -359,6 +373,9 @@ pub enum Denial {
 		/// The token's root.
 		root: String,
 	},
+	/// A certificate in the verified chain was revoked.
+	#[error("a certificate in the verified chain was revoked")]
+	Revoked,
 }
 
 impl Denial {
@@ -456,8 +473,8 @@ impl Policy {
 		Ok((grant, root))
 	}
 
-	/// The rule naming the certificate nearest the leaf, if any. A relay that predates
-	/// [`chain`](crate::Peer::chain) reports none, which reads as the leaf alone.
+	/// Keep the nearest rule while checking its issuers for revocation. A relay
+	/// that predates [`chain`](crate::Peer::chain) reports only the leaf.
 	fn rule(&self, peer: &crate::Peer) -> Result<Option<&Rule>, Denial> {
 		if self.certificates.is_empty() {
 			return Ok(None);
@@ -466,13 +483,17 @@ impl Policy {
 			true => std::slice::from_ref(&peer.fingerprint),
 			false => peer.chain.as_slice(),
 		};
+		let mut nearest = None;
 		for hash in chain {
 			let fingerprint = hash.parse::<Fingerprint>().map_err(|_| Denial::MalformedChain)?;
 			if let Some(rule) = self.certificates.get(&fingerprint) {
-				return Ok(Some(rule));
+				if rule.revoked {
+					return Err(Denial::Revoked);
+				}
+				nearest.get_or_insert(rule);
 			}
 		}
-		Ok(None)
+		Ok(nearest)
 	}
 
 	async fn verify(&self, jwt: &str) -> Result<crate::Claims, Denial> {
