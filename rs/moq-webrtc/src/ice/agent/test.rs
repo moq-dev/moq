@@ -7,6 +7,26 @@ use super::*;
 use crate::peer::{LATENCY, Net, Offer};
 
 #[test]
+#[tracing_test::traced_test]
+fn throttles_immediate_and_queued_send_failures_together() {
+	let mut driver = Driver::<()>::new(Instant::ZERO);
+	let dst = "127.0.0.1:9000".parse().unwrap();
+	for _ in 0..500 {
+		driver.transmit(&[1], dst, None, Poll::Ready(Err(std::io::ErrorKind::Other.into())));
+		driver.transmit(&[2], dst, None, Poll::Pending);
+		driver.complete_send(Err(std::io::ErrorKind::Other.into()));
+	}
+	assert!(driver.outbox.is_empty());
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines.iter().filter(|line| line.contains("send failed")).collect();
+		assert_eq!(warnings.len(), 10);
+		assert!(warnings[0].contains("dst=127.0.0.1:9000 failures=1 suppressed=0"));
+		assert!(warnings[9].contains("failures=512 suppressed=255"));
+		Ok(())
+	});
+}
+
+#[test]
 fn pick_local_matches_address_family() {
 	let v4: SocketAddr = "1.2.3.4:5000".parse().unwrap();
 	let v6: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();

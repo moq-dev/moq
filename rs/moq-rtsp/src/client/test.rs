@@ -368,6 +368,30 @@ async fn the_catalog_describes_each_codec() {
 	assert_eq!((video.coded_width, video.coded_height), (Some(320), Some(240)));
 }
 
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn throttles_repeated_keyframe_waits_after_rtp_loss() {
+	let _clock = manual();
+	let server = Server::bind(vec![H264]).await;
+	let (_broadcast, _catalog, pull) = pull(client(server.url()));
+	let mut session = within("PLAY", server.accept(0)).await;
+	session.video(0, 0, &[fake::H264_IDR]).await;
+	for i in 1..=9 {
+		let loss = if i == 5 { 500 } else { 2 };
+		session.lose(0, loss);
+		session.video(0, (2 * i - 1) * FRAME, &[fake::H264_SLICE]).await;
+		session.video(0, 2 * i * FRAME, &[fake::H264_IDR]).await;
+	}
+	session.close().await;
+	assert_eq!(within("pull", pull).await.unwrap().unwrap(), End::Closed);
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines.iter().filter(|line| line.contains("RTP packets lost")).collect();
+		assert_eq!(warnings.len(), 4);
+		assert!(warnings[3].contains("loss=2 loss_events=8 lost_packets=514 suppressed=3"));
+		Ok(())
+	});
+}
+
 /// Which frames publish: video starts on a keyframe, waits for the next after a loss, and ends at
 /// a timestamp jump, whether or not it is held for sender reports.
 #[tokio::test]

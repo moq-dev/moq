@@ -9,6 +9,59 @@ use bytes::BytesMut;
 
 use super::import::pcr;
 
+#[test]
+#[tracing_test::traced_test]
+fn throttles_psi_warnings_once_per_input_even_with_shared_pmts() {
+	use super::import::test::{MP2, corrupt, pat_section, pmt_section, psi_packets};
+	let _clock = crate::clock::mock();
+	let mut pat_cc = 0;
+	let mut pmt_cc = 0;
+	let pat = pat_section(&[(1, 0x100), (2, 0x100)]);
+	let mut data = psi_packets(0, &mut pat_cc, &[], &pat);
+	for program in [1, 2] {
+		let pmt = pmt_section(program, 0, &[(MP2, 0x60 + program, &[])]);
+		data.extend(psi_packets(0x100, &mut pmt_cc, &[], &pmt));
+	}
+	let bad_pat = corrupt(pat);
+	let bad_pmts = corrupt(pmt_section(1, 1, &[])).repeat(3);
+	for _ in 0..9 {
+		data.extend(psi_packets(0, &mut pat_cc, &[], &bad_pat));
+		data.extend(psi_packets(0x100, &mut pmt_cc, &[], &bad_pmts));
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve()).with_program(1);
+	import.decode_at(&data, None).unwrap();
+	assert_eq!(import.stats().crc_error, 36);
+	let mut programs = super::Programs::new(
+		crate::source::produce_origin(),
+		moq_net::Path::from_static("live"),
+		Default::default(),
+	);
+	programs.decode_at(&data, None).unwrap();
+	assert_eq!(programs.stats().crc_error, 36);
+
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines
+			.iter()
+			.filter(|line| line.contains("dropped a PSI section"))
+			.collect();
+		for (pid, milestones) in [(0, 4), (256, 5)] {
+			let counts: Vec<_> = warnings
+				.iter()
+				.filter(|line| line.contains(&format!("pid={pid} ")))
+				.collect();
+			assert_eq!(counts.len(), 2 * milestones);
+			for (line, total) in counts.iter().zip([1, 2, 4, 8, 16].into_iter().take(milestones).cycle()) {
+				assert!(line.contains(&format!("errors={total} ")));
+			}
+		}
+		assert_eq!(warnings.iter().filter(|line| line.contains("suppressed=7")).count(), 2);
+		Ok(())
+	});
+}
+
 /// How long a drain waits for the next frame: past the recording delay, the mux-ahead
 /// window a multiplex rate adds on top of it, and the clip, so the first frame goes out,
 /// and then until output stops.

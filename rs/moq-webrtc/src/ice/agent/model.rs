@@ -143,6 +143,9 @@ impl Machine for State {
 				}
 			}
 		}
+		// Logging has no effect on the lifecycle. Don't distinguish states by how
+		// many times the model has traversed a send-error cycle.
+		d.send_failures = Default::default();
 		Ok(())
 	}
 }

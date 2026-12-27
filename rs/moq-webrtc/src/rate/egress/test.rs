@@ -9,6 +9,32 @@ async fn sender() -> Sender {
 	Sender::new(std::sync::Arc::new(udp).into(), None)
 }
 
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn throttles_paced_send_failures() {
+	kio::clock::host_time();
+	let socket = sender().await;
+	let mut viewer = Egress::new(Limit::new(None), Instant::now());
+	// The IPv4 socket cannot send to an IPv6 destination.
+	for _ in 0..9 {
+		viewer.video.push_back(Packet {
+			data: vec![0],
+			dst: "[::1]:1".parse().unwrap(),
+			ip: None,
+			bytes: 1,
+			charge: None,
+		});
+		viewer.flush(&socket).await.unwrap();
+	}
+	assert!(!viewer.pending());
+	logs_assert(|lines| {
+		let warnings: Vec<_> = lines.iter().filter(|line| line.contains("send failed")).collect();
+		assert_eq!(warnings.len(), 4);
+		assert!(warnings[3].contains("failures=8 suppressed=3"));
+		Ok(())
+	});
+}
+
 #[test]
 fn dropped_groups_stay_dropped_until_the_next_boundary() {
 	let limit = Limit::new(Cap::new(Rate::from_kbps(8)));

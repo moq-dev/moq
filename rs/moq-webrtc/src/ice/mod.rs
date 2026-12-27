@@ -50,3 +50,19 @@ pub(crate) use answer::Answer;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use answer::ffmpeg_reply;
 pub(crate) use wire::{INBOX, Inbound, Link, Packet, Pin, Sender, Socket, Transmit, reader};
+
+/// Keep one count per send path, regardless of how often the peer changes address.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
+pub(crate) struct SendFailures(u64);
+
+impl SendFailures {
+	pub(crate) fn report(&mut self, dst: std::net::SocketAddr, err: std::io::Error) {
+		self.0 = self.0.saturating_add(1);
+		let failures = self.0;
+		if failures.is_power_of_two() {
+			let suppressed = (failures / 2).saturating_sub(1);
+			tracing::warn!(%err, %dst, failures, suppressed, "send failed");
+		}
+	}
+}

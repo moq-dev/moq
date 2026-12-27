@@ -44,6 +44,7 @@ impl Scenario for Step {
 			config,
 			gso: Cell::new(false),
 			lost_logged: Cell::new(None),
+			recv_warnings: RecvWarnings::default(),
 			closed: Cell::new(true),
 			rx: RefCell::new(empty_rx()),
 			tx: RefCell::new(tx),

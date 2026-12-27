@@ -148,8 +148,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	/// The PMT PID the latest PAT names for the imported program, with its reassembler.
 	/// Several programs' PMTs may share one.
 	pmt: Option<(Pid, SectionReassembler)>,
-	/// PMT sections dropped for a CRC mismatch, keyed by PID.
-	crc_errors: BTreeMap<u16, u64>,
+	/// Programs owns the PMT count when this import is one of its readers.
+	pmt_errors: Option<CrcErrors>,
 	/// Per elementary-stream-PID codec routing.
 	streams: HashMap<Pid, Stream<E>>,
 	/// Counters from routes a later PMT replaced, keyed by PID.
@@ -299,7 +299,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			restarts: Vec::new(),
 			claims_changed: false,
 			pmt: None,
-			crc_errors: BTreeMap::new(),
+			pmt_errors: Some(CrcErrors::default()),
 			streams: HashMap::new(),
 			retired_stats: BTreeMap::new(),
 			damaged: BTreeMap::new(),
@@ -396,6 +396,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// packet after the ones `sections` read.
 	pub(super) fn with_pmt(mut self, pid: Pid, sections: SectionReassembler) -> Self {
 		self.pmt = Some((pid, sections));
+		self.pmt_errors = None;
 		self
 	}
 
@@ -854,7 +855,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				continue;
 			}
 			if !psi::crc_ok(&section) {
-				self.crc_error(pid);
+				if let Some(errors) = &mut self.pmt_errors {
+					errors.record(pid.as_u16());
+				}
 				continue;
 			}
 			pmts.extend(Pmt::parse(&section));
@@ -891,13 +894,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 		}
 		Ok(())
-	}
-
-	/// A PMT section failed its CRC: it is dropped whole, and the table already in
-	/// force stays.
-	fn crc_error(&mut self, pid: Pid) {
-		*self.crc_errors.entry(pid.as_u16()).or_default() += 1;
-		tracing::warn!(pid = pid.as_u16(), "dropped a PSI section with a bad CRC");
 	}
 
 	fn handle_pmt(&mut self, pmt: Pmt) -> Result<()> {
@@ -2103,7 +2099,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			.collect();
 		let mut stats = stats::Snapshot {
 			streams,
-			crc_error: self.crc_errors.values().sum::<u64>() + self.demux.pat_crc_error(),
+			crc_error: self
+				.pmt_errors
+				.as_ref()
+				.map_or(0, |errors| errors.0)
+				.saturating_add(self.demux.pat_crc_error()),
 			..Default::default()
 		};
 		let mut errors = self.demux.errors().clone();
@@ -2149,12 +2149,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// PID once.
 	pub(super) fn errors(&self) -> &super::health::Errors {
 		self.health.errors()
-	}
-
-	/// PMT sections dropped for a bad CRC per PID.
-	#[cfg(test)]
-	pub(super) fn crc_errors(&self) -> &BTreeMap<u16, u64> {
-		&self.crc_errors
 	}
 
 	/// Drop every track unfinished with `cause`, which later calls report, and release the
@@ -3168,18 +3162,42 @@ impl Framer {
 	}
 }
 
+/// One counter per input and table type. A PMT PID change must not restart the warning burst.
+#[derive(Clone, Default)]
+pub(super) struct CrcErrors(pub(super) u64);
+
+impl CrcErrors {
+	pub(super) fn record(&mut self, pid: u16) {
+		self.0 = self.0.saturating_add(1);
+		let errors = self.0;
+		if errors.is_power_of_two() {
+			let suppressed = (errors / 2).saturating_sub(1);
+			tracing::warn!(pid, errors, suppressed, "dropped a PSI section with a bad CRC");
+		}
+	}
+}
+
 /// Reads whole PATs off PID 0: reassembles its sections, drops any whose CRC fails, and
 /// collects the rest until every section of a version is in. A clone shares what is collected.
 #[derive(Clone, Default)]
 pub(super) struct PatReader {
 	sections: SectionReassembler,
 	table: psi::PatAssembler,
+	pub(super) errors: CrcErrors,
 }
 
 impl PatReader {
-	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
-	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
-	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
+	/// Consume one packet on PID 0 and count every dropped PAT section.
+	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE]) -> Option<psi::PatUpdate> {
+		self.read(pkt, |errors| errors.record(Pid::PAT))
+	}
+
+	/// Lookahead inspects the same sections as the routing cursor. Only the cursor reports them.
+	pub(super) fn peek(&mut self, pkt: &[u8; TsPacket::SIZE]) -> Option<psi::PatUpdate> {
+		self.read(pkt, |_| {})
+	}
+
+	fn read(&mut self, pkt: &[u8; TsPacket::SIZE], mut corrupt: impl FnMut(&mut CrcErrors)) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
 		self.sections.push(pkt, &mut sections);
 		sections.retain(|section| {
@@ -3188,8 +3206,7 @@ impl PatReader {
 			}
 			let good = psi::crc_ok(section);
 			if !good {
-				*crc_error += 1;
-				tracing::warn!(pid = Pid::PAT, "dropped a PSI section with a bad CRC");
+				corrupt(&mut self.errors);
 			}
 			good
 		});
@@ -8423,7 +8440,6 @@ pub(super) mod test {
 			import.stats().streams[&0x0061].units > units,
 			"the stream kept delivering"
 		);
-		assert_eq!(import.crc_errors(), &BTreeMap::from([(0x0100, 1)]));
 		assert_eq!(import.demux.pat_crc_error(), 1);
 		assert_eq!(import.stats().crc_error, 2);
 

@@ -131,6 +131,7 @@ struct Driver<E> {
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
 	outbox: VecDeque<Outgoing>,
+	send_failures: super::SendFailures,
 	phase: Phase,
 }
 
@@ -155,6 +156,7 @@ impl<E> Driver<E> {
 			events: VecDeque::new(),
 			timeout: now,
 			outbox: VecDeque::new(),
+			send_failures: Default::default(),
 			phase: Phase::Establishing {
 				started: now,
 				closing: false,
@@ -216,14 +218,14 @@ impl<E> Driver<E> {
 				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
 			}
 			Poll::Ready(Ok(())) => {}
-			Poll::Ready(Err(err)) => tracing::warn!(%err, %dst, "send failed"),
+			Poll::Ready(Err(err)) => self.send_failures.report(dst, err),
 		}
 	}
 
 	fn complete_send(&mut self, result: std::io::Result<()>) {
 		let (_, dst, _) = self.outbox.pop_front().expect("pending send");
 		if let Err(err) = result {
-			tracing::warn!(%err, %dst, "send failed");
+			self.send_failures.report(dst, err);
 		}
 	}
 

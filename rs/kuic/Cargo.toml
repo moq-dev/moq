@@ -102,6 +102,7 @@ rind-rustls = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }
 tracing-subscriber = { version = "0.3.0", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default

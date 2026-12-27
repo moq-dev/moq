@@ -414,8 +414,8 @@ impl Log {
 	/// sections dropped for a bad CRC if that count moved, and the TR 101 290 counters if any
 	/// moved.
 	///
-	/// The importer already warns on each individual resync and dropped section; this is the
-	/// running total, which is what an operator turns into a rate.
+	/// The importer already warns on each individual resync and throttles its dropped-section
+	/// warnings; this is the running total, which is what an operator turns into a rate.
 	fn sync(&self, latest: &Snapshot) {
 		if self.previous.as_ref().map_or(0, |previous| previous.crc_error) != latest.crc_error {
 			tracing::info!(
