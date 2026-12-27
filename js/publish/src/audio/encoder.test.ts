@@ -879,7 +879,13 @@ test("a voice switch advertises the replacement during gated silence before spee
 
 // An Encoder wired to a fake capture feed, recording each written frame as [timestamp, payload bytes]
 // and how many frames each group carries.
-async function setup(codec?: Codec, join?: Duration, source?: InstanceType<typeof Audio.Capture>) {
+async function setup(
+	codec?: Codec,
+	join?: Duration,
+	source?: InstanceType<typeof Audio.Capture>,
+	bandwidth?: Moq.Bandwidth.Handle,
+	onDemand = "off",
+) {
 	const configuring = configured();
 
 	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
@@ -924,9 +930,10 @@ async function setup(codec?: Codec, join?: Duration, source?: InstanceType<typeo
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
+			in: { maxAge: new Signal(undefined), onDemand: new Signal(onDemand) },
 		} as never,
 		capture: source ?? (capture as never),
+		bandwidth,
 		enabled,
 		config: { codec, join },
 	});
@@ -949,6 +956,128 @@ async function setup(codec?: Codec, join?: Duration, source?: InstanceType<typeo
 			encoder.close();
 		},
 	};
+}
+
+for (const [codec, kind, channels, ceiling, floor] of [
+	["opus", "voice", 1, 32_000, 16_000],
+	["opus", undefined, 2, 64_000, 32_000],
+	[{ mime: "opus", bitrate: 64_000 }, "music", 1, 64_000, 32_000],
+	[{ mime: "opus", bitrate: 12_000 }, "voice", 1, 12_000, 12_000],
+	["aac", undefined, 1, 96_000, 96_000],
+] as const) {
+	test(`bandwidth grants for ${kind ?? "unknown"} audio at ${ceiling} bps`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		const estimate = new Signal<number | undefined>(undefined);
+		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+		const capture = fakeCapture(new Feed());
+		capture.in.source.set({ track: {}, kind } as never);
+		capture.out.format.set({ sampleRate: 48_000, channelCount: channels });
+		using env = await setup(codec, undefined, capture as never, bandwidth);
+		const { encoder, track } = env;
+		const subscriber = track.subscribe();
+		try {
+			await settle();
+			const catalog = encoder.out.catalog.peek();
+			expect(catalog?.bitrate).toBe(Catalog.u53(ceiling));
+			const live = FakeAudioEncoder.instances[0];
+			using configure = spyOn(live, "configure");
+			const check = async (grant: number | undefined, expected: number) => {
+				estimate.set(grant);
+				await settle();
+				expect(encoder.out.stats.peek().bitrate).toBe(expected);
+				expect(encoder.out.catalog.peek()).toBe(catalog);
+				expect(encoder.out.error.peek()).toBeUndefined();
+			};
+			const middle = (ceiling + floor) / 2;
+			await check(middle, middle);
+			await check(middle - 1, middle);
+			await check(middle + 1, middle);
+			await check(undefined, middle);
+			await check(0, floor);
+			await check(ceiling - 1, floor);
+			await clock.advance(Duration.millis(200));
+			await check(ceiling - 1, Math.min(ceiling, floor * 1.05));
+			await clock.advance(Duration.secs(4));
+			await check(ceiling * 2, ceiling);
+			await check(ceiling - 1, ceiling);
+			const applied = configure.mock.calls.map(([config]) => config.bitrate);
+			if (floor === ceiling) expect(applied).toEqual([]);
+			else {
+				expect(applied[0]).toBe(middle);
+				expect(applied[1]).toBe(floor);
+				expect(applied.at(-1)).toBe(ceiling);
+			}
+			expect(FakeAudioEncoder.instances).toHaveLength(1);
+		} finally {
+			subscriber.close();
+			bandwidth.close();
+		}
+	});
+}
+
+test("the first retained frame takes the grant and a fresh pipeline reports its opening rate", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	const estimate = new Signal<number | undefined>(16_000);
+	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+	using env = await setup("opus", undefined, undefined, bandwidth, "retain");
+	const rates: (number | undefined)[] = [];
+	env.writes.onWrite = () => rates.push(env.encoder.out.stats.peek().bitrate);
+	await env.feed.push({ timestamp: Duration.ZERO, channels: [new Float32Array(3 * 960)] });
+	await env.feed.drain();
+	expect(rates).toEqual([]);
+	const subscriber = env.track.subscribe(within(1000));
+	try {
+		await settle();
+		expect(rates).toEqual([16_000, 16_000, 16_000]);
+		estimate.set(undefined);
+		await settle();
+		env.encoder.discard();
+		await settle();
+		expect(env.encoder.out.stats.peek().bitrate).toBe(32_000);
+	} finally {
+		subscriber.close();
+		bandwidth.close();
+	}
+});
+
+for (const [ms, lag] of [
+	[20, 0],
+	[20, 2],
+	[2.5, 2],
+]) {
+	test(`Opus retunes preserve delayed samples (${ms} ms, codec lag ${lag})`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = 312;
+		FakeAudioEncoder.LAG = lag;
+		const estimate = new Signal<number | undefined>(undefined);
+		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+		using env = await setup({ mime: "opus", frameDuration: Duration.millis(ms) }, undefined, undefined, bandwidth);
+		const subscriber = env.track.subscribe();
+		using encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+		try {
+			await settle();
+			const block = 48 * ms * 5;
+			const pcm = Float32Array.from({ length: 3 * block }, (_, i) => (i + 1) / (3 * block));
+			for (const [i, rate] of [32_000, 24_000, 16_000].entries()) {
+				estimate.set(rate);
+				await settle();
+				expect(env.encoder.out.stats.peek().bitrate).toBe(rate);
+				await env.feed.push({
+					timestamp: Duration.millis(i * ms * 5),
+					channels: [pcm.slice(i * block, (i + 1) * block)],
+				});
+				await env.feed.drain();
+			}
+			FakeAudioEncoder.instances[0].release(lag);
+			const received = encode.mock.calls.flatMap(([chunk]) => [...samplesOf(chunk)]);
+			expect(received).toHaveLength(pcm.length);
+			expect(received.slice(312)).toEqual([...pcm.slice(0, -312)]);
+			expect(env.encoder.out.error.peek()).toBeUndefined();
+		} finally {
+			subscriber.close();
+			bandwidth.close();
+		}
+	});
 }
 
 // The encoder outlives a gap in its track, so chunks it held when the track went away surface after the

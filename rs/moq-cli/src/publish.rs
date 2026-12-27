@@ -86,7 +86,9 @@ pub struct EncodeArgs {
 	#[usage(long)]
 	pub software: bool,
 
-	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
+	/// Audio bitrate ceiling in bits per second (Opus). Capture adapts below this ceiling when
+	/// the uplink grant is constrained. Raw-file publishing keeps a fixed target. Omit for the
+	/// codec default.
 	#[usage(long)]
 	pub audio_bitrate: Option<u32>,
 

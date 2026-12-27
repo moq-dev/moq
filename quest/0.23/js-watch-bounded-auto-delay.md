@@ -110,4 +110,3 @@ Public API: breaking widening of `@moq/watch` `Delay` (and `<moq-watch>` `delay`
 ## Related
 
 - [#14141](https://github.com/moq-dev/moq/issues/14141) - conferencing A/V delay decoupling folded into `{ max }` bound
-- [Follow bandwidth grants by default in Opus encoders](/quest/0.22.x/adaptive-opus-bitrate.md) - sibling quest closing `#14141`

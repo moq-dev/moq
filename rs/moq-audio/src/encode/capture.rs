@@ -4,6 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 
+use moq_mux::rate::{Grant, Policy, Target};
+use moq_net::bandwidth::Rate;
 use moq_net::clock::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
@@ -180,7 +182,20 @@ pub fn publish_capture<E: CatalogExt>(
 	let stats = kio::Producer::new(Stats::default());
 	producer.record(stats.clone());
 	let track_name: Arc<str> = producer.track_name().into();
-	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
+	let ceiling = producer.bitrate();
+	let reservation = options.encode.bandwidth.reserve(&producer.demand(), ceiling);
+	let config = &options.encode.config;
+	let policy = (config.codec == super::Codec::Opus).then(|| {
+		let mut policy = Policy::new(ceiling);
+		// Preserve 16 kbps for speech and twice that for music or unclassified stereo.
+		let floor = match config.kind {
+			Some(super::Kind::Voice) => 16_000,
+			None if config.layout.channels() == 1 => 16_000,
+			_ => 32_000,
+		};
+		policy.min = Rate::from_bps(floor).min(ceiling);
+		policy
+	});
 	let state = kio::Producer::new(Published {
 		state: State {
 			status: Status::Starting,
@@ -201,7 +216,9 @@ pub fn publish_capture<E: CatalogExt>(
 	};
 	let driver = Driver {
 		_broadcast: broadcast,
-		_reservation: reservation,
+		_allocator: options.encode.bandwidth,
+		reservation,
+		policy,
 		producer: Some(producer),
 		capture: options.capture,
 		on_demand: options.on_demand,
@@ -371,7 +388,10 @@ fn assert_driver_send(driver: Driver) {
 /// shared capture and its other consumers running.
 pub struct Driver {
 	_broadcast: moq_net::broadcast::Producer,
-	_reservation: moq_net::bandwidth::Reservation,
+	// A reservation holds only a weak reference to its registry.
+	_allocator: moq_net::bandwidth::Allocator,
+	reservation: moq_net::bandwidth::Reservation,
+	policy: Option<Policy>,
 	producer: Option<Producer>,
 	capture: capture::Consumer,
 	on_demand: bool,
@@ -468,6 +488,10 @@ impl Driver {
 		let reader = &mut self.capture;
 		let control = &mut self.control;
 		let stats = &self.stats;
+		let mut grant = self
+			.policy
+			.take()
+			.map(|policy| Grant::new(self.reservation.consume(), policy));
 		let mut lost_remainder = 0;
 		// Whether a mute ended the audio since the last buffer published, so a loss reported now
 		// falls inside the end it declared rather than in published audio.
@@ -487,6 +511,15 @@ impl Driver {
 						producer.discontinuity()?;
 						paused = true;
 					}
+				},
+				target = kio::wait(|waiter| match &mut grant {
+					Some(grant) => grant.poll_next(waiter),
+					None => Poll::Pending,
+				}) => match target {
+					Ok(Target::Enabled(rate)) => producer.adapt_bitrate(rate)?,
+					Ok(Target::Disabled) => unreachable!("audio has no lower rendition"),
+					// The allocator went away permanently. Hold the last applied rate.
+					Err(_) => grant = None,
 				},
 				samples = reader.read() => {
 					let samples = match samples {
@@ -715,8 +748,67 @@ mod tests {
 	use crate::bus::{Bus, Config as BusConfig, Strip};
 	use crate::capture::Samples;
 	use crate::encode::Codec;
+	use moq_mux::catalog::Stream;
 	use moq_mux::container::{Consumer as Track, Kind, Read, legacy::Wire};
 	use std::time::Duration;
+
+	#[tokio::test(start_paused = true)]
+	async fn capture_follows_grants_without_republishing() {
+		use crate::encode::Kind::{Music, Voice};
+		use moq_net::bandwidth;
+
+		for (codec, kind, requested, floor) in [
+			(Codec::Opus, Some(Voice), Some(64_000), 16_000),
+			(Codec::Opus, Some(Music), Some(64_000), 32_000),
+			(Codec::Opus, None, None, 32_000),
+			(Codec::Opus, Some(Voice), Some(12_000), 12_000),
+			(Codec::Pcm, None, None, 48_000 * 2 * 32),
+		] {
+			let (capture, _samples) = capture::test_source();
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let estimate = bandwidth::Producer::new();
+			let allocator = bandwidth::Allocator::new(estimate.consume());
+			let mut options = Capture::new(capture.consume());
+			options.encode.track = Some("audio".into());
+			options.encode.bandwidth = allocator;
+			options.encode.config.codec = codec;
+			options.encode.config.kind = kind;
+			options.encode.config.bitrate = requested.map(Rate::from_bps);
+			let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
+			let _track = subscribe(&consumer, MAX).await;
+			let mut revisions = catalog.consume().unwrap();
+			revisions.next().await.unwrap().unwrap();
+			let ceiling = catalog.snapshot().audio.renditions["audio"].bitrate.unwrap();
+			let reported = || catalog.stats()["audio"].bitrate.unwrap();
+			assert_eq!(reported(), ceiling);
+			let share = driver.reservation.consume();
+			let mut run = std::pin::pin!(driver.run());
+			let noop = kio::Waiter::noop();
+			let mut check = |bps: Option<u64>| {
+				estimate.set(bps.map(Rate::from_bps)).unwrap();
+				assert!(noop.poll_future(run.as_mut()).is_pending());
+				assert_eq!(catalog.snapshot().audio.renditions["audio"].bitrate, Some(ceiling));
+				assert!(revisions.poll_next(&noop).is_pending());
+				reported()
+			};
+			let middle = (ceiling + floor) / 2;
+			assert_eq!(check(Some(middle)), middle);
+			assert_eq!(check(Some(middle - 1)), middle);
+			assert_eq!(check(None), middle);
+			assert_eq!(check(Some(0)), floor);
+			assert_eq!(check(Some(ceiling * 2)), floor);
+			assert_eq!(share.peek(), Some(Rate::from_bps(ceiling)));
+			tokio::time::advance(Duration::from_secs(1)).await;
+			assert_eq!(check(Some(ceiling * 2)), (floor + floor / 4).min(ceiling));
+			// One doubling per four seconds of ramp allowance, even with no new estimate.
+			tokio::time::advance(Duration::from_secs(16)).await;
+			assert_eq!(check(Some(ceiling * 2)), ceiling);
+			publication.finish();
+			run.await.unwrap();
+		}
+	}
 
 	struct Fixture {
 		capture: capture::Producer,

@@ -84,7 +84,7 @@ export type OpusConfig = {
 	/** Selects Opus. */
 	mime: "opus";
 
-	/** The target bitrate in bits per second, defaulting to 32 kbps per channel. */
+	/** The bitrate ceiling in bits per second, defaulting to 32 kbps per channel. */
 	bitrate?: number;
 	/**
 	 * Build with Duration.millis(20). Opus takes exactly 2.5, 5, 10, 20,
@@ -131,8 +131,8 @@ export type EncoderInput = {
 
 	/**
 	 * The connection's bandwidth allocator. While a subscriber is attached, audio reserves
-	 * its configured bitrate so video's share is honest, and ignores the grant (Opus is a
-	 * fixed rate today).
+	 * its configured bitrate so video's share is honest. Opus follows the resulting grant while
+	 * keeping that configured rate as its ceiling.
 	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
@@ -336,7 +336,7 @@ export class Encoder {
 	// whether the source is a voice, whose silence is not sent, and how much earlier than its input
 	// each chunk is stamped (see Probed).
 	#config = new Signal<
-		(Resolved & { captured: Format; encoder: AudioEncoderConfig; voice: boolean; shift: Duration }) | undefined
+		(Resolved & { captured: Format; encoder: AudioEncoderConfig; kind?: Kind; shift: Duration }) | undefined
 	>(undefined);
 
 	// The last probe: the encoder settings it ran with, serialized, and what it measured. Kept across
@@ -422,6 +422,9 @@ export class Encoder {
 	// its last config until a new one resolves. Whether that config reads as enabled follows the
 	// current knobs alone, never how the gap began.
 	#held = false;
+	// The standing claim used by an active Opus pipeline to follow its live grant. Its ceiling stays
+	// at the catalog bitrate, so a grant-driven retune never changes the rendition identity.
+	#reservation = new Signal<Moq.Bandwidth.Reservation | undefined>(undefined);
 	// Bumped by {@link discard} to rebuild the backlog and the codec pipeline.
 	readonly #audience = new Signal(0);
 
@@ -707,6 +710,18 @@ export class Encoder {
 			// and every later one see it end rather than a track that stays silent.
 			const fatal = effect.get(this.#fatal);
 
+			// Claim synchronously before draining a new subscriber's retained PCM. The grant
+			// itself is watched in the pipeline, so retuning never changes the claim.
+			const allocator = effect.get(this.in.bandwidth);
+			if (enabled && track && allocator && !fatal && effect.get(track.demand().wanted)) {
+				const ceiling = effect.get(this.#config)?.catalog.bitrate;
+				if (ceiling !== undefined) {
+					const reservation = allocator.reserve(track.demand(), ceiling);
+					effect.set(this.#reservation, reservation);
+					effect.cleanup(() => reservation.close());
+				}
+			}
+
 			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
 			// Only a live subscription states how far back it reaches, which sizes the replay. Other
 			// demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch, keeps the audio
@@ -728,30 +743,6 @@ export class Encoder {
 			}
 			effect.cleanup(() => {
 				this.#encoding = false;
-			});
-		});
-
-		// Claim the configured bitrate while a subscriber is attached, so a co-resident video
-		// encoder's share is honest. Wait for a bitrate so we never claim 0. The grant is ignored:
-		// following it for Opus is out of scope.
-		effect.run((effect) => {
-			const enabled = effect.get(this.in.enabled) && !effect.get(this.muted);
-			const track = effect.get(rendition.track);
-			const allocator = effect.get(this.in.bandwidth);
-			if (!enabled || !track || !allocator || effect.get(this.#fatal)) return;
-
-			const demanded = track.demand().wanted;
-			effect.run((effect) => {
-				if (!effect.get(demanded)) return;
-
-				let reservation: Moq.Bandwidth.Reservation | undefined;
-				effect.watch(this.#config, (config) => {
-					const bitrate = config?.catalog.bitrate;
-					if (bitrate === undefined) return;
-					if (!reservation) reservation = allocator.reserve(track.demand(), bitrate);
-					else reservation.update(bitrate);
-				});
-				effect.cleanup(() => reservation?.close());
 			});
 		});
 
@@ -789,7 +780,6 @@ export class Encoder {
 		this.#spacing.set(groupSpacing(join, resolved));
 		const source = capture ? effect.get(capture.in.source) : undefined;
 		const kind = source ? sourceKind(source) : undefined;
-		const voice = kind === "voice";
 		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(codec));
 		const ready = (probed: Probed) => {
 			const previous = this.#config.peek();
@@ -815,7 +805,7 @@ export class Encoder {
 			this.#config.set({
 				...next,
 				captured,
-				voice,
+				kind,
 				shift: probed.shift,
 			});
 		};
@@ -1052,7 +1042,7 @@ export class Encoder {
 					this.#outgoing?.end();
 				};
 
-				const encoderConfig = resolved.encoder;
+				let encoderConfig = resolved.encoder;
 
 				// WebCodecs rejects input whose rate doesn't match the encoder config outright, so
 				// anything arriving at a rate the codec can't carry (a 44.1kHz file as Opus) has to
@@ -1077,9 +1067,10 @@ export class Encoder {
 							)
 						: resolved.shift;
 				// A voice's silence is dropped here, before it costs an encode, as a mute's is.
-				const gate = resolved.voice
-					? new Gate({ sampleRate: config.sampleRate, frame: frameDuration(resolved) })
-					: undefined;
+				const gate =
+					resolved.kind === "voice"
+						? new Gate({ sampleRate: config.sampleRate, frame: frameDuration(resolved) })
+						: undefined;
 
 				// What the codec still owes, in submission order: each input's span, the silence that primes
 				// a fresh codec (stamped only when there is room to publish it), a break whose
@@ -1137,6 +1128,7 @@ export class Encoder {
 					| { cut: Duration }
 					| { close: Duration }
 					| { drained: () => void }
+					| { bitrate: number }
 					| Closing;
 				let pending: { queue: Command[]; done: Promise<void> } | undefined;
 				const encoder = new AudioEncoder({
@@ -1152,7 +1144,7 @@ export class Encoder {
 							return;
 						}
 						const timestamp = "primer" in input ? input.primer : input.timestamp;
-						if (timestamp === undefined) return;
+						if (timestamp === undefined) return settle();
 						if ("history" in input && !input.history) {
 							outstanding--;
 							if (stale) stale--;
@@ -1226,6 +1218,8 @@ export class Encoder {
 					return;
 				}
 
+				this.#out.stats.update((stats) => ({ ...stats, bitrate: encoderConfig.bitrate }));
+
 				// The silence ahead of every AAC start, which the epoch's onset includes.
 				const lead =
 					config.codec === AAC_CODEC ? Duration.micros(Math.round(duration.asMicros())) : Duration.ZERO;
@@ -1270,19 +1264,33 @@ export class Encoder {
 
 				// AAC keeps samples even after emitting a chunk for every input. Drain any owed
 				// chunks before the marker, then discard that lookahead by restarting the codec.
-				// Opus carries its pre-skip in the catalog and continues without a restart, except after a
-				// closing track's flush: libav's takes nothing more, and what follows starts a new track.
+				// A rate change also restarts Opus. Preserve whole input frames covering its
+				// lookahead, even when the track retains no history or packets are only 2.5 ms.
+				const depth = config.codec === "opus" ? Math.ceil(lookahead.asMicros() / duration.asMicros()) : 0;
+				const tail: AudioFrame[] = [];
+				const applied = new Signal<Duration | undefined>(undefined);
 				const restart = () => {
 					encoder.reset();
 					encoder.configure(encoderConfig);
 					fresh = true;
+					if (attached()) {
+						this.#out.stats.update((stats) => ({ ...stats, bitrate: encoderConfig.bitrate }));
+						applied.set(clock(), true);
+					}
 				};
 				// Return true when the next command must wait for a flush.
 				const process = (command: Command): boolean => {
+					if ("bitrate" in command) {
+						encoderConfig = { ...encoderConfig, bitrate: command.bitrate };
+						if (owed.length) return true;
+						restart();
+						return false;
+					}
 					if ("data" in command) {
 						encode(command);
 						return false;
 					}
+					if ("cut" in command || "live" in command) tail.length = 0;
 					owed.push(command);
 					settle();
 					// No later input is coming to push out what the codec holds for a closing track or a flush.
@@ -1414,11 +1422,69 @@ export class Encoder {
 
 				const encode = ({ data, timestamp, end, history }: Extract<Command, { data: AudioFrame }>) => {
 					if (fresh && config.codec === AAC_CODEC) prime(timestamp);
+					// After a bitrate change the new codec owes the same delayed samples as
+					// the old one. Re-feed them and discard only those duplicate chunks.
+					if (fresh) {
+						for (const frame of tail) {
+							owed.push({ primer: undefined, end: timestamp });
+							feed(frame.channels, frame.timestamp.asMicros());
+						}
+					}
+					if (depth) {
+						tail.push(data);
+						if (tail.length > depth) tail.shift();
+					}
 					fresh = false;
 					encoded = end;
 					owed.push({ timestamp, end, history });
 					feed(data.channels, timestamp.asMicros());
 				};
+
+				// Match moq_mux::rate: drops clear a 5% deadband, raises earn 25% per
+				// second since the last change. Only wake for a reachable raise, including
+				// the last step to the ceiling when it falls inside the deadband.
+				const ceiling = config.bitrate;
+				const speech = resolved.kind === "voice" || (!resolved.kind && config.numberOfChannels === 1);
+				const retune = (scope?: Effect) => {
+					// A pending flush applies its new config before replay and wakes this
+					// effect again. Never queue estimator updates behind a stalled codec.
+					if (config.codec !== "opus" || ceiling === undefined || !attached() || pending || flushing) return;
+					const reservation = this.#reservation.peek();
+					const grant = reservation?.peek();
+					if (grant === undefined) return;
+					const target = encoderConfig.bitrate ?? ceiling;
+					const desired = Math.min(ceiling, Math.max(speech ? 16_000 : 32_000, grant));
+					const band = Math.max(1, Math.floor(target / 20));
+					if (desired === target || (desired !== ceiling && Math.abs(desired - target) < band)) return;
+					let bitrate = desired;
+					const last = applied.peek();
+					if (desired > target && last) {
+						const elapsed = clock().saturatingSub(last).asMicros();
+						const ramp = Duration.secs(4).asMicros();
+						const step = Math.min(band, desired - target);
+						const wait = Math.ceil((step * ramp) / target) - elapsed;
+						if (wait > 0) {
+							scope?.timer(() => retune(scope), Duration.micros(wait));
+							return;
+						}
+						bitrate = Math.min(desired, target + Math.floor((target * elapsed) / ramp));
+					}
+					try {
+						send({ bitrate });
+					} catch (error) {
+						abort(error);
+					}
+				};
+				if (config.codec === "opus") {
+					retune();
+					effect.run((scope) => {
+						const reservation = scope.get(this.#reservation);
+						if (!reservation || !attached()) return;
+						scope.get(reservation.rate);
+						scope.get(applied);
+						retune(scope);
+					});
+				}
 
 				// Encode a captured frame now, or retain it until a subscriber wants it.
 				const take = (data: AudioFrame, end: Duration, tail: boolean) => {
@@ -1536,6 +1602,7 @@ export class Encoder {
 						return splice(frames, config.sampleRate, next);
 					},
 					drain: () => {
+						retune();
 						backlog.expire(clock(), this.#budget);
 						// Expired history is a real gap, unlike a loss of demand: end the epoch where the
 						// encoded audio stops, so its last frame isn't stretched across the gap.
