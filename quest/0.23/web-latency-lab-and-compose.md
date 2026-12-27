@@ -27,7 +27,7 @@ Steps:
    - Add a 1-click **"Open 2nd Participant Tab"** button (pre-filled with the active room URL), live transport/RTT/simulcast rung badge, and cross-links to `meet.html` and `lab.html` in the `Other demos:` footers of `watch.html` and `publish.html`.
    - Replace the stale IETF-fork blurb and *"These are demos, duh"* prose in `demo/web/README.md`.
 4. **Zero-Nix local full-stack demo (`demo/compose.yml`)**:
-   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import rtmp --listen 0.0.0.0:1935`), a pinned FFmpeg sidecar generating a live synthetic `testsrc2` + `sine` RTMP feed into `moq` (since `moqdev/moq` is a `scratch` image with no shell/FFmpeg and cannot depend on unreleased `import testsrc`), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
+   - Add `demo/compose.yml` running `moqdev/moq-relay`, `moqdev/moq` (`import rtmp --listen 0.0.0.0:1935`), a pinned FFmpeg sidecar generating a live synthetic `testsrc2` + `sine` RTMP feed into `moq` (since `moqdev/moq` is a `scratch` image with no shell/FFmpeg and `moq` has no built-in test source), and a static `demo/web` server so non-Nix users run one `docker compose` command to get a live local stream with zero media downloads; document it in `doc/setup/index.md` and `doc/bin/demo.md`.
    - Verify with `just js check`, `just js test`, and `just ci`.
 
 Public API: none. Wire: none.

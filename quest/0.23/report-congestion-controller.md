@@ -8,6 +8,8 @@ Operators and benchmark harnesses can observe which congestion control algorithm
 
 Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, `moq play` `Manifest` and runtime metrics, and `moq import raw`'s `start` NDJSON record; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix).
 
+Amended 2026-12-27: [the gateway and CLI revert](/quest/0/revert-gateways-cli-and-relay-push.md) removes `moq import raw --metrics` (`#14382`), so skip every `moq import raw` item here unless [the unified `--metrics` schema](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md) brings import metrics back. Put the `moq play` fields in that schema if it lands first.
+
 1. **Name congestion controllers (`rs/kongest/`)**:
    - Add a defaulted method `fn name(&self) -> &'static str { "custom" }` to `kongest::Controller` (`rs/kongest/src/lib.rs:34`).
    - Override `name()` on built-in controllers to match `[quic] congestion_control` keys (`rs/moq-tokio/src/quic.rs:163-183`):
@@ -30,6 +32,10 @@ Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) ->
    - Run `just api-diff --deny` and `just check`.
 
 Public API: additive Rust API (`kongest::Controller::name`, `kuic::connection::PathStats::congestion_control`, `moq_net::session::Stats::congestion_control`, `moq_relay::session::Stats::congestion_control`) and additive optional JSON/metrics `congestion_control` field. Wire: none.
+
+## Related
+
+- [Redesign HLS catalog history, TS recording export, and unified CLI metrics in 0.23](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md) - owns the CLI `--metrics` schema and whether `import` keeps one
 
 ## Closes
 

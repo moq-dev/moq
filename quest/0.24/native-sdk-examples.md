@@ -8,7 +8,7 @@ Non-goals: replacing the interop test clients in `test/interop/clients/`, or cha
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ defer Swift, Kotlin, C++, and C standalone examples to `0.24` (after `0.23` API cuts and alongside `sdk/` layout consolidation) while shipping Rust and JS flagship examples first in [flagship-examples](/quest/0.22.x/adoption/flagship-examples.md) (rejected: building all native SDK examples in `0.22.x`).
+Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ defer Swift, Kotlin, C++, and C standalone examples to `0.24` (after `0.23` API cuts and alongside `sdk/` layout consolidation) (rejected: building all native SDK examples in `0.22.x`).
 
 Steps:
 
@@ -19,5 +19,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [flagship-examples](/quest/0.22.x/adoption/flagship-examples.md) - Rust and TypeScript flagship examples
 - [sdk-directory-and-manifest](/quest/0.24/repo-layout/sdk-directory-and-manifest.md) - may relocate native bindings under `sdk/`
