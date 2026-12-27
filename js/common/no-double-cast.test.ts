@@ -95,7 +95,7 @@ test("the list exempts a file only while it double-casts", () => {
 		"js/common/no-double-cast.allow: b.ts no longer double-casts; remove its line",
 	]);
 	expect(check(checkout({ "a.ts": CAST }, allow))).toEqual([
-		"js/common/no-double-cast.allow: b.ts is not a script Biome covers; remove its line",
+		"js/common/no-double-cast.allow: b.ts is outside the check; remove its line",
 	]);
 });
 

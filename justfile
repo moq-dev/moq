@@ -137,10 +137,11 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc and js/common/no-double-cast.allow.
+# Check every supported source file, or --files=LIST's. Always check the shrinking lists in js/common/*.allow.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
     bun js/common/no-double-cast.ts
+    bun js/common/no-polling-interval.ts
     sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
