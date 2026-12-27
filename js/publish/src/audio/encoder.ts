@@ -1607,6 +1607,8 @@ export class Encoder {
 						// Expired history is a real gap, unlike a loss of demand: end the epoch where the
 						// encoded audio stops, so its last frame isn't stretched across the gap.
 						if (backlog.takeEvicted()) cut();
+						// All in one turn. This burst does not cause the silences heard at a rendition switch: they
+						// are as frequent when it is paced across turns or dropped entirely (measured in #14526).
 						for (;;) {
 							const entry = backlog.peek();
 							if (!entry) break;
