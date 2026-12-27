@@ -552,6 +552,33 @@ test("range fills: an accounted group evicted again is recovered again", async (
 	peer.close();
 });
 
+// A recovery that lands answers its fill there and then, so the cache evicting the group before the next
+// poll asks for nothing more: the reader asks again once it gets there. Rust answers a fill as it is
+// next polled, and so needs its `RangeFills::lapse` not to recover the group forever.
+test("range fills: a recovered group evicted before the next poll is not recovered again", async () => {
+	using clock = manual();
+	const peer = await missing();
+	const { opened, recover } = recoveries();
+	const fills = new RangeFills(peer.track, Version.DRAFT_07, recover);
+	const tail = new Tail();
+	tail.account(1n, 2n);
+	fills.push(peer.fill);
+	fills.poll(tail, true);
+	expect(opened.map((entry) => entry.groups)).toEqual([{ start: 1n, end: 2n }]);
+	const landed = hooks.createEmpty(peer.track, 1n);
+	landed.writeFrame({ payload: enc.encode("1"), timestamp: Timestamp.unscaled(1n) });
+	landed.finish();
+	opened[0]?.finish([]);
+	await clock.advance(Duration.secs(60));
+	expect(hooks.producerHoldsGroup(peer.track, 1n, true)).toBe(false);
+	for (let i = 0; i < 4; i++) fills.poll(tail, true);
+	expect(opened).toHaveLength(1);
+	expect(fills.ask.groups).not.toContainEqual({ start: 1n, end: 2n });
+
+	fills.close();
+	peer.close();
+});
+
 // A group the subscription already accounted for is recovered even when the run owing it starts
 // with keys the subscription will not deliver: a refusal answers only its own keys.
 test("range fills: an accounted group past a refused run is recovered", async () => {

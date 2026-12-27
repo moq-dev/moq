@@ -2233,9 +2233,10 @@ class Reader implements ResumeSource {
 					return { kind: "group", group: this.#handOut(copy, recv.group) };
 				}
 				// Drained: the track ended as the copy did, which is not cleanly when its
-				// session went away short of the declared end.
+				// session went away short of the declared end, unless every group from where this reader
+				// starts settled first. Mirrors the Rust `Reader::poll_first`.
 				if (recv.kind === "done") {
-					const closed = copy.sub.closed.peek();
+					const closed = hooks.drained(copy.sub) ? null : copy.sub.closed.peek();
 					copy.done = closed instanceof Error ? closed : hooks.arrived(copy.sub);
 					if (!(closed instanceof Error) && hooks.subscriberEnd(copy.sub)) this.#settled = true;
 				} else if (recv.kind === "error") {
@@ -2508,13 +2509,15 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * The keys below `below` a route change left owed that `delivered` lacks: those under where the
-	 * serving copy resumed, which only a backfill or a replaced copy delivers, and every one while no
-	 * route replaced a dead copy. However the read stopped waiting for one, by its budget, a refusal,
-	 * or a failure, passing it is a gap. So is a group any copy received once there were several: the
-	 * one handed out may come from another copy than the serving one, which has yet to judge what
-	 * lies below. A reader following one live route has none: its copy judges what it passes. Mirrors
-	 * the Rust `Reader::lost_below`, whose serving copy judges those keys as it offers its next group.
+	 * The keys below `below` a route change left owed that `delivered` lacks: those up to the group the
+	 * serving copy resumed at, which a backfill or a replaced copy delivers, and every one while no route
+	 * replaced a dead copy. The serving copy judges the keys above, but a route that never held the group
+	 * it resumed at takes it for history before the track's start. However the read stopped waiting for
+	 * one, by its budget, a refusal, or a failure, passing it is a gap. So is a group any copy received
+	 * once there were several: the one handed out may come from another copy than the serving one, which
+	 * has yet to judge what lies below. A reader following one live route has none: its copy judges what
+	 * it passes. Mirrors the Rust `Reader::lost_below`, whose serving copy judges those keys as it offers
+	 * its next group.
 	 */
 	#lostBelow(below: bigint, delivered: Delivered): Run[] {
 		const last = this.#copies.at(-1);
@@ -2522,7 +2525,7 @@ class Reader implements ResumeSource {
 		const start = max(delivered.runEnd(0n) ?? 0n, this.#shell.cursor.peek().start);
 		if (start >= below) return [];
 		const lost = this.#copies.length > 1 || this.#received ? this.arrivedIn(start, below) : [];
-		const end = copyFailed(last) ? below : min(last.floor ?? 0n, below);
+		const end = copyFailed(last) ? below : last.floor === undefined ? 0n : min(last.floor + 1n, below);
 		if (start < end) {
 			// The track may just start above the keys below: none is lost under the first group the
 			// reader knows of, one handed out, one that arrived, even if cut since, or where a live join

@@ -508,7 +508,7 @@ impl Carried {
 		Ok(Driver {
 			tunnels: self.tunnels.start(link, now)?,
 			datagrams: datagrams.map(|_| self.datagrams.start(link)).transpose()?,
-			push: self.push.start(link, now)?,
+			push: self.push.start(link)?,
 		})
 	}
 }

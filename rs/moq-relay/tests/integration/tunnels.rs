@@ -137,9 +137,7 @@ impl End {
 		let service = link.service(Service::Datagram).unwrap();
 		let (flow_port, driver) = flows.attach(&service, datagram::Config::new(Role::Client)).unwrap();
 		tokio::spawn(driver.run());
-		let (pusher, driver) = pushes
-			.attach(&link, Role::Client, push::Limits::default(), kio::clock::now())
-			.unwrap();
+		let (pusher, driver) = pushes.attach(&link, Role::Client, push::Limits::default()).unwrap();
 		tokio::spawn(driver.run());
 		let peer = within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
 		Self {

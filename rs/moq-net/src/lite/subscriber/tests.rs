@@ -432,6 +432,133 @@ async fn an_unplaced_time_does_not_feed_older_groups() {
 	assert!(active.fed().covers(10));
 }
 
+/// A time range or live join the publisher has yet to place waits on nothing of its own once
+/// another of the demand's is answered, whichever was asked first, or one asked after it was, even if
+/// retired since: a bounded read of what the copy holds goes on without it, and the route still owes
+/// what it may deliver. Beside only an older answer to a range retired since, or any to a fill or a
+/// probe, it is all that feeds the copy, so a read of history waits for it rather than ask a fill.
+#[kio::test]
+async fn an_unplaced_range_holds_back_reads_only_alone() {
+	let live = lite::Range {
+		start: Some(lite::Anchor::live(Some(Duration::ZERO))),
+		end: None,
+		..lite::Range::OPEN
+	};
+	let time = lite::Range {
+		start: Some(lite::Anchor::Time(0)),
+		end: Some(lite::Anchor::Time(2)),
+		..lite::Range::OPEN
+	};
+	let placed = lite::Range {
+		start: Some(lite::Anchor::Absolute(Position::group(20))),
+		end: Some(lite::Anchor::Absolute(Position::group(21))),
+		..lite::Range::OPEN
+	};
+	for joins in [live, time] {
+		let answered = if joins == live { time } else { live };
+		// A group only the range that joins may deliver.
+		let key = if joins == live { 5 } else { 1 };
+		// What is asked before the edit, whose first range is answered, then after it with how
+		// many probes and fills, and whether the range that joins is withheld.
+		let cases = [
+			("beside the demand", vec![answered], vec![answered, joins], (0, 0), true),
+			("asked first", vec![joins, placed], vec![joins, placed], (0, 0), true),
+			(
+				"passed by one since retired",
+				vec![joins, placed],
+				vec![joins],
+				(0, 0),
+				true,
+			),
+			("replacing it", vec![answered], vec![joins], (0, 0), false),
+			("beside a fill", vec![placed], vec![joins, placed], (0, 1), false),
+			("beside a probe", vec![placed], vec![joins, placed], (1, 0), false),
+			(
+				"passed by a fill",
+				vec![joins, placed],
+				vec![joins, placed],
+				(0, 1),
+				false,
+			),
+			(
+				"passed by a probe",
+				vec![joins, placed],
+				vec![joins, placed],
+				(1, 0),
+				false,
+			),
+		];
+		for (label, before, after, extra, withheld) in cases {
+			let label = format!("{joins:?} {label}");
+			let tail = kio::Producer::new(Tail::default());
+			let Sub::Active(mut active) = feed_sub(&tail).await else {
+				unreachable!("feed_sub is active")
+			};
+			active.live = lite::LiveRanges::new(Version::Lite07, &before);
+			let answers = u64::from(before[0] == joins);
+			// The answered range was asked for what it still is.
+			match extra {
+				(0, 0) => {}
+				(_, 0) => _ = active.probe_ids.insert(answers),
+				_ => _ = active.fill_ids.insert(answers),
+			}
+			let start = if before[answers as usize] == time { 0 } else { 20 };
+			active.started = Some(Some(start));
+			active.starts = [(answers, Some(start))].into();
+			active.edit(&after, extra).unwrap();
+
+			let mut serving = track::Producer::new(
+				Arc::new(crate::broadcast::Info::default()),
+				"video",
+				track::Info::default()
+					.with_timescale(Timescale::MILLI)
+					.with_max_age(None),
+			);
+			serving.received();
+			serving.anchored();
+			serving.proven();
+			for key in [0, 20] {
+				serving
+					.create_empty(group::Info { start: key })
+					.unwrap()
+					.finish()
+					.unwrap();
+			}
+			let requests = serving.requests();
+			active.declare(&mut serving);
+			serving.set_fed_beside(active.fed(), active.unplaced());
+			assert_eq!(
+				active.fed().covers(key),
+				!withheld,
+				"{label}: a read waits for the feed"
+			);
+			assert_eq!(active.unplaced().contains(&key), withheld, "{label}: the route owes it");
+
+			let waiter = kio::Waiter::noop();
+			let bounded = track::Subscription::default().with_range(0..1).with_max(None);
+			let mut reader = serving.subscribe(bounded);
+			let held = reader.poll_recv_group(&waiter);
+			assert!(
+				matches!(held, Poll::Ready(Ok(Some(group))) if group.start == 0),
+				"{label}: a held group is read"
+			);
+			// A fetch off the wire waits for the feed only where it reaches.
+			let mut fetch = serving.subscribe(track::Subscription {
+				session: true,
+				placed: [(0, key)].into(),
+				..track::Subscription::default().with_ranges([track::Range {
+					start: track::Start::Time(key),
+					end: Some(key),
+					..Default::default()
+				}])
+			});
+			assert!(fetch.poll_recv_group(&waiter).is_pending());
+			let filled = requests.poll_requested_fill(&waiter).is_ready();
+			assert_eq!(filled, withheld, "{label}: a fill is asked");
+		}
+	}
+}
+
 /// An unanswered joined range starts at its resumed group, so it cannot hold back older
 /// bounded reads while the publisher waits to answer it.
 #[kio::test]

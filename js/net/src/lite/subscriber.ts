@@ -35,9 +35,9 @@ import {
 	type Arriving,
 	hiddenBelow,
 	hooks,
-	insertRun,
 	type Latest,
 	LegacyDrop,
+	mergeRuns,
 	NO_MAX_DELAY,
 	type Oldest,
 	type Run,
@@ -283,6 +283,8 @@ interface SubscribeEntry {
 	// Where each live range's SUBSCRIBE_START says it starts on lite-07, by Range
 	// ID, undefined for one with nothing to deliver.
 	starts: Map<bigint, bigint | undefined>;
+	// The newest of the demand's ranges a SUBSCRIBE_START answered, even one retired since.
+	answered?: bigint;
 	// The greatest intervening group known for each unanswered Time start, by Range ID.
 	timeFloors?: Map<bigint, bigint>;
 	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
@@ -290,7 +292,7 @@ interface SubscribeEntry {
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
 	// What `#declareFeed` last declared, so an unchanged one is not declared again.
-	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[] };
+	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[]; unplaced: readonly Run[] };
 	// Before lite-07, the exclusive group end the SUBSCRIBE and each SUBSCRIBE_UPDATE asked, undefined
 	// once one followed the live edge or two ended apart: the cap a stale drop is recorded within, so
 	// a reader capped alike settles on it. The wire does not say which update a drop crossed, so a cap
@@ -3332,6 +3334,7 @@ export class Subscriber {
 		// One retired since is owed nothing.
 		if (range) {
 			entry.starts.set(id, start);
+			if (!entry.fillIds.has(id) && !entry.probeIds.has(id)) entry.answered = max(entry.answered ?? id, id);
 			entry.startsChanged.update((revision) => revision + 1);
 			// A fill's range starting past where it asked skips groups it will not deliver.
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
@@ -3829,7 +3832,13 @@ export class Subscriber {
 			return lowest === null || range === undefined || !startsPast(range, lowest);
 		};
 		if (feeding.some((id) => !entry.starts.has(id) && lower(id))) pending = true;
+		// Whether the publisher placed a range of the demand's, or answered one asked after `id`: no read
+		// waits on one it has yet to place then. Otherwise that is all that feeds the copy, so a read of
+		// history waits for its answer. Mirrors the Rust `SubStream::withheld`.
+		const placed = feeding.some((id) => entry.starts.has(id));
+		const passed = (id: bigint) => placed || (entry.answered !== undefined && entry.answered > id);
 		const runs: Run[] = [];
+		const withheld: Run[] = [];
 		const latest = entry.track.largest()?.group;
 		let timeFloors: Map<bigint, bigint> | undefined;
 		for (const id of feeding) {
@@ -3852,19 +3861,22 @@ export class Subscriber {
 			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? intervening ?? 0n;
 			const from = at ?? asked;
 			const end = range.end === undefined ? UNBOUNDED : (through(range.end) ?? -1n) + 1n;
-			if (from < end) runs.push({ start: from, end });
+			if (from >= end) continue;
+			const holds =
+				!entry.starts.has(id) && (range.start?.live !== undefined || time !== undefined) && passed(id);
+			(holds ? withheld : runs).push({ start: from, end });
 		}
 		entry.timeFloors = timeFloors;
-		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
-		const feed: Run[] = [];
-		for (const run of runs) insertRun(feed, run.start, run.end);
-		const next = { start: pending ? undefined : start, requested: entry.floor, feed };
+		const feed = mergeRuns(runs);
+		const unplaced = mergeRuns(withheld);
+		const next = { start: pending ? undefined : start, requested: entry.floor, feed, unplaced };
 		const last = entry.declared;
 		if (
 			last &&
 			last.start === next.start &&
 			last.requested === next.requested &&
-			sameList(last.feed, feed, sameRun)
+			sameList(last.feed, feed, sameRun) &&
+			sameList(last.unplaced, unplaced, sameRun)
 		)
 			return;
 		entry.declared = next;

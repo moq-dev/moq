@@ -29,7 +29,7 @@
 //!     .with_service(link::Service::MoqPush, Attach::new(switch.node().clone()));
 //! let (link, driver) = link::connect(transport, config, now)?;
 //! // Poll this beside the link's own driver.
-//! let (port, push_driver) = switch.attach(&link, Role::Client, push::Limits::default(), now)?;
+//! let (port, push_driver) = switch.attach(&link, Role::Client, push::Limits::default())?;
 //! # Ok(())
 //! # }
 //! ```

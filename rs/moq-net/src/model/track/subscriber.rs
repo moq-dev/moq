@@ -949,6 +949,15 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether the track aborted with every group this reader could still get settled, so its end is
+	/// clean though the track's is not. A front judges its copies' ends itself.
+	pub(in super::super) fn drained(&self) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.drained(),
+			Inner::Resume(..) => false,
+		}
+	}
+
 	/// Pass groups another route copy handed out, preserving the arrival cursor and bounds.
 	/// Whether that moved the ordered cursor.
 	pub(in super::super) fn skip_ordered(&mut self, floor: u64) -> bool {

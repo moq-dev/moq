@@ -34364,6 +34364,27 @@ fn a_closed_copy_answers_only_within_the_max_age() {
 	}
 }
 
+/// A new feed marks every group that sat unfed past the max age, not only the newest: an older one
+/// is as unknown at the publisher, so a new read of either asks upstream. One a feed already
+/// reaches past is judged by that feed instead.
+#[test]
+#[cfg(feature = "async")]
+fn a_new_feed_lapses_every_group_past_the_max_age() {
+	const SECOND: Duration = Duration::from_secs(1);
+	for (age, fed, lapsed) in [(SECOND, false, true), (SECOND / 2, false, false), (SECOND, true, false)] {
+		let producer = unfed_copy(SECOND);
+		if fed {
+			producer.set_fed(Fed::Groups(std::iter::once(0..u64::MAX).collect()));
+		}
+		elapse(&producer, age);
+		producer.set_fed(Fed::All);
+		for key in [0, 1000] {
+			let marked = producer.state.read().data.lookup[&key].lapsed;
+			assert_eq!(marked, lapsed, "group {key} after {age:?}, fed={fed}");
+		}
+	}
+}
+
 /// What starts the clock over for a group held, in [`a_lapsed_group_stays_lapsed`].
 #[derive(Clone, Copy, Debug)]
 #[cfg(feature = "async")]

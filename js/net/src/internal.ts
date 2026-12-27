@@ -1502,7 +1502,9 @@ interface Hooks {
 	 * itself, as the Rust `start_resolved`: every older group stays fillable. `limited` marks one
 	 * asked under a max age, below which a wider reader may find more, as the Rust `start_limited`.
 	 * `restated` marks a start its publisher has since placed afresh, as {@link restateTrack} does.
-	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
+	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver, and beside them
+	 * in `unplaced` those they may once the publisher places them: no read waits for one, but the route
+	 * owes it to a standby, as the Rust `set_fed_beside`.
 	 */
 	startTrack: (
 		producer: Producer,
@@ -1513,6 +1515,7 @@ interface Hooks {
 			limited?: boolean;
 			restated?: boolean;
 			feed?: readonly Run[];
+			unplaced?: readonly Run[];
 		},
 	) => void;
 	/**
@@ -2092,6 +2095,12 @@ interface Hooks {
 	 * readers saw as a clean end. Mirrors the Rust crate-private `track::Consumer::aborted`.
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
+	/**
+	 * Whether the reader's track aborted with every group from where it reads to the declared end settled,
+	 * so its read ends cleanly though its `closed` is the abort; assigned by `track.ts`. Mirrors the Rust
+	 * `Subscriber::drained`.
+	 */
+	drained: (subscriber: Subscriber) => boolean;
 	/**
 	 * Whether a subscriber's copy closed with an error, even past an end that already settled its public
 	 * `closed` cleanly; see {@link cutTrack}. Assigned by `track.ts`.

@@ -220,13 +220,12 @@ impl Switch {
 	/// only what this end publishes or listens for itself.
 	///
 	/// Neither half keeps the link open. The [`Port`] publishes through it, and the [`Driver`] has
-	/// to be polled beside the link's own. `_now` is unused: the driver keeps no deadline.
+	/// to be polled beside the link's own.
 	pub fn attach<S: transport::poll::Boxable>(
 		&self,
 		link: &link::Link<S>,
 		role: Role,
 		limits: Limits,
-		_now: Instant,
 	) -> Result<(Port, Driver), Error> {
 		let link = link.downgrade();
 		let service = link.service(Service::MoqPush).ok_or(link::Error::NotSupported)?;

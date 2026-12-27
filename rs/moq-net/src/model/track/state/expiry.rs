@@ -24,20 +24,27 @@ impl TrackState {
 	/// over an older wire, a subscription starts at the latest group, so a miss would lose it
 	/// instead. One still arriving is the feed's to finish.
 	fn lapses(&self, key: u64, slot: &Slot) -> bool {
+		self.lapses_below(key, slot, || {
+			self.arrived_above(key, &Servable::ALL).map(|(_, above)| above)
+		})
+	}
+
+	/// [`Self::lapses`], whose successor arrived at `above`, looked up only for a group that could.
+	fn lapses_below(&self, key: u64, slot: &Slot, above: impl FnOnce() -> Option<crate::clock::Instant>) -> bool {
 		let upstream = &self.data.upstream;
 		let Some(bound) = self.max_age_bound().filter(|_| upstream.anchors == Anchors::Wire) else {
 			return false;
 		};
 		slot.finished_whole()
-			&& match self.arrived_above(key, &Servable::ALL) {
-				Some((_, above)) => self.aged(above, bound),
+			&& match above() {
+				Some(above) => self.aged(above, bound),
 				None => !upstream.fed.feeds_from(key) && self.aged(slot.arrived, bound),
 			}
 	}
 
 	/// Remember which groups held below `below` are past the track's max age, before a group
-	/// landing there or a new feed starts their clock over. Costs only the groups whose successor
-	/// a landing at `below` becomes.
+	/// landing there starts their clock over. Costs only the groups whose successor a landing at
+	/// `below` becomes.
 	pub(in crate::model::track) fn mark_lapsed(&mut self, below: u64) {
 		if self.data.upstream.anchors != Anchors::Wire || self.max_age_bound().is_none() {
 			return;
@@ -51,7 +58,39 @@ impl TrackState {
 				break;
 			}
 		}
-		for key in lapsed {
+		self.set_lapsed(lapsed);
+	}
+
+	/// Remember which groups that sat here with no feed past them are past the track's max age,
+	/// before a new feed takes over: upstream may have moved on from any of them, not only the
+	/// newest. One a feed already reaches past is judged against that feed's live edge instead.
+	/// Walks down from the newest, so each finds its successor at once.
+	pub(in crate::model::track) fn mark_unfed_lapsed(&mut self) {
+		if self.data.upstream.anchors != Anchors::Wire || self.max_age_bound().is_none() {
+			return;
+		}
+		let fed = &self.data.upstream.fed;
+		let mut lapsed = Vec::new();
+		let mut held: Option<(u64, crate::clock::Instant)> = None;
+		for (&key, slot) in self.data.lookup.iter().rev() {
+			if !slot.lapsed && !fed.feeds_from(key) {
+				let above = || {
+					let gone = self.departed_above(key, &Servable::ALL, held.map(|(start, _)| start));
+					gone.map(|(_, gone)| gone.arrived).or(held.map(|(_, arrived)| arrived))
+				};
+				if self.lapses_below(key, slot, above) {
+					lapsed.push(key);
+				}
+			}
+			if slot.succeeds() {
+				held = Some((key, slot.arrived));
+			}
+		}
+		self.set_lapsed(lapsed);
+	}
+
+	fn set_lapsed(&mut self, keys: Vec<u64>) {
+		for key in keys {
 			self.data.lookup.get_mut(&key).expect("a cached group").lapsed = true;
 		}
 	}

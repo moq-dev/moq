@@ -14,11 +14,13 @@ const RECENT: usize = 1024;
 /// stream may never do so, or both. Each counts once.
 pub(super) struct Counted {
 	total: u64,
-	/// Those that may be named again, and whether a stream still carries each. One may be reported
-	/// however late while it is.
-	known: HashMap<u64, bool>,
-	/// Those reported or whose stream ended, oldest first.
-	past: VecDeque<u64>,
+	/// Those that may be named again, and when each last [passed](Self::pass), or `None` while a
+	/// stream still carries it: one may be reported however late while it is.
+	known: HashMap<u64, Option<u64>>,
+	/// Those reported or whose stream ended, oldest first, and which pass each entry is.
+	past: VecDeque<(u64, u64)>,
+	/// How many passes there were.
+	passes: u64,
 	/// The most kept in `past`.
 	limit: usize,
 }
@@ -30,6 +32,7 @@ impl Counted {
 			total: 0,
 			known: HashMap::new(),
 			past: VecDeque::new(),
+			passes: 0,
 			limit: groups.max(RECENT),
 		}
 	}
@@ -41,8 +44,7 @@ impl Counted {
 
 	/// The publisher reported the group at `start`.
 	pub fn dropped(&mut self, start: u64) {
-		if let Entry::Vacant(entry) = self.known.entry(start) {
-			entry.insert(false);
+		if !self.known.contains_key(&start) {
 			self.total += 1;
 			self.pass(start);
 		}
@@ -51,9 +53,9 @@ impl Counted {
 	/// A stream says it carries the group at `start`. Returns whether it is the only one to.
 	fn arrived(&mut self, start: u64) -> bool {
 		match self.known.entry(start) {
-			Entry::Occupied(mut entry) => !entry.insert(true),
+			Entry::Occupied(mut entry) => entry.insert(None).is_some(),
 			Entry::Vacant(entry) => {
-				entry.insert(true);
+				entry.insert(None);
 				self.total += 1;
 				true
 			}
@@ -62,18 +64,20 @@ impl Counted {
 
 	/// The stream that carried the group at `start` is over.
 	fn closed(&mut self, start: u64) {
-		self.known.insert(start, false);
 		self.pass(start);
 	}
 
-	/// Forget the group longest past, once there are too many, for the one at `start`.
+	/// Remember the group at `start` as the latest past, forgetting the longest past once there are
+	/// too many.
 	fn pass(&mut self, start: u64) {
-		self.past.push_back(start);
+		self.passes += 1;
+		self.known.insert(start, Some(self.passes));
+		self.past.push_back((start, self.passes));
 		if self.past.len() > self.limit
-			&& let Some(oldest) = self.past.pop_front()
-			// A stream that came after the report passes again as it ends.
+			&& let Some((oldest, pass)) = self.past.pop_front()
+			// A stream that came after the report passes again as it ends, which counts instead.
 			&& let Entry::Occupied(entry) = self.known.entry(oldest)
-			&& !entry.get()
+			&& *entry.get() == Some(pass)
 		{
 			entry.remove();
 		}

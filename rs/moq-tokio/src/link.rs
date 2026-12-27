@@ -153,7 +153,7 @@ impl Services {
 		let tunnels = self.tunnels.as_ref().map(|tunnels| tunnels.start(&link, now));
 		let tunnels = tunnels.transpose()?;
 		let datagrams = datagrams.map(|datagrams| datagrams.start(&link)).transpose()?;
-		let push = self.push.as_ref().map(|push| push.start(&link, now)).transpose()?;
+		let push = self.push.as_ref().map(|push| push.start(&link)).transpose()?;
 		let (moq, moq_driver) = service.start(&link, now)?;
 		run(driver, None);
 		crate::client::drive(moq_driver);
@@ -355,12 +355,8 @@ impl Push {
 
 	/// Carry them over `link`, whose config they were [attached](Self::attach) to, while the driver
 	/// runs.
-	pub fn start<S: poll::Boxable>(
-		&self,
-		link: &kixel_net::link::Link<S>,
-		now: kio::clock::Instant,
-	) -> crate::Result<push::Driver> {
-		let (_, driver) = self.switch.attach(link, self.role.clone(), self.limits, now)?;
+	pub fn start<S: poll::Boxable>(&self, link: &kixel_net::link::Link<S>) -> crate::Result<push::Driver> {
+		let (_, driver) = self.switch.attach(link, self.role.clone(), self.limits)?;
 		Ok(driver)
 	}
 }

@@ -25,7 +25,7 @@ import { Encoder } from "../flate/encoder.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { type Hop, isAnonymous, MAX_HOPS, toHop, UNKNOWN_HOP, WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks } from "../internal.ts";
+import { hooks, type Run } from "../internal.ts";
 import { GRACE, MAX_RUNS } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
@@ -34,7 +34,7 @@ import { everyRange, LATEST, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import type { Producer } from "../track.ts";
 import { fakeTransport } from "../transport.test-util.ts";
-import { RESERVED } from "../util/key.ts";
+import { RESERVED, UNBOUNDED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
@@ -4605,6 +4605,117 @@ test("a range added past the feed start keeps it declared", async () => {
 	}
 });
 
+// A time range or live join the publisher has yet to place waits on nothing of its own once another of
+// the demand's is answered, or one asked after it was, so it feeds nothing while the route still owes what
+// it may deliver. Beside only an older answer to a range retired since, it is all that feeds the copy.
+// Mirrors the Rust
+// `an_unplaced_range_holds_back_reads_only_alone`.
+test.each([
+	["time", { start: 20n }],
+	["live", { start: { live: { min: null, max: Duration.ZERO } } }],
+] as const)("an unplaced %s range holds back reads only alone", async (_, joins) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const fed = (key: bigint, runs: readonly Run[] | undefined) =>
+		runs?.some((run) => run.start <= key && key < run.end) ?? false;
+	let declared: { feed?: readonly Run[]; unplaced?: readonly Run[] } = {};
+	const startTrack = hooks.startTrack;
+	hooks.startTrack = (producer, served) => {
+		declared = served;
+		startTrack(producer, served);
+	};
+	const placement = () => [fed(25n, declared.feed), fed(25n, declared.unplaced)];
+	const held = { start: 10n, end: 12n };
+	const track = broadcast.track("video").subscribe({ ranges: [held] });
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sent, version);
+		await request.reading;
+		expect(fed(11n, declared.feed)).toBe(true);
+		const largest: Edge = { position: { group: 12n, frame: 0 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 10n, 0n, largest) }]);
+		await drainReactions();
+		// Joining after the answered range.
+		track.update({ ranges: [held, joins] });
+		await SubscribeUpdate.decode(sent, version);
+		expect(placement()).toEqual([false, true]);
+		expect(fed(11n, declared.feed)).toBe(true);
+		// The answered range retires, which leaves the join alone.
+		track.update({ ranges: [joins] });
+		await SubscribeUpdate.decode(sent, version);
+		expect(placement()).toEqual([true, false]);
+		// The publisher answering one asked after it says it holds the join back, even once that retires.
+		track.update({ ranges: [joins, held] });
+		await SubscribeUpdate.decode(sent, version);
+		expect(placement()).toEqual([true, false]);
+		await respond(request, version, [{ start: answer(version, 10n, 2n, largest) }]);
+		await drainReactions();
+		expect(placement()).toEqual([false, true]);
+		track.update({ ranges: [joins] });
+		await SubscribeUpdate.decode(sent, version);
+		expect(placement()).toEqual([false, true]);
+	} finally {
+		hooks.startTrack = startTrack;
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// An answered fill says nothing of a range the publisher has yet to place: that range is still all that
+// feeds the copy, so a read of history waits for it. Mirrors the Rust
+// `an_unplaced_range_holds_back_reads_only_alone`.
+test("an answered fill does not hold back an unplaced range", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const starts = spyOn(hooks, "startTrack");
+	const video = broadcast.track("video");
+	const track = video.subscribe({ ranges: [{ start: 10n, end: 12n }] });
+	let fetch: Promise<unknown> | undefined;
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sent, version);
+		await request.reading;
+		const placement = () => {
+			const declared = starts.mock.calls.at(-1)?.[1];
+			return [declared?.feed, declared?.unplaced];
+		};
+		const largest: Edge = { position: { group: 12n, frame: 0 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 10n, 0n, largest) }]);
+		await drainReactions();
+		track.update({ ranges: [{ start: 20n }] });
+		await SubscribeUpdate.decode(sent, version);
+		// The largest group known bounds where the time falls.
+		const unplaced = { start: 12n, end: UNBOUNDED };
+		expect(placement()).toEqual([[unplaced], []]);
+		fetch = video.fetchGroup(5n).catch((err: unknown) => err);
+		const update = await SubscribeUpdate.decode(sent, version);
+		// The fetch's own range, then its fill, which alone is answered.
+		expect(update.ranges?.map(({ start }) => start?.absolute)).toEqual([5n, 5n]);
+		await respond(request, version, [{ start: answer(version, 5n, 3n, largest) }]);
+		await drainReactions();
+		expect(placement()).toEqual([[{ start: 5n, end: 6n }, unplaced], []]);
+	} finally {
+		starts.mockRestore();
+		track.close();
+		broadcast.close();
+		subscriber.close();
+		await fetch;
+	}
+});
+
 // A live range asking the latest group alone is never widened in place: the answer it holds names
 // nothing older, and a 0.22.x publisher pins the range there, so reaching back takes a Range of its
 // own. One already reaching back is retuned, keeping its answer. Mirrors the Rust
@@ -5252,11 +5363,12 @@ test.each(["separate", "buffered"] as const)(
 			} else {
 				await respond(stream, version, replies.slice(0, 1));
 				await drainReactions();
-				expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+				expect(starts.mock.calls.at(-1)?.[1].unplaced?.[0]?.start).toBe(3000n);
 				await respond(stream, version, replies.slice(1));
 			}
 			await drainReactions();
-			expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+			// Beside the answered ones, it feeds nothing, but the route still owes it.
+			expect(starts.mock.calls.at(-1)?.[1].unplaced?.[0]?.start).toBe(3000n);
 		} finally {
 			starts.mockRestore();
 			track.close();

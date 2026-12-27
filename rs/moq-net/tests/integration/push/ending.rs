@@ -331,7 +331,7 @@ fn an_unread_publish_stream_holds_groups_back() {
 		let (link, driver) = link::connect(near, config, now()).unwrap();
 		sim::spawn(async move { drop(driver.run().await) });
 		let (port, driver) = producer
-			.attach(&link, kixel_net::stream::Role::Client, Default::default(), now())
+			.attach(&link, kixel_net::stream::Role::Client, Default::default())
 			.unwrap();
 		sim::spawn(driver.run());
 		sim::spawn(timers.run());

@@ -140,15 +140,19 @@ impl<B> State<B> {
 	/// starts within the part that settled before the abort. A capped history read
 	/// below the edge also ends cleanly.
 	pub(super) fn read_end(&self, floor: u64, cap: Option<u64>) -> Result<()> {
-		if let Some(TailState::DrainedFrom(start)) = self.outcome.end().map(|end| end.tail)
-			&& floor >= start
-		{
+		if self.drained(floor) {
 			return Ok(());
 		}
 		match self.outcome.cut() {
 			Some((edge, err)) if cap.is_none_or(|cap| cap > edge) => Err(err),
 			_ => Ok(()),
 		}
+	}
+
+	/// Whether the track aborted with everything from `floor` to its declared end settled; see
+	/// [`TailState::DrainedFrom`].
+	pub(super) fn drained(&self, floor: u64) -> bool {
+		matches!(self.outcome.end(), Some(End { tail: TailState::DrainedFrom(start), .. }) if floor >= *start)
 	}
 
 	/// [`Self::final_key`], or the edge a drop froze: no group at or past it may exist.

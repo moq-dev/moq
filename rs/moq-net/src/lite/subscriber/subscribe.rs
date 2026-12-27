@@ -540,13 +540,20 @@ impl SubStream {
 		}
 	}
 
-	/// Whether the publisher holds back where the live join or time start of `range` falls, having
-	/// answered a range asked after it. It waits on an open group below, or a group yet to come,
-	/// for as long as that takes, which no other read may wait out.
-	fn withheld(&self, id: u64, range: &lite::Range) -> bool {
+	/// Whether the publisher has yet to say where the live join or time start of `range` falls, while
+	/// it `placed` another of the demand's ranges or answered one asked after it, even one retired
+	/// since. It may wait on an open group below, or a group yet to come, for as long as that takes,
+	/// which no other read may wait out. Otherwise the range is all that feeds the copy, so a read of
+	/// history waits for its answer.
+	fn withheld(&self, id: u64, range: &lite::Range, placed: bool) -> bool {
 		matches!(range.start, Some(lite::Anchor::Live { .. } | lite::Anchor::Time(_)))
 			&& !self.starts.contains_key(&id)
-			&& self.starts.last_key_value().is_some_and(|(&answered, _)| answered > id)
+			&& (placed || self.last_answered().is_some_and(|answered| answered > id))
+	}
+
+	/// The newest of the demand's ranges the publisher answered, even one retired since.
+	fn last_answered(&self) -> Option<u64> {
+		self.starts.keys().rev().copied().find(|id| self.feeds(*id))
 	}
 
 	/// Where each bounded range delivers, as its reported start resolved it, up to its end.
@@ -624,8 +631,10 @@ impl SubStream {
 	/// or only the rest.
 	fn delivers(&self, withheld: bool) -> rangemap::RangeSet<u64> {
 		let mut groups = rangemap::RangeSet::new();
-		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
-			if self.withheld(id, range) != withheld {
+		let feeding = || self.live.iter().filter(|(id, _)| self.feeds(*id));
+		let placed = feeding().any(|(id, _)| self.starts.contains_key(&id));
+		for (id, range) in feeding() {
+			if self.withheld(id, range, placed) != withheld {
 				continue;
 			}
 			let start = match range.start {
@@ -775,7 +784,8 @@ impl SubStream {
 		}
 		let (edit, added) = self.live.edit_keyed(&keyed, kind_of)?;
 		let live = &self.live;
-		let last = self.starts.last_key_value().map(|(&id, _)| id);
+		// The newest answer stays once its range retires, for what it says of those asked before it.
+		let last = self.last_answered();
 		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		self.withdrawn.retain(|id| live.get(*id).is_some());

@@ -46,9 +46,7 @@ impl Net {
 			.with_service(Service::MoqPush, Attach::new(switch.node().clone()))
 			.with_credential(link::Credential::new(token.to_owned()).unwrap());
 		let link = dialed.start(config).unwrap();
-		let (port, driver) = switch
-			.attach(&link, role, push::Limits::default(), kio::clock::now())
-			.unwrap();
+		let (port, driver) = switch.attach(&link, role, push::Limits::default()).unwrap();
 		sim::spawn(driver.run());
 		link.peer().await.expect("refused");
 		Pusher {

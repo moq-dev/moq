@@ -12321,6 +12321,33 @@ for (const cut of [false, true]) {
 	}
 }
 
+// A switch splits at the newest group any route holds, even one only a fill brought, which no feed counts
+// as arrived. The next route never held it, so takes it for history before its start: an ordered read
+// passing it still reports a gap. Mirrors the Rust `Reader::lost_below`.
+for (const died of [false, true]) {
+	test(`the group a switch split at is a gap once passed (died=${died})`, async () => {
+		const fx = routes();
+		const a = fx.route(true);
+		a.serve();
+		const ordered = fx.read();
+		a.write(0n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["group 0"]);
+		void Promise.resolve(fx.front.consumer.track("seq").fetchGroup(1n)).catch(() => undefined);
+		await settle();
+		const filled = defined(defined(a.fills.find((fill) => fill.start <= 1n && 1n < fill.end)).accept(1n));
+		const b = fx.route();
+		b.declare({ start: 2n, resolved: true });
+		b.serve();
+		await settle();
+		filled.abort();
+		if (died) hooks.abortTrack(a.producer, sessionClosed());
+		b.write(2n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["gap 1..2", "group 2"]);
+	});
+}
+
 // A whole group reaches the next one, so no key between them is lost with the route that dies, nor
 // waited for, whichever copy the reader still holds. Mirrors the Rust
 // `a_whole_groups_span_is_no_gap_once_its_route_dies`.
@@ -12727,4 +12754,40 @@ for (const resumed of [false, true]) {
 		// Under one object for each group that landed since, so none is kept.
 		expect(later.objects - warm.objects).toBeLessThan(Number(4n * WARM));
 	});
+}
+
+// A route that aborted once its wire settled leaves a late reader nothing to wait for, bounded or not:
+// it ends as a plain read of the copy does. One reaching below still meets the group the route lost.
+// Mirrors the Rust `a_bounded_read_past_what_a_settled_route_lost_ends`.
+for (const start of [0n, 1n]) {
+	for (const end of [undefined, 2n, 5n]) {
+		test(`a read from ${start} to ${end} of a settled route that lost group 0`, async () => {
+			const fx = routes();
+			const a = fx.route(false, true);
+			hooks.proveTrack(a.producer);
+			a.declare({ start: 0n, resolved: true });
+			a.serve();
+			a.write(0n, 1, false).abort();
+			a.write(1n);
+			a.write(2n);
+			const range = end === undefined ? { start } : { start, end };
+			const sub = fx.front.consumer.track("seq").subscribe({ ranges: [range] });
+			defer(() => sub.close());
+			await settle();
+			const got: bigint[] = [];
+			for (let group = sub.tryRecvGroup(); group; group = sub.tryRecvGroup()) got.push(group.start);
+			expect(got.sort()).toEqual([1n, 2n]);
+			hooks.endTrack(a.producer, { group: 3n, frame: 0 });
+			hooks.settleTail(a.producer);
+			hooks.abortTrack(a.producer, new Error("boom"));
+			const read = sub.recvGroup().then(
+				(group) => (group ? "group" : "clean"),
+				() => "error",
+			);
+			await settle();
+			const ended = await Promise.race([read, yieldNow().then(() => "open")]);
+			if (start === 1n) expect(ended).toBe("clean");
+			else expect(["error", "open"]).toContain(ended);
+		});
+	}
 }

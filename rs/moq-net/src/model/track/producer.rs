@@ -1330,7 +1330,7 @@ impl Producer {
 		if let Ok(mut state) = self.modify() {
 			if refed {
 				// What sat here unfed may be long past at the publisher, whatever this feed brings.
-				state.mark_lapsed(u64::MAX);
+				state.mark_unfed_lapsed();
 			}
 			let upstream = &mut state.data.upstream;
 			upstream.unplaced = unplaced;

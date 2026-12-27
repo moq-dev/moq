@@ -54,6 +54,7 @@ import {
 	type Land,
 	type Latest,
 	LegacyDrop,
+	mergeRuns,
 	NO_MAX_DELAY,
 	type Oldest,
 	type Opening,
@@ -1163,8 +1164,10 @@ type End = {
 	// order: readers wait for a hole below it to fill, or for the track to close, rather than end
 	// at the boundary with groups still to arrive. Once the subscription feeding the copy ends
 	// cleanly (`settled`), nothing is owed and readers end at the boundary. `local` on a local
-	// track, which owes no tail. Mirrors the Rust `End::tail`.
-	tail: "local" | "pending" | "settled";
+	// track, which owes no tail. `drainedFrom` once the copy aborted after its subscription settled, with
+	// earlier groups unfinished: from that key to the end, nothing the wire promised was still in flight.
+	// Mirrors the Rust `End::tail`.
+	tail: "local" | "pending" | "settled" | { drainedFrom: bigint };
 };
 
 // The wire subscription feeding a received copy, and what it declared. Ending the subscription
@@ -1186,6 +1189,8 @@ type Wire = {
 		limited?: boolean;
 		restated?: boolean;
 		feed?: readonly Run[];
+		// What ranges yet to be placed may still deliver beside `feed`; see `hooks.startTrack`.
+		unplaced?: readonly Run[];
 	};
 	// Its upstream said where the live feed is (see `hooks.answerEdge`).
 	edge?: true;
@@ -1994,11 +1999,10 @@ export class Producer {
 	// The keys from the lowest through the highest whose live copy failed unfinished for now and left
 	// the cache: an end above an unresolved one never settles clean, leaving the outcome to the
 	// track's own abort or close, as the entry would have had it stayed. A key resolves once a copy of
-	// it finishes or it is given up for good, which retires the low end past it while the record still
+	// it finishes or it is given up for good, which retires both ends past it while the record still
 	// shows it (#retireCut). One span, so nothing grows with the groups given up. The cost: a key
-	// inside it that resolved and left the cache before the low end reached it, as when two cuts
-	// resolve out of key order, still holds the end, so a later track abort reports its error rather
-	// than a clean end. Mirrors the Rust `TrackState::cut`.
+	// inside it that resolved and left the cache before either end reached it still holds the end, so a
+	// later track abort reports its error rather than a clean end. Mirrors the Rust `TrackState::cut`.
 	#cut: Run | undefined;
 	// The cached groups' checked spans, sorted by key, so a frame finds its neighbors' with a
 	// search.
@@ -2327,7 +2331,10 @@ export class Producer {
 		// A closed copy can ask for nothing again, so it serves what it holds: `#answers` judged its age
 		// before the read got here.
 		if (this.#state.closed.peek() !== undefined || !entry.arrived.lt(opened)) return false;
-		return entry.lapsed === true || (this.#arrivedAbove(entry.group.start) === undefined && this.#lapses(entry));
+		return (
+			entry.lapsed === true ||
+			(this.#arrivedAbove(entry.group.start) === undefined && this.#lapses(entry, () => undefined))
+		);
 	}
 
 	// When the immediate successor of `key` arrived: the live group cached above it, or one the cache let
@@ -2340,21 +2347,26 @@ export class Producer {
 			const entry = this.#cached.get(keys[i]);
 			if (entry && succeeds(entry)) above = entry;
 		}
+		return this.#arrivedBelow(key, above);
+	}
+
+	// {@link #arrivedAbove}, whose live group cached above `key` is `above`.
+	#arrivedBelow(key: bigint, above: CachedGroup | undefined): Instant | undefined {
 		const gone = this.#departed[lowerBound(this.#departed, key + 1n)];
 		return gone && (!above || gone.start < above.group.start) ? gone.arrived : above?.arrived;
 	}
 
-	// Whether cached group `entry` is past the track's max age now: since its successor arrived, or since
-	// it did with no successor and no feed past it. One still arriving is the publisher's to finish, which
-	// serves it meanwhile.
+	// Whether cached group `entry` is past the track's max age now: since its successor arrived, at `above`,
+	// looked up only for a group that could be, or since it did with no successor and no feed past it. One
+	// still arriving is the publisher's to finish, which serves it meanwhile.
 	//
 	// Only on a copy whose wire answers a range by its start, which can ask for the group again: over an
 	// older wire, a subscription starts at the latest group, so a miss would lose it instead. Mirrors the
 	// Rust `TrackState::lapses`.
-	#lapses(entry: CachedGroup): boolean {
+	#lapses(entry: CachedGroup, successor: () => Instant | undefined): boolean {
 		const maxAge = this.#state.info.peek()?.maxAge;
 		if (!this.#wire || !this.#proven || !maxAge || entry.group.closed.peek() !== null) return false;
-		const above = this.#arrivedAbove(entry.group.start);
+		const above = successor();
 		if (above === undefined && this.#feedsFrom(entry.group.start)) return false;
 		return !now()
 			.since(above ?? entry.arrived)
@@ -2362,16 +2374,34 @@ export class Producer {
 	}
 
 	// Remember which groups cached below `below` are past the track's max age, before a group landing
-	// there or a new feed starts their clock over. Costs only the groups whose successor a landing at
-	// `below` becomes. Mirrors the Rust `TrackState::mark_lapsed`.
+	// there starts their clock over. Costs only the groups whose successor a landing at `below` becomes.
+	// Mirrors the Rust `TrackState::mark_lapsed`.
 	#markLapsed(below: bigint): void {
 		if (!this.#wire || !this.#proven || !this.#state.info.peek()?.maxAge) return;
 		const keys = this.#keys;
 		for (let i = keyIndex(keys, below) - 1; i >= 0; i--) {
 			const entry = this.#cached.get(keys[i]);
 			if (!entry) continue;
-			if (!entry.lapsed && this.#lapses(entry)) entry.lapsed = true;
+			if (!entry.lapsed && this.#lapses(entry, () => this.#arrivedAbove(keys[i]))) entry.lapsed = true;
 			if (succeeds(entry)) return;
+		}
+	}
+
+	// Remember which groups that sat here with no feed past them are past the track's max age, before a
+	// new feed takes over: upstream may have moved on from any of them, not only the newest. One a feed
+	// already reaches past is judged against that feed's live edge instead. Walks down from the newest, so
+	// each finds its successor at once. Mirrors the Rust `TrackState::mark_unfed_lapsed`.
+	#markUnfedLapsed(): void {
+		if (!this.#wire || !this.#proven || !this.#state.info.peek()?.maxAge) return;
+		const feed = this.#wire.served?.feed;
+		const fed = feed ? feed.find((run) => run.end === UNBOUNDED)?.start : 0n;
+		let successor: CachedGroup | undefined;
+		for (const key of this.#keys.toReversed()) {
+			const entry = this.#cached.get(key);
+			if (!entry) continue;
+			if (!entry.lapsed && (fed === undefined || key < fed))
+				entry.lapsed = this.#lapses(entry, () => this.#arrivedBelow(key, successor));
+			if (succeeds(entry)) successor = entry;
 		}
 	}
 
@@ -3043,7 +3073,7 @@ export class Producer {
 			if (!producer.#wire) throw new Error("only a wire subscription declares a start");
 			producer.#settle();
 			// What sat here unfed may be long past at the publisher, whatever this feed brings.
-			producer.#markLapsed(UNBOUNDED);
+			producer.#markUnfedLapsed();
 			producer.#wire.served = served;
 			producer.#owe();
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
@@ -4513,7 +4543,8 @@ export class Producer {
 		}
 		const feed = this.#wire?.served?.feed;
 		if (feed) {
-			if (intersect(feed, key, key + 1n).length === 0) return undefined;
+			const unplaced = this.#wire?.served?.unplaced ?? [];
+			if (![feed, unplaced].some((runs) => intersect(runs, key, key + 1n).length > 0)) return undefined;
 		} else {
 			const requested = this.#wire ? this.#requested.peek() : undefined;
 			const end = requested && rangesEnd(wireHeld(requested).ranges);
@@ -5605,6 +5636,11 @@ export class Producer {
 			hidden = abort;
 			abort = undefined;
 		}
+		// Taken before the open groups go, for the readers that start past the last of them (see
+		// `Subscriber.#readEnding`).
+		const drainedFrom = abort && !cut ? this.#drainedFrom() : undefined;
+		if (declared && drainedFrom !== undefined)
+			for (const state of [this.#state, ...this.#sinks]) state.end.set({ ...declared, tail: { drainedFrom } });
 		// Nobody will finish these, so a subscriber that has not taken one yet never sees it.
 		// Not evicted: a reader already holding one keeps its frames and sees the abort.
 		const open = [...this.#cache].filter((entry) => entry.group.closed.peek() === undefined);
@@ -5812,18 +5848,55 @@ export class Producer {
 		return at === undefined || at.group !== key || hooks.groupFrameCount(group) >= at.frame;
 	}
 
-	// Move #cut's low end past the keys resolved now, before the cache or the drops forget what
-	// resolved them. Mirrors the Rust `TrackState::retire_cut`.
+	// #cut with both ends trimmed past the keys resolved now. A later group can be restored before the
+	// first, letting the readers that start there drain. Jumps whole runs of final drops and skips,
+	// however far apart the keys are. Mirrors the Rust `TrackState::unresolved_cut`.
+	#unresolvedCut(): Run | undefined {
+		const start = this.#cutFrom();
+		if (start === undefined || !this.#cut) return undefined;
+		let end = this.#cut.end;
+		while (end > start + 1n) {
+			const gone = this.#state.drops.goneAt(end - 1n);
+			if (gone) end = gone.start;
+			else if (this.#restores(end - 1n)) end -= 1n;
+			else break;
+		}
+		return { start, end };
+	}
+
+	// Retire the resolved keys before the cache or the drops forget what resolved them. Mirrors the Rust
+	// `TrackState::retire_cut`.
 	#retireCut(): void {
-		const from = this.#cutFrom();
-		this.#cut = from === undefined || !this.#cut ? undefined : { start: from, end: this.#cut.end };
+		this.#cut = this.#unresolvedCut();
+	}
+
+	// The keys of the cached groups below `final` still holding the end open: unfinished, but for one given
+	// up for good, whatever copy of it failed, and a failed fill answer, since the feed never promised it.
+	// Mirrors the Rust `TrackState::unsettled_below`.
+	*#unsettledBelow(final: bigint): Generator<bigint> {
+		for (const { group, fetched } of this.#cache) {
+			if (group.start >= final || holeEnd(this.#state.drops, group.start, true) !== undefined) continue;
+			const closed = group.closed.peek();
+			if (closed !== null && !(fetched && closed instanceof Error)) yield group.start;
+		}
+	}
+
+	// Where the settled part of a received copy starts, past the last group still holding the end open:
+	// the wire accounted for every arrival, including the groups since evicted. As in #settled, counts both
+	// the reclaimed cuts and the groups still open here. Mirrors the Rust `TrackState::drained_from`.
+	#drainedFrom(): bigint | undefined {
+		const end = this.#state.end.peek();
+		if (end?.tail !== "settled") return undefined;
+		const final = finalKey(end.at);
+		let from = this.#unresolvedCut()?.end;
+		for (const key of this.#unsettledBelow(final)) from = max(from ?? 0n, key + 1n);
+		return from !== undefined && from < final ? from : undefined;
 	}
 
 	// Whether the declared end was reached, the pending tail owes nothing below it, and every
 	// cached group below it finished, so the track already holds everything it promised. An
 	// abort over a group the tail still owed cut it off, so readers get the error rather than
-	// a clean end without it. A failed fill answer holds nothing open, since the feed never
-	// promised it. Mirrors the Rust `is_settled`.
+	// a clean end without it. Mirrors the Rust `is_settled`.
 	#settled(): boolean {
 		const end = this.#state.end.peek();
 		if (end === undefined) return false;
@@ -5831,13 +5904,7 @@ export class Producer {
 		const cut = this.#cutFrom();
 		if (cut !== undefined && cut < final) return false;
 		if (!reaches(this.#received, this.#state.drops, end) || this.#owes(final)) return false;
-		for (const { group, fetched } of this.#cache) {
-			// The end does not wait for a key given up for good, whatever copy of it failed.
-			if (group.start >= final || holeEnd(this.#state.drops, group.start, true) !== undefined) continue;
-			const closed = group.closed.peek();
-			if (closed !== null && !(fetched && closed instanceof Error)) return false;
-		}
-		return true;
+		return this.#unsettledBelow(final).next().done === true;
 	}
 
 	/**
@@ -7992,7 +8059,8 @@ export class Subscriber {
 			const unjudged = unasked.some((run) => run.end > low)
 				? subtractRuns(this.#unjudged, unasked)
 				: this.#unjudged;
-			const ended = wireFed(producer) && this.#state.end.peek()?.tail === "settled";
+			const tail = this.#state.end.peek()?.tail;
+			const ended = wireFed(producer) && (tail === "settled" || typeof tail === "object");
 			// What the feed still owes, found in one pass for every run judged below.
 			let owing: (Run & { folds?: Instant })[] | undefined;
 			for (let at = runsFrom(unjudged, low); at < unjudged.length && unjudged[at].start < end; at++) {
@@ -9321,6 +9389,7 @@ export class Subscriber {
 			return held;
 		};
 		hooks.trackAborted = (subscriber) => subscriber.#state.aborted;
+		hooks.drained = (subscriber) => subscriber.#tailDrained();
 		hooks.cutOff = (subscriber) => subscriber.#state.closed.peek() instanceof Error;
 		hooks.judgedUnder = (subscriber) => {
 			const producer = subscriber.#state.producer;
@@ -9561,6 +9630,45 @@ export class Subscriber {
 				...(producer ? [hooks.trackReleased(producer)] : []),
 			);
 		}
+	}
+
+	// Whether the track aborted with every group this read could still get settled, so it ends cleanly
+	// though the track did not: from the lowest group its range takes in to the declared end, nothing was
+	// still in flight, and it misses nothing a fill was yet to bring back. Mirrors the Rust
+	// `Subscriber::drained` and `Misses::unrecovered`.
+	#tailDrained(): boolean {
+		const end = this.#state.end.peek();
+		if (typeof end?.tail !== "object") return false;
+		const floor = max(this.#cursor.peek().start, this.#window.floor() ?? 0n);
+		return floor >= end.tail.drainedFrom && !this.#lostToCache(floor, finalKey(end.at));
+	}
+
+	// Whether this read misses a group of `[start, end)` that arrived, or that it asked a fill for, with no
+	// verdict on it: evicted before the read got there, and never recovered. Sparse keys nothing is known
+	// of are not owed.
+	#lostToCache(start: bigint, end: bigint): boolean {
+		const unread = this.#unread(start, end);
+		if (unread.length === 0) return false;
+		const known = mergeRuns(hooks.arrivedIn(this, start, end), intersect(this.#asked, start, end));
+		const drift = this.#drift();
+		const verdicts = this.#verdicts(start, end, drift, this.#coverage());
+		// Each stretch under one budget and one successor is judged by its newest key, as #askMiss does.
+		for (const run of unread) {
+			for (const missed of subtractRuns(intersect(known, run.start, run.end), verdicts)) {
+				for (const [stretch] of drift.budget.runs(missed.start, missed.end)) {
+					const parts = this.#splitRun(stretch.start, stretch.end, drift);
+					if (parts.some((part) => !this.#driftedAt(part.end - 1n, drift))) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// How a read that took every group it will get ends: as the track closed, unless it #tailDrained. Mirrors
+	// the Rust `State::read_end`.
+	#readEnding(): Error | null | undefined {
+		const closed = this.#state.closed.peek();
+		return closed instanceof Error && this.#tailDrained() ? null : closed;
 	}
 
 	// How this read's track ended: as it closed, or, while a release keeps it open for the history
@@ -10029,7 +10137,7 @@ export class Subscriber {
 			return { kind: "group", group: this.#guard(group) };
 		}
 
-		const closed = this.#state.closed.peek();
+		const closed = this.#readEnding();
 		if (closed instanceof Error) return { kind: "error", error: closed };
 		// A clean close completes this range, retaining groups a later cap raise can read. What it
 		// misses there is judged first, which starts no fill on a closed track.
@@ -10772,7 +10880,7 @@ export class Subscriber {
 					return read;
 				}
 				if (read.kind === "idle" && run === undefined) {
-					const closed = this.#state.closed.peek();
+					const closed = this.#readEnding();
 					read = closed instanceof Error ? { kind: "error", error: closed } : this.#done();
 				}
 				// Either end keeps it, as the buffer keeps a group past the cap, for a widening to read.
@@ -11463,7 +11571,7 @@ export class Subscriber {
 			return { kind: "group", group: this.#guard(group) };
 		}
 
-		const closed = this.#state.closed.peek();
+		const closed = this.#readEnding();
 		if (closed instanceof Error) return { kind: "error", error: closed };
 		// A clean close completes this range, retaining groups a later cap raise can read. What it
 		// misses there is judged first, which starts no fill on a closed track.

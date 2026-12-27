@@ -1894,12 +1894,16 @@ impl Reader {
 					}
 					// A parked subscription that reads to the end judges the result for
 					// its own range. A capped copy can run out before the track does, so
-					// its route still needs to report a delivery failure.
+					// its route still needs to report a delivery failure, unless every group from
+					// where this reader starts settled first.
 					Poll::Ready(Ok(None)) => {
+						let drained = sub.drained();
 						// Counted before the read, so a group landing during it is read again.
 						let capped = groups.1.is_some() || copy.end().is_some() || self.window.end().is_some();
 						copy.done = Some(
-							if capped && let Poll::Ready(end) = copy.track.poll_complete(&kio::Waiter::noop()) {
+							if capped
+								&& !drained && let Poll::Ready(end) = copy.track.poll_complete(&kio::Waiter::noop())
+							{
 								end.map(|()| arrivals)
 							} else {
 								Ok(arrivals)

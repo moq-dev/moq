@@ -4543,6 +4543,175 @@ test("a group aborted before the end is declared still holds it once reclaimed",
 	expect(producer.closed.peek()).toBe(abort);
 });
 
+// How a read that took everything ends: "clean", "error", or "open" while it waits.
+function ending(subscriber: Subscriber): string {
+	try {
+		if (subscriber.tryRecvGroup()) return "group";
+	} catch {
+		return "error";
+	}
+	return subscriber.closed.peek() === undefined ? "open" : "clean";
+}
+
+// A lite-07 copy whose upstream answered from group 0 on.
+function settlingCopy(): TrackProducer {
+	const producer = receivedTrack();
+	hooks.proveTrack(producer);
+	hooks.startTrack(producer, { start: 0n, resolved: true });
+	return producer;
+}
+
+// Declare the end past `last` and settle the wire, then abort the copy, or cut it off.
+function settleThenAbort(producer: TrackProducer, last: bigint, cut = false): void {
+	hooks.endTrack(producer, { group: last + 1n, frame: 0 });
+	hooks.settleTail(producer);
+	(cut ? hooks.cutTrack : hooks.abortTrack)(producer, new Error("boom"));
+}
+
+// Once the wire settled, an abort fails only the readers an unfinished group still concerns: one that
+// starts past it, bounded or not, read all there was. A cut fails them all. Mirrors the Rust
+// `a_received_end_settles_only_past_an_unfinished_group`.
+test("a received end settles only past an unfinished group", async () => {
+	for (const cut of [false, true]) {
+		for (const evicts of [false, true]) {
+			const clock = manualTime(10_000);
+			const producer = settlingCopy();
+			const early = producer.subscribe({ ranges: [{ start: 0n }] });
+			framedGroup(producer, 0n, 1).abort();
+			const joined = framedGroup(producer, 1n, 1);
+			const late = producer.subscribe({ ranges: [LATEST_RANGE] });
+			const bounded = producer.subscribe({ ranges: [{ start: 1n, end: 2n }] });
+			joined.finish();
+			const readers = [early, late, bounded];
+			const read = readers.map((reader) => drainGroups(reader).includes(1n));
+			expect(read).toEqual([true, true, true]);
+			if (evicts) await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+			framedGroup(producer, 2n, 1).finish();
+			for (const reader of readers) expect(drainGroups(reader)).toEqual([2n]);
+			settleThenAbort(producer, 2n, cut);
+			expect(producer.closed.peek()).toBeInstanceOf(Error);
+			const end = cut ? "error" : "clean";
+			expect([cut, evicts, ...readers.map(ending)]).toEqual([cut, evicts, "error", end, end]);
+			for (const reader of readers) reader.close();
+		}
+	}
+});
+
+// A later reset resolved before the first: a viewer joining on the restored group drains whether the
+// cache still holds it at the close or not. Mirrors the Rust `a_live_join_at_a_recovered_group_drains`.
+test("a live join at a recovered group drains", async () => {
+	for (const evicts of [false, true]) {
+		const clock = manualTime(10_000);
+		const producer = settlingCopy();
+		framedGroup(producer, 0n, 1).abort();
+		framedGroup(producer, 1n, 1).abort();
+		framedGroup(producer, 1n, 1).finish();
+		const reader = producer.subscribe({ ranges: [LATEST_RANGE] });
+		expect(drainGroups(reader)).toEqual([1n]);
+		if (evicts) {
+			await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+			framedGroup(producer, 2n, 1).finish();
+			expect(keeps(producer, 1n)).toBe(false);
+			expect(drainGroups(reader)).toEqual([2n]);
+		}
+		settleThenAbort(producer, evicts ? 2n : 1n);
+		expect([evicts, ending(reader)]).toEqual([evicts, "clean"]);
+		reader.close();
+	}
+});
+
+// A group header accounts for an arrival, but the group still has to finish, though the copy lost one
+// before the join and delivered a newer one whole. Mirrors the Rust
+// `a_live_join_still_fails_on_an_open_group_in_its_range`.
+test("a live join still fails on an open group in its range", () => {
+	const producer = settlingCopy();
+	framedGroup(producer, 0n, 1).abort();
+	framedGroup(producer, 1n, 1);
+	const reader = producer.subscribe({ ranges: [LATEST_RANGE] });
+	expect(drainGroups(reader)).toEqual([1n]);
+	framedGroup(producer, 2n, 1).finish();
+	expect(drainGroups(reader)).toEqual([2n]);
+	settleThenAbort(producer, 2n);
+	expect(ending(reader)).toBe("error");
+	reader.close();
+});
+
+// A read that took the lost group is not past it, in key order either, though that read never goes back.
+// Mirrors the Rust `a_received_end_settles_only_past_an_unfinished_group`.
+test("an ordered read ends with the group it lost", () => {
+	const producer = settlingCopy();
+	const [early, late] = [0n, 1n].map((start) => producer.subscribe({ ranges: [{ start }] }).ordered());
+	const read = (ordered: typeof early) => {
+		const keys: (bigint | string)[] = [];
+		try {
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem())
+				if (item.kind === "group") keys.push(item.group.start);
+		} catch {
+			keys.push("error");
+		}
+		return keys;
+	};
+	const lost = framedGroup(producer, 0n, 1);
+	expect(read(early)).toEqual([0n]);
+	lost.abort();
+	for (const key of [1n, 2n]) framedGroup(producer, key, 1).finish();
+	expect([read(early), read(late)]).toEqual([
+		[1n, 2n],
+		[1n, 2n],
+	]);
+	settleThenAbort(producer, 2n);
+	expect([read(early), read(late)]).toEqual([["error"], []]);
+	early.close();
+	late.close();
+});
+
+// A group the cache evicted before the read got to it is owed until a fill brings it back, so the copy
+// failing first fails the read, though it starts past every unfinished group. Mirrors the Rust
+// `Misses::unrecovered`.
+test("a settled end is no end for a group a fill was bringing back", async () => {
+	for (const asks of [true, false]) {
+		const clock = manualTime(10_000);
+		const producer = settlingCopy();
+		const requests = producer.requests();
+		framedGroup(producer, 0n, 1).abort();
+		framedGroup(producer, 1n, 1).finish();
+		const reader = producer.subscribe({ ranges: [{ start: 1n }] });
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		framedGroup(producer, 2n, 1).finish();
+		expect(keeps(producer, 1n)).toBe(false);
+		if (asks) expect(drainGroups(reader)).toEqual([2n]);
+		settleThenAbort(producer, 2n);
+		if (!asks) expect(reader.tryRecvGroup()?.start).toBe(2n);
+		expect([asks, ending(reader)]).toEqual([asks, "error"]);
+		reader.close();
+		requests.close();
+	}
+});
+
+// Adjacent evicted groups are each judged under their own budget: a stale one says nothing of the older
+// one beside it, which the read is still owed.
+test("a settled end is no end for a fresh group beside a stale one", async () => {
+	for (const [end, ends] of [
+		[1n, "clean"],
+		[2n, "error"],
+	] as const) {
+		const clock = manualTime(10_000);
+		const producer = settlingCopy();
+		framedGroup(producer, 0n, 1).abort();
+		framedGroup(producer, 1n, 1).finish();
+		// Nothing expires in the history range, and anything superseded does past it.
+		const reader = producer.subscribe({ ranges: [{ start: 1n, end }, LATEST_RANGE] });
+		expect(drainGroups(reader)).toEqual([1n]);
+		for (const key of [2n, 3n, 4n]) framedGroup(producer, key, 1).finish();
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		expect([2n, 3n, 4n].filter((key) => keeps(producer, key))).toEqual([4n]);
+		settleThenAbort(producer, 4n);
+		expect(reader.tryRecvGroup()?.start).toBe(4n);
+		expect([end, ending(reader)]).toEqual([end, ends]);
+		reader.close();
+	}
+});
+
 // As in Rust, a reclaimed cut stops holding the end once its key resolves: a copy created again
 // finishes, or the key is skipped or dropped for good.
 test("a resolved cut releases the end", async () => {
@@ -10001,6 +10170,26 @@ test("a closed copy answers only within the max age", async () => {
 		// Nothing could ask for it again, so a read already here takes what the copy holds.
 		expect([maxAge, drainGroups(reader)]).toEqual([maxAge, [1000n]]);
 		reader.close();
+	}
+});
+
+// A new feed marks every group that sat unfed past the max age, not only the newest: an older one is as
+// unknown at the publisher, so a new read of either asks upstream. One a feed already reaches past is
+// judged by that feed instead. Mirrors the Rust `a_new_feed_lapses_every_group_past_the_max_age`.
+test("a new feed lapses every group past the max age", async () => {
+	for (const [age, fed, lapsed] of [
+		[1000, false, true],
+		[500, false, false],
+		[1000, true, false],
+	] as const) {
+		const clock = manualTime(0);
+		const producer = unfedCopy(Duration.secs(1));
+		if (fed) hooks.startTrack(producer, { start: 0n, resolved: true, feed: [{ start: 0n, end: 1n << 64n }] });
+		await clock.advanceTo(age);
+		hooks.startTrack(producer, { start: 0n, resolved: true });
+		for (const key of [0n, 1000n])
+			expect([age, fed, key, hooks.producerHoldsGroup(producer, key, true)]).toEqual([age, fed, key, !lapsed]);
+		producer.close();
 	}
 });
 

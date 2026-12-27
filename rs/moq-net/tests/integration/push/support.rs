@@ -141,7 +141,7 @@ impl Side {
 
 	pub fn run<S: Boxable>(self, link: Link<S>, driver: link::Driver<S>) -> End<S> {
 		sim::spawn(async move { drop(driver.run().await) });
-		let (port, driver) = (self.switch).attach(&link, self.role, self.limits, now()).unwrap();
+		let (port, driver) = (self.switch).attach(&link, self.role, self.limits).unwrap();
 		sim::spawn(driver.run());
 		End { link, port }
 	}

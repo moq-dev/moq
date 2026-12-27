@@ -13108,3 +13108,66 @@ async fn a_backfilled_group_behind_an_expired_gap_is_not_passed() {
 	let items = drain_items(&mut sub);
 	assert_eq!(items, ["gap 1..3 old", "group 3", "gap 4..5 old", "group 5"]);
 }
+
+/// A route that aborted once its wire settled leaves a late reader nothing to wait for, whether the
+/// reader's own range bounds it or a switch capped the copy: it ends as a plain read of the copy
+/// does. One reaching below still meets the group the route lost, until another route settles.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_read_past_what_a_settled_route_lost_ends() {
+	for start in [0, 1] {
+		for (end, switched) in [
+			(None, false),
+			(Some(2), false),
+			(Some(5), false),
+			(None, true),
+			(Some(5), true),
+		] {
+			let label = format!("{start}..={end:?}, switched={switched}");
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let mut a = received_copy();
+			a.anchored();
+			a.proven();
+			a.start_at(0).unwrap();
+			routes.serve(a.consume());
+			a.create_empty(group::Info { start: 0 }).unwrap().abort();
+			write(&a, 1);
+			write(&a, 2);
+			let subscription = Subscription::default().with_ranges([track::Range {
+				start: track::Start::Time(start),
+				end,
+				..Default::default()
+			}]);
+			let subscribed = logical.consume().subscribe(subscription).now_or_never();
+			let mut sub = subscribed.unwrap().unwrap();
+			let mut got = drain(&mut sub, false);
+			got.sort_unstable();
+			assert_eq!(got, [1, 2], "{label}");
+			let mut b = received_copy();
+			if switched {
+				b.anchored();
+				b.proven();
+				b.start_resolved(2).unwrap();
+				routes.serve(b.consume());
+				assert_eq!(drain(&mut sub, false), [0; 0], "{label}");
+			}
+			a.finish_at(track::Position::group(3)).unwrap();
+			a.finish_shared().unwrap();
+			a.clone().abort(Error::Timeout).unwrap();
+			if switched {
+				write(&b, 3);
+				assert_eq!(drain(&mut sub, false), [3], "{label}");
+				b.finish_at(track::Position::group(4)).unwrap();
+				b.finish_shared().unwrap();
+			}
+			let read = sub.poll_recv_group(&fresh());
+			// The route a switch left serving settled its own end, so no other brings group 0 either.
+			if start == 1 || switched {
+				assert!(matches!(read, Poll::Ready(Ok(None))), "{label}");
+			} else {
+				assert!(!matches!(read, Poll::Ready(Ok(_))), "{label}");
+			}
+		}
+	}
+}

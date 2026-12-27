@@ -3420,6 +3420,11 @@ impl Cursor {
 		Ok(Walked::Ended)
 	}
 
+	/// See [`Subscriber::drained`].
+	pub(super) fn drained(&self) -> bool {
+		self.state.read().drained(self.floor())
+	}
+
 	/// Look up what is said here of each of `gaps`; see [`Subscriber::look_up_gaps`].
 	pub(super) fn look_up_gaps(&self, gaps: &mut [(ops::Range<u64>, Gap)]) {
 		let state = self.state.read();

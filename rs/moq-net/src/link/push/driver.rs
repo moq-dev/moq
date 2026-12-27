@@ -23,7 +23,6 @@ use super::{
 };
 use crate::{
 	Identity, Path, SessionError, StreamError,
-	clock::Instant,
 	coding::{Reader, Writer},
 	driver::Transport,
 	lite::Version,
@@ -326,8 +325,8 @@ pub(super) fn start(switch: Switch, edge: Arc<dyn Edge>, session: Transport, exi
 
 impl Driver {
 	/// Process what is ready. Ready once the link runs no more pushes, whether it closed or its
-	/// peer does not run them. `_now` is unused: it keeps no deadline of its own.
-	pub fn poll(&mut self, _now: Instant, waiter: &kio::Waiter) -> Poll<()> {
+	/// peer does not run them.
+	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.over {
 			return Poll::Ready(());
 		}
@@ -337,7 +336,7 @@ impl Driver {
 	/// Run them until the link closes, on the runtime's clock.
 	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
-		kio::wait(move |waiter| self.poll(kio::clock::now(), waiter)).await
+		kio::wait(move |waiter| self.poll(waiter)).await
 	}
 
 	fn poll_pushes(&mut self, waiter: &kio::Waiter) -> Poll<()> {
