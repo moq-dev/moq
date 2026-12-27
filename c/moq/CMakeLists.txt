@@ -77,6 +77,7 @@ target_include_directories(moq-c PUBLIC
 )
 find_package(Threads REQUIRED)
 target_link_libraries(moq-c PUBLIC "${MOQ_FFI_LIB}" ${MOQ_NATIVE_LIBS} ${MOQ_CXX_RUNTIME} Threads::Threads)
+set_property(TARGET moq-c APPEND PROPERTY INTERFACE_LINK_DEPENDS "${MOQ_FFI_INPUT}")
 
 if(PROJECT_IS_TOP_LEVEL)
     include(GNUInstallDirs)

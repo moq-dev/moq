@@ -1,10 +1,32 @@
 # The moq-ffi native input shared by cpp/moq and c/moq: an extracted prebuilt package
 # (MOQ_FFI_DIR), or a cargo build of this checkout. Sets MOQ_FFI_LIB (the staticlib to link),
 # MOQ_FFI_METADATA (the cdylib uniffi-bindgen-cpp reads), MOQ_FFI_CARGO (the target that builds
-# them, or empty for a prebuilt input), and MOQ_NATIVE_LIBS (what an external linker adds).
+# them, or empty for a prebuilt input), MOQ_FFI_INPUT (a link dependency tracking the selected
+# package), and MOQ_NATIVE_LIBS (what an external linker adds).
 #
 # Run with -P, it is that cargo build: it links the libraries cargo reports into OUT, so no
 # cargo setting (target-dir, build.target) can move them from where the packages look.
+
+# Keep the input's timestamp and install a real file, never a symlink. Replace the
+# staged name atomically, even when switching from a hard link to a cross-device copy.
+function(_moq_stage input output)
+    get_filename_component(_dir "${output}" DIRECTORY)
+    file(MAKE_DIRECTORY "${_dir}")
+    file(REAL_PATH "${input}" _source)
+    file(REMOVE "${output}.tmp")
+    file(CREATE_LINK "${_source}" "${output}.tmp" RESULT _linked)
+    if(NOT _linked STREQUAL "0")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${_source}" "${output}"
+            RESULT_VARIABLE _different)
+        if(_different STREQUAL "0")
+            return()
+        endif()
+        file(COPY_FILE "${_source}" "${output}.tmp" ONLY_IF_DIFFERENT)
+    endif()
+    file(RENAME "${output}.tmp" "${output}")
+    # POSIX rename is a no-op when both names already refer to the same inode.
+    file(REMOVE "${output}.tmp")
+endfunction()
 
 if(CMAKE_SCRIPT_MODE_FILE)
     execute_process(
@@ -62,16 +84,10 @@ if(CMAKE_SCRIPT_MODE_FILE)
         if(NOT _found)
             message(FATAL_ERROR "cargo built no ${_name} for moq_ffi")
         endif()
-        # A hard link costs no space and keeps cargo's timestamp, so an unchanged library
-        # relinks nothing; a copy is the fallback across filesystems. Not a symlink, which
-        # install() would ship as a dangling link.
-        file(MAKE_DIRECTORY "${OUT}")
-        file(REMOVE "${OUT}/${_name}.tmp")
-        file(CREATE_LINK "${_found}" "${OUT}/${_name}.tmp" RESULT _linked)
-        if(_linked EQUAL 0)
-            file(RENAME "${OUT}/${_name}.tmp" "${OUT}/${_name}")
+        if(_name STREQUAL STATIC)
+            _moq_stage("${_found}" "${OUT}/static/${_name}")
         else()
-            file(COPY_FILE "${_found}" "${OUT}/${_name}" ONLY_IF_DIFFERENT)
+            _moq_stage("${_found}" "${OUT}/metadata/${_name}")
         endif()
     endforeach()
     return()
@@ -111,6 +127,10 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(_moq_arch "${CMAKE_SIZEOF_VOID_P}-byte pointers")
 endif()
 
+# Xcode can turn the archive path into -L<dir> -lmoq_ffi. Apple ld would then
+# prefer the metadata dylib if it were in the same directory.
+set(_out "${CMAKE_BINARY_DIR}/moq-ffi")
+set(MOQ_FFI_LIB "${_out}/static/${_moq_ffi_static}")
 set(MOQ_FFI_DIR "" CACHE PATH "Extracted default-feature moq-ffi native package")
 if(MOQ_FFI_DIR)
     get_filename_component(MOQ_FFI_DIR "${MOQ_FFI_DIR}" ABSOLUTE)
@@ -135,14 +155,15 @@ if(MOQ_FFI_DIR)
     if(NOT DEFINED _ffi_target OR NOT _ffi_target STREQUAL _input_target)
         message(FATAL_ERROR "Prebuilt moq-ffi target ${_input_target} does not match this host")
     endif()
-    set(MOQ_FFI_LIB "${MOQ_FFI_DIR}/lib/${_moq_ffi_static}")
+    set(_archive "${MOQ_FFI_DIR}/lib/${_moq_ffi_static}")
     set(MOQ_FFI_METADATA "${MOQ_FFI_DIR}/lib/${_moq_ffi_dynamic}")
     set(_native_libs "${MOQ_FFI_DIR}/native-libs.txt")
-    foreach(_input "${MOQ_FFI_LIB}" "${MOQ_FFI_METADATA}" "${_native_libs}")
+    foreach(_input "${_archive}" "${MOQ_FFI_METADATA}" "${_native_libs}")
         if(NOT EXISTS "${_input}")
             message(FATAL_ERROR "Missing prebuilt FFI input: ${_input}")
         endif()
     endforeach()
+    _moq_stage("${_archive}" "${MOQ_FFI_LIB}")
     set(MOQ_FFI_CARGO "")
 else()
     # Cargo builds for the host, so a project targeting anything else stages a prebuilt input.
@@ -152,9 +173,8 @@ else()
     endif()
     # The top-level build tree, so a project adding both packages shares one cargo build and
     # one rule for its outputs, as Ninja requires.
-    set(_out "${CMAKE_BINARY_DIR}/moq-ffi")
-    set(MOQ_FFI_LIB "${_out}/${_moq_ffi_static}")
-    set(MOQ_FFI_METADATA "${_out}/${_moq_ffi_dynamic}")
+    set(_input_source "cargo")
+    set(MOQ_FFI_METADATA "${_out}/metadata/${_moq_ffi_dynamic}")
     set(MOQ_FFI_CARGO moq_ffi_cargo)
     if(NOT TARGET moq_ffi_cargo)
         # Multi-config generators leave CMAKE_BUILD_TYPE empty and get a release build.
@@ -183,6 +203,11 @@ else()
     endif()
     set(_native_libs "${_moq_workspace}/rs/libmoq/native-libs/${_platform}.txt")
 endif()
+
+# Published archives have an epoch timestamp. Changing the input at the same staged
+# path must still relink Make and Ninja consumers, even if the bindings are identical.
+set(MOQ_FFI_INPUT "${_out}/input.txt")
+file(CONFIGURE OUTPUT "${MOQ_FFI_INPUT}" CONTENT "@MOQ_FFI_DIR@\n@_input_source@\n" @ONLY)
 
 file(STRINGS "${_native_libs}" _lines)
 set(MOQ_NATIVE_LIBS "")
