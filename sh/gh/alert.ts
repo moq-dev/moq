@@ -7,6 +7,100 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+type Environment = Record<string, string | undefined>;
+
+/** Run gh and return its standard output, failing the alert on any command error. */
+export type GhRunner = (args: string[]) => string;
+
+const runGh: GhRunner = (args) => {
+	const result = Bun.spawnSync(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
+	if (result.exitCode !== 0) {
+		const stderr = result.stderr.toString().trim();
+		throw new Error(`gh ${args.join(" ")} failed${stderr ? `: ${stderr}` : ""}`);
+	}
+	return result.stdout.toString();
+};
+
+function required(env: Environment, name: string): string {
+	const value = env[name];
+	if (!value) throw new Error(`${name} is required`);
+	return value;
+}
+
+function openIssue(repository: string, label: string, title: string, run: GhRunner): string | undefined {
+	const found = run([
+		"api",
+		"--paginate",
+		`repos/${repository}/issues?state=open&labels=${label}&per_page=100`,
+		"--jq",
+		'.[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"',
+	]);
+	for (const line of found.split(/\r?\n/)) {
+		const [number, ...parts] = line.split("\t");
+		if (parts.join("\t") === title) return number;
+	}
+	return;
+}
+
+/** File or update the issue for a failed publishing workflow. */
+export function issue(env: Environment = process.env, run: GhRunner = runGh): void {
+	required(env, "GH_TOKEN");
+	const repository = required(env, "GITHUB_REPOSITORY");
+	const name = required(env, "RUN_NAME");
+	const event = required(env, "RUN_EVENT");
+	const ref = required(env, "RUN_REF");
+	if (event === "schedule" || name === "Shipping sizes") {
+		console.log(`${name} is a cron run; no issue filed`);
+		return;
+	}
+
+	const title = `${name} failed on ${ref}`;
+	const line = `- [${env.RUN_CONCLUSION ?? "failed"}](${env.RUN_URL ?? ""})`;
+	const open = openIssue(repository, "release-failure", title, run);
+	if (open !== undefined) {
+		run(["issue", "comment", open, "--repo", repository, "--body", line]);
+		return;
+	}
+
+	const body = [
+		`\`${name}\` failed on \`${ref}\`, so a release may be missing from its channel.`,
+		"",
+		line,
+		"",
+		"Rerun the failed jobs if the cause was transient. Otherwise fix it on `main`, backport it to `release`, and ship the next release: a tag's code cannot change.",
+	].join("\n");
+	run(["issue", "create", "--repo", repository, "--title", title, "--label", "release-failure", "--body", body]);
+}
+
+/** Keep Weekly release's Gate issue open while it fails, and close it on a pass. */
+export function gate(env: Environment = process.env, run: GhRunner = runGh): void {
+	required(env, "GH_TOKEN");
+	const repository = required(env, "GITHUB_REPOSITORY");
+	const url = required(env, "RUN_URL");
+	const result = required(env, "GATE_RESULT");
+	const title = "Weekly release's Gate is failing on main";
+	const line = `- [${result}](${url})`;
+	const open = openIssue(repository, "nightly-failure", title, run);
+
+	if (result === "success") {
+		if (open !== undefined) run(["issue", "close", open, "--repo", repository, "--comment", line]);
+		return;
+	}
+	if (open !== undefined) {
+		run(["issue", "comment", open, "--repo", repository, "--body", line]);
+		return;
+	}
+
+	const body = [
+		"`just gate` failed on x86-64, which the merge queue does not build for `main`.",
+		"",
+		line,
+		"",
+		"If it also fails on arm64, the queue's diff scope missed it. The next scheduled Weekly release whose Gate passes closes this.",
+	].join("\n");
+	run(["issue", "create", "--repo", repository, "--title", title, "--label", "nightly-failure", "--body", body]);
+}
+
 // PR and merge group events report their failure as a check on the PR itself, and
 // workflow_call runs inside the run that called it, so a workflow triggered
 // only by these needs no entry.
@@ -90,17 +184,25 @@ export function coverage(directory: string) {
 }
 
 if (import.meta.main) {
+	const command = process.argv[2] ?? "check-coverage";
 	try {
-		const { expected, missing, stale } = coverage(resolve(import.meta.dir, "../../.github/workflows"));
-		if (missing.length || stale.length) {
-			console.error("alert.yml's workflow list is out of sync with .github/workflows/");
-			for (const name of missing) console.error(`  missing (add to alert.yml):  ${name}`);
-			for (const name of stale) console.error(`  stale (remove, CI-only):    ${name}`);
+		if (command === "issue") issue();
+		else if (command === "gate") gate();
+		else if (command === "check-coverage") {
+			const { expected, missing, stale } = coverage(resolve(import.meta.dir, "../../.github/workflows"));
+			if (missing.length || stale.length) {
+				console.error("alert.yml's workflow list is out of sync with .github/workflows/");
+				for (const name of missing) console.error(`  missing (add to alert.yml):  ${name}`);
+				for (const name of stale) console.error(`  stale (remove, CI-only):    ${name}`);
+				process.exit(1);
+			}
+			console.log(`alert.yml watches all ${expected.length} alertable workflows`);
+		} else {
+			console.error("Usage: alert.ts {issue|gate|check-coverage}");
 			process.exit(1);
 		}
-		console.log(`alert.yml watches all ${expected.length} alertable workflows`);
 	} catch (error) {
 		console.error(`alert.sh: ${error instanceof Error ? error.message : error}`);
-		process.exit(2);
+		process.exit(command === "check-coverage" ? 2 : 1);
 	}
 }

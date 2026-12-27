@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { coverage } from "./alert";
+import { coverage, issue, gate as runGate } from "./alert";
 
 const workflow = Bun.YAML.parse(await Bun.file(".github/workflows/alert.yml").text());
 const evaluate = new Function("github", "contains", "fromJSON", `return (${workflow.jobs.alert.if});`);
@@ -127,49 +127,36 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 // A stub `gh` that answers only the exact open-issue listing, logging every
 // call. Any other read fails the run, so a changed query fails the test
 // instead of silently matching.
-const runAlert = async (
+const runAlert = (
 	command: "issue" | "gate",
 	label: string,
 	env: Record<string, string>,
 	open: { number: number; title: string }[],
 ) => {
-	const root = mkdtempSync(join(tmpdir(), "moq-alert-issue-"));
-	try {
-		const log = join(root, "calls");
-		const listed = join(root, "open");
-		writeFileSync(listed, open.map(({ number, title }) => `${number}\t${title}\n`).join(""));
-		const issues =
-			`api --paginate repos/moq-dev/moq/issues?state=open&labels=${label}&per_page=100 ` +
-			'--jq .[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"';
-		writeFileSync(
-			join(root, "gh"),
-			`#!/usr/bin/env bash
-printf '%s\\n' "$*" >> ${JSON.stringify(log)}
-case "$*" in
-	${JSON.stringify(issues)}) cat ${JSON.stringify(listed)} ;;
-	"issue create "* | "issue comment "* | "issue close "*) ;;
-	*) echo "unexpected gh call: $*" >&2; exit 1 ;;
-esac
-`,
-			{ mode: 0o755 },
-		);
-		writeFileSync(log, "");
-		const result = Bun.spawnSync(["bash", "sh/gh/alert.sh", command], {
-			env: {
-				...process.env,
-				PATH: `${root}:${process.env.PATH}`,
-				GH_TOKEN: "token",
-				GITHUB_REPOSITORY: "moq-dev/moq",
-				RUN_URL: "https://example.test/run",
-				...env,
-			},
-		});
-		expect(result.stderr.toString()).toBe("");
-		expect(result.exitCode).toBe(0);
-		return (await Bun.file(log).text()).split("\n").filter(Boolean);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+	const calls: string[] = [];
+	const run = (args: string[]) => {
+		calls.push(...args.join(" ").split("\n"));
+		if (args[0] !== "api") return "";
+		const expected = [
+			"api",
+			"--paginate",
+			`repos/moq-dev/moq/issues?state=open&labels=${label}&per_page=100`,
+			"--jq",
+			'.[] | select(.pull_request == null) | "\\(.number)\\t\\(.title)"',
+		];
+		expect(args).toEqual(expected);
+		return open.map(({ number, title }) => `${number}\t${title}`).join("\n");
+	};
+	const values = {
+		...process.env,
+		GH_TOKEN: "token",
+		GITHUB_REPOSITORY: "moq-dev/moq",
+		RUN_URL: "https://example.test/run",
+		...env,
+	};
+	if (command === "issue") issue(values, run);
+	else runGate(values, run);
+	return calls;
 };
 
 const fileIssue = (run: { name: string; event: string; ref: string }, open: { number: number; title: string }[]) =>
