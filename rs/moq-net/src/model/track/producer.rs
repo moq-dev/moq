@@ -248,6 +248,13 @@ impl Writer<'_> {
 	fn pass_answered(state: &mut kio::Mut<'_, TrackState>, groups: &ops::Range<u64>) {
 		if let Feed::Answered { from } = state.data.upstream.feed
 			&& groups.contains(&from)
+			&& (state
+				.data
+				.lookup
+				.range(..=from)
+				.rev()
+				.any(|(_, slot)| slot.holds_whole())
+				|| state.skipped(from))
 		{
 			state.go_live(Some(from));
 		}
@@ -259,13 +266,14 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
-		Self::pass_answered(&mut state, &groups);
 		if state.repeats(&groups, &Hole::Skip) {
+			Self::pass_answered(&mut state, &groups);
 			return RangeSet::new();
 		}
 		// Every key is skipped or finished here already: nothing changes, so no reader wakes.
 		let left = state.unnamed(&groups, &Hole::Skip);
 		if state.finished_all(&left) {
+			Self::pass_answered(&mut state, &groups);
 			state.remember(groups, Hole::Skip);
 			return left;
 		}
@@ -276,6 +284,7 @@ impl Writer<'_> {
 			}
 			None => state.skip_groups(groups.clone()),
 		};
+		Self::pass_answered(&mut state, &groups);
 		state.remember(groups, Hole::Skip);
 		state.charge_debt();
 		let deferred = state.deferred();
@@ -300,7 +309,8 @@ impl Writer<'_> {
 		if writers.is_empty() && state.drop_recorded(&groups) {
 			return;
 		}
-		state.account_dropped(groups);
+		state.account_dropped(groups.clone());
+		Self::pass_answered(&mut state, &groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
 		drop(state);
@@ -333,7 +343,8 @@ impl Writer<'_> {
 			return RangeSet::new();
 		};
 		Self::pass_answered(&mut state, &groups);
-		let (runs, open) = Self::give_up_held(&mut state, groups, &hole, hole.stale_budget().is_none());
+		let (runs, open) = Self::give_up_held(&mut state, groups.clone(), &hole, hole.stale_budget().is_none());
+		Self::pass_answered(&mut state, &groups);
 		drop(state);
 		Self::abort_open(open, &hole);
 		runs

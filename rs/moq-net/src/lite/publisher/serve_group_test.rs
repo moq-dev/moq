@@ -2438,6 +2438,71 @@ async fn lite07_start_names_each_resolved_range_start() {
 	);
 }
 
+/// A scoped drop of an aborted successor lets a warm copy re-advertise its held history.
+#[kio::test]
+async fn lite07_re_advertises_held_history_after_an_aborted_successor() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	write_group(&mut track, 0, 0);
+	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	track.set_idle();
+	track.judge_under(Duration::from_secs(1));
+	track
+		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	track.skip_groups(1..2_000);
+	track.drop_received(2_000..2_001, Vec::new());
+
+	let ranges = [
+		live_at(Duration::from_secs(1), 0, Order::Descending),
+		history_at(0, Order::Descending),
+	];
+	let bounds = Bounds::new(&ranges, None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	run.steerings = Steerings::new(Version::Lite07, &ranges);
+	settle_run(&mut run, &mut writer).await;
+	let sent = responses(&mut writer, &log).await;
+	assert_eq!(starts(&sent), [(0, Some(0)), (1, Some(0))]);
+	assert_eq!(group_headers(&session, Version::Lite07), [0]);
+}
+
+/// An absent history group never becomes a fabricated start after an aborted successor.
+#[kio::test]
+async fn lite07_does_not_fabricate_history_after_an_aborted_successor() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	track.set_idle();
+	track.judge_under(Duration::from_secs(1));
+	track
+		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	track.skip_groups(1..2_000);
+	track.drop_received(2_000..2_001, Vec::new());
+
+	let ranges = [
+		live_at(Duration::from_secs(1), 0, Order::Descending),
+		history_at(0, Order::Descending),
+	];
+	let bounds = Bounds::new(&ranges, None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	run.steerings = Steerings::new(Version::Lite07, &ranges);
+	settle_run(&mut run, &mut writer).await;
+	let sent = responses(&mut writer, &log).await;
+	assert_eq!(starts(&sent), [], "sent={sent:?}");
+	assert!(group_headers(&session, Version::Lite07).is_empty());
+}
+
 /// A time range ending before the first group held, or a relay's probe of one time, starts
 /// at its time, never below it: a start at or before the time names the group containing it.
 /// So it does whether nothing accounts for the keys below that group or the producer

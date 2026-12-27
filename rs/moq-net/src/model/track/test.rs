@@ -1609,6 +1609,85 @@ fn largest_goes_live_at_the_answer_not_the_frames_ahead_of_it() {
 	assert_eq!(reader.poll_largest(&noop), Poll::Ready(Some(answer)));
 }
 
+/// A scoped drop of an aborted successor releases a complete group held by an idle copy.
+#[test]
+#[cfg(feature = "async")]
+fn a_dropped_aborted_successor_releases_a_held_history_group() {
+	let mut producer = track_producer("test", Info::timed().with_max_age(None));
+	producer.received();
+	producer.anchored();
+	write_group(&producer, 0);
+	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	producer.set_idle();
+
+	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
+	let history = Range::from(Start::Time(0));
+	let mut reader = producer.subscribe(session().with_ranges([range, history]));
+	producer.judge_under(Duration::from_secs(1));
+
+	producer
+		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	producer.skip_groups(1..2_000);
+	producer.drop_received(2_000..2_001, Vec::new());
+
+	assert_eq!(drain_groups(&mut reader), [0]);
+}
+
+/// A whole history group arriving after the successor's drop releases an answered feed.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_whole_history_group_releases_an_answered_feed() {
+	let mut producer = track_producer("test", Info::timed().with_max_age(None));
+	producer.received();
+	producer.anchored();
+	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	producer.set_idle();
+
+	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
+	let history = Range::from(Start::Time(0));
+	let mut reader = producer.subscribe(session().with_ranges([range, history]));
+	producer.judge_under(Duration::from_secs(1));
+
+	producer
+		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	producer.skip_groups(1..2_000);
+	producer.drop_received(2_000..2_001, Vec::new());
+	write_group(&producer, 0);
+
+	assert_eq!(drain_groups(&mut reader), [0]);
+}
+
+/// An answered feed with no complete group below its aborted successor remains unresolved.
+#[test]
+#[cfg(feature = "async")]
+fn a_dropped_aborted_successor_does_not_fabricate_history() {
+	let mut producer = track_producer("test", Info::timed().with_max_age(None));
+	producer.received();
+	producer.anchored();
+	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
+	successor.abort();
+	producer.set_idle();
+
+	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
+	let history = Range::from(Start::Time(0));
+	let mut reader = producer.subscribe(session().with_ranges([range, history]));
+	producer.judge_under(Duration::from_secs(1));
+	let noop = kio::Waiter::noop();
+
+	producer
+		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
+		.unwrap();
+	producer.skip_groups(1..2_000);
+	producer.drop_received(2_000..2_001, Vec::new());
+
+	assert_eq!(reader.poll_start(&noop), Poll::Ready(None));
+	assert!(drain_groups(&mut reader).is_empty());
+}
+
 /// A relay copy holding groups 0 to 3 from an ended feed, idle until its route answers.
 fn idle_copy() -> Producer {
 	let mut producer = track_producer("test", None);

@@ -447,6 +447,10 @@ impl TrackState {
 		}
 	}
 
+	fn answered_released(&self, from: u64) -> bool {
+		self.drop_recorded(&(from..from.saturating_add(1))) || self.skipped(from)
+	}
+
 	/// Count `group` as content now that its first frame opened or it finished, if it
 	/// still holds its slot: wake the reads it succeeds. Returns whether an answer or the
 	/// edge waits on it, which the caller shows with [`Self::shown`] under the write lock.
@@ -486,7 +490,11 @@ impl TrackState {
 		if !visible {
 			return false;
 		}
-		matches!(self.data.upstream.feed, Feed::Answered { from } if key >= from)
+		matches!(self.data.upstream.feed, Feed::Answered { from }
+			if key >= from
+				|| (key <= from
+					&& self.answered_released(from)
+					&& self.data.lookup.get(&key).is_some_and(Slot::holds_whole)))
 			|| matches!(
 				self.data.upstream.edge,
 				EdgeSource::FirstGroup { shown: false } | EdgeSource::Archive { shown: false }
@@ -518,7 +526,13 @@ impl TrackState {
 			*shown = true;
 		}
 		if let Feed::Answered { from } = self.data.upstream.feed
-			&& key >= from
+			&& (key >= from
+				|| self
+					.data
+					.lookup
+					.range(..=from)
+					.rev()
+					.any(|(_, slot)| self.answered_released(from) && slot.holds_whole()))
 		{
 			self.go_live(Some(from));
 		}

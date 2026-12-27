@@ -51,7 +51,7 @@ to their merged PRs.
 5. [relay-invented-skip](https://github.com/moq-dev/moq/pull/14483)
    (`[M]`, closes [#14368](https://github.com/moq-dev/moq/issues/14368)): relay
    reporting `SUBSCRIBE_SKIP` for keys no publisher skipped (`Rule::Skipped`).
-6. [warm-relay-aborted-successor-history](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-aborted-successor-history.md)
+6. warm-relay-aborted-successor-history
    (`[M]`, closes [#14418](https://github.com/moq-dev/moq/issues/14418)): warm
    relay holding group `0` failing to send a start or deliver group `0` to a
    live-with-history read after successor group `2000` aborts (`Rule::Owed`).

@@ -1015,7 +1015,7 @@ impl Producer {
 		if let Some(flate) = &mut state.flate {
 			flate.finish(original_fin);
 		}
-		let first = self.handle.mark_started();
+		self.handle.mark_started();
 		drop(state);
 		if let Some((end, mut spans, bind)) = declared {
 			if bind {
@@ -1023,10 +1023,9 @@ impl Producer {
 			}
 			spans.finish(self.start, end);
 		}
-		// An empty group counts as content once it ends.
-		if first {
-			self.handle.reveal_started();
-		}
+		// A group counts as content once its first frame opens or it ends. Re-checking a
+		// previously opened group lets an answered feed go live when it finishes whole.
+		self.handle.reveal_started();
 		// A finished group can no longer raise the track's largest, which may end its stream.
 		// A copy a transport bound cut short finished only its own range.
 		if original_fin.is_some() {
