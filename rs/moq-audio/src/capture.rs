@@ -930,6 +930,10 @@ impl Device {
 }
 
 /// List the audio inputs.
+///
+/// On Linux, with the `pipewire` feature, the PipeWire host's entries leave out
+/// each output's monitor, which would record what this machine plays. A saved
+/// monitor id still opens, and [`Source::System`] captures the default output.
 pub async fn devices() -> Result<Vec<Device>, Error> {
 	blocking(list).await
 }
@@ -1021,6 +1025,18 @@ fn list() -> Result<Vec<Device>, Error> {
 				continue;
 			}
 		};
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		let microphones = if id == cpal::HostId::PipeWire {
+			match pipewire::Microphones::query() {
+				Ok(microphones) => Some(microphones),
+				Err(err) => {
+					tracing::debug!(host = id.name(), error = %err, "skipping a host that would not tell its inputs from its outputs");
+					continue;
+				}
+			}
+		} else {
+			None
+		};
 		for device in inputs {
 			let device_id = match device.id() {
 				Ok(device_id) => device_id,
@@ -1029,6 +1045,13 @@ fn list() -> Result<Vec<Device>, Error> {
 					continue;
 				}
 			};
+			#[cfg(all(target_os = "linux", feature = "pipewire"))]
+			if microphones
+				.as_ref()
+				.is_some_and(|microphones| !microphones.contains(device_id.id(), device.supports_output()))
+			{
+				continue;
+			}
 			if !seen.insert(device_id.to_string()) {
 				continue;
 			}
@@ -1064,7 +1087,9 @@ fn resolve(selector: Option<&str>, config: &Config) -> Result<(cpal::Device, Dev
 	let default = host.default_input_device().and_then(|device| device.id().ok());
 	let (device, id) = match selector {
 		// `Host::device_by_id` searches outputs too, so match against the inputs
-		// ourselves: an output id must not resolve as a microphone.
+		// ourselves: an output-only id must not resolve as a microphone. These
+		// include the PipeWire monitors `devices` leaves out, so a saved monitor id
+		// still opens, and can record what we play.
 		Some(selector) => {
 			let wanted: cpal::DeviceId = selector.parse().map_err(|err| {
 				Error::Device(format!(
