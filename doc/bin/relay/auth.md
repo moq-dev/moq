@@ -22,7 +22,7 @@ With `[auth] url`, the relay POSTs JSON to your auth server on each session even
 
 - **`connect`**: carries session metadata (`id`, `node`, `relay`, `transport`, `path`, `query`, `token`, `host`, `server_name`, verified `tls` chain, or embedded `identity`). Return `2xx` with a JSON grant to admit, or `401`/`403` (optionally `{"reason": "refused"|"forbidden"|"expired"|"malformed"|"limit", "detail": "...", "root": "...", "tier": "..."}`) to reject. `"limit"` says the credential or address has too many live sessions: sessions close with `TOO_MANY_REQUESTS` and HTTP requests get `429`. A token presented in band is retried with backoff, and so is a client's first connect closed with `TOO_MANY_REQUESTS`; any other refusal of a first connect stops the client, so your app decides when to try again. In 0.22, `@moq/auth` parses it as `"refused"`.
 - **`attach`**: an additional credential presented [in band](#in-band-renewal) on a live session.
-- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries.
+- **`revalidate`**: periodic re-check on the grant's `revalidate` interval (requires `expires`). Returning narrower or wider prefixes resizes the live session in place; returning `401`/`403` revokes that credential. An outage keeps it until `expires` while the relay retries. Under a grant with that interval, also sent when a session [starts or stops publishing](#publisher-caps).
 - **`end`**: sent on close with duration, close reason, and byte counts.
 
 If your server or a proxy in front of it checks the relay's own Basic secret, answer a wrong one with `401` and `WWW-Authenticate: Basic`. The relay then treats your server as unavailable instead of refusing the client: new sessions fail and count as `unavailable`, while live ones stay until `expires`. Leave that header off when you reject a client's credential, or the relay keeps its live session.
@@ -84,6 +84,31 @@ Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of t
 - Trim it before answering: at most 64 entries and 4,096 UTF-8 bytes of keys and values, with no empty key or control character. Anything else refuses the session, and on `revalidate` ends that credential, media included.
 - When several credentials cover a tunnel by `dial`, or a push by `push`, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels and pushes.
 - Relays up to 0.22.4 do not know this field, and 0.22 releases refuse a grant with it. Check the request's `relay` before sending it.
+
+### Publisher caps
+
+A session with no declared role may publish but often only watches, so counting sessions over-counts publishers. Requests carry `publishing` instead:
+
+| `publishing` | The session |
+| --- | --- |
+| absent | has never published |
+| `true` | holds at least one broadcast or claim |
+| `false` | published before and has stopped |
+
+Under a grant with `revalidate`, the relay also sends one when a session's first broadcast starts and when its last one ends. Without it, only the `end` says whether the session published. To cap a tenant's concurrent publishers, grant `revalidate` and keep the set of session `id`s that are publishing:
+
+1. On an `attach` or `revalidate` with `true`, add the `id` if there is room. If not, answer `403` to end the session, or a grant without `publish` to let it keep watching.
+2. On any event with `false`, or an `end` without `auth`, remove the `id`. An `end` with `auth` is one token's: with `true`, leave the set as it is.
+
+- Decide from what the *other* sessions hold, whichever value arrives. Narrowing a session ends its broadcasts, which sends `false`. If you grant `publish` back while the tenant is still full, the client publishes again and the cycle repeats.
+- When a place frees up, a narrowed session gets it at its next `revalidate`, or right away if you [push](#push) one.
+- The broadcast is live while your server decides, so a session past the cap can publish for one round trip.
+- Every broadcast counts, including the `.echo` feedback a player sends.
+- A session holding several [in-band tokens](#in-band-renewal) sends one `revalidate` per token. Narrow each, since the session may publish what any of them grants.
+- A client that starts and stops rapidly cannot flood your server. Each token has one `revalidate` in flight, the next waits for its answer and carries only the latest state, and during an outage they wait for the retry backoff.
+- Cluster links never carry the field, and neither do relays that predate it.
+
+An [embedded](#in-process) decider hears the same changes from `lease::Producer::publishing_changed()`, whatever it granted.
 
 ### Push
 

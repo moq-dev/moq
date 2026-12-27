@@ -118,7 +118,7 @@ klaw = { workspace = true }
 kongest = { path = "../kongest" }
 # relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
 kuic = { path = "../kuic", features = ["_retransmits"] }
-moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
+moq-auth = { path = "../moq-auth", features = ["client", "serve", "test-support"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
 moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }

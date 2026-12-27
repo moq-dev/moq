@@ -245,8 +245,13 @@ impl Serving {
 			admitted = self.auth.admit(auth_request) => admitted,
 			() = request.expired() => return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out")),
 		};
+		// Nothing reads its counters, but the lease learns from it when the client publishes.
+		let stats = moq_net::stats::Registry::disabled()
+			.tier(Default::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+		request = request.with_stats(stats.clone());
 		let mut lease = match admitted {
-			Ok(lease) => lease,
+			Ok(lease) => lease.with_stats(stats),
 			Err(err) => {
 				request.reject(moq_net::SessionError::from(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));

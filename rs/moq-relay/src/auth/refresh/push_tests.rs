@@ -217,3 +217,42 @@ async fn an_empty_token_ranks_the_connection_credential_while_it_is_presented() 
 	settle(&mut lease).await;
 	assert_eq!(user(&metadata, "a"), "attached");
 }
+
+/// Every credential's decider hears the session publish, since any of them may be what lets it:
+/// one verified across the change once it is held, and one presented later from the start.
+#[tokio::test(start_paused = true)]
+async fn publishing_reaches_every_credential() {
+	let (owner, consumer) = lease::Producer::new(grant("a", "owner"));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let auth = client.auth();
+	let held = auth.add("held").unwrap();
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	assert_eq!(admission.request.publishing, None);
+	let (credential, consumer) = lease::Producer::new(grant("b", "held"));
+	admission.grant(consumer);
+	during(&mut lease, held.answered()).await.unwrap();
+
+	let across = auth.add("across").unwrap();
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	assert_eq!(admission.request.publishing, None);
+	lease.set_publishing(true);
+	for decider in [&owner, &credential] {
+		assert_eq!(decider.publishing_changed().now_or_never(), Some(true));
+	}
+	let (credential, consumer) = lease::Producer::new(grant("c", "across"));
+	admission.grant(consumer);
+	during(&mut lease, across.answered()).await.unwrap();
+	let heard = credential.publishing_changed().now_or_never();
+	assert_eq!(heard, Some(true), "the answer predates the session publishing");
+
+	let after = auth.add("after").unwrap();
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	assert_eq!(admission.request.publishing, Some(true));
+	lease.set_publishing(false);
+	let (credential, consumer) = lease::Producer::new(grant("d", "after"));
+	admission.grant(consumer);
+	during(&mut lease, after.answered()).await.unwrap();
+	let heard = credential.publishing_changed().now_or_never();
+	assert_eq!(heard, Some(false), "admitted as publishing, then it stopped");
+}

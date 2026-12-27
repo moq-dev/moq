@@ -1993,6 +1993,8 @@ impl Handle {
 				tracks: self.stats.config.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
+				#[cfg(feature = "_relay")]
+				publications: Default::default(),
 			}))),
 			#[cfg(feature = "_relay")]
 			observation: None,
@@ -2285,6 +2287,44 @@ struct SessionInner {
 	held: Mutex<Vec<(Cap, Weak<AtomicUsize>)>>,
 	/// Weak, because a wire guard retains this context until its final reading.
 	wire: Mutex<Vec<Weak<WireInner>>>,
+	/// Counted whether or not the registry meters anything.
+	#[cfg(feature = "_relay")]
+	publications: Publications,
+}
+
+/// How many broadcasts and claims a session's peer holds announced to this node.
+#[cfg(feature = "_relay")]
+#[derive(Clone, Default)]
+struct Publications(kio::Shared<std::cell::Cell<usize>>);
+
+#[cfg(feature = "_relay")]
+impl Publications {
+	/// Count one more until the guard drops. Only the first and the last wake a waiter, so a
+	/// peer announcing thousands wakes it once.
+	fn open(&self) -> Publication {
+		let mut held = self.0.lock();
+		match held.get() {
+			0 => *held.get_mut() = 1,
+			count => held.set(count + 1),
+		}
+		drop(held);
+		Publication(self.clone())
+	}
+}
+
+/// One of a session's [`Publications`], until it drops.
+#[cfg(feature = "_relay")]
+struct Publication(Publications);
+
+#[cfg(feature = "_relay")]
+impl Drop for Publication {
+	fn drop(&mut self) {
+		let mut held = self.0.0.lock();
+		match held.get() {
+			1 => *held.get_mut() = 0,
+			count => held.set(count - 1),
+		}
+	}
 }
 
 /// The tier and label a [`Session`] records under right now.
@@ -2555,6 +2595,25 @@ impl Session {
 		if let Some(inner) = &self.inner {
 			inner.disconnect();
 		}
+	}
+
+	/// Whether the peer holds any broadcast or claim announced to this node, once that differs
+	/// from `seen`. Counts what this context's origin handles accepted, in a disabled registry
+	/// too; never ready on the no-op context, which counts nothing.
+	#[cfg(feature = "_relay")]
+	pub fn poll_publishing(&self, waiter: &kio::Waiter, seen: bool) -> std::task::Poll<bool> {
+		use std::task::Poll;
+		let Some(inner) = &self.inner else {
+			return Poll::Pending;
+		};
+		let changed = inner
+			.publications
+			.0
+			.poll(waiter, |held| match (held.get() > 0) == seen {
+				true => Poll::Pending,
+				false => Poll::Ready(()),
+			});
+		changed.map(|_| !seen)
 	}
 
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
@@ -3790,6 +3849,11 @@ impl Scope {
 			}
 		}
 		Announce {
+			#[cfg(feature = "_relay")]
+			_publication: match (self.side, &self.session.inner) {
+				(Side::Subscriber, Some(inner)) => Some(inner.publications.open()),
+				_ => None,
+			},
 			detailed,
 			counters,
 			side: self.side,
@@ -3938,6 +4002,9 @@ impl Drop for Reading {
 /// RAII guard for one announce lifetime. See [`Scope::announce`].
 #[must_use = "drop the guard to record the unannounce"]
 pub(crate) struct Announce {
+	/// Counts an ingress announce among its session's.
+	#[cfg(feature = "_relay")]
+	_publication: Option<Publication>,
 	detailed: bool,
 	counters: Option<Arc<TierCounters>>,
 	side: Side,

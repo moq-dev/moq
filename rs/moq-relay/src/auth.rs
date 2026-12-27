@@ -606,7 +606,9 @@ impl Lease {
 		self
 	}
 
-	/// Attach the session's stats context, so a re-checked tier retags it live.
+	/// Attach the session's stats context, so a re-checked tier retags it live and
+	/// [`supervise`](crate::supervise) hears the session start and stop publishing. Give the
+	/// session's request the same one.
 	pub fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
 		self.stats = stats;
 		self
@@ -647,6 +649,17 @@ impl Lease {
 			refresh.revalidate();
 		} else {
 			self.consumer.revalidate();
+		}
+	}
+
+	/// Tell the decider whether the session publishes now, asking it to re-check every
+	/// credential the session holds, and each one it is still verifying once that is answered.
+	/// A no-op on a fixed lease.
+	pub(crate) fn set_publishing(&mut self, publishing: bool) {
+		if let Watch::Refresh(refresh) = &mut self.watch {
+			refresh.set_publishing(publishing);
+		} else {
+			self.consumer.set_publishing(publishing);
 		}
 	}
 

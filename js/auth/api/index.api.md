@@ -902,6 +902,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
 	path: ZodMiniString<string>;
+	publishing: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	query: ZodMiniOptional<ZodMiniString<string>>;
 	relay: ZodMiniOptional<ZodMiniString<string>>;
 	remote: ZodMiniOptional<ZodMiniString<string>>;
@@ -946,6 +947,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
 	path: ZodMiniString<string>;
+	publishing: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	query: ZodMiniOptional<ZodMiniString<string>>;
 	relay: ZodMiniOptional<ZodMiniString<string>>;
 	remote: ZodMiniOptional<ZodMiniString<string>>;
@@ -990,6 +992,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
 	path: ZodMiniString<string>;
+	publishing: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	query: ZodMiniOptional<ZodMiniString<string>>;
 	relay: ZodMiniOptional<ZodMiniString<string>>;
 	remote: ZodMiniOptional<ZodMiniString<string>>;
@@ -1040,6 +1043,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	local: ZodMiniOptional<ZodMiniString<string>>;
 	node: ZodMiniString<string>;
 	path: ZodMiniString<string>;
+	publishing: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	query: ZodMiniOptional<ZodMiniString<string>>;
 	reason: ZodMiniString<string>;
 	relay: ZodMiniOptional<ZodMiniString<string>>;

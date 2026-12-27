@@ -1665,3 +1665,32 @@ fn the_default_keeps_no_per_track_state() {
 		assert!(ctx.tracks().is_empty());
 	}
 }
+
+/// Only a peer's announcements count, its first and last alone change the answer, and neither
+/// a disabled registry nor an excluded path hides them.
+#[cfg(feature = "_relay")]
+#[kio::test]
+async fn publishing_follows_the_first_and_last_announce() {
+	use std::task::Poll;
+	let excluded = Config::new().with_exclude(".stats".parse().unwrap());
+	for stats in [Registry::new(excluded), Registry::disabled()] {
+		let session = open(&stats, "root");
+		let retagged = session.clone();
+		let poll = |seen| session.poll_publishing(&kio::Waiter::noop(), seen);
+		let _egress = session.egress(path("demo")).announce();
+		assert_eq!(poll(false), Poll::Pending);
+
+		let first = session.ingress(path("one")).announce();
+		assert_eq!(poll(false), Poll::Ready(true));
+		assert_eq!(poll(true), Poll::Pending);
+		retagged.retag(named("gold"), path("other"));
+		let second = session.ingress(path(".stats/two")).announce();
+		drop(first);
+		assert_eq!(poll(true), Poll::Pending);
+		drop(second);
+		assert_eq!(poll(true), Poll::Ready(false));
+	}
+	let untagged = Session::default();
+	let _announce = untagged.ingress(path("one")).announce();
+	assert_eq!(untagged.poll_publishing(&kio::Waiter::noop(), false), Poll::Pending);
+}

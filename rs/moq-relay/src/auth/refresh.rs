@@ -41,6 +41,9 @@ pub(super) struct Refresh {
 	connection: Option<u64>,
 	/// How many times a re-check was asked for. A token verified across one is asked about again.
 	pushes: AtomicU64,
+	/// Whether the session publishes, absent until it first does. Every credential's decider
+	/// hears it, since the session may publish what any of them grants.
+	publishing: Option<bool>,
 	/// One armed watch per credential for a change to its grant, its expiry, or its end,
 	/// each handing its consumer back to be watched again. Polling only wakes the watch
 	/// that has news, so a connection's cost per event does not grow with its credentials.
@@ -280,6 +283,7 @@ impl Refresh {
 			credentials: Keyed::default(),
 			connection: None,
 			pushes: AtomicU64::new(0),
+			publishing: None,
 			changes: FuturesUnordered::new(),
 			withdrawals: FuturesUnordered::new(),
 			pending: FuturesUnordered::new(),
@@ -326,6 +330,10 @@ impl Refresh {
 	/// Hold `credential`, presented as `id`, and watch its grant.
 	fn insert(&mut self, id: u64, mut credential: Credential) {
 		credential.metadata = Arc::new(std::mem::take(&mut credential.grant.metadata));
+		// The answer may predate the session starting or stopping.
+		if let Some(publishing) = self.publishing {
+			credential.consumer.set_publishing(publishing);
+		}
 		let consumer = credential.consumer.clone();
 		Self::arm_changes(&self.changes, id, &mut credential, consumer);
 		self.credentials.insert(id, credential);
@@ -606,13 +614,14 @@ impl Refresh {
 			let Waiting {
 				id,
 				request,
-				facts,
+				mut facts,
 				deadline,
 			} = waiting;
 			if deadline <= kio::clock::now() {
 				refuse(request, super::timed_out());
 				continue;
 			}
+			facts.publishing = self.publishing;
 			let mut answer = match source.auth.submit(facts, Some(self.owner.clone())) {
 				Ok(answer) => answer,
 				Err(err) => {
@@ -671,6 +680,19 @@ impl Refresh {
 		for (id, credential) in self.credentials.iter() {
 			if self.connection != Some(id) {
 				credential.consumer.revalidate();
+			}
+		}
+	}
+
+	/// Tell every credential's decider whether the session publishes now; see
+	/// [`Lease::set_publishing`](super::Lease::set_publishing). A token being verified hears it
+	/// once [held](Self::insert).
+	pub(super) fn set_publishing(&mut self, publishing: bool) {
+		self.publishing = Some(publishing);
+		self.owner.set_publishing(publishing);
+		for (id, credential) in self.credentials.iter() {
+			if self.connection != Some(id) {
+				credential.consumer.set_publishing(publishing);
 			}
 		}
 	}

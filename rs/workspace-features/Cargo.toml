@@ -26,7 +26,7 @@ kixel-net = { workspace = true, optional = true, features = ["_fuzz", "_kixel", 
 kongest = { workspace = true, optional = true, features = ["_ablation", "lab"] }
 kuic = { workspace = true, optional = true, features = ["_fuzz", "_multipath", "_quiesce", "_retransmits", "default", "lab", "sim"] }
 moq-audio = { workspace = true, optional = true, features = ["capture", "default", "filter", "playback"] }
-moq-auth = { workspace = true, optional = true, features = ["async", "client", "default", "serve"] }
+moq-auth = { workspace = true, optional = true, features = ["async", "client", "default", "serve", "test-support"] }
 moq-crypto = { workspace = true, optional = true, features = ["cpu", "provider", "tls", "watch"] }
 moq-hls = { workspace = true, optional = true, features = ["_bench", "async", "default", "server"] }
 moq-json = { workspace = true, optional = true, features = ["async", "default"] }

@@ -150,6 +150,29 @@ test("an embedded session parses as the Rust vector, with its verified identity"
 	expect(older.identity).toBeUndefined();
 });
 
+test("publishing parses as the Rust vectors, absent until the session publishes", () => {
+	const parse = (json: string) => RequestSchema.parse(JSON.parse(json));
+	const connect = parse('{"id":"00ff","event":"connect","node":"relay-1","transport":"quic","path":"/demo/room"}');
+	expect(connect).not.toHaveProperty("publishing");
+
+	for (const [json, publishing] of [
+		[
+			'{"id":"00ff","event":"revalidate","node":"relay-1","transport":"quic","path":"/demo/room","publishing":true}',
+			true,
+		],
+		[
+			'{"id":"00ff","event":"end","reason":"dropped","duration":0.0,"bytes":{"sent":0,"received":0},"node":"relay-1","transport":"quic","path":"/demo/room","publishing":false}',
+			false,
+		],
+	] as const) {
+		const request = parse(json);
+		expect(request.publishing).toBe(publishing);
+		// Nothing is lost or renamed on the way through.
+		expect(JSON.parse(JSON.stringify(request))).toEqual(JSON.parse(json));
+	}
+	expect(RequestSchema.safeParse({ ...connect, publishing: "true" }).success).toBe(false);
+});
+
 test("a connect must not carry end facts", () => {
 	expect(() => RequestSchema.parse({ id: "1", event: "end", node: "n", transport: "quic", path: "/" })).toThrow();
 });

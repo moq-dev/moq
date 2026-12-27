@@ -237,6 +237,16 @@ const BaseRequestSchema = z.object({
 	 * `tls`, it admits nothing by itself. Absent from a relay that predates it.
 	 */
 	identity: z.optional(z.string()),
+	/**
+	 * Whether the session holds any broadcast announced to the relay, as of this event.
+	 *
+	 * Absent until the session first publishes, `true` while it does, and `false` once its last
+	 * broadcast ends. Each change sends a `revalidate` under a grant that carries `revalidate`, so
+	 * a server can cap a tenant's concurrent publishers: refuse or narrow a session that starts
+	 * publishing past the cap, and free its place on `false` or its `end`. Also absent for a
+	 * cluster link, and from a relay that predates it.
+	 */
+	publishing: z.optional(z.boolean()),
 });
 
 /**
