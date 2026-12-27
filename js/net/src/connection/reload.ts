@@ -627,11 +627,13 @@ export class Reload {
 						const [stats, owed] = read;
 						const { estimatedSendRate: estimate, rtt } = stats;
 						this.#sample.set({ ...stats, at });
-						const cuts = budget.cuts;
-						this.#estimate.set(
-							estimate === undefined ? undefined : budget.next({ at, estimate, rtt, egress: owed }),
-						);
-						if (budget.cuts > cuts) cut(this.allocator);
+						if (estimate === undefined) {
+							this.#estimate.set(undefined);
+							return;
+						}
+						this.#estimate.set(budget.next({ at, estimate, rtt, egress: owed }));
+						const { limit } = budget;
+						if (limit !== undefined && owed) cut(this.allocator, { limit, tracks: owed.tracks });
 					}
 				} finally {
 					pending = false;

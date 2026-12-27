@@ -1552,6 +1552,7 @@ export class Publisher {
 					sendOrder: place.rank,
 					cancel: race([unsubscribed, abandoned, excluded.promise]),
 					group: true,
+					carried: { track: hooks.subscriberDemand(track), group: group.start },
 				});
 			} finally {
 				opened.resolve();
@@ -1674,6 +1675,7 @@ export class Publisher {
 					await send(() => obj.encode(stream, header.flags, this.#session.version, delta));
 					// Even an empty one: it is an object only once committed, and may still be aborted.
 					if (chunks) await send(() => sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed));
+					if (read.index === 0) stream.markHead();
 				}
 
 				if (ended && ids && group.end !== undefined) {

@@ -1,5 +1,5 @@
 import { type Instant, now } from "@moq/clock";
-import { type Egress, egressOf, type Sending } from "./egress.ts";
+import { type Carried, type Egress, egressOf, type Sending } from "./egress.ts";
 import { fromTransport, StreamCode, streamCode, TooFarBehind, toStreamCode, toTransport } from "./error.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
@@ -169,6 +169,9 @@ export interface TryOpenOptions extends Omit<OpenOptions, "sendOrder"> {
 
 	/** List the stream among the session's open group streams until it is closed or reset. */
 	group?: boolean;
+
+	/** The track group the stream carries, which tells its track's backlog from the session's others. */
+	carried?: Carried;
 }
 
 /** A send stream that reports what it sent, as W3C WebTransport's `WebTransportSendStream.getStats()` does. */
@@ -761,6 +764,7 @@ export class Writer implements OpenStream, Sending {
 
 	/** The bytes handed to the stream so far. */
 	#written = 0;
+	#head?: number;
 	#sendOrder = 0;
 	/** Reset by this side, or failed or stopped by the peer, so never acknowledged. */
 	#aborted = false;
@@ -778,13 +782,13 @@ export class Writer implements OpenStream, Sending {
 
 	version: StreamVersion;
 
-	/** Wrap a send stream, counting what it delivers in its session's `egress`. */
-	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion, egress?: Egress) {
+	/** Wrap a send stream, counting what it delivers in its session's `egress`, toward what it `carried`. */
+	constructor(stream: WritableStream<Uint8Array>, version: StreamVersion, egress?: Egress, carried?: Carried) {
 		this.#stream = stream;
 		this.#scratch = new ArrayBuffer(9);
 		this.#writer = this.#stream.getWriter();
 		this.version = version;
-		egress?.add(this);
+		egress?.add(this, carried);
 		// The stream ends once it is finished, or with a failure: a reset, a stop, or the session closing.
 		this.#writer.closed.then(
 			() => {
@@ -824,6 +828,16 @@ export class Writer implements OpenStream, Sending {
 	/** The bytes handed to the stream so far. */
 	get written(): number {
 		return this.#written;
+	}
+
+	/** The bytes through the group's first frame, once {@link markHead} marks them. */
+	get head(): number | undefined {
+		return this.#head;
+	}
+
+	/** The bytes written so far end the group's first frame. */
+	markHead() {
+		this.#head = this.#written;
 	}
 
 	/**
@@ -1019,7 +1033,7 @@ export class Writer implements OpenStream, Sending {
 	static async open(quic: WebTransport, options: OpenOptions): Promise<Writer> {
 		const session = lines(quic);
 		const writable = await session.uni.open(options.sendOrder ?? 0);
-		return Writer.#opened(writable, options.version, options.sendOrder ?? 0, session);
+		return Writer.#opened(writable, session, { version: options.version, sendOrder: options.sendOrder ?? 0 });
 	}
 
 	/**
@@ -1035,7 +1049,8 @@ export class Writer implements OpenStream, Sending {
 		const read = typeof rank === "number" ? rank : () => (sendOrder = rank());
 		const writable = await session.uni.open(read, options.cancel);
 		if (!writable) return undefined;
-		const writer = Writer.#opened(writable, options.version, sendOrder, session);
+		const { version, carried } = options;
+		const writer = Writer.#opened(writable, session, { version, sendOrder, carried });
 		if (options.group) {
 			writer.#listed = session.streams;
 			session.streams.add(writer);
@@ -1043,8 +1058,12 @@ export class Writer implements OpenStream, Sending {
 		return writer;
 	}
 
-	static #opened(writable: SendStream, version: StreamVersion, sendOrder: number, session: Lines): Writer {
-		const writer = new Writer(writable, version, session.egress);
+	static #opened(
+		writable: SendStream,
+		session: Lines,
+		{ version, sendOrder, carried }: { version: StreamVersion; sendOrder: number; carried?: Carried },
+	): Writer {
+		const writer = new Writer(writable, version, session.egress, carried);
 		writer.#sendOrder = sendOrder;
 		return writer;
 	}

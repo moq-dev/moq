@@ -3,9 +3,14 @@ import { Duration, now, yieldNow } from "@moq/clock";
 import { type Allocator, audience, type Handle } from "../bandwidth.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { egressOf } from "../egress.ts";
+import { ALPN } from "../ietf/version.ts";
 import { hooks } from "../internal.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair, type MockTransport } from "../mock.ts";
+import { Producer as OriginProducer } from "../origin.ts";
+import * as Path from "../path.ts";
+import { Writer } from "../stream.ts";
+import { Timescale, Timestamp } from "../time.ts";
 import { type Subscriber, Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
@@ -119,8 +124,8 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 
 		// The estimate never moves, but the round trip says 300 ms of a group in flight is queued.
 		let delivered: number | undefined;
-		const stream = { written: 1_000, delivered: async () => delivered };
-		egressOf(pair.client).add(stream);
+		const stream = { written: 1_000, head: 100, delivered: async () => delivered };
+		egressOf(pair.client).add(stream, { track: video.demand(), group: 1n });
 		pair.client.stats.smoothedRtt = 380;
 		await run(10);
 		expect(total()).toBeCloseTo(700_000, -3);
@@ -134,18 +139,95 @@ test("every sender shares one budget that backs off a standing uplink queue and 
 		await run(50);
 		expect(total()).toBe(1_000_000);
 
-		// Bytes that stand unacknowledged do, in the same reading that lowers the shares.
-		delivered = 0;
+		// Bytes that stand unacknowledged do, in the same reading that lowers the shares, for the track they are of.
+		delivered = 100;
 		stream.written = 200_000;
 		for (let tick = 0; tick < 20 && total() === 1_000_000; tick++) await run(1);
 		expect(total()).toBeLessThan(1_000_000);
 		expect(videoShare.cuts.peek()).toBe(1);
+		expect(audioShare.cuts.peek()).toBe(0);
 	} finally {
 		audio.close();
 		video.close();
 		connection.close();
 	}
 });
+
+for (const [version, protocol] of [
+	[Lite.ALPN_06, Lite.ALPN_06],
+	[Lite.ALPN_07, Lite.ALPN_07],
+	["moq-transport-22", ALPN.DRAFT_22],
+] as const) {
+	test(`a published track served over ${version} is judged by its own streams, once per keyframe across`, async () => {
+		using clock = manual();
+		const pair = createMockTransportPair(protocol, { stats: { estimatedSendRate: 1_000_000, smoothedRtt: 80 } });
+		// The most bytes of each stream to reach the peer, as Chromium's send streams report.
+		let across = 0;
+		const delivered = spyOn(Writer.prototype, "delivered").mockImplementation(async function (this: Writer) {
+			return Math.min(this.written, across);
+		});
+		const stub = function StubWebTransport() {
+			void accept(pair.server, url, { consume: seen });
+			return pair.client;
+		};
+		globalThis.WebTransport = stub as unknown as typeof WebTransport;
+
+		const seen = new OriginProducer();
+		const publish = new OriginProducer();
+		const video = publish.route(Path.from("cam")).broadcast.createTrack("video", {
+			priority: 60,
+			timescale: Timescale.MILLI,
+		});
+		if (!video) throw new Error("a fresh broadcast already had the track");
+		const connection = new Connection({ url, versions: [version], publish: publish.consume() });
+		const watched = seen.follow(Path.from("cam"));
+		const until = async (pred: () => boolean) => {
+			for (let i = 0; !pred(); i++) {
+				if (i === 500) throw new Error("timed out waiting for condition");
+				await clock.advance(Duration.millis(1));
+			}
+		};
+		const frame = (millis: number, bytes: number) => ({
+			payload: new Uint8Array(bytes),
+			timestamp: new Timestamp(millis, Timescale.MILLI),
+		});
+		try {
+			await until(() => watched.active.peek() !== undefined && connection.allocator.peek() !== undefined);
+			const reader = watched.active.peek()?.track("video").subscribe();
+			void reader?.recvGroup().catch(() => {});
+			const allocator = connection.allocator.peek();
+			if (!allocator) throw new Error("missing allocator");
+			using share = allocator.reserve(video.demand(), 4_000_000);
+			await until(() => video.demand().wanted.peek());
+
+			// A keyframe with nothing behind it is spared, however long it stands.
+			const group = video.appendGroup(frame(0, 60_000));
+			await clock.advance(Duration.secs(2));
+			expect(share.cuts.peek()).toBe(0);
+			// Once across, what stands behind it is worth giving up.
+			group.writeFrame(frame(1, 60_000));
+			across = 60_100;
+			await clock.advance(Duration.secs(2));
+			expect(share.cuts.peek()).toBe(1);
+
+			// Its replacement is not, however far behind, until its own keyframe is across.
+			group.abort();
+			across = 0;
+			video.appendGroup(frame(1_000, 30_000)).writeFrame(frame(1_001, 60_000));
+			await clock.advance(Duration.secs(2));
+			expect(share.cuts.peek()).toBe(1);
+			across = 30_100;
+			await clock.advance(Duration.secs(1));
+			expect(share.cuts.peek()).toBe(2);
+		} finally {
+			connection.close();
+			watched.close();
+			publish.close();
+			seen.close();
+			delivered.mockRestore();
+		}
+	});
+}
 
 test("two publishers on one connection split the estimate by priority", async () => {
 	stubTransport({ estimatedSendRate: 2_000_000 });

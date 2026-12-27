@@ -12,6 +12,7 @@
  * @module
  */
 import { Derived, Effect, type Getter, Signal } from "@moq/signals";
+import type { Newest } from "./egress.ts";
 import { hooks } from "./internal.ts";
 import type { Demand } from "./track.ts";
 
@@ -235,6 +236,26 @@ function ceiling(max: number): number {
 	return max;
 }
 
+/** What a connection's tracks owe once its estimate was cut for bytes already queued. */
+interface Backlog {
+	/** The most bytes a group may owe and still fit the link; see `Budget.limit`. */
+	limit: number;
+	tracks: ReadonlyMap<Demand, Newest>;
+}
+
+/**
+ * Whether giving up a track's newest group for a fresh keyframe helps: it owes more than the link takes
+ * in time by itself, not another track's backlog, and the wait is not for a keyframe that another would only
+ * restart. So once one is given up, the next waits until the peer has a later keyframe whole, and a
+ * keyframe still crossing is spared until as much again waits behind it.
+ */
+function replaceable({ outstanding, headAcked, afterHead, progress }: Newest, limit: number): boolean {
+	const { acked, replaced } = progress;
+	if (outstanding <= limit) return false;
+	if (replaced !== undefined && (acked === undefined || acked <= replaced)) return false;
+	return headAcked || afterHead > limit;
+}
+
 /** The ceilings summed in order, the way {@link Viewers.target} sums them. */
 function total(entries: readonly { max: number }[]): number {
 	let sum = 0;
@@ -329,10 +350,17 @@ class Divider {
 		return { divider: this, id, rate, read, cuts };
 	}
 
-	/** Tell every claim read through this connection that what it queued no longer fits the link. */
-	cut(): void {
+	/** Tell each claim whose own track is behind to replace what it queued. */
+	cut({ limit, tracks }: Backlog): void {
 		const audience = this.#audience.peek();
-		for (const entry of this.entries.peek()) if (demanded(entry, audience)) entry.cuts.update((cuts) => cuts + 1);
+		for (const [track, newest] of tracks) {
+			if (!replaceable(newest, limit)) continue;
+			for (const entry of this.entries.peek()) {
+				if (entry.demand !== track || !demanded(entry, audience)) continue;
+				entry.cuts.update((cuts) => cuts + 1);
+				newest.progress.replaced = newest.group;
+			}
+		}
 	}
 
 	/**
@@ -486,7 +514,7 @@ export interface Handle {
 // Assigned by Allocator's static block, which runs before any instance exists.
 let reservedOf: (allocator: Allocator) => Getter<boolean>;
 let audienceOf: (allocator: Allocator) => Audience;
-let cutOf: (allocator: Allocator) => void;
+let cutOf: (allocator: Allocator, backlog: Backlog) => void;
 
 /** The dividers each handle this module made claims on, which {@link Allocator.lowest} follows. */
 const dividersOf = new WeakMap<Handle, readonly Divider[]>();
@@ -513,12 +541,13 @@ export function reserved(allocator: Allocator): Getter<boolean> {
 }
 
 /**
- * Count a cut of the estimate for bytes already queued ahead of the link in {@link Reservation.cuts}.
+ * After a cut of the estimate for bytes already queued, count one in {@link Reservation.cuts} of each track
+ * whose newest group is worth replacing.
  *
  * @internal
  */
-export function cut(allocator: Allocator): void {
-	cutOf(allocator);
+export function cut(allocator: Allocator, backlog: Backlog): void {
+	cutOf(allocator, backlog);
 }
 
 /**
@@ -552,7 +581,7 @@ export class Allocator implements Handle {
 	static {
 		reservedOf = (allocator) => allocator.#divider.reserved;
 		audienceOf = (allocator) => allocator.#divider.audience();
-		cutOf = (allocator) => allocator.#divider.cut();
+		cutOf = (allocator, backlog) => allocator.#divider.cut(backlog);
 	}
 
 	/**
@@ -859,8 +888,9 @@ export class Reservation implements Disposable {
 	readonly #id: number;
 	readonly #rate: Signal<number | undefined>;
 	/**
-	 * How many times the connection's estimate was cut because bytes already queued outlast the link,
-	 * while it read the track. A share lowered by a sibling or a longer round trip is no cut.
+	 * How many times the track's newest group was judged too far behind a connection reading it to be worth
+	 * finishing, so a sender should give it up and restart on a keyframe. A share lowered by a sibling, a longer
+	 * round trip, or another track's backlog is no cut.
 	 * @internal
 	 */
 	readonly cuts: Getter<number>;

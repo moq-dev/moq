@@ -1,5 +1,7 @@
 import { Duration, Instant } from "@moq/clock";
+import type { Delivery } from "../egress.ts";
 import type { Reading } from "./budget.ts";
+import { holding, STEP, Uplink, type Upload } from "./uplink.test-util.ts";
 
 /**
  * Chromium's readings as `cellular-step` dropped its uplink from 2 Mbps to 500 kbps, from a second before:
@@ -96,3 +98,46 @@ export const SWELL = 7;
 
 /** The first tick whose owed bytes stood for a whole window, once the link dropped. */
 export const CUT = 15;
+
+/** The link the trace drops to. */
+const LOW = 500_000;
+
+/**
+ * What the bottleneck held at the cut, by the same bench's own count, which no reset takes back. It was
+ * dropping packets by then, so this is also the most it holds.
+ */
+const STANDING = 33_000;
+
+/**
+ * The traced drop as the streams of a page live through it: they owe the trace's bytes until one is reset,
+ * which the trace never did. From there on, a modelled 500 kbps link carries what replaces them, behind what
+ * already stands on the path.
+ */
+export class Drop {
+	readonly uplink = new Uplink({
+		trip: Duration.millis(84),
+		estimate: 2_110_000,
+		buffer: holding(STANDING, LOW),
+		rtt: readings[CUT].rtt,
+	});
+	#tick = 0;
+	#modelled = false;
+
+	/** Take the next reading, `owing` naming the streams that share the traced bytes, by how much. */
+	async next(owing: readonly { stream: Upload; share: number }[]): Promise<Reading & { egress: Delivery }> {
+		const { at, estimate, rtt, egress: traced, acknowledged } = readings[this.#tick++];
+		if (!this.#modelled && owing.some(({ stream }) => stream.over === "reset")) {
+			this.#modelled = true;
+			this.uplink.strand(STANDING);
+		}
+		if (this.#modelled) {
+			for (let steps = Math.round(0.1 / STEP.asSecs()); steps > 0; steps--) this.uplink.step(LOW);
+			return this.uplink.reading(at);
+		}
+		for (const { stream, share } of owing) {
+			stream.acknowledged += acknowledged * share;
+			stream.written = stream.acknowledged + traced.outstanding * share;
+		}
+		return { ...(await this.uplink.reading(at)), estimate, rtt };
+	}
+}

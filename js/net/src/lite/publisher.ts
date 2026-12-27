@@ -14,6 +14,7 @@ import { Counts } from "../cover.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
 import { Runs } from "../drops.ts";
+import type { Carried } from "../egress.ts";
 import {
 	beyondGroup,
 	error,
@@ -303,6 +304,8 @@ interface RunGroup {
 
 	/** The subscription's ranking, which this stream joins for as long as it runs. */
 	priority: Pick<Priority, "reserve" | "add" | "remove">;
+	/** The track the group is of, unless only its frames' headers are sent, which carry no media to fall behind. */
+	carried?: Carried;
 	/** Lite-07: the group's own ranking within {@link priority}, by the ranges still wanting it. */
 	ranking?: Ranking;
 
@@ -3282,6 +3285,7 @@ export class Publisher {
 					meta,
 					priority,
 					ranking: rankingOf(group),
+					carried: meta ? undefined : { track: hooks.subscriberDemand(track), group: group.start },
 					unsubscribed,
 					start: range.start,
 					end: range.end,
@@ -3768,6 +3772,7 @@ export class Publisher {
 					sendOrder: place.rank,
 					cancel: race([unsubscribed, abandoned]),
 					group: true,
+					carried: options.carried,
 				});
 			} finally {
 				opened.resolve();
@@ -3940,6 +3945,7 @@ export class Publisher {
 					await stream.frame(header, payload);
 					if (chunks) await sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed);
 				});
+				if (read.index === 0) stream.markHead();
 			}
 
 			// Lite-07 ends a finished group with GROUP_END, after one frame at least on a stream from

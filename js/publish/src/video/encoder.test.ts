@@ -10,7 +10,9 @@ import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { cut } from "../../../net/src/bandwidth.ts";
 import { Budget } from "../../../net/src/connection/budget.ts";
-import { CUT, readings, SWELL } from "../../../net/src/connection/drop.test-util.ts";
+import { CUT, Drop, readings, SWELL } from "../../../net/src/connection/drop.test-util.ts";
+import type { Upload } from "../../../net/src/connection/uplink.test-util.ts";
+import type { Newest } from "../../../net/src/egress.ts";
 import { Broadcast } from "../broadcast.ts";
 import { serveCatalog } from "../catalog.ts";
 import { Slot } from "../publication.ts";
@@ -1739,6 +1741,8 @@ class Frame {
 class RecordingVideoEncoder {
 	// The timestamps (ms) of the test frames the encoder was asked to make keyframes.
 	static keys: number[] = [];
+	// The bytes of each keyframe and of each other frame.
+	static sizes = { key: 100, delta: 60 };
 
 	state: CodecState = "unconfigured";
 	#output: VideoEncoderInit["output"];
@@ -1762,7 +1766,8 @@ class RecordingVideoEncoder {
 		if (!(frame instanceof Frame)) return;
 		const key = !!options?.keyFrame;
 		if (key) RecordingVideoEncoder.keys.push(frame.timestamp / 1000);
-		const chunk = { type: key ? "key" : "delta", timestamp: frame.timestamp, byteLength: key ? 100 : 60 };
+		const type = key ? "key" : "delta";
+		const chunk = { type, timestamp: frame.timestamp, byteLength: RecordingVideoEncoder.sizes[type] };
 		queueMicrotask(() => this.#output({ ...chunk, copyTo: () => {} } as never, {} as never));
 	}
 
@@ -1780,6 +1785,7 @@ class RecordingVideoEncoder {
 // Install the recording encoder and a capture whose frames `send` feeds, one per call.
 async function installRecording() {
 	RecordingVideoEncoder.keys = [];
+	RecordingVideoEncoder.sizes = { key: 100, delta: 60 };
 	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoEncoder");
 	Object.defineProperty(globalThis, "VideoEncoder", {
 		configurable: true,
@@ -1839,14 +1845,54 @@ function watched(name: string) {
 	return { track, subscriber, broadcast };
 }
 
+/** Give up the group `encoder`'s track is on, as its connection does once that falls behind. */
+function giveUp(bandwidth: Moq.Bandwidth.Allocator, track: Moq.Track.Producer) {
+	const newest: Newest = { group: 0n, outstanding: 2, headAcked: true, afterHead: 0, progress: {} };
+	cut(bandwidth, { limit: 1, tracks: new Map([[track.demand(), newest]]) });
+}
+
+/** One group as a session sends it. */
+interface Sent {
+	start: bigint;
+	stream: Upload;
+}
+
+/** Send each group of a watched track over `drop`'s uplink, resetting its stream with it, as a session does. */
+function send({ track, subscriber }: ReturnType<typeof watched>, drop: Drop): Sent[] {
+	const groups: Sent[] = [];
+	const serve = async (group: Moq.Group.Consumer, stream: Upload) => {
+		try {
+			for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) {
+				stream.write(frame.payload.byteLength);
+				stream.head ??= stream.written;
+			}
+			stream.finish();
+		} catch {
+			stream.reset();
+		}
+	};
+	void (async () => {
+		for (let group = await subscriber.recvGroup(); group; group = await subscriber.recvGroup()) {
+			const { start } = group;
+			const stream = drop.uplink.open(Number(start), { track: track.demand(), group: start });
+			groups.push({ start, stream });
+			void serve(group, stream);
+		}
+		// The test ends the track without finishing it.
+	})().catch(() => {});
+	return groups;
+}
+
 // `opus` is what audio, served first, takes of the budget: a floor that leaves video a share of the cut
 // rate, or enough to leave it nothing until the link recovers.
 for (const [grant, opus] of [
 	["a", 64_000],
 	["no", 300_000],
 ] as const) {
-	test(`a traced uplink drop resets the queued group once and restarts with ${grant} grant`, async () => {
+	test(`a traced uplink drop resets each queued group once and restarts with ${grant} grant`, async () => {
 		using recording = await installRecording();
+		// A keyframe takes the new link 0.2 s, behind what already stands on it.
+		RecordingVideoEncoder.sizes = { key: 12_000, delta: 600 };
 		const reset = spyOn(Container.Legacy.Producer.prototype, "reset");
 		const estimate = new Signal<number | undefined>(undefined);
 		const bandwidth = new Moq.Bandwidth.Allocator(estimate);
@@ -1859,15 +1905,16 @@ for (const [grant, opus] of [
 		const sd = watched("sd");
 		const capture = recording.capture as never;
 		const encoders = [new Encoder("hd", { broadcast: hd.broadcast, capture, bandwidth })];
+		const drop = new Drop();
+		const sent = [send(hd, drop), send(sd, drop)];
 		const budget = new Budget();
 		const rates: number[] = [];
 		const grants: (number | undefined)[] = [];
-		const restart = (grant === "no" ? CUT + 1 : CUT) * 100;
-		// Bytes owed by groups since reset, which the page no longer holds.
-		let gone = 0;
+		/** The later cuts of the budget made with a replacement keyframe still crossing. */
+		let spared = 0;
 		try {
 			await settle();
-			for (const [tick, { at, estimate: measured, rtt, egress }] of readings.entries()) {
+			for (let tick = 0; tick < readings.length; tick++) {
 				if (tick === CUT - 3) {
 					// A second rendition halves the first's share, which drops nothing it queued.
 					const before = granted() ?? 0;
@@ -1875,11 +1922,18 @@ for (const [grant, opus] of [
 					await settle();
 					expect(granted()).toBeLessThan(before);
 				}
-				const outstanding = Math.max(0, egress.outstanding - gone);
-				const cuts = budget.cuts;
-				const rate = budget.next({ at, estimate: measured, rtt, egress: { ...egress, outstanding } });
+				const queued = sent.flatMap(([first]) => (first ? [first.stream] : []));
+				const reading = await drop.next(queued.map((stream) => ({ stream, share: 1 / queued.length })));
+				const rate = budget.next(reading);
 				estimate.set(rate);
-				if (budget.cuts > cuts) cut(bandwidth);
+				if (budget.limit !== undefined) {
+					cut(bandwidth, { limit: budget.limit, tracks: reading.egress.tracks });
+					const crossing = sent.some((groups) => {
+						const { head = 0, acknowledged, over } = groups.at(-1)?.stream ?? { acknowledged: 0 };
+						return groups.length > 1 && !over && acknowledged < head;
+					});
+					if (tick > CUT && crossing) spared++;
+				}
 				rates.push(rate);
 				// The new shares land before the next captured frame, a task later.
 				await clock.advance(PROBE);
@@ -1887,19 +1941,28 @@ for (const [grant, opus] of [
 				grants.push(granted());
 				// Each rendition abandons its own group, on the one tick whose backlog stood.
 				expect(reset).toHaveBeenCalledTimes(tick < CUT ? 0 : 2);
-				if (tick === CUT) gone = egress.outstanding;
-				// The group queued since the start is lost, so a reader gets the restart first.
-				if (tick === CUT + 2) expect((await hd.subscriber.recvGroup())?.start).toBe(BigInt(restart * 1000));
 			}
+			// The round trip alone lowered the budget first, which says nothing of what is queued here.
 			expect(rates[SWELL]).toBeLessThan(rates[SWELL - 1]);
-			// Clear of the 64 kbps the standing backlog would pin it at.
-			expect(rates[CUT + 1]).toBeCloseTo(387_000, -4);
 			if (grant === "no") {
 				expect(grants[CUT]).toBe(0);
 				expect(recording.keys).not.toContain(CUT * 100);
-			} else expect(grants[CUT]).toBeGreaterThan(0);
-			// Both renditions restart on a keyframe as soon as they have a grant.
+				// Nothing took the replacement's place on the path meanwhile, so the budget is back at once.
+				expect(rates[CUT + 1]).toBeCloseTo(387_000, -4);
+			} else {
+				expect(grants[CUT]).toBeGreaterThan(0);
+				// The replacements outlasted a cut of the budget each, and it recovered behind them.
+				expect(spared).toBeGreaterThan(0);
+				expect(rates.at(-1)).toBeGreaterThan(200_000);
+			}
+			// Both renditions restart on a keyframe as soon as they have a grant, which the peer gets.
+			const restart = (grant === "no" ? CUT + 1 : CUT) * 100;
 			expect(recording.keys.filter((key) => key === restart)).toHaveLength(2);
+			for (const [first, second] of sent) {
+				expect(first.stream.over).toBe("reset");
+				expect(second.start).toBe(BigInt(restart * 1000));
+				expect(second.stream.over).toBe("finished");
+			}
 		} finally {
 			for (const encoder of encoders) encoder.close();
 			share.close();
@@ -1963,11 +2026,11 @@ test("outputs from before a reset are neither published nor charged, across a dr
 		// The codec drops 100 without a word, and still holds 200 when its group is abandoned.
 		await recording.send(100);
 		await recording.send(200);
-		cut(bandwidth);
+		giveUp(bandwidth, track);
 		await settle();
 		await recording.send(300);
 		// Then the replacement goes too, before either came out.
-		cut(bandwidth);
+		giveUp(bandwidth, track);
 		await settle();
 		await recording.send(400);
 		expect(codec.taken.map(({ type }) => type)).toEqual(["key", "delta", "delta", "key", "key"]);

@@ -1469,6 +1469,11 @@ interface Hooks {
 	 * forwarding it. Readers await `finished()` instead. Assigned by `track.ts`.
 	 */
 	subscriberEnd: (subscriber: Subscriber) => Position | undefined;
+	/**
+	 * The demand of the producer feeding this subscriber now, through its serving copy when its route may move;
+	 * undefined while nothing here feeds it. Assigned by `track.ts`.
+	 */
+	subscriberDemand: (subscriber: Subscriber) => Demand | undefined;
 	/** What this subscriber resolves its ranges against, for a test. Assigned by `track.ts`. */
 	subscriberHoldings: (subscriber: Subscriber) => Holdings;
 	/**
