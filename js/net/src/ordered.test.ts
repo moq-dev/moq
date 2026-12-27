@@ -1238,8 +1238,8 @@ test("a stale group waits behind a looked-up time start", async () => {
 	const group = fill?.accept(10n);
 	group?.writeFrame(textFrame("x", Timestamp.fromMillis(10)));
 	group?.finish();
-	// The keys below it, which only the live join reaches, are stale under its budget, as in Rust.
-	expect(items(ordered).slice(0, 2)).toEqual(["gap 0..10 (old)", "group 10"]);
+	// The live join starts at its cutoff, so it reaches no key below it.
+	expect(items(ordered)[0]).toBe("group 10");
 	requests.close();
 });
 

@@ -534,6 +534,31 @@ async fn a_budgeted_live_join_starts_at_the_newest_group() {
 	}
 }
 
+/// A cold archive live join starts at the time cutoff, without reading older object tables.
+#[tokio::test(start_paused = true)]
+async fn a_cold_budgeted_live_join_starts_at_the_time_cutoff() {
+	let archive = archive((0..=20).map(|sequence| vec![heavy(sequence, &[60])])).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	let track = broadcast.consume().track("video").unwrap();
+	let live = track::Range::from(track::Start::Live {
+		min: None,
+		max: Some(Duration::from_secs(2)),
+	})
+	.with_order(Order::Ascending);
+	let subscription = Subscription::default().with_ranges([live]);
+	let mut reader = track.subscribe(subscription).await.unwrap().ordered();
+	assert_eq!(sequence(&mut reader).await, Some(18_000));
+	// Each object fits its first read, so any read of an older one counts, not only its payload.
+	let reads = archive.store.inner().downloads();
+	let window = ["18000", "19000", "20000"];
+	assert!(
+		(reads.iter())
+			.filter(|(path, _)| !path.ends_with(layout::TRACK_INFO) && !path.ends_with(layout::TRACK_END))
+			.all(|(path, _)| window.iter().any(|start| path.contains(start))),
+		"{reads:?}"
+	);
+}
+
 /// A reader that took the newest group finishes it though a newer one, found before it was
 /// downloaded, put it past the retention window.
 #[tokio::test(start_paused = true)]

@@ -568,6 +568,29 @@ pub(super) enum Look {
 	Done,
 }
 
+/// Place the live joins looking up `time` by the groups held once those tell where they start,
+/// whoever wrote them, or once the cutoff itself is stale, as the group they wait for then is too.
+/// Parks `waiter` on both, and returns whether the groups in range moved.
+fn give_up_joins(
+	window: &mut Window,
+	state: &kio::Consumer<TrackState>,
+	servable: &Servable,
+	time: u64,
+	waiter: &kio::Waiter,
+) -> bool {
+	let Some(budget) = window.joining(time) else {
+		return false;
+	};
+	let settled = state.poll(waiter, |state| {
+		let budget = state.max_age_bound().map_or(budget, |bound| bound.min(budget));
+		match window.joined(time, &**state) || state.poll_drifted(time, servable, budget, None, waiter) {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
+	});
+	matches!(settled, Poll::Ready(Ok(()))) && window.found(time, Found::GaveUp, &*state.read())
+}
+
 /// A reader of the group whose span places a looked-up time. It takes each frame as it lands,
 /// reading none, so a writer pacing on its readers (see [`group::Producer::poll_ready`]) goes
 /// on, and holds the group's End once the cache lets it go.
@@ -584,12 +607,13 @@ impl Probe {
 		Self { key, handle, reader }
 	}
 
-	/// Ready with where a range from `time` starts once the group places it, or with the abort
-	/// that left where it ends unknown.
-	pub(super) fn poll(&mut self, waiter: &kio::Waiter, time: u64) -> Poll<Result<u64>> {
+	/// Ready with where `time` falls once the group places it, or with the abort that left where
+	/// it ends unknown.
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter, time: u64) -> Poll<Result<Found>> {
 		while let Poll::Ready(Ok(Some(_))) = self.reader.poll_next_frame(waiter) {}
 		ready!(self.handle.poll_past(waiter, time))?;
-		Poll::Ready(Ok(reached(self.key, time, self.handle.end())))
+		let start = reached(self.key, time, self.handle.end());
+		Poll::Ready(Ok(Found::from_start(self.key, start)))
 	}
 }
 
@@ -1127,7 +1151,13 @@ impl Cursor {
 				true => state.latest_live(),
 				false => preferences.edge.or_else(|| state.answered_edge()),
 			};
-			let window = Window::keyed_placed(preferences.ranges(), |key| preferences.placed(key), latest, &*state);
+			let window = Window::keyed_placed(
+				preferences.ranges(),
+				|key| preferences.placed(key),
+				preferences.session,
+				latest,
+				&*state,
+			);
 			let filter = Filter {
 				window,
 				fetch: preferences.fetches(),
@@ -1561,6 +1591,7 @@ impl Cursor {
 						(self.filter.window).replace(Window::keyed_placed(
 							ranges,
 							placed,
+							session,
 							state.latest_live(),
 							holdings,
 						));
@@ -2978,7 +3009,8 @@ impl Cursor {
 
 	/// Ask a fill for the group containing each time start the window can't resolve from the
 	/// cache, once, and take in the answers, parking `waiter` on the fills still out. A
-	/// refused one fails the reads until the ranges change.
+	/// refused one fails the reads until the ranges change, but for a live join, which starts by
+	/// the groups held instead, as it does once its budget gives up on the answer.
 	///
 	/// Indexed by time, so a pass costs O(L log L) in the lookups out rather than O(L²).
 	pub(super) fn look_up(&mut self, waiter: &kio::Waiter) {
@@ -3033,6 +3065,7 @@ impl Cursor {
 			});
 		}
 		let mut again = false;
+		let servable = self.servable();
 		for lookup in &mut self.filter.lookups {
 			// The window stops looking once replaced, or looks again from lower down. An answer
 			// taken in below stops only the spans looking up that time.
@@ -3044,8 +3077,14 @@ impl Cursor {
 			let found = match &mut lookup.stage {
 				Look::Done | Look::Asked { join: None, .. } => Ok(Found::Unanswered),
 				Look::Placing(probe) => match probe.poll(waiter, time) {
-					Poll::Ready(start) => start.map(Found::Group),
-					Poll::Pending => continue,
+					Poll::Ready(found) => found,
+					Poll::Pending => {
+						*moved |= give_up_joins(&mut self.filter.window, &self.state, &servable, time, waiter);
+						if !self.filter.window.looking_up(time) {
+							lookup.stage = Look::Done;
+						}
+						continue;
+					}
 				},
 				Look::Asked {
 					join: Some(join),
@@ -3066,6 +3105,12 @@ impl Cursor {
 						Poll::Pending => None,
 					};
 					let Some((answer, held)) = outcome else {
+						*moved |= give_up_joins(&mut self.filter.window, &self.state, &servable, time, waiter);
+						// A time start may still wait on it.
+						if !self.filter.window.looking_up(time) {
+							lookup.stage = Look::Done;
+							continue;
+						}
 						// Only a live group can supersede a pending lookup. A fill's group needs
 						// its own probe, even when already in the cache.
 						if lookup.floor != 0 {
@@ -3082,7 +3127,7 @@ impl Cursor {
 								return Poll::Pending;
 							};
 							let start = slot.reached(key, time);
-							if !slot.group.is_filled() && self.filter.window.found_live(time, start, &**state) {
+							if !slot.group.is_filled() && self.filter.window.found_live(time, key, start, &**state) {
 								Poll::Ready(())
 							} else {
 								Poll::Pending
@@ -3108,8 +3153,13 @@ impl Cursor {
 							let polled = probe.poll(waiter, time);
 							lookup.stage = Look::Placing(probe);
 							match polled {
-								Poll::Ready(start) => start.map(Found::Group),
-								Poll::Pending => continue,
+								Poll::Ready(found) => found,
+								// The next pass waits on it, giving up its live joins in time.
+								Poll::Pending => {
+									*moved |= self.filter.window.hold_back(time, key);
+									again = true;
+									continue;
+								}
 							}
 						}
 						(None, fill::TimeStart::Group(group)) => Ok(Found::Group(group)),
@@ -3125,10 +3175,15 @@ impl Cursor {
 			lookup.stage = Look::Done;
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so
 			// the reads fail rather than guess from the cache. The ranges resolve afresh once they
-			// change, asking again.
+			// change, asking again. A live join named no time to serve exactly, so it reads on.
 			let found = match found {
 				Ok(found) => found,
 				Err(err) => {
+					let state = self.state.read();
+					*moved |= self.filter.window.found(lookup.time, Found::GaveUp, &*state);
+					if !self.filter.window.looking_up(lookup.time) {
+						continue;
+					}
 					(self.filter.refused, self.filter.stale) = (Some(err), true);
 					*moved = true;
 					return false;
