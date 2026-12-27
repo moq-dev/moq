@@ -40,5 +40,4 @@ Public API: additive/backwards-compatible (`Audio.Decoder.out.context` returns t
 
 - [#14139](https://github.com/moq-dev/moq/issues/14139) - reference-tap hook for independent-context AEC and browser master soft-knee limiter
 - [Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet](/quest/0.24/browser-wasm-aec.md) - consumes the post-limiter reference tap over SAB ring / `MessageChannel`
-- [Lookahead limiter on native playback mixer](/quest/0.22.x/playback-mixer-limiter.md) - native playback mixer counterpart
 - [moq-dev/hang.live#253](https://github.com/moq-dev/hang.live/issues/253) - per-peer >100% gain boost in hang.live
