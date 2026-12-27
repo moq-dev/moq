@@ -505,6 +505,45 @@ fn the_output_latency_holds_its_peak_for_the_window() {
 	assert_eq!(peak.observe(None, at(60)), Some(ms(40)));
 }
 
+/// Playout writes its opening cushion and fills holes with zeros. Neither is
+/// the background of the utterance that follows.
+#[tokio::test(start_paused = true)]
+async fn a_mix_measures_media_across_playout_padding() {
+	for stretch in [DEFAULT_STRETCH, Duration::ZERO] {
+		let (broadcast, mut producer) = published();
+		let consumer = consume(&broadcast, fixed(MIN_LATENCY)).await;
+		let (bus, mut driver) = crate::bus::Bus::new(crate::bus::Config::default()).unwrap();
+		let strip = crate::bus::Strip::default();
+		let program = bus.mix();
+		program.route(&strip);
+		let mut reader = program.reader();
+		let output = Mix::new(bus, strip, Instant::now());
+		let config = Config {
+			stretch,
+			..Default::default()
+		};
+		let task = play(Playout::new(consumer, sync::Producer::new(MIN_LATENCY), output, config).unwrap());
+
+		let quiet = 0.0002 * 2.0f32.sqrt();
+		producer.write(packet(0, quiet)).unwrap();
+		producer.write(packet(2, quiet)).unwrap();
+		producer.discontinuity().unwrap();
+		let mut heard = Vec::new();
+		for _ in 0..20 {
+			kio::clock::sleep(Duration::from_millis(10)).await;
+			driver.advance(480);
+			heard.extend_from_slice(&reader.read().await.unwrap().data);
+		}
+		assert!(heard[..4800].iter().all(|&s| s == 0.0));
+		assert!(heard.iter().any(|sample| sample.abs() > 0.0001));
+		let noise = &heard[11 * 960..];
+		let rms = (noise.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / noise.len() as f64).sqrt();
+		assert!((rms - 0.0002).abs() < 0.00001, "{stretch:?}: {rms}");
+		let _finished = producer.finish().unwrap();
+		task.await.unwrap();
+	}
+}
+
 /// Where on a bus each packet of a live track starts sounding, played through a [`Mix`]
 /// whose channel trails its positions by at most `stretch`: the bus position of each
 /// change in what one mix heard, while the bus advances a block every 10 ms of the clock.

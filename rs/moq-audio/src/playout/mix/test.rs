@@ -88,6 +88,89 @@ fn running_dry_is_counted_once_a_spell() {
 	}
 }
 
+/// Declared silence carries the quiet background through the wait for the next utterance.
+#[kio::test]
+async fn declared_silence_is_comfort_noise() {
+	for stretch in [crate::playout::DEFAULT_STRETCH, Duration::ZERO] {
+		let (bus, mut driver) = bus::Bus::new(bus::Config::default()).unwrap();
+		let strip = bus::Strip::default();
+		let program = bus.mix();
+		program.route(&strip);
+		let mut reader = program.reader();
+		let start = Instant::now();
+		let mut stream = Stream::new(RATE, crate::Layout::Stereo);
+		stream.stretch = stretch;
+		let mut channel = Mix::new(bus, strip, start).sink(stream).unwrap();
+		let quiet = 0.0002f32;
+		let pcm = |level: f32| level.to_ne_bytes().repeat(10 * FRAMES * 2);
+		assert_eq!(channel.write(&pcm(quiet)).unwrap(), 10 * FRAMES);
+		channel.due(start.saturating_add(BLOCK * 10)).unwrap();
+		channel.silence();
+
+		for tick in 0..116 {
+			if tick == 110 {
+				channel.resume();
+				channel.write(&pcm(0.5)).unwrap();
+				// Five more blocks of noise before the first resumed sample.
+				channel.due(Instant::now().saturating_add(BLOCK * 15)).unwrap();
+			}
+			kio::clock::sleep(BLOCK).await;
+			driver.advance(FRAMES);
+			let block = reader.read().await.unwrap();
+			match tick {
+				0..10 => assert!(block.data.iter().all(|&sample| sample == quiet)),
+				10..115 => {
+					let samples = &block.data;
+					let rms =
+						(samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / samples.len() as f64).sqrt();
+					assert!(
+						(rms - f64::from(quiet)).abs() < 0.00001,
+						"{stretch:?} block {tick}: {rms}"
+					);
+					assert!(samples.iter().any(|&sample| sample < 0.0));
+				}
+				_ => assert!(block.data.iter().all(|&sample| sample == 0.5)),
+			}
+			assert_eq!(channel.underruns(), 0);
+		}
+	}
+}
+
+/// A resume can be queued before the previous utterance drains. A clock
+/// jump into the pause still leaves the new utterance at its own position.
+#[kio::test]
+async fn a_queued_resume_keeps_the_pause_after_the_tail() {
+	for stretch in [crate::playout::DEFAULT_STRETCH, Duration::ZERO] {
+		let (bus, mut driver) = bus::Bus::new(bus::Config::default()).unwrap();
+		let strip = bus::Strip::default();
+		let tap = bus.tap(&strip);
+		let mut reader = tap.reader();
+		let start = Instant::now();
+		let mut stream = Stream::new(RATE, crate::Layout::Stereo);
+		stream.stretch = stretch;
+		let mut channel = Mix::new(bus, strip, start).sink(stream).unwrap();
+		let pcm = |level: f32| level.to_ne_bytes().repeat(4 * FRAMES * 2);
+		channel.write(&pcm(0.0002)).unwrap();
+		channel.due(start.saturating_add(BLOCK * 4)).unwrap();
+		channel.silence();
+		channel.resume();
+		channel.write(&pcm(0.5)).unwrap();
+		channel.due(start.saturating_add(BLOCK * 12)).unwrap();
+		channel.silence();
+
+		driver.advance(4 * FRAMES);
+		assert!(reader.read().await.unwrap().data.iter().all(|&s| s == 0.0002));
+		driver.skip(FRAMES as u64);
+		driver.advance(4 * FRAMES);
+		let block = reader.read().await.unwrap();
+		let (noise, resumed) = block.data.split_at(3 * FRAMES * 2);
+		assert!(noise.iter().any(|&s| s < 0.0));
+		assert!(noise.iter().all(|s| s.abs() <= 0.0002 * 3f32.sqrt()));
+		assert!(resumed.iter().all(|&s| s == 0.5));
+		assert_eq!(channel.underruns(), 0);
+	}
+}
+
 /// An exact channel's late writes lose what the bus already mixed, consecutive ones in one spell.
 #[test]
 fn late_writes_are_trimmed_a_spell_at_a_time() {
