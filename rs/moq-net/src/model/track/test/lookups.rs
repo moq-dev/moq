@@ -19,11 +19,7 @@ fn framed_at(producer: &Producer, key: u64) -> group::Producer {
 fn a_time_start_before_the_cache_asks_nothing_below_it() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let since = Range {
-		start: crate::track::Start::Time(5),
-		end: None,
-		..Default::default()
-	};
+	let since = Range::from(crate::track::Start::Time(5));
 	let mut subscriber = producer.subscribe(
 		replay()
 			.with_ranges([Range::groups(0..2), since])
@@ -37,9 +33,7 @@ fn a_time_start_before_the_cache_asks_nothing_below_it() {
 		Vec::<u64>::new(),
 		"the time start waits on its fill"
 	);
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!((start.start(), start.floor(), start.end()), (Position::group(5), 0, 6));
 	assert_eq!(start.wanted(), Some(5), "a handler knowing only keys serves the time's");
 	start.drop_groups(5..6);
@@ -65,11 +59,8 @@ fn a_time_start_before_the_cache_asks_nothing_below_it() {
 fn a_looked_up_time_range_reads_the_history() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(5),
-		end: Some(7),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(5)).with_end(7)]));
 	producer.start_at(10).unwrap();
 	write_group(&producer, 10);
 	let waiter = kio::Waiter::noop();
@@ -78,9 +69,7 @@ fn a_looked_up_time_range_reads_the_history() {
 		Vec::<u64>::new(),
 		"nothing reads until it is found"
 	);
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.start().group, 5);
 	let found = start.accept(5, None);
 	drop(start);
@@ -121,9 +110,7 @@ fn a_live_join_starts_at_the_group_containing_its_cutoff() {
 		// The groups after the cutoff are in range whichever group it falls in.
 		assert_eq!(read, if ordered { vec![] } else { vec![90_000, 100_000] });
 
-		let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-			panic!("ordered: {ordered}: the cutoff is looked up");
-		};
+		let lookup = requests.expect_fill(format_args!("ordered: {ordered}: the cutoff is looked up"));
 		assert_eq!(
 			(lookup.start().group, lookup.floor()),
 			(70_000, 0),
@@ -132,9 +119,7 @@ fn a_live_join_starts_at_the_group_containing_its_cutoff() {
 		// Still open, so its key alone says it contains the cutoff.
 		let mut found = lookup.accept(65_000, None).unwrap().unwrap();
 		for at in [65_000, 71_000] {
-			found
-				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]))
-				.unwrap();
+			found.put_at(at, "x");
 		}
 		drop(lookup);
 		for _ in 0..3 {
@@ -259,9 +244,7 @@ fn a_live_join_reads_an_answer_once_it_reaches_the_cutoff() {
 		write_group(&producer, 100_000);
 		let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
 		let mut read = read_all(&mut reader, ordered);
-		let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-			panic!("the cutoff is looked up");
-		};
+		let lookup = requests.expect_fill("the cutoff is looked up");
 		let frame = |at| Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]);
 		let mut group = lookup.accept(1000, None).unwrap().unwrap();
 		group.write_frame(frame(1000)).unwrap();
@@ -287,13 +270,9 @@ fn a_stalled_answer_holds_a_live_join_within_its_budget() {
 	write_group(&producer, 100_000);
 	let mut reader = producer.subscribe(within(max, None));
 	assert!(read_all(&mut reader, true).is_empty());
-	let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the cutoff is looked up");
-	};
+	let lookup = requests.expect_fill("the cutoff is looked up");
 	let mut stalled = lookup.accept(1000, None).unwrap().unwrap();
-	stalled
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	stalled.put_at(1000, "x");
 	drop(lookup);
 	assert!(read_all(&mut reader, true).is_empty());
 	elapse(&producer, max);
@@ -308,8 +287,7 @@ fn a_live_joins_cutoff_lies_behind_the_newest_frame() {
 	let requests = producer.requests();
 	let mut open = producer.create_empty(group::Info { start: 20_000 }).unwrap();
 	for at in [20_000, 28_000] {
-		open.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]))
-			.unwrap();
+		open.put_at(at, "x");
 	}
 	let max = Duration::from_secs(2);
 	let mut reader = producer.subscribe(within(max, None));
@@ -526,9 +504,7 @@ fn a_late_handler_places_a_time_range_over_a_group_below_the_watermark() {
 		// Back below the watermark at 80, spanning 60 through 68.
 		let mut group = producer.create_empty(group::Info { start: 60 }).unwrap();
 		for millis in [60, 68] {
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
-				.unwrap();
+			group.put_at(millis, "x");
 		}
 		assert_eq!(
 			group.handle().timestamp(),
@@ -545,9 +521,7 @@ fn a_late_handler_places_a_time_range_over_a_group_below_the_watermark() {
 				Vec::<u64>::new(),
 				"late {late}: waits on its lookup"
 			);
-			let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-				panic!("late {late}: the time start asks for its group");
-			};
+			let start = dynamic.expect_fill(format_args!("late {late}: the time start asks for its group"));
 			assert_eq!((start.start().group, start.floor()), (time, 61), "late {late}");
 			(reader, start)
 		};
@@ -558,9 +532,7 @@ fn a_late_handler_places_a_time_range_over_a_group_below_the_watermark() {
 		drop(start);
 		assert_eq!(drain_groups(&mut inside), [60], "late {late}");
 		// Then the keys past it through the time, an ordinary miss the index holds none of.
-		let Poll::Ready(Ok(Some(rest))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("late {late}: the keys past the held group are missed");
-		};
+		let rest = dynamic.expect_fill(format_args!("late {late}: the keys past the held group are missed"));
 		assert_eq!((rest.start().group, rest.end(), rest.is_time_start()), (61, 66, false));
 		rest.drop_groups(61..66);
 		drop(rest);
@@ -593,9 +565,7 @@ fn a_pending_lookup_keeps_its_group_from_an_overlapping_live_join() {
 		.ordered();
 	let noop = kio::Waiter::noop();
 	assert!(ordered.poll_next_group(&noop).is_pending(), "waits on the lookup");
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.start().group, 5);
 	write_filled(start.accept(5, None), 5);
 	drop(start);
@@ -614,9 +584,7 @@ fn unordered_history_beside_a_live_join() {
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([edge, history]));
 	let noop = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut reader), [11, 10]);
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.start().group, 5);
 	write_filled(start.accept(5, None), 5);
 	drop(start);
@@ -641,9 +609,7 @@ fn unordered_history_uses_the_answered_budget() {
 	let mut reader = producer.subscribe(subscription);
 	let noop = kio::Waiter::noop();
 	reader.poll_place_anchors(&noop);
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.start().group, 5);
 	write_filled(start.accept(5, None), 5);
 	drop(start);
@@ -686,14 +652,11 @@ fn a_time_start_on_an_empty_track_asks_its_handler() {
 fn a_live_group_places_an_empty_tracks_time_start_first() {
 	// Finished below the time, open with a frame below it, and open starting at it.
 	for (key, finished) in [(4, true), (4, false), (5, false)] {
-		let waiter = kio::Waiter::noop();
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(5)).with_end(5)]));
 		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-		let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("the time start asks for its group");
-		};
+		let start = dynamic.expect_fill("the time start asks for its group");
 		let _open = match finished {
 			true => {
 				write_group(&producer, key);
@@ -701,9 +664,7 @@ fn a_live_group_places_an_empty_tracks_time_start_first() {
 			}
 			false => {
 				let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-				group
-					.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-					.unwrap();
+				group.put_at(key, "x");
 				Some(group)
 			}
 		};
@@ -735,9 +696,7 @@ fn a_live_group_wakes_a_time_start_before_the_read_parks() {
 	};
 	let (woken, waiter) = Flag::waiter();
 	cursor.look_up(&waiter);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	woken.take();
 	write_group(&producer, 4);
 	assert!(woken.take());
@@ -755,14 +714,9 @@ fn an_open_group_answering_an_empty_tracks_time_start_waits_for_its_end() {
 	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]));
 	let start = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "its end is unknown");
 	assert_eq!(start(&mut subscriber), None);
 	group.finish_at(1400).unwrap();
@@ -783,13 +737,9 @@ fn a_time_start_keeps_its_answer_when_the_producer_closes_before_the_next_poll()
 	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]));
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	group.finish_at(1400).unwrap();
 	drop(fill);
 	drop(producer.finish().unwrap());
@@ -807,20 +757,14 @@ fn a_time_start_is_answered_by_the_group_below_it() {
 	let dynamic = producer.requests();
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(7),
-				end: Some(8),
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(7)).with_end(8)])
 			.ordered(Order::Ascending),
 	);
 	producer.start_at(10).unwrap();
 	write_group(&producer, 10);
 	let waiter = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!((start.start().group, start.floor()), (7, 0));
 	write_filled(start.accept(4, None), 4);
 	assert!(start.accept(7, None).unwrap().is_none(), "the start is answered");
@@ -850,15 +794,10 @@ fn a_time_start_is_answered_by_the_group_below_it() {
 	for key in 5..9 {
 		evict(&producer, key);
 	}
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(7),
-		end: Some(7),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(7)).with_end(7)]));
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!((start.start().group, start.floor()), (7, 5));
 	assert!(matches!(start.accept(4, None), Err(Error::InvalidRange)));
 	write_filled(start.accept(6, None), 6);
@@ -876,24 +815,17 @@ fn a_time_start_is_answered_by_the_group_below_it() {
 	for key in 5..9 {
 		evict(&producer, key);
 	}
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(7),
-		end: Some(7),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(7)).with_end(7)]));
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.floor(), 5);
 	evict(&producer, 4);
 	// The index says 4 holds the time, below the floor: nothing from 5 does.
 	start.drop_groups(5..8);
 	drop(start);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the start's group is a miss");
-	};
+	let fill = dynamic.expect_fill("the start's group is a miss");
 	assert_eq!((fill.start().group, fill.floor()), (4, 4), "a miss, not the time again");
 	write_filled(fill.accept(4, None), 4);
 	fill.drop_groups(5..8);
@@ -912,9 +844,7 @@ fn a_looked_up_group_ending_before_the_time_starts_past_it() {
 		let dynamic = producer.requests();
 		let append = |start: u64, end: u64| {
 			let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-				.unwrap();
+			group.put_at(start, "x");
 			drop(group.finish_at(end).unwrap());
 		};
 		append(0, 400);
@@ -925,25 +855,16 @@ fn a_looked_up_group_ending_before_the_time_starts_past_it() {
 		}
 		let mut subscriber = producer.subscribe(
 			replay()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1700),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1700))])
 				.ordered(Order::Ascending),
 		);
-		let waiter = kio::Waiter::noop();
 		if !cached {
 			assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-			let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-				panic!("the time start asks for its group");
-			};
+			let start = dynamic.expect_fill("the time start asks for its group");
 			// From 0's End, where a group may start.
 			assert_eq!((start.start().group, start.floor()), (1700, 400));
 			let mut group = start.accept(1000, None).unwrap().expect("a fresh group");
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-				.unwrap();
+			group.put_at(1000, "x");
 			assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "waits for its End");
 			drop(group.finish_at(1400).unwrap());
 			drop(start);
@@ -972,30 +893,20 @@ fn a_looked_up_group_aborting_before_the_time_fails_the_read() {
 	let dynamic = producer.requests();
 	for (start, end) in [(0, 400), (1000, 1400), (3000, 3400)] {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(end).unwrap());
 	}
 	evict(&producer, 1000);
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1700),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1700))])
 			.ordered(Order::Ascending),
 	);
 	let waiter = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	let mut group = start.accept(1000, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	drop(start);
 	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "waits for its End");
 	group.handle().abort(Error::Timeout).unwrap();
@@ -1013,32 +924,21 @@ fn a_looked_up_group_with_a_frame_past_the_time_is_read_before_it_ends() {
 	let dynamic = producer.requests();
 	for start in [0, 1000, 3000] {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(start + 400).unwrap());
 	}
 	evict(&producer, 1000);
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1300),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1300))])
 			.ordered(Order::Ascending),
 	);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
 	drop(fill);
 	for (time, read) in [(1000, Vec::<u64>::new()), (1300, Vec::new()), (1350, vec![1000, 3000])] {
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(time).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(time, "x");
 		let mut drained = drain_groups(&mut subscriber);
 		drained.sort();
 		assert_eq!(drained, read, "a frame at {time}");
@@ -1056,26 +956,18 @@ fn a_looked_up_group_shedding_its_head_before_the_time_fails_the_read() {
 	let dynamic = producer.requests();
 	for start in [0, 1000, 3000] {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(start + 400).unwrap());
 	}
 	evict(&producer, 1000);
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1300),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1300))])
 			.ordered(Order::Ascending),
 	);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
 	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
 	drop(fill);
 	drop(dynamic);
@@ -1083,14 +975,10 @@ fn a_looked_up_group_shedding_its_head_before_the_time_fails_the_read() {
 	let chunk = bytes::Bytes::from(vec![0u8; 1 << 20]);
 	let chunks = group::MAX_CACHE_BYTES / chunk.len() as u64 + 2;
 	for _ in 0..chunks {
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), chunk.clone()))
-			.unwrap();
+		group.put_at(1000, chunk.clone());
 	}
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "still waiting");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1350).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1350, "x");
 	drop(group.finish_at(1400).unwrap());
 	let mut reads = BTreeMap::new();
 	while let Poll::Ready(Ok(Some(mut read))) = subscriber.poll_recv_group(&waiter) {
@@ -1113,35 +1001,24 @@ fn a_time_past_a_held_groups_end_looks_up_a_group_starting_there() {
 	let dynamic = producer.requests();
 	for (start, end) in [(0, 1000), (1000, 1400), (3000, 3400)] {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(end).unwrap());
 	}
 	evict(&producer, 1000);
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1700),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1700))])
 			.ordered(Order::Ascending),
 	);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(
 		(fill.start().group, fill.floor()),
 		(1700, 1000),
 		"looked up from the End"
 	);
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	drop(group.finish_at(1400).unwrap());
 	drop(fill);
 	assert_eq!(drain_groups(&mut subscriber), [3000]);
@@ -1157,27 +1034,17 @@ fn a_dropped_lookup_places_the_time_by_the_group_below_its_floor() {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let mut open = producer.create_empty(group::Info { start: 1000 }).unwrap();
-		open.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-			.unwrap();
+		open.put_at(1000, "x");
 		let mut later = producer.create_empty(group::Info { start: 3000 }).unwrap();
-		later
-			.write_frame(Frame::new(Timestamp::from_millis(3000).unwrap(), &b"x"[..]))
-			.unwrap();
+		later.put_at(3000, "x");
 		drop(later.finish_at(3400).unwrap());
 		let mut subscriber = producer.subscribe(
 			replay()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1700),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1700))])
 				.ordered(Order::Ascending),
 		);
 		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("the time start asks for its group");
-		};
+		let fill = dynamic.expect_fill("the time start asks for its group");
 		assert_eq!((fill.start().group, fill.floor()), (1700, 1001));
 		fill.drop_groups(fill.floor()..fill.end());
 		drop(fill);
@@ -1209,19 +1076,12 @@ fn a_lookup_asks_again_once_its_group_is_retracted() {
 		framed_at(&producer, 3000).finish().unwrap();
 		let mut subscriber = producer.subscribe(
 			replay()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1700),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1700))])
 				.ordered(Order::Ascending),
 		);
-		let waiter = kio::Waiter::noop();
 		let ask = |subscriber: &mut Subscriber| {
 			assert_eq!(drain_groups(subscriber), Vec::<u64>::new());
-			let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-				panic!("the time start asks for its group");
-			};
+			let fill = dynamic.expect_fill("the time start asks for its group");
 			assert_eq!((fill.start().group, fill.floor()), (1700, 0));
 			fill
 		};
@@ -1307,26 +1167,18 @@ fn a_looked_up_group_is_read_while_its_writer_paces_on_readers() {
 	let dynamic = producer.requests();
 	for start in [0, 1000, 3000] {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(start + 400).unwrap());
 	}
 	evict(&producer, 1000);
 	let mut subscriber = producer.subscribe(
 		replay()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1300),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1300))])
 			.ordered(Order::Ascending),
 	);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
 	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let fill = dynamic.expect_fill("the time start asks for its group");
 	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
 	drop(fill);
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "waits on 1000");
@@ -1356,17 +1208,11 @@ fn a_cached_lookup_answer_keeps_its_end_once_evicted() {
 	let dynamic = producer.requests();
 	for (start, end) in [(0, 400), (3000, 3400)] {
 		let mut group = producer.create_empty(group::Info { start }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		drop(group.finish_at(end).unwrap());
 	}
 	let from = replay()
-		.with_ranges([Range {
-			start: crate::track::Start::Time(1700),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(crate::track::Start::Time(1700))])
 		.ordered(Order::Ascending);
 	let mut first = producer.subscribe(from.clone());
 	let mut second = producer.subscribe(from);
@@ -1379,9 +1225,7 @@ fn a_cached_lookup_answer_keeps_its_end_once_evicted() {
 	}
 	assert_eq!(fills.len(), 2, "each reader looks its time up");
 	let mut group = fills[0].accept(1000, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	drop(group.finish_at(1400).unwrap());
 	assert!(fills[1].accept(1000, None).unwrap().is_none(), "already cached");
 	drop(fills);
@@ -1402,11 +1246,7 @@ fn a_time_start_just_past_a_held_group_drops_to_it() {
 		write_group(&producer, 10);
 		let subscriber = producer.subscribe(
 			replay()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(5),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(5))])
 				.ordered(Order::Ascending),
 		);
 		let waiter = kio::Waiter::noop();
@@ -1420,9 +1260,7 @@ fn a_time_start_just_past_a_held_group_drops_to_it() {
 			_ => unreachable!("one reader"),
 		};
 		assert_eq!(read(), Vec::<u64>::new());
-		let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("the time start asks for its group");
-		};
+		let start = dynamic.expect_fill("the time start asks for its group");
 		assert_eq!(
 			(start.start().group, start.floor(), start.is_time_start()),
 			(5, 5, true)
@@ -1452,17 +1290,11 @@ fn a_refused_time_start_fails_its_reader() {
 	for key in 5..9 {
 		evict(&producer, key);
 	}
-	let since = replay().with_ranges([Range {
-		start: crate::track::Start::Time(7),
-		end: None,
-		..Default::default()
-	}]);
+	let since = replay().with_ranges([Range::from(crate::track::Start::Time(7))]);
 	let mut subscriber = producer.subscribe(since);
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!((start.start().group, start.floor()), (7, 5));
 	start.refuse_groups(7..8, Error::Timeout);
 	drop(start);
@@ -1474,16 +1306,10 @@ fn a_refused_time_start_fails_its_reader() {
 	}
 
 	subscriber
-		.update(replay().with_ranges([Range {
-			start: crate::track::Start::Time(6),
-			end: None,
-			..Default::default()
-		}]))
+		.update(replay().with_ranges([Range::from(crate::track::Start::Time(6))]))
 		.unwrap();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks again");
-	};
+	let start = dynamic.expect_fill("the time start asks again");
 	write_filled(start.accept(6, None), 6);
 	drop(start);
 	// In arrival order: 9 was cached before the fill brought 6.
@@ -1503,16 +1329,11 @@ fn a_time_end_walks_evicted_arrivals_through_the_history() {
 	for key in [0, 1, 2, 3, 5, 6, 7, 8] {
 		evict(&producer, key);
 	}
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(5),
-		end: Some(6),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(5)).with_end(6)]));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start in the evicted gap asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start in the evicted gap asks for its group");
 	assert_eq!((start.start().group, start.floor()), (5, 5));
 	write_filled(start.accept(5, None), 5);
 	drop(start);

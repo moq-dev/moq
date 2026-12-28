@@ -1007,6 +1007,25 @@ pub(super) struct TrackServe {
 }
 
 impl TrackServe {
+	/// A standalone source of track `name` at `path`, pinned to no identity or node, for tests
+	/// to override.
+	#[cfg(test)]
+	pub(super) fn test(subscriber: Subscriber, path: &'static str, name: &str) -> Self {
+		Self {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static(path),
+			identity: None,
+			node: None,
+			name: name.to_string(),
+			meta: false,
+			share: None,
+			told: None,
+		}
+	}
+
 	/// Reads the answers of one more Subscribe Stream asking for the copy.
 	pub(super) fn answers(&self) -> super::super::Answers {
 		super::super::Answers::new((self.told.as_ref()).and_then(|told| self.subscriber.hear(told)))

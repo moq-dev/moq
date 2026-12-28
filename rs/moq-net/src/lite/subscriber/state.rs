@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use crate::model::ProduceTest as _;
 
 pub(in super::super) struct SubscriberConfig {
 	/// The link the session runs over, when it does.
@@ -37,6 +39,31 @@ pub(in super::super) struct SubscriberConfig {
 	pub tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
+}
+
+#[cfg(test)]
+impl SubscriberConfig {
+	/// A session on the simulated clock with an origin of its own and no limits, for tests to
+	/// override.
+	pub(super) fn test(session: impl crate::transport::poll::Boxable, version: Version) -> Self {
+		Self {
+			link: None,
+			runtime: crate::clock::sim(),
+			session: Transport::new(session),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: super::super::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: crate::NodeId::TEST_PEER,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			announce_bytes: Default::default(),
+			tracks: Default::default(),
+			viewers: Default::default(),
+		}
+	}
 }
 
 /// A session's subscriber half, a handle every machine and track holds its own clone of.

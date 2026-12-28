@@ -299,6 +299,21 @@ pub(super) enum TrackRunState {
 	Done,
 }
 
+#[cfg(test)]
+impl TrackServeRun {
+	/// A track whose TRACK_INFO already answered, now in its serve loop.
+	pub(super) fn test(serve: TrackServe, serving: ServeLoop) -> Self {
+		let gate = serve.gate();
+		Self {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		}
+	}
+}
+
 impl TrackServeRun {
 	pub(super) fn new(serve: TrackServe, request: track::Request) -> Self {
 		let state = if serve.subscriber.version.has_track_stream() {

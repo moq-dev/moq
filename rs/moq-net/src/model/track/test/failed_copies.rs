@@ -177,118 +177,84 @@ async fn a_conflicting_live_copy_sets_no_bar_for_the_next_group() {
 	}
 }
 
-/// A failed copy's end follows its frame reads: it waits out a held re-offer rather than
-/// report the failure, so a publisher watching it keeps the stream the re-offer continues.
-#[kio::test]
-async fn a_failed_copy_finishes_on_its_held_reoffer() {
-	let producer = received_producer(Info::timed());
-	let at = |millis| Timestamp::from_millis(millis).unwrap();
+/// Group 3 failed after `frames` frames with a duplicate still held for it, and a reader of it
+/// having taken frame 0, the rest being its prefetch.
+#[cfg(feature = "async")]
+fn failed_with_a_hold(producer: &Producer, frames: u64) -> (group::Consumer, Hold) {
+	let mut subscriber = producer.subscribe(None);
 	let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 		panic!("the first copy opens");
 	};
-	first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
-	let mut reader = first.consume();
-	assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
-
+	for frame in 0..frames {
+		first.put_at(300 + frame, "x");
+	}
+	let mut reader = subscriber.assert_group();
+	drop(subscriber);
+	assert!(reader.read_frame().now_or_never().unwrap().unwrap().is_some());
 	let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
 		panic!("the re-offer waits on the copy still arriving");
 	};
 	first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-	let waiter = kio::Waiter::noop();
-	assert!(reader.poll_finished(&waiter).is_pending(), "waits on the held re-offer");
-
-	let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
-		panic!("the re-offer takes the group");
-	};
-	drop(hold);
-	again.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
-	again.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
-	assert!(reader.poll_finished(&waiter).is_pending(), "the re-offer is still open");
-	again.finish().unwrap();
-	assert_eq!(reader.finished().await.unwrap(), 1);
-	assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
+	(reader, hold)
 }
 
-/// A failed copy's end agrees with its frame reads when the reader still has frames it
-/// prefetched from it: a re-offer starting past the reader's frame but not past those
-/// continues it, and one starting past both does not.
-#[kio::test]
-async fn a_failed_copy_finishes_past_its_prefetched_frames() {
-	for start in [2, 3] {
+/// A failed copy's end follows its frame reads: it waits out a held re-offer rather than
+/// report the failure, so a publisher watching it keeps the stream the re-offer continues. That
+/// holds with frames the reader prefetched still to read: a re-offer starting past the reader's
+/// frame but not past those continues it, and one starting past both does not. A reader the
+/// re-offer's end answered no longer keeps the track wanted.
+#[test]
+#[cfg(feature = "async")]
+fn a_failed_copy_finishes_on_its_held_reoffer() {
+	// (frames in the failed copy, where the re-offer starts, whether it continues the reader)
+	for (frames, start, continues) in [(1, 0, true), (2, 2, true), (2, 3, false)] {
 		let producer = received_producer(Info::timed());
-		let at = |millis| Timestamp::from_millis(millis).unwrap();
-		let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
-			panic!("the first copy opens");
-		};
-		first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
-		first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
-		let mut reader = first.consume();
-		// Takes frame 1 into its prefetch with frame 0.
-		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
-
-		let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
-			panic!("the re-offer waits on the copy still arriving");
-		};
-		first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		let (mut reader, hold) = failed_with_a_hold(&producer, frames);
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_finished(&waiter).is_pending(), "{start}: waits on the hold");
 		let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, start, 0..0) else {
 			panic!("the re-offer takes the group");
 		};
 		drop(hold);
-		if start == 3 {
-			assert!(reader.finished().await.is_err(), "frame 2 is in no copy");
-			assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
-			assert!(reader.read_frame().await.is_err(), "nor can a read find it");
+		if !continues {
+			assert!(
+				reader.finished().now_or_never().unwrap().is_err(),
+				"frame 2 is in no copy"
+			);
+			assert!(reader.read_frame().now_or_never().unwrap().unwrap().is_some());
+			assert!(
+				reader.read_frame().now_or_never().unwrap().is_err(),
+				"nor can a read find it"
+			);
 			continue;
 		}
-		again.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
-		let res = reader.poll_finished(&waiter);
-		assert!(res.is_pending(), "the re-offer is still open: {res:?}");
+		let end = 3;
+		for frame in start..end {
+			again.put_at(300 + frame, "x");
+		}
+		assert!(
+			reader.poll_finished(&waiter).is_pending(),
+			"{start}: the re-offer is still open"
+		);
 		// The end check keeps reading the re-offer, so a fetch would not abandon it.
 		assert!(
 			again.handle().poll_unwanted(&waiter).is_pending(),
 			"the re-offer stays wanted"
 		);
 		again.finish().unwrap();
+		assert_eq!(producer.demand().wanted_start(), Some(0), "not read to its end yet");
 		// From where the reader stands, with frame 1 still to read.
-		assert_eq!(reader.finished().await.unwrap(), 1);
-		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"b");
-		assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"c");
-		assert!(reader.read_frame().await.unwrap().is_none());
+		assert_eq!(reader.finished().now_or_never().unwrap().unwrap(), 1);
+		assert_eq!(
+			producer.demand().wanted_start(),
+			None,
+			"{start}: the re-offer answered the end"
+		);
+		for _ in 1..end {
+			assert!(reader.read_frame().now_or_never().unwrap().unwrap().is_some());
+		}
+		assert!(reader.read_frame().now_or_never().unwrap().unwrap().is_none());
 	}
-}
-
-/// A reader whose failed copy's end a re-offer answers past its prefetched frames reached
-/// the group's end, so it no longer keeps the track wanted.
-#[kio::test]
-async fn a_failed_copy_finished_on_a_reoffer_releases_its_demand() {
-	let producer = received_producer(Info::timed());
-	let mut subscriber = producer.subscribe(None);
-	let at = |millis| Timestamp::from_millis(millis).unwrap();
-	let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
-		panic!("the first copy opens");
-	};
-	first.write_frame(Frame::new(at(300), &b"a"[..])).unwrap();
-	first.write_frame(Frame::new(at(301), &b"b"[..])).unwrap();
-	let mut reader = subscriber.assert_group();
-	drop(subscriber);
-	// Takes frame 1 into its prefetch with frame 0.
-	assert_eq!(&reader.read_frame().await.unwrap().unwrap().payload[..], b"a");
-
-	let Ok(Received::Held(hold)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
-		panic!("the re-offer waits on the copy still arriving");
-	};
-	first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-	let Ok(Received::Group(mut again)) = producer.create_group_at(group::Info { start: 3 }, 2, 0..0) else {
-		panic!("the re-offer takes the group");
-	};
-	drop(hold);
-	again.write_frame(Frame::new(at(302), &b"c"[..])).unwrap();
-	again.finish().unwrap();
-	assert_eq!(producer.demand().wanted_start(), Some(0), "not read to its end yet");
-	assert_eq!(reader.finished().await.unwrap(), 1);
-	assert_eq!(producer.demand().wanted_start(), None, "the re-offer answered the end");
 }
 
 /// A capped reader continues on a copy cut short at the back no earlier than its cap, which

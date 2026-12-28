@@ -34,7 +34,7 @@ fn a_front_refresh_moves_to_the_next_copy() {
 		};
 		let first = copy();
 		routes.serve(first.consume());
-		let subscriber = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		let subscriber = logical.consume().subscribe_now(None);
 
 		let (woken, waiter) = Flag::waiter();
 		let mut refresh = subscriber.refresh();
@@ -136,10 +136,7 @@ fn ordered_next_skip_front_wakes_on_route_switch_without_media_reads() {
 
 	let mut ordered = logical
 		.consume()
-		.subscribe(Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]))
-		.now_or_never()
-		.unwrap()
-		.unwrap()
+		.subscribe_now(Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]))
 		.ordered();
 	let (flag, waiter) = Flag::waiter();
 
@@ -251,7 +248,7 @@ fn routed_track_consumer_waits_on_routes_from_birth() {
 	// Once a copy serves group 0, each original waiter wakes and resolves through it.
 	let copy = Producer::new(Arc::new(broadcast::Info::default()), "video", Info::timed());
 	let mut group = copy.create_empty(group::Info { start: 0 }).unwrap();
-	group.write_frame(Frame::new(Timestamp::ZERO, &b"ok"[..])).unwrap();
+	group.put_at(0, "ok");
 	group.finish().unwrap();
 	for flag in [&fetch_woken, &group_woken, &grouped_woken, &largest_woken] {
 		flag.take();
@@ -362,8 +359,7 @@ fn routed_track_drop_does_not_renew_a_readers_routes() {
 
 #[test]
 fn routed_group_read_follows_a_replaced_copy() {
-	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	let broadcast = Arc::new(broadcast::Info::default());
 	let routes = super::super::super::resume::Producer::new();
 	let request = RouteRequest::new(broadcast.clone(), "video", routes.consume());
@@ -378,10 +374,10 @@ fn routed_group_read_follows_a_replaced_copy() {
 	// The front replaces it with one holding group 0: the read wakes and resolves there.
 	let second = Producer::new(broadcast, "video", Info::timed());
 	let mut group = second.create_empty(group::Info { start: 0 }).unwrap();
-	group.write_frame(Frame::new(Timestamp::ZERO, &b"ok"[..])).unwrap();
+	group.put_at(0, "ok");
 	group.finish().unwrap();
 	routes.serve(second.consume());
-	assert!(woken.load(Ordering::SeqCst), "replacing the copy wakes the read");
+	assert!(woken.take(), "replacing the copy wakes the read");
 	match consumer.poll_group(0, &kio::Waiter::noop()) {
 		Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, 0),
 		other => panic!(

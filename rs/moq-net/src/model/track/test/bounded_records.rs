@@ -52,29 +52,43 @@ fn a_gap_is_forgotten_once_a_group_above_it_is_past_the_budget() {
 	}
 }
 
-/// An endless track with groups missing remembers only the gaps within the budget, and
-/// still delivers an unseen group that arrives late within it.
+/// An endless track with groups missing remembers only the gaps within the budget, by media
+/// time or, on an untimed track or past an empty successor, by the wall clock, and still
+/// delivers an unseen group that arrives late within it.
 #[test]
 fn an_endless_track_with_gaps_stays_bounded() {
-	let producer = track_producer("test", Info::timed());
-	// Groups present 1ms apart, so the budget spans ten of them.
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(10)));
-	let mut most = 0;
-	for key in 0..3000u64 {
-		// Every third group never arrives.
-		if key % 3 == 1 {
-			continue;
+	for (timed, elapses, empty) in [(true, false, false), (false, true, false), (true, true, true)] {
+		let producer = track_producer("test", timed.then(Info::timed));
+		let write = |key| match timed {
+			true => write_group(&producer, key),
+			false => write_untimed_group(&producer, key),
+		};
+		// Groups are 1ms apart, so the budget spans ten of them.
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(10)));
+		let mut most = 0;
+		for key in 0..600u64 {
+			if elapses {
+				elapse(&producer, Duration::from_millis(1));
+			}
+			// Every third group never arrives.
+			if key % 3 == 1 {
+				continue;
+			}
+			// Group 2 sits above the first gap, and its successor never presents a frame.
+			match empty && key == 3 {
+				true => producer.put_empty(key),
+				false => write(key),
+			};
+			assert_eq!(drain_groups(&mut subscriber), [key]);
+			most = most.max(subscriber.delivered_runs());
 		}
-		write_group(&producer, key);
-		assert_eq!(drain_groups(&mut subscriber), [key]);
-		most = most.max(subscriber.delivered_runs());
-	}
-	assert_eq!(most, 5, "the floor and the gaps within the budget");
+		assert_eq!(most, 5, "the floor and the gaps within the budget");
 
-	// 2998 is within the budget, 2500 far past it.
-	write_group(&producer, 2998);
-	write_group(&producer, 2500);
-	assert_eq!(drain_groups(&mut subscriber), [2998]);
+		// 598 is within the budget, 100 far past it.
+		write(598);
+		write(100);
+		assert_eq!(drain_groups(&mut subscriber), [598]);
+	}
 }
 
 /// A newest-first reader that never drains down to the groups the cache evicted under it
@@ -113,36 +127,8 @@ fn a_reader_forgets_the_owed_groups_the_cache_evicted() {
 /// A group of one untimed frame at `key`.
 fn write_untimed_group(producer: &Producer, key: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-		.unwrap();
+	group.put_unscaled("x");
 	group.finish().unwrap();
-}
-
-/// The wall clock forgets the gaps on an untimed track, which has no media time to
-/// measure them by.
-#[test]
-fn an_endless_untimed_track_with_gaps_stays_bounded() {
-	let producer = track_producer("test", None);
-	// Groups arrive 1ms apart, so the budget spans ten of them.
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(10)));
-	let mut most = 0;
-	for key in 0..3000u64 {
-		elapse(&producer, Duration::from_millis(1));
-		// Every third group never arrives.
-		if key % 3 == 1 {
-			continue;
-		}
-		write_untimed_group(&producer, key);
-		assert_eq!(drain_groups(&mut subscriber), [key]);
-		most = most.max(subscriber.delivered_runs());
-	}
-	assert_eq!(most, 5, "the floor and the gaps within the budget");
-
-	// 2998 is within the budget, 2500 far past it.
-	write_untimed_group(&producer, 2998);
-	write_untimed_group(&producer, 2500);
-	assert_eq!(drain_groups(&mut subscriber), [2998]);
 }
 
 /// A scale-less track's starts are bare numbers, never milliseconds, so groups whose
@@ -210,34 +196,6 @@ async fn a_scale_less_whole_group_ages_only_once_superseded() {
 	);
 }
 
-/// An empty successor still starts the wall clock for the gap below it.
-#[test]
-fn an_empty_successor_still_lets_the_gaps_go() {
-	let producer = track_producer("test", Info::timed());
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(10)));
-	let mut most = 0;
-	for key in 0..3000u64 {
-		elapse(&producer, Duration::from_millis(1));
-		if key % 3 == 1 {
-			continue;
-		}
-		// Group 2 sits above the first gap, and its successor never presents a frame.
-		match key {
-			3 => {
-				producer
-					.create_empty(group::Info { start: key })
-					.unwrap()
-					.finish()
-					.unwrap();
-			}
-			_ => write_group(&producer, key),
-		}
-		assert_eq!(drain_groups(&mut subscriber), [key]);
-		most = most.max(subscriber.delivered_runs());
-	}
-	assert_eq!(most, 5, "the floor and the gaps within the budget");
-}
-
 /// A gap within the budget below a run of frameless groups is forgotten once the group
 /// above it is superseded for a full budget, so the run stops being rescanned.
 #[test]
@@ -273,9 +231,7 @@ fn gaps_below_aborted_groups_are_forgotten_together() {
 	let mut handed = Vec::new();
 	for key in (0..20).step_by(2) {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(key, "x");
 		handed.push(group);
 	}
 	assert_eq!(drain_groups(&mut subscriber).len(), 10);
@@ -303,9 +259,7 @@ fn wall_time_batches_aborted_gaps_without_forgetting_a_fresh_successor() {
 	let mut open = Vec::new();
 	for key in (0..=10).step_by(2) {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 		open.push(group);
 	}
 	assert_eq!(drain_groups(&mut subscriber), [10, 8, 6, 4, 2, 0]);
@@ -346,18 +300,12 @@ async fn a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap() {
 	write_group(&producer, 60);
 	assert_eq!(drain_groups(&mut subscriber), [60, 0]);
 	elapse(&producer, budget / 2);
-	producer
-		.create_empty(group::Info { start: 40 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(40);
 	assert_eq!(drain_groups(&mut subscriber), [40]);
 	let pending = consumer.fetch_group(39, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut fetched = request.accept(Info::timed()).unwrap().expect("a fresh group");
-	fetched
-		.write_frame(Frame::new(Timestamp::from_millis(39).unwrap(), &b"x"[..]))
-		.unwrap();
+	fetched.put_at(39, "x");
 	fetched.finish_at(40).unwrap();
 	pending.await.unwrap();
 	// 60 arrived a full budget ago, 40 only half of one.
@@ -383,24 +331,19 @@ async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
 	for (key, first) in [(200, 150), (230, 160)] {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		group.start_at(1).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(first).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(first, "x");
 		group.finish().unwrap();
 	}
 	assert_eq!(drain_groups(&mut subscriber), [230, 200, 0]);
 	let pending = consumer.fetch_group(199, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut fetched = request.accept(Info::timed()).unwrap().expect("a fresh group");
-	fetched
-		.write_frame(Frame::new(Timestamp::from_millis(140).unwrap(), &b"x"[..]))
-		.unwrap();
+	fetched.put_at(140, "x");
 	fetched.finish_at(200).unwrap();
 	pending.await.unwrap();
 	elapse(&producer, budget / 2);
 	let mut edge = producer.create_empty(group::Info { start: 300 }).unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(260).unwrap(), &b"x"[..]))
-		.unwrap();
+	edge.put_at(260, "x");
 	edge.finish().unwrap();
 	assert_eq!(drain_groups(&mut subscriber), [300]);
 	// 199 ends 60 ms behind the edge, though 200 starts presenting 110 ms behind it.
@@ -475,9 +418,7 @@ fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
 							}
 							1 => open.push(group),
 							_ => {
-								group
-									.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-									.unwrap();
+								group.put_at(key, "x");
 								group.finish().unwrap();
 							}
 						}
@@ -533,14 +474,10 @@ fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
 	write_group(&producer, 100);
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_next_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	// Both land before the reader polls again; 5 ends at 6, 94 ms behind the edge.
 	let mut ended = producer.create_empty(group::Info { start: 5 }).unwrap();
-	ended
-		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
-		.unwrap();
+	ended.put_at(5, "x");
 	ended.finish_at(6).unwrap();
 	write_group(&producer, 90);
 	elapse(&producer, Duration::from_millis(1));
@@ -641,9 +578,7 @@ fn an_untimed_sparse_feed_keeps_its_gaps() {
 	let mut subscriber = producer.subscribe(replay());
 	for key in (0..2000u64).step_by(2) {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 		group.finish().unwrap();
 		assert_eq!(drain_groups(&mut subscriber), [key]);
 	}
@@ -782,21 +717,13 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 #[test]
 #[cfg(feature = "async")]
 fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
-	let oldest = || {
-		Subscription::default().with_ranges([Range {
-			start: Start::Oldest,
-			end: None,
-			..Default::default()
-		}])
-	};
+	let oldest = || Subscription::default().with_ranges([Range::from(Start::Oldest)]);
 	for ordered_mode in [false, true] {
 		let (producer, _pool) = pooled_producer(1 << 30);
 		producer.received();
 		let mut sub = producer.subscribe(oldest());
 		let mut group0 = producer.create_empty(group::Info { start: 100 }).unwrap();
-		group0
-			.write_frame(Frame::new(Timestamp::from_millis(100).unwrap(), &b"a"[..]))
-			.unwrap();
+		group0.put_at(100, "a");
 		group0.finish_at(110).unwrap();
 		producer.skip_groups(101..110);
 
@@ -813,13 +740,11 @@ fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
 			assert!(ord.poll_next_item(&kio::Waiter::noop()).is_pending());
 			// Now 110 and 120 both arrive whole!
 			let mut g1 = producer.create_empty(group::Info { start: 110 }).unwrap();
-			g1.write_frame(Frame::new(Timestamp::from_millis(110).unwrap(), &b"b"[..]))
-				.unwrap();
+			g1.put_at(110, "b");
 			g1.finish_at(120).unwrap();
 			producer.skip_groups(111..120);
 			let mut g2 = producer.create_empty(group::Info { start: 120 }).unwrap();
-			g2.write_frame(Frame::new(Timestamp::from_millis(120).unwrap(), &b"c"[..]))
-				.unwrap();
+			g2.put_at(120, "c");
 			g2.finish_at(130).unwrap();
 			let mut got = Vec::new();
 			while let Poll::Ready(Ok(Some(item))) = ord.poll_next_item(&kio::Waiter::noop()) {
@@ -836,9 +761,7 @@ fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
 			assert!(drops.iter().any(|(s, e)| (*s..*e).contains(&110)));
 			// Late whole group 110 arrives after its drop was reported.
 			let mut group1 = producer.create_empty(group::Info { start: 110 }).unwrap();
-			group1
-				.write_frame(Frame::new(Timestamp::from_millis(110).unwrap(), &b"b"[..]))
-				.unwrap();
+			group1.put_at(110, "b");
 			group1.finish_at(120).unwrap();
 			assert_eq!(
 				drain_groups(&mut sub),
@@ -877,19 +800,13 @@ fn lagging_stale_drops_and_late_group_end_keep_a_bounded_record() {
 	// `GROUP_END` skips arriving after the next group opens, bounded under finite pool capacity.
 	let (producer, pool) = pooled_producer(64 * 1024);
 	producer.received();
-	let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
-		start: Start::Oldest,
-		end: None,
-		..Default::default()
-	}]));
+	let mut sub = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest)]));
 	let mut open: Option<(u64, group::Producer)> = None;
 	let mut most = 0;
 	for n in 0..GROUPS {
 		let key = BASE + n * SPACING;
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(key, "x");
 		assert_eq!(drain_groups(&mut sub), [key]);
 		if let Some((prev, prev_group)) = open.take() {
 			let _ = prev_group.finish_at(key);
@@ -910,13 +827,7 @@ fn lagging_stale_drops_and_late_group_end_keep_a_bounded_record() {
 #[test]
 #[cfg(feature = "async")]
 fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
-	let from_zero = || {
-		Subscription::default().with_ranges([Range {
-			start: Start::Time(0),
-			end: None,
-			..Default::default()
-		}])
-	};
+	let from_zero = || Subscription::default().with_ranges([Range::from(Start::Time(0))]);
 	// Tracks opened in an inert pool, so the shrink below is paid on hand-out: a shrink
 	// evicts at once from a track opened under a capacity, before the hand-out this
 	// exercises.
@@ -931,15 +842,13 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
 
 		let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
-		g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
-			.unwrap();
+		g0.put_at(0, "a");
 		g0.finish_at(10).unwrap();
 		producer.skip_groups(1..10);
 		assert_eq!(drain_groups(&mut sub), [0]);
 
 		let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
-		g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
-			.unwrap();
+		g1.put_at(10, "b");
 		g1.finish_at(20).unwrap();
 		producer.skip_groups(11..20);
 
@@ -975,15 +884,13 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
 
 		let mut g0 = source.create_empty(group::Info { start: 0 }).unwrap();
-		g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
-			.unwrap();
+		g0.put_at(0, "a");
 		g0.finish_at(10).unwrap();
 		source.skip_groups(1..10);
 		assert_eq!(drain_groups(&mut sub), [0]);
 
 		let mut g1 = source.create_empty(group::Info { start: 10 }).unwrap();
-		g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
-			.unwrap();
+		g1.put_at(10, "b");
 		g1.finish_at(20).unwrap();
 		source.skip_groups(11..20);
 
@@ -1017,24 +924,18 @@ fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
 					true => producer.skip_groups(groups),
 					false => producer.drop_groups(groups),
 				};
-				let mut sub = producer.subscribe(Subscription::default().with_ranges([Range {
-					start: Start::Time(0),
-					end: None,
-					..Default::default()
-				}]));
+				let mut sub = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Time(0))]));
 				// Mark as drop-reporting (as TrackRun does before receiving groups).
 				assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
 
 				let mut g0 = producer.create_empty(group::Info { start: 0 }).unwrap();
-				g0.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"a"[..]))
-					.unwrap();
+				g0.put_at(0, "a");
 				g0.finish_at(10).unwrap();
 				give_up(1..10);
 				assert_eq!(drain_groups(&mut sub), [0], "{case}");
 
 				let mut g1 = producer.create_empty(group::Info { start: 10 }).unwrap();
-				g1.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"b"[..]))
-					.unwrap();
+				g1.put_at(10, "b");
 				g1.finish_at(20).unwrap();
 				give_up(11..20);
 
@@ -1224,7 +1125,7 @@ fn publisher_skip_boundary_keeps_drops_writable_and_refuses_skipped_fills() {
 		.unwrap();
 	let mut reader = producer.subscribe(replay().with_range(1..2)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	assert!(matches!(fill.accept(1, None), Err(Error::Skipped)));
 }
 
@@ -1269,7 +1170,7 @@ fn publisher_skip_boundary_refills_a_full_window() {
 	assert!(matches!(requests.create_group(frame), Err(Error::Skipped)));
 	let mut reader = producer.subscribe(replay().with_range(1..2)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	assert_eq!(fill.start().group..fill.end(), 1..2);
 	requests.skip_groups(1..2);
 	drop(fill);
@@ -1290,7 +1191,7 @@ fn publisher_skip_boundary_restores_ancient_groups_and_answers() {
 	}
 	let mut reader = producer.subscribe(replay().with_range(0..1)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	let mut restored = fill.accept(0, None).unwrap().unwrap();
 	restored.write_frame(frame(0)).unwrap();
 	restored.finish().unwrap();
@@ -1299,7 +1200,7 @@ fn publisher_skip_boundary_restores_ancient_groups_and_answers() {
 
 	let mut reader = producer.subscribe(replay().with_range(1..2)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	requests.skip_groups(1..2);
 	drop(fill);
 	assert_eq!(reader.next_skip().now_or_never(), Some(Some(1..2)));
@@ -1311,22 +1212,14 @@ fn publisher_skip_boundary_restores_ancient_groups_and_answers() {
 fn publisher_skip_boundary_keeps_every_answer_of_one_fill() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	let requests = producer.requests();
-	producer
-		.create_empty(group::Info { start: 5000 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(5000);
 	for key in (5..=2051).step_by(2) {
 		requests.skip_groups(key..key + 1);
 	}
-	producer
-		.create_empty(group::Info { start: 4 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(4);
 	let mut reader = producer.subscribe(replay().with_range(0..5)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	assert_eq!(fill.start().group..fill.end(), 0..4);
 	requests.skip_groups(0..2);
 	fill.accept(2, None).unwrap().unwrap().finish().unwrap();
@@ -1350,22 +1243,14 @@ fn publisher_skip_boundary_keeps_every_answer_of_one_fill() {
 fn publisher_skip_boundary_keeps_a_fill_drop_and_its_earlier_skips() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	let requests = producer.requests();
-	producer
-		.create_empty(group::Info { start: 5000 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(5000);
 	for key in (5..=2051).step_by(2) {
 		requests.skip_groups(key..key + 1);
 	}
-	producer
-		.create_empty(group::Info { start: 4 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(4);
 	let mut reader = producer.subscribe(replay().with_range(0..5)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	assert_eq!(fill.start().group..fill.end(), 0..4);
 	requests.skip_groups(0..2);
 	fill.accept(2, None).unwrap().unwrap().finish().unwrap();
@@ -1463,11 +1348,7 @@ fn publisher_skip_boundary_trims_around_fresh_spans() {
 	let age = Duration::from_secs(1);
 	let producer = track_producer_aged(age);
 	let requests = producer.requests();
-	producer
-		.create_empty(group::Info { start: 5000 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(5000);
 	for key in (10..=2070).step_by(2) {
 		requests.skip_groups(key..key + 1);
 	}
@@ -1526,11 +1407,7 @@ fn publisher_skip_boundary_eviction_does_not_revive_retired_spans() {
 		.unwrap()
 		.finish_at(4)
 		.unwrap();
-	producer
-		.create_empty(group::Info { start: 10 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(10);
 	requests.skip_groups(1..2);
 	producer.modify().unwrap().forget_drops(1..2);
 	elapse(&producer, age * 2);
@@ -1705,9 +1582,7 @@ fn recover(
 			match key % STEP {
 				0 if upstream.contains(&key) => {
 					if let Some(mut group) = fill.accept(key, None).unwrap() {
-						group
-							.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-							.unwrap();
+						group.put_at(key, "x");
 						group.finish().unwrap();
 					}
 				}
@@ -1769,11 +1644,8 @@ fn a_fill_across_skips_stays_one_run_as_it_is_answered() {
 		evict(&producer, key);
 	}
 	let mut subscriber = producer.subscribe(replay().with_range(0..=newest));
-	let waiter = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut subscriber), [newest]);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the expired groups are a miss");
-	};
+	let fill = dynamic.expect_fill("the expired groups are a miss");
 	// Newest first, so the record forgets the skips between those still owed.
 	let left = 10 * STEP;
 	for key in (10..groups).rev().map(|group| group * STEP) {
@@ -1840,11 +1712,8 @@ fn an_ask_split_by_late_arrivals_keeps_a_bounded_record() {
 	let mut subscriber = producer.subscribe(Subscription::default().with_range(0..).ordered(Order::Ascending));
 	producer.start_at(GROUPS).unwrap();
 	write_group(&producer, GROUPS);
-	let waiter = kio::Waiter::noop();
 	drain_groups(&mut subscriber);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("everything below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("everything below the start is a miss");
 	assert_eq!((fill.start().group, fill.end()), (0, GROUPS));
 	let mut most = 0;
 	for key in (0..GROUPS).step_by(2) {

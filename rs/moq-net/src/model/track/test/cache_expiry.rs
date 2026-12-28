@@ -2,39 +2,28 @@
 
 use super::*;
 
+/// Groups past the pool's window leave at the next write, whatever order they arrived in, all
+/// but the live edge. The leading arrival entries that no longer resolve are trimmed.
 #[test]
 fn evict_expired_groups() {
-	let producer = track_producer("test", Info::timed());
+	for keys in [[0, 1, 2], [2, 0, 1]] {
+		let producer = track_producer("test", Info::timed());
+		for key in keys {
+			producer.put_empty(key);
+		}
+		{
+			let state = producer.state.read();
+			assert_eq!((live_groups(&state), first_arrival(&state)), (3, 0));
+			assert_eq!(state.data.max_key, Some(2));
+		}
 
-	// Create 3 groups at time 0.
-	producer.append_next().unwrap().finish().unwrap(); // seq 0
-	producer.append_next().unwrap().finish().unwrap(); // seq 1
-	producer.append_next().unwrap().finish().unwrap(); // seq 2
-
-	{
+		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
+		producer.put_empty(3);
 		let state = producer.state.read();
-		assert_eq!(live_groups(&state), 3);
-		assert_eq!(first_arrival(&state), 0);
-	}
-
-	// Advance time past the pool's LRU window.
-	elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-
-	// Append a new group to trigger eviction.
-	producer.append_next().unwrap().finish().unwrap(); // seq 3
-
-	// Groups 0, 1, 2 are expired but seq 3 (the live edge) is kept. Their arrival
-	// entries no longer resolve, so the leading ones are trimmed and the queue now
-	// starts at seq 3's position.
-	{
-		let state = producer.state.read();
-		assert_eq!(live_groups(&state), 1);
-		assert_eq!(first_live_key(&state), 3);
-		assert_eq!(first_arrival(&state), 3);
-		assert!(!state.data.lookup.contains_key(&0));
-		assert!(!state.data.lookup.contains_key(&1));
-		assert!(!state.data.lookup.contains_key(&2));
-		assert!(state.data.lookup.contains_key(&3));
+		assert_eq!(
+			(live_groups(&state), first_live_key(&state), first_arrival(&state)),
+			(1, 3, 3)
+		);
 	}
 }
 
@@ -48,9 +37,7 @@ async fn aging_out_a_finished_group_keeps_the_clean_end() {
 	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 	let mut consumer = group.consume();
 
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
-		.unwrap();
+	group.put_at(0, "hello");
 	assert_eq!(consumer.next_frame().await.unwrap().unwrap().size, 5);
 
 	// The group stays open well past the LRU window, then the next period starts.
@@ -73,9 +60,7 @@ async fn active_reader_survives_expiry() {
 	// A finished group with one frame per step of the read loop below.
 	let mut group = producer.create_empty(0u64.into()).unwrap();
 	for _ in 0..10 {
-		group
-			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-			.unwrap();
+		group.put("x");
 	}
 	group.finish().unwrap();
 	let mut reading = subscriber.assert_group();
@@ -112,9 +97,7 @@ async fn slow_prefetch_reader_survives_expiry() {
 
 	let mut group = producer.create_empty(0u64.into()).unwrap();
 	for _ in 0..20 {
-		group
-			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-			.unwrap();
+		group.put("x");
 	}
 	group.finish().unwrap();
 	let mut reading = subscriber.assert_group();
@@ -142,9 +125,7 @@ async fn delivery_restarts_the_expiry_clock() {
 	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 
 	let mut group = producer.create_empty(0u64.into()).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-		.unwrap();
+	group.put("x");
 	group.finish().unwrap();
 	// A second group so seq 0 leaves the protected live edge.
 	producer.create_empty(1u64.into()).unwrap().finish().unwrap();
@@ -242,9 +223,7 @@ async fn parked_reoffer_restarts_the_expiry_clock() {
 
 	for seq in 0..2u64 {
 		let mut group = producer.create_empty(seq.into()).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-			.unwrap();
+		group.put("x");
 		group.finish().unwrap();
 	}
 
@@ -296,11 +275,7 @@ fn a_far_ahead_key_pins_nothing_behind_it() {
 	// Read from the high key on: everything after lands below this reader's floor.
 	let mut subscriber = producer.subscribe(Subscription::default()).with_range(high..);
 	let waiter = kio::Waiter::noop();
-	producer
-		.create_empty(group::Info { start: high })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(high);
 	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
 		panic!("the high group is handed out");
 	};
@@ -309,11 +284,7 @@ fn a_far_ahead_key_pins_nothing_behind_it() {
 	let n = 4 * EVICT_SLACK as u64;
 	for key in 0..n {
 		elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-		producer
-			.create_empty(group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key);
 		// Below the reader's floor: never handed out.
 		assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	}
@@ -377,9 +348,7 @@ fn pool_sweep_expires_without_a_write() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 	let producer = track_producer_pooled("test", pool.clone());
 	let mut stalled = producer.append_next().unwrap(); // seq 0, left open
-	stalled
-		.write_frame(Frame::new(stalled.key_time(), b"x".as_slice()))
-		.unwrap();
+	stalled.put("x");
 	let _open = producer.append_next().unwrap(); // seq 1, the live edge
 
 	elapse(&producer, Duration::from_secs(2));
@@ -401,9 +370,7 @@ fn cache_gc_dates_activity_before_expiring_it() {
 	);
 	let producer = track_producer_pooled("test", pool.clone());
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), b"first".as_slice()))
-		.unwrap();
+	group.put("first");
 	let _open = producer.append_next().unwrap();
 	// Activity written while cleanup was idle gets the new supplied time.
 	let later = now.saturating_add(Duration::from_secs(60));
@@ -449,9 +416,7 @@ fn pool_sweep_drains_a_deep_backlog() {
 	let mut _open = Vec::new();
 	for _ in 0..backlog {
 		let mut group = producer.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-			.unwrap();
+		group.put("x");
 		_open.push(group);
 	}
 	let _open = producer.append_next().unwrap(); // the live edge, always protected
@@ -489,7 +454,7 @@ fn small_frame_write_expires_idle_siblings() {
 	let mut live = producer.append_next().unwrap(); // seq 1
 
 	elapse(&producer, Duration::from_secs(2));
-	live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
+	live.put("x");
 
 	let expired = !producer.state.read().data.lookup.contains_key(&0);
 	assert!(expired, "a small frame write runs expiry");
@@ -497,8 +462,6 @@ fn small_frame_write_expires_idle_siblings() {
 
 #[test]
 fn fresh_expiry_scan_does_not_wake_track_consumers() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	let producer = track_producer_expiring("test", cache::DEFAULT_EXPIRY);
 	producer.append_next().unwrap().finish().unwrap();
 	let mut live = producer.append_next().unwrap();
@@ -506,8 +469,7 @@ fn fresh_expiry_scan_does_not_wake_track_consumers() {
 	assert_eq!(consumer.assert_group().start, 1);
 	assert_eq!(consumer.assert_group().start, 0);
 
-	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(consumer.poll_recv_group(&waiter).is_pending());
 
 	// A frame write wakes the readers following the largest, and only them. The live group's
@@ -515,17 +477,13 @@ fn fresh_expiry_scan_does_not_wake_track_consumers() {
 	let mut follower = producer.subscribe(replay());
 	let noop = kio::Waiter::noop();
 	assert_eq!(follower.poll_largest(&noop), Poll::Ready(Some(Position::group(1))));
-	live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
-	let advanced = Arc::new(AtomicBool::new(false));
-	let largest = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(advanced.clone()))));
+	live.put("x");
+	let (advanced, largest) = Flag::waiter();
 	assert!(follower.poll_largest(&largest).is_pending());
 
-	live.write_frame(Frame::new(live.key_time(), b"y".as_slice())).unwrap();
-	assert!(
-		!woken.load(Ordering::SeqCst),
-		"a no-op expiry scan must not wake track consumers"
-	);
-	assert!(advanced.load(Ordering::SeqCst), "the frame advanced the largest");
+	live.put("y");
+	assert!(!woken.take(), "a no-op expiry scan must not wake track consumers");
+	assert!(advanced.take(), "the frame advanced the largest");
 }
 
 #[test]
@@ -594,22 +552,6 @@ fn frozen_timestamps_still_age_out_by_wall_clock() {
 	assert_eq!(drain(&mut producer.subscribe(budget)), vec![2]);
 }
 
-/// Groups that arrive at once are judged by media time, which convicts them before the
-/// wall clock can.
-#[test]
-#[cfg(feature = "async")]
-fn a_startup_burst_ages_out_by_media_time() {
-	let mut producer = track_producer("test", Info::timed());
-	for second in 0..5 {
-		append_at(&mut producer, second * 1000);
-	}
-
-	// Group N reaches N + 1 seconds against the 4s edge: groups 0 and 1 are 3s and 2s
-	// behind, past 1.5s. Their successors arrived just now.
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(1500)));
-	assert_eq!(drain(&mut subscriber), vec![4, 3, 2]);
-}
-
 /// A read parked on a superseded group is released by the wall clock alone: nothing is
 /// written after its successor arrives, so no write could wake it. That holds whether a
 /// driver collected the pool before the read parked or only after.
@@ -635,28 +577,18 @@ async fn a_parked_read_wakes_at_its_wall_deadline() {
 
 		// The successor never presents a frame, so media time never bounds the held group.
 		let _successor = producer.append_next().unwrap();
-		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 		if !primed {
 			elapse(&producer, Duration::ZERO);
-			assert!(
-				woken.swap(false, Ordering::SeqCst),
-				"{info:?}: the first collection never woke the read"
-			);
+			assert!(woken.take(), "{info:?}: the first collection never woke the read");
 			assert!(reading.poll_read_frame(&waiter).is_pending());
 		}
 
 		elapse(&producer, Duration::from_millis(900));
-		assert!(
-			!woken.load(Ordering::SeqCst),
-			"{info:?} primed={primed}: woken before the deadline"
-		);
+		assert!(!woken.take(), "{info:?} primed={primed}: woken before the deadline");
 		elapse(&producer, Duration::from_millis(100));
-		assert!(
-			woken.load(Ordering::SeqCst),
-			"{info:?} primed={primed}: the wall deadline never fired"
-		);
+		assert!(woken.take(), "{info:?} primed={primed}: the wall deadline never fired");
 		let result = reading.poll_read_frame(&waiter);
 		assert!(
 			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
@@ -704,9 +636,7 @@ async fn the_latest_whole_group_never_ages() {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::ZERO));
 	elapse(&producer, Duration::ZERO);
 	let mut group = producer.append_empty(Timestamp::ZERO).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x")))
-		.unwrap();
+	group.put_at(0, "x");
 	group.finish_at(40).unwrap();
 
 	elapse(&producer, Duration::from_secs(1));
@@ -748,20 +678,16 @@ async fn a_frameless_successor_ages_its_predecessor() {
 		let mut reading = subscriber.assert_group();
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 		let _successor = producer.create_empty(group::Info { start: 1 }).unwrap();
-		assert!(
-			woken.swap(false, Ordering::SeqCst),
-			"{info:?}: the header never woke the read"
-		);
+		assert!(woken.take(), "{info:?}: the header never woke the read");
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 
 		elapse(&producer, Duration::from_millis(900));
-		assert!(!woken.load(Ordering::SeqCst), "{info:?}: woken before the deadline");
+		assert!(!woken.take(), "{info:?}: woken before the deadline");
 		elapse(&producer, Duration::from_millis(100));
-		assert!(woken.load(Ordering::SeqCst), "{info:?}: the wall deadline never fired");
+		assert!(woken.take(), "{info:?}: the wall deadline never fired");
 		let result = reading.poll_read_frame(&waiter);
 		assert!(
 			matches!(result, Poll::Ready(Err(Error::Stream(StreamError::Old)))),

@@ -7,11 +7,7 @@ use super::*;
 #[test]
 fn a_final_drop_leaves_a_finished_group() {
 	let producer = track_producer("test", Info::default());
-	producer
-		.create_empty(group::Info { start: 0 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(0);
 	let open = producer.create_empty(group::Info { start: 1 }).unwrap();
 	producer.drop_groups(0..2);
 
@@ -42,14 +38,12 @@ async fn a_drop_leaves_a_group_a_fetched_head_serves() {
 	for key in 0..2 {
 		let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-			.unwrap();
+		live.put("delta");
 		let fetch = consumer.fetch_group(key, None);
 		let request = dynamic.requested_fill_group().await.unwrap();
 		let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"snapshot"[..], b"delta"] {
-			head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-				.unwrap();
+			head.put(bytes::Bytes::from_static(payload));
 		}
 		head.finish().unwrap();
 		fetch.await.unwrap();
@@ -85,8 +79,7 @@ async fn a_group_given_up_for_now_is_asked_again() {
 		let producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
-		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"a")))
-			.unwrap();
+		live.put("a");
 		let held = match how {
 			"abort" => {
 				live.abort();
@@ -130,13 +123,11 @@ async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer
 	let consumer = producer.consume();
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	let _fetch = consumer.fetch_group(0, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
-		.unwrap();
+	head.put("snapshot");
 	(live, head)
 }
 
@@ -179,8 +170,7 @@ async fn a_head_that_finishes_wins_over_a_final_drop() {
 	let (_live, mut head) = arriving_head(&producer).await;
 
 	producer.drop_groups(0..1);
-	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	head.put("delta");
 	let head = head.finish().unwrap();
 	{
 		let state = producer.state.read();
@@ -210,21 +200,19 @@ async fn fetch_fills_the_head_of_a_live_group() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 
 	let fetch = consumer.fetch_group(0, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 	assert_eq!(fetch.await.unwrap().index(), 0);
 
 	// Arrival order hands out the fetched copy, from its first frame.
 	let mut sub = producer.subscribe(None);
-	let mut group = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let mut group = sub.assert_group();
 	assert_eq!(
 		group.read_frame().await.unwrap().unwrap().payload,
 		bytes::Bytes::from_static(b"snapshot")
@@ -232,10 +220,9 @@ async fn fetch_fills_the_head_of_a_live_group() {
 
 	// An abandoned fetch leaves the live group in its slot, still written by the feed.
 	head.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta2")))
-		.unwrap();
+	live.put("delta2");
 	let mut sub = producer.subscribe(None);
-	let group = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let group = sub.assert_group();
 	// Positioning at the start clamps up to the live group's first frame.
 	let mut group = group.with_range(0..);
 	assert_eq!(group.index(), 1);
@@ -255,8 +242,7 @@ async fn a_bounded_read_fills_the_head_of_a_live_group() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	live.finish().unwrap();
 
 	let mut sub = producer.subscribe(replay().with_range(0..1));
@@ -275,8 +261,7 @@ async fn a_bounded_read_fills_the_head_of_a_live_group() {
 	assert_eq!(request.frame_start(), 0);
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 	head.finish().unwrap();
 	let (frames, ended) = reading.await.unwrap();
@@ -294,8 +279,7 @@ async fn a_head_fill_is_judged_against_the_reader_window() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	live.finish().unwrap();
 	let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
 	newer
@@ -317,8 +301,7 @@ async fn a_head_fill_is_judged_against_the_reader_window() {
 		.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 	head.finish().unwrap();
 	assert_eq!(reading.await.unwrap(), (Some(0), true));
@@ -335,22 +318,16 @@ fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	live.finish().unwrap();
 	let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
-	newer
-		.write_frame(Frame::new(
-			Timestamp::from_millis(1).unwrap(),
-			bytes::Bytes::from_static(b"x"),
-		))
-		.unwrap();
+	newer.put_at(1, "x");
 	newer.finish().unwrap();
 
 	let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
 	let (flag, waiter) = Flag::waiter();
 	assert!(ordered.poll_next_group(&waiter).is_pending(), "the head is still asked");
-	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	let request = dynamic.expect_fill_group("a fill is asked");
 	assert_eq!(request.key(), 0);
 	flag.take();
 
@@ -358,6 +335,31 @@ fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 	assert!(flag.take(), "the budget giving up the head wakes the read");
 	assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 1));
 	drop(request);
+}
+
+/// Reads group 0 in order of a bounded read whose last group, 1, lacks its head, then asks that
+/// head and parks on it.
+#[cfg(feature = "async")]
+fn parked_on_the_last_head(producer: &Producer, waiter: &kio::Waiter) -> (Ordered, GroupFill) {
+	let dynamic = producer.requests();
+	let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
+	assert!(matches!(ordered.poll_next_group(waiter), Poll::Ready(Ok(Some(group))) if group.start == 0));
+	assert!(ordered.poll_next_group(waiter).is_pending(), "the head is still asked");
+	let request = dynamic.expect_fill_group("a fill is asked");
+	assert_eq!(request.key(), 1);
+	(ordered, request)
+}
+
+/// A track of group 0 and a group 1 lacking its head.
+#[cfg(feature = "async")]
+fn missing_the_last_head() -> Producer {
+	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(100)));
+	producer.put_group(0, "x");
+	let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
+	live.start_at(1).unwrap();
+	live.put_at(1, "delta");
+	live.finish_at(2).unwrap();
+	producer
 }
 
 /// A bounded ordered read whose last group lacks its head ends once the budget gives that
@@ -368,34 +370,14 @@ fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 #[cfg(feature = "async")]
 fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 	for finished in [false, true] {
-		let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(100)));
-		let dynamic = producer.requests();
-
-		let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
-		first
-			.write_frame(Frame::new(first.key_time(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
-		first.finish().unwrap();
-		let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
-		live.start_at(1).unwrap();
-		live.write_frame(Frame::new(
-			Timestamp::from_millis(1).unwrap(),
-			bytes::Bytes::from_static(b"delta"),
-		))
-		.unwrap();
-		live.finish_at(2).unwrap();
+		let producer = missing_the_last_head();
 		// Only the publisher max age sees the successor beyond the reader's end.
 		write_group(&producer, 2);
 		if finished {
 			producer.finish_shared().unwrap();
 		}
-
-		let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
 		let (flag, waiter) = Flag::waiter();
-		assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 0));
-		assert!(ordered.poll_next_group(&waiter).is_pending(), "the head is still asked");
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-		assert_eq!(request.key(), 1);
+		let (mut ordered, _request) = parked_on_the_last_head(&producer, &waiter);
 		flag.take();
 
 		elapse(&producer, Duration::from_millis(200));
@@ -407,7 +389,6 @@ fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 			matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(None))),
 			"finished {finished}"
 		);
-		drop(request);
 	}
 }
 
@@ -418,30 +399,10 @@ fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 #[cfg(feature = "async")]
 fn a_bounded_ordered_read_waits_on_the_newest_head() {
 	for filled in [true, false] {
-		let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(100)));
-		let dynamic = producer.requests();
-
-		let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
-		first
-			.write_frame(Frame::new(first.key_time(), bytes::Bytes::from_static(b"x")))
-			.unwrap();
-		first.finish().unwrap();
-		let mut live = producer.create_empty(group::Info { start: 1 }).unwrap();
-		live.start_at(1).unwrap();
-		live.write_frame(Frame::new(
-			Timestamp::from_millis(1).unwrap(),
-			bytes::Bytes::from_static(b"delta"),
-		))
-		.unwrap();
-		live.finish_at(2).unwrap();
+		let producer = missing_the_last_head();
 		producer.finish_shared().unwrap();
-
-		let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
 		let (flag, waiter) = Flag::waiter();
-		assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 0));
-		assert!(ordered.poll_next_group(&waiter).is_pending(), "the head is still asked");
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-		assert_eq!(request.key(), 1);
+		let (mut ordered, request) = parked_on_the_last_head(&producer, &waiter);
 
 		elapse(&producer, Duration::from_millis(200));
 		assert!(
@@ -451,9 +412,8 @@ fn a_bounded_ordered_read_waits_on_the_newest_head() {
 		flag.take();
 		if filled {
 			let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-			for payload in [&b"snapshot"[..], b"delta"] {
-				head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-					.unwrap();
+			for payload in ["snapshot", "delta"] {
+				head.put(payload);
 			}
 			head.finish().unwrap();
 			assert!(flag.take(), "the fill wakes the read");
@@ -461,13 +421,7 @@ fn a_bounded_ordered_read_waits_on_the_newest_head() {
 		} else {
 			drop(producer);
 			assert!(flag.take(), "the close wakes the read");
-			let next = ordered.poll_next_group(&waiter);
-			assert!(
-				matches!(next, Poll::Ready(Ok(None))),
-				"{:?}",
-				next.map(|next| next.map(|group| group.map(|group| group.start)))
-			);
-			drop(request);
+			assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(None))));
 		}
 	}
 }
@@ -484,22 +438,16 @@ async fn a_head_still_asked_goes_stale_within_the_window() {
 
 		let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 		live.start_at(1).unwrap();
-		live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-			.unwrap();
+		live.put("delta");
 		live.finish().unwrap();
 
 		let mut sub = producer.subscribe(superseding(1));
 		assert!(sub.recv_group().now_or_never().is_none(), "the head is still asked");
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+		let request = dynamic.expect_fill_group("a fill is asked");
 		assert_eq!(request.key(), 0);
 
 		let mut newer = producer.create_empty(group::Info { start: 1 }).unwrap();
-		newer
-			.write_frame(Frame::new(
-				Timestamp::from_millis(1).unwrap(),
-				bytes::Bytes::from_static(b"x"),
-			))
-			.unwrap();
+		newer.put_at(1, "x");
 		newer.finish().unwrap();
 		if evict {
 			producer.modify().unwrap().evict_group(0, group::Abort::Evicted);
@@ -529,11 +477,7 @@ async fn answered_heads_go_out_in_the_subscription_order() {
 		for key in 0..2 {
 			let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 			live.start_at(1).unwrap();
-			live.write_frame(Frame::new(
-				crate::Timestamp::unscaled(live.start),
-				bytes::Bytes::from_static(b"delta"),
-			))
-			.unwrap();
+			live.put_unscaled("delta");
 			live.finish().unwrap();
 		}
 
@@ -549,17 +493,13 @@ async fn answered_heads_go_out_in_the_subscription_order() {
 		assert_eq!(requests.len(), 2, "{order:?}: both heads are asked");
 		for request in requests {
 			let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-			head.write_frame(Frame::new(
-				crate::Timestamp::unscaled(head.start),
-				bytes::Bytes::from_static(b"snapshot"),
-			))
-			.unwrap();
+			head.put_unscaled("snapshot");
 			head.finish().unwrap();
 		}
 
 		let mut got = Vec::new();
 		for _ in 0..2 {
-			let group = sub.recv_group().now_or_never().unwrap().unwrap().expect("a head");
+			let group = sub.assert_group();
 			got.push(group.start);
 		}
 		assert_eq!(got, expected, "{order:?}");
@@ -579,28 +519,20 @@ async fn a_head_answered_outside_the_ranges_is_not_handed_out() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(
-		crate::Timestamp::unscaled(live.start),
-		bytes::Bytes::from_static(b"delta"),
-	))
-	.unwrap();
+	live.put_unscaled("delta");
 	live.finish().unwrap();
 	framed(&producer, 1, 1).finish().unwrap();
 
 	let mut sub = producer.subscribe(replay().with_range(0..2));
-	let group = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let group = sub.assert_group();
 	assert_eq!(group.start, 1);
 	assert!(sub.recv_group().now_or_never().is_none(), "group 0 waits on its head");
-	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	let request = dynamic.expect_fill_group("a fill is asked");
 	assert_eq!(request.key(), 0);
 
 	sub.update(replay().with_range(1..2)).unwrap();
 	let mut head = request.accept(Info::default()).unwrap().expect("a fresh group");
-	head.write_frame(Frame::new(
-		crate::Timestamp::unscaled(head.start),
-		bytes::Bytes::from_static(b"snapshot"),
-	))
-	.unwrap();
+	head.put_unscaled("snapshot");
 	head.finish().unwrap();
 	assert!(
 		matches!(sub.recv_group().now_or_never(), Some(Ok(None))),
@@ -618,11 +550,7 @@ async fn a_bounded_read_gives_up_a_group_whose_head_is_refused() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(
-		crate::Timestamp::unscaled(live.start),
-		bytes::Bytes::from_static(b"delta"),
-	))
-	.unwrap();
+	live.put_unscaled("delta");
 	live.finish().unwrap();
 	framed(&producer, 1, 1).finish().unwrap();
 
@@ -656,8 +584,7 @@ async fn a_refused_end_leaves_every_copy_uncapped() {
 	// The live copy holds frames 0 and 1, the fetched head frames 0 to 2.
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
-		.unwrap();
+	live.put("delta");
 	let fetch = consumer.fetch_group(0, None);
 	let mut head = dynamic
 		.requested_fill_group()
@@ -672,7 +599,7 @@ async fn a_refused_end_leaves_every_copy_uncapped() {
 		} else {
 			b"delta".as_slice()
 		};
-		head.write_frame(Frame::new(head.key_time(), payload)).unwrap();
+		head.put(payload);
 	}
 	fetch.await.unwrap();
 
@@ -681,8 +608,7 @@ async fn a_refused_end_leaves_every_copy_uncapped() {
 		Err(Error::ProtocolViolation)
 	));
 	assert_eq!(producer.finished(), None);
-	live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
-		.unwrap();
+	live.put("delta");
 }
 
 /// A live group with a fetched head: group 0, fed from frame 1, plus a two-frame head.
@@ -693,15 +619,13 @@ async fn live_group_with_head(producer: &Producer) -> (group::Producer, group::F
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 
 	let fetch = consumer.fetch_group(0, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 	let head = head.finish().unwrap();
 	assert_eq!(fetch.await.unwrap().index(), 0);
@@ -719,13 +643,11 @@ async fn a_fetched_heads_end_bounds_the_span() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	let fetch = consumer.fetch_group(0, None);
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
-	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
-		.unwrap();
+	head.put("snapshot");
 	let _head = head.finish_at(20).unwrap();
 	assert_eq!(fetch.await.unwrap().index(), 0);
 
@@ -747,9 +669,7 @@ async fn live_group_under_a_writing_head(live: Option<Error>) -> (Producer, grou
 
 	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 	group.start_at(1).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	group.put("delta");
 	let _fetch = consumer.fetch_group(0, None);
 	let mut head = dynamic
 		.requested_fill_group()
@@ -759,8 +679,7 @@ async fn live_group_under_a_writing_head(live: Option<Error>) -> (Producer, grou
 		.unwrap()
 		.expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 
 	match live {
@@ -779,8 +698,6 @@ async fn live_group_under_a_writing_head(live: Option<Error>) -> (Producer, grou
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_fetched_head_settles_the_end_once_it_finishes() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	for live in [
 		Some(Error::Stream(StreamError::Cancel)),
 		Some(Error::Stream(StreamError::Evicted)),
@@ -788,8 +705,7 @@ async fn a_fetched_head_settles_the_end_once_it_finishes() {
 	] {
 		for polled in [false, true] {
 			let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
-			let woken = Arc::new(AtomicBool::new(false));
-			let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+			let (woken, waiter) = Flag::waiter();
 			if polled {
 				assert!(
 					producer.poll_closed(&waiter).is_pending(),
@@ -798,10 +714,7 @@ async fn a_fetched_head_settles_the_end_once_it_finishes() {
 			}
 			head.finish().unwrap();
 			if polled {
-				assert!(
-					woken.load(Ordering::SeqCst),
-					"{live:?}: the head finishing wakes the wait"
-				);
+				assert!(woken.take(), "{live:?}: the head finishing wakes the wait");
 				assert!(matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))), "{live:?}");
 			}
 
@@ -825,19 +738,13 @@ async fn a_fetched_head_settles_the_end_once_it_finishes() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	for (live, settles) in [(None, true), (Some(Error::Stream(StreamError::App(5))), false)] {
 		let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(producer.poll_closed(&waiter).is_pending(), "{live:?}");
 
 		head.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-		assert!(
-			woken.load(Ordering::SeqCst),
-			"{live:?}: the head aborting wakes the wait"
-		);
+		assert!(woken.take(), "{live:?}: the head aborting wakes the wait");
 		assert_eq!(producer.poll_closed(&waiter).is_ready(), settles, "{live:?}");
 		producer.clone().abort(Error::Timeout).unwrap();
 		let outcome = producer.poll_closed(&kio::Waiter::noop());
@@ -876,8 +783,6 @@ async fn a_finished_head_settles_the_end_over_an_open_live_copy() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	for (err, parked) in [
 		(Error::Stream(StreamError::Cancel), false),
 		(Error::Stream(StreamError::Cancel), true),
@@ -888,11 +793,7 @@ async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 		let consumer = producer.consume();
 		let noop = kio::Waiter::noop();
 		// The feed delivered group 1 and never group 0, which a fetch asks of the source.
-		producer
-			.create_empty(group::Info { start: 1 })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(1);
 
 		let fetch = consumer.fetch_group(0, None);
 		let mut fetched = dynamic
@@ -902,11 +803,8 @@ async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 			.accept(Info::timed())
 			.unwrap()
 			.expect("a fresh group");
-		fetched
-			.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"backfill")))
-			.unwrap();
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		fetched.put("backfill");
+		let (woken, waiter) = Flag::waiter();
 		if parked {
 			producer.finish_at(Position::group(2)).unwrap();
 			assert!(
@@ -917,10 +815,7 @@ async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 		fetched.handle().abort(err.clone()).unwrap();
 		drop(fetch);
 		if parked {
-			assert!(
-				woken.load(Ordering::SeqCst),
-				"{err:?}: the fetch failing wakes the wait"
-			);
+			assert!(woken.take(), "{err:?}: the fetch failing wakes the wait");
 		} else {
 			producer.finish_at(Position::group(2)).unwrap();
 		}
@@ -947,8 +842,7 @@ async fn a_fetched_head_holds_the_largest_open() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	assert_eq!(
 		reader.poll_largest(&noop),
 		Poll::Ready(Some(Position { group: 0, frame: 1 }))
@@ -958,16 +852,14 @@ async fn a_fetched_head_holds_the_largest_open() {
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let mut head = request.accept(Info::timed()).unwrap().expect("a fresh group");
 	for payload in [&b"snapshot"[..], b"delta"] {
-		head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(payload)))
-			.unwrap();
+		head.put(bytes::Bytes::from_static(payload));
 	}
 
 	live.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	let _producer = producer.finish().unwrap();
 	assert!(reader.poll_largest(&noop).is_pending(), "the head still writes");
 
-	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"more")))
-		.unwrap();
+	head.put("more");
 	assert_eq!(
 		reader.poll_largest(&noop),
 		Poll::Ready(Some(Position { group: 0, frame: 2 }))
@@ -1057,8 +949,7 @@ async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"delta")))
-		.unwrap();
+	live.put("delta");
 	let live = live.finish().unwrap();
 	let fetch = consumer.fetch_group(0, None);
 	let mut head = dynamic
@@ -1068,8 +959,7 @@ async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 		.accept(Info::timed())
 		.unwrap()
 		.expect("a fresh group");
-	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-		.unwrap();
+	head.put(bytes::Bytes::from(vec![0u8; 10_000]));
 	head.finish().unwrap();
 	drop(fetch.await.unwrap());
 	if abort_live {
@@ -1078,8 +968,7 @@ async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 
 	let mut next = producer.create_empty(group::Info { start: 1 }).unwrap();
 	for _ in 0..30 {
-		next.write_frame(Frame::new(next.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-			.unwrap();
+		next.put(bytes::Bytes::from(vec![0u8; 10_000]));
 	}
 	consumer.peek_group(0).is_none()
 }

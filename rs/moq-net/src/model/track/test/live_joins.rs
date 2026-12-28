@@ -19,9 +19,7 @@ fn a_live_join_reaches_back_by_its_max_age() {
 	// Measured from the newest frame, not the latest group's start.
 	let producer = half_second_groups();
 	let mut group = producer.create_empty(group::Info { start: 5500 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(5900).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(5900, "x");
 	let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
 	assert_eq!(ready_groups(&mut reader), vec![5500, 5000, 4500, 4000, 3500]);
 }
@@ -98,9 +96,7 @@ fn a_sequence_keyed_copy_reaches_back_by_first_frames() {
 	producer.starts_at_keys();
 	for key in 0..10 {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(key * 500).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(key * 500, "x");
 		group.finish().unwrap();
 	}
 	let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
@@ -120,26 +116,13 @@ fn a_live_join_reaches_back_past_an_aborted_group() {
 	let aborted = producer.create_empty(group::Info { start: 3000 }).unwrap();
 	aborted.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	let mut group = producer.create_empty(group::Info { start: 3500 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(3500).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(3500, "x");
 	group.finish().unwrap();
 	for _ in (4000..=5000).step_by(500) {
 		append_half_second(&mut producer);
 	}
 	let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
 	assert_eq!(ready_groups(&mut reader).last(), Some(&2500));
-}
-
-/// A newest group given up does not move the live edge: the join measures from the content
-/// still held, so it keeps the buffering prefix.
-#[test]
-fn a_live_join_measures_from_groups_still_held() {
-	let producer = half_second_groups();
-	let aborted = producer.create_empty(group::Info { start: 10_000 }).unwrap();
-	aborted.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-	let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
-	assert_eq!(ready_groups(&mut reader).last(), Some(&3000));
 }
 
 /// A live join that has not started yet reaches back by the max age an update replaced it
@@ -247,58 +230,80 @@ fn an_idle_copy_judges_its_answer_against_the_ended_feed() {
 	drop(resent);
 }
 
-/// Largest names a moq-transport object by its ID, which a sparse group's frame count
-/// does not give.
+/// Whether an idle copy holding group 2 with objects `ids`, then its END_OF_GROUP at `end` if
+/// any, takes an answer whose largest is `object` of that group.
 #[cfg(feature = "async")]
-#[test]
-fn an_idle_copy_judges_a_sparse_group_by_object_id() {
+fn idle_answered(ids: &[u64], end: Option<u64>, object: u64) -> (Producer, bool) {
+	use super::super::super::object::Fields;
+	let fields = |id| Fields {
+		id,
+		properties: Default::default(),
+	};
+	let mut producer = track_producer("test", None);
+	let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
 	let wire = group::Wire {
-		sparse: true,
+		sparse: end.is_none(),
 		first_object: true,
 		first_id: 0,
 		extensions: false,
-		has_end: false,
+		has_end: end.is_some(),
 		hole: None,
 		last: None,
 	};
+	group.set_wire(wire).unwrap();
+	for id in ids {
+		let header = frame::Header {
+			info: frame::Info {
+				size: 1,
+				timestamp: Timestamp::unscaled(2),
+			},
+			fields: Some(Arc::new(fields(*id))),
+			inflated: None,
+		};
+		let mut frame = group.create_object(header).unwrap();
+		frame.write(&b"x"[..]).unwrap();
+		group = frame.finish().unwrap();
+	}
+	if let Some(end) = end {
+		group.set_end_object(fields(end)).unwrap();
+	}
+	group.finish().unwrap();
+	producer.set_idle();
+	// An Object ID, which the cache does not record.
+	let answered = producer.set_live(
+		Some(Position {
+			group: 2,
+			frame: object,
+		}),
+		None,
+		None,
+	);
+	(producer, answered.is_ok())
+}
+
+/// Largest names a moq-transport object by its ID, which a sparse group's frame count
+/// does not give. It never counts the END_OF_GROUP a publisher sends past a group's last
+/// object, so the answer to a group held with its terminal object is the object before it.
+#[cfg(feature = "async")]
+#[test]
+fn an_idle_copy_judges_its_answer_by_object_id() {
 	for (object, ok) in [(50, false), (100, true)] {
-		let mut producer = track_producer("test", None);
-		let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
-		group.set_wire(wire.clone()).unwrap();
-		for id in [0, 100] {
-			let mut frame = group
-				.create_object(frame::Header {
-					info: frame::Info {
-						size: 1,
-						timestamp: Timestamp::unscaled(2),
-					},
-					fields: Some(Arc::new(super::super::super::object::Fields {
-						id,
-						properties: Default::default(),
-					})),
-					inflated: None,
-				})
-				.unwrap();
-			frame.write(&b"x"[..]).unwrap();
-			group = frame.finish().unwrap();
-		}
-		group.finish().unwrap();
-		producer.set_idle();
-		let answered = producer.set_live(
-			Some(Position {
-				group: 2,
-				frame: object,
-			}),
-			// An Object ID, which the cache does not record.
-			None,
-			None,
-		);
+		let (producer, answered) = idle_answered(&[0, 100], None, object);
+		assert_eq!(answered, ok, "object {object}");
 		// Judged in Object IDs, but the largest stays at what the cache holds.
 		if ok {
 			let held = Position { group: 2, frame: 1 };
 			assert_eq!(producer.subscribe(replay()).largest().now_or_never(), Some(Some(held)));
 		}
-		assert_eq!(answered.is_ok(), ok, "object {object}");
+	}
+	for (ids, object, ok) in [
+		(&[0][..], 0, true),
+		(&[0], 1, true),
+		(&[0, 1], 0, false),
+		(&[0, 1], 1, true),
+	] {
+		let (_, answered) = idle_answered(ids, Some(ids.len() as u64), object);
+		assert_eq!(answered, ok, "{ids:?}, answer {object}");
 	}
 }
 
@@ -350,62 +355,6 @@ fn a_mid_group_timed_copy_is_not_sparse_when_its_ids_skip() {
 			group = frame.finish().unwrap();
 		}
 		assert!(!group.wire().unwrap().sparse, "{version:?}");
-	}
-}
-
-/// Largest never counts the END_OF_GROUP a publisher sends past a group's last object, so
-/// the answer to a group the copy holds with its terminal object is the object before it.
-#[cfg(feature = "async")]
-#[test]
-fn an_idle_copy_judges_its_answer_below_a_terminal_object() {
-	let wire = group::Wire {
-		sparse: false,
-		first_object: true,
-		first_id: 0,
-		extensions: false,
-		has_end: true,
-		hole: None,
-		last: None,
-	};
-	// A group of `objects` objects 0.., then its END_OF_GROUP, offered each answer.
-	for (objects, object, ok) in [(1, 0, true), (1, 1, true), (2, 0, false), (2, 1, true)] {
-		let mut producer = track_producer("test", None);
-		let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
-		group.set_wire(wire.clone()).unwrap();
-		for id in 0..objects {
-			let mut frame = group
-				.create_object(frame::Header {
-					info: frame::Info {
-						size: 1,
-						timestamp: Timestamp::unscaled(2),
-					},
-					fields: Some(Arc::new(super::super::super::object::Fields {
-						id,
-						properties: Default::default(),
-					})),
-					inflated: None,
-				})
-				.unwrap();
-			frame.write(&b"x"[..]).unwrap();
-			group = frame.finish().unwrap();
-		}
-		group
-			.set_end_object(super::super::super::object::Fields {
-				id: objects,
-				properties: Default::default(),
-			})
-			.unwrap();
-		group.finish().unwrap();
-		producer.set_idle();
-		let answered = producer.set_live(
-			Some(Position {
-				group: 2,
-				frame: object,
-			}),
-			None,
-			None,
-		);
-		assert_eq!(answered.is_ok(), ok, "{objects} objects, answer {object}");
 	}
 }
 

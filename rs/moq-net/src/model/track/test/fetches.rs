@@ -48,7 +48,7 @@ async fn a_frame_limit_fills_a_copy_of_those_frames_alone() {
 	};
 	let write = |group: &mut group::Producer, count: u8| {
 		for frame in 0..count {
-			group.write_frame(Frame::new(group.key_time(), vec![frame])).unwrap();
+			group.put(vec![frame]);
 		}
 	};
 
@@ -115,7 +115,7 @@ async fn a_copy_filled_to_its_limit_declares_no_end() {
 		let asked = requests.requested_fill_group().await.unwrap();
 		let mut slice = asked.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in 0..frames {
-			slice.write_frame(Frame::new(slice.key_time(), &b"a"[..])).unwrap();
+			slice.put("a");
 		}
 		let end = slice.start + 1;
 		let held = fetching.now_or_never().unwrap().unwrap();
@@ -135,11 +135,7 @@ fn only_a_whole_backfill_clears_an_unscoped_drop() {
 			group::Bounds::default(),
 		] {
 			let producer = track_producer("test", Info::default());
-			producer
-				.create_empty(group::Info { start: 1 })
-				.unwrap()
-				.finish()
-				.unwrap();
+			producer.put_empty(1);
 			producer.give_up(0..1, hole.clone());
 			let _group = producer
 				.state
@@ -202,9 +198,7 @@ async fn fetch_cache_hit() {
 
 	// Produce a cached group.
 	let mut group = producer.append_next().unwrap(); // seq 0
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hello")))
-		.unwrap();
+	group.put("hello");
 	group.finish().unwrap();
 
 	// A cached group resolves immediately and never queues a request. `peek_group`
@@ -229,15 +223,14 @@ async fn fetch_group_given_up() {
 		let consumer = producer.consume();
 		let mut pending = consumer.fetch_group(5, None);
 		let _unanswered = requests.requested_fill_group().await.unwrap();
-		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(kio::Task::poll(&mut *pending, &waiter).is_pending());
 		if skip {
 			requests.skip_groups(5..7);
 		} else {
 			requests.drop_groups(5..7).unwrap();
 		}
-		assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+		assert!(woken.take());
 		for fetch in [pending, consumer.fetch_group(6, None)] {
 			let result = fetch.now_or_never().expect("no fill answer needed");
 			if skip {
@@ -262,7 +255,7 @@ async fn fetch_group_refills_old_and_evicted() {
 			producer.evict(0);
 		}
 		let mut fetch = producer.consume().fetch_group(0, None);
-		let fill = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		let fill = requests.expect_fill_group("a fill is asked");
 		producer.give_up(0..1, Hole::stale(Duration::ZERO));
 		assert!(kio::Task::poll(&mut *fetch, &kio::Waiter::noop()).is_pending());
 		fill.accept(Info::timed()).unwrap().unwrap().finish().unwrap();
@@ -284,19 +277,13 @@ async fn fetch_miss_signals_dynamic() {
 	let mut pending = consumer.fetch_group(5, group::Fetch::default().with_priority(7));
 	assert!(kio::Task::poll(&mut *pending, &kio::Waiter::noop()).is_pending());
 
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	assert_eq!(req.key(), 5);
 	assert_eq!(req.priority(), 7);
 
 	// Serve it by accepting the request; the fetch then resolves.
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
-		.unwrap();
+	group.put("hi");
 	group.finish().unwrap();
 
 	let mut g = pending.await.unwrap();
@@ -312,11 +299,7 @@ async fn fetch_miss_rejects() {
 	let consumer = producer.consume();
 
 	let pending = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 
 	req.reject(Error::Stream(StreamError::Cancel));
 	assert!(matches!(pending.await, Err(Error::Stream(StreamError::Cancel))));
@@ -332,11 +315,7 @@ async fn fetch_miss_drop_rejects() {
 	let consumer = producer.consume();
 
 	let pending = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 
 	drop(req);
 	assert!(matches!(pending.await, Err(Error::Stream(StreamError::NotFound))));
@@ -352,11 +331,7 @@ async fn fetch_request_unused_once_every_fetch_leaves() {
 	let consumer = producer.consume();
 
 	let first = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let second = consumer.fetch_group(5, None);
 
 	drop(first);
@@ -365,11 +340,7 @@ async fn fetch_request_unused_once_every_fetch_leaves() {
 	assert!(!req.is_wanted());
 
 	let retry = consumer.fetch_group(5, None);
-	let fresh = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the retry queues a fresh request")
-		.unwrap();
+	let fresh = dynamic.expect_fill_group("the retry queues a fresh request");
 	drop(req);
 	assert!(fresh.is_wanted());
 	fresh
@@ -560,22 +531,14 @@ async fn fetch_after_the_last_caller_left_is_not_dropped() {
 	let consumer = producer.consume();
 
 	let first = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	drop(first);
 
 	let mut retry = consumer.fetch_group(5, None);
 	drop(req);
 	assert!(kio::Task::poll(&mut *retry, &kio::Waiter::noop()).is_pending());
 
-	let fresh = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the retry queues a fresh request")
-		.unwrap();
+	let fresh = dynamic.expect_fill_group("the retry queues a fresh request");
 	fresh
 		.accept(Info::timed())
 		.unwrap()
@@ -595,27 +558,17 @@ async fn fetch_accept_after_withdrawal_caches_the_group() {
 	let consumer = producer.consume();
 
 	let first = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	drop(first);
 
 	let retry = consumer.fetch_group(5, None);
-	let fresh = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the retry queues a fresh request")
-		.unwrap();
+	let fresh = dynamic.expect_fill_group("the retry queues a fresh request");
 
 	let mut group = req
 		.accept(Info::timed())
 		.expect("a withdrawn request still accepts")
 		.expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
-		.unwrap();
+	group.put("hi");
 	group.finish().unwrap();
 
 	let mut fetched = retry.await.unwrap();
@@ -644,15 +597,9 @@ async fn fetch_hit_keeps_the_group_wanted() {
 	let consumer = producer.consume();
 
 	let first = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	group.put("head");
 	drop(first.await.unwrap());
 
 	let hit = consumer.fetch_group(5, None);
@@ -683,9 +630,7 @@ async fn bounded_transport_copies_never_answer_whole_fetches() {
 	assert_eq!((fill.frame_start(), fill.frame_end()), (0, Some(4)));
 	let mut prefix = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 	for _ in 0..4 {
-		prefix
-			.write_frame(Frame::new(prefix.key_time(), b"prefix".as_slice()))
-			.unwrap();
+		prefix.put("prefix");
 	}
 	prefix.finish().unwrap();
 	let mut bounded = bounded.await.unwrap().with_range(2..).with_end(Some(4));
@@ -712,9 +657,7 @@ async fn bounded_transport_copies_never_answer_whole_fetches() {
 	assert_eq!((fill.frame_start(), fill.frame_end()), (0, None));
 	let mut complete = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 	for _ in 0..6 {
-		complete
-			.write_frame(Frame::new(complete.key_time(), b"prefix".as_slice()))
-			.unwrap();
+		complete.put("prefix");
 	}
 	complete.finish().unwrap();
 	let mut whole = whole.await.unwrap();
@@ -734,8 +677,7 @@ async fn bounded_tail_refills_coalesce_behind_a_live_copy() {
 	let consumer = producer.consume();
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(200).unwrap();
-	live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
-		.unwrap();
+	live.put("live");
 	for start in (1..100).rev() {
 		let fetched = consumer.fetch_range(
 			0,
@@ -750,8 +692,7 @@ async fn bounded_tail_refills_coalesce_behind_a_live_copy() {
 		let fill = dynamic.requested_fill_group().await.unwrap();
 		assert_eq!((fill.frame_start(), fill.frame_end()), (start, Some(start + 1)));
 		let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-		tail.write_frame(Frame::new(tail.key_time(), b"tail".as_slice()))
-			.unwrap();
+		tail.put("tail");
 		tail.finish().unwrap();
 		assert_eq!(fetched.await.unwrap().index(), start);
 		assert_eq!(producer.state.read().data.lookup[&0].copies().count(), 2);
@@ -778,8 +719,7 @@ async fn a_displaced_bounded_fill_still_answers_its_fetch() {
 	let consumer = producer.consume();
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(200).unwrap();
-	live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
-		.unwrap();
+	live.put("live");
 	let range = |start, end| FetchOptions {
 		options: group::Fetch {
 			frame_start: start,
@@ -792,9 +732,7 @@ async fn a_displaced_bounded_fill_still_answers_its_fetch() {
 		assert_eq!((fill.frame_start(), fill.frame_end()), (frames.start, Some(frames.end)));
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 		for _ in frames {
-			group
-				.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
-				.unwrap();
+			group.put("tail");
 		}
 		group.finish().unwrap();
 	};
@@ -816,15 +754,12 @@ async fn a_bounded_fill_never_displaces_a_whole_tail() {
 	let consumer = producer.consume();
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(200).unwrap();
-	live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
-		.unwrap();
+	live.put("live");
 	let fill = async |start: u64, end: Option<u64>| {
 		let fill = dynamic.requested_fill_group().await.unwrap();
 		assert_eq!((fill.frame_start(), fill.frame_end()), (start, end));
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), b"tail".as_slice()))
-			.unwrap();
+		group.put("tail");
 		group
 	};
 	let tail = consumer.fetch_group(
@@ -871,9 +806,7 @@ async fn a_track_abort_ends_uncached_copies() {
 			(frames.options.frame_start, frames.end)
 		);
 		let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
-			.unwrap();
+		group.put("copy");
 		group
 	};
 	let fetch = async |key, frames: FetchOptions| {
@@ -885,8 +818,7 @@ async fn a_track_abort_ends_uncached_copies() {
 	for key in 0..2 {
 		let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
-			.unwrap();
+		live.put("live");
 		lives.push(live);
 	}
 	// A bounded copy beside a cached whole tail never enters the cache.
@@ -938,9 +870,7 @@ async fn a_track_abort_keeps_a_finished_bounded_copy() {
 		.unwrap()
 		.expect("a fresh group");
 	for _ in 0..2 {
-		group
-			.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
-			.unwrap();
+		group.put("copy");
 	}
 	group.finish().unwrap();
 	let mut fetched = fetch.await.unwrap();
@@ -969,16 +899,10 @@ async fn a_finished_bounded_copy_lets_the_end_settle() {
 	let fill = dynamic.requested_fill_group().await.unwrap();
 	assert_eq!(fill.frame_end(), Some(1));
 	let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), b"copy".as_slice()))
-		.unwrap();
+	group.put("copy");
 	// The end is reached while the copy is still being written, so only the abort
 	// can find it settled.
-	producer
-		.create_empty(group::Info { start: 1 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(1);
 	producer.finish_at(Position::group(2)).unwrap();
 	group.finish().unwrap();
 	fetch.await.unwrap();
@@ -1013,9 +937,7 @@ async fn a_back_cut_copy_never_answers_a_whole_group_reader() {
 			.accept(Info::timed())
 			.unwrap()
 			.expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), b"head".as_slice()))
-			.unwrap();
+		group.put("head");
 		group.finish().unwrap();
 		fetch.await.unwrap();
 	};
@@ -1025,8 +947,7 @@ async fn a_back_cut_copy_never_answers_a_whole_group_reader() {
 	for key in 0..2 {
 		let mut live = producer.create_empty(group::Info { start: key }).unwrap();
 		live.start_at(200).unwrap();
-		live.write_frame(Frame::new(live.key_time(), b"live".as_slice()))
-			.unwrap();
+		live.put("live");
 		bounded(key).await;
 		live.abort();
 	}
@@ -1077,19 +998,11 @@ async fn accepted_group_starts_at_the_request() {
 			..Default::default()
 		},
 	);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let _group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 
 	let mut whole = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the wider fetch misses and queues its own request")
-		.unwrap();
+	let req = dynamic.expect_fill_group("the wider fetch misses and queues its own request");
 	assert_eq!(req.frame_start(), 0);
 	assert!(kio::Task::poll(&mut *whole, &kio::Waiter::noop()).is_pending());
 }
@@ -1104,21 +1017,13 @@ async fn fetch_misses_an_abandoned_group() {
 	let consumer = producer.consume();
 
 	let first = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let group = req.accept(Info::timed()).unwrap().expect("a fresh group");
 	drop(first.await.unwrap());
 	assert!(group.handle().abort_unwanted(Error::Stream(StreamError::Cancel)));
 
 	let retry = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the retry queues a fresh request")
-		.unwrap();
+	let req = dynamic.expect_fill_group("the retry queues a fresh request");
 	req.accept(Info::timed())
 		.unwrap()
 		.expect("a fresh group")
@@ -1135,24 +1040,14 @@ async fn fetch_reject_does_not_poison_retry() {
 	let consumer = producer.consume();
 
 	let pending = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	req.reject(Error::Stream(StreamError::Cancel));
 	assert!(matches!(pending.await, Err(Error::Stream(StreamError::Cancel))));
 
 	let retry = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"retry")))
-		.unwrap();
+	group.put("retry");
 	group.finish().unwrap();
 
 	let mut group = retry.await.unwrap();
@@ -1172,9 +1067,7 @@ async fn fetch_ignores_a_group_that_starts_too_late() {
 	// The live subscription resumed mid-group, so only the tail is cached.
 	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 	group.start_at(3).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"tail")))
-		.unwrap();
+	group.put("tail");
 	group.finish().unwrap();
 
 	// A fetch for the tail is covered and resolves from the cache.
@@ -1201,9 +1094,7 @@ async fn fetch_ignores_a_group_that_starts_too_late() {
 
 	// Serving it replaces the too-narrow entry rather than colliding with it.
 	let mut whole = request.accept(Info::timed()).unwrap().expect("a fresh group");
-	whole
-		.write_frame(Frame::new(whole.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	whole.put("head");
 	whole.finish().unwrap();
 
 	let mut served = fetch.await.unwrap();
@@ -1290,9 +1181,7 @@ fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
 	assert!(kio::Task::poll(&mut *fetch, &waiter).is_pending());
 	let mut group = own.accept(1, None).unwrap().expect("a fresh group");
 	group.start_at(2).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
-		.unwrap();
+	group.put("from2");
 	group.finish().unwrap();
 	let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *fetch, &waiter) else {
 		panic!("the fetch reads the suffix");
@@ -1330,9 +1219,7 @@ fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
 		},
 	);
 	assert!(kio::Task::poll(&mut *suffix, &waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the suffix asks its source");
-	};
+	let fill = dynamic.expect_fill("the suffix asks its source");
 	assert_eq!(fill.start(), Position { group: 1, frame: 2 });
 	fill.group(1).drop_groups(1..2);
 	assert!(
@@ -1348,14 +1235,10 @@ fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
 		kio::Task::poll(&mut *whole, &waiter).is_pending(),
 		"the drop is not cached for the whole group"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the whole group asks its source again");
-	};
+	let fill = dynamic.expect_fill("the whole group asks its source again");
 	assert_eq!(fill.start(), Position { group: 1, frame: 0 });
 	let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"whole")))
-		.unwrap();
+	group.put("whole");
 	group.finish().unwrap();
 	let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *whole, &waiter) else {
 		panic!("the whole-group fetch reads the group");
@@ -1378,9 +1261,7 @@ fn answer_from(fill: &FillGroups, held: &[u64; 4]) {
 		};
 		group.start_at(from).unwrap();
 		for _ in from..4 {
-			group
-				.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
-				.unwrap();
+			group.put("x");
 		}
 		group.finish().unwrap();
 	}
@@ -1496,9 +1377,7 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 	// A handler numbers the frames from where it was asked to start, as `serve_fetch`
 	// does; that offset is what makes the cached group too narrow for the wider fetches.
 	group.start_at(5).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from5")))
-		.unwrap();
+	group.put("from5");
 	assert_eq!(narrow.await.unwrap().index(), 5);
 	assert_eq!(twin.await.unwrap().index(), 5);
 	assert!(futures_util::poll!(wider.as_mut()).is_pending());
@@ -1512,9 +1391,7 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 	);
 
 	let mut group = head.accept(None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from0")))
-		.unwrap();
+	group.put("from0");
 	assert_eq!(whole.await.unwrap().index(), 0);
 	assert_eq!(again.await.unwrap().index(), 0);
 	group.finish().unwrap();
@@ -1534,11 +1411,7 @@ async fn fetch_coalesces_concurrent() {
 	let second = consumer.fetch_group(5, group::Fetch::default().with_priority(7));
 	assert!(kio::Task::poll(&mut *first, &kio::Waiter::noop()).is_pending());
 
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	assert_eq!(req.key(), 5);
 	assert_eq!(req.priority(), 7);
 	assert!(
@@ -1551,9 +1424,7 @@ async fn fetch_coalesces_concurrent() {
 
 	// One accept resolves all of them.
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"hi")))
-		.unwrap();
+	group.put("hi");
 	group.finish().unwrap();
 
 	assert_eq!(first.await.unwrap().start, 5);
@@ -1570,11 +1441,7 @@ async fn fetch_coalesced_reject_fails_all() {
 
 	let first = consumer.fetch_group(5, None);
 	let second = consumer.fetch_group(5, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	req.reject(Error::Stream(StreamError::Cancel));
 
 	assert!(matches!(first.await, Err(Error::Stream(StreamError::Cancel))));
@@ -1583,11 +1450,7 @@ async fn fetch_coalesced_reject_fails_all() {
 	// The rejected attempt is gone: a retry starts a fresh one.
 	let mut retry = consumer.fetch_group(5, None);
 	assert!(kio::Task::poll(&mut *retry, &kio::Waiter::noop()).is_pending());
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	assert_eq!(req.key(), 5);
 }
 
@@ -1609,38 +1472,25 @@ async fn fetch_queued_fails_when_handlers_leave() {
 	assert!(fetch.read().is_empty());
 }
 
-#[kio::test]
+/// A fetch nothing can answer is not found rather than blocking for good: a miss on a track
+/// with no fill handler, and a group at or past the final key, which can never exist, so no
+/// handler is asked for it.
+#[test]
 #[cfg(feature = "async")]
-async fn fetch_miss_no_dynamic_not_found() {
-	// A track with no `Requests` can't serve old content, so a cache miss
-	// resolves to NotFound instead of blocking forever.
-	let producer = track_producer("test", Info::timed());
-	let _open = producer.append_next().unwrap(); // seq 0, but we miss on seq 5
-	let consumer = producer.consume();
-	assert!(matches!(
-		consumer.fetch_group(5, None).await,
-		Err(Error::Stream(StreamError::NotFound))
-	));
-}
-
-#[kio::test]
-#[cfg(feature = "async")]
-async fn fetch_past_final_not_found() {
-	let producer = track_producer("test", Info::timed());
-	let _open = producer.append_next().unwrap(); // seq 0
-	producer.finish_shared().unwrap(); // final_key = 1
-
-	// A group at or past the final key can never exist, even with a handler,
-	// so it resolves to NotFound.
-	let dynamic = producer.requests();
-	let consumer = producer.consume();
-	assert!(matches!(
-		consumer.fetch_group(5, None).await,
-		Err(Error::Stream(StreamError::NotFound))
-	));
-
-	// And it doesn't signal the dynamic handler.
-	assert!(dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending());
+fn a_fetch_nothing_can_answer_is_not_found() {
+	for ended in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let _open = producer.append_next().unwrap();
+		let dynamic = ended.then(|| {
+			producer.finish_shared().unwrap();
+			producer.requests()
+		});
+		let fetched = producer.consume().fetch_group(5, None).now_or_never();
+		assert!(matches!(fetched, Some(Err(Error::Stream(StreamError::NotFound)))));
+		if let Some(dynamic) = dynamic {
+			assert!(dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending());
+		}
+	}
 }
 
 /// A read naming every group it reads, as a lite-07 peer's fetch, counts once in `fetches`
@@ -1669,11 +1519,7 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 	let fetch = || Subscription {
 		session: true,
 		placed: [(0, 0)].into(),
-		..Subscription::default().with_ranges([Range {
-			start: Start::Time(0),
-			end: Some(0),
-			..Default::default()
-		}])
+		..Subscription::default().with_ranges([Range::from(Start::Time(0)).with_end(0)])
 	};
 
 	let request = Request::new(Arc::new(broadcast::Info::default()), "missing");
@@ -1693,14 +1539,7 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 	subscriber
 		.edit(Edit {
 			retire: Vec::new(),
-			add: vec![(
-				1,
-				Range {
-					start: Start::Time(1),
-					end: None,
-					..Default::default()
-				},
-			)],
+			add: vec![(1, Range::from(Start::Time(1)))],
 			placed: BTreeMap::new(),
 			feed: false,
 		})

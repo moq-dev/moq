@@ -63,11 +63,10 @@ fn an_open_read_asks_for_a_sealed_copys_final_group_before_it_ends() {
 		seal(&producer);
 		assert!(read(&waiter).is_pending(), "ordered={ordered}: 8000 is unknown");
 		assert_eq!(producer.subscription().unwrap().asks, [8000], "ordered={ordered}");
-		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let parked = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, parked) = Flag::waiter();
 		assert!(read(&parked).is_pending());
 		producer.time_starts([(8000, Some(2000))]);
-		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
+		assert!(woken.take(), "ordered={ordered}");
 		assert!(matches!(read(&waiter), Poll::Ready(Ok(None))), "ordered={ordered}");
 	}
 }
@@ -116,11 +115,10 @@ fn an_open_read_on_a_sealed_copy_wakes_at_its_final_groups_first_frame() {
 		for start in [0, 2000, 8000] {
 			assert!(matches!(read(&noop), Poll::Ready(Ok(Some(group))) if group.start == start));
 		}
-		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let parked = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, parked) = Flag::waiter();
 		assert!(read(&parked).is_pending(), "ordered={ordered}");
-		last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
-		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
+		last.put("x");
+		assert!(woken.take(), "ordered={ordered}");
 	}
 }
 
@@ -172,14 +170,10 @@ fn a_sealed_copys_largest_ends_once_no_join_asks_for_its_tail() {
 		edge.poll_largest(&kio::Waiter::noop()),
 		Poll::Ready(Some(Position::group(2000)))
 	);
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(edge.poll_largest(&waiter).is_pending());
 	drop(reader);
-	assert!(
-		woken.load(std::sync::atomic::Ordering::Relaxed),
-		"nothing asks for the tail any more"
-	);
+	assert!(woken.take(), "nothing asks for the tail any more");
 	assert_eq!(edge.poll_largest(&waiter), Poll::Ready(None));
 }
 
@@ -195,7 +189,7 @@ fn a_sealed_copy_holds_a_live_join_until_its_final_group_starts() {
 	assert!(reader.poll_recv_group(&noop).is_pending());
 	let mut last = producer.create_empty(group::Info { start: 8000 }).unwrap();
 	assert!(reader.poll_recv_group(&noop).is_pending(), "no frame measures 2000 yet");
-	last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
+	last.put("x");
 	last.finish().unwrap();
 	assert_eq!(drain_groups(&mut reader), [8000, 2000]);
 }
@@ -234,9 +228,7 @@ fn a_late_live_join_on_a_sealed_copy_starts_at_its_final_group() {
 				false => reader.poll_recv_group(&noop),
 			};
 			assert!(read(&mut reader).is_pending());
-			let mut last = producer.create_empty(group::Info { start: 8000 }).unwrap();
-			last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
-			last.finish().unwrap();
+			producer.put_group(8000, "x");
 			assert!(matches!(read(&mut reader), Poll::Ready(Ok(Some(group))) if group.start == 8000));
 			assert!(matches!(read(&mut reader), Poll::Ready(Ok(None))));
 			let start = reader.resolved_keys([0])[0].map(|range| range.start);
@@ -265,7 +257,7 @@ fn a_sealed_copy_asks_past_a_fetched_slice_of_its_final_group() {
 		panic!("no fill for the fetch");
 	};
 	let mut slice = fill.accept(Info::timed().with_max_age(None)).unwrap().unwrap();
-	slice.write_frame(Frame::new(slice.key_time(), &b"tail"[..])).unwrap();
+	slice.put("tail");
 	slice.finish().unwrap();
 
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));

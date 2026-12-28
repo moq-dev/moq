@@ -17,21 +17,15 @@ async fn largest_streams_groups_and_frames_and_coalesces() {
 		"an empty group is the largest at its head"
 	);
 
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
-		.unwrap();
+	group.put_unscaled("a");
 	assert_eq!(producer.largest(), Some(Position { group: 0, frame: 0 }));
 	assert!(
 		subscriber.largest().now_or_never().is_none(),
 		"the first frame is the head already named"
 	);
 
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"b"[..]))
-		.unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"c"[..]))
-		.unwrap();
+	group.put_unscaled("b");
+	group.put_unscaled("c");
 	assert_eq!(subscriber.largest().await, Some(Position { group: 0, frame: 2 }));
 
 	let group = group.finish().unwrap();
@@ -48,15 +42,9 @@ fn a_late_group_below_the_largest_changes_nothing() {
 	let mut producer = track_producer("test", Info::default());
 	let noop = kio::Waiter::noop();
 	let mut framed = producer.create_empty(group::Info { start: 2 }).unwrap();
-	framed
-		.write_frame(Frame::new(crate::Timestamp::unscaled(framed.start), &b"a"[..]))
-		.unwrap();
+	framed.put_unscaled("a");
 	framed.finish().unwrap();
-	producer
-		.create_empty(group::Info { start: 5 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(5);
 	producer.finish_at(Position::group(6)).unwrap();
 
 	let mut reader = producer.consume();
@@ -65,8 +53,7 @@ fn a_late_group_below_the_largest_changes_nothing() {
 
 	// Late content below the end is still admitted; it just isn't the largest.
 	let mut late = producer.create_empty(group::Info { start: 4 }).unwrap();
-	late.write_frame(Frame::new(crate::Timestamp::unscaled(late.start), &b"b"[..]))
-		.unwrap();
+	late.put_unscaled("b");
 	assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 	let mut fresh = producer.consume();
 	assert_eq!(fresh.poll_largest(&noop), Poll::Ready(Some(Position::group(5))));
@@ -79,9 +66,7 @@ fn a_recreated_largest_group_is_reported_before_the_end() {
 	let mut producer = track_producer("test", Info::default());
 	let noop = kio::Waiter::noop();
 	let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
-	first
-		.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), &b"a"[..]))
-		.unwrap();
+	first.put_unscaled("a");
 	first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	producer.finish_at(Position::group(1)).unwrap();
 
@@ -94,9 +79,7 @@ fn a_recreated_largest_group_is_reported_before_the_end() {
 
 	let mut again = producer.create_empty(group::Info { start: 0 }).unwrap();
 	for payload in [&b"a"[..], b"b"] {
-		again
-			.write_frame(Frame::new(crate::Timestamp::unscaled(again.start), payload))
-			.unwrap();
+		again.put_unscaled(payload);
 	}
 	assert_eq!(
 		reader.poll_largest(&noop),
@@ -132,7 +115,7 @@ async fn a_finished_bounded_copy_keeps_the_largest_open() {
 	let dynamic = producer.requests();
 	let noop = kio::Waiter::noop();
 	let mut first = producer.create_empty(group::Info { start: 0 }).unwrap();
-	first.write_frame(Frame::new(first.key_time(), &b"a"[..])).unwrap();
+	first.put("a");
 	first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	producer.finish_at(Position::group(1)).unwrap();
 
@@ -152,7 +135,7 @@ async fn a_finished_bounded_copy_keeps_the_largest_open() {
 		.accept(Info::timed())
 		.unwrap()
 		.expect("a fresh group");
-	bounded.write_frame(Frame::new(bounded.key_time(), &b"a"[..])).unwrap();
+	bounded.put("a");
 	bounded.finish().unwrap();
 	fetch.await.unwrap();
 	assert!(
@@ -168,9 +151,7 @@ fn a_live_edge_reader_starts_on_an_empty_largest_group() {
 	let producer = track_producer("test", None);
 	let noop = kio::Waiter::noop();
 	let mut first = producer.append_next().unwrap();
-	first
-		.write_frame(Frame::new(crate::Timestamp::unscaled(first.start), &b"a"[..]))
-		.unwrap();
+	first.put_unscaled("a");
 	first.finish().unwrap();
 	let empty = producer.append_next().unwrap();
 
@@ -183,8 +164,7 @@ fn a_live_edge_reader_starts_on_an_empty_largest_group() {
 
 	empty.finish().unwrap();
 	let mut next = producer.append_next().unwrap();
-	next.write_frame(Frame::new(crate::Timestamp::unscaled(next.start), &b"b"[..]))
-		.unwrap();
+	next.put_unscaled("b");
 
 	// It holds both, so the newer goes first.
 	let mut group = reader.assert_group();
@@ -214,9 +194,7 @@ fn largest_ends_at_the_declared_end() {
 	let producer = track_producer("test", Info::default());
 	let mut subscriber = producer.subscribe(replay());
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
-		.unwrap();
+	group.put_unscaled("a");
 	let noop = kio::Waiter::noop();
 	assert_eq!(
 		subscriber.poll_largest(&noop),
@@ -228,9 +206,7 @@ fn largest_ends_at_the_declared_end() {
 		subscriber.poll_largest(&noop).is_pending(),
 		"the open group can still grow"
 	);
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"b"[..]))
-		.unwrap();
+	group.put_unscaled("b");
 	assert_eq!(
 		subscriber.poll_largest(&noop),
 		Poll::Ready(Some(Position { group: 0, frame: 1 }))
@@ -262,9 +238,7 @@ async fn largest_starts_with_the_sources_report() {
 	// An older report or frame does not move it back.
 	producer.report_largest(Position { group: 7, frame: 1 }, false);
 	let mut _open = producer.create_empty(group::Info { start: 2 }).unwrap();
-	_open
-		.write_frame(Frame::new(crate::Timestamp::unscaled(_open.start), &b"a"[..]))
-		.unwrap();
+	_open.put_unscaled("a");
 	assert!(subscriber.largest().now_or_never().is_none());
 
 	producer.report_largest(Position { group: 8, frame: 0 }, false);
@@ -586,81 +560,38 @@ fn largest_goes_live_at_the_answer_not_the_frames_ahead_of_it() {
 	assert_eq!(reader.poll_largest(&noop), Poll::Ready(Some(answer)));
 }
 
-/// A scoped drop of an aborted successor releases a complete group held by an idle copy.
+/// An idle copy's answer names a successor that aborted. Its scoped drop releases a complete
+/// group below it, held or arriving after the drop, while with none the answered feed stays
+/// unresolved: no history is made up.
 #[test]
 #[cfg(feature = "async")]
-fn a_dropped_aborted_successor_releases_a_held_history_group() {
-	let mut producer = track_producer("test", Info::timed().with_max_age(None));
-	producer.received();
-	producer.anchored();
-	write_group(&producer, 0);
-	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
-	successor.abort();
-	producer.set_idle();
+fn a_dropped_aborted_successor_releases_a_history_group() {
+	for (held, late) in [(true, false), (false, true), (false, false)] {
+		let mut producer = track_producer("test", Info::timed().with_max_age(None));
+		producer.received();
+		producer.anchored();
+		if held {
+			write_group(&producer, 0);
+		}
+		producer.create_empty(group::Info { start: 2_000 }).unwrap().abort();
+		producer.set_idle();
 
-	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
-	let history = Range::from(Start::Time(0));
-	let mut reader = producer.subscribe(session().with_ranges([range, history]));
-	producer.judge_under(Duration::from_secs(1));
-
-	producer
-		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
-		.unwrap();
-	producer.skip_groups(1..2_000);
-	producer.drop_received(2_000..2_001, Vec::new());
-
-	assert_eq!(drain_groups(&mut reader), [0]);
-}
-
-/// A whole history group arriving after the successor's drop releases an answered feed.
-#[test]
-#[cfg(feature = "async")]
-fn a_late_whole_history_group_releases_an_answered_feed() {
-	let mut producer = track_producer("test", Info::timed().with_max_age(None));
-	producer.received();
-	producer.anchored();
-	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
-	successor.abort();
-	producer.set_idle();
-
-	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
-	let history = Range::from(Start::Time(0));
-	let mut reader = producer.subscribe(session().with_ranges([range, history]));
-	producer.judge_under(Duration::from_secs(1));
-
-	producer
-		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
-		.unwrap();
-	producer.skip_groups(1..2_000);
-	producer.drop_received(2_000..2_001, Vec::new());
-	write_group(&producer, 0);
-
-	assert_eq!(drain_groups(&mut reader), [0]);
-}
-
-/// An answered feed with no complete group below its aborted successor remains unresolved.
-#[test]
-#[cfg(feature = "async")]
-fn a_dropped_aborted_successor_does_not_fabricate_history() {
-	let mut producer = track_producer("test", Info::timed().with_max_age(None));
-	producer.received();
-	producer.anchored();
-	let successor = producer.create_empty(group::Info { start: 2_000 }).unwrap();
-	successor.abort();
-	producer.set_idle();
-
-	let range = Range::from(Start::live(Some(Duration::from_secs(1))));
-	let history = Range::from(Start::Time(0));
-	let mut reader = producer.subscribe(session().with_ranges([range, history]));
-	producer.judge_under(Duration::from_secs(1));
-	let noop = kio::Waiter::noop();
-
-	producer
-		.set_live(Some(Position::group(2_000)), Some(false), Some(0))
-		.unwrap();
-	producer.skip_groups(1..2_000);
-	producer.drop_received(2_000..2_001, Vec::new());
-
-	assert_eq!(reader.poll_start(&noop), Poll::Ready(None));
-	assert!(drain_groups(&mut reader).is_empty());
+		let range = Range::from(Start::live(Some(Duration::from_secs(1))));
+		let mut reader = producer.subscribe(session().with_ranges([range, Range::from(Start::Time(0))]));
+		producer.judge_under(Duration::from_secs(1));
+		producer
+			.set_live(Some(Position::group(2_000)), Some(false), Some(0))
+			.unwrap();
+		producer.skip_groups(1..2_000);
+		producer.drop_received(2_000..2_001, Vec::new());
+		if late {
+			write_group(&producer, 0);
+		}
+		if !held && !late {
+			assert_eq!(reader.poll_start(&kio::Waiter::noop()), Poll::Ready(None));
+			assert!(drain_groups(&mut reader).is_empty());
+			continue;
+		}
+		assert_eq!(drain_groups(&mut reader), [0], "late {late}");
+	}
 }

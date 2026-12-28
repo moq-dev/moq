@@ -66,11 +66,7 @@ fn a_stale_group_forgets_no_gap_a_wider_budget_owes() {
 	let budget = Duration::from_millis(50);
 	let mut both = Subscription::default().with_ranges([
 		Range::from(Start::live(Some(budget))),
-		Range {
-			start: Start::live(None),
-			end: Some(2),
-			..Default::default()
-		},
+		Range::from(Start::live(None)).with_end(2),
 	]);
 	both.placed = [(0, 0), (1, 2)].into();
 	let producer = received_producer(None);
@@ -102,8 +98,7 @@ fn next_group_waits_on_a_local_gap_until_skipped() {
 	assert_eq!(items(&mut consumer), ["group 0", "pending"]);
 	producer.skip_groups(1..2);
 	// A live waiter, since the skip settles the fill the reader asked for key 1 as it polls.
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken))));
+	let (_flag, waiter) = Flag::waiter();
 	assert!(matches!(consumer.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 2));
 }
 
@@ -163,14 +158,13 @@ fn next_group_passes_an_owed_group_at_the_budget() {
 	put(&producer, 2, None);
 	assert_eq!(drain_ordered(&mut consumer), [0]);
 
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(consumer.poll_next_group(&waiter).is_pending());
 	elapse(&producer, budget - Duration::from_millis(1));
-	assert!(!woken.load(Ordering::SeqCst), "woken before the budget");
+	assert!(!woken.take(), "woken before the budget");
 	assert!(consumer.poll_next_group(&waiter).is_pending());
 	elapse(&producer, Duration::from_millis(1));
-	assert!(woken.load(Ordering::SeqCst), "the budget never woke the reader");
+	assert!(woken.take(), "the budget never woke the reader");
 	assert_eq!(drain_ordered(&mut consumer), [2]);
 	for key in 3..10 {
 		put(&producer, key, None);
@@ -191,22 +185,15 @@ fn next_group_passes_an_owed_group_past_the_media_deadline() {
 	assert_eq!(drain_ordered(&mut consumer), [5]);
 
 	let mut later = producer.create_empty(group::Info { start: 7 }).unwrap();
-	later
-		.write_frame(Frame::new(Timestamp::from_millis(7000).unwrap(), &b"start"[..]))
-		.unwrap();
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	later.put_at(7000, "start");
+	let (woken, waiter) = Flag::waiter();
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 6 is still owed");
-	woken.store(false, Ordering::SeqCst);
-	later
-		.write_frame(Frame::new(Timestamp::from_millis(8999).unwrap(), &b"within"[..]))
-		.unwrap();
+	woken.take();
+	later.put_at(8999, "within");
 	assert!(consumer.poll_next_group(&waiter).is_pending());
-	woken.store(false, Ordering::SeqCst);
-	later
-		.write_frame(Frame::new(Timestamp::from_millis(9000).unwrap(), &b"deadline"[..]))
-		.unwrap();
-	assert!(woken.load(Ordering::SeqCst), "the deadline never woke the reader");
+	woken.take();
+	later.put_at(9000, "deadline");
+	assert!(woken.take(), "the deadline never woke the reader");
 	assert_eq!(drain_ordered(&mut consumer), [7]);
 }
 
@@ -222,15 +209,13 @@ fn next_group_rejudges_an_owed_group_when_a_lower_successor_lands() {
 	put(&producer, 0, Some(0));
 	assert_eq!(drain_ordered(&mut consumer), [0]);
 	let mut edge = producer.create_empty(group::Info { start: 4 }).unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(4000).unwrap(), &b"edge"[..]))
-		.unwrap();
+	edge.put_at(4000, "edge");
 
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 1 is still owed");
 	// Group 1 reaches only to group 2's start, a full budget behind the edge.
 	put(&producer, 2, Some(2000));
-	assert!(woken.load(Ordering::SeqCst), "the lower successor went unjudged");
+	assert!(woken.take(), "the lower successor went unjudged");
 	assert_eq!(drain_ordered(&mut consumer), [2], "group 3 is still owed");
 }
 
@@ -274,9 +259,7 @@ async fn an_unanswered_renewal_releases_the_live_edge() {
 	let handle = track.consume();
 	let _reader = reader.await.unwrap();
 	let mut group = track.append_next().unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
-		.unwrap();
+	group.put_at(0, "a");
 	group.finish().unwrap();
 	drop(track);
 	assert_eq!(
@@ -307,13 +290,12 @@ fn next_group_passes_an_owed_group_when_its_gap_folds() {
 	opener.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	producer.modify().unwrap().reclaim_aborted(2);
 
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 1 is still owed");
 	elapse(&producer, Duration::from_millis(9));
-	assert!(!woken.load(Ordering::SeqCst), "woken before the gap folds");
+	assert!(!woken.take(), "woken before the gap folds");
 	elapse(&producer, Duration::from_millis(1));
-	assert!(woken.load(Ordering::SeqCst), "the fold never woke the reader");
+	assert!(woken.take(), "the fold never woke the reader");
 	assert_eq!(drain_ordered(&mut consumer), [3]);
 }
 
@@ -487,7 +469,8 @@ fn a_local_drop_and_end_never_cross() {
 
 /// A publisher whose only group so far is one it gave up, as a replay whose newest stored group
 /// was pruned, still reaches the end it declared just past it: the keys below are history a
-/// fill answers, and an arrival reader ends once it has.
+/// fill answers, which may still raise the largest, and an arrival reader and the largest end
+/// once it has.
 #[test]
 #[cfg(feature = "async")]
 fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
@@ -497,59 +480,26 @@ fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
 	dynamic.drop_groups(2..3).unwrap();
 	producer.clone().finish_at(Position::group(3)).unwrap();
 	let waiter = kio::Waiter::noop();
-	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the history below the drop is asked of a fill");
-	};
-	assert_eq!((fill.start().group, fill.end()), (0, 2));
-	let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
-		.unwrap();
-	group.finish().unwrap();
-	fill.drop_groups(1..2);
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
-		panic!("the filled group is read");
-	};
-	assert_eq!(group.start, 0);
-	assert!(
-		matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))),
-		"the reader ends"
-	);
-	assert!(
-		matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))),
-		"the track settles"
-	);
-}
-
-/// An end settled past the publisher's own drop of its only group leaves the largest open while
-/// fills may still raise it with the history below, then ends once they have.
-#[test]
-#[cfg(feature = "async")]
-fn the_largest_stays_open_below_a_dropped_newest_group() {
-	let producer = track_producer("test", None);
-	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(replay().with_range(0..));
-	dynamic.drop_groups(2..3).unwrap();
-	producer.clone().finish_at(Position::group(3)).unwrap();
-	let waiter = kio::Waiter::noop();
-	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
+	assert_eq!(read_now(&mut subscriber, false), None, "the history is owed");
 	let mut largest = producer.consume();
 	assert!(
 		largest.poll_largest(&waiter).is_pending(),
 		"a fill may still raise the largest"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the history below the drop is asked of a fill");
-	};
+	let fill = dynamic.expect_fill("the history below the drop is asked of a fill");
+	assert_eq!((fill.start().group, fill.end()), (0, 2));
 	let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(1), &b"x"[..]))
-		.unwrap();
+	group.put_unscaled("x");
 	group.finish().unwrap();
 	fill.drop_groups(0..1);
 	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(Some(Position::group(1))));
 	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(None));
+	assert_eq!(read_now(&mut subscriber, false), Some(Some(1)));
+	assert_eq!(read_now(&mut subscriber, false), Some(None), "the reader ends");
+	assert!(
+		matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))),
+		"the track settles"
+	);
 }
 
 /// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
@@ -751,41 +701,11 @@ fn every_owed_run_passed_on_media_time_is_one_gap() {
 }
 
 /// A media-time conviction an ordered read has yet to commit past is judged again: once a
-/// widened budget owes the group again, the read waits for it rather than report it old.
+/// widened budget owes the groups again, the read waits for them rather than report them old,
+/// and one landing in the convicted run is no part of the gap the conviction would report.
 #[test]
 #[cfg(feature = "async")]
 fn a_widened_budget_takes_back_an_uncommitted_owed_conviction() {
-	let budget = Duration::from_millis(50);
-	let ranges = |max| {
-		let mut both =
-			Subscription::default().with_ranges([Range::from(Start::live(max)), Range::from(Start::live(None))]);
-		both.placed = [(0, 0), (1, 2)].into();
-		both
-	};
-	let producer = received_producer(None);
-	let mut ordered = producer.subscribe(ranges(Some(budget))).ordered();
-	put(&producer, 0, None);
-	put(&producer, 3, None);
-	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
-	// Group 1 goes stale under its budget, but the read still waits on group 2.
-	elapse(&producer, budget);
-	assert_eq!(items(&mut ordered), ["pending"], "group 2 is owed without a limit");
-	ordered.update(ranges(None)).unwrap();
-	put(&producer, 2, None);
-	assert_eq!(
-		items(&mut ordered),
-		["pending"],
-		"the widened budget owes group 1 again"
-	);
-	put(&producer, 1, None);
-	assert_eq!(items(&mut ordered), ["group 1", "group 2", "group 3", "pending"]);
-}
-
-/// A group landing in an owed run the read convicted but has yet to commit past, handed out
-/// once a widened budget owes it again, is no part of the gap the conviction would report.
-#[test]
-#[cfg(feature = "async")]
-fn a_group_landing_in_an_uncommitted_owed_conviction_is_no_gap() {
 	let budget = Duration::from_millis(50);
 	let ranges = |max| {
 		let mut both =
@@ -802,30 +722,40 @@ fn a_group_landing_in_an_uncommitted_owed_conviction_is_no_gap() {
 	elapse(&producer, budget);
 	assert_eq!(items(&mut ordered), ["pending"], "group 3 is owed without a limit");
 	ordered.update(ranges(None)).unwrap();
+	put(&producer, 3, None);
+	assert_eq!(
+		items(&mut ordered),
+		["pending"],
+		"the widened budget owes 1 and 2 again"
+	);
 	put(&producer, 1, None);
 	assert_eq!(items(&mut ordered), ["group 1", "pending"]);
 	assert_eq!(ordered.inner.take_stale().groups, 0, "group 1 is no stale skip");
 	put(&producer, 2, None);
-	put(&producer, 3, None);
 	assert_eq!(items(&mut ordered), ["group 2", "group 3", "group 4", "pending"]);
 }
 
-/// A skip leaves a drop still waiting for the groups below it: every drop is final, and the
-/// wire carries no skip over one.
+/// A drop found while a higher gap waits for the groups below it goes out first, in key order,
+/// and a skip leaves the waiting one: every drop is final, and the wire carries no skip over
+/// one.
 #[test]
 #[cfg(feature = "async")]
-fn a_skip_leaves_a_buffered_gap() {
-	let producer = received_producer(None);
-	let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
-	put(&producer, 0, None);
-	put(&producer, 2, None);
-	producer.drop_groups(4..8);
-	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
-	producer.skip_groups(5..7);
-	producer.drop_groups(1..2);
-	assert_eq!(items(&mut ordered), ["gap 1..2 (not found)", "group 2", "pending"]);
-	put(&producer, 3, None);
-	assert_eq!(items(&mut ordered), ["group 3", "gap 4..8 (not found)", "pending"]);
+fn a_lower_drop_found_late_goes_before_a_buffered_gap() {
+	for skipped in [false, true] {
+		let producer = received_producer(None);
+		let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
+		put(&producer, 0, None);
+		put(&producer, 2, None);
+		producer.drop_groups(4..8);
+		assert_eq!(items(&mut ordered), ["group 0", "pending"]);
+		if skipped {
+			producer.skip_groups(5..7);
+		}
+		producer.drop_groups(1..2);
+		assert_eq!(items(&mut ordered), ["gap 1..2 (not found)", "group 2", "pending"]);
+		put(&producer, 3, None);
+		assert_eq!(items(&mut ordered), ["group 3", "gap 4..8 (not found)", "pending"]);
+	}
 }
 
 /// A group landing after the read passed its key is given up as old, since the read never
@@ -851,7 +781,7 @@ fn an_ordered_read_ended_past_a_stale_group_reports_it_first() {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(50)));
 	elapse(&producer, Duration::ZERO);
 	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-	group.write_frame(Frame::new(Timestamp::ZERO, &b"x"[..])).unwrap();
+	group.put_at(0, "x");
 	group.finish_at(10).unwrap();
 	// The publisher judges against the edge beyond the bounded reader.
 
@@ -919,25 +849,54 @@ fn a_buffered_gap_gives_way_to_what_replaces_it() {
 	assert!(ordered.gaps.is_empty());
 }
 
-/// What a range excludes from a gap that is partly covered stays a gap, so a range that
-/// widens again over it reports it.
+/// A range moved after a gap went out ahead of a group read applies to what is buffered: a
+/// held group it excludes comes back once it widens, or is passed by a raised floor, and a
+/// waiting gap returns the part it covers, the rest staying for it to widen over.
 #[test]
 #[cfg(feature = "async")]
-fn a_gap_a_range_clips_keeps_what_the_range_excluded() {
-	let producer = received_producer(None);
-	let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
-	put(&producer, 2, None);
-	producer.drop_groups(0..2);
-	producer.drop_groups(3..6);
-	let first = ordered.next_item().now_or_never().expect("ready").unwrap().unwrap();
-	assert!(matches!(first, Item::Gap { range, .. } if range == (0..2)));
-	ordered.set_range(4..5);
-	assert_eq!(items(&mut ordered), ["gap 4..5 (not found)", "pending"]);
-	ordered.set_range(..);
-	assert_eq!(
-		items(&mut ordered),
-		["gap 3..4 (not found)", "gap 5..6 (not found)", "pending"]
-	);
+fn a_range_moved_after_a_gap_applies_to_what_is_buffered() {
+	use std::ops::Bound::{Excluded, Included, Unbounded};
+	type Bounds = (std::ops::Bound<u64>, std::ops::Bound<u64>);
+	type Moves<'a> = &'a [(Bounds, &'a [&'a str])];
+	let all: Bounds = (Unbounded, Unbounded);
+	let to = |end| (Unbounded, Excluded(end));
+	// Groups held, then each range and what it returns. Groups 0..2 and 3..6 are dropped
+	// where not held.
+	let cases: &[(&[u64], Moves)] = &[
+		(
+			&[2],
+			&[
+				(to(2), &["pending"]),
+				(to(4), &["group 2", "gap 3..4 (not found)", "pending"]),
+				(all, &["gap 4..6 (not found)", "pending"]),
+			],
+		),
+		(
+			&[2],
+			&[
+				((Included(4), Excluded(5)), &["gap 4..5 (not found)", "pending"]),
+				(all, &["gap 3..4 (not found)", "gap 5..6 (not found)", "pending"]),
+			],
+		),
+		(&[2, 3], &[((Included(3), Unbounded), &["group 3", "pending"])]),
+	];
+	for (held, moves) in cases {
+		let producer = track_producer("test", None);
+		let mut ordered = producer.subscribe(replay()).ordered();
+		for key in *held {
+			put(&producer, *key, None);
+		}
+		producer.drop_groups(0..2);
+		if held.len() == 1 {
+			producer.drop_groups(3..6);
+		}
+		let first = ordered.next_item().now_or_never().expect("ready").unwrap().unwrap();
+		assert!(matches!(first, Item::Gap { range, .. } if range == (0..2)));
+		for (range, returned) in *moves {
+			ordered.set_range(*range);
+			assert_eq!(items(&mut ordered), *returned, "{held:?} moved to {range:?}");
+		}
+	}
 }
 
 /// A gap is clipped to what the reader asked for.
@@ -949,63 +908,6 @@ fn a_gap_is_clipped_to_the_reader_range() {
 	producer.drop_groups(0..6);
 	put(&producer, 5, None);
 	assert_eq!(items(&mut ordered), ["gap 2..4 (not found)", "pending"]);
-}
-
-/// A drop found while a higher gap waits goes out first, in key order, rather than staying
-/// hidden behind it.
-#[test]
-#[cfg(feature = "async")]
-fn a_lower_drop_found_late_goes_before_a_buffered_gap() {
-	let producer = received_producer(None);
-	let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
-	put(&producer, 0, None);
-	put(&producer, 2, None);
-	producer.drop_groups(4..5);
-	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
-	producer.drop_groups(1..2);
-	assert_eq!(items(&mut ordered), ["gap 1..2 (not found)", "group 2", "pending"]);
-	put(&producer, 3, None);
-	assert_eq!(items(&mut ordered), ["group 3", "gap 4..5 (not found)", "pending"]);
-}
-
-/// A range narrowed after a gap went out ahead of a group read keeps that group back,
-/// handing it out again once the range widens, and clips the gaps still waiting.
-#[test]
-#[cfg(feature = "async")]
-fn a_range_moved_after_a_gap_applies_to_what_is_buffered() {
-	let producer = track_producer("test", None);
-	let mut ordered = producer.subscribe(replay()).ordered();
-	put(&producer, 2, None);
-	producer.drop_groups(0..2);
-	producer.drop_groups(3..6);
-	let first = ordered.next_item().now_or_never().expect("ready").unwrap().unwrap();
-	assert!(matches!(first, Item::Gap { range, .. } if range == (0..2)));
-	ordered.set_range(..2);
-	assert_eq!(
-		items(&mut ordered),
-		["pending"],
-		"capped below the held group, which waits for the range"
-	);
-	ordered.set_range(..4);
-	assert_eq!(
-		items(&mut ordered),
-		["group 2", "gap 3..4 (not found)", "pending"],
-		"the held group returns, and the gap above is clipped to the range"
-	);
-
-	let producer = track_producer("test", None);
-	let mut ordered = producer.subscribe(replay()).ordered();
-	put(&producer, 2, None);
-	put(&producer, 3, None);
-	producer.drop_groups(0..2);
-	let first = ordered.next_item().now_or_never().expect("ready").unwrap().unwrap();
-	assert!(matches!(first, Item::Gap { range, .. } if range == (0..2)));
-	ordered.set_range(3..);
-	assert_eq!(
-		items(&mut ordered),
-		["group 3", "pending"],
-		"a floor raised over the held group passes it"
-	);
 }
 
 /// `next_group` passes over every gap `next_item` reports, trailing ones included, and ends
@@ -1037,32 +939,6 @@ fn next_group_passes_the_gaps_next_item_reports() {
 		read.push(group.start);
 	}
 	assert_eq!(read, [2, 4]);
-}
-
-/// A gap a moved range only partly covers returns that part, and the rest stays for the
-/// range to widen over.
-#[test]
-#[cfg(feature = "async")]
-fn a_moved_range_returns_a_buffered_gap_by_the_part_it_covers() {
-	let producer = track_producer("test", None);
-	let mut ordered = producer.subscribe(replay()).ordered();
-	put(&producer, 2, None);
-	producer.drop_groups(0..2);
-	producer.drop_groups(3..6);
-	let first = ordered.next_item().now_or_never().expect("ready").unwrap().unwrap();
-	assert!(matches!(first, Item::Gap { range, .. } if range == (0..2)));
-	ordered.set_range(..4);
-	assert_eq!(
-		items(&mut ordered),
-		["group 2", "gap 3..4 (not found)", "pending"],
-		"capped inside the gap"
-	);
-	ordered.set_range(..);
-	assert_eq!(
-		items(&mut ordered),
-		["gap 4..6 (not found)", "pending"],
-		"widening returns the rest"
-	);
 }
 
 /// The wait follows the reader's budget: a zero budget waits for nothing, a budget
@@ -1224,24 +1100,19 @@ fn ordered_next_skip_alone_resolves_time_start_via_fill() {
 		.with_max(None);
 	let mut ordered = producer.subscribe(from).ordered();
 	let (flag, waiter) = Flag::waiter();
-	let noop = kio::Waiter::noop();
 
 	// Polling only `poll_next_skip` (never reading media) must still drive `look_up` and request
 	// the time-start fill instead of stalling forever on skips below `15`.
 	assert!(ordered.poll_next_skip(&waiter).is_pending());
 	flag.take();
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
-		panic!("poll_next_skip must request the time-start fill");
-	};
+	let fill = requests.expect_fill("poll_next_skip must request the time-start fill");
 	assert!(fill.is_time_start());
 	assert_eq!(fill.start().group, 15);
 
 	// Answering with an open group below `15` moves the lookup to its probe stage; finishing the
 	// group places the anchor at `10` and wakes the parked `poll_next_skip` waiter.
 	let mut group = fill.accept(10, None).unwrap().expect("fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(10, "x");
 	drop(fill);
 	assert!(flag.take(), "fill answer wakes poll_next_skip");
 	assert!(ordered.poll_next_skip(&waiter).is_pending());
@@ -1266,9 +1137,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 		producer.received();
 		producer.anchored();
 		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(1000, "x");
 		// Only observe skips below the time, which become readable once the group places it.
 		producer.skip_groups(1001..1501);
 
@@ -1289,9 +1158,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 
 		let _finished = match place {
 			Place::Frame => {
-				group
-					.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
-					.unwrap();
+				group.put_at(1600, "x");
 				None
 			}
 			Place::Finish => Some(group.finish().unwrap()),
@@ -1318,9 +1185,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fr
 	track.received();
 	track.anchored();
 	let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	track.skip_groups(1001..1501);
 
 	inner_routes.serve(track.consume());
@@ -1334,14 +1199,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fr
 			..Default::default()
 		}])
 		.with_max(None);
-	let mut ordered = outer
-		.consume()
-		.subscribe(from)
-		.now_or_never()
-		.unwrap()
-		.unwrap()
-		.with_range(..1500)
-		.ordered();
+	let mut ordered = outer.consume().subscribe_now(from).with_range(..1500).ordered();
 	let (flag, waiter) = Flag::waiter();
 
 	// Polling only `poll_next_skip` through nested fronts must still recurse into the inner front's
@@ -1349,9 +1207,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fr
 	assert!(ordered.poll_next_skip(&waiter).is_pending());
 	flag.take();
 
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1600, "x");
 	assert!(
 		flag.take(),
 		"placing the time anchor through nested fronts wakes poll_next_skip"

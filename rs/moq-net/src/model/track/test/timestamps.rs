@@ -24,9 +24,7 @@ fn an_appended_rewind_is_refused() {
 		matches!(tie, Err(Error::Stream(StreamError::TimestampMismatch))),
 		"{tie:?}"
 	);
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1001).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1001, "x");
 }
 
 /// The one-shot write ends the group it appended rather than leaving it open.
@@ -193,9 +191,7 @@ fn an_evicted_predecessor_still_bounds_a_delayed_stamp() {
 		matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
 		"{refused:?}"
 	);
-	delayed
-		.write_frame(Frame::new(Timestamp::from_millis(1500).unwrap(), &b"x"[..]))
-		.unwrap();
+	delayed.put_at(1500, "x");
 }
 
 /// A group at or below the eviction watermark is checked against what survives, and

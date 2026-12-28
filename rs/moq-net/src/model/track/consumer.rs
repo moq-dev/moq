@@ -148,6 +148,18 @@ pub(in super::super) struct Debt {
 /// Looks up the [`Debt`] of a run of a group's frames, by the group's key.
 pub(in super::super) type DebtOf<'a> = &'a dyn Fn(u64, ops::RangeInclusive<u64>) -> Debt;
 
+#[cfg(test)]
+impl Consumer {
+	/// [`subscribe`](Self::subscribe) to a track that accepts at once.
+	#[track_caller]
+	pub(crate) fn subscribe_now(&self, subscription: impl Into<Option<Subscription>>) -> Subscriber {
+		match kio::Task::poll(&mut *self.subscribe(subscription), &kio::Waiter::noop()) {
+			Poll::Ready(subscriber) => subscriber.unwrap(),
+			Poll::Pending => panic!("subscribe would have blocked"),
+		}
+	}
+}
+
 impl Consumer {
 	/// Look up declared skips on this track (or its serving route) under a single read lock.
 	pub(in super::super) fn with_skips(&self, f: &mut dyn FnMut(SkipEnd<'_>)) {

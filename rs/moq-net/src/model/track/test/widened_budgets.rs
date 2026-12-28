@@ -2,10 +2,9 @@
 
 use super::*;
 
-/// A widened budget re-offers the cached groups the cursor skipped as stale, newest
-/// first by default, and never a group it already handed out.
-#[test]
-fn a_widened_budget_reoffers_what_it_skipped_as_stale() {
+/// A reader within 1.5s that took group 0, then groups 4 and 3 at the 6s edge, passing groups
+/// 1 and 2 as stale: they reach 2s and 3s.
+fn past_two_stale() -> (Producer, Subscription, Subscriber) {
 	let mut producer = track_producer("test", Info::timed());
 	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
@@ -14,54 +13,32 @@ fn a_widened_budget_reoffers_what_it_skipped_as_stale() {
 	for millis in [1000, 2000, 3000, 6000] {
 		append_at(&mut producer, millis);
 	}
-	// Groups 1 and 2 reach 2s and 3s, at least 1.5s behind the 6s edge.
 	assert_eq!(drain(&mut subscriber), vec![4, 3]);
-
-	subscriber.update(narrow.with_max(Duration::from_secs(10))).unwrap();
-	assert_eq!(
-		drain(&mut subscriber),
-		vec![2, 1],
-		"newest first, never 0, 3, or 4 again"
-	);
-	assert_eq!(drain(&mut subscriber), Vec::<u64>::new());
+	(producer, narrow, subscriber)
 }
 
-/// A group skipped as stale under the current budget is not one the subscriber may still
-/// hand out, until the budget widens past the one it was judged under.
+/// A widened budget re-offers the cached groups the cursor skipped as stale, newest first by
+/// default, and never a group it already handed out. Until then the subscriber may not hand
+/// them out.
 #[test]
 fn a_stale_skip_may_be_taken_only_once_the_budget_widens() {
-	let mut producer = track_producer("test", Info::timed());
-	let narrow = session().with_max(Duration::from_millis(1500));
-	let mut subscriber = producer.subscribe(narrow.clone());
-	append_at(&mut producer, 0);
-	assert_eq!(drain(&mut subscriber), vec![0]);
-	for millis in [1000, 2000, 3000, 6000] {
-		append_at(&mut producer, millis);
-	}
-	assert_eq!(drain(&mut subscriber), vec![4, 3]);
+	let (_producer, narrow, mut subscriber) = past_two_stale();
 	assert!(!subscriber.taking().may_take(0), "handed out");
 	assert!(!subscriber.taking().may_take(1), "skipped as stale under this budget");
 	assert!(subscriber.taking().may_take(5), "not arrived yet");
 
 	subscriber.update(narrow.with_max(Duration::from_secs(10))).unwrap();
 	assert!(subscriber.taking().may_take(1), "a wider budget offers it again");
-	assert_eq!(drain(&mut subscriber), vec![2, 1]);
+	assert_eq!(drain(&mut subscriber), vec![2, 1], "never 0, 3, or 4 again");
 	assert!(!subscriber.taking().may_take(1), "handed out");
+	assert_eq!(drain(&mut subscriber), Vec::<u64>::new());
 }
 
 /// A stale skip stays one the subscriber may not hand out once the groups that convicted
 /// it leave the cache: the walk passed it, and only a widening offers it again.
 #[test]
 fn a_stale_skip_may_not_be_taken_once_its_successors_leave() {
-	let mut producer = track_producer("test", Info::timed());
-	let narrow = session().with_max(Duration::from_millis(1500));
-	let mut subscriber = producer.subscribe(narrow.clone());
-	append_at(&mut producer, 0);
-	assert_eq!(drain(&mut subscriber), vec![0]);
-	for millis in [1000, 2000, 3000, 6000] {
-		append_at(&mut producer, millis);
-	}
-	assert_eq!(drain(&mut subscriber), vec![4, 3]);
+	let (producer, narrow, mut subscriber) = past_two_stale();
 	evict(&producer, 3);
 	evict(&producer, 4);
 	assert!(!subscriber.taking().may_take(1), "skipped, and no wider budget yet");
@@ -215,15 +192,7 @@ fn skipped_runs(subscriber: &Subscriber) -> usize {
 /// with them: a widening still owes it.
 #[test]
 fn a_skipped_group_outlives_the_fold_of_its_neighbours() {
-	let mut producer = track_producer("test", Info::timed());
-	let narrow = session().with_max(Duration::from_millis(1500));
-	let mut subscriber = producer.subscribe(narrow.clone());
-	append_at(&mut producer, 0);
-	assert_eq!(drain(&mut subscriber), vec![0]);
-	for millis in [1000, 2000, 3000, 6000] {
-		append_at(&mut producer, millis);
-	}
-	assert_eq!(drain(&mut subscriber), vec![4, 3]);
+	let (mut producer, narrow, mut subscriber) = past_two_stale();
 	// Groups 3 and 4 are past the budget now, which would write off the gap below them.
 	for millis in [20_000, 40_000] {
 		append_at(&mut producer, millis);

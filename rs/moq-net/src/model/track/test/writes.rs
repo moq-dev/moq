@@ -18,9 +18,7 @@ fn authored_tracks_discard_the_upstream_properties() {
 	let request = broadcast.reserve_track("history").unwrap();
 	let dynamic = request.requests();
 	let _fetch = request.consume().fetch_group(2, None);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("expected a fill");
-	};
+	let fill = dynamic.expect_fill("expected a fill");
 	let _group = fill.accept(2, edited.clone()).unwrap().unwrap();
 	assert!(request.state.read().info.as_ref().unwrap().properties.is_none());
 
@@ -41,9 +39,7 @@ async fn dropped_group_writer_aborts_and_releases_its_cached_copy() {
 	let pool = cache::Pool::unbounded();
 	let producer = track_producer_pooled("test", pool.clone());
 	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	group.put("head");
 	let mut reader = group.consume();
 	assert!(pool.used() > 0);
 	drop(group);
@@ -65,9 +61,7 @@ async fn dropped_group_writer_aborts_and_releases_its_cached_copy() {
 async fn dropped_group_writer_is_absent_and_its_key_can_be_recreated() {
 	let producer = track_producer("test", Info::timed());
 	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	group.put("head");
 	drop(group);
 
 	// The writer gave the group up for now: like an evicted group, nobody is handed it.
@@ -76,9 +70,7 @@ async fn dropped_group_writer_is_absent_and_its_key_can_be_recreated() {
 	let mut replacement = producer
 		.create_empty(group::Info { start: 3 })
 		.expect("the dead copy is replaceable");
-	replacement
-		.write_frame(Frame::new(replacement.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	replacement.put("head");
 	replacement.finish().unwrap();
 	let mut later = producer.subscribe(Subscription::default().with_range(0..));
 	assert!(matches!(
@@ -109,9 +101,7 @@ async fn a_dropped_frame_writer_reclaims_its_group_at_once() {
 fn a_refused_end_reclaims_its_group_at_once() {
 	let producer = Producer::new(Arc::new(broadcast::Info::default()), "test", Info::timed());
 	let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(30).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(30, "x");
 	assert!(producer.state.read().data.lookup.contains_key(&10));
 	assert!(matches!(
 		group.finish_at(20),
@@ -175,9 +165,7 @@ async fn dropped_group_writer_resumes_past_its_abandoned_group() {
 	let producer = track_producer("test", Info::timed());
 	let consumer = producer.consume();
 	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	group.put("head");
 	let handle = group.handle();
 	let _partial = group
 		.create_frame(frame::Info {
@@ -218,11 +206,7 @@ fn the_reserved_key_is_refused() {
 		producer.create_empty(group::Info { start: u64::MAX }),
 		Err(Error::BoundsExceeded(_))
 	));
-	producer
-		.create_empty(group::Info { start: u64::MAX - 1 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(u64::MAX - 1);
 	assert!(matches!(producer.append_next(), Err(Error::BoundsExceeded(_))));
 	assert_eq!(
 		consumer.next_group().now_or_never().unwrap().unwrap().unwrap().start,

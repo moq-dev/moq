@@ -159,9 +159,7 @@ impl Flag {
 fn framed(producer: &Producer, key: u64, frames: usize) -> group::Producer {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 	for _ in 0..frames {
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 	}
 	group
 }
@@ -260,9 +258,7 @@ fn half_second_groups() -> Producer {
 fn append_half_second(producer: &mut Producer) -> u64 {
 	let start = producer.state.read().data.latest_group.map_or(0, |latest| latest + 500);
 	let mut group = producer.create_empty(group::Info { start }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(start, "x");
 	group.finish().unwrap();
 	start
 }
@@ -311,12 +307,7 @@ fn track_producer_capped(name: impl Into<Arc<str>>, info: Info, cap: Duration) -
 /// timeline for the drift budget to measure against.
 fn append_at(producer: &mut Producer, millis: u64) -> u64 {
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(
-			Timestamp::from_millis(millis).unwrap(),
-			bytes::Bytes::from_static(b"x"),
-		))
-		.unwrap();
+	group.put_at(millis, "x");
 	let group = group.finish().unwrap();
 	group.start
 }
@@ -325,9 +316,7 @@ fn append_at(producer: &mut Producer, millis: u64) -> u64 {
 /// advances, since starts strictly increase and can't stop.
 fn append_frozen(producer: &mut Producer) -> u64 {
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"x")))
-		.unwrap();
+	group.put("x");
 	let group = group.finish().unwrap();
 	group.start
 }
@@ -405,12 +394,7 @@ fn untimed_producer() -> Producer {
 #[cfg(feature = "async")]
 fn append_untimed(producer: &mut Producer) -> u64 {
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(
-			crate::Timestamp::unscaled(group.start),
-			bytes::Bytes::from_static(b"x"),
-		))
-		.unwrap();
+	group.put_unscaled("x");
 	let group = group.finish().unwrap();
 	group.start
 }
@@ -423,15 +407,6 @@ fn drain_ordered(subscriber: &mut Ordered) -> Vec<u64> {
 		keys.push(group.start);
 	}
 	keys
-}
-
-/// An [`ArcWake`] that just records that it was woken.
-struct FlagWake(Arc<std::sync::atomic::AtomicBool>);
-
-impl futures_util::task::ArcWake for FlagWake {
-	fn wake_by_ref(arc_self: &Arc<Self>) {
-		arc_self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-	}
 }
 
 /// A received copy, as a session's subscription feeds it, on a pinned wall clock.
@@ -448,9 +423,7 @@ fn received_producer(info: impl Into<Option<Info>>) -> Producer {
 fn put(producer: &Producer, key: u64, millis: Option<u64>) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 	if let Some(millis) = millis {
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(millis, "x");
 	}
 	group.finish().unwrap();
 }
@@ -478,9 +451,7 @@ fn pooled_producer(capacity: u64) -> (Producer, cache::Pool) {
 
 fn finished_group(producer: &mut Producer, size: usize) -> u64 {
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; size])))
-		.unwrap();
+	group.put(bytes::Bytes::from(vec![0u8; size]));
 	let group = group.finish().unwrap();
 	group.start
 }
@@ -499,13 +470,9 @@ fn session_broadcast(pool: &cache::Pool, limit: Option<u64>) -> Arc<broadcast::I
 /// Append a finished group of a 3 byte first frame and a `delta` byte delta.
 fn refresh_group(producer: &Producer, delta: usize) {
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
-		.unwrap();
+	group.put_unscaled("key");
 	if delta > 0 {
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), vec![0u8; delta]))
-			.unwrap();
+		group.put_unscaled(vec![0u8; delta]);
 	}
 	group.finish().unwrap();
 }
@@ -547,9 +514,7 @@ fn started_late() -> (Producer, Requests, Subscriber) {
 
 fn write_filled(group: Result<Option<group::Producer>>, millis: u64) {
 	let mut group = group.unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(millis, "x");
 	group.finish().unwrap();
 }
 
@@ -566,9 +531,7 @@ fn drained_drops(subscriber: &mut Subscriber) -> Vec<(u64, u64)> {
 #[cfg(feature = "async")]
 fn write_sized(group: Result<Option<group::Producer>>, key: u64, size: usize) {
 	let mut group = group.unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; size]))
-		.unwrap();
+	group.put_at(key, vec![0u8; size]);
 	group.finish().unwrap();
 }
 
@@ -614,9 +577,7 @@ fn drops(producer: &Producer) -> Vec<ops::Range<u64>> {
 /// Write a finished one-frame group, presented at its key in milliseconds.
 fn write_group(producer: &Producer, key: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(key, "x");
 	group.finish().unwrap();
 }
 
@@ -654,9 +615,7 @@ fn fetch_group(producer: &Producer, key: u64) -> group::Producer {
 		.insert_group_request(key, group::Bounds::default(), None)
 		.unwrap()
 		.unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(key, "x");
 	group
 }
 
@@ -690,8 +649,6 @@ fn read_now(subscriber: &mut Subscriber, ordered: bool) -> Option<Option<u64>> {
 #[cfg(feature = "async")]
 fn land(producer: &Producer, key: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(key, "x");
 	group.finish_at(key + 1).unwrap();
 }

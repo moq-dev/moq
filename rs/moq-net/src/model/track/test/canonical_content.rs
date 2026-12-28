@@ -14,7 +14,7 @@ async fn distinct_tail_readers_share_canonical_content() {
 			let consumer = producer.consume();
 			let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 			live.start_at(32).unwrap();
-			live.write_frame(Frame::new(live.key_time(), vec![32; size])).unwrap();
+			live.put(vec![32; size]);
 			assert!(
 				live.handle().content().is_none(),
 				"a single copy keeps its fast representation"
@@ -36,8 +36,7 @@ async fn distinct_tail_readers_share_canonical_content() {
 				let fill = dynamic.requested_fill_group().await.unwrap();
 				let mut tail = fill.accept(Info::timed()).unwrap().expect("a fresh group");
 				for frame in start..end {
-					tail.write_frame(Frame::new(tail.key_time(), vec![frame as u8; size]))
-						.unwrap();
+					tail.put(vec![frame as u8; size]);
 				}
 				let tail = tail.finish().unwrap();
 				deliveries.push(tail.handle());
@@ -115,9 +114,7 @@ async fn canonical_activation_preserves_inflight_delivery_ownership() {
 			.insert_group_request(0, group::Bounds { start: 3, end: Some(5) }, None)
 			.unwrap()
 			.expect("a fresh group");
-		second
-			.write_frame(Frame::new(second.key_time(), b"three".as_slice()))
-			.unwrap();
+		second.put("three");
 		let mut second_read = second.consume().with_range(4..);
 		let mut second = second
 			.create_frame(frame::Info {
@@ -341,9 +338,7 @@ async fn canonical_compressed_ingress_preserves_raw_plain_and_widening() {
 		.map(|index| bytes::Bytes::from(format!("shared dictionary frame {index}; ").repeat(64)))
 		.collect();
 	for payload in &expected {
-		source
-			.write_frame(Frame::new(source.key_time(), payload.clone()))
-			.unwrap();
+		source.put(payload.clone());
 	}
 	let source = source.finish().unwrap();
 	let mut stored = arrayvec::ArrayVec::<frame::Object, 16>::new();
@@ -475,8 +470,7 @@ async fn canonical_owner_follows_an_evicted_streaming_frame_reader() {
 		.insert_group_request(0, group::Bounds { start: 3, end: Some(4) }, None)
 		.unwrap()
 		.expect("a fresh group");
-	head.write_frame(Frame::new(head.key_time(), b"three".as_slice()))
-		.unwrap();
+	head.put("three");
 	head.finish().unwrap();
 	let identity = Arc::downgrade(&observing.content().unwrap());
 	producer

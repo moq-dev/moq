@@ -3,6 +3,7 @@
 use super::*;
 
 /// Frame `index` of the groups below: 16 KiB naming its index.
+#[cfg(feature = "async")]
 fn numbered(index: u32) -> bytes::Bytes {
 	bytes::Bytes::from(index.to_le_bytes().repeat(4096))
 }
@@ -21,7 +22,7 @@ fn a_live_group_sheds_its_front_under_pressure() {
 	let mut late = live.consume();
 	// 48 MiB, past the 32 MiB tail: pool debt sheds first.
 	for index in 0..3_000 {
-		live.write_frame(Frame::new(live.key_time(), numbered(index))).unwrap();
+		live.put(numbered(index));
 		let frame = reader.read_frame().now_or_never().unwrap();
 		let frame = frame.unwrap_or_else(|err| panic!("frame {index}: {err}")).unwrap();
 		assert_eq!(frame.payload, numbered(index));
@@ -34,63 +35,44 @@ fn a_live_group_sheds_its_front_under_pressure() {
 	assert!(!live.handle().is_aborted(), "shedding never ends the group");
 }
 
-/// A join onto a group whose first frame was shed asks for a new group on a track that
-/// opts into refresh, rather than reading a group it could only see `Evicted` in.
-#[test]
-fn a_join_past_a_shed_first_frame_wants_a_new_group() {
-	let pool = cache::Pool::new(cache::Config::default().with_capacity(256 * 1024));
-	let producer = Producer::new(
-		Arc::new(broadcast::Info {
-			pool,
-			..Default::default()
-		}),
-		"test",
-		Info::default().with_refresh(Refresh::default().with_ratio(1_000_000)),
-	);
-	let mut live = producer.append_next().unwrap();
-	for index in 0..1_000 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
-	}
-	let _subscriber = producer.subscribe(None);
-	assert_eq!(producer.demand().wanted_start(), Some(1));
-}
-
-/// A reader that reaches a shed frame of the newest group asks for a new group on a
-/// track that opts into refresh.
+/// On a track that opts into refresh, a join onto a group whose first frame was shed asks for a
+/// new group rather than reading one it could only see `Evicted` in, and so does a reader that
+/// reaches a shed frame of the newest group.
 #[test]
 #[cfg(feature = "async")]
-fn a_reader_at_a_shed_frame_wants_a_new_group() {
-	let pool = cache::Pool::new(cache::Config::default().with_capacity(256 * 1024));
-	let producer = Producer::new(
-		Arc::new(broadcast::Info {
-			pool,
-			..Default::default()
-		}),
-		"test",
-		Info::default().with_refresh(Refresh::default().with_ratio(1_000_000)),
-	);
-	// Joined before the group grew, so the join asks for nothing.
-	let _subscriber = producer.subscribe(None);
-	let mut live = producer.append_next().unwrap();
-	let mut reader = live.consume();
-	for index in 0..1_000 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+fn a_shed_frame_wants_a_new_group() {
+	for joined_first in [false, true] {
+		let pool = cache::Pool::new(cache::Config::default().with_capacity(256 * 1024));
+		let producer = Producer::new(
+			Arc::new(broadcast::Info {
+				pool,
+				..Default::default()
+			}),
+			"test",
+			Info::default().with_refresh(Refresh::default().with_ratio(1_000_000)),
+		);
+		// Joined before the group grew, so the join asks for nothing.
+		let _early = joined_first.then(|| producer.subscribe(None));
+		let mut live = producer.append_next().unwrap();
+		let mut reader = live.consume();
+		for index in 0..1_000 {
+			live.put_unscaled(numbered(index));
+		}
+		if joined_first {
+			assert_eq!(producer.demand().wanted_start(), Some(0), "nothing asked yet");
+			assert!(matches!(
+				reader.read_frame().now_or_never().unwrap(),
+				Err(Error::Stream(StreamError::Evicted))
+			));
+			assert_eq!(producer.demand().wanted_start(), Some(1), "the reader asked");
+		}
+		let _joined = producer.subscribe(None);
+		assert_eq!(
+			producer.demand().wanted_start(),
+			Some(1),
+			"a join asks for the same group"
+		);
 	}
-	assert_eq!(producer.demand().wanted_start(), Some(0), "nothing asked yet");
-	assert!(matches!(
-		reader.read_frame().now_or_never().unwrap(),
-		Err(Error::Stream(StreamError::Evicted))
-	));
-	assert_eq!(producer.demand().wanted_start(), Some(1), "the reader asked");
-
-	let _joined = producer.subscribe(None);
-	assert_eq!(
-		producer.demand().wanted_start(),
-		Some(1),
-		"a join asks for the same group"
-	);
 }
 
 /// The frame a read takes right now, as its number in [`numbered`].
@@ -122,45 +104,80 @@ fn read_front(reader: &mut group::Consumer) -> u32 {
 	index
 }
 
-/// A reader partway through a live group the pool evicted with a frame still arriving is
-/// owed the rest: it boards a flight from the frame it reached, as after a shed.
-#[test]
+/// A reader that took frame 0 of a live group the pool then evicted with frame 1 still
+/// arriving. The copy's eviction is not the group's end, so the reader is owed the rest and
+/// boards a flight from the frame it reached: parked on `waiter`, with that flight asked.
 #[cfg(feature = "async")]
-fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
-	let producer = track_producer("test", Info::default());
+fn evicted_while_arriving(producer: &Producer, waiter: &kio::Waiter) -> (group::Consumer, FillGroups) {
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
 	let mut reader = live.consume();
-	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
-		.unwrap();
+	live.put_unscaled(numbered(0));
 	assert_eq!(read_numbered(&mut reader), Some(0));
 	let handle = live.handle();
 	let payload = numbered(1);
 	let mut arriving = live.create_frame(frame_info(&payload)).unwrap();
 	arriving.write(payload.slice(..2)).unwrap();
 	handle.shed_all();
-
-	assert_eq!(read_numbered(&mut reader), None, "aboard, waiting on the handler");
-	assert!(
-		reader.poll_finished(&kio::Waiter::noop()).is_pending(),
-		"the copy's eviction is not the group's end"
-	);
-	let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-		Poll::Ready(fill) => fill.unwrap().expect("a live track"),
-		Poll::Pending => panic!("a flight is asked"),
-	};
+	assert!(reader.poll_finished(waiter).is_pending(), "eviction is not the end");
+	let fill = requests.expect_fill("a flight is asked");
 	assert_eq!(fill.start(), Position { group: 0, frame: 1 });
-	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
-	flight
-		.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
-		.unwrap();
-	assert_eq!(read_numbered(&mut reader), Some(1), "the rest of the group");
-	flight.finish().unwrap();
+	(reader, fill)
+}
+
+/// A reader partway through a live group the pool evicted mid-frame reads the rest from its
+/// flight, as after a shed. A caller that only awaits the group's end is woken by the flight
+/// and ends when the flight does.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
+	for reads in [true, false] {
+		let producer = track_producer("test", Info::default());
+		let (flag, waiter) = Flag::waiter();
+		let (mut reader, fill) = evicted_while_arriving(&producer, &waiter);
+		if reads {
+			assert_eq!(read_numbered(&mut reader), None, "aboard, waiting on the handler");
+		}
+		let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
+		assert!(flag.take(), "the accepted flight woke the end");
+		assert!(reader.poll_finished(&waiter).is_pending(), "the flight is open");
+		flight.put_unscaled(numbered(1));
+		if reads {
+			assert_eq!(read_numbered(&mut reader), Some(1), "the rest of the group");
+		}
+		assert!(reader.poll_finished(&waiter).is_pending(), "the flight is open");
+		flag.take();
+		flight.finish().unwrap();
+		assert!(flag.take(), "the flight's finish woke the end");
+		// The cursor's own index, as for any finished group.
+		let end = if reads { 2 } else { 1 };
+		assert!(
+			matches!(reader.poll_finished(&waiter), Poll::Ready(Ok(count)) if count == end),
+			"the flight's end"
+		);
+		if !reads {
+			assert_eq!(read_numbered(&mut reader), Some(1), "read from the flight");
+		}
+	}
+}
+
+/// A group the pool evicted while it arrived, whose flight the handler refuses as too
+/// old, ends `Old`: the frames are gone because the group is stale, which a reader skips
+/// as within its budget, not because the cache lost them.
+#[test]
+#[cfg(feature = "async")]
+fn a_flight_refused_as_stale_ends_the_group_old() {
+	let producer = track_producer("test", Info::default());
+	let (flag, waiter) = Flag::waiter();
+	let (mut reader, fill) = evicted_while_arriving(&producer, &waiter);
+	// As a session reads the refusal off the wire.
+	fill.refuse_groups(0..1, Error::Stream(StreamError::Old));
+	assert!(flag.take(), "the refusal woke the end");
+	let end = reader.poll_finished(&waiter);
 	assert!(
-		matches!(reader.poll_finished(&kio::Waiter::noop()), Poll::Ready(Ok(2))),
-		"the flight's end"
+		matches!(end, Poll::Ready(Err(Error::Stream(StreamError::Old)))),
+		"stale, not evicted: {end:?}"
 	);
-	drop(arriving);
 }
 
 /// A frame taken still arriving, partly read when the pool evicts its copy, reads the
@@ -216,53 +233,6 @@ fn a_frame_evicted_while_arriving_resumes_on_a_flight() {
 	drop(arriving);
 }
 
-/// A caller that only awaits the end of a group the pool evicted mid-frame boards the
-/// flight for the rest itself, so the flight wakes it and the group ends when the flight
-/// does.
-#[test]
-#[cfg(feature = "async")]
-fn the_end_of_a_group_evicted_while_arriving_waits_on_its_flight() {
-	let producer = track_producer("test", Info::default());
-	let requests = producer.requests().partial_groups();
-	let mut live = producer.append_next().unwrap();
-	let mut reader = live.consume();
-	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
-		.unwrap();
-	assert_eq!(read_numbered(&mut reader), Some(0));
-	let handle = live.handle();
-	let payload = numbered(1);
-	let mut arriving = live.create_frame(frame_info(&payload)).unwrap();
-	arriving.write(payload.slice(..2)).unwrap();
-	handle.shed_all();
-
-	let (flag, waiter) = Flag::waiter();
-	assert!(
-		reader.poll_finished(&waiter).is_pending(),
-		"the copy's eviction is not the group's end"
-	);
-	let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-		Poll::Ready(fill) => fill.unwrap().expect("a live track"),
-		Poll::Pending => panic!("the end asks a flight"),
-	};
-	assert_eq!(fill.start(), Position { group: 0, frame: 1 });
-	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
-	assert!(flag.take(), "the accepted flight woke the end");
-	assert!(reader.poll_finished(&waiter).is_pending(), "the flight is open");
-	flight
-		.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
-		.unwrap();
-	flight.finish().unwrap();
-	assert!(flag.take(), "the flight's finish woke the end");
-	// The cursor's own index, as for any finished group, and the frame it has yet to
-	// read comes from the flight.
-	assert!(
-		matches!(reader.poll_finished(&waiter), Poll::Ready(Ok(1))),
-		"the flight's end"
-	);
-	assert_eq!(read_numbered(&mut reader), Some(1), "read from the flight");
-	drop(arriving);
-}
-
 /// A reader of a compressed group that fell off, awaiting only its end, boards a flight
 /// from frame 0 to rebuild the decoder, and the end it reports is its own frame, not the
 /// flight's frame 0.
@@ -275,8 +245,7 @@ fn the_end_of_a_compressed_group_on_its_flight_stays_where_the_reader_is() {
 	let mut reader = live.consume();
 	let mut behind = live.consume();
 	for index in 0..3_000 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut reader), Some(index));
 		if index < 10 {
 			assert_eq!(read_numbered(&mut behind), Some(index));
@@ -290,9 +259,7 @@ fn the_end_of_a_compressed_group_on_its_flight_stays_where_the_reader_is() {
 	assert_eq!(fill.start(), Position { group: 0, frame: 0 }, "from frame 0");
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 	for index in 0..12 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 	}
 	flight.finish().unwrap();
 	assert!(
@@ -300,44 +267,6 @@ fn the_end_of_a_compressed_group_on_its_flight_stays_where_the_reader_is() {
 		"the reader's own frame"
 	);
 	assert_eq!(read_numbered(&mut behind), Some(10), "read from the flight");
-}
-
-/// A group the pool evicted while it arrived, whose flight the handler refuses as too
-/// old, ends `Old`: the frames are gone because the group is stale, which a reader skips
-/// as within its budget, not because the cache lost them.
-#[test]
-#[cfg(feature = "async")]
-fn a_flight_refused_as_stale_ends_the_group_old() {
-	let producer = track_producer("test", Info::default());
-	let requests = producer.requests().partial_groups();
-	let mut live = producer.append_next().unwrap();
-	let mut reader = live.consume();
-	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
-		.unwrap();
-	assert_eq!(read_numbered(&mut reader), Some(0));
-	let handle = live.handle();
-	let payload = numbered(1);
-	let mut arriving = live.create_frame(frame_info(&payload)).unwrap();
-	arriving.write(payload.slice(..2)).unwrap();
-	handle.shed_all();
-
-	let (flag, waiter) = Flag::waiter();
-	assert!(reader.poll_finished(&waiter).is_pending(), "boarding a flight");
-	let fill = match requests.poll_requested_fill(&kio::Waiter::noop()) {
-		Poll::Ready(fill) => fill.unwrap().expect("a live track"),
-		Poll::Pending => panic!("the end asks a flight"),
-	};
-	// As a session reads the refusal off the wire.
-	fill.refuse_groups(0..1, Error::Stream(StreamError::Old));
-	assert!(flag.take(), "the refusal woke the end");
-	assert!(
-		matches!(
-			reader.poll_finished(&waiter),
-			Poll::Ready(Err(Error::Stream(StreamError::Old)))
-		),
-		"stale, not evicted"
-	);
-	drop(arriving);
 }
 
 /// A read or end waiting on the flight for a group evicted mid-frame gives up once the
@@ -351,13 +280,8 @@ fn a_wait_on_a_flight_ends_on_the_budget() {
 		let requests = producer.requests().partial_groups();
 		let mut subscriber = producer.subscribe(None);
 		let mut live = producer.append_next().unwrap();
-		live.write_frame(Frame::new(live.key_time(), numbered(0))).unwrap();
-		let mut reader = subscriber
-			.recv_group()
-			.now_or_never()
-			.unwrap()
-			.unwrap()
-			.expect("group 0");
+		live.put(numbered(0));
+		let mut reader = subscriber.assert_group();
 		assert_eq!(read_numbered(&mut reader), Some(0));
 		let handle = live.handle();
 		let payload = numbered(1);
@@ -430,8 +354,7 @@ fn an_abort_with_the_eviction_error_asks_no_flight() {
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
 	let mut reader = live.consume();
-	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
-		.unwrap();
+	live.put_unscaled(numbered(0));
 	assert_eq!(read_numbered(&mut reader), Some(0));
 	live.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 
@@ -457,8 +380,7 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 	// 48 MiB, half again the live tail.
 	const FRAMES: u32 = 3_000;
 	for index in 0..FRAMES {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut reader), Some(index));
 	}
 
@@ -484,9 +406,7 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 	// The handler writes as the rider reads, until the rider leaves for the live copy.
 	let mut index = warm;
 	while !unwanted(&flight) {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut late), Some(index));
 		index += 1;
 		assert!(index < FRAMES, "handed over before the flight caught up");
@@ -498,8 +418,7 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 		.poll_ready(&kio::Waiter::noop(), &frame_info(&numbered(0)))
 		.is_ready()
 	{
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(written)))
-			.unwrap();
+		live.put_unscaled(numbered(written));
 		written += 1;
 	}
 	assert!(written > FRAMES + 100, "a whole window: {written}");
@@ -527,8 +446,7 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 	let mut behind = live.consume();
 	const FRAMES: u32 = 3_000;
 	for index in 0..FRAMES {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut reader), Some(index));
 		if index < 10 {
 			assert_eq!(read_numbered(&mut behind), Some(index));
@@ -542,16 +460,12 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 	let unwanted = |flight: &group::Producer| flight.handle().poll_unwanted(&kio::Waiter::noop()).is_ready();
 	for index in 0..10 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut behind), None, "frame {index} is skipped");
 	}
 	let mut index = 10;
 	while !unwanted(&flight) {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut behind), Some(index));
 		index += 1;
 		assert!(index < FRAMES, "handed over before the flight caught up");
@@ -578,8 +492,7 @@ fn a_reader_past_uninflated_slices_boards_a_flight() {
 	let mut live = producer.append_next().unwrap();
 	const FRAMES: u32 = 200;
 	for index in 0..FRAMES {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 	}
 	let live = live.finish().unwrap();
 	let mut reader = live.consume();
@@ -591,9 +504,7 @@ fn a_reader_past_uninflated_slices_boards_a_flight() {
 	assert_eq!(fill.start(), Position { group: 0, frame: 0 });
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 	for index in 0..FRAMES {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 	}
 	let mut polls = 0;
 	let read = loop {
@@ -625,7 +536,7 @@ fn inflating_toward_a_held_frame_never_expires() {
 	for _ in 0..4 {
 		group.write_frame(Frame::new(Timestamp::ZERO, frame.clone())).unwrap();
 	}
-	let mut reader = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let mut reader = subscriber.assert_group();
 	reader.skip_to(3);
 	// Far past the budget, with the group still open.
 	let next = Timestamp::from_secs(10).unwrap();
@@ -665,8 +576,7 @@ fn shed_live_group(frames: u32) -> (Producer, Requests, group::Producer, group::
 	let mut live = producer.append_next().unwrap();
 	let mut reader = live.consume();
 	for index in 0..frames {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut reader), Some(index));
 	}
 	(producer, requests, live, reader)
@@ -694,9 +604,7 @@ fn joiners_within_reach_share_one_flight() {
 	let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
 	// 8 MiB in, half the reach.
 	for index in warm..warm + 500 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut first), Some(index));
 	}
 	let mut near = live.consume();
@@ -708,9 +616,7 @@ fn joiners_within_reach_share_one_flight() {
 	assert!(asked(&requests).is_none(), "one upstream fill");
 	// 17 MiB in, past the reach.
 	for index in warm + 500..warm + 1_100 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut first), Some(index));
 	}
 	let mut far = live.consume();
@@ -857,8 +763,7 @@ fn pool_debt_sheds_a_flight() {
 	// under pool debt, but not the front a writer that never paced left past it, and the
 	// warm head survives even when the window alone overflows the pool.
 	for index in 0..3_000 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 	}
 	assert!(pool.pinned() > POOL, "unread window: {}", pool.pinned());
 	let warm = read_warm(&mut late);
@@ -869,9 +774,7 @@ fn pool_debt_sheds_a_flight() {
 		.expect("a fresh group");
 	assert_eq!(read_numbered(&mut late), None);
 	for index in warm..warm + 1_000 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut late), Some(index));
 		// The late reader's pacing window on the live copy stays (Tier 0) until it boards, and
 		// the first payment after that frees it: a payment settles a batch of writes.
@@ -896,14 +799,12 @@ fn a_reader_boarding_a_flight_goes_stale() {
 		let at = Timestamp::from_millis(index.into()).unwrap();
 		live.write_frame(Frame::new(at, numbered(index))).unwrap();
 	}
-	let mut late = sub.recv_group().now_or_never().unwrap().unwrap().expect("group 0");
+	let mut late = sub.assert_group();
 	read_warm(&mut late);
 	assert!(late.read_frame().now_or_never().is_none(), "boarding");
 	let _flight = asked(&requests).expect("a flight, never answered");
 	let mut newer = producer.append_next().unwrap();
-	newer
-		.write_frame(Frame::new(Timestamp::from_millis(100_000).unwrap(), numbered(0)))
-		.unwrap();
+	newer.put_at(100_000, numbered(0));
 	assert!(matches!(
 		late.read_frame().now_or_never(),
 		Some(Err(Error::Stream(StreamError::Old)))
@@ -927,10 +828,9 @@ fn a_flight_asks_with_its_riders_priority() {
 	);
 	let mut live = producer.append_next().unwrap();
 	for index in 0..3_000u32 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 	}
-	let mut late = sub.recv_group().now_or_never().unwrap().unwrap().expect("group 0");
+	let mut late = sub.assert_group();
 	let warm = read_warm(&mut late);
 	assert_eq!(read_numbered(&mut late), None, "boarding");
 	let fill = asked(&requests).expect("a flight");
@@ -978,8 +878,7 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 	let mut late = old.consume();
 	// Past the live tail, so the late reader finds its frame shed.
 	for index in 0..3_000 {
-		old.write_frame(Frame::new(crate::Timestamp::unscaled(old.start), numbered(index)))
-			.unwrap();
+		old.put_unscaled(numbered(index));
 	}
 	let warm = read_front(&mut late);
 	let mut flight = asked(&requests)
@@ -992,21 +891,12 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 	// more than the floor it keeps: until then the newer group's own front pays first.
 	let mut newer = producer.append_next().unwrap();
 	for index in 0..1_000 {
-		newer
-			.write_frame(Frame::new(crate::Timestamp::unscaled(newer.start), numbered(index)))
-			.unwrap();
+		newer.put_unscaled(numbered(index));
 	}
-	newer
-		.write_frame(Frame::new(
-			crate::Timestamp::unscaled(newer.start),
-			bytes::Bytes::from(vec![0u8; 2 * 1024 * 1024]),
-		))
-		.unwrap();
+	newer.put_unscaled(bytes::Bytes::from(vec![0u8; 2 * 1024 * 1024]));
 	assert!(!producer.state.read().data.lookup.contains_key(&0), "group 0 evicted");
 	for index in warm..warm + 1_000 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
 	}
 	// Ending every copy frees what they held, though the read still holds their slots, but for
@@ -1031,8 +921,7 @@ fn a_refused_flight_falls_back_to_refresh() {
 	let mut live = producer.append_next().unwrap();
 	let mut late = live.consume();
 	for index in 0..3_000 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 	}
 	read_warm(&mut late);
 	assert_eq!(read_numbered(&mut late), None, "asks a flight");
@@ -1124,9 +1013,7 @@ fn a_flight_paces_under_pool_debt() {
 			assert_eq!(read_numbered(&mut rider), Some(next));
 			next += 1;
 		}
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), payload))
-			.unwrap();
+		flight.put_unscaled(payload);
 	}
 	for index in next..warm + 200 {
 		assert_eq!(read_numbered(&mut rider), Some(index));
@@ -1171,9 +1058,7 @@ fn a_slow_rider_falls_off_and_flies_on_its_own() {
 				.is_ready(),
 			"frame {index}: paced by the fast rider only"
 		);
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), payload))
-			.unwrap();
+		flight.put_unscaled(payload);
 		assert_eq!(read_numbered(&mut fast), Some(index));
 	}
 	assert_eq!(read_numbered(&mut slow), None, "fell off");
@@ -1206,9 +1091,7 @@ fn pooled(capacity: u64) -> (cache::Pool, Producer) {
 #[cfg(feature = "async")]
 fn write_numbered(group: &mut group::Producer, frames: std::ops::Range<u32>, mut reader: Option<&mut group::Consumer>) {
 	for index in frames {
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), numbered(index)))
-			.unwrap();
+		group.put_unscaled(numbered(index));
 		if let Some(reader) = reader.as_deref_mut() {
 			assert_eq!(read_numbered(reader), Some(index));
 		}
@@ -1338,8 +1221,7 @@ fn what_every_reader_took_follows_the_slowest() {
 	let mut live = producer.append_next().unwrap();
 	let (mut slow, mut fast) = (live.consume(), live.consume());
 	for index in 0..300 {
-		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
-			.unwrap();
+		live.put_unscaled(numbered(index));
 		if index < 100 {
 			assert_eq!(read_numbered(&mut slow), Some(index));
 		}
@@ -1429,8 +1311,7 @@ fn the_refresh_ratio_counts_frames_shed_behind_the_warm_head() {
 	let mut live = producer.append_next().unwrap();
 	let mut reader = live.consume();
 	let head = 1536 * 1024;
-	live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), vec![1u8; head]))
-		.unwrap();
+	live.put_unscaled(vec![1u8; head]);
 	assert_eq!(
 		reader
 			.read_frame()
@@ -1529,9 +1410,7 @@ fn joiners_a_few_frames_apart_share_a_pending_flight() {
 
 	let mut flight = flight.accept(0, None).unwrap().expect("a fresh group");
 	for index in warm..warm + 10 {
-		flight
-			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(index)))
-			.unwrap();
+		flight.put_unscaled(numbered(index));
 		assert_eq!(read_numbered(&mut first), Some(index));
 		// Dropping the frames below its own, the later joiner still reports its own frame,
 		// which an archive snapshots as the next frame's number.

@@ -1,5 +1,4 @@
 use super::*;
-use crate::model::ProduceTest;
 
 /// A session whose peer accepts handovers as `offered` says.
 fn session(offered: bool) -> Subscriber {
@@ -12,21 +11,8 @@ fn session(offered: bool) -> Subscriber {
 	};
 	peer_setup.set(setup).unwrap();
 	Subscriber::new(SubscriberConfig {
-		link: None,
-		runtime: crate::clock::sim(),
-		session: crate::driver::Transport::new(transport),
-		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		recv_bandwidth: None,
-		version: Version::Lite07,
 		peer_setup,
-		peer_node: crate::NodeId::TEST_PEER,
-		cost: None,
-		going_away: Default::default(),
-		auth: crate::auth::Link::new(false),
-		announces: Default::default(),
-		announce_bytes: Default::default(),
-		tracks: Default::default(),
-		viewers: Default::default(),
+		..SubscriberConfig::test(transport, Version::Lite07)
 	})
 }
 
@@ -39,16 +25,9 @@ fn video() -> track::Producer {
 fn by_way_of(subscriber: &Subscriber, node: Option<u64>) -> TrackServe {
 	TrackServe {
 		validity: crate::model::TestSelection::new().validity(),
-		route: None,
-		source: None,
-		subscriber: subscriber.clone(),
-		path: Path::from_static("room"),
 		identity: Some("live".parse().unwrap()),
 		node: node.map(|node| crate::route::NodeName::new(crate::NodeId::new(node).unwrap())),
-		name: "video".to_string(),
-		meta: false,
-		share: None,
-		told: None,
+		..TrackServe::test(subscriber.clone(), "room", "video")
 	}
 }
 

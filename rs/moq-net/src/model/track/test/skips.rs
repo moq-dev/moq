@@ -88,6 +88,14 @@ fn appending_skips_the_holes_below_it() {
 	);
 }
 
+/// Every hole the track recorded.
+#[cfg(feature = "async")]
+fn holes(producer: &Producer) -> Vec<(std::ops::Range<u64>, Hole)> {
+	let state = producer.state.read();
+	let holes = state.data.drops.map.iter();
+	holes.map(|(run, hole)| (run.clone(), hole.clone())).collect()
+}
+
 /// An append's skip leaves a drop below it alone, whatever its error: the publisher already
 /// named that key, and the skip covers only what it left unsaid.
 #[test]
@@ -98,16 +106,7 @@ fn appending_keeps_a_drop_below_it() {
 	write_group(&producer, 4);
 	producer.give_up(1..2, Hole::Drop);
 	producer.append_next().unwrap().finish().unwrap();
-	let drops: Vec<_> = producer
-		.state
-		.read()
-		.data
-		.drops
-		.map
-		.iter()
-		.map(|(run, hole)| (run.clone(), hole.clone()))
-		.collect();
-	assert_eq!(drops, [(1..2, Hole::Drop), (2..4, Hole::Skip)]);
+	assert_eq!(holes(&producer), [(1..2, Hole::Drop), (2..4, Hole::Skip)]);
 }
 
 /// A drop a `Requests` handle gave stays settled once the cache forgets it: an append past
@@ -120,16 +119,7 @@ fn an_append_keeps_a_drop_the_cache_forgot() {
 	requests.drop_groups(2..4).unwrap();
 	producer.forget_drops(2..4);
 	producer.append_key(6).unwrap().finish().unwrap();
-	let drops: Vec<_> = producer
-		.state
-		.read()
-		.data
-		.drops
-		.map
-		.iter()
-		.map(|(run, hole)| (run.clone(), hole.clone()))
-		.collect();
-	assert_eq!(drops, [(0..2, Hole::Skip), (4..6, Hole::Skip)]);
+	assert_eq!(holes(&producer), [(0..2, Hole::Skip), (4..6, Hole::Skip)]);
 	// An empty range records nothing.
 	requests.drop_groups(9..9).unwrap();
 	#[expect(clippy::reversed_empty_ranges, reason = "a reversed range drops nothing")]
@@ -241,9 +231,7 @@ fn a_frame_start_fill_keeps_its_group_past_the_last_handle() {
 	drop(dynamic);
 	let mut group = own.accept(5, None).unwrap().expect("a fresh group");
 	group.start_at(2).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"from2")))
-		.unwrap();
+	group.put("from2");
 	group.finish().unwrap();
 	let Poll::Ready(Ok(group)) = kio::Task::poll(&mut *suffix, &waiter) else {
 		panic!("the suffix fetch reads its group");
@@ -265,9 +253,7 @@ fn fill_dropped_below_five() -> Producer {
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the created group is a miss");
-	};
+	let fill = dynamic.expect_fill("below the created group is a miss");
 	let groups = fill.start().group..fill.end();
 	assert_eq!(groups, 0..5);
 	fill.drop_groups(groups);
@@ -301,7 +287,7 @@ async fn publisher_skip_boundary_survives_expiry() {
 
 	let mut reader = producer.subscribe(replay().with_range(20..21)).ordered();
 	assert!(reader.next_item().now_or_never().is_none());
-	let fill = requests.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+	let fill = requests.expect_fill("a fill is asked");
 	assert_eq!(fill.start().group..fill.end(), 20..21);
 	assert!(matches!(requests.create_group(frame(20)), Err(Error::Skipped)));
 	requests.create_group(frame(10)).unwrap().finish().unwrap();
@@ -611,9 +597,7 @@ fn a_forgotten_run_is_asked_only_by_a_reader_that_never_judged_it() {
 
 	let mut later = producer.subscribe(patient());
 	let _ = later.poll_recv_group(&waiter);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("a reader that never judged the run asks a fill for it");
-	};
+	let fill = dynamic.expect_fill("a reader that never judged the run asks a fill for it");
 	// With group 0, which expired too.
 	assert_eq!(fill.start().group..fill.end(), 0..2);
 }
@@ -662,10 +646,7 @@ fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
 
 	let mut later = producer.subscribe(patient()).ordered();
 	assert!(later.next_item().now_or_never().is_none(), "the keys under 3 are owed");
-	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the reader asks a fill for the keys under the start");
-	};
+	let fill = dynamic.expect_fill("the reader asks a fill for the keys under the start");
 	assert_eq!(fill.start().group..fill.end(), 0..3);
 	fill.drop_groups(0..3);
 	let items: Vec<_> = std::iter::from_fn(|| match later.next_item().now_or_never() {
@@ -714,9 +695,7 @@ fn a_bounded_read_asks_again_for_a_kept_out_skip_its_track_forgot() {
 		subscriber.poll_recv_group(&waiter).is_pending(),
 		"3 to 5 were forgotten"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the forgotten skip is asked of a fill");
-	};
+	let fill = dynamic.expect_fill("the forgotten skip is asked of a fill");
 	assert_eq!(fill.start().group..fill.end(), 3..6);
 	// The upstream's answer, which a session records as the subscription's own skip.
 	producer.skip_groups(3..6);
@@ -739,18 +718,9 @@ fn a_forgotten_kept_out_run_is_judged_by_each_ranges_budget() {
 		min: None,
 		max: Some(Duration::from_secs(1)),
 	};
-	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([
-		Range {
-			start: Start::Time(0),
-			end: Some(2),
-			..Default::default()
-		},
-		Range {
-			start: live,
-			end: Some(7),
-			..Default::default()
-		},
-	]));
+	let mut subscriber = producer.subscribe(
+		Subscription::default().with_ranges([Range::from(Start::Time(0)).with_end(2), Range::from(live).with_end(7)]),
+	);
 	assert_eq!(drain_groups(&mut subscriber), [6, 0]);
 	let mut subscriber = subscriber.with_range(6..8);
 	let waiter = kio::Waiter::noop();
@@ -800,9 +770,7 @@ fn a_kept_out_fill_is_withdrawn_when_the_feed_ends() {
 	pool.sweep();
 	producer.skip_groups(1..3);
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the forgotten skip is asked of a fill");
-	};
+	let fill = dynamic.expect_fill("the forgotten skip is asked of a fill");
 	assert!(fill.is_wanted(3));
 
 	producer.finish_at(Position::group(7)).unwrap();
@@ -823,9 +791,7 @@ fn a_fragmented_fill_refusal_stays_within_the_pool() {
 	producer.start_at(START).unwrap();
 	write_group(&producer, START);
 	assert_eq!(drain_groups(&mut subscriber), [START]);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the miss below the start is asked");
-	};
+	let fill = dynamic.expect_fill("the miss below the start is asked");
 	// Nothing arrives once the feed ends, so a refusal is a verdict on the track.
 	producer.finish_shared().unwrap();
 	for run in 0..RUNS {
@@ -941,9 +907,7 @@ fn a_reported_flood_folds_into_the_floor() {
 		let mut read = None;
 		for key in 2 * RUNS..2 * RUNS + 64 {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), vec![0u8; 16 * 1024]))
-				.unwrap();
+			group.put_at(key, vec![0u8; 16 * 1024]);
 			group.finish().unwrap();
 			match subscriber.poll_recv_group(&waiter) {
 				Poll::Ready(Ok(Some(group))) => assert_eq!(group.start, key, "stale={stale}"),
@@ -1078,9 +1042,7 @@ fn a_huge_skip_costs_one_run() {
 	// Presented just after group 0, since its key in milliseconds overflows.
 	let write_far = |producer: &Producer| {
 		let mut group = producer.create_empty(group::Info { start: FAR }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(1, "x");
 		group.finish().unwrap();
 	};
 	let producer = track_producer("test", Info::timed());
@@ -1131,16 +1093,7 @@ fn skipping_replaces_every_drop_but_leaves_a_cached_group() {
 	producer.give_up(4..5, Hole::stale(Duration::from_secs(1)));
 	producer.skip_groups(0..5);
 	producer.supersede_stale();
-	let drops: Vec<_> = producer
-		.state
-		.read()
-		.data
-		.drops
-		.map
-		.iter()
-		.map(|(run, hole)| (run.clone(), hole.clone()))
-		.collect();
-	assert_eq!(drops, [(0..1, Hole::Skip), (2..5, Hole::Skip)]);
+	assert_eq!(holes(&producer), [(0..1, Hole::Skip), (2..5, Hole::Skip)]);
 }
 
 /// An appended first group skips every key below it, down to 0: a time-keyed track's first
@@ -1171,16 +1124,7 @@ fn appending_after_a_created_group_skips_from_zero() {
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
 	write_group(&producer, 3);
 	producer.append_next().unwrap().finish().unwrap();
-	let drops: Vec<_> = producer
-		.state
-		.read()
-		.data
-		.drops
-		.map
-		.iter()
-		.map(|(run, hole)| (run.clone(), hole.clone()))
-		.collect();
-	assert_eq!(drops, [(0..3, Hole::Skip)]);
+	assert_eq!(holes(&producer), [(0..3, Hole::Skip)]);
 	assert_eq!(drained_drops(&mut subscriber), [(0, 3)]);
 }
 
@@ -1266,12 +1210,8 @@ fn a_drop_ends_a_held_group() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 	let mut open = producer.create_empty(group::Info { start: 0 }).unwrap();
-	open.write_frame(Frame::new(open.key_time(), &b"a"[..])).unwrap();
-	let mut finished = producer.create_empty(group::Info { start: 1 }).unwrap();
-	finished
-		.write_frame(Frame::new(finished.key_time(), &b"b"[..]))
-		.unwrap();
-	finished.finish().unwrap();
+	open.put("a");
+	producer.put_group(1, "b");
 
 	let mut held = subscriber.assert_group();
 	assert_eq!(
@@ -1308,14 +1248,14 @@ async fn a_drop_spares_a_fetched_head_still_arriving() {
 
 	let mut live = producer.create_empty(group::Info { start: 0 }).unwrap();
 	live.start_at(1).unwrap();
-	live.write_frame(Frame::new(live.key_time(), &b"delta"[..])).unwrap();
+	live.put("delta");
 	let _fetch = consumer.fetch_group(0, None);
 	let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 	let mut head = fill.accept(0, Info::timed()).unwrap().expect("a fresh group");
-	head.write_frame(Frame::new(head.key_time(), &b"snapshot"[..])).unwrap();
+	head.put("snapshot");
 
 	producer.drop_groups(0..1);
-	head.write_frame(Frame::new(head.key_time(), &b"delta"[..])).unwrap();
+	head.put("delta");
 	head.finish().unwrap();
 
 	let mut group = consumer.peek_group(0).expect("the head still serves group 0");
@@ -1342,13 +1282,9 @@ fn a_policy_abort_is_a_hole() {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay());
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(Frame::new(group.key_time(), &b"a"[..])).unwrap();
+		group.put("a");
 		group.handle().abort(err.clone()).unwrap();
-		producer
-			.create_empty(group::Info { start: 1 })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(1);
 		assert_eq!(subscriber.assert_group().start, 1, "{err:?}");
 	}
 }
@@ -1388,9 +1324,9 @@ fn a_skip_forgotten_before_reporting_is_filled() {
 		assert!(reader.poll_queued_drop(&waiter).is_pending());
 		assert!(reader.poll_drop(&waiter).is_pending());
 		assert!(!reader.told_covered(0));
-		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("the forgotten answer must be asked again, expiry={expiry}");
-		};
+		let fill = dynamic.expect_fill(format_args!(
+			"the forgotten answer must be asked again, expiry={expiry}"
+		));
 		assert_eq!(fill.start().group..fill.end(), missing);
 		fill.skip_groups(missing.clone());
 		drop(fill);

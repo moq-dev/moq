@@ -14,23 +14,14 @@ fn an_answer_past_a_reset_group_skips_the_cache() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(400)));
 	append_at(&mut producer, 0);
 	let mut open = producer.append_next().unwrap();
-	open.write_frame(Frame::new(
-		Timestamp::from_millis(500).unwrap(),
-		bytes::Bytes::from_static(b"x"),
-	))
-	.unwrap();
+	open.put_at(500, "x");
 
 	producer.set_idle();
 	open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 	let mut answer = producer.create_empty(group::Info { start: 2 }).unwrap();
 	producer.set_live(Some(Position::group(2)), Some(false), None).unwrap();
-	answer
-		.write_frame(Frame::new(
-			Timestamp::from_millis(533).unwrap(),
-			bytes::Bytes::from_static(b""),
-		))
-		.unwrap();
+	answer.put_at(533, "");
 
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(400)));
 	assert_eq!(drain(&mut subscriber), vec![2]);
@@ -91,11 +82,8 @@ fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 			}
 		}
 		let mut reader = producer.subscribe(within(budget, 5));
-		let waiter = kio::Waiter::noop();
 		assert_eq!(read_now(&mut reader, false), None);
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-			panic!("cached: {cached}: missing history must be requested");
-		};
+		let fill = requests.expect_fill(format_args!("cached: {cached}: missing history must be requested"));
 		assert_eq!(
 			(fill.start().group, fill.end()),
 			(3, 6),
@@ -105,9 +93,7 @@ fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 		assert_eq!(fill.wanted(), Some(5), "the fresh suffix stays wanted");
 		for key in 3..6 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
-			group
-				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-				.unwrap();
+			group.put_unscaled("x");
 			group.finish().unwrap();
 		}
 		let mut got = Vec::new();
@@ -147,9 +133,7 @@ fn a_floor_raised_under_an_asked_fill_keeps_its_fresh_suffix() {
 	let waiter = kio::Waiter::noop();
 	assert_eq!(read_now(&mut reader, true), Some(Some(0)));
 	assert_eq!(read_now(&mut reader, true), None);
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-		panic!("missing history must be requested");
-	};
+	let fill = requests.expect_fill("missing history must be requested");
 	assert_eq!(
 		(fill.start().group, fill.end()),
 		(1, 6),
@@ -167,9 +151,7 @@ fn a_floor_raised_under_an_asked_fill_keeps_its_fresh_suffix() {
 	assert!(fill.wanted().is_some(), "the fresh suffix stays wanted");
 	for key in 3..6 {
 		let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 		group.finish().unwrap();
 	}
 	for key in 3..6 {
@@ -380,9 +362,7 @@ fn an_evicted_floor_skip_stays_old_until_an_unlimited_widening() {
 		reader.update(Subscription::default().with_range(0..3)).unwrap();
 		assert_eq!(read_all(&mut reader, false), [0, 2]);
 		assert_eq!(drops(&mut reader), [], "taken back");
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
-			panic!("the evicted group must be requested");
-		};
+		let fill = requests.expect_fill("the evicted group must be requested");
 		assert_eq!((fill.start().group, fill.end()), (1, 2));
 		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
 		group.write_frame(second(1)).unwrap();
@@ -403,9 +383,7 @@ fn a_bounded_read_below_the_floor_refills_what_the_cache_let_go() {
 		evict(&producer, 1);
 		let mut reader = producer.subscribe(Subscription::default().with_range(0..3));
 		let mut got = read_all(&mut reader, ordered);
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-			panic!("ordered: {ordered}: the evicted group must be requested");
-		};
+		let fill = requests.expect_fill(format_args!("ordered: {ordered}: the evicted group must be requested"));
 		assert_eq!((fill.start().group, fill.end()), (1, 2), "ordered: {ordered}");
 		assert_eq!(read_now(&mut reader, ordered), None, "ordered: {ordered}: still owed");
 		let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
@@ -465,9 +443,9 @@ fn history_beside_a_live_join_reads_below_the_floor() {
 			.chain(within(Duration::from_secs(60), None).ranges);
 		let mut reader = producer.subscribe(Subscription::default().with_ranges(ranges));
 		read_all(&mut reader, ordered);
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-			panic!("ordered: {ordered}: the misses above the floor must be requested");
-		};
+		let fill = requests.expect_fill(format_args!(
+			"ordered: {ordered}: the misses above the floor must be requested"
+		));
 		assert_eq!((fill.start().group, fill.end()), (4, 8), "ordered: {ordered}");
 	}
 }
@@ -519,9 +497,7 @@ fn a_budget_narrowed_to_the_max_age_gives_up_a_fill_below_the_floor() {
 	let narrow = within(max_age, 2);
 	let mut reader = producer.subscribe(narrow.clone().with_max(None));
 	assert_eq!(read_all(&mut reader, false), [0, 2]);
-	let Poll::Ready(Ok(Some(_fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the evicted group must be requested");
-	};
+	let _fill = requests.expect_fill("the evicted group must be requested");
 	assert_eq!(read_now(&mut reader, false), None, "the fill is still owed");
 	reader.update(narrow).unwrap();
 	assert_eq!(read_now(&mut reader, false), Some(None));
@@ -559,9 +535,7 @@ fn a_resumed_history_read_accounts_for_cached_and_refused_groups() {
 				assert_eq!(read_now(&mut reader, ordered), Some(Some(0)));
 			}
 			assert_eq!(read_now(&mut reader, ordered), None, "the missing run is owed");
-			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-				panic!("the missing history was never requested");
-			};
+			let fill = requests.expect_fill("the missing history was never requested");
 			assert_eq!((fill.start(), fill.end()), (Position::group(1), 3));
 			fill.refuse_groups(1..3, Error::Stream(StreamError::NotSupported));
 			assert!(
@@ -591,11 +565,7 @@ fn a_reset_group_is_not_dropped_and_comes_again() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);
 	let mut open = producer.append_next().unwrap();
-	open.write_frame(Frame::new(
-		Timestamp::from_millis(1000).unwrap(),
-		bytes::Bytes::from_static(b"x"),
-	))
-	.unwrap();
+	open.put_at(1000, "x");
 
 	producer.set_idle();
 	open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -606,12 +576,7 @@ fn a_reset_group_is_not_dropped_and_comes_again() {
 
 	let mut again = producer.create_empty(group::Info { start: 1 }).unwrap();
 	producer.set_live(Some(Position::group(1)), Some(false), None).unwrap();
-	again
-		.write_frame(Frame::new(
-			Timestamp::from_millis(1000).unwrap(),
-			bytes::Bytes::from_static(b"x"),
-		))
-		.unwrap();
+	again.put_at(1000, "x");
 	assert_eq!(drain(&mut subscriber), vec![1, 0]);
 	assert!(subscriber.poll_drop(&waiter).is_pending(), "nothing was given up");
 }

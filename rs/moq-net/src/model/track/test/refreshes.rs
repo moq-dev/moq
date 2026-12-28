@@ -53,9 +53,7 @@ fn a_group_read_keeps_its_track_wanted_until_its_end() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
 	let mut writing = producer.append_next().unwrap();
-	writing
-		.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
-		.unwrap();
+	writing.put("key");
 	let mut group = subscriber.assert_group();
 	let other = group.clone();
 	drop(subscriber);
@@ -77,9 +75,7 @@ fn a_range_cap_is_not_the_groups_end() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
 	let mut writing = producer.append_next().unwrap();
-	writing
-		.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
-		.unwrap();
+	writing.put("key");
 	let group = subscriber.assert_group();
 	let mut capped = group.clone().with_range(..1);
 	drop(subscriber);
@@ -98,9 +94,7 @@ fn a_range_cap_is_not_the_groups_end() {
 		.abort_unwanted(Error::Stream(StreamError::Cancel))
 		.expect_err("the capped reader can raise its cap");
 
-	writing
-		.write_frame(Frame::new(writing.key_time(), &b"delta"[..]))
-		.unwrap();
+	writing.put("delta");
 	let mut capped = capped.with_range(..);
 	assert!(matches!(capped.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 	writing.finish().unwrap();
@@ -114,9 +108,7 @@ fn a_range_cap_is_not_the_groups_end() {
 fn a_fetched_group_keeps_its_track_wanted() {
 	let producer = track_producer("test", Info::timed());
 	let mut writing = producer.append_next().unwrap();
-	writing
-		.write_frame(Frame::new(writing.key_time(), &b"key"[..]))
-		.unwrap();
+	writing.put("key");
 	let group = producer
 		.consume()
 		.fetch_group(0, None)

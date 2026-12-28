@@ -9,11 +9,7 @@ fn next_group_skips_late_arrivals() {
 	let mut consumer = producer.subscribe(superseding(None)).ordered();
 
 	// Seq 5 arrives first.
-	producer
-		.create_empty(group::Info { start: 5 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(5);
 	let group = consumer
 		.next_group()
 		.now_or_never()
@@ -23,23 +19,11 @@ fn next_group_skips_late_arrivals() {
 	assert_eq!(group.start, 5);
 
 	// Seq 3 arrives late, skipped because 3 <= 5.
-	producer
-		.create_empty(group::Info { start: 3 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(3);
 	// Seq 4 arrives late and is also skipped.
-	producer
-		.create_empty(group::Info { start: 4 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(4);
 	// Seq 7 arrives and is returned, after the groups it passed are reported.
-	producer
-		.create_empty(group::Info { start: 7 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(7);
 
 	assert_eq!(items(&mut consumer), ["gap 3..5 (old)", "group 7", "pending"]);
 }
@@ -54,16 +38,8 @@ fn next_group_returns_arrivals_in_order() {
 	producer.skip_groups(4..5);
 
 	// Seq 3 arrives first, then seq 5. Both should be returned in key order.
-	producer
-		.create_empty(group::Info { start: 3 })
-		.unwrap()
-		.finish()
-		.unwrap();
-	producer
-		.create_empty(group::Info { start: 5 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(3);
+	producer.put_empty(5);
 
 	let group = consumer
 		.next_group()
@@ -87,11 +63,7 @@ fn skipping_another_copys_groups_preserves_arrival_bounds_and_the_last_key() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay());
 	for key in [u64::MAX - 2, u64::MAX - 1] {
-		producer
-			.create_empty(group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key);
 	}
 	let _finished = producer.finish().unwrap();
 	assert_eq!(peek(&mut subscriber, true), Poll::Ready(Some(u64::MAX - 2)));
@@ -139,11 +111,7 @@ fn changed_bounds_after_a_peek_decide_the_next_read() {
 			let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 			producer.skip_groups(0..1);
 			for key in [1, 2] {
-				producer
-					.create_empty(group::Info { start: key })
-					.unwrap()
-					.finish()
-					.unwrap();
+				producer.put_empty(key);
 			}
 			let waiter = kio::Waiter::noop();
 			assert_eq!(peek(&mut subscriber, ordered), Poll::Ready(Some(1)));
@@ -174,11 +142,7 @@ fn taking_a_peeked_group_does_not_substitute_after_eviction() {
 		producer.skip_groups(0..1);
 		producer.skip_groups(2..3);
 		for key in [1, 3] {
-			producer
-				.create_empty(group::Info { start: key })
-				.unwrap()
-				.finish()
-				.unwrap();
+			producer.put_empty(key);
 		}
 		let Poll::Ready(Ok(Some(reserved))) =
 			subscriber.poll_peek_group(&mut Scan::next(ordered), &kio::Waiter::noop())
@@ -201,11 +165,7 @@ fn peeking_keeps_a_re_offered_group_owed() {
 	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
 	subscriber.set_range(..0);
 	for key in [1, 2] {
-		producer
-			.create_empty(group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key);
 	}
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_group(false, &waiter).is_pending());
@@ -227,11 +187,7 @@ fn peeking_keeps_each_orders_cursor_and_rechecks_bounds() {
 		let mut subscriber = producer.subscribe(replay());
 		producer.skip_groups(0..1);
 		for key in [2, 1] {
-			producer
-				.create_empty(group::Info { start: key })
-				.unwrap()
-				.finish()
-				.unwrap();
+			producer.put_empty(key);
 		}
 		let waiter = kio::Waiter::noop();
 		let first = if ordered { 1 } else { 2 };
@@ -267,11 +223,7 @@ fn ordered_and_arrival_cursors_are_independent() {
 			producer.skip_groups(0..3);
 			producer.skip_groups(4..5);
 			for key in arrivals {
-				producer
-					.create_empty(group::Info { start: key })
-					.unwrap()
-					.finish()
-					.unwrap();
+				producer.put_empty(key);
 			}
 
 			let group = ordered
@@ -292,13 +244,7 @@ fn ordered_after_arrival_reads() {
 	for arrivals in [[1, 2], [2, 0]] {
 		let producer = track_producer("test", Info::timed());
 		let mut sub = producer.subscribe(replay());
-		let write = |key| {
-			producer
-				.create_empty(group::Info { start: key })
-				.unwrap()
-				.finish()
-				.unwrap()
-		};
+		let write = |key| producer.put_empty(key);
 		for key in arrivals {
 			write(key);
 			assert_eq!(sub.assert_group().start, key);

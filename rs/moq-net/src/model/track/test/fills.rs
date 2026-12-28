@@ -10,9 +10,7 @@ fn accepted_fill_resolves_its_fetch() {
 	let consumer = producer.consume();
 	let mut fetch = consumer.fetch_group(3, None);
 	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the fill is ready");
-	};
+	let fill = dynamic.expect_fill("the fill is ready");
 	let group = fill.accept(3, Info::timed()).unwrap().expect("a fresh group");
 	assert!(matches!(fill.accept(3, None), Ok(None)));
 	assert!(matches!(fill.accept(4, None), Err(Error::InvalidRange)));
@@ -37,9 +35,7 @@ fn a_miss_below_the_start_is_filled() {
 		read.push(group.start);
 	}
 	assert_eq!(read, [3, 2]);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	assert_eq!((fill.start().group, fill.end()), (0, 2));
 	write_filled(fill.accept(0, None), 0);
 	fill.drop_groups(1..2);
@@ -66,9 +62,7 @@ fn a_miss_below_the_start_is_filled() {
 fn no_fill_below_a_start_resolved_from_the_budget() {
 	let write = |producer: &Producer, key| {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 		group.finish().unwrap();
 	};
 	let mut producer = track_producer("test", None);
@@ -105,15 +99,12 @@ fn below_a_resolved_start_a_reader_asks() {
 	producer.start_resolved(2).unwrap();
 	write_group(&producer, 2);
 	write_group(&producer, 3);
-	let waiter = kio::Waiter::noop();
 	assert_eq!(drain_groups(&mut reader), [3, 2]);
 	assert!(
 		drained_drops(&mut reader).is_empty(),
 		"nothing below the start is given up unasked"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the reader asks below the start");
-	};
+	let fill = dynamic.expect_fill("the reader asks below the start");
 	assert_eq!((fill.start().group, fill.end()), (0, 2));
 }
 
@@ -138,9 +129,7 @@ fn a_start_resolved_in_place_asks_the_history_below_it() {
 
 	producer.start_resolved(2).unwrap();
 	assert!(reader.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the reader asks below the resolved start");
-	};
+	let fill = dynamic.expect_fill("the reader asks below the resolved start");
 	assert_eq!((fill.start().group, fill.end()), (0, 2));
 }
 
@@ -249,9 +238,7 @@ fn an_ordered_reader_waits_for_history_below_an_ended_feeds_start() {
 		let mut reader = producer.subscribe(all).ordered();
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "fills {fills}");
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-			panic!("fills {fills}: the history is asked");
-		};
+		let fill = requests.expect_fill(format_args!("fills {fills}: the history is asked"));
 		assert_eq!((fill.start().group, fill.end()), (0, 3), "fills {fills}");
 		for key in 0..3 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
@@ -299,9 +286,7 @@ fn refused_history_below_an_ended_feeds_start_settles_at_once() {
 	let mut reader = producer.subscribe(all).ordered();
 	let waiter = kio::Waiter::noop();
 	assert!(reader.poll_next_item(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-		panic!("the history is asked");
-	};
+	let fill = requests.expect_fill("the history is asked");
 	fill.drop_groups(0..3);
 	assert!(matches!(
 		reader.poll_next_item(&waiter),
@@ -321,9 +306,7 @@ fn a_newcomer_reads_the_backfill_another_fill_cached() {
 	let (producer, dynamic, mut first) = started_late();
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = first.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	while let Some(key) = fill.wanted() {
 		write_filled(fill.accept(key, None), key);
 	}
@@ -353,9 +336,7 @@ fn filled_groups_are_read_in_the_readers_order() {
 		write_group(&producer, 2);
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-			panic!("below the start is a miss");
-		};
+		let fill = dynamic.expect_fill("below the start is a miss");
 		while let Some(key) = fill.wanted() {
 			write_filled(fill.accept(key, None), key);
 		}
@@ -400,9 +381,7 @@ fn stalled_fill_goes_stale(shed: bool) {
 	};
 	assert_eq!(next(&mut subscriber), None, "groups 0 and 1 are being filled");
 	// The handler takes the fill and never answers it.
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	elapse(&producer, Duration::from_secs(29));
 	assert_eq!(next(&mut subscriber), None, "still within the budget");
 	elapse(&producer, Duration::from_secs(2));
@@ -433,10 +412,7 @@ fn lite07_publisher_max_age_drops_unfilled_history() {
 		let waiter = kio::Waiter::noop();
 		let fill = in_flight.then(|| {
 			assert!(reader.poll_drop(&waiter).is_pending());
-			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-				panic!("the missing history was never requested");
-			};
-			fill
+			requests.expect_fill("the missing history was never requested")
 		});
 		elapse(&producer, max_age + Duration::from_millis(1));
 		let Poll::Ready((groups, hole)) = reader.poll_drop(&waiter) else {
@@ -471,9 +447,7 @@ fn a_late_fresh_group_keeps_its_stretch_of_a_stalled_fill() {
 		"group 0 is being filled"
 	);
 	// The handler takes the fill and never answers it.
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	assert_eq!((fill.start().group, fill.end()), (0, 10));
 	write_group(&producer, 2);
 	write_group(&producer, 8);
@@ -508,9 +482,7 @@ fn an_aborted_fetched_group_stays_wanted_by_its_replacement_fill() {
 	write_group(&producer, 10);
 	let waiter = kio::Waiter::noop();
 	let fetch = producer.consume().fetch_group(3, None);
-	let Poll::Ready(Ok(Some(first))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let first = dynamic.expect_fill("below the start is a miss");
 	let group = first.accept(3, None).unwrap().expect("a fresh group");
 	drop(fetch);
 	group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -521,89 +493,50 @@ fn an_aborted_fetched_group_stays_wanted_by_its_replacement_fill() {
 		subscriber.poll_next_group(&waiter).is_pending(),
 		"group 0 is being filled"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the aborted group is a miss again");
-	};
+	let fill = dynamic.expect_fill("the aborted group is a miss again");
 	assert_eq!((fill.start().group, fill.end()), (0, 10));
 	assert!(fill.is_wanted(3), "the aborted group never arrived");
 }
 
-/// Refusing an evicted group the feed already passed fails the readers waiting on it
-/// without naming it dropped, so a later reader of the whole group still gets a fill.
+/// Refusing an evicted group the feed already passed, or a source answering a fetch of it as
+/// not found, fails the readers waiting on it without naming it dropped, so a later reader of
+/// the whole group still gets a fill.
 #[test]
 #[cfg(feature = "async")]
 fn a_refused_group_is_asked_again_by_a_later_reader() {
-	let producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	for key in 0..5 {
-		write_group(&producer, key);
+	for bulk in [true, false] {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		for key in 0..5 {
+			write_group(&producer, key);
+		}
+		evict(&producer, 3);
+		let fetch = producer.consume().fetch_group(
+			3,
+			group::Fetch {
+				frame_start: if bulk { 2 } else { 0 },
+				..Default::default()
+			},
+		);
+		let first = dynamic.expect_fill("an evicted group is a miss");
+		match bulk {
+			true => first.refuse_groups(3..4, Error::Stream(StreamError::NotSupported)),
+			false => first.group(3).reject(Error::Stream(StreamError::NotFound)),
+		}
+		match fetch.now_or_never() {
+			Some(Err(Error::Stream(StreamError::NotSupported))) => assert!(bulk),
+			Some(Err(Error::Stream(StreamError::NotFound))) => assert!(!bulk),
+			res => panic!("bulk {bulk}: {:?}", res.map(|res| res.map(|_| ()))),
+		}
+		drop(first);
+
+		// From group 2, which names the start, so group 3 is owed rather than looked up.
+		let mut subscriber = producer.subscribe(replay().with_range(2..4));
+		assert_eq!(read_now(&mut subscriber, true), Some(Some(2)));
+		assert_eq!(read_now(&mut subscriber, true), None, "group 3 is being filled");
+		let fill = dynamic.expect_fill("the source may still have group 3");
+		assert!(fill.is_wanted(3), "bulk {bulk}");
 	}
-	evict(&producer, 3);
-	let waiter = kio::Waiter::noop();
-	let tail = producer.consume().fetch_group(
-		3,
-		group::Fetch {
-			frame_start: 2,
-			..Default::default()
-		},
-	);
-	let Poll::Ready(Ok(Some(first))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("an evicted group is a miss");
-	};
-	first.refuse_groups(3..4, Error::Stream(StreamError::NotSupported));
-	assert!(matches!(
-		tail.now_or_never(),
-		Some(Err(Error::Stream(StreamError::NotSupported)))
-	));
-	drop(first);
-
-	// From group 2, which names the start, so group 3 is owed rather than looked up.
-	let mut subscriber = producer.subscribe(replay().with_range(2..4));
-	assert!(matches!(subscriber.poll_next_group(&waiter), Poll::Ready(Ok(Some(_)))));
-	assert!(
-		subscriber.poll_next_group(&waiter).is_pending(),
-		"group 3 is being filled"
-	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the source may still have group 3");
-	};
-	assert!(fill.is_wanted(3));
-}
-
-/// A source refusing a fetch as not found answers only that request, such as a head that
-/// expired while the tail is kept, so a later reader still gets a fill for the group.
-#[test]
-#[cfg(feature = "async")]
-fn a_source_miss_is_asked_again_by_a_later_reader() {
-	let producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	for key in 0..5 {
-		write_group(&producer, key);
-	}
-	evict(&producer, 3);
-	let waiter = kio::Waiter::noop();
-	let fetch = producer.consume().fetch_group(3, None);
-	let Poll::Ready(Ok(Some(first))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("an evicted group is a miss");
-	};
-	first.group(3).reject(Error::Stream(StreamError::NotFound));
-	assert!(matches!(
-		fetch.now_or_never(),
-		Some(Err(Error::Stream(StreamError::NotFound)))
-	));
-	drop(first);
-
-	// From group 2, which names the start, so group 3 is owed rather than looked up.
-	let mut subscriber = producer.subscribe(replay().with_range(2..4));
-	assert!(matches!(subscriber.poll_next_group(&waiter), Poll::Ready(Ok(Some(_)))));
-	assert!(
-		subscriber.poll_next_group(&waiter).is_pending(),
-		"group 3 is being filled"
-	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the source may still have part of group 3");
-	};
-	assert!(fill.is_wanted(3));
 }
 
 /// A backfill cached before its fill publishes the answer is not a live arrival: the reader
@@ -619,9 +552,7 @@ fn a_backfill_cached_before_its_answer_stays_owed() {
 	write_group(&producer, 10);
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	// The window inside `FillGroups::accept` between caching the group and publishing the answer.
 	let _writing = producer
 		.state
@@ -650,9 +581,7 @@ fn an_ordered_reader_leaves_a_filled_group_it_takes() {
 		subscriber.poll_next_group(&waiter).is_pending(),
 		"group 0 is being filled"
 	);
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	let _writing = fill.accept(0, None).unwrap().expect("a fresh group");
 	let Poll::Ready(Ok(Some(group))) = subscriber.poll_next_group(&waiter) else {
 		panic!("the filled group is read");
@@ -676,9 +605,7 @@ fn fill_wanted_changed_follows_the_group_owed() {
 	write_group(&producer, 10);
 	let noop = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&noop) {}
-	let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("below the start is a miss");
-	};
+	let mut fill = dynamic.expect_fill("below the start is a miss");
 	let (flag, waiter) = Flag::waiter();
 	assert_eq!(
 		fill.poll_wanted_changed(&waiter),
@@ -723,9 +650,7 @@ fn fill_wanted_changed_follows_a_live_arrival() {
 	write_group(&producer, 1);
 	let noop = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&noop) {}
-	let Poll::Ready(Ok(Some(mut fill))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("below the start is a miss");
-	};
+	let mut fill = dynamic.expect_fill("below the start is a miss");
 	let (flag, waiter) = Flag::waiter();
 	assert_eq!(fill.poll_wanted_changed(&waiter), Poll::Ready(Some(0)));
 	assert!(fill.poll_wanted_changed(&waiter).is_pending());
@@ -742,29 +667,42 @@ fn fill_wanted_changed_follows_a_live_arrival() {
 	assert_eq!(fill.poll_wanted_changed(&waiter), Poll::Ready(None));
 }
 
+/// A reader of `end` and below, newest first, so it narrows with its end, which settles at once.
+#[cfg(feature = "async")]
+fn below(end: impl Into<Option<u64>>) -> Subscription {
+	let groups = match end.into() {
+		Some(end) => Range::groups(0..end),
+		None => Range::groups(0..),
+	};
+	replay().with_ranges([groups]).ordered(Order::Descending)
+}
+
+/// A track starting at group 10, whose reader took it and is asking the fill below.
+#[cfg(feature = "async")]
+fn filling_below() -> ((Producer, Requests), Subscriber, FillGroups) {
+	let mut producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(below(None));
+	producer.start_at(10).unwrap();
+	write_group(&producer, 10);
+	drain_groups(&mut subscriber);
+	let fill = dynamic.expect_fill("below the start is a miss");
+	((producer, dynamic), subscriber, fill)
+}
+
 /// A reader narrowing its ranges leaves the part of its fill it no longer reads: the
 /// handler is not asked for it, a fetch of it in flight is cancelled, and neither a bulk
 /// refusal nor dropping the fill names it dropped.
 #[test]
 #[cfg(feature = "async")]
 fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
-	let mut producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	// Descending, so the reader narrows with its end, which settles at once.
-	let descending = |groups: Range| replay().with_ranges([groups]).ordered(Order::Descending);
-	let mut subscriber = producer.subscribe(descending(Range::groups(0..)));
-	producer.start_at(10).unwrap();
-	write_group(&producer, 10);
+	let ((producer, _dynamic), mut subscriber, fill) = filling_below();
 	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
 	assert_eq!(fill.wanted(), Some(9));
 	assert!(fill.is_wanted(9));
 	assert!(fill.poll_unwanted(9, &waiter).is_pending());
 
-	subscriber.update(descending(Range::groups(0..8))).unwrap();
+	subscriber.update(below(8)).unwrap();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	assert!(fill.poll_unwanted(9, &waiter).is_ready(), "nobody reads group 9 now");
 	assert!(!fill.is_wanted(9));
@@ -778,22 +716,10 @@ fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
 	fill.drop_groups(7..10);
 	drop(fill);
 
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
-		panic!("the filled group is read");
-	};
-	assert_eq!(group.start, 7);
+	assert_eq!(subscriber.assert_group().start, 7);
 	assert_eq!(drained_drops(&mut subscriber), [(0, 7)], "only what it still read");
-	assert!(
-		producer
-			.state
-			.read()
-			.data
-			.drops
-			.map
-			.overlapping(&(8..10))
-			.next()
-			.is_none()
-	);
+	let state = producer.state.read();
+	assert!(state.data.drops.map.overlapping(&(8..10)).next().is_none());
 }
 
 /// A filled group given back once the ranges moved off it is owed nowhere: the read never
@@ -801,30 +727,35 @@ fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
 #[test]
 #[cfg(feature = "async")]
 fn a_group_given_back_outside_the_ranges_is_not_offered_again() {
-	let mut producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	let descending = |groups: Range| replay().with_ranges([groups]).ordered(Order::Descending);
-	let mut subscriber = producer.subscribe(descending(Range::groups(0..)));
-	producer.start_at(10).unwrap();
-	write_group(&producer, 10);
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let (_producer, mut subscriber, fill) = filling_below();
 	write_filled(fill.accept(9, None), 9);
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
-		panic!("the filled group is read");
-	};
-	assert_eq!(group.start, 9);
+	assert_eq!(subscriber.assert_group().start, 9);
 
 	// Read since, so the cursor took the narrowing in before the group comes back.
-	subscriber.update(descending(Range::groups(0..8))).unwrap();
-	assert!(subscriber.poll_recv_group(&waiter).is_pending());
+	subscriber.update(below(8)).unwrap();
+	assert_eq!(read_now(&mut subscriber, false), None);
 	subscriber.give_back(9);
+	assert_eq!(read_now(&mut subscriber, false), None, "no range reads group 9 now");
+}
+
+/// A session still writing an accepted group stops once every reader narrowed past it,
+/// though the fill still owes them later groups.
+#[test]
+#[cfg(feature = "async")]
+fn an_accepted_groups_readers_leave_before_its_fill() {
+	let (_producer, mut subscriber, fill) = filling_below();
+	let waiter = kio::Waiter::noop();
+	let group = fill.group(9);
+	let readers = group.readers();
+	let _writing = group.accept(None).unwrap().expect("a fresh group");
+	assert!(readers.poll_unwanted(&waiter).is_pending());
+
+	subscriber.update(below(9)).unwrap();
+	assert_eq!(read_now(&mut subscriber, false), None);
+	assert!(readers.poll_unwanted(&waiter).is_ready(), "nobody reads group 9 now");
 	assert!(
-		subscriber.poll_recv_group(&waiter).is_pending(),
-		"no range reads group 9 now"
+		fill.poll_withdrawn(&waiter).is_pending(),
+		"the fill still owes 8 and down"
 	);
 }
 
@@ -842,9 +773,7 @@ fn a_filled_group_is_wanted_until_taken() {
 	write_group(&producer, 10);
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
+	let fill = dynamic.expect_fill("below the start is a miss");
 	let _writing = [
 		fill.accept(0, None).unwrap().expect("a fresh group"),
 		fill.accept(1, None).unwrap().expect("a fresh group"),
@@ -863,35 +792,4 @@ fn a_filled_group_is_wanted_until_taken() {
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	assert!(!fill.is_wanted(1), "nobody reads group 1 now");
 	assert!(fill.poll_unwanted(1, &waiter).is_ready());
-}
-
-/// A session still writing an accepted group stops once every reader narrowed past it,
-/// though the fill still owes them later groups.
-#[test]
-#[cfg(feature = "async")]
-fn an_accepted_groups_readers_leave_before_its_fill() {
-	let mut producer = track_producer("test", Info::timed());
-	let dynamic = producer.requests();
-	// Descending, so the reader narrows with its end, which settles at once.
-	let descending = |groups: Range| replay().with_ranges([groups]).ordered(Order::Descending);
-	let mut subscriber = producer.subscribe(descending(Range::groups(0..)));
-	producer.start_at(10).unwrap();
-	write_group(&producer, 10);
-	let waiter = kio::Waiter::noop();
-	while let Poll::Ready(Ok(Some(_))) = subscriber.poll_recv_group(&waiter) {}
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("below the start is a miss");
-	};
-	let group = fill.group(9);
-	let readers = group.readers();
-	let _writing = group.accept(None).unwrap().expect("a fresh group");
-	assert!(readers.poll_unwanted(&waiter).is_pending());
-
-	subscriber.update(descending(Range::groups(0..9))).unwrap();
-	assert!(subscriber.poll_recv_group(&waiter).is_pending());
-	assert!(readers.poll_unwanted(&waiter).is_ready(), "nobody reads group 9 now");
-	assert!(
-		fill.poll_withdrawn(&waiter).is_pending(),
-		"the fill still owes 8 and down"
-	);
 }

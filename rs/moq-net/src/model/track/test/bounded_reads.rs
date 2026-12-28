@@ -115,12 +115,7 @@ fn a_bounded_read_ends_past_dropped_and_stale_groups() {
 	for (key, frames) in [(0u64, &[0u64][..]), (1, &[1_000, 1_100])] {
 		let mut group = producer.create_empty(key.into()).unwrap();
 		for at in frames {
-			group
-				.write_frame(Frame::new(
-					Timestamp::from_millis(*at).unwrap(),
-					bytes::Bytes::from_static(b"f"),
-				))
-				.unwrap();
+			group.put_at(*at, "f");
 		}
 		group.finish().unwrap();
 	}
@@ -157,16 +152,10 @@ async fn a_bounded_read_ends_after_its_fill() {
 	let mut reader = producer.subscribe(replay().ordered(Order::Ascending).with_range(0..2));
 	assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 	assert_eq!(read_now(&mut reader, false), None, "the fill is out");
-	let fill = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the miss asks a fill")
-		.unwrap();
+	let fill = dynamic.expect_fill_group("the miss asks a fill");
 	assert_eq!(fill.key(), 1);
 	let mut group = fill.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
-		.unwrap();
+	group.put("filled");
 	group.finish().unwrap();
 	assert_eq!(read_now(&mut reader, false), Some(Some(1)));
 	assert_eq!(read_now(&mut reader, false), Some(None));
@@ -188,11 +177,7 @@ async fn a_hole_below_an_undeclared_start_is_asked_after_a_bounded_grace() {
 	assert!(dynamic.requested_fill_group().now_or_never().is_none());
 	elapse(&producer, ledger::GRACE);
 	assert_eq!(read_now(&mut reader, false), None, "the fill is out");
-	let fill = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("the hole is asked once the grace passed")
-		.unwrap();
+	let fill = dynamic.expect_fill_group("the hole is asked once the grace passed");
 	assert_eq!(fill.key(), 0);
 	fill.reject(Error::Stream(StreamError::NotFound));
 	assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
@@ -223,11 +208,7 @@ async fn a_refusal_below_the_start_is_held_for_a_bounded_grace() {
 		producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 		let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 		assert_eq!(read_now(&mut reader, false), None, "received: {received}");
-		let fill = dynamic
-			.requested_fill_group()
-			.now_or_never()
-			.expect("a hole below the start is asked at once")
-			.unwrap();
+		let fill = dynamic.expect_fill_group("a hole below the start is asked at once");
 		assert_eq!(fill.key(), 0, "received: {received}");
 		fill.reject(Error::Stream(StreamError::NotFound));
 		if received {
@@ -260,17 +241,10 @@ async fn an_unfed_copy_asks_a_bounded_read_s_holes_at_once() {
 
 	producer.set_fed(Fed::none());
 	assert_eq!(read_now(&mut reader, false), None, "the fill is out");
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("the holes are asked at once")
-		.unwrap()
-		.expect("a live track");
+	let fill = dynamic.expect_fill("the holes are asked at once");
 	assert_eq!((fill.start(), fill.end()), (Position::group(0), 2));
 	let mut group = fill.accept(0, Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
-		.unwrap();
+	group.put("filled");
 	group.finish().unwrap();
 	fill.refuse_groups(1..2, Error::Stream(StreamError::NotSupported));
 	assert_eq!(read_now(&mut reader, false), Some(Some(0)));
@@ -286,12 +260,7 @@ async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
 	producer.set_fed(Fed::none());
 	let mut reader = producer.subscribe(replay().ordered(Order::Descending).with_range(0..2));
 	assert_eq!(read_now(&mut reader, false), None);
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("the holes are asked at once")
-		.unwrap()
-		.expect("a live track");
+	let fill = dynamic.expect_fill("the holes are asked at once");
 	assert_eq!(fill.next_run(), Some(0..2));
 	assert_eq!(fill.wanted(), Some(1));
 
@@ -300,49 +269,114 @@ async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
 	assert_eq!(fill.wanted(), Some(0));
 }
 
-/// A fetch can ask for a group above the newest held once the live feed drops it.
+/// A session's fetch of group `key` alone, by its time.
+#[cfg(feature = "async")]
+fn placed_fetch(producer: &Producer, key: u64) -> Subscriber {
+	producer.subscribe(Subscription {
+		session: true,
+		placed: [(0, key)].into(),
+		..Subscription::default().with_ranges([Range::from(Start::Time(key)).with_end(key)])
+	})
+}
+
+/// The groups of the fill a session is asked for, if any.
+#[cfg(feature = "async")]
+fn asked(requests: &Requests) -> Option<(Position, u64)> {
+	let fill = requests
+		.requested_fill()
+		.now_or_never()?
+		.unwrap()
+		.expect("a live track");
+	Some((fill.start(), fill.end()))
+}
+
+/// A fetch waiting on a group above the newest held, below the largest the upstream reported,
+/// asks for it once the live feed drops it, gives it up, or stops covering it, even when the
+/// feed's start was pending.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_fetch_asks_a_group_its_feed_dropped() {
-	for (scoped, pending) in [(false, false), (true, false), (true, true)] {
+async fn a_fetch_asks_a_group_its_feed_no_longer_brings() {
+	for (lost, pending) in [
+		("given up", false),
+		("dropped", false),
+		("dropped", true),
+		("uncovered", false),
+		("uncovered", true),
+	] {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
 		producer.received();
 		let dynamic = producer.requests();
-		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
-			.unwrap();
-		group.finish().unwrap();
+		producer.put_group(0, "0");
 		producer.report_largest(Position::group(2), false);
 		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+		if pending && lost != "uncovered" {
+			producer.request_start(None).unwrap();
+		}
+		let mut fetch = placed_fetch(&producer, 1);
+		assert_eq!(read_now(&mut fetch, false), None, "{lost}: the feed still brings it");
+		assert_eq!(asked(&dynamic), None, "{lost}: nothing is asked yet");
+		match lost {
+			"given up" => _ = producer.give_up(1..2, Hole::stale(Duration::from_millis(1))),
+			"dropped" => producer.drop_received(1..2, Vec::new()),
+			_ => {
+				if pending {
+					producer.request_start(None).unwrap();
+				}
+				producer.set_fed(Fed::Groups([0..1, 2..3].into_iter().collect()));
+				if pending {
+					assert_eq!(read_now(&mut fetch, false), None, "the start is pending");
+					producer.start_at(None).unwrap();
+				}
+			}
+		}
+		assert_eq!(read_now(&mut fetch, false), None, "{lost}: the fill is out");
+		assert_eq!(
+			asked(&dynamic),
+			Some((Position::group(1), 2)),
+			"{lost}, pending {pending}"
+		);
+	}
+}
+
+/// A fetch on a received copy that reached nothing yet, such as a cold relay's, asks no
+/// fill while no subscription feeds it: no group is history there, so the subscription the
+/// read asks for delivers it, whether or not that subscription's start is still pending.
+/// One a subscription already feeds without that group is asked at once.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
+	for pending in [false, true] {
+		let (mut producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
 		if pending {
 			producer.request_start(None).unwrap();
 		}
-		let mut fetch = producer.subscribe(Subscription {
-			session: true,
-			placed: [(0, 1)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(1),
-				end: Some(1),
-				..Default::default()
-			}])
-		});
-		assert_eq!(read_now(&mut fetch, false), None, "the feed still brings it");
-		assert!(dynamic.requested_fill().now_or_never().is_none());
-		if scoped {
-			producer.drop_received(1..2, Vec::new());
-		} else {
-			producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+		producer.set_fed(Fed::none());
+		let mut fetch = placed_fetch(&producer, 0);
+		assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}");
+		assert_eq!(asked(&dynamic), None, "pending: {pending}: nothing is history yet");
+		if pending {
+			producer.start_at(None).unwrap();
 		}
-		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
-		let fill = dynamic
-			.requested_fill()
-			.now_or_never()
-			.unwrap_or_else(|| panic!("the dropped group is asked: scoped {scoped}, pending {pending}"))
-			.unwrap()
-			.expect("a live track");
-		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+		producer.set_fed(Fed::All);
+		producer.put_group(0, "0");
+		assert_eq!(read_now(&mut fetch, false), Some(Some(0)), "pending: {pending}");
+		assert_eq!(
+			asked(&dynamic),
+			None,
+			"pending: {pending}: the subscription delivered it"
+		);
 	}
+
+	// A subscription that feeds only other groups never delivers it, so it is asked at once.
+	let (producer, _pool) = pooled_producer(1 << 40);
+	producer.received();
+	let dynamic = producer.requests();
+	producer.set_fed(Fed::Groups(std::iter::once(5..u64::MAX).collect()));
+	let mut fetch = placed_fetch(&producer, 0);
+	assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+	assert_eq!(asked(&dynamic), Some((Position::group(0), 1)));
 }
 
 /// A fetch asks for the groups its feed dropped though the record of the drops is gone, whether
@@ -366,11 +400,7 @@ async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
 		let mut fetch = producer.subscribe(Subscription {
 			session: true,
 			placed: [(0, 1)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(1),
-				end: Some(3),
-				..Default::default()
-			}])
+			..Subscription::default().with_ranges([Range::from(Start::Time(1)).with_end(3)])
 		});
 		if parked {
 			assert_eq!(read_now(&mut fetch, false), None, "{case}: the feed still brings them");
@@ -477,9 +507,7 @@ async fn a_live_read_asks_a_group_its_quiet_feed_dropped() {
 			.expect("a live track");
 		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2), "scoped {scoped}");
 		let mut group = fill.accept(1, Info::timed()).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"1")))
-			.unwrap();
+		group.put("1");
 		group.finish().unwrap();
 		assert_eq!(
 			read_now(&mut reader, false),
@@ -487,133 +515,6 @@ async fn a_live_read_asks_a_group_its_quiet_feed_dropped() {
 			"scoped {scoped}: recovered"
 		);
 	}
-}
-
-/// A fetch waiting on a group above the newest held, below the largest the upstream
-/// reported, asks for it once the feed stops covering it, though the feed's start stays,
-/// even when that start was pending as the feed changed.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn a_fetch_asks_a_group_its_feed_stops_covering() {
-	for pending in [false, true] {
-		let (mut producer, _pool) = pooled_producer(1 << 40);
-		producer.received();
-		let dynamic = producer.requests();
-		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
-			.unwrap();
-		group.finish().unwrap();
-		producer.report_largest(Position::group(2), false);
-		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
-		let mut fetch = producer.subscribe(Subscription {
-			session: true,
-			placed: [(0, 1)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(1),
-				end: Some(1),
-				..Default::default()
-			}])
-		});
-		assert_eq!(
-			read_now(&mut fetch, false),
-			None,
-			"pending: {pending}: the feed brings it"
-		);
-		assert!(
-			dynamic.requested_fill().now_or_never().is_none(),
-			"pending: {pending}: nothing is asked yet"
-		);
-		if pending {
-			producer.request_start(None).unwrap();
-		}
-		producer.set_fed(Fed::Groups([0..1, 2..3].into_iter().collect()));
-		if pending {
-			assert_eq!(read_now(&mut fetch, false), None, "the start is pending");
-			producer.start_at(None).unwrap();
-		}
-		assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}: the fill is out");
-		let fill = dynamic
-			.requested_fill()
-			.now_or_never()
-			.expect("the uncovered group is asked")
-			.unwrap()
-			.expect("a live track");
-		assert_eq!(
-			(fill.start(), fill.end()),
-			(Position::group(1), 2),
-			"pending: {pending}"
-		);
-	}
-}
-
-/// A fetch on a received copy that reached nothing yet, such as a cold relay's, asks no
-/// fill while no subscription feeds it: no group is history there, so the subscription the
-/// read asks for delivers it, whether or not that subscription's start is still pending.
-/// One a subscription already feeds without that group is asked at once.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
-	for pending in [false, true] {
-		let (mut producer, _pool) = pooled_producer(1 << 40);
-		producer.received();
-		let dynamic = producer.requests();
-		if pending {
-			producer.request_start(None).unwrap();
-		}
-		producer.set_fed(Fed::none());
-		let mut fetch = producer.subscribe(Subscription {
-			session: true,
-			placed: [(0, 0)].into(),
-			..Subscription::default().with_ranges([Range {
-				start: Start::Time(0),
-				end: Some(0),
-				..Default::default()
-			}])
-		});
-		assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}");
-		assert!(
-			dynamic.requested_fill().now_or_never().is_none(),
-			"pending: {pending}: nothing is history yet"
-		);
-		if pending {
-			producer.start_at(None).unwrap();
-		}
-		producer.set_fed(Fed::All);
-		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"0")))
-			.unwrap();
-		group.finish().unwrap();
-		assert_eq!(read_now(&mut fetch, false), Some(Some(0)), "pending: {pending}");
-		assert!(
-			dynamic.requested_fill().now_or_never().is_none(),
-			"pending: {pending}: the subscription delivered it"
-		);
-	}
-
-	// A subscription that feeds only other groups never delivers it, so it is asked at once.
-	let (producer, _pool) = pooled_producer(1 << 40);
-	producer.received();
-	let dynamic = producer.requests();
-	producer.set_fed(Fed::Groups(std::iter::once(5..u64::MAX).collect()));
-	let mut fetch = producer.subscribe(Subscription {
-		session: true,
-		placed: [(0, 0)].into(),
-		..Subscription::default().with_ranges([Range {
-			start: Start::Time(0),
-			end: Some(0),
-			..Default::default()
-		}])
-	});
-	assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("the unfed group is asked")
-		.unwrap()
-		.expect("a live track");
-	assert_eq!((fill.start(), fill.end()), (Position::group(0), 1));
 }
 
 /// On a copy no subscription feeds, a bounded read takes what the cache holds in its
@@ -659,12 +560,7 @@ fn a_bounded_read_retires_its_write_offs_as_it_advances() {
 		for (key, frames) in [(2 * round, vec![at]), (2 * round + 1, vec![at + 1_000, at + 1_100])] {
 			let mut group = producer.create_empty(key.into()).unwrap();
 			for at in frames {
-				group
-					.write_frame(Frame::new(
-						Timestamp::from_millis(at).unwrap(),
-						bytes::Bytes::from_static(b"f"),
-					))
-					.unwrap();
+				group.put_at(at, "f");
 			}
 			group.finish().unwrap();
 		}
@@ -689,12 +585,7 @@ fn a_read_narrowed_past_a_stale_skip_ends() {
 		for (key, frames) in [(0u64, &[0u64][..]), (1, &[1_000, 1_100])] {
 			let mut group = producer.create_empty(key.into()).unwrap();
 			for at in frames {
-				group
-					.write_frame(Frame::new(
-						Timestamp::from_millis(*at).unwrap(),
-						bytes::Bytes::from_static(b"f"),
-					))
-					.unwrap();
+				group.put_at(*at, "f");
 			}
 			group.finish().unwrap();
 		}
@@ -873,11 +764,7 @@ fn a_proven_copy_never_folds_an_arrival_gap() {
 	producer.start_at(0).unwrap();
 	let runs = ledger::MAX_RUNS as u64 + 1;
 	for key in 0..runs {
-		producer
-			.create_empty(group::Info { start: key * 2 })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key * 2);
 	}
 	let state = producer.modify().unwrap();
 	assert_eq!(state.unproven(), 1, "the lowest run was forgotten");
@@ -1119,11 +1006,7 @@ async fn local_track_holes_settle_immediately_with_handler_and_wait_without_time
 	producer.create_empty(10u64.into()).unwrap().finish().unwrap();
 	let mut reader = producer.subscribe(Subscription::default().with_max(None).with_range(0..1));
 	assert_eq!(read_now(&mut reader, false), None, "fill is asked immediately");
-	let fill = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("local fill handler asked with zero timer")
-		.unwrap();
+	let fill = dynamic.expect_fill_group("local fill handler asked with zero timer");
 	assert_eq!(fill.key(), 0);
 	fill.reject(Error::Stream(StreamError::NotFound));
 	assert_eq!(
@@ -1146,11 +1029,7 @@ async fn local_track_holes_settle_immediately_with_handler_and_wait_without_time
 	let dynamic = producer.requests();
 	assert!(flag.take(), "attaching a fill handler wakes the parked reader");
 	assert_eq!(read_now(&mut reader, false), None);
-	let fill = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("newly attached handler is asked at once")
-		.unwrap();
+	let fill = dynamic.expect_fill_group("newly attached handler is asked at once");
 	fill.reject(Error::Stream(StreamError::NotFound));
 	assert_eq!(read_now(&mut reader, false), Some(None));
 }
@@ -1178,12 +1057,7 @@ async fn local_group_finish_at_skips_its_span_while_cached_and_after_eviction() 
 	evict(&producer, 10);
 	let mut after_evict = producer.subscribe(Subscription::default().with_max(None).with_range(10..20));
 	assert_eq!(read_now(&mut after_evict, false), None);
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("evicted group 10 is asked")
-		.unwrap()
-		.expect("a live track");
+	let fill = dynamic.expect_fill("evicted group 10 is asked");
 	assert!(!fill.is_time_start());
 	assert_eq!(
 		fill.start().group..fill.end(),

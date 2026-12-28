@@ -53,9 +53,7 @@ fn fill_max_delay_sparse_track_refuse_preserves_history() {
 	// Polling advances the live reader across the 1 s..41 s gap and queues its fill.
 	assert!(poll_ordered(&mut live).is_pending(), "waits on the missing span");
 
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
-		panic!("expected fill for sparse gap");
-	};
+	let fill = requests.expect_fill("expected fill for sparse gap");
 	assert_eq!((fill.start().group, fill.end()), (1_000, 41_000));
 	assert_eq!(fill.max_delay(), Some(Duration::from_secs(3)));
 
@@ -75,9 +73,7 @@ fn fill_max_delay_sparse_track_refuse_preserves_history() {
 	// Refusing did not mark the groups lost, so a later history reader still asks for them.
 	let mut history = producer.subscribe(Subscription::default().with_ranges([Range::groups(1_000..41_000)]));
 	assert!(history.poll_recv_group(&noop).is_pending());
-	let Poll::Ready(Ok(Some(refill))) = requests.poll_requested_fill(&noop) else {
-		panic!("expected fresh fill for later history reader");
-	};
+	let refill = requests.expect_fill("expected fresh fill for later history reader");
 	assert_eq!((refill.start().group, refill.end()), (1_000, 41_000));
 	assert_eq!(refill.max_delay(), None);
 }
@@ -115,9 +111,7 @@ fn fill_max_delay_widens_when_history_or_unlimited_reader_joins() {
 
 		assert!(live.poll_next_item(&noop).is_pending());
 
-		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
-			panic!("expected fill for sparse gap");
-		};
+		let fill = requests.expect_fill("expected fill for sparse gap");
 		assert_eq!(fill.max_delay(), Some(Duration::from_secs(3)));
 
 		let mut joiner = producer.subscribe(Subscription::default().with_ranges([wider]));
@@ -158,9 +152,7 @@ fn fill_max_delay_mixed_range_subscription_is_conservative() {
 
 	assert!(mixed.poll_next_item(&noop).is_pending());
 
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
-		panic!("expected fill for sparse gap");
-	};
+	let fill = requests.expect_fill("expected fill for sparse gap");
 	assert_eq!((fill.start().group, fill.end()), (1_000, 41_000));
 	assert_eq!(fill.max_delay(), None);
 }

@@ -1256,4 +1256,28 @@ impl Producer {
 	pub(crate) fn key_time(&self) -> Timestamp {
 		Timestamp::from_millis(self.start).expect("a test key fits a timestamp")
 	}
+
+	/// Write a frame at [`key_time`](Self::key_time), which the group must take.
+	#[track_caller]
+	pub(crate) fn put(&mut self, payload: impl crate::IntoBytes) {
+		self.write_frame(crate::frame::Frame::new(self.key_time(), payload))
+			.unwrap();
+	}
+
+	/// Write a frame at `millis`, which the group must take.
+	#[track_caller]
+	pub(crate) fn put_at(&mut self, millis: u64, payload: impl crate::IntoBytes) {
+		self.write_frame(crate::frame::Frame::new(
+			Timestamp::from_millis(millis).unwrap(),
+			payload,
+		))
+		.unwrap();
+	}
+
+	/// Write a frame at the group's key on a scale-less track, which the group must take.
+	#[track_caller]
+	pub(crate) fn put_unscaled(&mut self, payload: impl crate::IntoBytes) {
+		self.write_frame(crate::frame::Frame::new(Timestamp::unscaled(self.start), payload))
+			.unwrap();
+	}
 }

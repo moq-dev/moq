@@ -8,9 +8,7 @@ use super::*;
 fn outside_spans_stops_at_a_span_past_the_range() {
 	let producer = Producer::new(Arc::new(broadcast::Info::default()), "test", Info::timed());
 	let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(10, "x");
 	group.finish_at(20).unwrap();
 	let state = producer.state.read();
 	assert_eq!(state.outside_spans(15..16), Vec::<ops::Range<u64>>::new());
@@ -178,11 +176,7 @@ fn a_time_end_between_created_groups_waits_for_the_keys_below_it() {
 	let producer = track_producer("test", None);
 	// Held, so the publisher may still create a key below its newest group.
 	let _requests = producer.requests();
-	let range = Range {
-		start: crate::track::Start::Time(1_500),
-		end: Some(1_999),
-		..Default::default()
-	};
+	let range = Range::from(crate::track::Start::Time(1_500)).with_end(1_999);
 	let bounded = || producer.subscribe(replay().with_ranges([range]));
 	let mut ordered = bounded().ordered();
 	let mut arrival = bounded();
@@ -201,8 +195,7 @@ fn a_time_end_between_created_groups_waits_for_the_keys_below_it() {
 	producer.skip_groups(1_001..1_500);
 	producer.skip_groups(1_501..2_000);
 	// A live waiter, since the skip settles the fill the reader asked as it polls.
-	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken))));
+	let (_flag, waiter) = Flag::waiter();
 	assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
 	assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
 	assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(None))));
@@ -220,11 +213,7 @@ fn a_time_end_between_appended_groups_ends_either_read() {
 			.unwrap();
 		group.finish().unwrap();
 	}
-	let range = Range {
-		start: crate::track::Start::Time(1_500),
-		end: Some(1_999),
-		..Default::default()
-	};
+	let range = Range::from(crate::track::Start::Time(1_500)).with_end(1_999);
 	let bounded = || producer.subscribe(replay().with_ranges([range]));
 	let want = vec![(1_000, vec![0])];
 	let mut arrival = bounded();
@@ -253,11 +242,7 @@ fn a_time_end_between_received_groups_ends_only_once_proven() {
 		.into_iter()
 		.map(|key| framed(&producer, key, 1).finish().unwrap())
 		.collect();
-	let range = Range {
-		start: crate::track::Start::Time(1_500),
-		end: Some(1_999),
-		..Default::default()
-	};
+	let range = Range::from(crate::track::Start::Time(1_500)).with_end(1_999);
 	let mut ordered = producer.subscribe(replay().with_ranges([range])).ordered();
 	let noop = kio::Waiter::noop();
 	assert!(
@@ -300,11 +285,7 @@ fn a_start_past_the_live_edge_reads_the_group_containing_it() {
 fn a_received_copy_places_a_time_start_once_it_knows() {
 	let from = |time| {
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(time),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(time))])
 			.with_max(None)
 	};
 	let placed = |subscriber: &mut Subscriber| {
@@ -367,11 +348,7 @@ fn a_received_copy_places_a_time_start_once_it_knows() {
 fn a_refused_time_start_fails_only_the_readers_waiting_then() {
 	let from = |time| {
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(time),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(time))])
 			.with_max(None)
 	};
 	let asks = |producer: &Producer| -> Vec<u64> {
@@ -423,11 +400,7 @@ fn a_refused_time_start_fails_only_the_readers_waiting_then() {
 fn a_second_refusal_of_a_time_start_keeps_the_first_ones_error() {
 	let from = |time| {
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(time),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(time))])
 			.with_max(None)
 	};
 	let asks = |producer: &Producer| -> Vec<u64> {
@@ -477,17 +450,11 @@ fn a_frame_or_end_placing_a_time_start_wakes_its_reads() {
 		producer.received();
 		producer.anchored();
 		let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(1000, "x");
 		producer.skip_groups(1001..2000);
 		let from = || {
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None)
 		};
 		let mut start = producer.subscribe(from());
@@ -503,9 +470,7 @@ fn a_frame_or_end_placing_a_time_start_wakes_its_reads() {
 		// Ending before the time leaves it in the skipped keys past the group, which reads none.
 		let (_finished, taken) = match place {
 			Place::Frame => {
-				group
-					.write_frame(Frame::new(Timestamp::from_millis(1600).unwrap(), &b"x"[..]))
-					.unwrap();
+				group.put_at(1600, "x");
 				(None, Some(1000))
 			}
 			Place::Finish => (Some(group.finish().unwrap()), Some(1000)),
@@ -538,11 +503,7 @@ fn a_refused_time_start_places_its_readers_start() {
 		let _finished = finish.then(|| producer.clone().finish().unwrap());
 		let mut waiting = producer.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		);
 		let waiter = kio::Waiter::noop();
@@ -620,11 +581,7 @@ fn a_refused_time_start_wakes_its_watchers_unlocked() {
 	write_group(&producer, 1000);
 	let mut waiting = producer.subscribe(
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(1500),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(1500))])
 			.with_max(None),
 	);
 	assert!(waiting.refused().is_none());
@@ -649,22 +606,14 @@ fn a_refused_time_start_wakes_its_watchers_unlocked() {
 #[test]
 #[cfg(feature = "async")]
 fn a_received_copy_places_a_time_from_a_whole_groups_span() {
-	let from = |time| {
-		Subscription::default().with_ranges([Range {
-			start: crate::track::Start::Time(time),
-			end: None,
-			..Default::default()
-		}])
-	};
+	let from = |time| Subscription::default().with_ranges([Range::from(crate::track::Start::Time(time))]);
 	let start = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
 	let producer = track_producer("test", Info::timed());
 	producer.received();
 	producer.anchored();
 	// As a GROUP_END arrives: the group ends whole at 1400 and the starts inside it are given up.
 	let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	group.finish_at(1400).unwrap();
 	producer.skip_groups(1001..1400);
 
@@ -701,11 +650,7 @@ fn a_received_copy_places_a_time_from_a_whole_groups_span() {
 #[cfg(feature = "async")]
 fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 	let start = |producer: &Producer, time| {
-		let from = Subscription::default().with_ranges([Range {
-			start: crate::track::Start::Time(time),
-			end: None,
-			..Default::default()
-		}]);
+		let from = Subscription::default().with_ranges([Range::from(crate::track::Start::Time(time))]);
 		producer
 			.subscribe(from)
 			.resolved_range(0)
@@ -715,9 +660,7 @@ fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 	producer.received();
 	producer.anchored();
 	let mut group = producer.create_empty(group::Info { start: 1000 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1000, "x");
 	// As the successor's Previous Start links it to 1000, while 1000 is still open.
 	producer.skip_groups(1001..3000);
 	write_group(&producer, 3000);
@@ -727,9 +670,7 @@ fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 		.subscribe(Subscription::default().with_ranges([Range::from(Start::Time(1700))]))
 		.ordered();
 	assert_eq!(held_next(&mut ordered), None, "the skip cannot settle the open group");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1800).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(1800, "x");
 	assert_eq!(start(&producer, 1700), Some(1000), "a frame past it");
 	assert_eq!(held_next(&mut ordered), Some(Ok(1000)));
 	assert_eq!(held_next(&mut ordered), Some(Ok(3000)));
@@ -743,11 +684,7 @@ fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 /// a pause past a whole group, or no group at or before it was left.
 #[test]
 fn an_answered_time_start_places_whatever_the_budget() {
-	let from = Subscription::default().with_ranges([Range {
-		start: crate::track::Start::Time(1500),
-		end: None,
-		..Default::default()
-	}]);
+	let from = Subscription::default().with_ranges([Range::from(crate::track::Start::Time(1500))]);
 	let placed = |subscriber: &mut Subscriber| {
 		subscriber
 			.resolved_range(0)
@@ -771,11 +708,7 @@ fn an_answered_time_start_places_whatever_the_budget() {
 /// A stale verdict places no time start past a held group: only a publisher skip does.
 #[test]
 fn a_stale_drop_places_no_time_start_past_a_held_group() {
-	let from = Subscription::default().with_ranges([Range {
-		start: crate::track::Start::Time(1500),
-		end: None,
-		..Default::default()
-	}]);
+	let from = Subscription::default().with_ranges([Range::from(crate::track::Start::Time(1500))]);
 	let placed = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -804,20 +737,11 @@ fn an_ordered_read_waits_for_its_time_start_to_be_placed() {
 	let mut ordered = producer
 		.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		)
 		.ordered();
-	let mut next = || match ordered.next_item().now_or_never() {
-		None => None,
-		Some(Ok(Some(Item::Group(group)))) => Some(Ok(group.start)),
-		Some(Ok(Some(Item::Gap { range, .. }))) => Some(Err(range)),
-		Some(res) => panic!("ended: {:?}", res.map(|_| ())),
-	};
+	let mut next = || held_next(&mut ordered);
 	assert_eq!(next(), None, "2000 waits on the start");
 	// A session's tail holds the read at the answered start's group until it lands, and
 	// says nothing lies between it and 2000.
@@ -850,25 +774,17 @@ fn a_held_group_waits_for_a_time_start_that_may_place_at_it() {
 		ordered
 			.update(
 				Subscription::default()
-					.with_ranges([Range {
-						start: crate::track::Start::Time(5),
-						end: None,
-						..Default::default()
-					}])
+					.with_ranges([Range::from(crate::track::Start::Time(5))])
 					.with_max(None),
 			)
 			.unwrap();
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(
 			ordered.poll_next_item(&waiter).is_pending(),
 			"placed at {placed}: group 2 may contain time 5"
 		);
 		producer.time_starts([(5, Some(placed))]);
-		assert!(
-			woken.load(Ordering::SeqCst),
-			"placed at {placed}: the answer wakes the read"
-		);
+		assert!(woken.take(), "placed at {placed}: the answer wakes the read");
 		if placed == 2 {
 			assert_eq!(held_next(&mut ordered), Some(Ok(2)), "the start landed at it");
 		} else {
@@ -897,11 +813,7 @@ fn a_held_group_fails_with_a_time_starts_refusal() {
 	ordered
 		.update(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(5),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(5))])
 				.with_max(None),
 		)
 		.unwrap();
@@ -925,7 +837,7 @@ fn a_held_group_fails_with_a_time_starts_refusal() {
 fn write_fetched(producer: &Producer, key: u64) {
 	let handler = producer.requests();
 	let _fetching = producer.consume().fetch_group(key, None);
-	let fill = handler.requested_fill_group().now_or_never().expect("asked").unwrap();
+	let fill = handler.expect_fill_group("asked");
 	let mut group = fill.accept(None).unwrap().expect("a fresh group");
 	group
 		.write_frame(Frame::new(crate::Timestamp::unscaled(key), &b"x"[..]))
@@ -989,23 +901,18 @@ fn a_closed_track_releases_groups_past_a_held_group_its_join_never_placed() {
 	assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 	assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
 	let join = Range::from(Start::LATEST);
-	let four = Range {
-		start: Start::Time(4),
-		end: None,
-		..Default::default()
-	};
+	let four = Range::from(Start::Time(4));
 	ordered
 		.update(Subscription::default().with_ranges([join, four]))
 		.unwrap();
 	// The read registers before it judges, so the close wakes it whenever it lands.
-	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 	assert!(
 		ordered.poll_next_item(&waiter).is_pending(),
 		"the join may start at group 2"
 	);
 	drop(producer.finish().unwrap());
-	assert!(woken.load(Ordering::SeqCst), "the close wakes the read");
+	assert!(woken.take(), "the close wakes the read");
 	assert_eq!(held_next(&mut ordered), Some(Ok(4)));
 }
 
@@ -1107,7 +1014,7 @@ fn given_back_group_stays_paced() {
 	let producer = received_producer(None);
 	let mut reader = producer.subscribe(replay());
 	let group = framed(&producer, 0, 2);
-	let waiting = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let waiting = reader.assert_group();
 	reader.give_back(waiting.start);
 	drop(waiting);
 
@@ -1116,7 +1023,7 @@ fn given_back_group_stays_paced() {
 	assert!(!group.handle().abort_unwanted(Error::Stream(StreamError::Cancel)));
 	assert!(group.handle().poll_unwanted(&waiter).is_pending());
 	assert_eq!(group.room(0, 1), Some(0));
-	let mut again = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let mut again = reader.assert_group();
 	assert!(matches!(again.read_frame().now_or_never(), Some(Ok(Some(_)))));
 	drop(again);
 	assert!(wake.take());
@@ -1130,15 +1037,13 @@ fn given_back_group_stays_paced_after_another_reader_leaves() {
 	let mut first = producer.subscribe(replay());
 	let mut second = producer.subscribe(replay());
 	let mut group = framed(&producer, 0, 1);
-	let mut read = first.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let mut read = first.assert_group();
 	assert!(matches!(read.read_frame().now_or_never(), Some(Ok(Some(_)))));
 	drop(read);
 	for _ in 0..2 {
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 	}
-	let waiting = second.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let waiting = second.assert_group();
 	second.give_back(waiting.start);
 	drop(waiting);
 
@@ -1158,13 +1063,13 @@ fn given_back_group_waits_for_each_returning_reader() {
 	let mut second = producer.subscribe(replay());
 	let group = framed(&producer, 0, 2);
 	for reader in [&mut first, &mut second] {
-		let waiting = reader.recv_group().now_or_never().unwrap().unwrap().unwrap();
+		let waiting = reader.assert_group();
 		reader.give_back(waiting.start);
 	}
 
 	let (wake, waiter) = Flag::waiter();
 	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
-	drop(first.recv_group().now_or_never().unwrap().unwrap().unwrap());
+	drop(first.assert_group());
 	assert!(group.poll_paced(&waiter, 0, 1).is_pending());
 	wake.take();
 	second.set_range(1..);
@@ -1181,8 +1086,7 @@ fn a_group_an_arrival_read_skips_as_stale_stops_pacing() {
 	let mut reader = producer.subscribe(session().with_max(Duration::from_millis(500)));
 	let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
 	for _ in 0..2 {
-		zero.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
-			.unwrap();
+		zero.put_at(0, "x");
 	}
 	// Group 0 reaches as far as group 2000 starts, 1000ms behind the edge.
 	write_group(&producer, 2000);
@@ -1213,22 +1117,15 @@ fn a_successors_first_frame_wakes_an_ordered_read_owed_a_gap() {
 		}
 		let mut two = producer.create_empty(group::Info { start: 2 }).unwrap();
 		let mut three = producer.create_empty(group::Info { start: 3 }).unwrap();
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let (woken, waiter) = Flag::waiter();
 		assert!(ordered.poll_next_item(&waiter).is_pending(), "group 1 is owed");
 		// The edge moves to 2000, but group 1 reaches as far as group 3 starts: still in budget.
-		three
-			.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), &b"x"[..]))
-			.unwrap();
+		three.put_at(2000, "x");
 		assert!(ordered.poll_next_item(&waiter).is_pending(), "group 1 is still owed");
-		woken.store(false, Ordering::SeqCst);
+		woken.take();
 		// Group 2 starting at 100 ends group 1 there, 1900ms behind the edge.
-		two.write_frame(Frame::new(Timestamp::from_millis(100).unwrap(), &b"x"[..]))
-			.unwrap();
-		assert!(
-			woken.load(Ordering::SeqCst),
-			"the first frame wakes the read (evicted: {evicted})"
-		);
+		two.put_at(100, "x");
+		assert!(woken.take(), "the first frame wakes the read (evicted: {evicted})");
 		// It should report group 1 as an old gap, as JS does: https://github.com/moq-dev/moq/issues/12280.
 		assert_eq!(
 			held_next(&mut ordered),
@@ -1257,11 +1154,7 @@ fn a_held_groups_successor_rules_out_a_time_start_past_it() {
 	assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 	assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
 	let both = Subscription::default()
-		.with_ranges([4, 5].map(|time| Range {
-			start: crate::track::Start::Time(time),
-			end: None,
-			..Default::default()
-		}))
+		.with_ranges([4, 5].map(|time| Range::from(crate::track::Start::Time(time))))
 		.with_max(None);
 	ordered.update(both).unwrap();
 	// Group 4 starts at time 4, so time 5 lies in it or later, never in group 2.
@@ -1280,20 +1173,14 @@ fn a_held_group_a_waiting_time_start_lies_past_is_passed() {
 	write_group(&producer, 0);
 	producer.drop_groups(1..2);
 	let mut group = producer.create_empty(group::Info { start: 2 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(2, "x");
 	group.finish_at(3).unwrap();
 	assert_eq!(held_next(&mut ordered), Some(Ok(0)));
 	assert_eq!(held_next(&mut ordered), Some(Err(1..2)));
 	ordered
 		.update(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(5),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(5))])
 				.with_max(None),
 		)
 		.unwrap();
@@ -1307,11 +1194,7 @@ fn a_held_group_a_waiting_time_start_lies_past_is_passed() {
 #[cfg(feature = "async")]
 fn from_time(time: u64) -> Subscription {
 	Subscription::default()
-		.with_ranges([Range {
-			start: crate::track::Start::Time(time),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(crate::track::Start::Time(time))])
 		.with_max(None)
 }
 
@@ -1337,11 +1220,7 @@ fn an_empty_range_holds_back_no_later_group() {
 	}
 	let read = |time: u64| {
 		let mut ordered = producer
-			.subscribe(Subscription::default().with_ranges([Range {
-				start: crate::track::Start::Time(time),
-				end: None,
-				..Default::default()
-			}]))
+			.subscribe(Subscription::default().with_ranges([Range::from(crate::track::Start::Time(time))]))
 			.ordered();
 		match ordered.next_item().now_or_never() {
 			Some(Ok(Some(Item::Group(group)))) => Some(group.start),
@@ -1371,11 +1250,7 @@ fn a_local_time_start_ignores_an_older_group_kept_past_an_evicted_one() {
 		let mut ordered = producer
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: crate::track::Start::Time(2500),
-						end: None,
-						..Default::default()
-					}])
+					.with_ranges([Range::from(crate::track::Start::Time(2500))])
 					.with_max(None),
 			)
 			.ordered();
@@ -1407,11 +1282,7 @@ fn an_evicted_successor_still_bounds_the_reach() {
 		}
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Oldest,
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Oldest)])
 				.with_max(Duration::from_secs(2)),
 		);
 		drain_groups(&mut subscriber)
@@ -1437,16 +1308,8 @@ fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
 				.with_ranges([
-					Range {
-						start: crate::track::Start::Oldest,
-						end: Some(0),
-						..Default::default()
-					},
-					Range {
-						start: crate::track::Start::Time(3000),
-						end: None,
-						..Default::default()
-					},
+					Range::from(crate::track::Start::Oldest).with_end(0),
+					Range::from(crate::track::Start::Time(3000)),
 				])
 				.with_max(Duration::from_millis(500)),
 		);
@@ -1465,11 +1328,7 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 	let read = |order: [u64; 2], ends: &[Option<u64>]| {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
-		producer
-			.create_empty(group::Info { start: 500 })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(500);
 		write_group(&producer, 1000);
 		write_group(&producer, 3000);
 		for key in order {
@@ -1498,21 +1357,13 @@ fn a_gap_keeps_the_lowest_departed_stamp_in_any_order() {
 	let read = |producer: &Producer, max: Duration| {
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Oldest,
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Oldest)])
 				.with_max(max),
 		);
 		drain_groups(&mut subscriber)
 	};
 	let empty = |producer: &Producer, key: u64| {
-		producer
-			.create_empty(group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key);
 	};
 
 	// 800 leaving joins the gaps containing 500 and 1000.
@@ -1551,9 +1402,7 @@ fn teardown_keeps_a_departed_stamp_above_two_open_groups() {
 	write_group(&producer, 0);
 	let _open = [10, 20].map(|start| {
 		let mut group = producer.create_empty(group::Info { start }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		group
 	});
 	write_group(&producer, 25);
@@ -1683,20 +1532,16 @@ fn a_join_ignores_an_evicted_older_group_running_past_the_edge() {
 		let producer = track_producer("test", Info::timed());
 		let mut old = producer.create_empty(group::Info { start: 1000 }).unwrap();
 		old.start_at(1).unwrap();
-		old.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
-			.unwrap();
+		old.put_at(1000, "x");
 		for millis in [2000, 3000] {
 			let mut group = producer.create_empty(group::Info { start: millis }).unwrap();
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
-				.unwrap();
+			group.put_at(millis, "x");
 			group.finish().unwrap();
 		}
 		// Created, not appended: the producer says the keys between were never produced.
 		producer.skip_groups(1001..2000);
 		producer.skip_groups(2001..3000);
-		old.write_frame(Frame::new(Timestamp::from_millis(10_000).unwrap(), &b"x"[..]))
-			.unwrap();
+		old.put_at(10_000, "x");
 		old.finish().unwrap();
 		if evicted {
 			evict(&producer, 1000);
@@ -1728,11 +1573,7 @@ async fn evicting_a_refetched_departure_compacts_its_gap() {
 	}
 	evict(&producer, 1000);
 	let pending = consumer.fetch_group(1000, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("fetch request is ready")
-		.unwrap();
+	let req = dynamic.expect_fill_group("fetch request is ready");
 	write_filled(req.accept(Info::timed()), 1000);
 	pending.await.unwrap();
 	evict(&producer, 2000);
@@ -1756,16 +1597,8 @@ fn an_empty_bounded_range_holds_back_no_later_range() {
 		.subscribe(
 			Subscription::default()
 				.with_ranges([
-					Range {
-						start: crate::track::Start::Time(10),
-						end: Some(20),
-						..Default::default()
-					},
-					Range {
-						start: crate::track::Start::Time(66),
-						end: None,
-						..Default::default()
-					},
+					Range::from(crate::track::Start::Time(10)).with_end(20),
+					Range::from(crate::track::Start::Time(66)),
 				])
 				.with_max(None),
 		)
@@ -1851,11 +1684,7 @@ fn an_evicted_start_group_still_places_a_time_start() {
 	producer.anchored();
 	producer.start_resolved(1000).unwrap();
 	let mut big = producer.create_empty(group::Info { start: 1000 }).unwrap();
-	big.write_frame(Frame::new(
-		Timestamp::from_millis(1000).unwrap(),
-		bytes::Bytes::from(vec![0u8; 10_000]),
-	))
-	.unwrap();
+	big.put_at(1000, bytes::Bytes::from(vec![0u8; 10_000]));
 	big.finish().unwrap();
 	for (key, below) in [(2000, 1001), (3000, 2001)] {
 		producer.skip_groups(below..key);
@@ -1867,11 +1696,7 @@ fn an_evicted_start_group_still_places_a_time_start() {
 	let mut ordered = producer
 		.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		)
 		.ordered();
@@ -1897,11 +1722,7 @@ async fn a_waiting_time_start_holds_a_read_whatever_its_age() {
 	elapse(&producer, Duration::ZERO);
 	write_group(&producer, 2000);
 	let mut ordered = producer
-		.subscribe(Subscription::default().with_ranges([Range {
-			start: crate::track::Start::Time(1500),
-			end: None,
-			..Default::default()
-		}]))
+		.subscribe(Subscription::default().with_ranges([Range::from(crate::track::Start::Time(1500))]))
 		.ordered();
 
 	let waiter = kio::Waiter::noop();
@@ -1934,11 +1755,7 @@ fn a_waiting_time_start_below_the_read_floor_holds_nothing() {
 	let mut ordered = producer
 		.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		)
 		.with_range(2000..)
@@ -1964,11 +1781,7 @@ fn a_waiting_time_start_holds_no_gap_once_nothing_past_the_floor_may_contain_it(
 		producer
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: crate::track::Start::Time(1500),
-						end: None,
-						..Default::default()
-					}])
+					.with_ranges([Range::from(crate::track::Start::Time(1500))])
 					.with_max(None),
 			)
 			.with_range(1500..1600)
@@ -1999,11 +1812,7 @@ async fn a_retracted_answer_places_no_time() {
 	let open = producer.create_empty(group::Info { start: 1000 }).unwrap();
 	producer.time_starts([(1500, Some(1000)), (500, Some(1000))]);
 	let from = |time| {
-		let range = Range {
-			start: crate::track::Start::Time(time),
-			end: Some(time + 100),
-			..Default::default()
-		};
+		let range = Range::from(crate::track::Start::Time(time)).with_end(time + 100);
 		producer
 			.subscribe(Subscription::default().with_ranges([range]))
 			.ordered()
@@ -2047,21 +1856,12 @@ fn a_narrower_stale_verdict_leaves_a_time_start_waiting() {
 	let mut ordered = producer
 		.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		)
 		.with_range(1000..1600)
 		.ordered();
-	let mut next = || match ordered.next_item().now_or_never() {
-		None => None,
-		Some(Ok(Some(Item::Group(group)))) => Some(Ok(group.start)),
-		Some(Ok(Some(Item::Gap { range, .. }))) => Some(Err(range)),
-		Some(res) => panic!("ended: {:?}", res.map(|_| ())),
-	};
+	let mut next = || held_next(&mut ordered);
 	assert_eq!(next(), None, "the group containing 1500 may still land");
 	write_group(&producer, 1200);
 	assert_eq!(next(), None, "a group between 1200 and 1500 may still land");
@@ -2091,24 +1891,9 @@ fn a_capped_read_asks_a_stale_run_again_before_passing_a_gap_above() {
 		.subscribe(within(Duration::from_secs(1), None))
 		.with_range(900..1600)
 		.ordered();
-	let mut read = || {
-		let mut items = Vec::new();
-		loop {
-			match ordered.next_item().now_or_never() {
-				None => return items,
-				Some(Ok(Some(Item::Group(group)))) => items.push(Ok(group.start)),
-				Some(Ok(Some(Item::Gap { range, .. }))) => items.push(Err(range)),
-				Some(res) => panic!("ended: {:?}", res.map(|_| ())),
-			}
-		}
-	};
+	let mut read = || std::iter::from_fn(|| held_next(&mut ordered)).collect::<Vec<_>>();
 	assert_eq!(read(), [Ok(900)], "the read asks the stale run again");
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("asked")
-		.unwrap()
-		.expect("a live track");
+	let fill = dynamic.expect_fill("asked");
 	assert_eq!(fill.start().group..fill.end(), 1000..1500);
 	fill.accept(1200, None)
 		.unwrap()
@@ -2137,24 +1922,9 @@ fn a_widened_read_keeps_its_fills_stale_refusal() {
 		.subscribe(Subscription::default().with_max(Some(Duration::from_secs(1))))
 		.with_range(900..1600)
 		.ordered();
-	let read = |ordered: &mut Ordered| {
-		let mut items = Vec::new();
-		loop {
-			match ordered.next_item().now_or_never() {
-				None => return items,
-				Some(Ok(Some(Item::Group(group)))) => items.push(Ok(group.start)),
-				Some(Ok(Some(Item::Gap { range, .. }))) => items.push(Err(range)),
-				Some(res) => panic!("ended: {:?}", res.map(|_| ())),
-			}
-		}
-	};
+	let read = |ordered: &mut Ordered| std::iter::from_fn(|| held_next(ordered)).collect::<Vec<_>>();
 	assert_eq!(read(&mut ordered), [Ok(900)], "901..1000 is still owed");
-	let fill = dynamic
-		.requested_fill()
-		.now_or_never()
-		.expect("asked")
-		.unwrap()
-		.expect("a live track");
+	let fill = dynamic.expect_fill("asked");
 	assert_eq!(fill.start().group..fill.end(), 1000..1500);
 	fill.refuse_groups(1000..1500, Error::Stream(StreamError::Old));
 	assert_eq!(read(&mut ordered), [], "the gap waits behind 901..1000");
@@ -2194,11 +1964,7 @@ fn a_forgotten_skip_is_no_group_to_place_a_time_start_from() {
 	let mut ordered = producer
 		.subscribe(
 			Subscription::default()
-				.with_ranges([Range {
-					start: crate::track::Start::Time(1500),
-					end: None,
-					..Default::default()
-				}])
+				.with_ranges([Range::from(crate::track::Start::Time(1500))])
 				.with_max(None),
 		)
 		.ordered();
@@ -2229,11 +1995,7 @@ fn a_received_copy_places_no_time_start_by_another_range() {
 
 	let mut before = producer.subscribe(
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(500),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(500))])
 			.with_max(None),
 	);
 	let placed = |subscriber: &mut Subscriber| {
@@ -2263,11 +2025,7 @@ fn a_received_copy_places_no_time_start_by_another_range() {
 fn a_floor_at_a_time_start_waits_on_no_placing() {
 	let from = |time| {
 		Subscription::default()
-			.with_ranges([Range {
-				start: crate::track::Start::Time(time),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(crate::track::Start::Time(time))])
 			.with_max(None)
 	};
 	let producer = track_producer("test", Info::timed());
@@ -2319,13 +2077,7 @@ fn time_anchors_resolve_against_the_keys() {
 	for key in [0, 1000, 2000, 3000] {
 		write_group(&producer, key);
 	}
-	let time = |start, end| {
-		replay().with_ranges([Range {
-			start: crate::track::Start::Time(start),
-			end: Some(end),
-			..Default::default()
-		}])
-	};
+	let time = |start, end| replay().with_ranges([Range::from(crate::track::Start::Time(start)).with_end(end)]);
 
 	let mut seek = producer.subscribe(time(1500, 2000));
 	assert_eq!(drain(&mut seek), vec![2000, 1000]);
@@ -2352,9 +2104,7 @@ fn time_anchors_resolve_against_group_spans() {
 	let producer = track_producer("test", Info::timed());
 	let append = |start: u64, end: Option<u64>| {
 		let mut group = producer.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(start, "x");
 		match end {
 			Some(end) => drop(group.finish_at(end).unwrap()),
 			None => drop(group.finish().unwrap()),
@@ -2410,19 +2160,10 @@ fn a_partial_group_starts_at_its_key() {
 	write_group(&producer, 1000);
 	let mut partial = producer.create_empty(group::Info { start: 2000 }).unwrap();
 	partial.start_at(1).unwrap();
-	partial
-		.write_frame(Frame::new(
-			Timestamp::from_millis(2500).unwrap(),
-			bytes::Bytes::from_static(b"x"),
-		))
-		.unwrap();
+	partial.put_at(2500, "x");
 	partial.finish().unwrap();
 
-	let mut seek = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(2200),
-		end: None,
-		..Default::default()
-	}]));
+	let mut seek = producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(2200))]));
 	assert_eq!(drain(&mut seek), vec![2000]);
 }
 
@@ -2436,11 +2177,7 @@ fn a_time_start_needs_no_frame() {
 		let _groups: Vec<_> = (2..10)
 			.map(|second| producer.create_empty(group::Info { start: second * 1000 }).unwrap())
 			.collect();
-		let since = [Range {
-			start: crate::track::Start::Time(2500),
-			end: None,
-			..Default::default()
-		}];
+		let since = [Range::from(crate::track::Start::Time(2500))];
 		let mut subscriber = producer.subscribe(replay().with_ranges(since).ordered(order));
 		let mut read = drain(&mut subscriber);
 		read.sort_unstable();
@@ -2462,11 +2199,8 @@ fn a_time_end_needs_no_frame() {
 		.into_iter()
 		.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 		.collect();
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(0),
-		end: Some(500),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(0)).with_end(500)]));
 	assert_eq!(drain(&mut subscriber), vec![400, 0]);
 	assert_eq!(
 		subscriber.resolved_keys([0]),
@@ -2490,10 +2224,7 @@ fn an_untimed_track_reads_time_anchors_as_keys() {
 			.finish()
 			.unwrap();
 	}
-	let mut subscriber = producer.subscribe(replay().with_ranges([Range {
-		start: crate::track::Start::Time(7),
-		end: Some(10),
-		..Default::default()
-	}]));
+	let mut subscriber =
+		producer.subscribe(replay().with_ranges([Range::from(crate::track::Start::Time(7)).with_end(10)]));
 	assert_eq!(drain(&mut subscriber), vec![10, 5]);
 }

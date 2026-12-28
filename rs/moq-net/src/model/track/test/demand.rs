@@ -7,17 +7,9 @@ use super::*;
 #[test]
 fn a_history_read_asking_for_less_stays_out_of_the_demand() {
 	let producer = track_producer("test", Info::timed());
-	producer
-		.create_empty(group::Info { start: 10 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(10);
 	let history = |start: u64, end: u64| {
-		let range = Range {
-			start: Start::Time(start),
-			end: Some(end),
-			..Default::default()
-		};
+		let range = Range::from(Start::Time(start)).with_end(end);
 		as_session(Subscription {
 			placed: [(0, start)].into(),
 			..Subscription::default().with_ranges([range])
@@ -41,9 +33,7 @@ fn a_group_a_cursor_waits_for_is_owed_until_taken_and_left() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::groups(1..2)]));
 	let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(1, "x");
 	assert_eq!(
 		producer.owed_groups(0..3).len(),
 		1,
@@ -64,9 +54,7 @@ fn a_group_a_cursor_waits_for_is_owed_until_taken_and_left() {
 fn a_finished_group_is_owed_to_nobody() {
 	let producer = track_producer("test", Info::timed());
 	let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(1, "x");
 	let _reader = group.consume();
 	assert_eq!(producer.owed_groups(0..3).len(), 1, "its reader holds it");
 	group.finish().unwrap();
@@ -288,13 +276,10 @@ fn dropped_subscriber_wakes_the_aggregate() {
 	// the departure needs the closed waiter armed explicitly. Without it a relay
 	// never learns the last viewer left and holds the upstream subscription (and
 	// the upstream's viewer count) open forever.
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	let mut producer = track_producer("test", Info::timed());
 	let a = producer.subscribe(Subscription::default().prioritized(5));
 
-	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 
 	// Prime the cursor, then confirm the next poll parks.
 	assert!(matches!(
@@ -305,11 +290,11 @@ fn dropped_subscriber_wakes_the_aggregate() {
 		producer.poll_subscription_changed(&waiter).is_pending(),
 		"the aggregate is unchanged, so this poll must park",
 	);
-	assert!(!woken.load(Ordering::SeqCst), "nothing happened yet");
+	assert!(!woken.take(), "nothing happened yet");
 
 	drop(a);
 	assert!(
-		woken.load(Ordering::SeqCst),
+		woken.take(),
 		"the last subscriber leaving must wake the aggregate watcher",
 	);
 }
@@ -321,25 +306,22 @@ fn widest_subscriber_update_wakes_the_aggregate() {
 	// A relay whose upstream cap came from a downstream reader then never
 	// learned that the reader lifted it, and the groups parked upstream never
 	// resumed: every session stayed up and nothing flowed.
-	use std::sync::atomic::{AtomicBool, Ordering};
-
 	let mut producer = track_producer("test", Info::timed());
 	let _narrow = producer.subscribe(Subscription::default().with_end(4));
 	let mut wide = producer.subscribe(Subscription::default());
 
-	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let (woken, waiter) = Flag::waiter();
 
 	assert!(matches!(
 		producer.poll_subscription_changed(&waiter),
 		Poll::Ready(Ok(Some(_)))
 	));
 	assert!(producer.poll_subscription_changed(&waiter).is_pending());
-	assert!(!woken.load(Ordering::SeqCst), "nothing happened yet");
+	assert!(!woken.take(), "nothing happened yet");
 
 	wide.update(Subscription::default().with_end(6)).unwrap();
 	assert!(
-		woken.load(Ordering::SeqCst),
+		woken.take(),
 		"the widest subscriber changing must wake the aggregate watcher",
 	);
 	match producer.poll_subscription_changed(&waiter) {
@@ -381,9 +363,7 @@ fn fill_demand_counts_every_joined_caller() {
 	let first = consumer.fetch_group(3, None);
 	let second = consumer.fetch_group(3, None);
 	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("one fill for both fetches");
-	};
+	let fill = dynamic.expect_fill("one fill for both fetches");
 	assert!(dynamic.poll_requested_fill(&waiter).is_pending(), "the second joined");
 	assert_eq!((fill.start(), fill.end()), (Position::group(3), 4));
 	assert_eq!(fill.wanted(), Some(3));

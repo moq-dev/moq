@@ -53,19 +53,11 @@ fn bounds_convert_to_whole_groups() {
 	let first = bounds(group(0, 0), group(1, 0));
 	assert_eq!(
 		first.ranges,
-		[crate::track::Range {
-			start: crate::track::Start::Time(0),
-			end: Some(0),
-			..Default::default()
-		}]
+		[crate::track::Range::from(crate::track::Start::Time(0)).with_end(0)]
 	);
 
 	// A group ID is a start, so a time anchor names one too, timed or not.
-	let time = [lite::Range {
-		start: Some(lite::Anchor::Time(1_000)),
-		end: None,
-		..lite::Range::OPEN
-	}];
+	let time = [since(1_000)];
 	assert_eq!(
 		Bounds::new(&time, None).ranges[0].start,
 		crate::track::Start::Time(1_000)
@@ -474,9 +466,7 @@ fn position_group_skips_a_missing_head() {
 	let track = track_producer("video");
 	let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 	group.start_at(5).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), b"tail".to_vec()))
-		.unwrap();
+	group.put(b"tail".to_vec());
 	let starting = |frame| Frames {
 		first: vec![(3, frame)],
 		..Frames::default()
@@ -494,9 +484,7 @@ fn position_group_skips_a_missing_head() {
 
 	// The offset belongs to the start group only; a later group is served whole.
 	let mut other = track.create_empty(group::Info { start: 4 }).unwrap();
-	other
-		.write_frame(Frame::new(other.key_time(), b"whole".to_vec()))
-		.unwrap();
+	other.put(b"whole".to_vec());
 	let consumer = position_group(other.consume(), &starting(5), true).unwrap();
 	assert_eq!(consumer.index(), 0);
 }
@@ -507,7 +495,7 @@ fn position_group_caps_the_end_group() {
 	let track = track_producer("video");
 	let mut group = track.create_empty(group::Info { start: 7 }).unwrap();
 	for i in 0..4u8 {
-		group.write_frame(Frame::new(group.key_time(), vec![i])).unwrap();
+		group.put(vec![i]);
 	}
 	let group = group.finish().unwrap();
 	let ending = |group, frame| Frames {
@@ -564,28 +552,11 @@ async fn resets_with_the_abort_code() {
 	let log = Log::default();
 	let session = SinkSession::new(log.clone());
 
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+	let subscription = test_subscription(session.clone(), Version::Lite06);
 
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
-		.unwrap();
+	group.put_at(0, "hello");
 
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group.consume()));
@@ -600,56 +571,161 @@ async fn resets_with_the_abort_code() {
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 }
 
-/// A subscription group keeps checking the max delay while a transport write is
-/// flow-control blocked, so a stalled send cannot pin the stream indefinitely.
+/// Groups `start` to `end`, both included.
+fn span(start: u64, end: u64) -> lite::Range {
+	let at = |group| Some(lite::Anchor::Absolute(track::Position::group(group)));
+	lite::Range {
+		start: at(start),
+		end: at(end),
+		..lite::Range::OPEN
+	}
+}
+
+/// Every group from the one containing `time`.
+fn since(time: u64) -> lite::Range {
+	lite::Range {
+		start: Some(lite::Anchor::Time(time)),
+		..lite::Range::OPEN
+	}
+}
+
+/// A SUBSCRIBE_UPDATE restating the subscription as `range` under `max_delay`.
+fn restated(max_delay: Option<Duration>, range: lite::Range) -> lite::SubscribeUpdate<Vec<lite::Range>> {
+	lite::SubscribeUpdate {
+		wanted_group: None,
+		order: Order::Descending,
+		priority: 0,
+		max_delay,
+		ranges: vec![range],
+	}
+}
+
+/// How many group streams the run opened.
+fn opened(run: &TrackRun) -> u64 {
+	run.ctx.outcomes.opened.load(Ordering::Relaxed)
+}
+
+/// Step the run until it has nothing left to do.
+fn rest(run: &mut TrackRun, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) {
+	while run.poll_step(writer, &kio::Waiter::noop()).is_ready() {}
+}
+
+/// The group waiting for stream credit.
+fn waiting(run: &TrackRun) -> Option<u64> {
+	run.opening.as_ref().map(|serve| serve.key)
+}
+
+/// A lite-07 update editing the live ranges, each with its Range ID.
+fn edit(
+	priority: i8,
+	order: Order,
+	retired: Vec<u64>,
+	added: Vec<(u64, lite::Range)>,
+	retuned: Vec<(u64, lite::Range)>,
+) -> lite::SubscribeUpdate<lite::Applied> {
+	lite::SubscribeUpdate {
+		wanted_group: None,
+		order,
+		priority,
+		max_delay: None,
+		ranges: lite::Applied::Edit {
+			retired,
+			added,
+			retuned,
+		},
+	}
+}
+
+/// The payload bytes and frames `registry` billed the publisher for.
+fn egress(registry: &crate::stats::Registry) -> (u64, u64) {
+	registry
+		.snapshot()
+		.traffic()
+		.into_iter()
+		.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
+		.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
+		.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
+}
+
+/// Step the run until it answers where delivery starts.
+#[track_caller]
+fn resolve_start(run: &mut TrackRun, writer: &mut Writer<crate::transport::boxed::SendStream, Version>) {
+	while run.answer.resolved().is_none() {
+		let step = run.poll_step(writer, &kio::Waiter::noop());
+		assert!(step.is_ready(), "the start never resolved");
+	}
+}
+
+/// A subscription group keeps checking the max delay while it waits: for transport stream
+/// credit, for the flow control of a blocked write, or at its tail for the next frame. A stalled
+/// send so cannot pin the stream, and returning credit is reserved for content still live. The
+/// stream resets with OLD, as a FIN would tell the next hop the frames it has are the whole
+/// group, and sends none of the frames written since. The run names it in a stale drop, not the
+/// group's own serve.
 #[kio::test]
-async fn blocked_transport_write_expires_with_the_group() {
-	let gate = kio::Producer::new(false);
-	let session = SinkSession::gated_uni(gate.consume());
-	let log = session.log.clone();
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+async fn a_waiting_group_expires_with_old() {
+	for version in [Version::Lite06, Version::Lite07] {
+		for wait in ["credit", "write", "tail"] {
+			let gate = kio::Producer::new(false);
+			let session = match wait {
+				"credit" => SinkSession::gated_open_uni(gate.consume()),
+				"write" => SinkSession::gated_uni(gate.consume()),
+				_ => SinkSession::new(Log::default()),
+			};
+			let case = format!("{version:?} waiting for {wait}");
+			let log = session.log.clone();
+			let subscription = match version {
+				Version::Lite07 => lite07_subscription(session),
+				_ => test_subscription(session, version),
+			};
+			let outcomes = subscription.outcomes.clone();
 
-	let track = track_producer("test");
-	let mut subscriber = track.subscribe(None);
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	old.finish().unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
+			let mut track = track_producer("test");
+			let mut subscriber = track.subscribe(None);
+			let mut old = track.append_next().unwrap();
+			old.put("old");
+			// A whole group expires as one still being written does.
+			let mut writing = Some(old);
+			if version == Version::Lite06 && wait != "tail" {
+				writing.take().unwrap().finish().unwrap();
+			}
+			let group = subscriber.recv_group().await.unwrap().expect("old group");
 
-	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(
-		futures_util::poll!(serve.as_mut()).is_pending(),
-		"transport write is blocked"
-	);
+			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+			let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
+			assert!(futures_util::poll!(serve.as_mut()).is_pending(), "{case}");
 
-	kio::clock::sim::advance(Duration::from_secs(1)).await;
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
-	edge.finish().unwrap();
+			kio::clock::sim::advance(Duration::from_secs(1)).await;
+			write_group(&mut track, 1, 1000);
+			if wait == "write"
+				&& let Some(old) = &mut writing
+			{
+				// The group goes on, but its stream sends no more of it.
+				old.put_at(10, "more");
+			}
 
-	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
-	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
+			assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))), "{case}");
+			if wait != "credit" {
+				assert_eq!(log.resets(), [StreamError::Old.to_code()], "{case}");
+				let (bytes, fin) = first_stream(&log);
+				assert!(!fin, "{case}: FIN");
+				assert!(!bytes.windows(4).any(|w| w == b"more"), "{case}: {bytes:?}");
+			}
+			assert!(
+				outcomes.dropped.lock().unwrap().is_empty(),
+				"{case}: serve_group settles nothing"
+			);
+		}
+	}
 }
 
 /// A lite-07 subscription on `session` stamping in milliseconds, for serving one group.
 fn lite07_subscription(session: SinkSession) -> Subscription {
+	test_subscription(session, Version::Lite07)
+}
+
+/// A subscription no update steers, sending groups of a millisecond track on `session`.
+fn test_subscription(session: impl crate::transport::poll::Boxable, version: Version) -> Subscription {
 	let steer = kio::Producer::new(Steer::default());
 	Subscription {
 		session: crate::driver::Transport::new(session),
@@ -660,8 +736,8 @@ fn lite07_subscription(session: SinkSession) -> Subscription {
 		group: None,
 		steer: steer.consume(),
 		steer_seen: Steer::default(),
-		version: Version::Lite07,
-		stamp: Stamp::new(Version::Lite07, Some(crate::Timescale::MILLI)),
+		version,
+		stamp: Stamp::new(version, Some(crate::Timescale::MILLI)),
 		outcomes: Default::default(),
 		object_records: false,
 		meta: false,
@@ -691,9 +767,7 @@ async fn lite07_ends_a_finished_group_with_group_end() {
 		let subscription = lite07_subscription(SinkSession::new(log.clone()));
 		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-			.unwrap();
+		group.put_at(0, "x");
 		match finished {
 			true => group.finish_at(5).unwrap(),
 			false => group.finish().unwrap(),
@@ -739,15 +813,9 @@ async fn lite07_meta_serves_each_frame_header_alone() {
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		let big = vec![b'a'; 300];
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), big.clone()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
-			.unwrap();
+		group.put_at(0, big.clone());
+		group.put_at(1, "");
+		group.put_at(2, "hello");
 		group.finish_at(3).unwrap();
 		let used = pool.used();
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -943,15 +1011,9 @@ async fn lite07_meta_interop() {
 			crate::track::Info::timed().with_compression(compression),
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
-			.unwrap();
+		group.put_at(0, vec![b'a'; 300]);
+		group.put_at(1, "");
+		group.put_at(2, "hello");
 		group.finish_at(3).unwrap();
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 		subscription
@@ -1046,50 +1108,6 @@ async fn a_scale_less_group_stream_matches_the_shared_fixture() {
 	}
 }
 
-/// A lite-07 group expiring while its stream is open, here behind a blocked transport
-/// write, resets the stream with OLD, sends none of the frames written since, and fails so
-/// its subscription names it in a stale drop.
-#[kio::test]
-async fn lite07_resets_a_group_that_expires_on_its_stream() {
-	let gate = kio::Producer::new(false);
-	let session = SinkSession::gated_uni(gate.consume());
-	let log = session.log.clone();
-	let subscription = lite07_subscription(session);
-	let track = track_producer("test");
-	let mut subscriber = track.subscribe(None);
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
-	let outcomes = subscription.outcomes.clone();
-
-	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(
-		futures_util::poll!(serve.as_mut()).is_pending(),
-		"transport write is blocked"
-	);
-
-	kio::clock::sim::advance(Duration::from_secs(1)).await;
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
-	edge.finish().unwrap();
-	// The group goes on, but its stream sends no more of it.
-	old.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"more".as_slice()))
-		.unwrap();
-
-	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
-	assert_eq!(log.resets(), [StreamError::Old.to_code()]);
-	let (bytes, fin) = first_stream(&log);
-	assert!(!fin, "FIN");
-	// Nothing past the GROUP header the transport took before blocking.
-	assert!(!bytes.windows(4).any(|w| w == b"more"), "{bytes:?}");
-	assert!(
-		outcomes.dropped.lock().unwrap().is_empty(),
-		"serve_group settles nothing"
-	);
-}
-
 /// Egress counts only payload the transport took: a group reset while its frames wait in
 /// the read-ahead batch bills none of them, and one served whole bills every byte.
 #[kio::test]
@@ -1115,22 +1133,7 @@ async fn egress_bills_only_payload_the_transport_took() {
 		let budget = kio::Producer::new(budget);
 		let session = SinkSession::stepped_uni(budget.consume());
 		let log = session.log.clone();
-		let steer = kio::Producer::new(Steer::default());
-		let subscription = Subscription {
-			session: crate::driver::Transport::new(session.clone()),
-			id: 0,
-			track_name: "test".into(),
-			priority: PriorityQueue::default(),
-			publisher: 0,
-			group: None,
-			steer: steer.consume(),
-			steer_seen: Steer::default(),
-			version: Version::Lite06,
-			stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-			outcomes: Default::default(),
-			object_records: false,
-			meta: false,
-		};
+		let subscription = test_subscription(session.clone(), Version::Lite06);
 		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
@@ -1178,15 +1181,7 @@ async fn egress_bills_only_payload_the_transport_took() {
 #[kio::test]
 async fn meta_egress_bills_no_frames() {
 	let registry = crate::stats::Registry::new(crate::stats::Config::new());
-	let billed = || {
-		registry
-			.snapshot()
-			.traffic()
-			.into_iter()
-			.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
-			.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
-			.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
-	};
+	let billed = || egress(&registry);
 	let log = Log::default();
 	let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
 	subscription.meta = true;
@@ -1195,7 +1190,7 @@ async fn meta_egress_bills_no_frames() {
 	group
 		.write_frame(Frame::new(Timestamp::ZERO, vec![b'x'; 1000]))
 		.unwrap();
-	group.write_frame(Frame::new(Timestamp::ZERO, b"".as_slice())).unwrap();
+	group.put_at(0, "");
 	group.finish().unwrap();
 	let meter = registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default());
 	let consumer = track.consume().peek_group(0).unwrap().with_meter(meter);
@@ -1211,15 +1206,7 @@ async fn meta_egress_bills_no_frames() {
 async fn lite07_meta_serves_a_live_group_header_by_header() {
 	for compression in [crate::track::Compression::None, crate::track::Compression::Deflate] {
 		let registry = crate::stats::Registry::new(crate::stats::Config::new());
-		let billed = || {
-			registry
-				.snapshot()
-				.traffic()
-				.into_iter()
-				.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
-				.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
-				.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
-		};
+		let billed = || egress(&registry);
 		let log = Log::default();
 		let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
 		subscription.meta = true;
@@ -1237,9 +1224,7 @@ async fn lite07_meta_serves_a_live_group_header_by_header() {
 		assert!(futures_util::poll!(serve.as_mut()).is_pending(), "{compression:?}");
 
 		let mut group = group;
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
-			.unwrap();
+		group.put_at(0, vec![b'a'; 300]);
 		let mut open = group
 			.create_frame(crate::frame::Info {
 				size: 10,
@@ -1283,8 +1268,7 @@ async fn lite07_meta_serves_an_open_deflate_header_before_judging_the_stall() {
 	);
 	let mut subscriber = track.subscribe(None);
 	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"head".as_slice()))
-		.unwrap();
+	old.put_at(0, "head");
 	let group = subscriber.recv_group().await.unwrap().unwrap().compressed();
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
@@ -1300,8 +1284,7 @@ async fn lite07_meta_serves_an_open_deflate_header_before_judging_the_stall() {
 
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
+	edge.put_at(1000, "edge");
 	edge.finish().unwrap();
 
 	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
@@ -1316,34 +1299,11 @@ async fn lite07_meta_serves_an_open_deflate_header_before_judging_the_stall() {
 async fn an_idle_group_bills_its_last_frame_when_acknowledged() {
 	const FRAME: usize = 1000;
 	let registry = crate::stats::Registry::new(crate::stats::Config::new());
-	let billed = || {
-		registry
-			.snapshot()
-			.traffic()
-			.into_iter()
-			.filter(|(_, role, _)| *role == crate::stats::Role::Publisher)
-			.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
-			.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
-	};
+	let billed = || egress(&registry);
 	let session = SinkSession::default();
 	let log = session.log.clone();
 	log.ack(0);
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+	let subscription = test_subscription(session.clone(), Version::Lite06);
 	let track = track_producer("test");
 	let mut subscriber = track.subscribe(None);
 	let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
@@ -1391,75 +1351,13 @@ impl std::task::Wake for Woken {
 	}
 }
 
-/// A group parked at its tail when the budget gives up resets with `Old`. A FIN would
-/// tell the next hop the frames it already has are the whole group.
-#[kio::test]
-async fn a_group_parked_at_its_tail_expires_with_old() {
-	let log = Log::default();
-	let session = SinkSession::new(log.clone());
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
-
-	let track = track_producer("test");
-	let mut subscriber = track.subscribe(None);
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
-
-	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(
-		futures_util::poll!(serve.as_mut()).is_pending(),
-		"parked waiting for the next frame"
-	);
-
-	kio::clock::sim::advance(Duration::from_secs(1)).await;
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
-	edge.finish().unwrap();
-
-	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
-	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
-	old.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-}
-
 /// The final payload remains guarded after its frame has advanced the group cursor.
 #[kio::test]
 async fn blocked_final_transport_chunk_expires_with_the_group() {
 	let gate = kio::Producer::new(true);
 	let session = SinkSession::gated_uni(gate.consume());
 	let log = session.log.clone();
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+	let subscription = test_subscription(session.clone(), Version::Lite06);
 
 	let track = track_producer("test");
 	let mut subscriber = track.subscribe(None);
@@ -1495,58 +1393,11 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
+	edge.put_at(1000, "edge");
 	edge.finish().unwrap();
 
 	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
-}
-
-/// A subscription group keeps checking the max delay while transport stream credit is
-/// exhausted, so returning credit is reserved for content that is still live.
-#[kio::test]
-async fn blocked_transport_open_expires_with_the_group() {
-	let gate = kio::Producer::new(false);
-	let session = SinkSession::gated_open_uni(gate.consume());
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
-
-	let track = track_producer("test");
-	let mut subscriber = track.subscribe(None);
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	old.finish().unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
-
-	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(
-		futures_util::poll!(serve.as_mut()).is_pending(),
-		"stream credit is exhausted"
-	);
-
-	kio::clock::sim::advance(Duration::from_secs(1)).await;
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
-	edge.finish().unwrap();
-
-	assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))));
 }
 
 /// Step `run` until it has nothing ready, yielding between steps so a long drain stays
@@ -1587,7 +1438,7 @@ async fn withheld_credit_holds_one_group_machine_per_subscription() {
 		*gate.write().ok().unwrap() = true;
 		for (_, run, writer) in &mut runs {
 			settle_run(run, writer).await;
-			assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), groups);
+			assert_eq!(opened(run), groups);
 			assert_eq!(run.machines(), 0, "every group was served");
 		}
 	}
@@ -1605,28 +1456,22 @@ async fn an_evicted_group_waiting_for_credit_leaves_at_once() {
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-		.unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	group.put("x");
+	rest(&mut run, &mut writer);
 	assert_eq!(run.machines(), 1, "group 0 waits for credit");
 
 	group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.machines(), 0, "the evicted group leaves without credit");
 	assert_eq!(drops(&mut writer, &log, version).await, [(0, 0)]);
 
 	write_group(&mut track, 1, 1);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.machines(), 1, "group 1 takes its place");
 
 	*gate.write().ok().unwrap() = true;
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		1,
-		"the credit goes to group 1 alone"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1, "the credit goes to group 1 alone");
 }
 
 /// A finished stream waiting for its acknowledgement holds credit no group can take over, so
@@ -1646,10 +1491,9 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 	write_group(&mut track, 7, 7);
 	settle_run(&mut run, &mut writer).await;
 	let mut held = track.create_empty(group::Info { start: 10 }).unwrap();
-	held.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
-		.unwrap();
+	held.put_at(10, "x");
 	settle_run(&mut run, &mut writer).await;
-	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 2);
+	assert_eq!(opened(&run), 2);
 	assert!(session.log.resets().is_empty());
 
 	// Out of credit: the late group ranks above the closing stream but below the serving one.
@@ -1680,18 +1524,14 @@ async fn credit_after_a_stall_serves_the_live_edge() {
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 	for key in 0..10 {
 		write_group(&mut track, key, key * 1000);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert!(run.machines() <= 1);
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 	}
 
 	*gate.write().ok().unwrap() = true;
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		1,
-		"one stream, for the newest group"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1, "one stream, for the newest group");
 	let drops = drops(&mut writer, &log, version).await;
 	assert_eq!(drops.first(), Some(&(0, 0)), "the parked group expired");
 	assert!(
@@ -1708,29 +1548,12 @@ async fn blocked_transport_write_resets_once_the_group_is_evicted() {
 	let gate = kio::Producer::new(false);
 	let session = SinkSession::gated_uni(gate.consume());
 	let log = session.log.clone();
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+	let subscription = test_subscription(session.clone(), Version::Lite06);
 
 	let track = track_producer("test");
 	let mut subscriber = track.subscribe(None);
 	let mut producer = track.append_next().unwrap();
-	producer
-		.write_frame(Frame::new(Timestamp::ZERO, b"head".as_slice()))
-		.unwrap();
+	producer.put_at(0, "head");
 	let group = subscriber.recv_group().await.unwrap().expect("group");
 
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -1757,28 +1580,11 @@ async fn completed_group_does_not_reset() {
 	let log = Log::default();
 	let session = SinkSession::new(log.clone());
 
-	let steer = kio::Producer::new(Steer::default());
-	let subscription = Subscription {
-		session: crate::driver::Transport::new(session.clone()),
-		id: 0,
-		track_name: "test".into(),
-		priority: PriorityQueue::default(),
-		publisher: 0,
-		group: None,
-		steer: steer.consume(),
-		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
-		outcomes: Default::default(),
-		object_records: false,
-		meta: false,
-	};
+	let subscription = test_subscription(session.clone(), Version::Lite06);
 
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
-		.unwrap();
+	group.put_at(0, "hello");
 	let consumer = group.consume();
 	group.finish().unwrap();
 
@@ -1831,7 +1637,7 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 	let track = track_producer("test");
 	let mut subscriber = track.subscribe(None);
 	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
+	old.put("old");
 	let group = subscriber.recv_group().await.unwrap().expect("old group");
 
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -1847,8 +1653,7 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
-		.unwrap();
+	edge.put_at(1000, "edge");
 	// Match snapshot rollover: publish the next group and finish the previous one
 	// before the serving task runs again.
 	old.finish().unwrap();
@@ -1891,9 +1696,7 @@ async fn cancelling_after_the_fin_spares_what_was_acknowledged() {
 			};
 			let track = track_producer("test");
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
-				.unwrap();
+			group.put("hello");
 			let consumer = group.consume();
 			group.finish().unwrap();
 
@@ -1969,9 +1772,7 @@ async fn unacknowledged_fin_follows_priority_changes() {
 
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
-		.unwrap();
+	group.put("hello");
 	let consumer = group.consume();
 	group.finish().unwrap();
 
@@ -2068,11 +1869,7 @@ pub(super) fn lite_run(
 		meta: false,
 	};
 	let start_range = if version.has_ranges() {
-		lite::Range {
-			start: Some(lite::Anchor::Time(0)),
-			end: None,
-			..lite::Range::OPEN
-		}
+		since(0)
 	} else {
 		lite::Range::span(Some(0), 0, None, None)
 	};
@@ -2139,12 +1936,8 @@ async fn wanted_updates_ignore_stale_groups_and_recheck_the_ratio() {
 	let subscriber = track.subscribe(None);
 	let (mut run, _, _) = lite_run(Version::Lite07, SinkSession::new(Log::default()), subscriber);
 	let mut group = track.append_next().unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
-		.unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"more"[..]))
-		.unwrap();
+	group.put_unscaled("key");
+	group.put_unscaled("more");
 	group.finish().unwrap();
 	let update = |wanted_group| lite::SubscribeUpdate {
 		wanted_group,
@@ -2158,9 +1951,7 @@ async fn wanted_updates_ignore_stale_groups_and_recheck_the_ratio() {
 	run.replace(update(Some(1)));
 	assert_eq!(track.demand().wanted_start(), Some(1));
 	let mut group = track.append_next().unwrap();
-	group
-		.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
-		.unwrap();
+	group.put_unscaled("key");
 	group.finish().unwrap();
 	run.replace(update(Some(1)));
 	assert_eq!(
@@ -2174,9 +1965,7 @@ async fn wanted_updates_ignore_stale_groups_and_recheck_the_ratio() {
 
 fn write_group(track: &mut track::Producer, key: u64, millis: u64) {
 	let mut group = track.create_empty(group::Info { start: key }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(millis, "x");
 	group.finish().unwrap();
 }
 
@@ -2428,9 +2217,7 @@ async fn a_long_group_drains_within_the_budget() {
 
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 	for millis in 0..FRAMES as u64 {
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), vec![0u8; PAYLOAD]))
-			.unwrap();
+		group.put_at(millis, vec![0u8; PAYLOAD]);
 	}
 	group.finish().unwrap();
 
@@ -2480,19 +2267,11 @@ async fn lite07_start_names_each_resolved_range_start() {
 		.with_ranges([
 			// At the latest group, at 4 s.
 			Range::from(crate::track::Start::LATEST),
-			Range {
-				start: crate::track::Start::Time(1500),
-				end: Some(1999),
-				..Default::default()
-			},
+			Range::from(crate::track::Start::Time(1500)).with_end(1999),
 			// Empty, so it starts nowhere.
 			Range::EMPTY,
 			// Empty only once its join resolves to group 4000.
-			Range {
-				start: crate::track::Start::LATEST,
-				end: Some(1999),
-				..Default::default()
-			},
+			Range::from(crate::track::Start::LATEST).with_end(1999),
 			// Back to the oldest group, though its max age expired it.
 			Range::from(crate::track::Start::live(Some(Duration::from_secs(1)))),
 		])
@@ -2517,69 +2296,43 @@ async fn lite07_start_names_each_resolved_range_start() {
 	);
 }
 
-/// A scoped drop of an aborted successor lets a warm copy re-advertise its held history.
+/// A scoped drop of an aborted successor lets a warm copy re-advertise its held history, and an
+/// absent history group never becomes a fabricated start.
 #[kio::test]
 async fn lite07_re_advertises_held_history_after_an_aborted_successor() {
-	let mut track = track_producer("test");
-	track.received();
-	track.anchored();
-	write_group(&mut track, 0, 0);
-	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
-	successor.abort();
-	track.set_idle();
-	track.judge_under(Duration::from_secs(1));
-	track
-		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
-		.unwrap();
-	track.skip_groups(1..2_000);
-	track.drop_received(2_000..2_001, Vec::new());
+	for held in [true, false] {
+		let mut track = track_producer("test");
+		track.received();
+		track.anchored();
+		if held {
+			write_group(&mut track, 0, 0);
+		}
+		track.create_empty(group::Info { start: 2_000 }).unwrap().abort();
+		track.set_idle();
+		track.judge_under(Duration::from_secs(1));
+		track
+			.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
+			.unwrap();
+		track.skip_groups(1..2_000);
+		track.drop_received(2_000..2_001, Vec::new());
 
-	let ranges = [
-		live_at(Duration::from_secs(1), 0, Order::Descending),
-		history_at(0, Order::Descending),
-	];
-	let bounds = Bounds::new(&ranges, None);
-	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
-	let session = Log::default();
-	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	asked(&mut run, &bounds.ranges);
-	run.steerings = Steerings::new(Version::Lite07, &ranges);
-	settle_run(&mut run, &mut writer).await;
-	let sent = responses(&mut writer, &log).await;
-	assert_eq!(starts(&sent), [(0, Some(0)), (1, Some(0))]);
-	assert_eq!(group_headers(&session, Version::Lite07), [0]);
-}
-
-/// An absent history group never becomes a fabricated start after an aborted successor.
-#[kio::test]
-async fn lite07_does_not_fabricate_history_after_an_aborted_successor() {
-	let mut track = track_producer("test");
-	track.received();
-	track.anchored();
-	let successor = track.create_empty(group::Info { start: 2_000 }).unwrap();
-	successor.abort();
-	track.set_idle();
-	track.judge_under(Duration::from_secs(1));
-	track
-		.set_live(Some(track::Position::group(2_000)), Some(false), Some(0))
-		.unwrap();
-	track.skip_groups(1..2_000);
-	track.drop_received(2_000..2_001, Vec::new());
-
-	let ranges = [
-		live_at(Duration::from_secs(1), 0, Order::Descending),
-		history_at(0, Order::Descending),
-	];
-	let bounds = Bounds::new(&ranges, None);
-	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
-	let session = Log::default();
-	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	asked(&mut run, &bounds.ranges);
-	run.steerings = Steerings::new(Version::Lite07, &ranges);
-	settle_run(&mut run, &mut writer).await;
-	let sent = responses(&mut writer, &log).await;
-	assert_eq!(starts(&sent), [], "sent={sent:?}");
-	assert!(group_headers(&session, Version::Lite07).is_empty());
+		let ranges = [
+			live_at(Duration::from_secs(1), 0, Order::Descending),
+			history_at(0, Order::Descending),
+		];
+		let bounds = Bounds::new(&ranges, None);
+		let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+		let session = Log::default();
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+		asked(&mut run, &bounds.ranges);
+		run.steerings = Steerings::new(Version::Lite07, &ranges);
+		settle_run(&mut run, &mut writer).await;
+		let sent = responses(&mut writer, &log).await;
+		let started = [(0, Some(0)), (1, Some(0))];
+		assert_eq!(starts(&sent), if held { &started[..] } else { &[] }, "sent={sent:?}");
+		let served = group_headers(&session, Version::Lite07);
+		assert_eq!(served, if held { &[0][..] } else { &[] });
+	}
 }
 
 /// A time range ending before the first group held, or a relay's probe of one time, starts
@@ -2608,16 +2361,8 @@ async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
 		}
 		let ranges = track::Subscription::default()
 			.with_ranges([
-				Range {
-					start: crate::track::Start::Time(5),
-					end: Some(8),
-					..Default::default()
-				},
-				Range {
-					start: crate::track::Start::Time(5),
-					end: Some(5),
-					..Default::default()
-				},
+				Range::from(crate::track::Start::Time(5)).with_end(8),
+				Range::from(crate::track::Start::Time(5)).with_end(5),
 			])
 			.with_max(Duration::from_secs(3600))
 			.ranges;
@@ -2633,7 +2378,7 @@ async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
 		);
 		let live = [(0, time(8)), (1, time(5))];
 		run.update(lite07_add(&run, &live, 2, &[time(8), time(5)]));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		let added: Vec<_> = (starts(&responses(&mut writer, &log).await).into_iter())
 			.filter(|(id, _)| *id >= 2)
 			.collect();
@@ -2770,7 +2515,7 @@ async fn lite07_a_join_updated_before_its_report_keeps_its_start() {
 		crate::track::Start::live(None),
 		"still a live join"
 	);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started: Vec<_> = starts(&responses(&mut writer, &log).await)
 		.into_iter()
 		.filter(|(id, _)| *id == 1)
@@ -2795,9 +2540,7 @@ async fn lite07_an_added_join_names_the_groups_its_max_expired() {
 			.with_range(0..1),
 	);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 
 	// It reaches back to group 0, but groups 0 and 1 can present nothing within 1.5 s of the
 	// 4 s edge.
@@ -2807,7 +2550,7 @@ async fn lite07_an_added_join_names_the_groups_its_max_expired() {
 		..lite::Range::OPEN
 	};
 	run.update(lite07_add(&run, &[(0, first)], 1, &[back]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let responses = responses(&mut writer, &log).await;
 	let started: Vec<_> = starts(&responses).into_iter().filter(|(id, _)| *id == 1).collect();
 	assert_eq!(started, [(1, Some(0))]);
@@ -2839,7 +2582,7 @@ async fn lite07_a_live_join_names_the_expired_history_in_one_old() {
 	write_spans(&track, 200, 100);
 	let join = live_at(Duration::from_millis(250), 0, Order::Descending);
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[join]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let mut named = holes(&mut writer, &log).await;
 	// The groups the join still serves may each skip the starts inside their own span.
 	named.retain(|(kind, run)| !(*kind == "skip" && run.start > 19_600));
@@ -2855,12 +2598,12 @@ async fn lite07_an_added_join_names_the_expired_history_in_runs() {
 	write_spans(&track, GROUPS, 100);
 	let first = lite::Range::span(Some(0), 0, Some(0), None);
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[first]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(holes(&mut writer, &log).await, []);
 
 	let join = live_at(Duration::from_millis(250), 0, Order::Descending);
 	run.update(lite07_add(&run, &[(0, first)], 1, &[join]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let named = holes(&mut writer, &log).await;
 	// Each start up to the first group the join leaves fresh once, whichever message names it: a step
 	// or two may skip the starts inside a group before the read reaches it.
@@ -2880,11 +2623,11 @@ async fn lite07_only_touching_runs_of_one_verdict_share_a_message() {
 	track.received();
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	track.give_up(1..3, Hole::Drop);
 	track.skip_groups(3..5);
 	track.give_up(6..8, Hole::Drop);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		holes(&mut writer, &log).await,
 		[("drop", 1..3), ("skip", 3..5), ("drop", 6..8)]
@@ -2907,9 +2650,7 @@ async fn lite07_an_added_range_reports_its_start_and_keeps_it() {
 			.with_range(0..1),
 	);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 
 	// A live join at the latest group, at 4 s.
 	let back = lite::Range {
@@ -2920,7 +2661,7 @@ async fn lite07_an_added_range_reports_its_start_and_keeps_it() {
 	let join = |update: LiveUpdate| update;
 	let live = [(0, first)];
 	run.update(join(lite07_add(&run, &live, 1, &[back])));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started = starts(&responses(&mut writer, &log).await);
 	assert_eq!(started, [(0, Some(0)), (1, Some(4000))]);
 
@@ -2941,11 +2682,7 @@ async fn lite07_an_added_range_reports_its_start_and_keeps_it() {
 	// start, so its groups stay live ones that expire past its max age.
 	assert_eq!(
 		run.track.subscription().ranges[1],
-		track::Range {
-			start: crate::track::Start::LATEST,
-			end: None,
-			..Default::default()
-		}
+		track::Range::from(crate::track::Start::LATEST)
 	);
 }
 
@@ -2964,15 +2701,9 @@ async fn lite07_a_time_start_serves_the_group_it_resolved_to() {
 	);
 	let session = Log::default();
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 	// 4.5 s falls in the group at 4 s.
-	let time = lite::Range {
-		start: Some(lite::Anchor::Time(4500)),
-		end: None,
-		..lite::Range::OPEN
-	};
+	let time = since(4500);
 	run.update(lite07_add(&run, &[(0, served)], 1, &[time]));
 	let live = [(0, served), (1, time)];
 	run.update(lite07_add(
@@ -2981,9 +2712,33 @@ async fn lite07_a_time_start_serves_the_group_it_resolved_to() {
 		2,
 		&[lite::Range::span(Some(9000), 0, None, None)],
 	));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let served: Vec<u64> = group_headers(&session, Version::Lite07);
 	assert!(served.contains(&4000), "served {served:?}");
+}
+
+/// A run delivering from a live range at group 3000, for an update to add ranges below it.
+fn joined_at_3000(
+	track: &track::Producer,
+	session: &Log,
+) -> (
+	lite::Range,
+	TrackRun,
+	Writer<crate::transport::boxed::SendStream, Version>,
+	Log,
+) {
+	let live = lite::Range::span(Some(3000), 0, None, None);
+	let subscriber = track.subscribe(
+		track::Subscription::default()
+			.with_max(Duration::from_secs(3600))
+			.with_range(3000..),
+	);
+	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	let bounds = Bounds::new(&[live], None);
+	// A lite-07 cursor's floor is 0: SUBSCRIBE_START says where delivery starts.
+	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
+	resolve_start(&mut run, &mut writer);
+	(live, run, writer, log)
 }
 
 /// On the track's own publisher, a range an update adds below where delivery started starts
@@ -2997,43 +2752,21 @@ async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it()
 	// Each group is held whole, so its span is known.
 	for start in [0, 1000, 2000, 3000] {
 		let mut group = track.create_empty(group::Info { start }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
-			.unwrap();
+		group.put_at(start, "x");
 		group.finish_at(start + 1000).unwrap();
 	}
-	let live = lite::Range::span(Some(3000), 0, None, None);
-	let subscriber = track.subscribe(
-		track::Subscription::default()
-			.with_max(Duration::from_secs(3600))
-			.with_range(3000..),
-	);
 	let session = Log::default();
-	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	let bounds = Bounds::new(&[live], None);
-	// A lite-07 cursor's floor is 0: SUBSCRIBE_START says where delivery starts.
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	let (live, mut run, mut writer, log) = joined_at_3000(&track, &session);
 
 	// A range inside group 1000's span, where no other group starts, has none to deliver.
-	let inside = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(1200))),
-		..lite::Range::OPEN
-	};
+	let inside = span(1100, 1200);
 	run.update(lite07_add(&run, &[(0, live)], 1, &[inside]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	// The groups below the live join, as a relay's fill asks for them.
-	let fill = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(0))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
+	let fill = span(0, 3000);
 	run.update(lite07_add(&run, &[(0, live), (1, inside)], 2, &[fill]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started: Vec<_> = starts(&responses(&mut writer, &log).await)
 		.into_iter()
 		.filter(|(id, _)| *id != 0)
@@ -3043,23 +2776,19 @@ async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it()
 
 	// Now that delivery starts at 0, the range inside group 1000's span still has none.
 	run.update(lite07_add(&run, &[(0, live), (1, inside), (2, fill)], 3, &[inside]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started = starts(&responses(&mut writer, &log).await);
 	assert_eq!(started.last(), Some(&(3, None)), "{started:?}");
 
 	// One starting inside that span and reaching past it starts at the span's end.
-	let across = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
+	let across = span(1100, 3000);
 	run.update(lite07_add(
 		&run,
 		&[(0, live), (1, inside), (2, fill), (3, inside)],
 		4,
 		&[across],
 	));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started = starts(&responses(&mut writer, &log).await);
 	assert_eq!(started.last(), Some(&(4, Some(2000))), "{started:?}");
 }
@@ -3082,9 +2811,7 @@ async fn lite07_a_bounded_position_inside_a_span_settles_live() {
 		let track = track_producer("test");
 		for key in [0, 1000, 2000] {
 			let mut group = track.create_empty(group::Info { start: key }).unwrap();
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
-				.unwrap();
+			group.put_at(key, "x");
 			group.finish_at(key + 1000).unwrap();
 		}
 		let range = lite::Range {
@@ -3140,15 +2867,9 @@ async fn lite07_a_bounded_position_inside_a_span_settles_live() {
 async fn lite07_an_open_containing_group_wakes_a_bounded_position_on_finish() {
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(1000, "x");
 
-	let range = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position { group: 1100, frame: 0 })),
-		end: Some(lite::Anchor::Absolute(track::Position { group: 1200, frame: 0 })),
-		..lite::Range::OPEN
-	};
+	let range = span(1100, 1200);
 	let bounds = Bounds::new(&[range], None);
 	let (run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), track.subscribe(bounds.groups()));
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
@@ -3174,12 +2895,8 @@ async fn lite07_an_open_containing_group_wakes_a_bounded_position_on_finish() {
 async fn lite07_a_frame_limited_range_does_not_suppress_inner_position_skip() {
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"a".as_slice()))
-		.unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1050).unwrap(), b"b".as_slice()))
-		.unwrap();
+	group.put_at(1000, "a");
+	group.put_at(1050, "b");
 	group.finish_at(2000).unwrap();
 
 	let ranges = [
@@ -3188,11 +2905,7 @@ async fn lite07_a_frame_limited_range_does_not_suppress_inner_position_skip() {
 			end: Some(lite::Anchor::Absolute(track::Position { group: 1000, frame: 1 })),
 			..lite::Range::OPEN
 		},
-		lite::Range {
-			start: Some(lite::Anchor::Absolute(track::Position { group: 1100, frame: 0 })),
-			end: Some(lite::Anchor::Absolute(track::Position { group: 1200, frame: 0 })),
-			..lite::Range::OPEN
-		},
+		span(1100, 1200),
 	];
 	let bounds = Bounds::new(&ranges, None);
 	let (run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), track.subscribe(bounds.groups()));
@@ -3215,25 +2928,10 @@ async fn lite07_an_added_range_below_delivery_asks_the_source_fill_handler() {
 	}
 	// The cache let group 1000 go, which the handler restores from the source's store.
 	track.evict_expired_group(1000);
-	let live = lite::Range::span(Some(3000), 0, None, None);
-	let subscriber = track.subscribe(
-		track::Subscription::default()
-			.with_max(Duration::from_secs(3600))
-			.with_range(3000..),
-	);
 	let session = Log::default();
-	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	let bounds = Bounds::new(&[live], None);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	let (live, mut run, mut writer, log) = joined_at_3000(&track, &session);
 
-	let fill = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1000))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
+	let fill = span(1000, 3000);
 	run.update(lite07_add(&run, &[(0, live)], 1, &[fill]));
 	let waiter = kio::Waiter::noop();
 	// The keys between the groups the source holds name none it ever produced.
@@ -3252,12 +2950,10 @@ async fn lite07_an_added_range_below_delivery_asks_the_source_fill_handler() {
 		})
 		.expect("the handler is asked for the group the source lacks");
 	let mut group = restore.accept(1000, None).unwrap().expect("not yet held");
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(1000, "x");
 	group.finish().unwrap();
 	drop(restore);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	let started: Vec<_> = starts(&responses(&mut writer, &log).await)
 		.into_iter()
 		.filter(|(id, _)| *id != 0)
@@ -3277,37 +2973,16 @@ async fn lite07_an_added_range_inside_a_span_skips_it_on_a_fill_handler_source()
 	// Each group is held whole, so its span is known.
 	for start in [1000, 2000, 3000] {
 		let mut group = track.create_empty(group::Info { start }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
-			.unwrap();
+		group.put_at(start, "x");
 		group.finish_at(start + 1000).unwrap();
 	}
-	let live = lite::Range::span(Some(3000), 0, None, None);
-	let subscriber = track.subscribe(
-		track::Subscription::default()
-			.with_max(Duration::from_secs(3600))
-			.with_range(3000..),
-	);
 	let session = Log::default();
-	let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	let bounds = Bounds::new(&[live], None);
-	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	let (live, mut run, mut writer, log) = joined_at_3000(&track, &session);
 
 	// Starts inside group 1000's span [1000, 2000) and reaches past it.
-	let fill = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
+	let fill = span(1100, 3000);
 	// A range below every group, which lowers delivery to 0.
-	let below = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(0))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(500))),
-		..lite::Range::OPEN
-	};
+	let below = span(0, 500);
 	let waiter = kio::Waiter::noop();
 	let mut settle = |run: &mut TrackRun| {
 		for _ in 0..100 {
@@ -3355,7 +3030,7 @@ async fn own_source_starts(track: &track::Producer, asked: &[lite::Range], carri
 	// cache holds, as a handler slower than the subscribe stream leaves it.
 	let mut settle = |run: &mut TrackRun| {
 		for _ in 0..100 {
-			while run.poll_step(&mut writer, &waiter).is_ready() {}
+			rest(run, &mut writer);
 			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 				break;
 			};
@@ -3363,9 +3038,7 @@ async fn own_source_starts(track: &track::Producer, asked: &[lite::Range], carri
 			if keys.contains(&1000)
 				&& let Some(mut group) = fill.accept(1000, None).unwrap()
 			{
-				group
-					.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"x".as_slice()))
-					.unwrap();
+				group.put_at(1000, "x");
 				group.finish().unwrap();
 			}
 			fill.drop_groups(keys);
@@ -3391,16 +3064,8 @@ async fn own_source_starts(track: &track::Producer, asked: &[lite::Range], carri
 /// and past a whole group's span it starts in, where no group starts for the handler to restore.
 #[kio::test]
 async fn lite07_a_carried_range_asks_the_source_fill_handler_as_an_added_one_does() {
-	let fill = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1000))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
-	let across = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(2100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3500))),
-		..lite::Range::OPEN
-	};
+	let fill = span(1000, 3000);
+	let across = span(2100, 3500);
 	// Open-ended, so it reaches back from the live edge rather than looking up history.
 	let open = lite::Range {
 		start: Some(lite::Anchor::Absolute(track::Position::group(1000))),
@@ -3411,9 +3076,7 @@ async fn lite07_a_carried_range_asks_the_source_fill_handler_as_an_added_one_doe
 		write_group(&mut track, 1000, 1000);
 		// Held whole, so its span [2000, 3000) is known.
 		let mut group = track.create_empty(group::Info { start: 2000 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), b"x".as_slice()))
-			.unwrap();
+		group.put_at(2000, "x");
 		group.finish_at(3000).unwrap();
 		write_group(&mut track, 3000, 3000);
 		// The cache let group 1000 go, which the handler restores from the source's store.
@@ -3428,16 +3091,8 @@ async fn lite07_a_carried_range_asks_the_source_fill_handler_as_an_added_one_doe
 /// them: no other group starts inside the span.
 #[kio::test]
 async fn lite07_a_carried_range_inside_a_span_starts_as_an_added_one_does() {
-	let inside = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(1200))),
-		..lite::Range::OPEN
-	};
-	let across = lite::Range {
-		start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
-		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
-		..lite::Range::OPEN
-	};
+	let inside = span(1100, 1200);
+	let across = span(1100, 3000);
 	// Open-ended, so it reaches back from the live edge rather than looking up history.
 	let open = lite::Range {
 		start: Some(lite::Anchor::Absolute(track::Position::group(2000))),
@@ -3448,9 +3103,7 @@ async fn lite07_a_carried_range_inside_a_span_starts_as_an_added_one_does() {
 		// Each group is held whole, so its span is known.
 		for start in [1000, 2000, 3000] {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
-			group
-				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
-				.unwrap();
+			group.put_at(start, "x");
 			group.finish_at(start + 1000).unwrap();
 		}
 		let started = own_source_starts(&track, &[inside, across, open], carried).await;
@@ -3472,9 +3125,7 @@ async fn lite07_a_refused_update_ends_the_subscription() {
 			.with_range(9000..9001),
 	);
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(Log::default()), subscriber);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 
 	// Swap range 0 for a time before every group held, which the handler looks up.
 	let later = lite::Range {
@@ -3519,16 +3170,10 @@ async fn time_start_across_an_update(groups: &[u64], first: u64, time: u64, newe
 			.with_range(first..first + 1),
 	);
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(Log::default()), subscriber);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
-	let time = lite::Range {
-		start: Some(lite::Anchor::Time(time)),
-		end: None,
-		..lite::Range::OPEN
-	};
+	resolve_start(&mut run, &mut writer);
+	let time = since(time);
 	run.update(lite07_add(&run, &[(0, served)], 1, &[time]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let before = run.track.resolved_range(1).expect("resolved");
 
 	write_group(&mut track, newer, newer);
@@ -3580,11 +3225,7 @@ async fn lite07_a_time_start_in_the_latest_group_is_served() {
 	);
 	let session = Log::default();
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	let time = lite::Range {
-		start: Some(lite::Anchor::Time(4500)),
-		end: None,
-		..lite::Range::OPEN
-	};
+	let time = since(4500);
 	run.update(lite07_add(&run, &[], 1, &[time]));
 	assert_eq!(run.track.resolved_range(1).map(|r| r.start), Some(4000));
 	run.update(lite07_add(
@@ -3593,7 +3234,7 @@ async fn lite07_a_time_start_in_the_latest_group_is_served() {
 		2,
 		&[lite::Range::span(Some(9000), 0, None, None)],
 	));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let served: Vec<u64> = group_headers(&session, Version::Lite07);
 	assert!(served.contains(&4000), "served {served:?}");
 }
@@ -3613,10 +3254,10 @@ async fn lite07_a_range_added_back_gets_the_gaps_left_behind() {
 	let session = Log::default();
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	asked(&mut run, &bounds.ranges);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	for (id, key) in [(1, 2), (2, 4), (3, 6)] {
 		run.update(lite07_add(&run, &[], id, &[single(key)]));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 	}
 	assert_eq!(group_headers(&session, Version::Lite07), [0, 2, 4, 6]);
 
@@ -3626,7 +3267,7 @@ async fn lite07_a_range_added_back_gets_the_gaps_left_behind() {
 		4,
 		&[lite::Range::span(Some(0), 0, Some(7), None)],
 	));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let served = group_headers(&session, Version::Lite07);
 	assert_eq!(served.len(), 8, "no group stream reopens a delivered start");
 	let mut sorted = served.clone();
@@ -3689,7 +3330,7 @@ async fn lite07_sparse_range_moves_never_drop_a_delivered_group() {
 	run.update(lite07_add(&run, &[(1, at_five)], 2, &[whole]));
 	settle_run(&mut run, &mut writer).await;
 	track.finish_shared().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	let drops = holes(&mut writer, &log).await;
 	assert!(
@@ -3947,7 +3588,7 @@ async fn lite07_a_retired_range_reports_no_start() {
 	// Added and retired before the run reported it.
 	run.update(lite07_add(&run, &[(0, first)], 1, &[added]));
 	run.update(lite07_add(&run, &[(0, first)], 2, &[]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(run.answer.resolved().is_some());
 	assert_eq!(
 		starts(&responses(&mut writer, &log).await),
@@ -3980,11 +3621,11 @@ async fn lite07_an_unplaced_start_waits_for_its_copy() {
 		);
 
 		run.update(lite07_add(&run, &[(1, kept)], 2, &[]));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(starts(&responses(&mut writer, &log).await), [], "ending at {end:?}");
 
 		track.time_starts([(500, Some(1000))]);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		// The retired range is owed no answer.
 		let starts = starts(&responses(&mut writer, &log).await);
 		assert_eq!(starts, [(1, Some(1000))], "ending at {end:?}");
@@ -4027,16 +3668,16 @@ async fn lite07_a_routed_range_past_an_unplaced_start_reports_its_start() {
 
 	let live = [(1, initial[1]), (2, initial[2])];
 	run.update(lite07_add(&run, &live, 3, &[]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	// A range an update adds afterwards is told where it starts too.
 	run.update(lite07_add(&run, &live, 3, &[initial[2]]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let answers = starts(&responses(&mut writer, &log).await);
 	assert_eq!(answers, [(2, Some(1000)), (3, Some(1000))]);
 
 	// The unplaced one is answered once its copy places it.
 	routed.copy.time_starts([(500, Some(1000))]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		starts(&responses(&mut writer, &log).await),
 		[(2, Some(1000)), (3, Some(1000)), (1, Some(1000))]
@@ -4077,7 +3718,7 @@ async fn lite07_a_front_forwards_a_replaced_copys_skips() {
 	write_group(&mut b, 4, 4);
 	routed.switch(&b);
 	b.finish_at(track::Position::group(5)).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let holes = holes(&mut writer, &log).await;
 	assert!(holes.contains(&("skip", 1..3)), "{holes:?}");
 	assert!(
@@ -4096,11 +3737,11 @@ async fn lite07_a_fresh_copy_answers_empty_only_once_its_upstream_does() {
 	track.anchored();
 	track.await_edge();
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(None, 0, None, None)]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(responses(&mut writer, &log).await.is_empty());
 
 	track.answer_edge();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let answered = responses(&mut writer, &log).await;
 	assert!(
 		matches!(
@@ -4137,7 +3778,7 @@ async fn lite07_names_history_stale_under_the_bound_below_the_start() {
 		kio::clock::sleep(Duration::from_secs(1)).await;
 	}
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(None, 0, None, None)]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.answer.from(), Some(1_000));
 	let named = holes(&mut writer, &log).await;
 	assert_eq!(named.first().map(|(_, run)| run.start), Some(0), "{named:?}");
@@ -4237,12 +3878,12 @@ async fn lite07_withholds_drops_until_a_range_is_answered() {
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(None, 0, None, None)]);
 	track.skip_groups(0..2);
 	write_group(&mut track, 2, 2);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.answer.resolved(), Some(2), "delivery resolved");
 	assert!(responses(&mut writer, &log).await.is_empty());
 
 	track.answer_edge();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let answered = responses(&mut writer, &log).await;
 	assert!(
 		matches!(
@@ -4296,11 +3937,11 @@ async fn lite07_an_end_names_no_largest() {
 		track.finish_at(track::Position::group(end)).unwrap();
 		track.time_starts([(0, Some(0))]);
 		track.skip_groups(skipped.start..skipped.end.min(end));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		// The group may land only after the end and the skips past it.
 		if !held && skipped.start > 0 {
 			write_group(&mut track, 0, 0);
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 		}
 		let answered = responses(&mut writer, &log).await;
 		let told: Vec<_> = (answered.iter())
@@ -4327,12 +3968,12 @@ async fn lite07_serves_groups_before_the_source_says_where_its_feed_starts() {
 	asked(&mut run, &bounds.ranges);
 	write_group(&mut track, 5, 5);
 	write_group(&mut track, 6, 6);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(group_headers(&session, Version::Lite07), [5, 6]);
 	assert_eq!(starts(&responses(&mut writer, &log).await), []);
 
 	track.start_resolved(5).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [(0, Some(5))]);
 }
 
@@ -4347,24 +3988,21 @@ async fn lite07_an_unplaced_time_start_serves_the_group_below_its_time() {
 	track.time_starts([(2000, Some(2000))]);
 	write_group(&mut track, 1000, 1000);
 	write_group(&mut track, 2000, 2000);
-	let time = |at| lite::Range {
-		start: Some(lite::Anchor::Time(at)),
-		..lite::Range::OPEN
-	};
+	let time = |at| since(at);
 	let session = Log::default();
 	let bounds = Bounds::new(&[time(2000)], None);
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	asked(&mut run, &bounds.ranges);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	run.update(lite07_add(&run, &[(0, time(2000))], 1, &[time(5000)]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let live = [(0, time(2000)), (1, time(5000))];
 	run.update(lite07_add(&run, &live, 2, &[time(1500)]));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	track.time_starts([(2000, Some(2000)), (1500, Some(1000))]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(group_headers(&session, Version::Lite07), [1000, 2000]);
 }
 
@@ -4381,11 +4019,11 @@ async fn lite07_a_finished_track_answers_a_live_range_and_its_withheld_drops() {
 	write_group(&mut track, 0, 0);
 	track.give_up(1..2, crate::track::Hole::superseded());
 	track.start_resolved(0).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [], "the edge is unknown");
 
 	track.finish_at(track::Position::group(2)).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let answered = responses(&mut writer, &log).await;
 	assert_eq!(starts(&answered), [(0, Some(0))], "{answered:?}");
 	assert!(
@@ -4403,16 +4041,10 @@ mod shed_model;
 #[kio::test]
 async fn lite07_an_empty_finished_track_leaves_no_range_waiting() {
 	let track = track_producer("test");
-	let (mut run, mut writer, log) = lite07_run_ranges(
-		&track,
-		&[lite::Range {
-			start: Some(lite::Anchor::Time(1000)),
-			..lite::Range::OPEN
-		}],
-	);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[since(1000)]);
+	rest(&mut run, &mut writer);
 	track.finish_shared().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let answered = responses(&mut writer, &log).await;
 	assert!(
 		matches!(answered.as_slice(), [lite::SubscribeResponse::End(end)] if end.group == 0),
@@ -4579,14 +4211,14 @@ async fn lite07_a_group_falls_to_the_history_range_once_it_ages_past_the_live_jo
 	let (live, history) = (crate::priority::group(5, 0), crate::priority::group(1, 0));
 
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(log.groups(), [(0, live)]);
 	assert_eq!(log.joins(), [(0, 0)], "the live join's group");
 
 	// Group 0 reaches to group 1, a second and a half behind the edge; group 1 reaches the edge.
 	write_group(&mut track, 1, 500);
 	write_group(&mut track, 2, 2000);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(log.groups(), [(0, live), (1, history)]);
 	let mut joins = log.joins();
 	joins.sort();
@@ -4613,7 +4245,6 @@ async fn lite07_history_ranked_below_a_waiting_group_waits_in_the_cache() {
 	};
 	let ranges = [urgent, history_at(1, Order::Ascending)];
 	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
 
 	write_group(&mut track, 0, 0);
 	// Left open, so its stream keeps serving.
@@ -4625,27 +4256,23 @@ async fn lite07_history_ranked_below_a_waiting_group_waits_in_the_cache() {
 		open.push(group);
 	};
 	write_open(&mut track, 1000);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 2);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 2);
 
 	*gate.write().ok().unwrap() = false;
 	write_open(&mut track, 2000);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(run.opening.is_some(), "group 2000 waits for credit");
 	write_open(&mut track, 3000);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 
 	*gate.write().ok().unwrap() = true;
 	for group in open {
 		group.finish().unwrap();
 	}
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		4,
-		"every group went out"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 4, "every group went out");
 }
 
 /// A group, left open so its stream keeps serving, written at `key` and `key` milliseconds.
@@ -4688,30 +4315,25 @@ async fn lite07_a_backlog_group_history_wants_waits_rather_than_being_shed() {
 	};
 	let ranges = [urgent, live, from_group(0, 0, Order::Ascending)];
 	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
 
 	let mut open = vec![write_open(&mut track, 0)];
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1);
 
 	// Both land before the run looks: the newest goes first and waits for credit.
 	*gate.write().ok().unwrap() = false;
 	open.push(write_open(&mut track, 1));
 	open.push(write_open(&mut track, 2));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(2));
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(2));
 	assert_eq!(drops(&mut writer, &log, version).await, [], "group 1 is not given up");
 
 	*gate.write().ok().unwrap() = true;
 	for group in open {
 		group.finish().unwrap();
 	}
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		3,
-		"every group went out"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 3, "every group went out");
 }
 
 /// A subscription whose ranges rank at more than one policy spends free credit on its
@@ -4732,9 +4354,8 @@ async fn lite07_mixed_ranges_open_the_best_group_first() {
 	let ranges = [urgent, from_group(0, 1, Order::Ascending)];
 	let open = [write_open(&mut track, 0), write_open(&mut track, 5)];
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
 
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	let groups: std::collections::HashMap<usize, i64> = log.groups().into_iter().collect();
 	let opened: Vec<i64> = (log.joins().into_iter()).map(|(_, group)| groups[&group]).collect();
 	let at = |priority: i8| crate::priority::group(priority, 0);
@@ -4768,47 +4389,36 @@ async fn lite07_a_waiting_group_aging_down_lets_a_cached_one_take_its_place() {
 		};
 		let ranges = [live, from_group(0, 1, Order::Ascending)];
 		let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
-		let waiter = kio::Waiter::noop();
 
 		let mut open = vec![write_open(&mut track, 5)];
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
-		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(5));
+		rest(&mut run, &mut writer);
+		assert_eq!(waiting(&run), Some(5));
 		// Only the history range wants group 1, below the live group waiting.
 		match headless {
 			// Its head is gone, so group 2 behind it is the cached contender.
 			true => {
 				let mut group = track.create_empty(group::Info { start: 1 }).unwrap();
 				group.start_at(1).unwrap();
-				group
-					.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
-					.unwrap();
+				group.put_at(1, "x");
 				open.push(group);
 				open.push(write_open(&mut track, 2));
 			}
 			false => open.push(write_open(&mut track, 1)),
 		}
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
-		assert_eq!(
-			run.opening.as_ref().map(|serve| serve.key),
-			Some(5),
-			"group 1 ranks below"
-		);
+		rest(&mut run, &mut writer);
+		assert_eq!(waiting(&run), Some(5), "group 1 ranks below");
 
 		// Group 6, past the live join's end, supersedes group 5, which ages past the join's
 		// max into the history range, where the older group 1 goes first.
 		open.push(write_open(&mut track, 6));
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
-		assert_eq!(
-			run.opening.as_ref().map(|serve| serve.key),
-			Some(5),
-			"group 6 ranks below"
-		);
+		rest(&mut run, &mut writer);
+		assert_eq!(waiting(&run), Some(5), "group 6 ranks below");
 		kio::clock::sim::advance(Duration::from_secs(2)).await;
 		*gate.write().ok().unwrap() = credit;
 		if upstream_drop {
 			track.give_up(3..4, crate::track::Hole::superseded());
 		}
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
+		rest(&mut run, &mut writer);
 		let first = log.orders().first().map(|(_, order)| *order);
 		let contender = if headless { 2 } else { 1 };
 		match credit {
@@ -4817,7 +4427,7 @@ async fn lite07_a_waiting_group_aging_down_lets_a_cached_one_take_its_place() {
 				Some(crate::priority::in_group(contender, 0, Order::Ascending)),
 				"group {contender} opened first"
 			),
-			false => assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(1), "group 5 gave way"),
+			false => assert_eq!(waiting(&run), Some(1), "group 5 gave way"),
 		}
 		drop(open);
 	}
@@ -4836,42 +4446,29 @@ async fn lite07_history_below_a_waiting_group_holds_back_no_group_that_outranks_
 	// cursor hands groups out oldest first.
 	let ranges = [from_group(30, 9, Order::Ascending), from_group(0, 1, Order::Ascending)];
 	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
 
 	let mut open = vec![write_open(&mut track, 35)];
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1);
 
 	*gate.write().ok().unwrap() = false;
 	open.push(write_open(&mut track, 40));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(40),
-		"group 40 waits for credit"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(40), "group 40 waits for credit");
 
 	// Group 10 is next oldest first, below group 40; group 30 outranks group 40.
 	open.push(write_open(&mut track, 10));
 	open.push(write_open(&mut track, 30));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(30),
-		"group 30 goes next"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(30), "group 30 goes next");
 	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 
 	*gate.write().ok().unwrap() = true;
 	for group in open {
 		group.finish().unwrap();
 	}
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		4,
-		"every group went out"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 4, "every group went out");
 	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 }
 
@@ -4883,10 +4480,7 @@ fn parks(run: &mut TrackRun, writer: &mut Writer<crate::transport::boxed::SendSt
 			return;
 		}
 	}
-	panic!(
-		"group {:?} keeps giving way",
-		run.opening.as_ref().map(|serve| serve.key)
-	);
+	panic!("group {:?} keeps giving way", waiting(run));
 }
 
 /// Let `by` pass, each copy's cache pool then waking the reads parked on a deadline it crossed.
@@ -4919,7 +4513,7 @@ async fn lite07_a_replaced_copy_ranks_by_the_readers_ranges() {
 		.unwrap();
 	let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &[history_at(1, Order::Ascending)]);
 	parks(&mut run, &mut writer);
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(1000));
+	assert_eq!(waiting(&run), Some(1000));
 
 	let mut b = track_producer("test");
 	for key in [10_000, 18_000, 20_000] {
@@ -4937,7 +4531,7 @@ async fn lite07_a_replaced_copy_ranks_by_the_readers_ranges() {
 	};
 	run.update(lite07_add(&run, &[(0, history_at(1, Order::Ascending))], 1, &[live]));
 	parks(&mut run, &mut writer);
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(20_000));
+	assert_eq!(waiting(&run), Some(20_000));
 }
 
 /// A copy a switch replaced gets nothing past its last group, so that group ages by what lands
@@ -4978,8 +4572,8 @@ async fn lite07_a_replaced_copys_last_group_ages_by_the_serving_copy() {
 			.unwrap();
 		let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &ranges);
 		parks(&mut run, &mut writer);
-		let waiting = if cached { 3000 } else { 5000 };
-		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(waiting));
+		let first = if cached { 3000 } else { 5000 };
+		assert_eq!(waiting(&run), Some(first));
 
 		let mut b = track_producer("test");
 		if !cached {
@@ -4989,28 +4583,14 @@ async fn lite07_a_replaced_copys_last_group_ages_by_the_serving_copy() {
 		parks(&mut run, &mut writer);
 		write_group(&mut b, 6000, 6000);
 		parks(&mut run, &mut writer);
-		assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(waiting));
+		assert_eq!(waiting(&run), Some(first));
 
 		elapse(Duration::from_secs(3), &[&routed.copy, &b]).await;
 		if cached {
-			run.update(lite::SubscribeUpdate {
-				wanted_group: None,
-				priority: 9,
-				max_delay: None,
-				ranges: lite::Applied::Edit {
-					retired: vec![2],
-					added: Vec::new(),
-					retuned: Vec::new(),
-				},
-				order: Order::Ascending,
-			});
+			run.update(edit(9, Order::Ascending, vec![2], vec![], vec![]));
 		}
 		parks(&mut run, &mut writer);
-		assert_eq!(
-			run.opening.as_ref().map(|serve| serve.key),
-			Some(6000),
-			"cached {cached}"
-		);
+		assert_eq!(waiting(&run), Some(6000), "cached {cached}");
 	}
 }
 
@@ -5034,7 +4614,7 @@ async fn lite07_a_min_age_of_zero_keeps_the_groups_since_it_joined() {
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
 		let streams = session.log.clone();
 		let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[range]);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, Version::Lite07), [2], "max {max:?}");
 		assert_eq!(starts(&responses(&mut writer, &log).await), [(0, Some(2))]);
 		let live = crate::track::Start::live(max);
@@ -5048,22 +4628,18 @@ async fn lite07_a_min_age_of_zero_keeps_the_groups_since_it_joined() {
 		for key in 3..6 {
 			write_group(&mut track, key, key);
 		}
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, Version::Lite07), [2, 3, 4, 5], "max {max:?}");
 
-		run.update(lite::SubscribeUpdate {
-			wanted_group: None,
-			priority: 3,
-			max_delay: None,
-			ranges: lite::Applied::Edit {
-				retired: Vec::new(),
-				added: Vec::new(),
-				retuned: vec![(0, live_at(minute, 3, Order::Descending))],
-			},
-			order: Order::Descending,
-		});
+		run.update(edit(
+			3,
+			Order::Descending,
+			vec![],
+			vec![],
+			vec![(0, live_at(minute, 3, Order::Descending))],
+		));
 		write_group(&mut track, 6, 6);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, Version::Lite07), [2, 3, 4, 5, 6], "max {max:?}");
 	}
 }
@@ -5090,29 +4666,25 @@ async fn lite07_a_range_retuned_before_it_is_placed_ranks_what_it_reads() {
 		.unwrap();
 	let (mut run, (mut writer, _)) = lite07_policy_run_on(session, subscriber, &ranges);
 	parks(&mut run, &mut writer);
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 9,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(
-				1,
-				time.with_policy(lite::Policy {
-					priority: 9,
-					order: Order::Ascending,
-				}),
-			)],
-		},
-		order: Order::Ascending,
-	});
+	run.update(edit(
+		9,
+		Order::Ascending,
+		vec![],
+		vec![],
+		vec![(
+			1,
+			time.with_policy(lite::Policy {
+				priority: 9,
+				order: Order::Ascending,
+			}),
+		)],
+	));
 	parks(&mut run, &mut writer);
 	for key in [1000, 5000, 6000] {
 		write_group(&mut routed.copy, key, key);
 	}
 	parks(&mut run, &mut writer);
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(5000));
+	assert_eq!(waiting(&run), Some(5000));
 }
 
 /// Whatever the routes, ranges, and groups do while credit is withheld, the subscription parks
@@ -5228,22 +4800,12 @@ async fn lite07_the_best_group_waits_across_routes_and_edits() {
 			live.extend(added.iter().chain(&retuned).copied());
 			if !(retired.is_empty() && added.is_empty() && retuned.is_empty()) {
 				let top = lite::Policy::top(live.values().map(lite::Range::policy));
-				run.update(lite::SubscribeUpdate {
-					wanted_group: None,
-					priority: top.priority,
-					max_delay: None,
-					ranges: lite::Applied::Edit {
-						retired,
-						added,
-						retuned,
-					},
-					order: top.order,
-				});
+				run.update(edit(top.priority, top.order, retired, added, retuned));
 			}
 			parks(&mut run, &mut writer);
 
 			// The best group by the ranges covering it, which the run reads apart from any copy.
-			let waiting = run.opening.as_ref().map(|serve| serve.key);
+			let waiting = waiting(&run);
 			let best = held.iter().filter_map(|&key| {
 				if waiting != Some(key) && !run.track.is_unread(key) {
 					return None;
@@ -5266,42 +4828,49 @@ async fn lite07_the_best_group_waits_across_routes_and_edits() {
 	}
 }
 
-/// With no stream of its own serving, as when another subscription holds the session's
-/// credit, a group waiting for credit still gives way to one that outranks it.
+/// Under congestion, a group waiting for credit gives way to one that outranks it, even with no
+/// stream of its own serving, as when another subscription holds the session's credit. It
+/// waits on rather than being given up: no budget expired it, so no OLD drop may claim one did.
 #[kio::test]
-async fn lite07_a_waiting_group_gives_way_with_no_stream_of_its_own_serving() {
+async fn lite07_a_group_giving_way_waits_rather_than_being_given_up() {
 	let version = Version::Lite07;
-	let mut track = track_producer("test");
-	let gate = kio::Producer::new(false);
-	let session = SinkSession::gated_open_uni(gate.consume());
-	let ranges = [from_group(30, 9, Order::Ascending), from_group(0, 1, Order::Ascending)];
-	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
+	let newest_first = [from_group(0, 0, Order::Descending)];
+	let urgent = [from_group(30, 9, Order::Ascending), from_group(0, 1, Order::Ascending)];
+	// (ranges, a group served first, the one that waits, the one that outranks it)
+	for (ranges, serving, waits, outranks) in [
+		(&newest_first[..], Some(5), 3, 4),
+		(&urgent, Some(35), 10, 30),
+		(&urgent, None, 10, 30),
+	] {
+		let mut track = track_producer("test");
+		let gate = kio::Producer::new(true);
+		let session = SinkSession::gated_open_uni(gate.consume());
+		let (mut run, mut writer, log) = lite07_policy_run(session, &track, ranges);
+		let waiter = kio::Waiter::noop();
 
-	let mut open = vec![write_open(&mut track, 10)];
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(10));
-	open.push(write_open(&mut track, 30));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(30),
-		"group 30 goes next"
-	);
+		let mut open: Vec<_> = serving.map(|key| write_open(&mut track, key)).into_iter().collect();
+		rest(&mut run, &mut writer);
+		assert_eq!(opened(&run), open.len() as u64);
 
-	assert!(open[0].handle().poll_released(&waiter).is_pending());
+		*gate.write().ok().unwrap() = false;
+		for next in [waits, outranks] {
+			open.push(write_open(&mut track, next));
+			rest(&mut run, &mut writer);
+			assert_eq!(waiting(&run), Some(next));
+		}
+		assert_eq!(drops(&mut writer, &log, version).await, [], "{waits} is not given up");
+		let released = open[open.len() - 2].handle().poll_released(&waiter);
+		assert!(released.is_pending(), "{waits} is still held");
 
-	*gate.write().ok().unwrap() = true;
-	for group in open {
-		group.finish().unwrap();
+		*gate.write().ok().unwrap() = true;
+		let written = open.len() as u64;
+		for group in open {
+			group.finish().unwrap();
+		}
+		rest(&mut run, &mut writer);
+		assert_eq!(opened(&run), written, "every group went out");
+		assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 	}
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		2,
-		"every group went out"
-	);
-	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 }
 
 /// A group that gave way waits in the cache like any group never handed out: once the cache
@@ -5313,13 +4882,12 @@ async fn lite07_a_group_that_gave_way_then_evicted_takes_no_credit() {
 	let gate = kio::Producer::new(false);
 	let session = SinkSession::gated_open_uni(gate.consume());
 	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[from_group(0, 0, Order::Descending)]);
-	let waiter = kio::Waiter::noop();
 
 	let first = write_open(&mut track, 1);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	let second = write_open(&mut track, 2);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(2), "group 1 gave way");
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(2), "group 1 gave way");
 
 	first
 		.finish()
@@ -5329,12 +4897,8 @@ async fn lite07_a_group_that_gave_way_then_evicted_takes_no_credit() {
 		.unwrap();
 	*gate.write().ok().unwrap() = true;
 	second.finish().unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		1,
-		"only group 2 went out"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1, "only group 2 went out");
 	let _ = drops(&mut writer, &log, version).await;
 }
 
@@ -5348,23 +4912,22 @@ async fn lite07_a_group_that_gave_way_goes_out_from_its_reoffer() {
 	let gate = kio::Producer::new(false);
 	let session = SinkSession::gated_open_uni(gate.consume());
 	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[from_group(0, 0, Order::Descending)]);
-	let waiter = kio::Waiter::noop();
 	let at = |millis| Timestamp::from_millis(millis).unwrap();
 
 	let Ok(track::Received::Group(mut first)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
 		panic!("the first copy opens");
 	};
 	first.write_frame(Frame::new(at(1), b"x".as_slice())).unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	let second = write_open(&mut track, 2);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(2), "group 1 gave way");
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(2), "group 1 gave way");
 
 	let Ok(track::Received::Held(hold)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
 		panic!("the re-offer waits on the copy still arriving");
 	};
 	first.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, [], "group 1 is not given up");
 
 	let Ok(track::Received::Group(mut again)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
@@ -5375,12 +4938,8 @@ async fn lite07_a_group_that_gave_way_goes_out_from_its_reoffer() {
 	again.finish().unwrap();
 	*gate.write().ok().unwrap() = true;
 	second.finish().unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		2,
-		"both groups went out"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 2, "both groups went out");
 	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
 }
 
@@ -5402,19 +4961,18 @@ async fn lite07_a_slot_goes_to_the_best_unread_group_once_one_gave_way() {
 	// Newest first, the subscription's order would take group 2 before group 1.
 	let ranges = [only(1, 5), only(2, 1), only(3, 9)];
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
-	let waiter = kio::Waiter::noop();
 
 	let mut open = Vec::new();
 	for key in [2, 3] {
 		open.push(write_open(&mut track, key));
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
+		rest(&mut run, &mut writer);
 	}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(3), "group 2 gave way");
+	assert_eq!(waiting(&run), Some(3), "group 2 gave way");
 	open.push(write_open(&mut track, 1));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	*gate.write().ok().unwrap() = true;
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	// Each stream joins its priority's send group as it opens.
 	let groups: std::collections::HashMap<usize, i64> = log.groups().into_iter().collect();
 	let opened: Vec<i64> = (log.joins().into_iter()).map(|(_, group)| groups[&group]).collect();
@@ -5436,38 +4994,29 @@ async fn lite07_a_retune_ranks_groups_that_gave_way_before_the_slot_refills() {
 		..from_group(1, 1, Order::Descending)
 	};
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[lone, from_group(2, 1, Order::Descending)]);
-	let waiter = kio::Waiter::noop();
 
 	let mut open = Vec::new();
 	for key in [1, 2, 3] {
 		open.push(write_open(&mut track, key));
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
+		rest(&mut run, &mut writer);
 	}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(3),
-		"groups 1 and 2 gave way"
-	);
+	assert_eq!(waiting(&run), Some(3), "groups 1 and 2 gave way");
 
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 9,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(
-				0,
-				lone.with_policy(lite::Policy {
-					priority: 9,
-					order: Order::Descending,
-				}),
-			)],
-		},
-		order: Order::Descending,
-	});
+	run.update(edit(
+		9,
+		Order::Descending,
+		vec![],
+		vec![],
+		vec![(
+			0,
+			lone.with_policy(lite::Policy {
+				priority: 9,
+				order: Order::Descending,
+			}),
+		)],
+	));
 	*gate.write().ok().unwrap() = true;
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	let streams: Vec<i64> = (log.orders().into_iter())
 		.filter(|(stream, _)| *stream == 1)
 		.map(|(_, order)| order)
@@ -5489,34 +5038,19 @@ async fn lite07_a_group_that_gave_way_aging_out_is_named() {
 	let mut track = track_producer("test");
 	let subscriber = track.subscribe(session().with_max(Duration::from_secs(1)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
-	let waiter = kio::Waiter::noop();
 
 	let mut open = vec![write_open(&mut track, 0)];
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	kio::clock::sim::advance(Duration::from_millis(500)).await;
 	open.push(write_open(&mut track, 500));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(500),
-		"group 0 gave way"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(500), "group 0 gave way");
 
 	// Group 500 landing above lets the clock convict group 0. An update that admits nothing
 	// wakes the track side to look.
 	kio::clock::sim::advance(Duration::from_secs(3)).await;
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 0,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: Vec::new(),
-		},
-		order: Order::Descending,
-	});
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	run.update(edit(0, Order::Descending, vec![], vec![], vec![]));
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, [(0, 0)], "group 0 aged out");
 	drop(open);
 }
@@ -5541,10 +5075,7 @@ async fn lite07_a_stale_cap_does_not_spin_while_waiting_for_credit() {
 	let mut sub = routed
 		.logical
 		.consume()
-		.subscribe(track::Subscription::default().with_max(budget))
-		.now_or_never()
-		.unwrap()
-		.unwrap();
+		.subscribe_now(track::Subscription::default().with_max(budget));
 	write_group(&mut routed.copy, 0, 0);
 	write_group(&mut routed.copy, 5, 5);
 	let held = sub.assert_group();
@@ -5558,7 +5089,7 @@ async fn lite07_a_stale_cap_does_not_spin_while_waiting_for_credit() {
 	let woken = Arc::new(Woken::default());
 	let waiter = kio::Waiter::new(woken.clone().into());
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(6));
+	assert_eq!(waiting(&run), Some(6));
 
 	kio::clock::sim::advance(budget / 2).await;
 	for key in [4, 2] {
@@ -5571,7 +5102,7 @@ async fn lite07_a_stale_cap_does_not_spin_while_waiting_for_credit() {
 	pool.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(woken.0.load(Ordering::Relaxed), "the publisher wakes at expiry");
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(6));
+	assert_eq!(waiting(&run), Some(6));
 	assert!(routed.copy.subscription().is_some(), "group 2 remains fresh");
 	woken.0.store(false, Ordering::Relaxed);
 	pool.poll(kio::clock::now(), &kio::Waiter::noop());
@@ -5605,11 +5136,7 @@ async fn lite07_a_refused_group_aging_out_wakes_the_run() {
 	kio::clock::sim::advance(Duration::from_millis(500)).await;
 	open.push(write_open(&mut track, 500));
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(500),
-		"group 0 gave way"
-	);
+	assert_eq!(waiting(&run), Some(500), "group 0 gave way");
 
 	woken.0.store(false, Ordering::Relaxed);
 	kio::clock::sim::advance(Duration::from_secs(3)).await;
@@ -5752,48 +5279,6 @@ async fn lite07_a_placed_join_names_what_expired_from_its_start() {
 	assert_eq!(old, [(0..1, max), (1000..1001, max)]);
 }
 
-/// Under congestion, a newest-first history group that gives way to a newer one waits for
-/// credit rather than being given up: no budget expired it, so no OLD drop may claim one did.
-#[kio::test]
-async fn lite07_a_newest_first_group_giving_way_waits_rather_than_being_given_up() {
-	let version = Version::Lite07;
-	let mut track = track_producer("test");
-	let gate = kio::Producer::new(true);
-	let session = SinkSession::gated_open_uni(gate.consume());
-	let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[from_group(0, 0, Order::Descending)]);
-	let waiter = kio::Waiter::noop();
-
-	let mut open = vec![write_open(&mut track, 5)];
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1);
-
-	// Group 3 ranks below the stream holding the credit, and group 4 outranks it.
-	*gate.write().ok().unwrap() = false;
-	open.push(write_open(&mut track, 3));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(3));
-	open.push(write_open(&mut track, 4));
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.opening.as_ref().map(|serve| serve.key),
-		Some(4),
-		"group 4 goes next"
-	);
-	assert_eq!(drops(&mut writer, &log, version).await, [], "group 3 is not given up");
-
-	*gate.write().ok().unwrap() = true;
-	for group in open {
-		group.finish().unwrap();
-	}
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		3,
-		"every group went out"
-	);
-	assert_eq!(drops(&mut writer, &log, version).await, [], "nothing is given up");
-}
-
 /// A retune raising an oldest-first range moves its open streams before the group waiting
 /// for credit ranks against them, so the waiting one, newer, never preempts an older one the
 /// same range sends first.
@@ -5805,7 +5290,6 @@ async fn lite07_a_retune_moves_open_streams_before_the_waiting_group_ranks() {
 	let log = session.log.clone();
 	let range = history_at(2, Order::Ascending);
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[range]);
-	let waiter = kio::Waiter::noop();
 	// Left open, so its stream keeps serving.
 	let mut open = Vec::new();
 	for key in [0, 1000] {
@@ -5816,28 +5300,24 @@ async fn lite07_a_retune_moves_open_streams_before_the_waiting_group_ranks() {
 			.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 			.unwrap();
 		open.push(group);
-		while run.poll_step(&mut writer, &waiter).is_ready() {}
+		rest(&mut run, &mut writer);
 	}
 	assert!(run.opening.is_some(), "group 1000 waits for credit");
 
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 7,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(
-				0,
-				range.with_policy(lite::Policy {
-					priority: 7,
-					order: Order::Ascending,
-				}),
-			)],
-		},
-		order: Order::Ascending,
-	});
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	run.update(edit(
+		7,
+		Order::Ascending,
+		vec![],
+		vec![],
+		vec![(
+			0,
+			range.with_policy(lite::Policy {
+				priority: 7,
+				order: Order::Ascending,
+			}),
+		)],
+	));
+	rest(&mut run, &mut writer);
 	assert_eq!(log.resets(), Vec::<u32>::new(), "group 0 still goes first");
 	assert!(run.opening.is_some(), "group 1000 still waits");
 }
@@ -5852,30 +5332,19 @@ async fn lite07_a_reranked_last_group_opens_once_the_track_ends() {
 	let log = session.log.clone();
 	let range = history_at(2, Order::Descending);
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[range]);
-	let waiter = kio::Waiter::noop();
 	let open = write_open(&mut track, 0);
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), Some(0));
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), Some(0));
 
 	let retuned = range.with_policy(lite::Policy {
 		priority: 7,
 		order: Order::Descending,
 	});
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 7,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(0, retuned)],
-		},
-		order: Order::Descending,
-	});
+	run.update(edit(7, Order::Descending, vec![], vec![], vec![(0, retuned)]));
 	track.finish_at(track::Position::group(1)).unwrap();
 	*gate.write().ok().unwrap() = true;
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
-	assert_eq!(run.opening.as_ref().map(|serve| serve.key), None, "group 0 opened");
+	rest(&mut run, &mut writer);
+	assert_eq!(waiting(&run), None, "group 0 opened");
 	assert_eq!(log.orders().len(), 1, "its stream opened");
 	drop(open);
 }
@@ -5889,25 +5358,15 @@ async fn lite07_a_retuned_range_moves_its_in_flight_groups() {
 	let range = history_at(2, Order::Descending);
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[range]);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(log.joins(), [(0, 0)]);
 
 	let retuned = range.with_policy(lite::Policy {
 		priority: 7,
 		order: Order::Descending,
 	});
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 7,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(0, retuned)],
-		},
-		order: Order::Descending,
-	});
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	run.update(edit(7, Order::Descending, vec![], vec![], vec![(0, retuned)]));
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		log.groups(),
 		[(0, crate::priority::group(2, 0)), (1, crate::priority::group(7, 0))]
@@ -5925,22 +5384,12 @@ async fn lite07_an_edit_moves_the_in_flight_groups_it_covers() {
 	let log = session.log.clone();
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[history_at(2, Order::Descending)]);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(log.joins(), [(0, 0)]);
 
 	let mut edit = |retired: Vec<u64>, added: Vec<(u64, lite::Range)>| {
-		run.update(lite::SubscribeUpdate {
-			wanted_group: None,
-			priority: 1,
-			max_delay: None,
-			ranges: lite::Applied::Edit {
-				retired,
-				added,
-				retuned: Vec::new(),
-			},
-			order: Order::Descending,
-		});
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		run.update(edit(1, Order::Descending, retired, added, vec![]));
+		rest(&mut run, &mut writer);
 	};
 	edit(Vec::new(), vec![(1, history_at(7, Order::Descending))]);
 	assert_eq!(log.joins(), [(0, 0), (0, 1)], "an added range moves it");
@@ -5968,23 +5417,13 @@ async fn lite07_retiring_a_range_moves_the_in_flight_groups_it_covered() {
 	let ranges = [history_at(2, Order::Descending), history_at(7, Order::Descending)];
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(log.groups(), [(0, crate::priority::group(7, 0))]);
 	assert_eq!(log.joins(), [(0, 0)]);
 
 	let mut edit = |retired: Vec<u64>, added: Vec<(u64, lite::Range)>| {
-		run.update(lite::SubscribeUpdate {
-			wanted_group: None,
-			priority: 1,
-			max_delay: None,
-			ranges: lite::Applied::Edit {
-				retired,
-				added,
-				retuned: Vec::new(),
-			},
-			order: Order::Descending,
-		});
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		run.update(edit(1, Order::Descending, retired, added, vec![]));
+		rest(&mut run, &mut writer);
 	};
 	let later = Some(lite::Anchor::Absolute(track::Position::group(5)));
 	let past = lite::Range {
@@ -6019,23 +5458,13 @@ async fn lite07_a_retune_keeps_a_time_range_where_it_resolved() {
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[range]);
 	write_group(&mut track, 4000, 4000);
 	write_group(&mut track, 5000, 5000);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	let retuned = range.with_policy(lite::Policy {
 		priority: 7,
 		order: Order::Ascending,
 	});
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 7,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(0, retuned)],
-		},
-		order: Order::Ascending,
-	});
+	run.update(edit(7, Order::Ascending, vec![], vec![], vec![(0, retuned)]));
 	let kept = run.requested.ranges[&0];
 	assert_eq!(kept.start, crate::track::Start::Time(4000), "where it resolved");
 	assert_eq!((kept.priority, kept.order), (7, Order::Ascending));
@@ -6053,22 +5482,19 @@ async fn lite07_a_copy_from_an_older_wire_learns_its_edge_from_its_first_group()
 	track.edge_from_groups();
 	track.request_start(None).unwrap();
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(None, 0, None, None)]);
-	let waiter = kio::Waiter::noop();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(responses(&mut writer, &log).await.is_empty());
 
 	track.start_resolved(5).unwrap();
 	let mut group = track.create_empty(group::Info { start: 5 }).unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(
 		responses(&mut writer, &log).await.is_empty(),
 		"a frameless header shows no edge"
 	);
 
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
-		.unwrap();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	group.put_at(5, "x");
+	rest(&mut run, &mut writer);
 	let answered = responses(&mut writer, &log).await;
 	assert!(
 		matches!(
@@ -6096,11 +5522,11 @@ async fn lite07_a_finished_copy_answers_a_time_only_once_placed() {
 	write_group(&mut track, 5000, 5000);
 	write_group(&mut track, 6000, 6000);
 	track.finish_shared().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), []);
 
 	track.time_starts([(1000, Some(1000))]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [(0, Some(1000))]);
 }
 
@@ -6123,11 +5549,11 @@ async fn lite07_a_range_reaching_back_waits_for_the_copys_start() {
 			lite::Range::span(Some(5000), 0, Some(6000), None),
 		],
 	);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [(1, Some(5000))]);
 
 	track.start_resolved(5000).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		starts(&responses(&mut writer, &log).await),
 		[(1, Some(5000)), (0, Some(5000))]
@@ -6154,7 +5580,7 @@ async fn lite07_a_range_added_before_the_start_is_answered_once_placed() {
 			..lite::Range::OPEN
 		}],
 	);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), []);
 
 	let added = [
@@ -6170,7 +5596,7 @@ async fn lite07_a_range_added_before_the_start_is_answered_once_placed() {
 		},
 	];
 	run.update(lite07_add(&run, &[], 1, &added));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [(2, Some(5000))]);
 }
 
@@ -6193,11 +5619,11 @@ async fn lite07_a_placed_range_goes_out_before_an_older_unplaced_one() {
 			lite::Range::span(Some(5000), 0, Some(6000), None),
 		],
 	);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(starts(&responses(&mut writer, &log).await), [(1, Some(5000))]);
 
 	track.time_starts([(1000, Some(1000)), (5000, Some(5000))]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		starts(&responses(&mut writer, &log).await),
 		[(1, Some(5000)), (0, Some(1000))]
@@ -6237,10 +5663,10 @@ async fn lite07_sends_a_declared_skip() {
 	let session = Log::default();
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	track.skip_groups(1..3);
 	write_group(&mut track, 3, 3);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(group_headers(&session, Version::Lite07), [0, 3]);
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
 }
@@ -6253,13 +5679,11 @@ async fn lite07_a_join_at_the_first_group_names_the_skip_below_it() {
 	let subscriber = track.subscribe(None);
 	let session = Log::default();
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let mut group = track.append_empty(Timestamp::from_millis(5).unwrap()).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(5, "x");
 	group.finish().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(group_headers(&session, Version::Lite07), [5]);
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)]);
 }
@@ -6332,22 +5756,20 @@ async fn lite07_skips_only_past_a_whole_groups_end() {
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	let open = |start: u64| {
 		let mut group = track.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
-			.unwrap();
+		group.put_at(start, "x");
 		group
 	};
 	// Each group finishes as the next is appended, before the publisher runs again.
 	let group = open(0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	group.finish_at(4).unwrap();
 	let group = open(4);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	group.finish_at(6).unwrap();
 	let group = open(10);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	group.finish_at(12).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(group_headers(&session, Version::Lite07), [0, 4, 10]);
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 6..10)]);
 }
@@ -6361,11 +5783,9 @@ async fn lite07_a_whole_groups_drop_names_its_span() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(3, "x");
 	group.finish_at(6).unwrap();
 	forward(&mut run, 3..4, &Hole::Drop, &mut writer);
 	assert_eq!(holes(&mut writer, &log).await, [("drop", 3..6)]);
@@ -6384,9 +5804,7 @@ async fn lite07_a_whole_groups_span_is_not_dropped_at_the_end() {
 	let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
 
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-		.unwrap();
+	group.put_at(0, "x");
 	group.finish_at(4).unwrap();
 	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	write_group(&mut track, 6, 6);
@@ -6417,18 +5835,16 @@ async fn lite07_a_cut_group_end_is_named_again() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 	let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-		.unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	group.put_at(0, "x");
+	rest(&mut run, &mut writer);
 	group.finish_at(3).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	// The GROUP_END told 1 and 2, so nothing else names them.
 	assert_eq!(holes(&mut writer, &log).await, []);
 
 	// Group 0's stream reset after its GROUP_END, unacknowledged.
 	run.ctx.outcomes.cut.lock().unwrap().push(1..3);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
 }
 
@@ -6444,22 +5860,18 @@ async fn lite07_a_reset_before_the_group_end_skips_its_span() {
 		let streams = session.log.clone();
 		let (mut run, mut writer, log) = lite07_run(session, track.subscribe(None));
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-			.unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.put_at(0, "x");
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, version), [0], "the header went out");
 
 		streams.stop_sends(version.encode_stream_code(&crate::StreamError::Cancel));
 		// The next frame wakes the stream to the stop.
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"y".as_slice()))
-			.unwrap();
+		group.put_at(1, "y");
 		let mut open = Some(group);
 		if finished_first {
 			open.take().unwrap().finish_at(3).unwrap();
 		}
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(
 			group_resets(&streams, version).len(),
 			1,
@@ -6468,7 +5880,7 @@ async fn lite07_a_reset_before_the_group_end_skips_its_span() {
 		if let Some(group) = open {
 			assert_eq!(holes(&mut writer, &log).await, [], "the span is not known yet");
 			group.finish_at(3).unwrap();
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 		}
 		// Named while the track is live, not left for its end.
 		assert_eq!(
@@ -6480,7 +5892,7 @@ async fn lite07_a_reset_before_the_group_end_skips_its_span() {
 		let mut track = track;
 		write_group(&mut track, 3, 3);
 		let _track = track.finish().unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(
 			holes(&mut writer, &log).await,
 			[("skip", 1..3)],
@@ -6508,16 +5920,12 @@ async fn lite07_a_reset_watch_retiring_wakes_a_parked_finished_subscription() {
 		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-			.unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.put_at(0, "x");
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, version), [0]);
 
 		streams.stop_sends(version.encode_stream_code(&crate::StreamError::Cancel));
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"y".as_slice()))
-			.unwrap();
+		group.put_at(1, "y");
 		let _finished_track = track.finish().unwrap();
 		run.set_peer_fin();
 
@@ -6559,17 +5967,7 @@ async fn lite07_a_queued_old_keeps_its_max_age() {
 	failed.settle_failed(&StreamError::Old.into());
 	run.ctx.outcomes.cut.lock().unwrap().push(1..3);
 	assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 0,
-		order: Order::Descending,
-		max_delay: None,
-		ranges: lite::Applied::Edit {
-			retired: Vec::new(),
-			added: Vec::new(),
-			retuned: vec![(0, range(long))],
-		},
-	});
+	run.update(edit(0, Order::Descending, vec![], vec![], vec![(0, range(long))]));
 	settle_run(&mut run, &mut writer).await;
 	let named = responses(&mut writer, &log)
 		.await
@@ -6589,13 +5987,13 @@ async fn lite07_a_failed_whole_groups_span_is_not_dropped_again_at_the_end() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	// Group 0's stream failed while its span reached 4.
 	run.ctx.outcomes.dropped.lock().unwrap().push(dropped(0..4));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	write_group(&mut track, 6, 6);
 	let _track = track.finish().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(holes(&mut writer, &log).await, [("drop", 0..4), ("old", 4..6)]);
 }
 
@@ -6609,13 +6007,13 @@ async fn no_skip_goes_out_over_a_forwarded_drop() {
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert!(run.answer.resolved().is_some(), "{version}: started");
 		track.give_up(1..3, Hole::Drop);
 		write_group(&mut track, 3, 3);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		track.skip_groups(0..4);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
 
 		let writes = log.writes.lock().unwrap().clone();
@@ -6645,12 +6043,12 @@ async fn lite07_skips_a_huge_run_at_once() {
 	let session = Log::default();
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	track.skip_groups(1..FAR);
 	track.skip_groups(FAR + 1..FAR + 5);
 	write_group(&mut track, FAR, 1);
 	let _track = track.finish().unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
 
 	let writes = log.writes.lock().unwrap().clone();
@@ -6680,9 +6078,7 @@ async fn lite07_start_reports_the_sources_largest() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 	kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
 
 	let writes = log.writes.lock().unwrap().clone();
@@ -6716,9 +6112,7 @@ async fn lite07_start_says_whether_the_largest_ended() {
 		write_group(&mut track, 0, 0);
 		let position = track::Position::group(4);
 		let mut group = track.create_empty(group::Info { start: position.group }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
-			.unwrap();
+		group.put("x");
 		match case {
 			"closed" => drop(group.finish().unwrap()),
 			"reported" => track.report_largest(position, true),
@@ -6726,9 +6120,7 @@ async fn lite07_start_says_whether_the_largest_ended() {
 			_ => {}
 		}
 		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(Some(0), 0, None, None)]);
-		while run.answer.resolved().is_none() {
-			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-		}
+		resolve_start(&mut run, &mut writer);
 		kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
 
 		let writes = log.writes.lock().unwrap().clone();
@@ -6806,16 +6198,16 @@ async fn a_stale_drop_is_final() {
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert!(run.answer.resolved().is_some(), "{version}: started");
 		let stale = Hole::stale(Duration::from_secs(1));
 		forward(&mut run, 1..3, &stale, &mut writer);
 		forward(&mut run, 1..2, &Hole::Drop, &mut writer);
 		write_group(&mut track, 2, 2);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 2)], "{version}");
-		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1, "{version}");
+		assert_eq!(opened(&run), 1, "{version}");
 	}
 }
 
@@ -6831,17 +6223,17 @@ async fn an_update_reopens_no_drop() {
 			let subscriber = track.subscribe(session().with_max(budget));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			write_group(&mut track, 0, 0);
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 			// Groups 1 and 2 reach 2s and 3s, at least 1.5s behind the 6s edge.
 			for (key, millis) in [(1, 1000), (2, 2000), (3, 3000), (4, 6000)] {
 				write_group(&mut track, key, millis);
 			}
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 			// Group 3's stream expired, as a blocked transport would leave it.
 			run.ctx.outcomes.dropped.lock().unwrap().push(dropped(3..4));
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 			let case = format!("{version:?}, widen={widen}");
-			assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}");
+			assert_eq!(opened(&run), 3, "{case}");
 			assert_eq!(drops(&mut writer, &log, version).await, [(1, 2), (3, 3)], "{case}");
 
 			run.update(lite::SubscribeUpdate {
@@ -6851,8 +6243,8 @@ async fn an_update_reopens_no_drop() {
 				ranges: kept_range(version, lite::Range::span(None, 0, None, None)),
 				order: Order::Descending,
 			});
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-			assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 3, "{case}: no stream");
+			rest(&mut run, &mut writer);
+			assert_eq!(opened(&run), 3, "{case}: no stream");
 			assert_eq!(
 				drops(&mut writer, &log, version).await,
 				[(1, 2), (3, 3)],
@@ -6884,7 +6276,7 @@ async fn an_empty_range_stays_open_to_a_widening() {
 		let (mut run, mut writer, _log) = run_on(&track);
 		parks(&mut run, &mut writer);
 		assert_eq!(run.answer.resolved(), Some(3), "{version}: past the range");
-		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 0, "{version}");
+		assert_eq!(opened(&run), 0, "{version}");
 
 		run.replace(lite::SubscribeUpdate {
 			wanted_group: None,
@@ -6898,7 +6290,7 @@ async fn an_empty_range_stays_open_to_a_widening() {
 				break;
 			}
 		}
-		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1, "{version}: widened");
+		assert_eq!(opened(&run), 1, "{version}: widened");
 
 		let mut empty = track_producer("empty");
 		empty.finish_at(track::Position::group(0)).unwrap();
@@ -6976,14 +6368,14 @@ async fn a_stale_unacknowledged_fin_is_never_served_again() {
 		// Group 0 goes out whole: every frame and the FIN, which the peer has yet to
 		// acknowledge.
 		write_group(&mut track, 0, 0);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		assert_eq!(run.ctx.outcomes.opened.load(Ordering::Relaxed), 1, "{version}");
+		rest(&mut run, &mut writer);
+		assert_eq!(opened(&run), 1, "{version}");
 
 		// A group 1s in, and one at 6s leaves group 0 past the budget while its FIN is still
 		// unacknowledged.
 		write_group(&mut track, 1000, 1000);
 		write_group(&mut track, 6000, 6000);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		let reliable = version.has_reliable_reset() && !plain;
 		let dropped: &[(u64, u64)] = match reliable {
 			true => &[],
@@ -6996,14 +6388,10 @@ async fn a_stale_unacknowledged_fin_is_never_served_again() {
 			"{version}"
 		);
 
-		let opened = run.ctx.outcomes.opened.load(Ordering::Relaxed);
+		let before = opened(&run);
 		run.update(update(Duration::from_secs(10)));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		assert_eq!(
-			run.ctx.outcomes.opened.load(Ordering::Relaxed),
-			opened,
-			"{version}: group 0 is not served again"
-		);
+		rest(&mut run, &mut writer);
+		assert_eq!(opened(&run), before, "{version}: group 0 is not served again");
 		assert_eq!(drops(&mut writer, &log, version).await, dropped, "{version}");
 	}
 }
@@ -7039,9 +6427,7 @@ async fn an_explicit_drop_is_forwarded_early_once() {
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
-		while run.answer.resolved().is_none() {
-			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-		}
+		resolve_start(&mut run, &mut writer);
 
 		track.drop_groups(1..2);
 		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
@@ -7057,28 +6443,35 @@ async fn an_explicit_drop_is_forwarded_early_once() {
 	}
 }
 
-/// A group the publisher cuts is dropped once, while the track is live, and the end
-/// sweep does not name it again.
+/// A group the publisher cuts is dropped once, while the track is live, and the end sweep does
+/// not name it again. It stays dropped: the subscriber accounted for it, so a group the
+/// publisher re-creates under it afterwards is not served.
 #[kio::test]
 async fn a_cut_is_dropped_early_once() {
-	let version = Version::Lite06;
-	let mut track = track_producer("test");
-	let subscriber = track.subscribe(None);
-	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert!(run.answer.resolved().is_some());
+	for recreated in [false, true] {
+		let version = Version::Lite06;
+		let mut track = track_producer("test");
+		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
+		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+		write_group(&mut track, 0, 0);
+		rest(&mut run, &mut writer);
+		assert!(run.answer.resolved().is_some());
 
-	let group = track.create_empty(group::Info { start: 1 }).unwrap();
-	group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
+		let group = track.create_empty(group::Info { start: 1 }).unwrap();
+		group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
+		rest(&mut run, &mut writer);
+		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
-	write_group(&mut track, 2, 2);
-	track.finish_at(track::Position::group(3)).unwrap();
-	drop(track);
-	kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
-	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
+		if recreated {
+			write_group(&mut track, 1, 1);
+		}
+		write_group(&mut track, 2, 2);
+		track.finish_at(track::Position::group(3)).unwrap();
+		drop(track);
+		kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
+		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
+		assert_eq!(opened(&run), 2, "groups 0 and 2 only");
+	}
 }
 
 /// A group stream the subscriber stopped is named in SUBSCRIBE_DROP: a stream stopped before
@@ -7092,7 +6485,7 @@ async fn a_stopped_group_stream_is_dropped() {
 		let session = SinkSession::new(Log::default()).with_stopped_unis(evicted);
 		let (mut run, mut writer, log) = lite_run(version, session, subscriber);
 		write_group(&mut track, 0, 0);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 
 		kio::wait(|waiter| writer.poll_flush(waiter)).await.unwrap();
 		let writes = log.writes.lock().unwrap().clone();
@@ -7130,18 +6523,14 @@ async fn lite07_names_only_an_eviction_before_the_header_is_acknowledged() {
 		}
 		let (mut run, mut writer, log) = lite07_run(session, track.subscribe(None));
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-			.unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.put_at(0, "x");
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, version), [0], "the header went out");
 
 		streams.stop_sends(version.encode_stream_code(&stop));
 		// The next frame wakes the stream to the stop.
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"y".as_slice()))
-			.unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.put_at(1, "y");
+		rest(&mut run, &mut writer);
 		let dropped: &[(u64, u64)] = match named {
 			true => &[(0, 0)],
 			false => &[],
@@ -7175,13 +6564,11 @@ async fn lite07_a_reset_after_the_header_delivers_it_and_names_nothing() {
 		let streams = session.log.clone();
 		let (mut run, mut writer, log) = lite07_run(session, track.subscribe(None));
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
-			.unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.put_at(0, "x");
+		rest(&mut run, &mut writer);
 
 		group.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		match (written, plain) {
 			(true, false) => {
 				assert_eq!(group_resets(&streams, version), [(0, true, StreamError::Evicted)]);
@@ -7211,16 +6598,14 @@ async fn a_wide_drop_is_forwarded_as_a_range() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.answer.resolved().is_none() {
-		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-	}
+	resolve_start(&mut run, &mut writer);
 
 	track.drop_groups(2..WIDE);
 	assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 	assert_eq!(drops(&mut writer, &log, version).await, [(2, WIDE - 1)]);
 
 	track.drop_groups(1..WIDE + 2);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		drops(&mut writer, &log, version).await,
 		[(2, WIDE - 1), (1, 1), (WIDE, WIDE + 1)]
@@ -7284,7 +6669,7 @@ impl GappedJoin {
 				.unwrap(),
 		};
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		let start = run.answer.resolved().expect("resolved");
 		let joined = drops(&mut writer, &log, version).await;
 		let below: Vec<_> = (joined.iter().copied()).filter(|(first, _)| *first < start).collect();
@@ -7393,7 +6778,7 @@ async fn a_drop_reaching_the_start(stale: bool) {
 	}
 	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.answer.resolved(), Some(880));
 	// Restated with no start, as a player asks.
 	run.replace(lite::SubscribeUpdate {
@@ -7403,7 +6788,7 @@ async fn a_drop_reaching_the_start(stale: bool) {
 		max_delay: Some(Duration::from_millis(100)),
 		ranges: vec![lite::Range::span(None, 0, None, None)],
 	});
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let named = drops(&mut writer, &log, version).await.len();
 	track.drop_groups(821..840);
 	match stale {
@@ -7413,7 +6798,7 @@ async fn a_drop_reaching_the_start(stale: bool) {
 		false => track.drop_groups(861..880),
 	}
 	track.drop_groups(1001..1020);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let late = drops(&mut writer, &log, version).await.split_off(named);
 	let expected: &[(u64, u64)] = match stale {
 		true => &[(1001, 1019)],
@@ -7760,7 +7145,7 @@ async fn a_double_widening_under_cache_debt_leaves_the_queued_history_owed() {
 	let subscription = track::Subscription::default().with_max(Duration::from_millis(100));
 	let subscriber = track.subscribe(subscription);
 	let (mut run, mut writer, log) = lite_run(Version::Lite06, SinkSession::new(Log::default()), subscriber);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.answer.resolved(), Some(880));
 	let joined = drops(&mut writer, &log, Version::Lite06).await.len();
 	let update = |run: &mut TrackRun, start: Option<u64>, max: u64| {
@@ -7781,12 +7166,12 @@ async fn a_double_widening_under_cache_debt_leaves_the_queued_history_owed() {
 	update(&mut run, None, 250);
 	assert!(!run.track.record().folded(650), "folded while queued");
 	pool.resize(None);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	// The pressure shed the old groups and their drops; the drops arrive again, as a relay's
 	// upstream sends them once a lowered start asks.
 	track.drop_groups(1..700);
 	update(&mut run, Some(1), 250);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let named = drops(&mut writer, &log, Version::Lite06).await.split_off(joined);
 	assert_eq!(
 		named
@@ -7834,7 +7219,7 @@ async fn a_budget_changed_before_the_start_names_no_history() {
 		}
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(
 			run.answer.resolved(),
 			None,
@@ -7847,9 +7232,9 @@ async fn a_budget_changed_before_the_start_names_no_history() {
 			max_delay: Some(Duration::from_millis(200)),
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 		});
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		track.start_at(0).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		// Lite-06 serves the groups the wider budget re-offers below the start, which starts
 		// delivery at the lowest and owes the gaps above it; lite-05's start pins the floor.
 		let start = run.answer.resolved().expect("resolved");
@@ -7876,7 +7261,7 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 	// its upstream named every start.
 	let cases = [false, true]
 		.into_iter()
-		.flat_map(|routed| [(routed, None, 0), (routed, Some(5), 0), (routed, None, 800)]);
+		.flat_map(|routed| [(routed, None, 0), (routed, Some(5), 0), (routed, None, 300)]);
 	for (routed, cached, named_from) in cases {
 		let info = Arc::new(broadcast::Info {
 			cache_duration: cached.map(Duration::from_secs),
@@ -7900,8 +7285,8 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 				track.skip_groups(group * STEP + 1..(group + 1) * STEP);
 			}
 		};
-		// 18 s of 20 ms groups.
-		for group in 0..900 {
+		// 8 s of 20 ms groups.
+		for group in 0..400 {
 			write(&mut *track, group);
 			kio::clock::sleep(Duration::from_millis(20)).await;
 		}
@@ -7911,13 +7296,7 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 		let subscription = Bounds::new(&[lite::Range::span(None, 0, None, None)], legacy).groups();
 		let subscriber = match &front {
 			None => plain.as_ref().unwrap().subscribe(subscription),
-			Some(front) => front
-				.logical
-				.consume()
-				.subscribe(subscription)
-				.now_or_never()
-				.unwrap()
-				.unwrap(),
+			Some(front) => front.logical.consume().subscribe_now(subscription),
 		};
 		let (mut run, mut writer, log) = lite_run(Version::Lite06, SinkSession::new(Log::default()), subscriber);
 		// The player widens its budget before the start resolves.
@@ -7929,7 +7308,7 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 			ranges: vec![lite::Range::span(None, 0, None, None)],
 		});
 		let mut started = None;
-		for group in 900..1000 {
+		for group in 400..500 {
 			for _ in 0..32 {
 				if run.poll_step(&mut writer, &kio::Waiter::noop()).is_pending() {
 					break;
@@ -7950,9 +7329,9 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 		let label = format!("routed {routed}, cached {cached:?}, gaps named from {named_from}");
 		let (at, start) = started.unwrap_or_else(|| panic!("{label}: the start never resolved"));
 		// The first group goes out within a budget of joining, at most a budget back.
-		assert!(at < 900 + 20, "{label}: started only at group {at}");
+		assert!(at < 400 + 20, "{label}: started only at group {at}");
 		assert!(
-			start + 2 * 20 * STEP >= 900 * STEP - 20 * STEP,
+			start + 2 * 20 * STEP >= 400 * STEP - 20 * STEP,
 			"{label}: started at {start}"
 		);
 		// At most a group and its gap from the start up, and the gap reaching up to it, which
@@ -7963,7 +7342,7 @@ async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 			"{label}: start {start}, named {named:?}"
 		);
 		assert!(
-			named.len() as u64 <= 2 * (1000 * STEP - start) / STEP + 1,
+			named.len() as u64 <= 2 * (500 * STEP - start) / STEP + 1,
 			"{label}: start {start}, {} named",
 			named.len()
 		);
@@ -7982,21 +7361,18 @@ async fn a_lowered_start_forwards_a_drop_held_below_it() {
 	let subscriber = track.subscribe(subscription);
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 5, 5);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.answer.resolved(), Some(5));
 
 	track.drop_groups(2..3);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, []);
 
-	run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(60)),
-		ranges: vec![lite::Range::span(Some(0), 0, None, None)],
-	});
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	run.replace(restated(
+		Some(Duration::from_secs(60)),
+		lite::Range::span(Some(0), 0, None, None),
+	));
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, [(2, 2)]);
 }
 
@@ -8008,7 +7384,7 @@ async fn a_recreated_cut_is_not_dropped() {
 	let subscriber = track.subscribe(None);
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	// Recorded as a drop on the track, as a relay does for an upstream SUBSCRIBE_DROP,
 	// before this run looks.
@@ -8018,36 +7394,6 @@ async fn a_recreated_cut_is_not_dropped() {
 	drop(track);
 	kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
 	assert_eq!(drops(&mut writer, &log, version).await, []);
-}
-
-/// A cut this run already dropped stays dropped: the subscriber accounted for it, so a
-/// group the publisher re-creates under it afterwards is not served.
-#[kio::test]
-async fn a_cut_dropped_then_recreated_is_not_served() {
-	let version = Version::Lite06;
-	let mut track = track_producer("test");
-	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
-	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert!(run.answer.resolved().is_some());
-
-	let group = track.create_empty(group::Info { start: 1 }).unwrap();
-	group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
-
-	write_group(&mut track, 1, 1);
-	write_group(&mut track, 2, 2);
-	track.finish_at(track::Position::group(3)).unwrap();
-	drop(track);
-	kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
-	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		2,
-		"groups 0 and 2 only"
-	);
 }
 
 /// A late group the cursor skips as stale is dropped at once, even when it is the only
@@ -8062,19 +7408,15 @@ async fn a_late_stale_group_is_dropped_early() {
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
 	write_group(&mut track, 2, 2);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(run.answer.resolved().is_some());
 	assert_eq!(drops(&mut writer, &log, version).await, []);
 
 	// Its successor arrived a full budget ago, so group 1 is stale on the wall clock.
 	kio::clock::sim::advance(Duration::from_secs(2)).await;
 	write_group(&mut track, 1, 1);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		2,
-		"group 1 is not served"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 2, "group 1 is not served");
 	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 }
 
@@ -8113,14 +7455,14 @@ async fn lite07_a_joined_start_is_served_from_its_position_and_expires() {
 		let session = Log::default();
 		let (run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
 		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(run.answer.resolved(), Some(1000), "{start:?}");
 		assert_eq!(drops(&mut writer, &log, version).await, [], "{start:?}");
 
 		// Group 2000's successor arrived a full max age ago, so it lands stale for a live join.
 		kio::clock::sim::advance(Duration::from_secs(2)).await;
 		write_group(&mut track, 2000, 2000);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&session, version), served, "{start:?}");
 	}
 }
@@ -8134,26 +7476,20 @@ async fn a_missing_head_is_dropped_early() {
 	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(run.answer.resolved().is_some());
 
 	let mut headless = track.create_empty(group::Info { start: 1 }).unwrap();
 	headless.start_at(1).unwrap();
-	headless
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
-		.unwrap();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	headless.put_at(1, "x");
+	rest(&mut run, &mut writer);
 	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
 	// Given up and re-created whole after its DROP, it stays dropped.
 	headless.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 	write_group(&mut track, 1, 1);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		1,
-		"only group 0 is served"
-	);
+	rest(&mut run, &mut writer);
+	assert_eq!(opened(&run), 1, "only group 0 is served");
 	assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 }
 
@@ -8171,25 +7507,21 @@ async fn a_missing_head_is_fetched() {
 		let streams = session.log.clone();
 		let (mut run, mut writer, log) = lite_run(version, session, subscriber);
 		write_group(&mut track, 0, 0);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 
 		let mut headless = track.create_empty(group::Info { start: 1 }).unwrap();
 		headless.start_at(1).unwrap();
-		headless
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"tail".as_slice()))
-			.unwrap();
+		headless.put_at(1, "tail");
 		headless.finish().unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 
-		let fill = dynamic.requested_fill_group().now_or_never().expect("a fill").unwrap();
+		let fill = dynamic.expect_fill_group("a fill");
 		assert_eq!((fill.key(), fill.frame_start()), (1, 0), "asks for the head");
 		match refuse {
 			false => {
 				let mut whole = fill.accept(crate::track::Info::timed()).unwrap().unwrap();
 				for payload in [b"head", b"tail"] {
-					whole
-						.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), payload.as_slice()))
-						.unwrap();
+					whole.put_at(1, payload.as_slice());
 				}
 				whole.finish().unwrap();
 			}
@@ -8197,7 +7529,7 @@ async fn a_missing_head_is_fetched() {
 		}
 		drop(dynamic);
 		for _ in 0..8 {
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			rest(&mut run, &mut writer);
 			kio::clock::sim::advance(Duration::from_millis(1)).await;
 		}
 
@@ -8257,9 +7589,7 @@ async fn a_relay_fetches_a_missing_head_from_its_route() {
 	let fetches = copy.requests();
 	let mut headless = copy.create_empty(group::Info { start: 0 }).unwrap();
 	headless.start_at(1).unwrap();
-	headless
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"tail".as_slice()))
-		.unwrap();
+	headless.put_at(0, "tail");
 	headless.finish().unwrap();
 	let subscriber = subscribing.await.unwrap().unwrap();
 
@@ -8271,15 +7601,13 @@ async fn a_relay_fetches_a_missing_head_from_its_route() {
 		assert_eq!((fill.key(), fill.frame_start()), (0, 0), "asks for the head");
 		let mut whole = fill.accept(crate::track::Info::timed()).unwrap().unwrap();
 		for payload in [b"head", b"tail"] {
-			whole
-				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), payload.as_slice()))
-				.unwrap();
+			whole.put_at(0, payload.as_slice());
 		}
 		whole.finish().unwrap();
 		fetches
 	});
 	for _ in 0..16 {
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		kio::clock::sim::advance(Duration::from_millis(1)).await;
 	}
 	let _fetches = kio::clock::timeout(Duration::from_secs(1), serving)
@@ -8287,7 +7615,7 @@ async fn a_relay_fetches_a_missing_head_from_its_route() {
 		.expect("the relay asks its route for the head")
 		.unwrap();
 	for _ in 0..16 {
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		kio::clock::sim::advance(Duration::from_millis(1)).await;
 	}
 
@@ -8326,9 +7654,7 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	for initially in [Some(2), None] {
 		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
-			.unwrap();
+		group.put_at(0, "aaaa");
 		let bounds = Bounds::new(&[at(initially)], None);
 		let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 		let streams = Log::default();
@@ -8343,12 +7669,8 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 			// Stopped before frame 2 while the stream is already open.
 			run.update(lite07_add(&run, &[], 1, &[at(Some(2))]));
 		}
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
-			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"cccc".as_slice()))
-			.unwrap();
+		group.put_at(1, "bbbb");
+		group.put_at(2, "cccc");
 		drive(&mut run, &mut writer);
 		let (bytes, fin, reset) = stream(&streams);
 		assert!(sent(&bytes, b"aaaa") && sent(&bytes, b"bbbb"), "{initially:?}");
@@ -8363,18 +7685,14 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	// A group finishing at the end closes cleanly with GROUP_END as usual.
 	let track = track_producer("test");
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
-		.unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
-		.unwrap();
+	group.put_at(0, "aaaa");
+	group.put_at(1, "bbbb");
 	let bounds = Bounds::new(&[at(Some(2))], None);
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(stream(&streams).1, "clean FIN as soon as frame 2's boundary is reached");
 
 	// A completed Position-end slice is already closed cleanly, so a later group never
@@ -8385,12 +7703,8 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 		crate::track::Info::timed().with_max_age(Duration::ZERO),
 	);
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
-		.unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
-		.unwrap();
+	group.put_at(0, "aaaa");
+	group.put_at(1, "bbbb");
 	let mut ranges = vec![at(Some(1))];
 	// Placed at group 1: a time start at 1 would land on group 0, whose span holds it, and want it whole.
 	ranges.push(lite::Range {
@@ -8403,12 +7717,12 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let (bytes, fin, reset) = stream(&streams);
 	assert!(sent(&bytes, b"aaaa") && !sent(&bytes, b"bbbb") && fin && !reset);
 	// Past group 0's last frame, where the next group may start.
 	write_group(&mut track, 1, 2);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert!(
 		!streams
 			.resets()
@@ -8440,9 +7754,7 @@ async fn lite07_a_position_end_keeps_the_end_of_group_record() {
 		})
 		.unwrap();
 	for (millis, payload) in [(0, b"aaaa"), (1, b"bbbb"), (2, b"cccc")] {
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), payload.as_slice()))
-			.unwrap();
+		group.put_at(millis, payload.as_slice());
 	}
 	let bounds = Bounds::new(&[at(Some(2))], None);
 	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
@@ -8450,7 +7762,7 @@ async fn lite07_a_position_end_keeps_the_end_of_group_record() {
 	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	run.ctx.object_records = true;
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
 	let state = bytes[0];
@@ -8482,13 +7794,8 @@ async fn lite07_position_cap_keeps_group_fin() {
 				last: None,
 			})
 			.unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"live".as_slice()))
-			.unwrap();
-		let range = lite::Range {
-			start: Some(lite::Anchor::Time(0)),
-			..lite::Range::OPEN
-		};
+		group.put_at(0, "live");
+		let range = since(0);
 		let bounds = Bounds::new(
 			&[lite::Range {
 				end: Some(lite::Anchor::Absolute(track::Position::new(0, 2))),
@@ -8501,7 +7808,7 @@ async fn lite07_position_cap_keeps_group_fin() {
 		let (mut run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 		run.ctx.object_records = true;
 		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert!(group_stream(&streams, Version::Lite07, 0).unwrap().1.ends_with(b"live"));
 
 		if lift {
@@ -8511,7 +7818,7 @@ async fn lite07_position_cap_keeps_group_fin() {
 		let block = fin.properties.block.as_ref().unwrap().bytes.clone();
 		group.handle().set_group_fin(10, fin).unwrap();
 		group.finish_at(10).unwrap();
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&streams, Version::Lite07), [0]);
 		let (_, bytes) = group_stream(&streams, Version::Lite07, 0).unwrap();
 		assert!(bytes.windows(block.len()).any(|part| part == block));
@@ -8584,7 +7891,7 @@ async fn lite07_a_joined_start_names_the_groups_its_max_expired() {
 		let (mut run, mut writer, session, log) = placed_run(&track, &[range]);
 		let waiter = kio::Waiter::noop();
 		loop {
-			while run.poll_step(&mut writer, &waiter).is_ready() {}
+			rest(&mut run, &mut writer);
 			// The store lacks whatever the cache does.
 			let Some(Poll::Ready(Ok(Some(fill)))) =
 				requests.as_ref().map(|requests| requests.poll_requested_fill(&waiter))
@@ -8643,7 +7950,7 @@ fn joined_at_zero(max: Option<Duration>) -> lite::Range {
 /// names, or `None` for a SUBSCRIBE_DROP.
 async fn told(track: &track::Producer, ranges: &[lite::Range]) -> Vec<(Range<u64>, Option<Duration>)> {
 	let (mut run, mut writer, _, log) = placed_run(track, ranges);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	(responses(&mut writer, &log).await.into_iter())
 		.filter_map(|msg| match msg {
 			lite::SubscribeResponse::Old(old) => Some((old.groups, Some(old.max_age))),
@@ -8714,7 +8021,7 @@ async fn lite07_a_cached_verdict_within_the_max_age_leaves_a_wider_reader_asking
 	let requests = track.requests();
 	let (mut run, mut writer, _, log) = placed_run(&track, &[joined_at_zero(Some(secs(3)))]);
 	let waiter = kio::Waiter::noop();
-	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		holes(&mut writer, &log)
 			.await
@@ -8816,9 +8123,7 @@ async fn lite07_a_joined_range_below_delivery_names_its_skips() {
 
 /// Write a frame to open group `key` of a millisecond track.
 fn write_frame(group: &mut group::Producer, millis: u64, payload: &'static [u8]) {
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), payload))
-		.unwrap();
+	group.put_at(millis, payload);
 }
 
 /// A live join placed past a group does not cover it, so another range's Position end still cuts
@@ -8853,7 +8158,7 @@ async fn lite07_a_join_placed_past_a_group_leaves_its_stop() {
 			},
 		];
 		let (mut run, mut writer, session, _log) = placed_run(&track, &ranges);
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		rest(&mut run, &mut writer);
 		assert_eq!(group_headers(&session, Version::Lite07), [1, 2, 3], "{start:?}");
 		let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
 		assert_eq!(decode_records(&bytes), (vec![b"aaaa".to_vec()], None), "{start:?}");
@@ -8885,7 +8190,7 @@ async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
 			..lite::Range::OPEN
 		};
 		let (mut run, mut writer, session, _log) = placed_run(&track, &[first]);
-		let mut drive = |run: &mut TrackRun| while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {};
+		let mut drive = |run: &mut TrackRun| rest(run, &mut writer);
 		drive(&mut run);
 		assert_eq!(group_headers(&session, Version::Lite07), [2], "{case}: in flight");
 
@@ -8955,16 +8260,16 @@ async fn lite07_a_stop_waits_for_a_join_to_be_placed() {
 		},
 	];
 	let (mut run, mut writer, session, _log) = placed_run(&track, &ranges);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.machines(), 1, "group 2 is in flight");
 
 	write_group(&mut track, 3, 3);
 	track.report_latest(Some(track::Latest { through: None }));
 	track.answer_edge();
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.machines(), 0, "cut and FINed");
 	write_frame(&mut group, 2, b"bbbb");
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
 	assert_eq!(decode_records(&bytes), (vec![b"aaaa".to_vec()], None));
 	assert!(session.resets().is_empty());
@@ -8986,7 +8291,7 @@ async fn lite07_a_waiting_time_start_keeps_its_stop() {
 		..lite::Range::OPEN
 	};
 	let (mut run, mut writer, session, _log) = placed_run(&track, &[range]);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.track.resolved_range(0), None, "still waits on its upstream");
 	assert_eq!(run.machines(), 0, "cut and FINed");
 	let (_, bytes) = group_stream(&session, Version::Lite07, 9).unwrap();
@@ -9023,7 +8328,7 @@ async fn lite07_position_end_at_exact_finish_emits_group_end() {
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
 	let (frames, group_end) = decode_records(&bytes);
 	assert_eq!(frames, vec![b"aaaa".to_vec(), b"bbbb".to_vec()]);
@@ -9045,7 +8350,7 @@ async fn lite07_position_end_at_exact_finish_emits_group_end() {
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	let (_, bytes) = group_stream(&streams, Version::Lite07, 0).expect("group 0 is served");
 	let (frames, group_end) = decode_records(&bytes);
 	assert_eq!(frames, vec![b"aaaa".to_vec()]);
@@ -9337,10 +8642,7 @@ async fn drops_alone_answer_an_updated_range() {
 		..lite::Range::OPEN
 	};
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live]);
-	let time = lite::Range {
-		start: Some(lite::Anchor::Time(0)),
-		..lite::Range::OPEN
-	};
+	let time = since(0);
 	run.update(lite07_add(&run, &[], 1, &[time]));
 	track.drop_groups(0..2);
 	settle_run(&mut run, &mut writer).await;
@@ -9350,10 +8652,7 @@ async fn drops_alone_answer_an_updated_range() {
 #[kio::test]
 async fn drops_alone_do_not_name_a_group_below_the_requested_time() {
 	let track = track_producer("test");
-	let time = lite::Range {
-		start: Some(lite::Anchor::Time(2500)),
-		..lite::Range::OPEN
-	};
+	let time = since(2500);
 	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[time]);
 	track.drop_groups(2000..3000);
 	settle_run(&mut run, &mut writer).await;
@@ -9401,14 +8700,7 @@ async fn a_time_start_past_the_newest_group_starts_there() {
 		let subscriber = track.subscribe(track::Subscription::default().with_start(first));
 		let (run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		// Lite-07 resolves the start on its own, so the cursor's floor stays at 0.
-		let bounds = Bounds::new(
-			&[lite::Range {
-				start: Some(lite::Anchor::Time(first)),
-				end: None,
-				..lite::Range::OPEN
-			}],
-			None,
-		);
+		let bounds = Bounds::new(&[since(first)], None);
 		let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
 		if pipelined {
 			run.replace(lite::SubscribeUpdate {
@@ -9416,11 +8708,7 @@ async fn a_time_start_past_the_newest_group_starts_there() {
 				order: crate::track::Order::Ascending,
 				priority: 0,
 				max_delay: None,
-				ranges: vec![lite::Range {
-					start: Some(lite::Anchor::Time(10)),
-					end: None,
-					..lite::Range::OPEN
-				}],
+				ranges: vec![since(10)],
 			});
 		}
 		assert!(
@@ -9476,19 +8764,13 @@ async fn the_end_drops_below_a_lowered_start() {
 	write_group(&mut track, 5, 5);
 	track.finish_at(track::Position::group(7)).unwrap();
 	// Serve group 5, which resolves SUBSCRIBE_START.
-	while run.answer.resolved().is_none() {
-		let step = run.poll_step(&mut writer, &kio::Waiter::noop());
-		assert!(step.is_ready(), "the start never resolved");
-	}
+	resolve_start(&mut run, &mut writer);
 	assert_eq!(run.answer.resolved(), Some(5));
 
-	run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(60)),
-		ranges: vec![lite::Range::span(Some(0), 0, None, None)],
-	});
+	run.replace(restated(
+		Some(Duration::from_secs(60)),
+		lite::Range::span(Some(0), 0, None, None),
+	));
 	{
 		let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		assert!(futures_util::poll!(run.as_mut()).is_pending());
@@ -9513,19 +8795,10 @@ async fn a_lowered_start_serves_a_late_group_whole() {
 	let subscriber = track.subscribe(subscription);
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 5, 5);
-	while run.answer.resolved().is_none() {
-		let step = run.poll_step(&mut writer, &kio::Waiter::noop());
-		assert!(step.is_ready(), "the start never resolved");
-	}
+	resolve_start(&mut run, &mut writer);
 
 	kio::clock::sim::advance(Duration::from_secs(2)).await;
-	run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: None,
-		ranges: vec![lite::Range::span(Some(0), 0, None, None)],
-	});
+	run.replace(restated(None, lite::Range::span(Some(0), 0, None, None)));
 	{
 		let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		// Group 5 arrived a full max age before group 4, which a live join would judge
@@ -9553,17 +8826,13 @@ async fn the_end_drops_below_a_start_raised_then_lowered() {
 	let subscriber = track.subscribe(subscription);
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 	write_group(&mut track, 0, 0);
-	while run.answer.resolved().is_none() {
-		let step = run.poll_step(&mut writer, &kio::Waiter::noop());
-		assert!(step.is_ready(), "the start never resolved");
-	}
+	resolve_start(&mut run, &mut writer);
 
-	let update = |start_group| lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(1)),
-		ranges: vec![lite::Range::span(Some(start_group), 0, None, None)],
+	let update = |start_group| {
+		restated(
+			Some(Duration::from_secs(1)),
+			lite::Range::span(Some(start_group), 0, None, None),
+		)
 	};
 	run.replace(update(5));
 	{
@@ -9584,37 +8853,41 @@ async fn the_end_drops_below_a_start_raised_then_lowered() {
 }
 
 /// Pre-06 an absent Group Start is the latest group, so an update that drops a named
-/// floor re-pins the cursor there: a group created below it afterwards is not served.
+/// floor re-pins the cursor there: a group created below it afterwards is not served. On an
+/// empty track the re-pin has no latest group to name, so the first group the track produces is
+/// served, even below the dropped floor.
 #[kio::test]
 async fn a_pre06_update_dropping_the_floor_repins_to_the_latest_group() {
-	let mut track = track_producer("test");
-	let subscriber = track.subscribe(
-		track::Subscription::default()
-			.with_start(0)
-			.with_max(Duration::from_secs(60)),
-	);
-	let (mut run, mut writer, _log) = lite_run(Version::Lite05, SinkSession::new(Log::default()), subscriber);
-	let mut settle = |run: &mut TrackRun| {
-		let res = kio::wait(|waiter| run.poll(&mut writer, waiter)).now_or_never();
-		assert!(res.is_none(), "the run ended");
-		run.ctx.outcomes.opened.load(Ordering::Relaxed)
-	};
-
-	write_group(&mut track, 7, 7);
-	assert_eq!(settle(&mut run), 1);
-
-	run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(60)),
-		ranges: vec![lite::Range::span(None, 0, None, None)],
-	});
-	write_group(&mut track, 5, 5);
-	assert_eq!(settle(&mut run), 1, "served a group below the latest");
-
-	write_group(&mut track, 8, 8);
-	assert_eq!(settle(&mut run), 2);
+	for empty in [false, true] {
+		let mut track = track_producer("test");
+		let subscriber = track.subscribe(
+			track::Subscription::default()
+				.with_start(if empty { 6 } else { 0 })
+				.with_max(Duration::from_secs(60)),
+		);
+		let (mut run, mut writer, _log) = lite_run(Version::Lite05, SinkSession::new(Log::default()), subscriber);
+		let mut settle = |run: &mut TrackRun| {
+			let res = kio::wait(|waiter| run.poll(&mut writer, waiter)).now_or_never();
+			assert!(res.is_none(), "the run ended");
+			opened(run)
+		};
+		if !empty {
+			write_group(&mut track, 7, 7);
+			assert_eq!(settle(&mut run), 1);
+		}
+		run.replace(restated(
+			Some(Duration::from_secs(60)),
+			lite::Range::span(None, 0, None, None),
+		));
+		write_group(&mut track, 5, 5);
+		assert_eq!(
+			settle(&mut run),
+			1,
+			"empty {empty}: group 5 is served only on an empty track"
+		);
+		write_group(&mut track, 8, 8);
+		assert_eq!(settle(&mut run), 2);
+	}
 }
 
 /// Lite-05/06 make SUBSCRIBE_START the first message, and a SUBSCRIBE_END ahead of it
@@ -9673,35 +8946,6 @@ async fn a_pre07_end_declared_before_the_first_group_follows_the_start() {
 			"{version:?}: {sent:?}"
 		);
 	}
-}
-
-/// On an empty track the re-pin has no latest group to name, so the first group the
-/// track produces is served, even below the dropped floor.
-#[kio::test]
-async fn a_pre06_update_dropping_the_floor_on_an_empty_track_serves_the_next_group() {
-	let mut track = track_producer("test");
-	let subscriber = track.subscribe(
-		track::Subscription::default()
-			.with_start(5)
-			.with_max(Duration::from_secs(60)),
-	);
-	let (mut run, mut writer, _log) = lite_run(Version::Lite05, SinkSession::new(Log::default()), subscriber);
-	run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(60)),
-		ranges: vec![lite::Range::span(None, 0, None, None)],
-	});
-
-	write_group(&mut track, 0, 0);
-	let res = kio::wait(|waiter| run.poll(&mut writer, waiter)).now_or_never();
-	assert!(res.is_none(), "the run ended");
-	assert_eq!(
-		run.ctx.outcomes.opened.load(Ordering::Relaxed),
-		1,
-		"group 0 was not served"
-	);
 }
 
 /// A never-arrived gap remains owed after the publisher's grace: only the subscriber
@@ -9822,13 +9066,10 @@ async fn a_widening_update_serves_a_cached_group_below_the_old_floor() {
 	relay.settle();
 	assert_eq!(relay.opened(), 2, "groups 1 and 2 are at or above the floor");
 
-	relay.run.replace(lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::from_secs(30)),
-		ranges: vec![lite::Range::span(None, 0, None, None)],
-	});
+	relay.run.replace(restated(
+		Some(Duration::from_secs(30)),
+		lite::Range::span(None, 0, None, None),
+	));
 	relay.settle();
 	assert_eq!(relay.opened(), 3, "group 0 is cached and now in range");
 }
@@ -9844,13 +9085,7 @@ async fn held_first_group_keeps_an_updated_floor() {
 	relay.settle();
 
 	// The subscriber moves its start past the held group before the source resolves.
-	let update = lite::SubscribeUpdate {
-		wanted_group: None,
-		order: crate::track::Order::Descending,
-		priority: 0,
-		max_delay: Some(Duration::ZERO),
-		ranges: vec![lite::Range::span(Some(7), 0, None, None)],
-	};
+	let update = restated(Some(Duration::ZERO), lite::Range::span(Some(7), 0, None, None));
 	relay.run.replace(update);
 	relay.settle();
 
@@ -9885,50 +9120,29 @@ async fn held_first_group_resolves_to_the_floor_under_the_source() {
 }
 
 /// A group skipped for a missing head before the start resolves is never served, so
-/// SUBSCRIBE_START must not name it, even where the source's feed starts.
+/// SUBSCRIBE_START must not name it, even where the source's feed starts, nor an adjacent range
+/// skipped with another error.
 #[kio::test]
 async fn held_first_group_starts_past_a_skipped_head() {
-	let mut track = track_producer("test");
-	let mut relay = RelayRun::new(&mut track, 5);
+	for start in [5, 4] {
+		let mut track = track_producer("test");
+		let mut relay = RelayRun::new(&mut track, start);
+		if start < 5 {
+			track.give_up(start..5, crate::track::Hole::superseded());
+		}
+		// Group 5's first frame is gone.
+		let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
+		headless.start_at(1).unwrap();
+		headless.put_at(5, "x");
+		headless.finish().unwrap();
+		write_group(&mut track, 6, 6);
+		relay.settle();
 
-	// Group 5's first frame is gone.
-	let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
-	headless.start_at(1).unwrap();
-	headless
-		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
-		.unwrap();
-	headless.finish().unwrap();
-	write_group(&mut track, 6, 6);
-	relay.settle();
-
-	track.start_at(5).unwrap();
-	relay.settle();
-	assert_eq!(relay.opened(), 1, "the held group is served");
-	assert!(relay.started_at(6), "named the skipped group");
-}
-
-/// Adjacent ranges skipped with different errors before the start resolves are all
-/// passed over, so SUBSCRIBE_START names neither.
-#[kio::test]
-async fn held_first_group_starts_past_adjacent_skips() {
-	let mut track = track_producer("test");
-	let mut relay = RelayRun::new(&mut track, 4);
-
-	track.give_up(4..5, crate::track::Hole::superseded());
-	// Group 5's first frame is gone.
-	let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
-	headless.start_at(1).unwrap();
-	headless
-		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
-		.unwrap();
-	headless.finish().unwrap();
-	write_group(&mut track, 6, 6);
-	relay.settle();
-
-	track.start_at(4).unwrap();
-	relay.settle();
-	assert_eq!(relay.opened(), 1, "the held group is served");
-	assert!(relay.started_at(6), "named a skipped group");
+		track.start_at(start).unwrap();
+		relay.settle();
+		assert_eq!(relay.opened(), 1, "the held group is served");
+		assert!(relay.started_at(6), "started at {start}: named a skipped group");
+	}
 }
 
 /// A track that ends without a group still finishes the subscription, with no stream
@@ -9995,19 +9209,15 @@ async fn lite07_overlap_publishes_only_policies_that_can_win() {
 	let ranges = vec![history_at(2, Order::Descending); 1024];
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	run.update(lite::SubscribeUpdate {
-		wanted_group: None,
-		priority: 7,
-		max_delay: None,
-		order: Order::Descending,
-		ranges: lite::Applied::Edit {
-			retired: vec![],
-			added: vec![],
-			retuned: vec![(0, history_at(7, Order::Descending))],
-		},
-	});
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
+	run.update(edit(
+		7,
+		Order::Descending,
+		vec![],
+		vec![],
+		vec![(0, history_at(7, Order::Descending))],
+	));
+	rest(&mut run, &mut writer);
 	let group = run.children.iter().next().unwrap();
 	assert_eq!(group.policy.priority, 7);
 	assert_eq!(group.covers.len(), 1);
@@ -10026,7 +9236,7 @@ async fn lite07_placed_join_leaves_older_history() {
 	];
 	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
 	write_group(&mut track, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 	track.report_oldest(Some(crate::track::Oldest {
 		group: 5,
@@ -10038,7 +9248,7 @@ async fn lite07_placed_join_leaves_older_history() {
 		2,
 		&[history_at(1, Order::Descending)],
 	));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 2);
 }
 
@@ -10058,7 +9268,7 @@ async fn lite07_relay_batches_coverage() {
 	for key in 0..3 {
 		write_group(&mut routed.copy, key, key);
 	}
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.children.len(), 3);
 	track::Subscriber::take_coverage_syncs();
 	run.update(lite07_add(
@@ -10181,14 +9391,14 @@ async fn lite07_a_relay_placed_join_reranks_in_flight_history_without_an_edit() 
 		.await
 		.unwrap();
 	write_group(&mut routed.copy, 0, 0);
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 
 	routed.copy.report_oldest(Some(crate::track::Oldest {
 		group: 5,
 		through: None,
 	}));
-	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	rest(&mut run, &mut writer);
 	assert_eq!(
 		run.children.iter().next().unwrap().policy.priority,
 		2,
@@ -10218,9 +9428,7 @@ async fn lite07_a_placed_join_reranks_a_group_waiting_for_credit() {
 	let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
 	// Left open, so its stream keeps serving.
 	let mut newer = track.create_empty(group::Info { start: 1 }).unwrap();
-	newer
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
-		.unwrap();
+	newer.put_at(1, "x");
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 
@@ -10274,12 +9482,8 @@ async fn lite07_frame_resume_interop() {
 	);
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 	let payload = crate::frame::pattern(0, crate::frame::SEGMENT + 17);
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), payload.clone()))
-		.unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"tail".as_slice()))
-		.unwrap();
+	group.put_at(0, payload.clone());
+	group.put_at(1, "tail");
 	group.finish_at(2).unwrap();
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	subscription
@@ -10353,9 +9557,7 @@ async fn lite07_lost_history_ends_a_subscription_once_its_groups_drain() {
 	let (mut run, mut writer, _) = lite07_run(session, subscriber);
 	asked(&mut run, &[range]);
 	settle_run(&mut run, &mut writer).await;
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the history is asked for");
-	};
+	let fill = requests.expect_fill("the history is asked for");
 	track.finish_at(track::Position::group(3)).unwrap();
 	fill.refuse_groups(0..2, Error::Stream(crate::StreamError::Internal));
 

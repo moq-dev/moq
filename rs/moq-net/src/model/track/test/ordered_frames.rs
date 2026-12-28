@@ -156,11 +156,7 @@ fn a_range_reads_only_its_groups() {
 	let producer = track_producer("test", None);
 	let _groups: Vec<_> = (3..8).map(|key| framed(&producer, key, 8).finish().unwrap()).collect();
 	let _wide = producer.subscribe(replay());
-	let range = Range {
-		start: crate::track::Start::Time(4),
-		end: Some(5),
-		..Default::default()
-	};
+	let range = Range::from(crate::track::Start::Time(4)).with_end(5);
 	let bounded = || producer.subscribe(replay().with_ranges([range]));
 
 	let want = vec![(4, (0..8).collect()), (5, (0..8).collect())];
@@ -214,11 +210,7 @@ fn an_ordered_read_of_a_received_copy_waits_below_a_later_group() {
 fn a_range_widened_by_a_group_reports_an_earlier_drop() {
 	let producer = track_producer("test", Info::default());
 	// The range at 0 keeps the floor where it is, so only the window moves.
-	let at = |time| Range {
-		start: crate::track::Start::Time(time),
-		end: Some(time),
-		..Default::default()
-	};
+	let at = |time| Range::from(crate::track::Start::Time(time)).with_end(time);
 	let mut reader = producer.subscribe(replay().with_ranges([at(0), at(8)]));
 	let waiter = kio::Waiter::noop();
 	assert!(reader.poll_drop(&waiter).is_pending());
@@ -240,9 +232,7 @@ fn a_group_missing_its_head_lags() {
 	let mut headless = producer.create_empty(group::Info { start: 4 }).unwrap();
 	headless.start_at(2).unwrap();
 	for _ in 0..3 {
-		headless
-			.write_frame(Frame::new(crate::Timestamp::unscaled(headless.start), &b"x"[..]))
-			.unwrap();
+		headless.put_unscaled("x");
 	}
 	headless.finish().unwrap();
 
@@ -263,9 +253,7 @@ fn a_group_missing_its_head_fetches_it() {
 	let requests = producer.requests();
 	let mut headless = producer.create_empty(group::Info { start: 4 }).unwrap();
 	headless.start_at(2).unwrap();
-	headless
-		.write_frame(Frame::new(crate::Timestamp::unscaled(headless.start), &b"tail"[..]))
-		.unwrap();
+	headless.put_unscaled("tail");
 	headless.finish().unwrap();
 
 	let noop = kio::Waiter::noop();

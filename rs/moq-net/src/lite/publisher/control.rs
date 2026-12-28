@@ -36,6 +36,32 @@ pub(in super::super) struct PublisherConfig {
 	pub ranges: crate::session::Slots,
 }
 
+#[cfg(test)]
+impl PublisherConfig {
+	/// A server's session on the simulated clock with an origin of its own and no limits, for
+	/// tests to override.
+	pub(super) fn test(session: impl crate::transport::poll::Boxable, version: Version) -> Self {
+		use crate::model::ProduceTest;
+		Self {
+			link: None,
+			runtime: crate::clock::sim(),
+			session: Transport::new(session),
+			origin: crate::Hop::random().produce().consume(),
+			version,
+			probe: lite::ProbeLevel::None,
+			peer_setup: super::super::PeerSetup::new(false, crate::transport::Address::Setup),
+			goaway: crate::goaway::Handle::new(true).1,
+			peer_node: crate::NodeId::TEST_PEER,
+			auth: crate::auth::Link::new(false),
+			peer_grant: Default::default(),
+			estimate: kio::Producer::default().passive(),
+			client: false,
+			subscriptions: Default::default(),
+			ranges: Default::default(),
+		}
+	}
+}
+
 /// Context shared by every control-stream child.
 pub(super) struct Shared {
 	link: Option<Arc<super::super::link::Rights>>,

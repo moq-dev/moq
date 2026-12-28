@@ -587,6 +587,22 @@ impl Producer {
 		self.writer().create_unopened(group)
 	}
 
+	/// Create group `key` and finish it with no frame.
+	#[cfg(test)]
+	#[track_caller]
+	pub(crate) fn put_empty(&self, key: u64) {
+		self.create_empty(group::Info { start: key }).unwrap().finish().unwrap();
+	}
+
+	/// Create group `key` and finish it with one frame, presented at its key in milliseconds.
+	#[cfg(all(test, feature = "async"))]
+	#[track_caller]
+	pub(crate) fn put_group(&self, key: u64, payload: impl crate::IntoBytes) {
+		let mut group = self.create_empty(group::Info { start: key }).unwrap();
+		group.put(payload);
+		group.finish().unwrap();
+	}
+
 	/// Create group `key` as a fill brings it: fetched, so it sets no live edge.
 	#[cfg(test)]
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
@@ -2028,6 +2044,26 @@ impl Requests {
 			assert_eq!(fill.end() - fill.start().group, 1, "a one-group fill");
 			Ok(fill.group(fill.start().group))
 		})
+	}
+
+	/// The next fill, already asked, where `why` says what asked it.
+	#[cfg(test)]
+	#[track_caller]
+	pub(crate) fn expect_fill(&self, why: impl std::fmt::Display) -> FillGroups {
+		match self.poll_requested_fill(&kio::Waiter::noop()) {
+			Poll::Ready(fill) => fill.expect("the track is live").expect("the track has not ended"),
+			Poll::Pending => panic!("no fill is asked: {why}"),
+		}
+	}
+
+	/// As [`Self::expect_fill`], for a fill of a single group.
+	#[cfg(all(test, feature = "async"))]
+	#[track_caller]
+	pub(crate) fn expect_fill_group(&self, why: impl std::fmt::Display) -> GroupFill {
+		match self.poll_requested_fill_group(&kio::Waiter::noop()) {
+			Poll::Ready(fill) => fill.expect("the track is live"),
+			Poll::Pending => panic!("no fill is asked: {why}"),
+		}
 	}
 
 	/// Watch subscriber demand without keeping the track alive.

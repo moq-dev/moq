@@ -81,14 +81,7 @@ fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() 
 		.edit(Edit {
 			placed: Default::default(),
 			retire: Vec::new(),
-			add: vec![(
-				1,
-				Range {
-					start: Start::Time(5),
-					end: Some(5),
-					..Default::default()
-				},
-			)],
+			add: vec![(1, Range::from(Start::Time(5)).with_end(5))],
 			feed: false,
 		})
 		.unwrap();
@@ -97,10 +90,7 @@ fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() 
 		Vec::<u64>::new(),
 		"nothing until it is found"
 	);
-	let waiter = kio::Waiter::noop();
-	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the time start asks for its group");
-	};
+	let start = dynamic.expect_fill("the time start asks for its group");
 	assert_eq!(start.start().group, 5);
 	write_filled(start.accept(5, None), 5);
 	drop(start);
@@ -261,16 +251,8 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 		for key in 0..=10 {
 			write_group(&producer, key);
 		}
-		let join = Range {
-			start: Start::LATEST,
-			end: Some(12),
-			..Default::default()
-		};
-		let ahead = Range {
-			start: Start::Time(15),
-			end: Some(17),
-			..Default::default()
-		};
+		let join = Range::from(Start::LATEST).with_end(12);
+		let ahead = Range::from(Start::Time(15)).with_end(17);
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
 				.with_ranges([join, ahead])
@@ -374,13 +356,9 @@ async fn a_live_range_ignores_a_fetched_group_past_the_newest_group() {
 	let consumer = producer.consume();
 	let mut early = producer.subscribe(live_join());
 	let _fetching = consumer.fetch_group(5, None);
-	let req = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	let req = dynamic.expect_fill_group("a fill is asked");
 	req.accept(None).unwrap().expect("a fresh group").finish().unwrap();
-	producer
-		.create_empty(group::Info { start: 0 })
-		.unwrap()
-		.finish()
-		.unwrap();
+	producer.put_empty(0);
 	let mut late = producer.subscribe(live_join());
 	assert_eq!(drain(&mut early), vec![0]);
 	assert_eq!(drain(&mut late), vec![0]);
@@ -395,9 +373,7 @@ fn a_live_join_on_an_empty_track_survives_its_first_group_leaving() {
 	let mut behind = producer.subscribe(live_join());
 	let write = |key| {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 		group.finish().unwrap();
 	};
 	write(10);
@@ -472,8 +448,7 @@ fn a_reported_largest_expires_a_held_group() {
 	let producer = cold_copy();
 	let mut subscriber = producer.subscribe(as_session(within(Duration::from_millis(1500), None)));
 	let mut open = producer.create_empty(group::Info { start: 0 }).unwrap();
-	open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
-		.unwrap();
+	open.put_at(0, "x");
 	let Poll::Ready(Ok(Some(mut held))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
 		panic!("nothing says the group is old yet");
 	};
@@ -493,8 +468,7 @@ fn an_end_expires_a_held_group_behind_a_reported_largest() {
 	let mut subscriber = producer.subscribe(as_session(within(Duration::from_millis(1500), None)));
 	producer.report_largest(Position::group(4000), false);
 	let mut open = producer.create_empty(group::Info { start: 0 }).unwrap();
-	open.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
-		.unwrap();
+	open.put_at(0, "x");
 	let Poll::Ready(Ok(Some(mut held))) = subscriber.poll_recv_group(&kio::Waiter::noop()) else {
 		panic!("nothing says the group is old yet");
 	};
@@ -517,9 +491,7 @@ fn a_reported_largest_judges_only_by_time_within_the_window() {
 	};
 	let report = |producer: &Producer| {
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(0, "x");
 		group.finish_at(1000).unwrap();
 		producer.report_largest(Position::group(4000), false);
 	};
@@ -715,9 +687,7 @@ fn a_resumed_partial_group_is_neither_checked_nor_a_bound() {
 	start_at_millis(&producer, 0, 1000).unwrap().finish().unwrap();
 	let mut partial = producer.create_empty(group::Info { start: 1 }).unwrap();
 	partial.start_at(3).unwrap();
-	partial
-		.write_frame(Frame::new(Timestamp::from_millis(2100).unwrap(), &b"x"[..]))
-		.unwrap();
+	partial.put_at(2100, "x");
 	start_at_millis(&producer, 2, 2000).unwrap().finish().unwrap();
 }
 
@@ -727,9 +697,7 @@ fn an_untimed_track_takes_groups_in_any_order() {
 	let producer = untimed_producer();
 	for key in [5, 3, 4] {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-		group
-			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
-			.unwrap();
+		group.put_unscaled("x");
 	}
 }
 
@@ -799,15 +767,11 @@ fn a_moving_cap_owes_what_it_newly_admits() {
 	for round in 0..150 {
 		let producer = track_producer("test", Info::timed());
 		// One open range, and fixed ranges around and above where the feed starts.
-		let ranges = std::iter::once(Range {
-			start: crate::track::Start::Time(next(KEYS)),
-			end: None,
-			..Default::default()
-		})
-		.chain((0..1 + next(6)).map(|_| {
-			let start = next(KEYS);
-			Range::groups(start..start + 1 + next(3))
-		}));
+		let ranges =
+			std::iter::once(Range::from(crate::track::Start::Time(next(KEYS)))).chain((0..1 + next(6)).map(|_| {
+				let start = next(KEYS);
+				Range::groups(start..start + 1 + next(3))
+			}));
 		let mut subscriber = producer.subscribe(Subscription::default().with_ranges(ranges));
 		let mut groups = Vec::new();
 		for step in 0..30 {
@@ -883,11 +847,7 @@ fn a_narrow_reader_holds_nothing_for_excluded_groups() {
 	let _wide = producer.subscribe(replay());
 	let mut narrow = producer.subscribe(replay().with_range(0..2));
 	for key in 0..1000 {
-		producer
-			.create_empty(group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
+		producer.put_empty(key);
 	}
 	assert_eq!(drain(&mut narrow), vec![1, 0]);
 	let Inner::Plain(cursor) = &narrow.inner else {
@@ -1079,11 +1039,7 @@ fn a_stale_run_settles_once_the_joins_are_placed() {
 	let budget = Duration::from_millis(500);
 	// Neither join is placed before a group arrives: the first then reaches back to group 0
 	// through 5, and the open one lands on the group that arrived.
-	let first = Range {
-		start: Start::live(Some(budget)),
-		end: Some(5),
-		..Default::default()
-	};
+	let first = Range::from(Start::live(Some(budget))).with_end(5);
 	let open = Range::from(Start::live(Some(budget)));
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([first, open]));
 	producer.give_up(5..6, Hole::stale(budget));
@@ -1101,19 +1057,13 @@ fn a_reported_stale_run_is_not_filled_later() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
 	let budget = Duration::from_millis(500);
-	let first = Range {
-		start: Start::live(Some(budget)),
-		end: Some(5),
-		..Default::default()
-	};
+	let first = Range::from(Start::live(Some(budget))).with_end(5);
 	let open = Range::from(Start::live(Some(budget)));
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([first, open]));
 	producer.give_up(5..6, Hole::stale(budget));
 	let noop = kio::Waiter::noop();
 	assert!(reader.poll_drop(&noop).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("the unsettled run is asked of a fill");
-	};
+	let fill = dynamic.expect_fill("the unsettled run is asked of a fill");
 	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
 	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
 	write_filled(fill.accept(5, None), 5);
@@ -1134,9 +1084,7 @@ fn a_stale_run_a_lifted_cap_settles_is_not_filled_later() {
 	let mut reader = producer.subscribe(within(budget, None)).with_range(..6);
 	let noop = kio::Waiter::noop();
 	assert!(reader.poll_drop(&noop).is_pending(), "nothing above 5 is seen");
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
-		panic!("the unsettled run is asked of a fill");
-	};
+	let fill = dynamic.expect_fill("the unsettled run is asked of a fill");
 	reader.set_range(..);
 	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
 	// In order, so no skip lands that has the reader look at its drops again.
@@ -1181,9 +1129,7 @@ fn a_parked_drop_scan_still_probes_and_hears_a_fill() {
 	assert!(reader.poll_queued_drop(&waiter).is_pending());
 	assert!(requests.poll_requested_fill(&waiter).is_pending());
 	assert!(reader.poll_drop(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
-		panic!("the probe asks for group 0");
-	};
+	let fill = requests.expect_fill("the probe asks for group 0");
 	assert!(reader.poll_drop(&waiter).is_pending());
 	flag.take();
 	fill.refuse_groups(0..1, Error::Stream(StreamError::NotFound));
@@ -1224,8 +1170,7 @@ fn recovery_waits_for_a_successors_first_frame() {
 	assert_eq!(drain_groups(&mut reader), [2000]);
 	write_group(&producer, 1000);
 	assert!(drain_groups(&mut reader).is_empty());
-	next.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), &b"x"[..]))
-		.unwrap();
+	next.put_at(2000, "x");
 	next.finish().unwrap();
 	assert!(drain_groups(&mut reader).is_empty());
 	reader.update(within(Duration::from_secs(10), None)).unwrap();
@@ -1274,9 +1219,7 @@ fn a_widened_budget_asks_a_fill_for_a_stale_run() {
 
 	subscriber.update(narrow.with_max(Duration::from_secs(60))).unwrap();
 	assert!(subscriber.poll_next_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the wider budget asks for the stale run");
-	};
+	let fill = dynamic.expect_fill("the wider budget asks for the stale run");
 	assert_eq!((fill.start().group, fill.end()), (0, 3));
 }
 
@@ -1307,9 +1250,7 @@ fn a_fills_old_answer_under_the_max_age_is_held_until_forgotten() {
 	// A reader of the run alone, which the verdict does not settle, waits on the same fill.
 	let mut bounded = producer.subscribe(terms().with_ranges([Range::groups(0..3)]));
 	assert!(drain_groups(&mut bounded).is_empty());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("a fill is asked below the start");
-	};
+	let fill = dynamic.expect_fill("a fill is asked below the start");
 	fill.reject_groups(0..3, Error::Stream(StreamError::Old));
 	drop(fill);
 	assert_eq!(drained_drops(&mut subscriber), [(0, 3)]);
@@ -1501,18 +1442,14 @@ fn a_taken_fill_answers_an_unsettled_stale_run_after_its_handler_closes() {
 	let waiter = kio::Waiter::noop();
 	let mut first = reader();
 	assert!(first.poll_recv_group(&waiter).is_pending());
-	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
-		panic!("the unsettled stale run is asked for");
-	};
+	let fill = dynamic.expect_fill("the unsettled stale run is asked for");
 	assert_eq!((fill.start().group, fill.end()), (0, 2));
 	drop(dynamic);
 	let mut joined = reader();
 	assert!(joined.poll_recv_group(&waiter).is_pending(), "it joins the taken fill");
 	for key in 0..2 {
 		let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
-			.unwrap();
+		group.put_at(key, "x");
 		group.finish().unwrap();
 	}
 	drop(fill);

@@ -174,7 +174,7 @@ fn inflating_settles_the_pool_debt() {
 	let groups = 16;
 	for _ in 0..groups {
 		let mut group = producer.append_next().unwrap();
-		group.write_frame(Frame::new(group.key_time(), frame.clone())).unwrap();
+		group.put(frame.clone());
 		group.finish().unwrap();
 	}
 	assert!(pool.used() < capacity, "the slices fit: {}", pool.used());
@@ -317,12 +317,12 @@ fn a_shed_live_edge_that_grows_is_shed_again() {
 	let frame = || bytes::Bytes::from(vec![0u8; FRAME]);
 
 	let mut open = a.append_next().unwrap();
-	open.write_frame(Frame::new(open.key_time(), frame())).unwrap();
+	open.put(frame());
 	// Past the budget: a's edge moved longest ago, so it is shed.
 	finished_group(&mut b, 2 * FRAME);
 	assert!(broadcast.edges.used() <= 25_000);
 	// a's edge grows; b's is now the oldest queued, and goes.
-	open.write_frame(Frame::new(open.key_time(), frame())).unwrap();
+	open.put(frame());
 	assert!(broadcast.edges.used() <= 25_000);
 	// A third track's write finds a's edge queued again, and sheds it.
 	finished_group(&mut c, 2 * FRAME);
@@ -398,8 +398,7 @@ fn edges_moved_during_a_reclaim_wait_for_the_next() {
 	// The writer's two frames pass the budget.
 	let mut open = writer.append_next().unwrap();
 	for _ in 0..2 {
-		open.write_frame(Frame::new(open.key_time(), bytes::Bytes::from(vec![0u8; FRAME])))
-			.unwrap();
+		open.put(bytes::Bytes::from(vec![0u8; FRAME]));
 	}
 	assert_eq!(opened.lock().unwrap().len(), 2, "no pass started");
 	assert!(broadcast.edges.used() <= 25_000, "{:?}", broadcast.edges);
@@ -430,9 +429,7 @@ fn taken_frames_pay_before_owed_ones() {
 	let write = |producer: &mut Producer| {
 		let mut group = producer.append_next().unwrap();
 		let reader = producer.consume().peek_group(group.start).expect("cached");
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; FRAME])))
-			.unwrap();
+		group.put(bytes::Bytes::from(vec![0u8; FRAME]));
 		(group, reader)
 	};
 
@@ -526,42 +523,54 @@ fn a_refilled_copy_sheds_its_taken_catalog_first() {
 	assert_eq!(catalog_then_media(true, true), (false, 2));
 }
 
-/// Shedding a received compressed edge whose plain copy a reader started inflates nothing
-/// just to drop it: the plain copy goes with the slices, decoder included, a plain read of
-/// them is evicted, and the edge bills only its fixed bookkeeping after.
-#[kio::test]
+/// Shedding a received compressed edge leaves only its fixed bookkeeping billed to the session,
+/// and inflates nothing just to drop it. A plain copy lagging the slices goes with them, decoder
+/// included, so a plain read of them is evicted; one that had caught up keeps its decoder, whose
+/// fixed cost never bills the session, for the frames still to come.
+#[test]
 #[cfg(feature = "async")]
-async fn a_shed_compressed_edge_inflates_nothing() {
-	let info = Info::timed().with_compression(Compression::Deflate);
-	let stored = stored_slices(&info);
-	let pool = cache::Pool::unbounded();
-	let broadcast = session_broadcast(&pool, Some(1 << 30));
-	let producer = Producer::new(broadcast.clone(), "test", info);
-	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-	// The plain copy starts on the first two slices, then lags the last two.
-	for object in &stored[..2] {
-		group = ingest_slice(group, object);
-	}
-	let mut reader = producer.consume().peek_group(0).expect("cached");
-	assert!(reader.read_frame().await.unwrap().is_some());
-	for object in &stored[2..] {
-		group = ingest_slice(group, object);
-	}
-	assert!(broadcast.edges.used() > 0);
+fn a_shed_compressed_edge_inflates_nothing() {
+	for caught_up in [false, true] {
+		let info = Info::timed().with_compression(Compression::Deflate);
+		let stored = stored_slices(&info);
+		let broadcast = session_broadcast(&cache::Pool::unbounded(), Some(1 << 30));
+		let producer = Producer::new(broadcast.clone(), "test", info);
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		// The plain copy reads what is there on its first read.
+		for object in &stored[..if caught_up { 3 } else { 2 }] {
+			group = ingest_slice(group, object);
+		}
+		let mut reader = producer.consume().peek_group(0).expect("cached");
+		for _ in 0..if caught_up { 3 } else { 1 } {
+			assert!(reader.read_frame().now_or_never().unwrap().unwrap().is_some());
+		}
+		if !caught_up {
+			for object in &stored[2..] {
+				group = ingest_slice(group, object);
+			}
+		}
+		assert!(broadcast.edges.used() > 0);
 
-	let moves = producer.state.read().cache.moves();
-	producer.state.write().ok().expect("open").shed_edge_all(moves);
-	// Only fixed bookkeeping is left: no slice, inflated frame, or decoder.
-	assert!(broadcast.edges.used() < 1024, "{:?}", broadcast.edges);
-	// What a reader already took it keeps; a plain read of what was shed is evicted.
-	drop(reader);
-	let mut late = producer.consume().peek_group(0).expect("the edge stays cached");
-	let read = late.read_frame().now_or_never();
-	assert!(
-		matches!(read, Some(Err(Error::Stream(StreamError::Evicted)))),
-		"{read:?}"
-	);
-	drop(group);
+		let moves = producer.state.read().cache.moves();
+		producer.state.write().ok().expect("open").shed_edge_all(moves);
+		// Only fixed bookkeeping is left: no slice, inflated frame, or billed decoder.
+		assert!(broadcast.edges.used() < 1024, "{:?}", broadcast.edges);
+		if caught_up {
+			group = ingest_slice(group, &stored[3]);
+			let frame = reader.read_frame().now_or_never().unwrap().unwrap().expect("a frame");
+			assert_eq!(frame.payload, "frame 3; ".repeat(1000).as_bytes());
+			group.finish().unwrap();
+			continue;
+		}
+		// What a reader already took it keeps; a plain read of what was shed is evicted.
+		drop(reader);
+		let mut late = producer.consume().peek_group(0).expect("the edge stays cached");
+		let read = late.read_frame().now_or_never();
+		assert!(
+			matches!(read, Some(Err(Error::Stream(StreamError::Evicted)))),
+			"{read:?}"
+		);
+	}
 }
 
 /// Only reads of the live edge list its track for a reclaim, and the listing goes when the
@@ -576,14 +585,14 @@ fn only_live_edge_reads_list_a_track() {
 	let mut group = producer.append_next().unwrap();
 	let mut reader = producer.consume().peek_group(group.start).expect("cached");
 	let frame = || bytes::Bytes::from(vec![0u8; 100]);
-	group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
+	group.put(frame());
 	assert!(!listed(), "listed before any read");
 	assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
 	assert!(listed(), "a live-edge read went unreported");
 
 	// Written after the first read, so the read after the move takes it from the group,
 	// moving the reader's progress past a group that is no longer the edge.
-	group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
+	group.put(frame());
 	let next = producer.append_next().unwrap();
 	assert!(!listed(), "the listing outlived the edge");
 	assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
@@ -657,9 +666,9 @@ fn a_reclaim_wakes_nothing_under_its_lock() {
 	// a's reader takes its first frame, and its writer parks a frame ahead of that reader.
 	let mut group = a.append_next().unwrap();
 	let mut reader = a.consume().peek_group(group.start).expect("cached");
-	group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
+	group.put(frame());
 	assert!(matches!(reader.read_frame().now_or_never(), Some(Ok(Some(_)))));
-	group.write_frame(Frame::new(group.key_time(), frame())).unwrap();
+	group.put(frame());
 	let probe = Arc::new(Probe {
 		edges: broadcast.edges.clone(),
 		woken: AtomicBool::new(false),
@@ -685,7 +694,7 @@ fn stored_slices(info: &Info) -> arrayvec::ArrayVec<frame::Object, 4> {
 	let mut written = source.create_empty(group::Info { start: 0 }).unwrap();
 	for index in 0..4 {
 		let payload = bytes::Bytes::from(format!("frame {index}; ").repeat(1000));
-		written.write_frame(Frame::new(written.key_time(), payload)).unwrap();
+		written.put(payload);
 	}
 	let written = written.finish().unwrap();
 	let mut stored = arrayvec::ArrayVec::<frame::Object, 4>::new();
@@ -716,35 +725,6 @@ fn ingest_slice(group: group::Producer, object: &frame::Object) -> group::Produc
 	frame.finish().unwrap()
 }
 
-/// A shed compressed edge whose plain copy had caught up keeps its decoder for the frames
-/// still to come, and that codec state, a fixed cost per group, never bills the session:
-/// shedding brings the session back under budget.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn a_shed_caught_up_compressed_edge_keeps_decoding_off_budget() {
-	let info = Info::timed().with_compression(Compression::Deflate);
-	let stored = stored_slices(&info);
-	let pool = cache::Pool::unbounded();
-	let broadcast = session_broadcast(&pool, Some(1 << 30));
-	let producer = Producer::new(broadcast.clone(), "test", info);
-	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
-	for object in &stored[..3] {
-		group = ingest_slice(group, object);
-	}
-	let mut reader = producer.consume().peek_group(0).expect("cached");
-	for _ in 0..3 {
-		assert!(reader.read_frame().await.unwrap().is_some());
-	}
-
-	let moves = producer.state.read().cache.moves();
-	producer.state.write().ok().expect("open").shed_edge_all(moves);
-	assert!(broadcast.edges.used() < 1024, "{:?}", broadcast.edges);
-	group = ingest_slice(group, &stored[3]);
-	let frame = reader.read_frame().await.unwrap().expect("a frame");
-	assert_eq!(frame.payload, "frame 3; ".repeat(1000).as_bytes());
-	group.finish().unwrap();
-}
-
 /// A frame still arriving on a shed edge cannot be shed, so its copy is aborted: a
 /// publisher leaving frames unfinished cannot hold their bytes past the budget.
 #[test]
@@ -766,9 +746,7 @@ fn a_shed_live_edge_still_receiving_a_frame_is_aborted() {
 	// b's reader is owed its frame, so no frame a reader took can pay instead.
 	let mut written = b.append_next().unwrap();
 	let _reader = b.consume().peek_group(written.start).expect("cached");
-	written
-		.write_frame(Frame::new(written.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-		.unwrap();
+	written.put(bytes::Bytes::from(vec![0u8; 10_000]));
 	assert!(broadcast.edges.used() <= 15_000, "{:?}", broadcast.edges);
 	// The rest of the frame lands in an aborted copy, which finishing reports.
 	let _ = partial.write(bytes::Bytes::from(vec![0u8; 10_000]));
@@ -784,9 +762,7 @@ fn an_uncached_live_edge_stops_billing_the_session() {
 	let broadcast = session_broadcast(&pool, Some(1 << 30));
 	let producer = Producer::new(broadcast.clone(), "test", Info::timed());
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-		.unwrap();
+	group.put(bytes::Bytes::from(vec![0u8; 10_000]));
 	assert!(broadcast.edges.used() >= 10_000);
 
 	let key = 0;
@@ -868,9 +844,7 @@ async fn a_lone_live_edge_sheds_down_to_its_newest_frame() {
 	let mut group = producer.append_next().unwrap();
 	// No reader holds the group yet, so none took a frame: each shed still keeps the newest.
 	for _ in 0..5 {
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-			.unwrap();
+		group.put(bytes::Bytes::from(vec![0u8; 10_000]));
 		let held = broadcast.edges.used();
 		assert!(held <= 25_000, "the open edge holds {held}");
 		assert!(held >= 10_000, "the newest frame went too: {held}");
@@ -879,8 +853,7 @@ async fn a_lone_live_edge_sheds_down_to_its_newest_frame() {
 	// Demoting the edge stops billing the session.
 	let mut next = producer.append_next().unwrap();
 	assert!(broadcast.edges.used() < 10_000);
-	next.write_frame(Frame::new(next.key_time(), bytes::Bytes::from(vec![0u8; 100])))
-		.unwrap();
+	next.put(bytes::Bytes::from(vec![0u8; 100]));
 	drop((group, next, producer));
 }
 
@@ -957,9 +930,7 @@ async fn carried_debt_keeps_the_live_group() {
 	let mut group = producer.append_next().unwrap();
 	let mut reader = group.consume();
 	for _ in 0..3 {
-		group
-			.write_frame(Frame::new(group.key_time(), vec![0u8; unit as usize]))
-			.unwrap();
+		group.put(vec![0u8; unit as usize]);
 	}
 	group.finish().unwrap();
 	for _ in 0..3 {
@@ -1026,9 +997,7 @@ fn a_flood_of_drops_pays_its_own_debt() {
 		finished_group(&mut other, 1_000);
 		let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
 		let mut group = failed.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
-			.unwrap();
+		group.put(bytes::Bytes::from(vec![0u8; 1_000]));
 		let handoff = group.consume().handoff();
 		group
 			.handle()
@@ -1067,9 +1036,7 @@ fn a_shrink_reclaims_held_heads_first() {
 	});
 	let failed = Producer::new(broadcast.clone(), "failed", Info::timed());
 	let mut group = failed.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1_000])))
-		.unwrap();
+	group.put(bytes::Bytes::from(vec![0u8; 1_000]));
 	let handoff = group.consume().handoff();
 	group
 		.handle()
@@ -1126,12 +1093,7 @@ fn a_pool_below_its_live_edges_still_serves_them() {
 	let catalog = track_producer_pooled("catalog.json", pool.clone());
 	for start in [0, 1_000, 2_000] {
 		let mut group = catalog.create_empty(group::Info { start }).unwrap();
-		group
-			.write_frame(Frame::new(
-				group.key_time(),
-				bytes::Bytes::from(vec![start as u8; 2_000]),
-			))
-			.unwrap();
+		group.put(bytes::Bytes::from(vec![start as u8; 2_000]));
 		group.finish().unwrap();
 	}
 	let mut video = track_producer_pooled("video", pool.clone());
@@ -1155,48 +1117,47 @@ fn a_pool_below_its_live_edges_still_serves_them() {
 	}
 }
 
-/// Accepting a track after pre-accept backfill must keep the same write
-/// counter: the counter is owned by the track state, so replacing the info
-/// can't strand the bytes already-created groups keep charging.
-#[kio::test]
+/// A backfill served before the track was accepted keeps settling its own debt: the write
+/// account exists from the moment the state does, so accepting the track, which replaces the
+/// `Info`, neither strands the bytes it already wrote nor lets it write on for free.
+#[test]
 #[cfg(feature = "async")]
-async fn accept_preserves_write_accounting() {
-	let config = cache::Config::default()
-		.with_capacity(12_000)
-		.with_expiry(cache::DEFAULT_EXPIRY);
-	let pool = cache::Pool::new(config);
-	let broadcast = broadcast::Info {
-		pool: pool.clone(),
-		..Default::default()
-	};
-	let request = Request::new(Arc::new(broadcast), "test");
-	let dynamic = request.requests();
-	let consumer = request.consume();
+fn pre_accept_backfill_settles_late_writes() {
+	for late in [false, true] {
+		let pool = cache::Pool::new(
+			cache::Config::default()
+				.with_capacity(2_000)
+				.with_expiry(cache::DEFAULT_EXPIRY),
+		);
+		let broadcast = broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		};
+		let request = Request::new(Arc::new(broadcast), "test");
+		let dynamic = request.requests();
+		let consumer = request.consume();
+		let pending = consumer.fetch_group(0, None);
+		let req = dynamic.expect_fill_group("a fill is asked");
+		let mut backfill = req.accept(Info::timed()).unwrap().expect("a fresh group");
+		pending.now_or_never().unwrap().unwrap();
 
-	// Serve a backfill before the track is accepted, then grow it.
-	let pending = consumer.fetch_group(0, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
-	let mut backfill = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	pending.await.unwrap();
-	backfill
-		.write_frame(Frame::new(backfill.key_time(), bytes::Bytes::from(vec![0u8; 30_000])))
-		.unwrap();
-
-	// Accept with a fresh Info: the pre-accept group's writes must still be
-	// drained by this track's future charges.
-	let producer = request.accept(Info::timed());
-	producer.append_next().unwrap().finish().unwrap();
-	producer.append_next().unwrap().finish().unwrap();
-
-	assert!(
-		producer.consume().peek_group(0).is_none(),
-		"pre-accept backfill growth is reclaimed after accept"
-	);
-	assert!(pool.used() <= 13_000, "usage converges: {}", pool.used());
+		let payload = bytes::Bytes::from(vec![0u8; 300_000]);
+		if !late {
+			backfill.put(payload.clone());
+		}
+		// Accept, then demote the backfill with a live group.
+		let producer = request.accept(Info::timed());
+		producer.append_next().unwrap().finish().unwrap();
+		if late {
+			// No further insert: the late write into the demoted backfill is the only
+			// thing that can pay the debt it just took on.
+			backfill.put(payload);
+		} else {
+			producer.append_next().unwrap().finish().unwrap();
+			assert!(producer.consume().peek_group(0).is_none(), "its growth is reclaimed");
+		}
+		assert!(pool.used() <= 5_000, "late {late}: usage converges: {}", pool.used());
+	}
 }
 
 /// Re-serving a key many times must not accumulate eviction hints: stale
@@ -1251,9 +1212,7 @@ fn frame_only_writer_pays() {
 
 	// One large frame crosses the charge threshold: the write itself pays,
 	// with no further group insert on this track.
-	demoted
-		.write_frame(Frame::new(demoted.key_time(), bytes::Bytes::from(vec![0u8; 300_000])))
-		.unwrap();
+	demoted.put(bytes::Bytes::from(vec![0u8; 300_000]));
 
 	assert!(
 		pool.used() <= 5_000,
@@ -1321,9 +1280,7 @@ fn teardown_ignores_a_settling_group() {
 	let (producer, pool) = pooled_producer(1 << 40);
 	// Open, so only the abrupt teardown releases it.
 	let mut group = producer.append_next().unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
-		.unwrap();
+	group.put(bytes::Bytes::from(vec![0u8; 100]));
 	drop(group);
 
 	// Stand in for a concurrent `cache::Track::settle`, mid-upgrade.
@@ -1357,51 +1314,6 @@ fn cached_group_outlives_its_track() {
 	assert_eq!(pool.used(), 0, "which it releases when dropped");
 }
 
-/// A backfill served before the track was accepted settles its own debt: the
-/// account exists from the moment the state does, so acceptance replacing the
-/// `Info` can't leave already-created groups writing for free.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn pre_accept_backfill_settles_late_writes() {
-	let config = cache::Config::default()
-		.with_capacity(2_000)
-		.with_expiry(cache::DEFAULT_EXPIRY);
-	let pool = cache::Pool::new(config);
-	let broadcast = broadcast::Info {
-		pool: pool.clone(),
-		..Default::default()
-	};
-	let request = Request::new(Arc::new(broadcast), "test");
-	let dynamic = request.requests();
-	let consumer = request.consume();
-
-	// Serve backfill seq 0 before the track is accepted.
-	let pending = consumer.fetch_group(0, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
-	let mut backfill = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	pending.await.unwrap();
-
-	// Accept, then demote the backfill with a live group.
-	let producer = request.accept(Info::timed());
-	producer.append_next().unwrap().finish().unwrap();
-
-	// No further insert: the late write into the demoted backfill is the only
-	// thing that can pay the debt it just took on.
-	backfill
-		.write_frame(Frame::new(backfill.key_time(), bytes::Bytes::from(vec![0u8; 300_000])))
-		.unwrap();
-
-	assert!(
-		pool.used() <= 5_000,
-		"the frame write settled the debt: {}",
-		pool.used()
-	);
-}
-
 /// A late frame write restarts the LRU clock (the window measures time since
 /// last written or fetched), so an actively-growing group is not expired as
 /// idle mid-write.
@@ -1413,9 +1325,7 @@ fn write_restarts_retention_clock() {
 
 	// Idle past the window, then the straggler receives a late frame.
 	elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-	straggler
-		.write_frame(Frame::new(straggler.key_time(), bytes::Bytes::from(vec![0u8; 100])))
-		.unwrap();
+	straggler.put(bytes::Bytes::from(vec![0u8; 100]));
 	producer.append_next().unwrap().finish().unwrap(); // seq 2 runs expiry
 
 	let consumer = producer.consume();
@@ -1427,44 +1337,44 @@ fn write_restarts_retention_clock() {
 	assert!(consumer.peek_group(0).is_none(), "idle content still expires");
 }
 
-/// Continuously refreshed entries at the front of the eviction order must not
-/// starve expiry of entries behind them: the scan cursor rotates.
-#[kio::test]
+/// Fetched backfill isn't in arrival order, so it ages out through the eviction order
+/// instead of lingering until the track closes. One a reader refreshes survives, and any number
+/// of those fresh at the front cannot hide an expired one behind them: the expiry scan covers a
+/// bounded prefix per write, and its cursor rotates.
+#[test]
 #[cfg(feature = "async")]
-async fn refreshed_front_does_not_starve_expiry() {
-	let (producer, _pool) = pooled_producer(1 << 40);
-	let dynamic = producer.requests();
-	let consumer = producer.consume();
+fn expired_backfill_reclaimed() {
+	// (backfills, how many are refreshed, writes to reach the expired one)
+	for (backfills, refreshed, writes) in [(1u64, 0u64, 1), (2, 1, 1), (5, 4, 3)] {
+		let (producer, pool) = pooled_producer(1 << 40);
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		producer.put_empty(10);
+		for key in 1..=backfills {
+			let pending = consumer.fetch_group(key, None);
+			let req = dynamic.expect_fill_group("a fill is asked");
+			let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
+			group.put(bytes::Bytes::from(vec![0u8; 10_000]));
+			group.finish().unwrap();
+			pending.now_or_never().unwrap().unwrap();
+		}
+		let used = pool.used();
 
-	producer.create_empty(10u64.into()).unwrap().finish().unwrap();
-	for key in 1..=5u64 {
-		let pending = consumer.fetch_group(key, None);
-		let req = dynamic
-			.requested_fill_group()
-			.now_or_never()
-			.expect("should not block")
-			.unwrap();
-		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
-			.unwrap();
-		group.finish().unwrap();
-		pending.await.unwrap();
+		// Keep the first ones fresh while the last, behind them, expires.
+		elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
+		for key in 1..=refreshed {
+			consumer.fetch_group(key, None).now_or_never().unwrap().unwrap();
+		}
+		elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
+		for _ in 0..writes {
+			producer.append_next().unwrap().finish().unwrap();
+		}
+		for key in 1..=backfills {
+			let kept = consumer.peek_group(key).is_some();
+			assert_eq!(kept, key <= refreshed, "backfill {key} of {backfills}");
+		}
+		assert!(pool.used() < used, "its bytes are released");
 	}
-
-	// Age everything out, then refresh the first four backfills so they sit
-	// fresh at the front of the eviction order, hiding the expired fifth.
-	elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-	for key in 1..=4u64 {
-		consumer.fetch_group(key, None).await.unwrap();
-	}
-
-	// The rotating cursor reaches the fifth entry within a few writes.
-	for _ in 0..3 {
-		producer.append_next().unwrap().finish().unwrap();
-	}
-	assert!(consumer.peek_group(5).is_none(), "expired backfill is reclaimed");
-	assert!(consumer.peek_group(1).is_some(), "refreshed backfill survives");
 }
 
 /// A publisher re-creating an aborted key is delivered exactly once: the historical
@@ -1527,9 +1437,7 @@ fn growth_on_demoted_group_is_billed() {
 	producer.append_next().unwrap().finish().unwrap(); // seq 1 demotes seq 0
 
 	// The demoted group balloons: no eviction yet (nothing ran), but billed.
-	straggler
-		.write_frame(Frame::new(straggler.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-		.unwrap();
+	straggler.put(bytes::Bytes::from(vec![0u8; 10_000]));
 
 	// The next append observes the growth and evicts the straggler.
 	producer.append_next().unwrap().finish().unwrap(); // seq 2
@@ -1560,15 +1468,9 @@ async fn a_refilled_key_stays_out_of_the_arrival_walk() {
 	// Re-serve seq 1 as backfill; its slot replaces the aborted one, and the
 	// old arrival entry for seq 1 now resolves to it.
 	let pending = consumer.fetch_group(1, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"backfill")))
-		.unwrap();
+	group.put("backfill");
 	group.finish().unwrap();
 	pending.await.unwrap();
 
@@ -1590,42 +1492,6 @@ async fn a_refilled_key_stays_out_of_the_arrival_walk() {
 	read.sort();
 	assert_eq!(read, [0, 1, 2]);
 	subscriber.assert_no_group();
-}
-
-/// An expired backfill can't hide behind a refreshed one: the eviction-order
-/// expiry scans a bounded prefix instead of stopping at the first fresh entry.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn expired_backfill_behind_refreshed_reclaimed() {
-	let (producer, _pool) = pooled_producer(1 << 40);
-	let dynamic = producer.requests();
-	let consumer = producer.consume();
-
-	producer.create_empty(5u64.into()).unwrap().finish().unwrap();
-	for key in [2u64, 3u64] {
-		let pending = consumer.fetch_group(key, None);
-		let req = dynamic
-			.requested_fill_group()
-			.now_or_never()
-			.expect("should not block")
-			.unwrap();
-		let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 100])))
-			.unwrap();
-		group.finish().unwrap();
-		pending.await.unwrap();
-	}
-
-	// Keep seq 2 fresh while seq 3 (behind it in eviction order) expires.
-	elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
-	consumer.fetch_group(2, None).await.unwrap();
-	elapse(&producer, cache::DEFAULT_EXPIRY / 2 + Duration::from_secs(1));
-	producer.create_empty(6u64.into()).unwrap().finish().unwrap();
-
-	let consumer = producer.consume();
-	assert!(consumer.peek_group(2).is_some(), "refreshed backfill survives");
-	assert!(consumer.peek_group(3).is_none(), "expired backfill is reclaimed");
 }
 
 /// A FETCH hit within the same coarse clock tick still protects the group: the
@@ -1668,15 +1534,9 @@ async fn refetched_latest_stays_protected() {
 
 	// Re-fetch it: the replacement takes over max_key.
 	let pending = consumer.fetch_group(1, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1000])))
-		.unwrap();
+	group.put(bytes::Bytes::from(vec![0u8; 1000]));
 	group.finish().unwrap();
 	pending.await.unwrap();
 
@@ -1728,7 +1588,7 @@ async fn group_eviction_and_refill() {
 
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		for payload in [&b"a"[..], b"b"] {
-			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+			group.put(payload);
 		}
 		let mut reader = subscriber.assert_group();
 
@@ -1758,11 +1618,11 @@ async fn group_eviction_and_refill() {
 		let mut read = Box::pin(reader.read_frame());
 		let initial = (&mut read).now_or_never();
 		assert!(initial.is_none(), "expected a flight, got {initial:?}");
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+		let request = dynamic.expect_fill_group("a fill is asked");
 		assert_eq!(request.key(), 0);
 		let mut refill = request.accept(Info::timed()).unwrap().expect("a fresh group");
 		for payload in [&b"a"[..], b"b"] {
-			refill.write_frame(Frame::new(refill.key_time(), payload)).unwrap();
+			refill.put(payload);
 		}
 		refill.finish().unwrap();
 		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"a");
@@ -1785,17 +1645,11 @@ async fn eviction_allows_refetch() {
 	assert!(consumer.peek_group(0).is_none());
 	let pending = consumer.fetch_group(0, None);
 
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	assert_eq!(req.key(), 0);
 
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"refetched")))
-		.unwrap();
+	group.put("refetched");
 	group.finish().unwrap();
 
 	let mut group = pending.await.unwrap();
@@ -1817,9 +1671,7 @@ fn an_aborted_group_releases_its_key() {
 	let consumer = producer.consume();
 
 	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"head")))
-		.unwrap();
+	group.put("head");
 
 	// While it lives the slot answers, so a claim of the key is left out.
 	assert!(producer.claim_empty(group::Info { start: 3 }).unwrap().is_none());
@@ -1845,13 +1697,11 @@ fn create_group_replaces_a_held_start() {
 	let consumer = producer.consume();
 
 	let mut old = producer.create_empty(group::Info { start: 3 }).unwrap();
-	old.write_frame(Frame::new(old.key_time(), bytes::Bytes::from_static(b"old")))
-		.unwrap();
+	old.put("old");
 	let mut draining = consumer.peek_group(3).expect("the old group answers");
 
 	let mut new = producer.create_empty(group::Info { start: 3 }).unwrap();
-	new.write_frame(Frame::new(new.key_time(), bytes::Bytes::from_static(b"new")))
-		.unwrap();
+	new.put("new");
 	new.finish().unwrap();
 	old.finish().unwrap();
 
@@ -1876,15 +1726,9 @@ async fn a_lowered_floor_reoffers_live_groups_and_owes_fetched_ones() {
 	assert_eq!(subscriber.assert_group().start, 5);
 
 	let pending = consumer.fetch_group(2, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut fetched = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	fetched
-		.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"backfill")))
-		.unwrap();
+	fetched.put("backfill");
 	fetched.finish().unwrap();
 	pending.await.unwrap();
 	let _frameless = producer.create_empty(group::Info { start: 3 }).unwrap();
@@ -1926,15 +1770,9 @@ async fn cached_backfill_is_owed_to_a_subscriber() {
 
 	// Fetch the gap: it lands in the cache and resolves the fetch...
 	let pending = consumer.fetch_group(2, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"backfill")))
-		.unwrap();
+	group.put("backfill");
 	group.finish().unwrap();
 	let mut fetched = pending.await.unwrap();
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"backfill");
@@ -1969,23 +1807,16 @@ async fn the_feed_takes_a_group_a_fetch_cached_first() {
 	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
 
 	let pending = consumer.fetch_group(0, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
+	let req = dynamic.expect_fill_group("should not block");
 	let mut fetching = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	fetching
-		.write_frame(Frame::new(fetching.key_time(), bytes::Bytes::from_static(b"snapshot")))
-		.unwrap();
+	fetching.put("snapshot");
 	let mut fetched = pending.await.unwrap();
 	subscriber.assert_no_group();
 
 	let Ok(Received::Group(mut live)) = producer.create_group_at(0u64.into(), 0, 0..0) else {
 		panic!("the feed takes the slot");
 	};
-	live.write_frame(Frame::new(live.key_time(), bytes::Bytes::from_static(b"snapshot")))
-		.unwrap();
+	live.put("snapshot");
 	let mut group = subscriber.assert_group();
 	assert_eq!(group.start, 0);
 	assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"snapshot");
@@ -2000,38 +1831,4 @@ async fn the_feed_takes_a_group_a_fetch_cached_first() {
 		producer.create_group_at(0u64.into(), 0, 0..0),
 		Err(Error::Duplicate)
 	));
-}
-
-/// Fetched backfill isn't in arrival order, so it ages out through the eviction
-/// order instead of lingering until the track closes.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn expired_backfill_reclaimed() {
-	let (producer, pool) = pooled_producer(1 << 40);
-	let dynamic = producer.requests();
-	let consumer = producer.consume();
-
-	producer.create_empty(5u64.into()).unwrap().finish().unwrap();
-
-	// Serve a backfill fetch for an old key.
-	let pending = consumer.fetch_group(2, None);
-	let req = dynamic
-		.requested_fill_group()
-		.now_or_never()
-		.expect("should not block")
-		.unwrap();
-	let mut group = req.accept(Info::timed()).unwrap().expect("a fresh group");
-	group
-		.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 1000])))
-		.unwrap();
-	group.finish().unwrap();
-	pending.await.unwrap();
-	let used = pool.used();
-
-	// Age past the pool's LRU window; the next write reclaims the backfill.
-	elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
-	producer.create_empty(6u64.into()).unwrap().finish().unwrap();
-
-	assert!(consumer.peek_group(2).is_none(), "expired backfill is reclaimed");
-	assert!(pool.used() < used, "its bytes are released");
 }

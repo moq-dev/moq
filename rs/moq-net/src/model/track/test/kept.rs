@@ -347,9 +347,7 @@ fn a_session_past_its_budget_releases_floors_before_any_live_edge() {
 	// The high-priority track's open live edge grows past what the floors leave room for.
 	let mut group = high.append_next().unwrap();
 	for _ in 0..12 {
-		group
-			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from(vec![0u8; 10_000])))
-			.unwrap();
+		group.put(bytes::Bytes::from(vec![0u8; 10_000]));
 	}
 	let used = broadcast.edges.used();
 	assert!(used <= LIMIT, "the session is back within its budget: {used}");
@@ -537,15 +535,13 @@ fn unread_window_leaves_room_for_a_fitting_fill() {
 	producer.start_at(10).unwrap();
 	let mut live = producer.create_empty(group::Info { start: 10 }).unwrap();
 	for _ in 0..4_096 {
-		live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
+		live.put("x");
 	}
 	// Joining samples even the last partial batch.
 	let _reader = live.consume();
 	assert!(pool.pinned() <= pool.used());
 	drain_groups(&mut subscriber);
-	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("below the start is a miss");
-	};
+	let fill = requests.expect_fill("below the start is a miss");
 	assert!(fill.next_run().is_some_and(|run| run.contains(&9)));
 	write_group(&producer, 9);
 	assert!(producer.state.read().data.fill_holds.holds(9));

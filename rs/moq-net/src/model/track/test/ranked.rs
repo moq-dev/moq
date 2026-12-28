@@ -125,8 +125,7 @@ async fn a_failed_successor_freshens_the_stale_group_below_it() {
 		write_group(&producer, key);
 	}
 	let mut open = producer.create_empty(group::Info { start: 8 }).unwrap();
-	open.write_frame(Frame::new(Timestamp::from_millis(8).unwrap(), &b"x"[..]))
-		.unwrap();
+	open.put_at(8, "x");
 	assert_eq!(ranked(&mut subscriber), Some(8));
 	kio::clock::sim::advance(Duration::from_secs(2)).await;
 	write_group(&producer, 9);
@@ -166,9 +165,7 @@ async fn evicting_an_unstarted_successor_restores_live_rank() {
 /// Write group `key` with one frame at `ms`.
 fn write_at(producer: &Producer, key: u64, ms: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-	group
-		.write_frame(Frame::new(Timestamp::from_millis(ms).unwrap(), &b"x"[..]))
-		.unwrap();
+	group.put_at(ms, "x");
 	group.finish().unwrap();
 }
 

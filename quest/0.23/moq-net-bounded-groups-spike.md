@@ -35,4 +35,3 @@ Public API: none (throwaway spike). Wire: none.
 
 - [Spike: writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - consumes this spike's Slice 2 verdict (single-writer group-boundary `TrackLog` if Slice 2 wins, else writer-side `contiguous_frontier()` mid-group failover)
 - [Spike: split append-only StreamSlab vs frame/segment.rs and packed small-frame blocks](/quest/0.24/perf/stream-slab-spike.md) - sibling `moq-net` data-plane spike
-- [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.22.0/prune-tests-moq-net.md) - complementary `moq-net` test reduction
