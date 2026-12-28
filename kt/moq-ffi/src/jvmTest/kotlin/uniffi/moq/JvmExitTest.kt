@@ -155,7 +155,7 @@ internal object ExitDuringContinuation {
                     MoqClientConfig(
                         bind = "127.0.0.1:0",
                         tls = MoqClientTls(insecure = true),
-                        once = true,
+                        mode = MoqReconnectMode.Once,
                     )
                 )
             }

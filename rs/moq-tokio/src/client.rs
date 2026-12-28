@@ -42,7 +42,7 @@ pub struct Config {
 	///
 	/// A healthy session establishes the connection even when its peer never answered the
 	/// credential, as on moq-lite 03/04. A healthy session's end resets the delay and the
-	/// timeout in [`connect.backoff`](crate::Backoff). One that ends sooner is a failed
+	/// timeout in the reconnect policy's backoff. One that ends sooner is a failed
 	/// attempt, so a peer that accepts and then drops every session still escalates the delay
 	/// and exhausts the timeout.
 	pub healthy: Option<std::time::Duration>,
@@ -323,11 +323,15 @@ impl Config {
 		};
 		let client_cert = crate::tls::has_client_cert(&trust);
 		let mut policy = moq_net::reconnect::Config::default();
-		policy.backoff = config.backoff.resolve();
+		policy.mode = moq_net::reconnect::Mode::Redial {
+			backoff: config.backoff.resolve(),
+			goaway: config.goaway.resolve(),
+			restart: moq_net::reconnect::Restart::default(),
+		};
+		let redial = policy.mode;
 		if let Some(healthy) = healthy {
-			policy.backoff.healthy = healthy;
+			policy.healthy = healthy;
 		}
-		policy.goaway = config.goaway.resolve();
 		policy.timeout = resolved.timeout;
 		policy.pinned = matches!(trust.trust, crate::tls::Trust::Fingerprints(_));
 
@@ -352,6 +356,7 @@ impl Config {
 			link: None,
 			credentials: Credentials::default(),
 			policy,
+			redial,
 			target_switch: moq_net::reconnect::TargetSwitch::Keep,
 			client_cert,
 			pace,
@@ -396,6 +401,8 @@ pub struct Client {
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
 	pub(crate) policy: moq_net::reconnect::Config,
+	/// The configured redial policy restored by [`Client::with_reconnect(true)`].
+	redial: moq_net::reconnect::Mode,
 	/// How live connections react to caller-provided target updates.
 	pub(crate) target_switch: moq_net::reconnect::TargetSwitch,
 	/// Whether dials present an mTLS client certificate, refusing schemes that can't.
@@ -533,7 +540,11 @@ impl Client {
 	///
 	/// Defaults to true. Each clone can choose its own reconnect policy.
 	pub fn with_reconnect(mut self, reconnect: bool) -> Self {
-		self.policy.once = !reconnect;
+		if reconnect {
+			self.policy.mode = self.redial;
+		} else {
+			self.policy.mode = moq_net::reconnect::Mode::Once;
+		}
 		self
 	}
 
@@ -547,7 +558,16 @@ impl Client {
 
 	/// Choose what a GOAWAY naming no URI does. Defaults to [`Restart::Redial`].
 	pub fn with_restart(mut self, restart: Restart) -> Self {
-		self.policy.restart = restart;
+		if let moq_net::reconnect::Mode::Redial { backoff, goaway, .. } = self.redial {
+			self.redial = moq_net::reconnect::Mode::Redial {
+				backoff,
+				goaway,
+				restart,
+			};
+			if matches!(self.policy.mode, moq_net::reconnect::Mode::Redial { .. }) {
+				self.policy.mode = self.redial;
+			}
+		}
 		self
 	}
 

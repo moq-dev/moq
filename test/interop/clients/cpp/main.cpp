@@ -143,7 +143,7 @@ struct Dial {
 // The session owns its connection; the client that made it can go. With `grant`, waits for
 // the relay's grant and prints it in the Rust client's `auth granted` shape.
 std::shared_ptr<moq::Session> connect(const std::string &url, const Dial &dial, Clock::time_point deadline) {
-    moq::ClientConfig config;
+	auto config = moq::client_defaults();
     config.tls.insecure = true;
     if (!dial.version.empty()) {
         config.versions = {dial.version};

@@ -16,8 +16,8 @@ use crate::server::MoqTransport;
 
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
 ///
-/// Every field has a default, so set only what you need; [`moq_client_defaults`] reports
-/// them.
+/// Every field except `mode` has a default, so set `mode` explicitly and change only what you
+/// need; [`moq_client_defaults`] reports the native defaults.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqClientConfig {
 	/// Local UDP address to bind, e.g. `0.0.0.0:0`. Null binds an ephemeral dual-stack port.
@@ -55,15 +55,13 @@ pub struct MoqClientConfig {
 	/// The WebSocket fallback, raced against QUIC for networks that block UDP.
 	#[uniffi(default)]
 	pub websocket: MoqWebSocketConfig,
-	/// Dial once instead of redialing with backoff whenever the transport drops.
-	///
-	/// With this set, the transport's close ends the session (surfaced via
-	/// [`MoqSession::closed`]).
-	#[uniffi(default = false)]
-	pub once: bool,
-	/// Retry pacing for the automatic reconnect.
-	#[uniffi(default)]
-	pub backoff: MoqBackoff,
+	/// Whether to connect once or redial with the nested reconnect policy.
+	pub mode: MoqReconnectMode,
+	/// How long a session must stay up to count as healthy. Null uses 1 second. Zero is refused.
+	/// This threshold also decides whether a short session counts as a failed attempt and resets
+	/// the retry delay and timeout window.
+	#[uniffi(default = None)]
+	pub healthy: Option<Duration>,
 	/// Your own `name/version` product tokens, space-separated, advertised in SETUP ahead of
 	/// moq-ffi's: `my-app/1.0` advertises `my-app/1.0 moq-ffi/0.4.12 moq-net-rs/0.3.10`.
 	#[uniffi(default = None)]
@@ -78,6 +76,64 @@ pub struct MoqClientConfig {
 	/// The origin that receives broadcasts consumed from the remote. See `publish`.
 	#[uniffi(default = None)]
 	pub consume: Option<Arc<MoqOriginProducer>>,
+}
+
+/// How a client handles a session ending or a peer's GOAWAY.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum MoqReconnectMode {
+	/// Redial with the configured pacing and handover policy.
+	Redial {
+		/// Retry pacing.
+		backoff: MoqBackoff,
+		/// GOAWAY handover policy.
+		goaway: MoqHandover,
+		/// Handling for a GOAWAY without a redirect.
+		restart: MoqRestart,
+	},
+	/// Connect once and end when the session ends.
+	Once,
+}
+
+impl Default for MoqReconnectMode {
+	fn default() -> Self {
+		Self::Redial {
+			backoff: MoqBackoff::default(),
+			goaway: MoqHandover::default(),
+			restart: MoqRestart::Redial,
+		}
+	}
+}
+
+/// How a client follows a URI named by a peer's GOAWAY.
+#[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
+pub enum MoqRedirect {
+	/// Follow only a URI on the current host.
+	#[default]
+	SameHost,
+	/// Follow the URI, including a host change.
+	Follow,
+	/// Ignore a URI and redial the configured targets.
+	Ignore,
+}
+
+/// How long a predecessor remains while its replacement starts.
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct MoqHandover {
+	/// How to handle the URI in GOAWAY.
+	pub redirect: MoqRedirect,
+	/// Maximum handover duration. Null uses 10 seconds.
+	#[uniffi(default = None)]
+	pub handover: Option<Duration>,
+}
+
+/// How a GOAWAY without a URI restarts a peer.
+#[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
+pub enum MoqRestart {
+	/// Redial the same addresses immediately.
+	#[default]
+	Redial,
+	/// Redial once while the old session drains.
+	Handoff,
 }
 
 /// Certificate trust and the mTLS identity for a [`MoqClientConfig`].
@@ -241,15 +297,16 @@ pub struct MoqWebSocketConfig {
 
 /// Retry pacing for the automatic reconnect.
 ///
-/// Until the peer has accepted a session's credential or drained a session with a GOAWAY
-/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
-/// closed session, such as a refused credential, ends the connection with its error rather
-/// than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. The delay starts at `initial`, multiplies by `multiplier` after each
-/// failed attempt, and caps at `max`.
-/// After `timeout` of consecutive failures the connection gives up for good; the window
-/// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
-/// failure.
+/// Until the peer has accepted a session's credential or drained a session with a GOAWAY,
+/// a failed dial or a closed session, such as a refused credential, ends the connection with
+/// its error rather than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. On
+/// versions without a credential answer, [`MoqClientConfig::healthy`] decides when uptime
+/// establishes the session and whether a short session counts as a failed attempt. The delay
+/// starts at `initial`, multiplies by `multiplier` after
+/// each failed attempt, and caps at `max`.
+/// After `timeout` of consecutive failures the connection gives up for good. Each null field
+/// uses moq-tokio's default: 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or
+/// give up at the first failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {
 	/// Delay before the first reconnect attempt. 0 retries at once.
@@ -282,6 +339,15 @@ impl MoqBackoff {
 		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+pub(crate) fn redial_mode(backoff: MoqBackoff) -> MoqReconnectMode {
+	MoqReconnectMode::Redial {
+		backoff,
+		goaway: MoqHandover::default(),
+		restart: MoqRestart::Redial,
 	}
 }
 
@@ -336,13 +402,21 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			enabled: Some(websocket.enabled),
 			delay: Some(websocket.delay),
 		},
-		backoff: MoqBackoff {
-			initial: Some(backoff.initial()),
-			multiplier: Some(backoff.multiplier),
-			max: backoff.max(),
-			max_unlimited: backoff.max().is_none(),
-			timeout: backoff.timeout(),
+		mode: MoqReconnectMode::Redial {
+			backoff: MoqBackoff {
+				initial: Some(backoff.initial()),
+				multiplier: Some(backoff.multiplier),
+				max: backoff.max(),
+				max_unlimited: backoff.max().is_none(),
+				timeout: backoff.timeout(),
+			},
+			goaway: MoqHandover {
+				redirect: MoqRedirect::SameHost,
+				handover: Some(Duration::from_secs(10)),
+			},
+			restart: MoqRestart::Redial,
 		},
+		healthy: Some(Duration::from_secs(1)),
 		..Default::default()
 	}
 }
@@ -436,7 +510,17 @@ impl Client {
 			connect.websocket.delay = Some(delay.into());
 		}
 
-		config.backoff.apply(&mut connect.backoff)?;
+		let mode = config.mode.clone();
+		if let MoqReconnectMode::Redial { backoff, goaway, .. } = &mode {
+			backoff.clone().apply(&mut connect.backoff)?;
+			connect.goaway.redirect = match goaway.redirect {
+				MoqRedirect::Follow => moq_tokio::connection::Redirect::Follow,
+				MoqRedirect::SameHost => moq_tokio::connection::Redirect::SameHost,
+				MoqRedirect::Ignore => moq_tokio::connection::Redirect::Ignore,
+			};
+			connect.goaway.handover = goaway.handover.map(Into::into);
+		}
+		client.healthy = config.healthy;
 
 		client.quic = config.quic.try_into()?;
 
@@ -447,7 +531,14 @@ impl Client {
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?
-			.with_reconnect(!config.once)
+			.with_reconnect(!matches!(mode, MoqReconnectMode::Once))
+			.with_restart(match mode {
+				MoqReconnectMode::Redial {
+					restart: MoqRestart::Handoff,
+					..
+				} => moq_tokio::Restart::Handoff,
+				_ => moq_tokio::Restart::Redial,
+			})
 			.with_credentials(tokens);
 
 		Ok(Self {
@@ -765,12 +856,7 @@ mod tests {
 			bind: Some("127.0.0.1:0".into()),
 			versions: vec!["moq-lite-03".into()],
 			tokens: vec!["credential".into()],
-			once: true,
-			backoff: MoqBackoff {
-				timeout: Some(Duration::ZERO),
-				max_unlimited: true,
-				..Default::default()
-			},
+			mode: MoqReconnectMode::Once,
 			..Default::default()
 		})
 		.unwrap();
@@ -804,10 +890,11 @@ impl MoqClient {
 	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
 	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
 	/// started before its relay is reachable calls this again. Only a relay out of capacity
-	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::once`] is set.
+	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::mode`] is
+	/// [`MoqReconnectMode::Once`].
 	///
 	/// Once established, the session reconnects with backoff when the transport drops (unless
-	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// [`MoqReconnectMode::Once`] is set), and broadcasts consumed through it ride out the gap.
 	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
 	/// [`MoqSession::closed`] waits for the terminal result.
 	///

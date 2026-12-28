@@ -521,8 +521,10 @@ fn main() -> anyhow::Result<()> {
 	// `fetch` and `announced` only dial, so an ambient listener or cluster setting they
 	// never use is not validated either.
 	if let [Command::Fetch(_)] = stages.as_slice() {
+		cli.one_shot("fetch")?;
 		cli.dial_only("fetch", &["--broadcast"])?;
 	} else if let [Command::Announced(_)] = stages.as_slice() {
+		cli.one_shot("announced")?;
 		cli.dial_only("announced", &[])?;
 	} else {
 		cli.unserved()?;

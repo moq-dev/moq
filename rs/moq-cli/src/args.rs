@@ -209,6 +209,20 @@ impl Invocation {
 		Ok(())
 	}
 
+	/// Refuse reconnect policy settings on a one-shot dial. The settings would otherwise be
+	/// silently ignored after the client is configured with `Mode::Once`.
+	pub fn one_shot(&self, command: &str) -> anyhow::Result<()> {
+		let reconnect = |flag: &&&usage_rs::Flag<'_>| {
+			flag.longs
+				.first()
+				.is_some_and(|name| name.starts_with("connect-backoff-") || name.starts_with("connect-goaway-"))
+		};
+		if let Some(flags) = Self::names(self.given.iter().filter(reconnect)) {
+			anyhow::bail!("`{command}` connects once and takes no reconnect settings; drop {flags}");
+		}
+		Ok(())
+	}
+
 	/// Refuse listener, auth, and drain settings when nothing listens, rather
 	/// than silently ignoring them. Answered from the command line, like
 	/// [`Self::reject`].

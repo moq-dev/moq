@@ -118,7 +118,7 @@ async fn auth_tokens_join_and_leave_the_union() {
 	let client = MoqClient::new(MoqClientConfig {
 		versions: vec!["moq-lite-07".into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -205,7 +205,7 @@ async fn token_client(addr: std::net::SocketAddr, version: &str) -> Arc<MoqSessi
 	let client = MoqClient::new(MoqClientConfig {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();

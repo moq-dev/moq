@@ -407,7 +407,7 @@ void minted_identity()
 	auto server = ok(moq::Server::init(server_config), "lite-06 server init");
 	auto addr = ok(server->listen().get(), "lite-06 listen");
 
-	moq::ClientConfig client_config;
+	auto client_config = moq::client_defaults();
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
 	client_config.implementation = moq::IMPLEMENTATION;
@@ -561,7 +561,7 @@ int main(int argc, char **argv)
 
 	// Both halves of the handshake are futures, so they run concurrently while this
 	// thread blocks on one at a time.
-	moq::ClientConfig client_config;
+	auto client_config = moq::client_defaults();
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
 	client_config.tokens = {"setup"};
@@ -681,7 +681,7 @@ int main(int argc, char **argv)
 	auto ended = consumer->read_frame().get();
 	CHECK(ended && !ended->has_value());
 
-	auto closed = ok(moq::Client::init({}), "client init");
+	auto closed = ok(moq::Client::init(moq::client_defaults()), "client init");
 	closed->cancel();
 	auto refused = closed->connect("https://" + addr).get();
 	CHECK(!refused);

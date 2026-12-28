@@ -691,13 +691,19 @@ impl Model {
 
 	fn begin(restart: Restart, mode: Mode) -> Self {
 		let mut config = Config {
-			restart,
+			mode: crate::reconnect::Mode::Redial {
+				backoff: Backoff::default(),
+				goaway: Handover::default(),
+				restart,
+			},
 			..Config::default()
 		};
 		// One delay instead of a doubling ladder: only its expiry matters here, and each
 		// extra step would multiply the graph without adding a behavior.
-		config.backoff.initial = config.backoff.healthy;
-		config.backoff.max = Some(config.backoff.healthy);
+		if let crate::reconnect::Mode::Redial { backoff, .. } = &mut config.mode {
+			backoff.initial = config.healthy;
+			backoff.max = Some(config.healthy);
+		}
 		let io = World {
 			links: Default::default(),
 			mode,
@@ -930,7 +936,7 @@ impl Model {
 		self.busy &= !core.established;
 		core.redirects.reset();
 		core.retry.last = None;
-		core.retry.delay = core.config.backoff.initial;
+		core.retry.delay = core.config.backoff().initial;
 		if let Phase::Backoff { until, .. } = &mut core.phase
 			&& *until > now()
 		{
@@ -940,7 +946,7 @@ impl Model {
 		if let Some(p) = &mut core.predecessor
 			&& !p.cap.running
 		{
-			p.cap.at = now().saturating_add(core.config.goaway.handover);
+			p.cap.at = now().saturating_add(core.config.goaway().handover);
 		}
 		// Whether a predecessor carries nothing or its successor has synced is read only while
 		// that successor serves, until the graceful close starts.

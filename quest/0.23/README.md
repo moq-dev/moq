@@ -42,8 +42,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
   `ffi-refused-error`,
   [video encoder settings in the bindings](https://github.com/moq-dev/moq/pull/14813),
-  `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,
-  `reconnect-mode-enum`.
+  `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`.
 
 Strictly additive work sits in [0.23.x](/quest/0.23.x/README.md) (held until
 `0.23.0` publishes and resets `phase = "additive"`), while `0.22.0` active bug

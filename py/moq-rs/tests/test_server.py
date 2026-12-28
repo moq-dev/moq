@@ -3,6 +3,7 @@
 import asyncio
 import struct
 from datetime import timedelta
+from typing import Any, cast
 
 import moq
 import moq_ffi
@@ -132,11 +133,13 @@ async def test_client_reconnects_and_resumes_announcements():
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
                 # Fast retries so the test doesn't wait out the default backoff.
-                backoff=moq.Backoff(
-                    initial=timedelta(milliseconds=50),
-                    multiplier=2,
-                    max=timedelta(milliseconds=200),
-                    timeout=None,
+                mode=moq.ReconnectMode.REDIAL(
+                    backoff=moq.Backoff(
+                        initial=timedelta(milliseconds=50),
+                        multiplier=2,
+                        max=timedelta(milliseconds=200),
+                        timeout=None,
+                    )
                 ),
             ) as client:
                 session = client.session
@@ -221,7 +224,7 @@ async def test_viewers_watch_update_and_target():
                     f"https://{server.local_addr}",
                     tls=moq.ClientTls(insecure=True),
                     bind="127.0.0.1:0",
-                    once=True,
+                    mode=moq.ReconnectMode.ONCE(),
                 ) as client:
                     session = client.session
                     assert session is not None
@@ -319,7 +322,7 @@ async def test_nested_enter_is_refused():
             f"https://{server.local_addr}",
             tls=moq.ClientTls(insecure=True),
             bind="127.0.0.1:0",
-            once=True,
+            mode=moq.ReconnectMode.ONCE(),
         ) as client:
             peer = await asyncio.wait_for(accept, timeout=10)
             session = client.session
@@ -345,6 +348,7 @@ async def test_server_request_close():
                 moq_ffi.MoqClientConfig(
                     bind="127.0.0.1:0",
                     tls=moq_ffi.MoqClientTls(insecure=True),
+                    mode=cast(Any, moq_ffi.MoqReconnectMode.ONCE()),
                 )
             )
             # The refusal fails the connect itself.

@@ -130,7 +130,7 @@ client = moq.Client(
 
 ### Connection
 
-- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, implementation=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
+- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, mode=None, healthy=None, implementation=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
 - **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it, unless the relay is out of capacity (`TOO_MANY_REQUESTS`).
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
   - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout_unlimited=True` waits forever) and pace Happy Eyeballs.
@@ -143,7 +143,7 @@ client = moq.Client(
     - `host_name`. Verify the certificate against this name (SNI) instead of the URL's host.
   - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`idle_timeout_unlimited=True` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.kbr()`, `.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
   - `websocket=WebSocketConfig(...)`. The fallback raced against QUIC: `enabled=False` turns it off, and `delay` is QUIC's head start.
-  - `once`, `backoff`. Redial an established session with a `Backoff` when the transport drops; `once=True` dials once.
+  - `mode`, `healthy`. Use `moq.ReconnectMode.ONCE()` for a one-shot dial, or `moq.ReconnectMode.REDIAL(backoff=moq.Backoff(...), goaway=moq.Handover(...), restart=moq.Restart.REDIAL)` to redial. `healthy` controls how long a session must stay up before retry pacing resets on protocols without credential answers.
   - `implementation`. The application's product tokens, such as `"my-app/1.2"`, advertised to the peer ahead of this package's own.
   - `.session`. The established `Session` (or `None` before entering / after exit).
 - **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.

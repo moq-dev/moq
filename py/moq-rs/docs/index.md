@@ -40,6 +40,10 @@ asyncio.run(main())
    QuicConfig
    WebSocketConfig
    Backoff
+   ReconnectMode
+   Handover
+   Redirect
+   Restart
    Server
    Session
    Request

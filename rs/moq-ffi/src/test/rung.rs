@@ -45,7 +45,7 @@ async fn shaped_uplink_disables_and_resumes() {
 	let client = MoqClient::new(MoqClientConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: insecure_tls(),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		quic: MoqQuicConfig {
 			congestion_control: Some(MoqCongestionControl::bbr()),
 			..Default::default()

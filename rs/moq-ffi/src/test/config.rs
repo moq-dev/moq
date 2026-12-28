@@ -63,12 +63,18 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
-	assert_eq!(defaults.backoff.initial, Some(backoff.initial()));
-	assert_eq!(defaults.backoff.max, backoff.max());
-	assert!(!defaults.backoff.max_unlimited);
-	assert_eq!(defaults.backoff.timeout, backoff.timeout());
+	let crate::session::MoqReconnectMode::Redial {
+		backoff: configured, ..
+	} = defaults.mode.clone()
+	else {
+		panic!("default mode is once")
+	};
+	assert_eq!(configured.initial, Some(backoff.initial()));
+	assert_eq!(configured.max, backoff.max());
+	assert!(!configured.max_unlimited);
+	assert_eq!(configured.timeout, backoff.timeout());
 	let mut reapplied = moq_tokio::connection::Backoff::default();
-	defaults.backoff.clone().apply(&mut reapplied).unwrap();
+	configured.apply(&mut reapplied).unwrap();
 	assert_eq!(
 		(reapplied.initial(), reapplied.max(), reapplied.timeout()),
 		(backoff.initial(), backoff.max(), backoff.timeout())

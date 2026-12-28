@@ -54,7 +54,7 @@ void ok(moq::expected<void> result) {
 
 ```cpp
 // Subscribe.
-auto client = ok(moq::Client::init({}));   // a moq::ClientConfig; {} takes every default
+auto client = ok(moq::Client::init(moq::client_defaults()));
 auto session = ok(client->connect("https://relay.example.com").get());
 auto announced = ok(session->consume()->follow("my-stream.hang", nullptr));
 auto broadcast = ok(announced->available().get());   // the first call is never null
