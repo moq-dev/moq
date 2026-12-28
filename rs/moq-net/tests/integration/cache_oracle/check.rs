@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use moq_net::track::Start;
+use moq_net::{Error, StreamError};
 use serde::{Deserialize, Serialize};
 
 use super::script::{Case, End, Pace, Tune};
@@ -503,6 +504,23 @@ impl Report {
 			});
 		ranges.chain(widened).collect()
 	}
+
+	/// When read `index` lost the copy of group `start` it was handed to its own max age, if the group
+	/// had truly aged past the one in force then. That is final, as a group is handed out once: a
+	/// reader that widens since asks for it on a new subscription.
+	fn cut_old(&self, index: usize, topology: Topology, start: u64) -> Option<Duration> {
+		let read = &self.reads[index];
+		let mut groups = read.answers[topology as usize].groups.iter();
+		let group = groups.find(|group| group.start == start)?;
+		let old = format!("{:?}", Error::Stream(StreamError::Old));
+		if !matches!(&group.end, Some(Closed::Failed(err)) if *err == old) {
+			return None;
+		}
+		let at = group.ended_at?;
+		let tuned = read.applied(topology).filter(|(tuned, _)| *tuned <= at);
+		let max_age = tuned.last().map_or(read.live()?, |(_, tune)| tune.max_age)?;
+		self.old_at(start, at, max_age).then_some(at)
+	}
 }
 
 /// A read gets every group it asked for that nothing gave up.
@@ -537,8 +555,11 @@ fn complete(case: &Case, report: &Report, name: &str, index: usize, topology: To
 		{
 			continue;
 		}
-		// An age limit on one range never releases another that still wants the group.
-		if !first.owes(report, start) && !covering.any(|range| range.owes(report, start)) {
+		// An age limit on one range never releases another that still wants the group, but for one
+		// asked only after that limit cut the copy the reader was handed.
+		let cut = report.cut_old(index, topology, start);
+		let owes = |range: &Requested| range.owes(report, start) && cut.is_none_or(|cut| range.at <= cut);
+		if !owes(first) && !covering.any(owes) {
 			continue;
 		}
 		// A relay may evict a group before it sends it, but has to say so.
@@ -1252,6 +1273,7 @@ mod test {
 			from: 0,
 			frames: vec![(start, start.to_string())],
 			end: Some(Closed::Clean(Some(start + 1))),
+			ended_at: Some(Duration::from_secs(1)),
 		});
 		Answer {
 			groups: groups.collect(),
@@ -1484,6 +1506,100 @@ mod test {
 		let (case, mut report) = racing(Request::Fetch(1, 0), [answer(&[1]), answer(&[1]), answer(&[])]);
 		report.reads[0].at = Duration::ZERO;
 		assert_eq!(rules(judge(&case, &report)), [Rule::Owed]);
+	}
+
+	/// The rules a warm reader breaks that joined live with a 2s max age, one second in, and was
+	/// handed group 0, whose successor came at 1ms, until `end` at 3s, then widened at 4s, once `edit`
+	/// changed any of that.
+	fn cut_then_widened(end: Closed, edit: impl FnOnce(&mut Asked)) -> Vec<Rule> {
+		let live = Range::from(Start::Live {
+			min: Some(Duration::ZERO),
+			max: Some(Duration::from_secs(2)),
+		});
+		let mut warm = answer(&[0, 1]);
+		warm.groups[0].end = Some(end);
+		warm.groups[0].ended_at = Some(Duration::from_secs(3));
+		let read = Request::Subscribe(Subscription::default().with_ranges([live]));
+		let (case, mut report) = racing(read, [answer(&[0, 1]), answer(&[0, 1]), warm]);
+		report.reads[0]
+			.tunes
+			.push((Duration::from_secs(4), LIFT, vec![Topology::Warm]));
+		edit(&mut report.reads[0]);
+		rules(judge(&case, &report))
+	}
+
+	const LIFT: Tune = Tune { max_age: None, ..WIDEN };
+
+	fn old() -> Closed {
+		Closed::Failed("Stream(Old)".into())
+	}
+
+	fn ranges(read: &mut Asked) -> &mut Vec<Range> {
+		match &mut read.read {
+			Request::Subscribe(subscription) => &mut subscription.ranges,
+			Request::Fetch(..) => unreachable!("a live join"),
+		}
+	}
+
+	#[test]
+	fn a_widen_owes_no_group_its_reader_was_handed_and_outlived() {
+		assert!(cut_then_widened(old(), |_| {}).is_empty());
+	}
+
+	#[test]
+	fn a_widen_owes_a_group_cut_before_its_max_age() {
+		// Past the max age by the end of the case, but not yet when it was cut.
+		let premature = cut_then_widened(old(), |read| {
+			ranges(read)[0].start = Start::Live {
+				min: Some(Duration::ZERO),
+				max: Some(Duration::from_secs(4)),
+			};
+		});
+		assert_eq!(premature, [Rule::Owed]);
+	}
+
+	#[test]
+	fn a_widen_owes_a_group_cut_under_no_max_age() {
+		let lift = |read: &mut Asked| {
+			let lift = Tune { widen: false, ..LIFT };
+			read.tunes
+				.insert(0, (Duration::from_secs(2), lift, vec![Topology::Warm]));
+		};
+		assert_eq!(cut_then_widened(old(), lift), [Rule::Owed]);
+	}
+
+	#[test]
+	fn a_group_cut_after_the_widen_is_still_owed() {
+		let early = |read: &mut Asked| read.tunes[0].0 = Duration::from_secs(2);
+		assert_eq!(cut_then_widened(old(), early), [Rule::Owed]);
+		// Even one that keeps the live join's own max age, as the history range has none.
+		let narrow = |read: &mut Asked| {
+			let widen = Tune {
+				max_age: Some(Duration::from_secs(2)),
+				..WIDEN
+			};
+			read.tunes[0] = (Duration::from_secs(2), widen, vec![Topology::Warm]);
+		};
+		assert_eq!(cut_then_widened(old(), narrow), [Rule::Owed]);
+	}
+
+	#[test]
+	fn a_cut_group_a_history_range_covered_is_still_owed() {
+		let history = |read: &mut Asked| ranges(read).push(Range::from(Start::Oldest));
+		assert_eq!(cut_then_widened(old(), history), [Rule::Owed]);
+	}
+
+	#[test]
+	fn a_widen_owes_a_group_lost_to_anything_but_age() {
+		let cancelled = Closed::Failed("Stream(Cancel)".into());
+		assert_eq!(cut_then_widened(cancelled, |_| {}), [Rule::Owed]);
+		let stuck = |read: &mut Asked| {
+			let group = &mut read.answers[Topology::Warm as usize].groups[0];
+			(group.end, group.ended_at) = (None, None);
+		};
+		assert_eq!(cut_then_widened(old(), stuck), [Rule::Owed]);
+		let absent = |read: &mut Asked| drop(read.answers[Topology::Warm as usize].groups.remove(0));
+		assert_eq!(cut_then_widened(old(), absent), [Rule::Owed]);
 	}
 
 	#[test]

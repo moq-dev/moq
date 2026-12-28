@@ -73,11 +73,11 @@ to their merged PRs.
    bounded read through three zero-capacity relays can still receive group
    `16` empty and then `NotFound` (`Rule::Owed`). Check the original script's
    unanswered `Fetch 48` alongside it.
-10. [warm-relay-widened-live-reset-owed](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-widened-live-reset-owed.md)
+10. [warm-relay-widened-live-reset-owed](https://github.com/moq-dev/moq/pull/14669)
     (`[M]`, `Rule::Owed` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
-    a live reader with a 1 s `max_age` at a warm relay holding open group `0`
-    gets one frame of group `0`, a reset as `Old`, and never gets group `0`
-    whole after lifting `max_age` with `widen: true`.
+    a live reader handed group `0`, cut as `Old` at its own max age, never got
+    it again after lifting `max_age` with `widen: true`. That cut is final, so
+    the oracle no longer owes the group; the product did not change.
 11. [warm-relay-narrower-old-verdict](https://github.com/moq-dev/moq/pull/14662)
     (`[S]`, `Rule::Old` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
     two live readers with 1 s and 3 s `max_age` on a `0 s` track result in the

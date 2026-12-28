@@ -94,6 +94,8 @@ pub struct Delivered {
 	pub from: u64,
 	pub frames: Vec<Sample>,
 	pub end: Option<Closed>,
+	/// When its reader reached that end.
+	pub ended_at: Option<Duration>,
 }
 
 /// How a delivered group ended.
@@ -785,6 +787,7 @@ async fn receive(mut group: group::Consumer, answer: &Mutex<Answer>, epoch: kio:
 			from: group.index(),
 			frames: Vec::new(),
 			end: None,
+			ended_at: None,
 		});
 		answer.groups.len() - 1
 	};
@@ -798,5 +801,7 @@ async fn receive(mut group: group::Consumer, answer: &Mutex<Answer>, epoch: kio:
 			Err(err) => break Closed::Failed(format!("{err:?}")),
 		}
 	};
-	answer.lock().unwrap().groups[at].end = Some(end);
+	let group = &mut answer.lock().unwrap().groups[at];
+	group.end = Some(end);
+	group.ended_at = Some(kio::clock::now().saturating_duration_since(epoch));
 }

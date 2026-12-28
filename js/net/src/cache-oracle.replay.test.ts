@@ -1,11 +1,12 @@
 // Replay cache_oracle/{script,world}.rs on the viewer side of lite-07. One publisher over
 // one or two links replaces the relay chain: hop and capacity affect only relay caches.
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { Duration, sleep } from "@moq/clock";
 import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
+import { StreamCode, StreamError } from "./error.ts";
 import type { FillGroups } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { insertRun, type Run, runGaps } from "./internal.ts";
@@ -86,6 +87,8 @@ async function link(from: Producer, to: Producer, latency: Duration, cost: bigin
 
 interface Published {
 	start: bigint;
+	/** When it was created. */
+	at: bigint;
 	frames: { time: bigint; size: number }[];
 	writer: GroupProducer;
 	end: End;
@@ -110,14 +113,20 @@ class Publisher {
 	holes: Run[] = [];
 	finished = false;
 	vanished = false;
-	now = 0n;
 	fills = new Set<FillGroups>();
 
 	readonly source: track.Producer;
 	readonly maxAge: Duration | null;
-	constructor(source: track.Producer, maxAge: Duration | null) {
+	readonly #clock: () => Duration;
+	constructor(source: track.Producer, maxAge: Duration | null, clock: () => Duration) {
 		this.source = source;
 		this.maxAge = maxAge;
+		this.#clock = clock;
+	}
+
+	/** Milliseconds into the script. */
+	get now() {
+		return BigInt(Math.floor(this.#clock().asMillis()));
 	}
 
 	get newest() {
@@ -130,6 +139,17 @@ class Publisher {
 
 	open() {
 		return this.groups.filter((g) => g.end === "Open");
+	}
+
+	// Whether `group` is `budget` past its successor by now, as in check::Report::old_at.
+	old(group: Published, budget: Duration) {
+		const live = this.groups.filter((g) => g.end !== "Aborted" && g.end !== "Skipped");
+		const above = live.filter((g) => g.start > group.start);
+		if (!above.length) return false;
+		const wall = Number(this.now - above.map((g) => g.at).reduce(min));
+		const newest = Math.max(...live.map((g) => Number(last(g))));
+		const media = newest - Number(group.reach ?? above.map((g) => g.start).reduce(min));
+		return Math.max(wall, media) >= budget.asMillis();
 	}
 
 	// As in world::lookup, history answers only keys already passed, after 20 ms.
@@ -233,7 +253,7 @@ class Publisher {
 				const { frames, size, end } = "Append" in step ? step.Append : { ...step.Insert, frames: 1, size: 16 };
 				const first = textFrame(payload(start, 0, size), Timestamp.fromMillis(Number(start)));
 				const writer = "Append" in step ? this.source.appendGroup(first) : requests.createGroup(first);
-				const group: Published = { start, frames: [{ time: start, size }], writer, end: "Open" };
+				const group: Published = { start, at: this.now, frames: [{ time: start, size }], writer, end: "Open" };
 				this.groups.push(group);
 				this.groups.sort((a, b) => Number(a.start - b.start));
 				for (let i = 1; i < frames; i++) this.write(group, size);
@@ -254,11 +274,17 @@ function tune(ranges: track.Range[], options: Tune) {
 	}
 }
 
+// What a reader uses of a track and of a read of it in order.
+type Reading = Pick<track.Ordered, "nextItem" | "floor" | "tryNextSkip" | "update" | "close">;
+interface Video extends Pick<track.Consumer, "fetchGroup"> {
+	subscribe(options: track.Subscription): { ordered(): Reading };
+}
+
 class Reader {
 	source: Publisher;
 	read: Read;
 	ranges: track.Range[] = [];
-	sub?: track.Ordered;
+	sub?: Reading;
 	fetch?: bigint;
 	cancel = new AbortController();
 	cursor = 0n;
@@ -266,13 +292,16 @@ class Reader {
 	reportedSkips: Run[] = [];
 	seen = new Map<bigint, GroupConsumer>();
 	complete = new Set<bigint>();
+	// Given up for good, as this read's own max age had truly run out on them by then. Lifting it
+	// since asks for no group again that was handed out, nor one below a gap told in order.
+	outlived = new Set<bigint>();
 	done = false;
 	readError?: unknown;
 	frameError?: unknown;
 	floor?: bigint;
 	joined?: bigint;
 
-	constructor(source: Publisher, video: track.Consumer, read: Read) {
+	constructor(source: Publisher, video: Video, read: Read) {
 		this.source = source;
 		this.read = read;
 		this.joined = source.newest;
@@ -314,9 +343,9 @@ class Reader {
 		this.sub.update({ ranges: this.ranges });
 	}
 
-	async readSubscription(sub: track.Ordered) {
+	async readSubscription(sub: Reading) {
 		for (;;) {
-			let item: Awaited<ReturnType<track.Ordered["nextItem"]>>;
+			let item: Awaited<ReturnType<Reading["nextItem"]>>;
 			try {
 				item = await sub.nextItem();
 			} catch (error) {
@@ -334,6 +363,8 @@ class Reader {
 				expect(item.start).toBeGreaterThanOrEqual(this.cursor);
 				expect(item.end).toBeGreaterThan(item.start);
 				this.gaps.push(item);
+				for (const group of this.source.groups)
+					if (item.start <= group.start && group.start < item.end) this.outlive(group, item.error);
 				this.cursor = item.end;
 			} else {
 				expect(item.group.start).toBeGreaterThanOrEqual(this.cursor);
@@ -343,7 +374,7 @@ class Reader {
 		}
 	}
 
-	drainSkips(sub: track.Ordered) {
+	drainSkips(sub: Reading) {
 		for (let skip = sub.tryNextSkip(); skip; skip = sub.tryNextSkip()) {
 			expect(runGaps(this.source.skips, skip.start, skip.end)).toEqual([]);
 			insertRun(this.reportedSkips, skip.start, skip.end);
@@ -369,6 +400,7 @@ class Reader {
 				frame = await group.readFrameIndex();
 			} catch (error) {
 				if (!this.canLose(truth) && !this.historyLost()) throw error;
+				this.outlive(truth, error);
 				return;
 			}
 			if (this.cancel.signal.aborted) return;
@@ -386,8 +418,19 @@ class Reader {
 		}
 	}
 
+	// Note that `group` was just given up with `error`, if every range that wants it now is a live
+	// join whose max age it is past.
+	outlive(group: Published, error: unknown) {
+		if (!(error instanceof StreamError) || error.code !== StreamCode.Old) return;
+		const wanting = this.ranges.filter((range) => range.end === undefined || group.start <= range.end);
+		const ages = wanting.map((range) => (typeof range.start === "object" ? range.start.live.max : null));
+		const old = ages.every((max) => max !== null && this.source.old(group, max ?? Duration.ZERO));
+		if (ages.length && old) this.outlived.add(group.start);
+	}
+
 	canLose(group: Published) {
 		return (
+			this.outlived.has(group.start) ||
 			group.end === "Skipped" ||
 			group.end === "Aborted" ||
 			this.source.vanished ||
@@ -507,7 +550,8 @@ async function replay(input: Case) {
 	const source = defined(
 		route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: age(input.max_age) }),
 	);
-	const publisher = new Publisher(source, age(input.max_age));
+	let epoch = clock.now();
+	const publisher = new Publisher(source, age(input.max_age), () => clock.now().since(epoch));
 	const history = input.history ? source.requests() : undefined;
 	if (history)
 		void (async () => {
@@ -526,9 +570,8 @@ async function replay(input: Case) {
 		await clock.advance(quiet);
 		const video = defined(request.active.peek()).track("video");
 		const gap = input.pace === "Quiet" ? quiet : duration(input.pace.Racing);
-		const epoch = clock.now();
+		epoch = clock.now();
 		for (const step of input.steps) {
-			publisher.now = BigInt(clock.now().since(epoch).asMillis());
 			if (step === "Drain") {
 				if (input.twin) draining ??= links[0].drain();
 			} else if (typeof step === "string") publisher.publish(step);
@@ -539,7 +582,6 @@ async function replay(input: Case) {
 			else publisher.publish(step);
 			await clock.advance(gap);
 		}
-		publisher.now = BigInt(clock.now().since(epoch).asMillis());
 		for (const group of publisher.open()) publisher.end(group, "Whole");
 		await clock.advance(quiet.mul(2));
 		await draining;
@@ -581,3 +623,141 @@ for (const file of files) {
 		test(name, () => expect(excluded.get(name)?.length).toBeGreaterThan(0));
 	} else test(name, () => replay(input));
 }
+
+describe("a group its reader outlived", () => {
+	const live = (secs: number): Read => ({
+		Live: {
+			behind: { secs: 0, nanos: 0 },
+			history: null,
+			tune: { priority: 0, ascending: false, max_age: { secs, nanos: 0 }, widen: false },
+		},
+	});
+	const lift = (widen: boolean): Tune => ({ priority: 0, ascending: false, max_age: null, widen });
+	const old = () => new StreamError(StreamCode.Old);
+
+	// Judge a live join that reads group 2000 whole, after `script` said when it lost group 0, whose
+	// successor came at 2 s, and when it widened.
+	async function judge(read: Read, script: (reader: Reader, lose: Lose, until: Until) => Promise<void>) {
+		const clock = manual();
+		const epoch = clock.now();
+		const publisher = new Publisher({} as track.Producer, null, () => clock.now().since(epoch));
+		const writer = {} as GroupProducer;
+		for (const start of [0n, 2000n]) {
+			const frames = [{ time: start, size: 16 }];
+			publisher.groups.push({ start, at: start, frames, writer, end: "Whole", reach: start + 1n });
+		}
+		type Item = Awaited<ReturnType<Reading["nextItem"]>>;
+		const items: Item[] = [];
+		let wake = Promise.withResolvers<void>();
+		const deliver = async (item: Item) => {
+			items.push(item);
+			wake.resolve();
+			wake = Promise.withResolvers();
+			await clock.advance(Duration.ZERO);
+		};
+		const sub: Reading = {
+			async nextItem() {
+				while (!items.length) await wake.promise;
+				return items.shift();
+			},
+			floor: () => 0n,
+			tryNextSkip: () => undefined,
+			update() {},
+			close() {},
+		};
+		const video: Video = {
+			subscribe: () => ({ ordered: () => sub }),
+			fetchGroup: () => Promise.reject(new Error("a live join")),
+		};
+		const reader = new Reader(publisher, video, read);
+		type Frames = Pick<GroupConsumer, "start" | "end" | "readFrameIndex" | "close">;
+		const group = (start: bigint, readFrameIndex: Frames["readFrameIndex"]) => {
+			const frames: Frames = { start, end: start + 1n, readFrameIndex, close() {} };
+			return deliver({ kind: "group", group: frames as GroupConsumer });
+		};
+		const until: Until = async (secs) => {
+			await clock.advance(Duration.millis(secs * 1000 - clock.now().since(epoch).asMillis()));
+		};
+		const lose: Lose = {
+			cut: (error) => group(0n, () => Promise.reject(error)),
+			gap: (error) => deliver({ kind: "gap", start: 0n, end: 1n, error }),
+		};
+		await until(6);
+		await script(reader, lose, until);
+		const frame = {
+			index: 0,
+			timestamp: Timestamp.fromMillis(2000),
+			payload: new TextEncoder().encode(payload(2000n, 0, 16)),
+		};
+		const frames = [frame];
+		await group(2000n, async () => frames.shift());
+		await until(20);
+		try {
+			reader.check();
+		} finally {
+			reader.close();
+		}
+	}
+	type Until = (secs: number) => Promise<void>;
+	type Lose = Record<"cut" | "gap", (error: Error) => Promise<void>>;
+
+	for (const how of ["cut", "gap"] as const) {
+		const owed = how === "cut" ? "incomplete 0" : "gap covers live group 0";
+
+		test(`${how} at its max age is not owed to a later widen`, async () => {
+			await judge(live(5), async (reader, lose, until) => {
+				await until(7);
+				await lose[how](old());
+				reader.update(lift(true));
+			});
+		});
+
+		test(`${how} before its max age is still owed`, async () => {
+			const early = judge(live(6), async (reader, lose, until) => {
+				await until(7);
+				await lose[how](old());
+				reader.update(lift(true));
+			});
+			await expect(early).rejects.toThrow(owed);
+		});
+
+		test(`${how} for anything but age is still owed`, async () => {
+			const cancelled = judge(live(5), async (reader, lose, until) => {
+				await until(7);
+				await lose[how](new StreamError(StreamCode.Cancel));
+				reader.update(lift(true));
+			});
+			await expect(cancelled).rejects.toThrow(owed);
+		});
+	}
+
+	test("cut under no max age is still owed", async () => {
+		for (const widen of [false, true]) {
+			const lifted = judge(live(5), async (reader, lose, until) => {
+				reader.update(lift(widen));
+				await until(7);
+				await lose.cut(old());
+				reader.update(lift(true));
+			});
+			await expect(lifted).rejects.toHaveProperty("code", StreamCode.Old);
+		}
+	});
+
+	test("cut under a history range is still owed", async () => {
+		const history = judge(live(5), async (reader, lose, until) => {
+			reader.ranges.push({});
+			await until(7);
+			await lose.cut(old());
+			reader.update(lift(false));
+		});
+		await expect(history).rejects.toThrow("incomplete 0");
+	});
+
+	test("never handed out nor told is still owed", async () => {
+		const lost = judge(live(5), async (reader, _, until) => {
+			await until(7);
+			reader.update(lift(true));
+		});
+		await expect(lost).rejects.toThrow("owed group 0");
+	});
+});
