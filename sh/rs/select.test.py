@@ -91,7 +91,9 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn('name = "libfuzzer-sys"', lock)
 
     # CI runs target lints before its test build.
-    def selected(self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None):
+    def selected(
+        self, *paths, action="lint", github_actions=False, strict=False, lock_seeds=None, capture_replay=False
+    ):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -103,6 +105,8 @@ class SelectTest(unittest.TestCase):
                 "import os, sys\n"
                 "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
                 "args = sys.argv[1:]\n"
+                "if 'cache_oracle::found_bugs_stay_fixed' in ' '.join(args) and not os.getenv('SELECT_REPLAY'):\n"
+                "    raise SystemExit\n"
                 "if os.getenv('SELECT_SWEEP'):\n"
                 "    args += [os.environ['KIO_SIM_SCHEDULE'], os.environ['KIO_SIM_PROBE']]\n"
                 "os.write(fd, (' '.join(args) + '\\n').encode())\n"
@@ -128,6 +132,8 @@ class SelectTest(unittest.TestCase):
             )
             if action == "sweep":
                 env["SELECT_SWEEP"] = "1"
+            if capture_replay:
+                env["SELECT_REPLAY"] = "1"
             env.pop("CI_STRICT", None)
             # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
             env.pop("CHANGED_BASE", None)
@@ -538,6 +544,16 @@ class SelectTest(unittest.TestCase):
         self.assertIn("a_late_cursor_yields_across_missing_rows", random)
         self.assertIn("sim_client", random)
         self.assertNotIn("runtime_uring", random)
+
+    def test_moq_net_tests_replay_cache_oracle_under_random_schedule(self):
+        calls = self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("test(=cache_oracle::found_bugs_stay_fixed)", calls[1])
+        self.assertTrue(calls[1].endswith("found_bugs_stay_fixed)"))
+
+    def test_non_moq_net_tests_skip_cache_oracle_replay(self):
+        calls = self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True)
+        self.assertEqual(len(calls), 1)
 
     def test_kuic_many_reruns_the_test_build(self):
         # The same packages and features, so Cargo compiles nothing again.

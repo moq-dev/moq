@@ -431,6 +431,12 @@ case "$action" in
             run=(--no-tests=pass -E "$filter")
         fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
+        # The merge gate's default test run covers the pinned corpus under FIFO. Replay it once
+        # under the schedule and seed that exposed the schedule-dependent cache-oracle bugs too.
+        if wants moq-net; then
+            KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
+                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(=cache_oracle::found_bugs_stay_fixed)'
+        fi
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
             KUIC_TEST_MAX_PATHS=4 just rs test "${build[@]}" -E 'package(=kuic) & kind(lib)'

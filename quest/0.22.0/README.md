@@ -30,6 +30,14 @@ gateway/JS parser fuzzers and later verification waves (`kla-non-core`,
 `kuic-cc-sim`, `ts-verify`, `video-quality`) in `0.22.x` (rejected: promoting
 only 6 quests; leaving verification in `0.22.x`; promoting parser fuzzers too).
 
+Completed 2026-12-28 in [the cache-oracle sweep bug cleanup](https://github.com/moq-dev/moq/pull/14816)
+after all seventeen child fixes landed on `main`. The merge gate replays the
+pinned corpus under its default FIFO settings and under random scheduling with
+probe mode and seed `1759502628`. Nightly's replay gate from
+[#14647](https://github.com/moq-dev/moq/pull/14647) covers the corpus under
+three seeds. The broader random sweep still has the separate
+[#14495](https://github.com/moq-dev/moq/issues/14495) follow-up.
+
 Place a quest here when it fixes a bug or regression in shipped code, improves
 development velocity or test/CI confidence (including the prioritized core
 verification wave above), wraps up the `0.22.0` cut, or ports
