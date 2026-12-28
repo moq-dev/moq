@@ -1411,7 +1411,7 @@ fn spawn_export(
 				tasks.spawn(hls::export(origin.consume(), args, name, catalog, stop));
 			}
 			ExportSink::Rtmp(rtmp) => {
-				let delay = rtmp.delay.into();
+				let delay = rtmp.delay.map(Into::into);
 				if let Some(addr) = rtmp.endpoint.listen {
 					let name = require_broadcast(name, "export rtmp --listen")?;
 					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, delay));

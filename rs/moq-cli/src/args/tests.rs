@@ -913,10 +913,14 @@ fn export_values() {
 			}
 		);
 	}
-	let ExportSink::Rtmp(rtmp) = export("export rtmp --connect rtmp://host/live/key --delay 2s").sink else {
-		panic!("not RTMP");
-	};
-	assert_eq!(Duration::from(rtmp.delay), Duration::from_secs(2));
+	for endpoint in ["--connect rtmp://host/live/key", "--listen [::]:1935"] {
+		for (flag, delay) in [("", None), (" --delay 2s", secs(2)), (" --delay 0s", secs(0))] {
+			let ExportSink::Rtmp(rtmp) = export(&format!("export rtmp {endpoint}{flag}")).sink else {
+				panic!("not RTMP");
+			};
+			assert_eq!(rtmp.delay.map(Duration::from), delay, "{endpoint}{flag}");
+		}
+	}
 
 	assert_eq!(
 		export_mode("export ts --passthrough --delay 2s --follow 10s --stitch"),

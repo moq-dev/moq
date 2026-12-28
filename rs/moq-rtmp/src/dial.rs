@@ -109,18 +109,22 @@ pub struct Push<'a> {
 	/// The resolved broadcast to restream; the FLV export resolves any sibling broadcast a
 	/// rendition's catalog `broadcast` field references through its origin.
 	pub source: moq_mux::Source,
-	/// The FLV release delay and stalled-group budget. Defaults to 500 ms; zero releases
-	/// available frames immediately without deadline drops.
-	pub delay: Duration,
+	/// How far behind the source each frame is released, and how late a stalled group may fall
+	/// before it is skipped. `None`, the default, sizes it from the source: 500 ms past the
+	/// largest `delay + jitter` its catalog declares, so one that arrives in bursts, such as HLS
+	/// segments, goes out whole. Too short a delay for the source fails with
+	/// [`EmptyTrack`](moq_mux::Error::EmptyTrack); zero releases available frames immediately
+	/// without deadline drops.
+	pub delay: Option<Duration>,
 }
 
 impl<'a> Push<'a> {
-	/// Push `source` on `stream_key` with the default delay.
+	/// Push `source` on `stream_key`, as far behind it as it needs.
 	pub fn new(stream_key: &'a str, source: moq_mux::Source) -> Self {
 		Self {
 			stream_key,
 			source,
-			delay: crate::DEFAULT_DELAY,
+			delay: None,
 		}
 	}
 }
@@ -372,7 +376,7 @@ impl<S: Stream> Client<S> {
 		};
 		// As in Play::accept, restart from the current snapshot and filter all later updates.
 		let catalog = source.catalog::<()>(CatalogFormat::default()).await?.select(select);
-		let mut export = FlvExport::new(source, catalog).with_delay(crate::released(delay));
+		let mut export = crate::delayed(FlvExport::new(source, catalog), delay);
 		let mut tags = flv::TagReader::new();
 
 		loop {

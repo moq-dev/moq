@@ -217,9 +217,10 @@ async fn connect_dials_only_a_trusted_rtmps_server() {
 	] {
 		let mut listen = moq_tokio::tls::Listen::default();
 		listen.identity = Some(identity.clone());
-		let config = listen.server_config(vec![]).unwrap();
-		let server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-		let mut server = server.with_tls(crate::Tls::Optional(config));
+		let config = crate::Config {
+			tls: crate::Tls::Optional(listen.server_config(vec![]).unwrap()),
+		};
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap();
 		let url = format!("rtmps://localhost:{}/live", server.local_addr().unwrap().port());
 		let connect = Connect::new(url.parse().unwrap()).with_tls(tls);
 		// The server yields a request at play, so the dial goes on to pull.
@@ -442,7 +443,9 @@ async fn pull_round_trips_a_broadcast() {
 	kio::clock::host_time(); // real RTMP over TCP
 	let upstream = moq_tokio::origin::spawn();
 	let _broadcast = keyframe(&upstream);
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+		.await
+		.unwrap();
 	let url = format!("rtmp://{}/live", server.local_addr().unwrap());
 
 	let served = upstream.consume();

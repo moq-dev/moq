@@ -14,7 +14,7 @@ Steps:
 
 1. **Shared exporter `Delay` enum (`rs/moq-mux/src/container/`)**:
    - Define one shared `#[non_exhaustive]` exporter delay enum (e.g., `Delay::Auto` / `Delay::Fixed(Duration)` or `Delay::Source { margin }` / `Delay::Fixed(Duration)`) in `moq_mux::container` and adopt it uniformly across `flv::Export`, `mkv::Export`, `fmp4::Export`, and `ts::Export` (removing ad-hoc `with_auto_delay` shims).
-   - Coordinate with [moq_rtmp export delay](/quest/0.23/rtmp-export-source-delay.md) so RTMP and container exporters present a single consistent model.
+   - Adopt it for `moq_rtmp::{Push, Export}::delay` too (`Option<Duration>` until then, `None` for auto), so RTMP and container exporters present a single consistent model.
 2. **Clean up `container::ts` public surface (`rs/moq-mux/src/container/ts/`)**:
    - Remove duplicate public paths `ts::passthrough`, `ts::programs`, and `ts::republish` where canonical paths already exist (one path per type).
    - Remove `impl From<mpeg2ts::Error>` (now obsolete after `kodecs-mpegts` adoption) and any deprecated `decode` items.
@@ -32,4 +32,3 @@ Public API: breaking in `moq-mux` (unified container exporter `Delay` enum, remo
 ## Related
 
 - [Feature-gate moq-mux container families](/quest/0.23/mux-container-features.md) - sibling `0.23` `moq-mux` packaging cleanup
-- [Change moq_rtmp Push and Export delay to Option for source-sized default](/quest/0.23/rtmp-export-source-delay.md) - companion RTMP delay alignment
