@@ -888,7 +888,7 @@ pub struct Observation {
 	pub phase: Phase,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 impl Observation {
 	/// A first session serving over `transport` at `version`, for tests standing in for a dial.
 	pub fn connected(transport: crate::Transport, version: Version) -> Self {

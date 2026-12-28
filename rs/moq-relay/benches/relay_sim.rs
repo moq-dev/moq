@@ -36,7 +36,7 @@
 //! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
 //! `retained_bytes` reads what the relays still hold once the run ends.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_sim`, and replay or
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_sim`, and replay or
 //! pick a seed with `KIO_SIM_SEED`.
 #![expect(
 	deprecated,

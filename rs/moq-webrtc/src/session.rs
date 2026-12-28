@@ -270,7 +270,7 @@ impl Session {
 				Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
 				Err(crate::ice::Error::Full) => return Err(Error::SessionLimit),
 				Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
-				#[cfg(any(feature = "client", feature = "test-support"))]
+				#[cfg(any(feature = "client", feature = "_test"))]
 				Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 			}
 		}

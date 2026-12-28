@@ -157,9 +157,9 @@ kio = { path = "../kio", features = ["sim"] }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.
-moq-relay = { path = "../moq-relay", default-features = false, features = ["_kixel", "test-support"] }
+moq-relay = { path = "../moq-relay", default-features = false, features = ["_kixel", "_test"] }
 # The scripted RTSP server `import rtsp` pulls from.
-moq-rtsp = { path = "../moq-rtsp", features = ["test-support"] }
+moq-rtsp = { path = "../moq-rtsp", features = ["_test"] }
 # Applies the finite bufferbloat queue to redundant-ingest acceptance tests.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # `examples/ts-roundtrip.rs` calls the gateway over its simulated network.

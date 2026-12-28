@@ -468,7 +468,7 @@ pub struct Options {
 
 	/// What peer dials go from in place of real sockets, for tests on `kio::clock::sim`;
 	/// see [`moq_tokio::client::Sim`]. `None` dials over sockets.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<moq_tokio::client::Sim>,
 }
 

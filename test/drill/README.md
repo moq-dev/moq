@@ -195,7 +195,7 @@ and the edge withdraws the route with the link up. Simulated time cannot
 advance during a host stall. Each run draws a fresh schedule seed and
 prints `KIO_SIM_SEED=...` on failure to replay it.
 
-The lane builds only with moq-relay's `test-support` feature, which the gate's
+The lane builds only with moq-relay's `_test` feature, which the gate's
 workspace build turns on and `just test drill` passes; a build without it, such
 as `just rs windows-test`, runs every other drill's loopback lane and skips
 this one.

@@ -604,7 +604,7 @@ impl Cluster {
 		}
 		self.shared.peer_quic.dial(&mut config.quic);
 		config.dialer = self.shared.dialer.clone();
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		{
 			config.sim = self.shared.sim.clone();
 		}

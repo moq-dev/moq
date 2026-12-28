@@ -1,7 +1,7 @@
 //! A scripted RTSP server for tests: answers DESCRIBE, SETUP, and PLAY, then sends the RTP a
 //! test writes over the TCP-interleaved channels.
 //!
-//! Behind the `test-support` feature, so downstream tests such as `moq-cli`'s can drive it.
+//! Behind the `_test` feature, so downstream tests such as `moq-cli`'s can drive it.
 
 use std::sync::Arc;
 

@@ -53,7 +53,7 @@ name = "interop-echo"
 path = "../../test/interop/clients/rust/echo.rs"
 
 # A package of its own rather than moq-cli examples: examples build with moq-cli's
-# dev-dependencies, whose test-only features (moq-relay's `test-support` among
+# dev-dependencies, whose test-only features (moq-relay's `_test` among
 # them) recompiled the whole graph a second time. Built in the same cargo call as
 # the relay and CLI, these share every compilation with them.
 [dependencies]

@@ -41,7 +41,6 @@ Public API: adds the promoted items above; removes the listed features (breaking
 - [Require an explicit group end on finish](/quest/0.23/group-finish-end.md) - gives the promoted bounded fills a supported way to close a cut copy
 - [Enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - settles the wire the `_kixel` features gate
 - [Rename Cluster::tunnels() to Cluster::kixel() and expose cohesive relay Kixel embedder API](/quest/0.23/relay-kixel-embedder-api.md) - renames `Cluster::tunnels()` to `Cluster::kixel()` before `_kixel` promotes into semver public API
-- [Rename public test-support Cargo feature to _test across all workspace crates](/quest/0.23/rename-test-support-to-private-test.md) - ensures `_test` stays strictly dev/test-only under the new `cargo metadata` check
 
 ## Related
 

@@ -15,9 +15,9 @@ categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
-_fuzz = ["test-support"]
+_fuzz = ["_test"]
 # A scripted RTSP server for downstream integration tests, such as `moq-cli`'s.
-test-support = ["dep:base64", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync"]
+_test = ["dep:base64", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync"]
 
 # Pure library: pulls one RTSP session into a caller's broadcast. The CLI lives in
 # `moq-cli` (`moq import rtsp`), which owns reconnect and identities.
@@ -42,7 +42,7 @@ hang = { path = "../hang" }
 # A clock only the stall tests move, so a loaded runner never fires a deadline early.
 kio = { path = "../kio", features = ["manual"] }
 # The benches script the fake cameras.
-moq-rtsp = { path = ".", features = ["test-support"] }
+moq-rtsp = { path = ".", features = ["_test"] }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 tracing-test = { workspace = true }

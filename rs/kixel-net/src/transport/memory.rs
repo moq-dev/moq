@@ -402,14 +402,14 @@ impl Closer {
 
 /// What one side of a pair still holds, read without keeping it alive, for the session fuzz
 /// target's leak check.
-#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 pub struct Held {
 	side: std::sync::Weak<Side>,
 	conn: Arc<Conn>,
 	local: usize,
 }
 
-#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 impl Held {
 	/// Whether any handle to this side's session is alive.
 	pub fn session(&self) -> bool {
@@ -426,7 +426,7 @@ impl Held {
 	}
 }
 
-#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 impl Session {
 	/// Watch what this side holds; see [`Held`].
 	pub fn held(&self) -> Held {

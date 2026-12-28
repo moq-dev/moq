@@ -152,7 +152,7 @@ class SelectTest(unittest.TestCase):
             return calls.read_text().splitlines() if calls.exists() else []
 
     def test_nextest_launcher_selects_workspace(self):
-        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support"]
+        features = [*DEVICE_FEATURES.split(), "moq-relay/_test"]
         features += [feature for feature in target_features("tests") if feature not in features]
         bench_features = sorted({feature.split("/", 1)[1] for feature in target_features("benches-examples")})
         for github_actions in (False, True):
@@ -492,7 +492,7 @@ class SelectTest(unittest.TestCase):
             features = re.search(r"--features (moq-cli.*?) --lib", calls.read_text()).group(1).split()
             self.assertIn("moq-cli/play", features)
             self.assertIn("moq-net/_fuzz", features)  # Its fuzz-seeds example needs it.
-            self.assertNotIn("moq-relay/test-support", features)
+            self.assertNotIn("moq-relay/_test", features)
             self.assertEqual(targets("sh/rs/cross-lint.sh", "--wasm"), {"wasm32-wasip1"})
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
@@ -1062,7 +1062,7 @@ class SelectTest(unittest.TestCase):
         for bench, feature in (
             ("rs/moq-stats/benches/producer_tick.rs", "bench"),
             ("rs/moq-net/benches/codec.rs", "_fuzz"),
-            ("rs/moq-relay/benches/session.rs", "test-support"),
+            ("rs/moq-relay/benches/session.rs", "_test"),
             ("rs/kuic/benches/wire.rs", "_fuzz"),
         ):
             with self.subTest(bench=bench):

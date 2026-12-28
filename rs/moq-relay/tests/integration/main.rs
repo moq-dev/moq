@@ -12,39 +12,39 @@
 
 mod activity;
 mod auth_lifetime;
-// Its listeners are the simulator (`test-support`) and the io_uring workers.
-#[cfg(any(feature = "test-support", uring))]
+// Its listeners are the simulator (`_test`) and the io_uring workers.
+#[cfg(any(feature = "_test", uring))]
 mod bitrate_caps;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod cache_pins;
 mod certificate_chain;
 mod cluster_close;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod cluster_drain;
 mod cluster_idle;
 mod cluster_one_socket;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod cluster_peers;
 mod cluster_reset;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod cluster_two_sessions;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod cluster_unknown;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod connection;
 mod docs;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod drain;
 mod drain_dialed;
 mod drain_http;
 mod egress;
 mod embed;
 // `kio::clock::sim::Replay` seeds each case through glibc's `getrandom`.
-#[cfg(all(feature = "test-support", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "_test", target_os = "linux", target_env = "gnu"))]
 mod fault_schedules;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod federation;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod goaway_cluster;
 mod handoff;
 mod hidden_cluster;
@@ -53,12 +53,12 @@ mod lan_mesh;
 mod logs;
 mod memory;
 mod peer_limits;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod peer_link;
 mod public_rules;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod publisher_cap;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod quic_sim;
 mod refusals;
 mod released_cli;
@@ -68,22 +68,22 @@ mod session_revalidate;
 mod shutdown_signal;
 mod smoke;
 mod stack;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod stalled_reader;
 mod startup;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod stats_cache;
 mod tenant_matrix;
 // Rotations are awaited through the OS file watcher, whose timing only Linux keeps short.
 #[cfg(target_os = "linux")]
 mod tls_metrics;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod transport_peer_history;
 mod tunnels;
 mod upstream_links;
 mod wire_stats;
 
-#[cfg(all(feature = "test-support", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "_test", target_os = "linux", target_env = "gnu"))]
 kio::clock::sim::replayable!();
 
 /// Keep small loopback fixtures independent of host memory and cgroup pressure.

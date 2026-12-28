@@ -264,7 +264,7 @@ impl Pressure {
 		// A simulator has no host memory-pressure timeline. Keeping the fallback on its
 		// clock also keeps every governor wake scheduler-local, so the cross-thread wake
 		// probe continues to cover the simulated relay rather than an OS poll thread.
-		#[cfg(any(test, feature = "test-support"))]
+		#[cfg(any(test, feature = "_test"))]
 		if kio::clock::sim::is_running() {
 			return Ok(Self::Interval);
 		}

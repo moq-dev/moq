@@ -37,7 +37,7 @@
 //! holds its peer's initial announcements, or until its handover ends.
 
 mod dials;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod model;
 mod redirect;
 #[cfg(test)]
@@ -97,7 +97,7 @@ const PROBE_MAX: Duration = Duration::from_secs(300);
 /// redirecting in a loop then wait out this backoff and count against the timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Backoff {
 	/// Delay before the first redial. Later delays grow from it, so zero turns retry
 	/// waiting off entirely; an immediate close still counts as a failed attempt and
@@ -135,7 +135,7 @@ impl Default for Backoff {
 /// How a connection hands over to a new session after a peer's GOAWAY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Handover {
 	/// What to do with the URI the GOAWAY names. Defaults to [`Redirect::SameHost`].
 	pub redirect: Redirect,
@@ -163,7 +163,7 @@ impl Default for Handover {
 /// What to do when a peer's GOAWAY names no URI, meaning it is restarting where we reached it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Restart {
 	/// Redial the same addresses at once while the drained session keeps serving. Right for
 	/// an address that can lead to another node, such as a fleet name a fresh resolve moves
@@ -186,7 +186,7 @@ pub enum Restart {
 /// Whether a connection ends after its first session or redials after failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Mode {
 	/// Connect once and end when the session ends.
 	Once,
@@ -214,7 +214,7 @@ impl Default for Mode {
 /// The whole connect policy for one peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub struct Config {
 	/// Whether to connect once or redial with the nested policy.
 	pub mode: Mode,
@@ -302,7 +302,7 @@ impl Config {
 /// Whether [`Reconnect::set_targets`] moves a live session whose target is still listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum TargetSwitch {
 	/// Keep the session. The next redial walks the new list.
 	#[default]
@@ -336,7 +336,7 @@ impl Target for Url {
 /// and the peer's answer rather than the error's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Verdict {
 	/// This address failed; try the next, then back off and retry.
 	Retry,
@@ -354,7 +354,7 @@ pub enum Verdict {
 /// A failure the policy itself decides on.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Failure {
 	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
 	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
@@ -565,7 +565,7 @@ enum Step<A, E, H> {
 /// The policy owns all ordering, including polls that emit more than one action.
 /// S is a watched session, P a pending signature, D the credentials previewed
 /// for a probe. The environment supplies their observations and consumes effects.
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq))]
 struct Core<A, E, S, P, D, C> {
 	io: C,
 	retry_from_startup: bool,
@@ -604,7 +604,7 @@ struct Core<A, E, S, P, D, C> {
 	renewed: bool,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Phase<A, S, P, D> {
 	/// Walk the targets, unless the tokens ended.
 	Start,
@@ -629,13 +629,13 @@ enum Phase<A, S, P, D> {
 	Done,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Dialing {
 	index: usize,
 	deadline: Option<(Instant, Failure)>,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Live<A, S, P, D> {
 	session: S,
 	since: Instant,
@@ -684,7 +684,7 @@ impl<A: Clone + PartialEq, S, P, D> Live<A, S, P, D> {
 	}
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Stage {
 	/// The dial deadline continues to run until a credential answer.
 	Pending(Option<(Instant, Failure)>),
@@ -703,14 +703,14 @@ impl Stage {
 }
 
 /// Probing the preferred transport while the live session runs on a fallback.
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 struct Probe<P, D> {
 	/// The wait before the next probe, before jitter.
 	delay: Duration,
 	state: Probing<P, D>,
 }
 
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "_test", derive(Clone, PartialEq, Eq, Hash))]
 enum Probing<P, D> {
 	/// The next probe is due at this instant.
 	Due(Instant),

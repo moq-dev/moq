@@ -24,6 +24,6 @@ With `default-features = false`, use `Server::bind` with `whip::accept` or
   then call `client.pull(Pull::new(url, &publisher, path))` for WHEP or
   `client.publish(Push::new(url, source))` for WHIP. Await each call for the session's lifetime.
 
-The `test-support` feature enables simulated networking for tests.
+The `_test` feature enables simulated networking for tests.
 
 [WebRTC gateway](https://doc.moq.dev/bin/webrtc) · [API reference](https://docs.rs/moq-webrtc) · [Source](https://github.com/moq-dev/moq/blob/main/rs/moq-webrtc/src/lib.rs)

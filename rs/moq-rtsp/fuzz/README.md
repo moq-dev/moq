@@ -23,7 +23,7 @@ run's minimized corpus, and uploads failure inputs as workflow artifacts.
 The target body is not in the shim in `fuzz/fuzz_targets/moq-rtsp/`; it is in `moq-rtsp`'s
 `fuzz` module (`src/fuzz.rs`, and `src/client/fuzz.rs` for the client's private settings),
 so `just check` replays it on the pinned stable toolchain. Each input binds the crate's
-scripted camera (`fake`, behind `test-support`) on loopback and pulls it with the real
+scripted camera (`fake`, behind `_test`) on loopback and pulls it with the real
 client, on host time. `just rs fuzz` regenerates `fuzz/seeds/rtsp/` from
 `moq_rtsp::fuzz::seeds()` before each run: a session per presentation that starts on a
 keyframe, and for `rtsp_describe` the scripted camera's own responses ahead of it. See [moq-mux's README](../../moq-mux/fuzz/README.md) for the corpus layout and

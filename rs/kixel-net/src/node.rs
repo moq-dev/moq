@@ -36,7 +36,7 @@ impl NodeId {
 	}
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 impl NodeId {
 	/// The node a test session assigns its peer when the test doesn't care which: far from
 	/// the small ids tests give origins and hops, so it never excludes one of theirs.

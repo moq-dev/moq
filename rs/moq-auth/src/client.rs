@@ -136,7 +136,7 @@ impl<T: Server> Client<T> {
 	/// on its own, since nothing else bounds it.
 	///
 	/// The driver runs on the current Tokio runtime or on the active simulator
-	/// with `test-support`. The simulator only supports in-process transports.
+	/// with `_test`. The simulator only supports in-process transports.
 	/// Take [`reported`](lease::Consumer::reported) before closing the lease and await it after the close.
 	pub async fn connect(&self, request: Request) -> crate::Result<lease::Consumer> {
 		let context = Context::new(request.clone(), self.identity.clone());
@@ -540,7 +540,7 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 		started: Instant::now(),
 	};
 	// The driver must outlive the session to report its end.
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	if kio::clock::sim::is_running() {
 		drop(kio::clock::sim::spawn(driver.run()));
 		return Ok(consumer);

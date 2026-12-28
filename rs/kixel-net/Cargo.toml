@@ -29,7 +29,7 @@ _kixel = []
 _wire = []
 
 # Test-only constants and helpers for downstream crates' dev-dependencies. Off by default.
-test-support = []
+_test = []
 
 [dependencies]
 arrayvec = "0.7"

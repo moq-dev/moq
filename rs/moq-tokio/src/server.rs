@@ -236,7 +236,7 @@ pub struct Config {
 
 	/// Decline MoQ Solicit, acting as a moq-transport peer without it. A test's door, not a
 	/// setting.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub decline_solicit: bool,
 
 	/// Tracks accepted transports through their handshake and session lifetime.
@@ -282,7 +282,7 @@ pub struct Config {
 
 	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
 	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<crate::quic::driver::sim::Host>,
 }
 
@@ -348,7 +348,7 @@ impl Config {
 	/// [`implementation`](Self::implementation).
 	pub fn server(&self) -> crate::Result<moq_net::Server> {
 		let mut server = self.listen.server()?;
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		{
 			server = server.with_solicit(!self.decline_solicit);
 		}
@@ -383,7 +383,7 @@ impl Config {
 			relay: self.relay.clone(),
 			tls: self.tls.clone(),
 			implementation: self.implementation.clone(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			decline_solicit: self.decline_solicit,
 			quic: self.quic.clone(),
 			#[cfg(feature = "_kixel")]
@@ -395,7 +395,7 @@ impl Config {
 			admission: self.admission.clone(),
 			demux: self.demux.clone(),
 			streams: Streams::default(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim: self.sim.clone(),
 		}
 	}
@@ -506,7 +506,7 @@ impl Server {
 			link,
 			tls: _,
 			implementation: _,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 				decline_solicit: _,
 			websocket,
 			publisher,
@@ -514,7 +514,7 @@ impl Server {
 			stats,
 			demux,
 			streams: prebound,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = config;
 
@@ -553,7 +553,7 @@ impl Server {
 					member,
 					tls: tls.clone().expect("QUIC needs TLS"),
 					demux: demux.clone(),
-					#[cfg(feature = "test-support")]
+					#[cfg(feature = "_test")]
 					sim: sim.clone(),
 				})
 			})

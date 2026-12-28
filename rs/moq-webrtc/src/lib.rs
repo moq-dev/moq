@@ -59,7 +59,7 @@ pub mod client;
 pub mod fuzz;
 mod rate;
 pub mod server;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 mod task;
 

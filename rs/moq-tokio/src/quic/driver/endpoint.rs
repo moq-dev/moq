@@ -176,7 +176,7 @@ impl Endpoint {
 	/// Run an endpoint on `socket`, serving incoming connections if [`Config::server`] is set
 	///
 	/// Connections run on the caller's tokio runtime, else moq-tokio's fallback. On a worker
-	/// pool, real sockets share a dedicated I/O thread. With `test-support`, endpoints made
+	/// pool, real sockets share a dedicated I/O thread. With `_test`, endpoints made
 	/// inside `kio::clock::sim::run` run on the simulator.
 	pub fn new(config: Config, socket: impl Into<Socket>) -> Result<Self, Error> {
 		Self::start(config, socket.into(), None, std::convert::identity)

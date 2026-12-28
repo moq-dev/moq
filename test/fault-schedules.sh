@@ -19,5 +19,5 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLO
 # Known failures keep their replays, so only a failing sweep leaves them behind.
 TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/fault-schedules.XXXXXX")
 export TMPDIR
-just rs test -P sweep --success-output final -p moq-relay --release --features test-support --test integration -E "test($meshes)"
+just rs test -P sweep --success-output final -p moq-relay --release --features _test --test integration -E "test($meshes)"
 rm -rf "$TMPDIR"

@@ -38,7 +38,7 @@ enum Dial {
 	/// Real sockets on loopback.
 	Real(url::Url),
 	/// A simulated host serving at `addr`, trusting `fingerprints`.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Sim {
 		network: driver::sim::Network,
 		addr: SocketAddr,
@@ -60,7 +60,7 @@ impl Dial {
 					.expect("client init")
 					.with_reconnect(false)
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim {
 				network, fingerprints, ..
 			} => {
@@ -78,7 +78,7 @@ impl Dial {
 	fn addr(&self) -> SocketAddr {
 		match self {
 			Dial::Real(url) => ([127, 0, 0, 1], url.port().unwrap()).into(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { addr, .. } => *addr,
 		}
 	}
@@ -86,7 +86,7 @@ impl Dial {
 	fn url(&self) -> url::Url {
 		match self {
 			Dial::Real(url) => url.clone(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { addr, .. } => format!("moqt://{addr}/room").parse().unwrap(),
 		}
 	}
@@ -96,7 +96,7 @@ impl Dial {
 		let _ = host;
 		let socket: driver::endpoint::Socket = match self {
 			Dial::Real(..) => std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Dial::Sim { network, .. } => (Box::new(network.bind(SocketAddr::new(host, 4433)))
 				as Box<dyn driver::endpoint::AsyncUdpSocket>)
 				.into(),
@@ -389,7 +389,7 @@ async fn window_opens_once_admitted(dial: &Dial, admissions: &mut Admissions, ho
 }
 
 /// The relay on kio's QUIC simulator, serving through an embedder that answers each admission.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod sim {
 	use std::{net::SocketAddr, time::Duration};
 

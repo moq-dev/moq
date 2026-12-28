@@ -49,7 +49,7 @@ pub struct Config {
 
 	/// Decline MoQ Solicit, acting as a moq-transport peer without it. A test's door, not a
 	/// setting.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub decline_solicit: bool,
 
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
@@ -63,7 +63,7 @@ pub struct Config {
 
 	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
 	/// `None` dials over sockets.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<Sim>,
 }
 
@@ -77,7 +77,7 @@ impl From<crate::connect::Config> for Config {
 }
 
 /// What a [`Client`] dials from in place of real sockets, for tests on `kio::clock::sim`.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[derive(Clone, Debug)]
 pub enum Sim {
 	/// The simulated host the QUIC endpoint binds on, at the configured bind port, in place of
@@ -137,11 +137,11 @@ enum Transports {
 		quic: bool,
 		websocket: bool,
 	},
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Host {
 		quic: bool,
 	},
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	Network,
 }
 
@@ -156,9 +156,9 @@ impl Transports {
 		}
 		let (quic, websocket) = match self {
 			Self::Sockets { quic, websocket } => (quic, websocket),
-			#[cfg(any(test, feature = "test-support"))]
+			#[cfg(any(test, feature = "_test"))]
 			Self::Network => return Ok(()),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Self::Host { quic } => {
 				if !simulated_scheme(scheme) {
 					return Err(Error::SimScheme(scheme.to_string()));
@@ -209,7 +209,7 @@ impl Config {
 			if self.connect.bind.is_some() {
 				return Err(Error::DialerConflict("connect.bind"));
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			if self.sim.is_some() {
 				return Err(Error::DialerConflict("sim"));
 			}
@@ -229,7 +229,7 @@ impl Config {
 		}
 		let quic = quic && self.dialer.as_ref().is_none_or(crate::quic::Dialer::is_running);
 		let client_cert = crate::tls::has_client_cert(&tls);
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		{
 			if matches!(self.sim, Some(Sim::Host(_)))
 				|| self.dialer.as_ref().is_some_and(crate::quic::Dialer::is_simulated)
@@ -264,11 +264,11 @@ impl Config {
 			tls: _,
 			implementation,
 			healthy,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			decline_solicit,
 			quic,
 			dialer,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = self;
 
@@ -298,17 +298,17 @@ impl Config {
 			(runs_quic, None) => match runs_quic {
 				// Every dial goes through the network, so a bound socket would only run its
 				// driver on a real runtime beside the simulator.
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				_ if matches!(sim, Some(Sim::Network(_))) => None,
-				#[cfg(not(feature = "test-support"))]
+				#[cfg(not(feature = "_test"))]
 				true => Some(crate::quic::Client::new(&config, &trust, &quic, provider)?),
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				true => Some(match sim.clone() {
 					Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &trust, &quic, provider, host)?,
 					_ => crate::quic::Client::new(&config, &trust, &quic, provider)?,
 				}),
 				// A simulated host reaches its network only over QUIC.
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
 				false => None,
 			},
@@ -340,7 +340,7 @@ impl Config {
 		{
 			moq = moq.with_ietf(config.ietf);
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		{
 			moq = moq.with_solicit(!decline_solicit);
 		}
@@ -370,7 +370,7 @@ impl Config {
 			dialer: None,
 			#[cfg(test)]
 			prober: None,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			network: match sim {
 				Some(Sim::Network(network)) => Some(network),
 				_ => None,
@@ -430,7 +430,7 @@ pub struct Client {
 	#[cfg(test)]
 	pub(crate) prober: Option<std::sync::Arc<Prober>>,
 	/// Where every dial goes instead of the network; see [`Sim::Network`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	network: Option<crate::sim::Network>,
 }
 
@@ -670,7 +670,7 @@ impl Client {
 	/// Check a configured peer here to refuse it up front rather than redial it forever.
 	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
 		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
 			return Transports::Host { quic }.dialable(url, self.client_cert);
 		}
@@ -678,7 +678,7 @@ impl Client {
 		if self.dialer.is_some() {
 			return Transports::Network.dialable(url, self.client_cert);
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if self.network.is_some() {
 			return Transports::Network.dialable(url, self.client_cert);
 		}
@@ -774,7 +774,7 @@ impl Client {
 		if let Some(dialer) = &self.dialer {
 			return dialer(addr, moq, record.clone()).await;
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if let Some(network) = &self.network {
 			let link = network.dial(addr.url().clone(), self.versions.clone()).await?;
 			let (session, driver) = moq.connect(moq_net::clock::Instant::now(), link).await?;
@@ -1250,7 +1250,7 @@ where
 
 /// Whether a client on a simulated host can dial `scheme`: only QUIC's, without the `http://`
 /// bootstrap's fetch over TCP.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn simulated_scheme(scheme: &str) -> bool {
 	matches!(scheme, "https" | "moqt" | "moql")
 }

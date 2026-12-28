@@ -10,7 +10,7 @@ use super::Failure;
 /// new endpoint needs. Nothing from the current session is copied onto it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-#[cfg_attr(feature = "test-support", derive(Hash))]
+#[cfg_attr(feature = "_test", derive(Hash))]
 pub enum Redirect {
 	/// Follow any URI that does not downgrade the scheme, letting the peer name the
 	/// host as well as the port.

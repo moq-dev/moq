@@ -401,10 +401,10 @@ impl Drop for Locked<'_> {
 }
 
 /// Whether a node still exists, without keeping it alive.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 pub struct WeakNode(std::sync::Weak<Mutex<State>>);
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 impl WeakNode {
 	/// Whether the referenced node still has strong handles.
 	pub fn alive(&self) -> bool {
@@ -414,7 +414,7 @@ impl WeakNode {
 
 impl Node {
 	/// A handle that does not keep this node alive.
-	#[cfg(any(test, feature = "test-support"))]
+	#[cfg(any(test, feature = "_test"))]
 	pub fn downgrade(&self) -> WeakNode {
 		WeakNode(Arc::downgrade(&self.state))
 	}
@@ -842,7 +842,7 @@ impl Stream {
 	}
 
 	/// The next message to send the peer already queued, without waiting.
-	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 	pub fn try_wire(&self) -> Option<Msg> {
 		loop {
 			// Checked under the read lock, which wakes no waiter when nothing is queued.
@@ -877,7 +877,7 @@ impl Stream {
 	}
 
 	/// The next change to what the session serves already queued, without waiting.
-	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
+	#[cfg(any(test, feature = "_fuzz", feature = "_test"))]
 	pub fn try_serve(&self) -> Option<Output> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
 		let empty = self.queue.read().serve.is_empty();

@@ -61,14 +61,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 use std::task::Poll;
 use std::time::Duration;
 
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 use crate::ice::Transmit;
 use crate::ice::{Answer, Inbound, Link, Packet};
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 use bytes::Bytes;
 use kio::clock::Instant;
 use kuic_sock::udp::{RecvMeta, UdpSocketState};
@@ -352,7 +352,7 @@ impl Registry {
 	}
 
 	/// Drop every session, ending each one's inbound, and refuse new ones.
-	#[cfg(any(feature = "demux", feature = "test-support"))]
+	#[cfg(any(feature = "demux", feature = "_test"))]
 	fn close(&mut self) {
 		self.closed = true;
 		self.by_ufrag.clear();
@@ -770,13 +770,13 @@ impl Mux {
 		Self::fed(Arc::new(webrtc), local, ice_candidates)
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
 		let addr = socket.local_addr();
 		Self::fed(Arc::new(socket), addr, &[])
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn assert_idle(&self) {
 		let registry = self.registry.lock().unwrap();
 		assert!(registry.by_ufrag.is_empty() && registry.by_addr.is_empty() && registry.checks.is_empty());
@@ -796,7 +796,7 @@ impl Mux {
 	}
 
 	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
-	#[cfg(any(feature = "demux", feature = "test-support"))]
+	#[cfg(any(feature = "demux", feature = "_test"))]
 	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let candidates = server_candidates(ice_candidates, local, routed_ip)?;
 		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
@@ -940,18 +940,18 @@ fn dispatch(registry: &Mutex<Registry>, src: SocketAddr, dst_ip: Option<IpAddr>,
 }
 
 /// A datagram a [`Feed`] delivers: its contents, its source, and the local IP it reached.
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 type Fed = (Bytes, SocketAddr, Option<IpAddr>);
 
 /// A port shared with other stacks, which delivers the WebRTC media path and sends
 /// replies from the same port.
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 trait Feed: Transmit {
 	/// The next datagram, or `None` once nothing more will arrive.
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>>;
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 impl Feed for kuic::sim::udp::Socket {
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>> {
 		self.poll_recv(waiter)
@@ -979,7 +979,7 @@ impl Transmit for WebRtc {
 }
 
 /// Route everything `feed` delivers until it ends, then close every session.
-#[cfg(any(feature = "demux", feature = "test-support"))]
+#[cfg(any(feature = "demux", feature = "_test"))]
 async fn follow<F: Feed>(feed: Arc<F>, registry: Arc<Mutex<Registry>>) {
 	// Listeners on other threads can keep the feed ready forever, and tokio's budget cannot
 	// see a kio poll, so this yields on its own to let the sessions it feeds run.

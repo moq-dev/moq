@@ -62,7 +62,7 @@ moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # The benches bind on the simulated network, and the tests cover the shared port.
 moq-srt = { path = ".", features = ["_sim", "demux"] }
 # The shared port's QUIC listener on the simulated network.
-moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["_test"] }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "process", "rt-multi-thread", "test-util", "time"] }
 tracing-subscriber = { workspace = true }
@@ -73,7 +73,7 @@ workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
 # A relay on io_uring workers, whose port the shared-port tests also run on.
-moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support", "uring"] }
+moq-relay = { path = "../moq-relay", default-features = false, features = ["_test", "uring"] }
 moq-uring = { path = "../moq-uring", default-features = false }
 
 [[bench]]

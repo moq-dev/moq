@@ -1,6 +1,6 @@
 //! An async QUIC driver: [`kuic`]'s state machine on tokio sockets and timers.
 //!
-//! Public only with the `test-support` feature, for tests, benches, and the QUIC interop
+//! Public only with the `_test` feature, for tests, benches, and the QUIC interop
 //! example: it can change in any release. MoQ sessions reach it through `connect` and `listen`.
 //!
 //! It exposes kuic streams and datagrams with:
@@ -61,7 +61,7 @@ mod mutex;
 pub mod recv;
 mod runtime;
 pub mod send;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 
 pub(crate) use kio::clock::Instant;

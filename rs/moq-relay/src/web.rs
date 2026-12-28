@@ -468,7 +468,7 @@ impl Web {
 	}
 
 	/// Current served fingerprints, for a programmatic test fixture.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn certificate_fingerprints(&self) -> Vec<String> {
 		self.state.certificates.fingerprints()
 	}

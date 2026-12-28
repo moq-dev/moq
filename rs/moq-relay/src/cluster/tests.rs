@@ -1885,7 +1885,7 @@ async fn a_rotated_token_file_reaches_the_dials() {
 
 /// What the peer's decider saw for one credential: whether it was presented in
 /// band on a live session, and the token, from SETUP or the dialed `?jwt=`.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Presented {
 	attached: bool,
@@ -1896,7 +1896,7 @@ struct Presented {
 /// and report every credential `b`'s decider saw, how many sessions `b` accepted,
 /// and whether the first session's lease ended, all on the simulator's clock. The
 /// decider refuses the first `refuse` sessions dialed after the change.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 async fn rotate_over(version: &'static str, new: Option<&'static str>, refuse: usize) -> (Vec<Presented>, usize, bool) {
 	use std::time::Duration;
 
@@ -1973,7 +1973,7 @@ async fn rotate_over(version: &'static str, new: Option<&'static str>, refuse: u
 /// A new peer token reaches the peer's decider over every wire, once per attempt: in band on
 /// lite-07, whose session lives on, and otherwise on a session that takes over before the old one
 /// drains. One the peer refuses is tried again, and removing the token takes a session without one.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_rotated_peer_token_reaches_the_peer() {
 	type Row = (
@@ -2015,7 +2015,7 @@ fn a_rotated_peer_token_reaches_the_peer() {
 }
 
 /// Run `test` on the simulator, on a thread with room for the relay's large futures.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn run_sim<T: Send + 'static, F: std::future::Future<Output = T> + 'static>(
 	test: impl FnOnce() -> F + Send + 'static,
 ) -> T {

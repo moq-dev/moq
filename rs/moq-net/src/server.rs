@@ -135,8 +135,8 @@ impl Server {
 	/// Whether to offer MoQ Solicit on moq-transport, which every session does. Off acts as a
 	/// moq-transport peer without it.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn with_solicit(mut self, solicit: bool) -> Self {
 		self.extensions.solicit = solicit;
 		self

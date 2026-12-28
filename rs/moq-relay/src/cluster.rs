@@ -103,7 +103,7 @@ pub(crate) struct Shared {
 	/// clone and every future holding one would copy it, on the stack in debug builds.
 	connect: Option<Arc<moq_tokio::client::Config>>,
 	/// What peer dials go from in place of real sockets; see [`Options::sim`].
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	sim: Option<moq_tokio::client::Sim>,
 	/// A successor cannot inherit a fixed dial port from its predecessor.
 	pub(crate) handoff: bool,
@@ -264,7 +264,7 @@ impl Cluster {
 			stats_observer,
 			stats_hold,
 			shutdown,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = options;
 		let deprecated = config.deprecated();
@@ -377,7 +377,7 @@ impl Cluster {
 				peer_quic: peer.quic,
 				config,
 				connect: None,
-				#[cfg(feature = "test-support")]
+				#[cfg(feature = "_test")]
 				sim,
 				handoff: false,
 				dialer: None,
@@ -432,7 +432,7 @@ impl Cluster {
 		if let Some(dialer) = client.dialer.take() {
 			shared.dialer = Some(dialer);
 		}
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		if let Some(sim) = client.sim.take() {
 			shared.sim = Some(sim);
 		}
@@ -553,7 +553,7 @@ mod model;
 #[cfg(test)]
 mod peer_test;
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(all(test, feature = "_test"))]
 mod links_test;
 
 #[cfg(test)]

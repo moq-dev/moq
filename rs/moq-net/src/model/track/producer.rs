@@ -1509,8 +1509,8 @@ impl Producer {
 	/// Force the pool to evict the open or finished group at `key`, if cached.
 	/// Readers missing frames see [`StreamError::Evicted`] or retry through [`Requests`].
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(any(test, feature = "test-support"))]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(any(test, feature = "_test"))]
 	pub fn evict(&self, key: u64) {
 		if let Ok(mut state) = self.modify()
 			&& state.data.lookup.contains_key(&key)

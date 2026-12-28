@@ -118,7 +118,7 @@ pub enum Error {
 
 	/// A client on a simulated host was asked to look a name up, which only a real resolver can.
 	/// The payload is the name.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	#[error("{0} can't be resolved from a simulated host; dial an IP literal or pinned addresses")]
 	SimResolve(String),
 
@@ -371,7 +371,7 @@ pub(crate) struct Client {
 pub struct Dialer {
 	endpoint: driver::endpoint::Endpoint,
 	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	simulated: bool,
 }
 
@@ -387,7 +387,7 @@ impl Dialer {
 	pub(crate) fn is_running(&self) -> bool {
 		self.endpoint.is_running()
 	}
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn is_simulated(&self) -> bool {
 		self.simulated
 	}
@@ -455,7 +455,7 @@ enum Socket {
 	/// A UDP socket at this address
 	Udp(net::SocketAddr),
 	/// This port, or an ephemeral one for 0, on a simulated host
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	Sim(driver::sim::Host, u16),
 	/// A server's endpoint, which the client shares and never replaces or closes
 	Server(Dialer),
@@ -466,7 +466,7 @@ impl Bind {
 	fn ephemeral(&self) -> bool {
 		match &self.socket {
 			Socket::Udp(addr) => addr.port() == 0,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(_, port) => *port == 0,
 			Socket::Server(_) => false,
 		}
@@ -480,7 +480,7 @@ impl Bind {
 					.map_err(|err| Error::BindSocket(crate::error::bind(*addr, err)))?;
 				Ok((socket.into(), None))
 			}
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
 				Ok((socket.into(), Some(seed)))
@@ -509,7 +509,7 @@ impl Bind {
 	fn at(&self, addr: net::SocketAddr) -> Result<Self> {
 		let socket = match &self.socket {
 			Socket::Udp(current) => Socket::Udp(in_family(addr, current.ip())?),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(host, _) => {
 				let addr = in_family(addr, host.ip())?;
 				let host = match addr.ip().is_unspecified() {
@@ -567,11 +567,11 @@ impl Client {
 	pub fn is_simulated(&self) -> bool {
 		match &self.endpoints.lock().unwrap().bind.socket {
 			Socket::Udp(_) => false,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Sim(..) => true,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			Socket::Server(dialer) => dialer.simulated,
-			#[cfg(not(feature = "test-support"))]
+			#[cfg(not(feature = "_test"))]
 			Socket::Server(_) => false,
 		}
 	}
@@ -634,7 +634,7 @@ impl Client {
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn simulated(
 		config: &connect::Config,
 		tls: &crate::tls::Connect,
@@ -841,7 +841,7 @@ impl Client {
 		let candidates = match addr.addresses() {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
 			// A simulation has its own numeric addresses and no host resolver or NAT64.
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			None if self.is_simulated() => {
 				let ip = match target {
 					url::Host::Ipv4(ip) => ip.into(),
@@ -1031,7 +1031,7 @@ fn client_status(err: &web::Error) -> Option<u16> {
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
 	/// Whether it listens on a simulated host.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	simulated: bool,
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
@@ -1108,7 +1108,7 @@ pub(crate) struct Options {
 	pub tls: crate::tls::Serve,
 	pub demux: super::demux::Demux,
 	/// Bind on this simulated host instead of a UDP socket.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub sim: Option<driver::sim::Host>,
 }
 
@@ -1124,7 +1124,7 @@ impl Server {
 			member,
 			tls: served,
 			demux,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			sim,
 		} = options;
 		let mut transport = transport(&quic, "server")?;
@@ -1233,7 +1233,7 @@ impl Server {
 
 		// A group socket was released only after every member bound and the
 		// steering filter covered the final array.
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		let simulated = match &sim {
 			Some(host) => {
 				let (socket, seed) = host.bind(listen.port()).map_err(Error::BindSocket)?;
@@ -1242,9 +1242,9 @@ impl Server {
 			}
 			None => None,
 		};
-		#[cfg(not(feature = "test-support"))]
+		#[cfg(not(feature = "_test"))]
 		let simulated = None;
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		let on_sim = simulated.is_some();
 		let socket: driver::endpoint::Socket = match (simulated, member) {
 			(Some(socket), _) => socket,
@@ -1275,7 +1275,7 @@ impl Server {
 
 		Ok(Self {
 			quic,
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			simulated: on_sim,
 			tls: served,
 			_peers: peers,
@@ -1287,7 +1287,7 @@ impl Server {
 	pub fn dialer(&self) -> Dialer {
 		Dialer {
 			endpoint: self.quic.clone(),
-			#[cfg(feature = "test-support")]
+			#[cfg(feature = "_test")]
 			simulated: self.simulated,
 		}
 	}

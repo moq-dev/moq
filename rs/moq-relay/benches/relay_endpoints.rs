@@ -7,7 +7,7 @@
 //! the handlers, admission, and body rendering alone. Each fixture checks the exact
 //! response once before it is timed; rounds check the status.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_endpoints`.
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_endpoints`.
 #![expect(
 	deprecated,
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"

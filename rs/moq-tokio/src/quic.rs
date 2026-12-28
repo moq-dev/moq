@@ -40,23 +40,23 @@ impl Metrics {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod driver;
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(feature = "_test"))]
 #[expect(
 	dead_code,
 	unused_imports,
-	reason = "parts serve only the tests the `test-support` feature publishes it for"
+	reason = "parts serve only the tests the `_test` feature publishes it for"
 )]
 pub(crate) mod driver;
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod web;
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(feature = "_test"))]
 #[expect(
 	dead_code,
 	unused_imports,
-	reason = "parts serve only the tests the `test-support` feature publishes it for"
+	reason = "parts serve only the tests the `_test` feature publishes it for"
 )]
 pub(crate) mod web;
 

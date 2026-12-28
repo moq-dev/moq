@@ -53,7 +53,7 @@ kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
 # Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
 # unanswered, as an archive does before it lists its store.
-moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_archive", "_test"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }

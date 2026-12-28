@@ -59,7 +59,7 @@ _kixel = []
 # A programmatic relay fixture with generated TLS and ephemeral ports, the `sim`
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
-test-support = ["kio/sim", "moq-tokio/test-support", "web"]
+_test = ["kio/sim", "moq-tokio/_test", "web"]
 jemalloc = ["moq-tokio/jemalloc", "moq-uring?/_probe"]
 
 [dependencies]
@@ -136,15 +136,15 @@ klaw = { workspace = true }
 kongest = { path = "../kongest" }
 # relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
 kuic = { path = "../kuic", features = ["_retransmits"] }
-moq-auth = { path = "../moq-auth", features = ["client", "serve", "test-support"] }
+moq-auth = { path = "../moq-auth", features = ["client", "serve", "_test"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
-moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "_test"] }
 # This crate's own tunnels, for its tests and benches.
 moq-relay = { path = ".", features = ["_kixel"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
-moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", features = ["_test"] }
 pem = { workspace = true }
 pollster = { workspace = true }
 proptest = { workspace = true }
@@ -188,23 +188,23 @@ harness = false
 [[bench]]
 name = "session"
 harness = false
-required-features = ["test-support"]
+required-features = ["_test"]
 
 [[bench]]
 name = "relay_endpoints"
 harness = false
-required-features = ["test-support"]
+required-features = ["_test"]
 
 # A relay crashing under a reconnecting fleet, on kio's simulator.
 [[bench]]
 name = "relay_reconnect_burst"
 harness = false
-required-features = ["test-support"]
+required-features = ["_test"]
 
 [[bench]]
 name = "relay_sim"
 harness = false
-required-features = ["test-support"]
+required-features = ["_test"]
 
 [lints]
 workspace = true

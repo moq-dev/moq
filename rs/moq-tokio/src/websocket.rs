@@ -44,7 +44,7 @@
 //!   session's idle timeout.
 //! - Bound the test with `tokio::time::timeout`, which runs on the host's clock.
 //!   `kio::clock::timeout` runs on the manual one.
-//! - On a multi-thread runtime, also enable this crate's `test-support` feature in
+//! - On a multi-thread runtime, also enable this crate's `_test` feature in
 //!   dev-dependencies. Otherwise QUIC runs on an I/O thread that reads the host's clock.
 
 use std::collections::VecDeque;

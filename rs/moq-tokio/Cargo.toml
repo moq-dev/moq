@@ -35,7 +35,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tokio/signal"]
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
 # It also exposes the `decline_solicit` field of `client::Config` and `server::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
+_test = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/_test"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
 _manual = ["kio/manual"]
 # The `link` module, and what takes and dials links: `Client::link` and `with_link`,
@@ -137,7 +137,7 @@ moq-net = { path = "../moq-net", features = ["_model"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests drive the QUIC driver directly, run sessions on the simulator, and run links. Only
 # those, so a test build keeps the features it was asked for.
-moq-tokio = { path = ".", default-features = false, features = ["_kixel", "test-support"] }
+moq-tokio = { path = ".", default-features = false, features = ["_kixel", "_test"] }
 pem = { workspace = true }
 pollster = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

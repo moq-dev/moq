@@ -40,7 +40,7 @@ fn only_an_unavailable_family_changes_the_default_client_bind() {
 	}
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_server(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
@@ -49,7 +49,7 @@ fn sim_server(
 	sim_server_with(network, addr, pre_handshake, crate::tls::serve())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_server_with(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
@@ -82,7 +82,7 @@ fn pinning(fingerprints: Vec<String>) -> crate::tls::Connect {
 	crate::tls::trusting(crate::tls::Trust::fingerprints(fingerprints).unwrap())
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_client(
 	network: &driver::sim::Network,
 	bind: net::SocketAddr,
@@ -105,7 +105,7 @@ fn sim_client(
 	(client, tls)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 	const LATENCY: Duration = Duration::from_millis(50);
@@ -233,7 +233,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 	});
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials_or_public_listener() {
 	kio::clock::sim::run(async {
@@ -428,7 +428,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 /// Dial `server` from `source` in the background, over a path with `latency` each way.
 ///
 /// Resolves to how long the handshake took, once it completes.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 fn sim_dial(
 	network: &driver::sim::Network,
 	server: &Server,
@@ -454,7 +454,7 @@ fn sim_dial(
 
 /// Unproven peers fill only their own budget: past it a client pays a Retry and lands in the
 /// validated one, which is bounded too.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn public_backlog_sends_retry_only_once_full() {
 	const LATENCY: Duration = Duration::from_millis(50);
@@ -528,7 +528,7 @@ fn public_backlog_sends_retry_only_once_full() {
 }
 
 /// A flood of attempts over the bound yields to the rest of the accept loop before it is drained.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn rejected_attempts_yield_to_the_accept_loop() {
 	use futures_util::FutureExt;
@@ -785,7 +785,7 @@ async fn one_port_serves_quic_and_webrtc() {
 		member: None,
 		tls,
 		demux,
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
@@ -875,7 +875,7 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 		member: None,
 		tls,
 		demux: Default::default(),
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
@@ -1001,7 +1001,7 @@ async fn live(quic: crate::quic::Config) -> Live {
 		member: None,
 		tls,
 		demux: Default::default(),
-		#[cfg(feature = "test-support")]
+		#[cfg(feature = "_test")]
 		sim: None,
 	})
 	.expect("server init");
@@ -1157,7 +1157,7 @@ fn peers_file_is_shared_and_refused_whole() {
 
 /// The certificate reported is the one the client was served, though it asks for its session only
 /// after the server moved on to another.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_reload_before_the_request_keeps_the_certificate_served() {
 	kio::clock::sim::run(async {
@@ -1293,7 +1293,7 @@ fn a_rebind_keeps_the_address_family() {
 
 /// A client whose socket failed with its network still moves: its next redial leaves from the new
 /// address, which only an ephemeral bind makes.
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 #[test]
 fn a_rebind_without_a_live_endpoint_moves_the_next_redial() {
 	kio::clock::sim::run(async {

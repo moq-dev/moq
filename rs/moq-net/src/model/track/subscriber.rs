@@ -2466,7 +2466,7 @@ impl Subscriber {
 	/// [`Subscription::ranges`] via [`Self::update`]. See [Ranges](Self#ranges). One exception: on a track served
 	/// across route changes, lowering the floor asks the serving route again for the groups
 	/// it newly covers within those ranges, since the route that delivered them may be gone.
-	#[cfg(not(feature = "test-support"))]
+	#[cfg(not(feature = "_test"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -2476,8 +2476,8 @@ impl Subscriber {
 	/// nothing, so it wastes the bandwidth of what it drops. Set [`Subscription::ranges`]
 	/// instead.
 	///
-	/// Behind the `test-support` feature: a test's door, not an API.
-	#[cfg(feature = "test-support")]
+	/// Behind the `_test` feature: a test's door, not an API.
+	#[cfg(feature = "_test")]
 	pub fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self

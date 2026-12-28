@@ -6,7 +6,7 @@ A lean, coherent `0.23.0` breaking cut covering semver-breaking public API,
 CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 
 - **Wave 0 (Foundations & Crate Graph)**: `drop-unsafe-feature`,
-  `delete-kio-log`, `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
+  `delete-kio-log`, `qmux-decouple-from-moq-net`,
   [QUIC path API](https://github.com/moq-dev/moq/pull/14764) (including
   `kuic_sock::udp::Transmit`), `kuic-gro-arrival`,
   [stateless reset ownership](https://github.com/moq-dev/moq/pull/14807),

@@ -55,12 +55,12 @@ mod relay;
 pub mod runtime;
 pub mod session;
 pub mod shutdown;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub mod sim;
 mod size;
 pub mod stats;
 mod task;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod test_support;
 #[cfg(uring)]
 pub(crate) mod uring;
@@ -92,12 +92,12 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 pub use builder::Builder;
 pub use config::*;
 pub use connection::*;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub use incoming::Accepted;
 pub use relay::*;
 pub use session::activity;
 pub use size::Size;
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 pub use test_support::*;
 
 /// The relay settings registry for composing a binary's CLI and TOML merge.

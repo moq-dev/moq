@@ -2,7 +2,7 @@
 //! Keep the handles out of the search key: a cloned guard would keep a route alive
 //! on another branch.
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "_test")]
 mod handoff;
 
 use super::{Cluster, Options};

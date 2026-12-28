@@ -64,7 +64,7 @@ cargo --version
 
 # One command per proof, since Cargo unifies features across the packages and
 # targets one command selects: moq-relay turns on moq-tokio's `_kixel`, and
-# `--tests` turns on `test-support`, hiding the code that ships without them.
+# `--tests` turns on `_test`, hiding the code that ships without them.
 proofs=()
 for crate in "${crates[@]}"; do
     case "$crate" in

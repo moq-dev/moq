@@ -46,7 +46,7 @@
 //! Set `RECONNECT_BURST_OUTAGE_MS=0` to restart immediately after shutdown instead of waiting
 //! one second from the crash.
 //!
-//! Run with `cargo bench -p moq-relay --features test-support --bench relay_reconnect_burst`.
+//! Run with `cargo bench -p moq-relay --features _test --bench relay_reconnect_burst`.
 
 use std::{
 	collections::HashMap,

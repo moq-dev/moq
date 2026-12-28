@@ -1,6 +1,6 @@
 93bd0c690e837a9a055499965c7b20ce605b5a6f rs/kixel-net/src/auth.rs
 ff7061b4f2ca940e90ab53c5f26ce6c2ea1a89f3 rs/kixel-net/src/identity.rs
-33f7f52889782324a2ce9a12709c3ec4d3d4358b rs/kixel-net/src/node.rs
+24308d8c5d8521a45ec99b262f86958033fd3ec1 rs/kixel-net/src/node.rs
 5225f5023c94ea8d0180a6970b571c58ca7c8d2b rs/kixel-net/src/path/mod.rs
 a8f292d1f6309e9fb6b4673ef3c2ad0a8f618c3c rs/kixel-net/src/path/prefix.rs
 29b72bab5286354120523a04c67c8de2b07f1698 rs/kixel-net/src/rate.rs

@@ -395,7 +395,7 @@ pub struct Peer {
 
 impl Peer {
 	/// A peer advertising `node`, for a test that has no multicast to discover one.
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub fn for_test(node: Url, fingerprint: Option<String>, credential: impl Into<String>) -> Self {
 		Self {
 			id: node.to_string(),

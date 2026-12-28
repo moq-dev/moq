@@ -17,7 +17,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 features = ["server"]
 
 [features]
-test-support = ["dep:kuic", "kuic/sim", "kio/sim"]
+_test = ["dep:kuic", "kuic/sim", "kio/sim"]
 default = ["client", "demux", "server"]
 # Dial a WHIP or WHEP endpoint over HTTP.
 client = ["dep:moq-crypto", "dep:reqwest", "dep:url"]
@@ -72,8 +72,8 @@ klaw = { workspace = true }
 kuic = { path = "../kuic", features = ["sim"] }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
-moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
-moq-webrtc = { path = ".", default-features = false, features = ["test-support"] }
+moq-tokio = { path = "../moq-tokio", default-features = false, features = ["_test"] }
+moq-webrtc = { path = ".", default-features = false, features = ["_test"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 swole = { workspace = true }
@@ -85,7 +85,7 @@ workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
 # A relay on io_uring workers, whose port the shared-port tests also run on.
-moq-relay = { path = "../moq-relay", default-features = false, features = ["test-support", "uring"] }
+moq-relay = { path = "../moq-relay", default-features = false, features = ["_test", "uring"] }
 moq-uring = { path = "../moq-uring", default-features = false }
 
 [[bench]]

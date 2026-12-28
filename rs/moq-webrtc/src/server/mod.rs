@@ -264,18 +264,18 @@ impl Server {
 		Ok(Self::new(mux, config))
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	/// Run a shared WebRTC mux on a simulated socket.
 	pub fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
 		Self::simulated_with(socket, Config::default())
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	pub(crate) fn simulated_with(socket: kuic::sim::udp::Socket, config: Config) -> Result<Self> {
 		Ok(Self::new(Mux::simulated(socket)?, config))
 	}
 
-	#[cfg(feature = "test-support")]
+	#[cfg(feature = "_test")]
 	/// Assert that all simulated sessions and mux routes have been released.
 	pub fn assert_idle(&self) {
 		assert!(self.inner.sessions.lock().unwrap().is_empty());

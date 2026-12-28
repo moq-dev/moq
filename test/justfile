@@ -174,7 +174,7 @@ whip-whep:
 # Transport and lifecycle failure drills.
 [positional-arguments]
 drill *args:
-    just rs test -p moq-relay --features test-support --test drills --run-ignored all "$@"
+    just rs test -p moq-relay --features _test --test drills --run-ignored all "$@"
 
 # Play through a private Linux null device using the shipped headless binary.
 native-play:

@@ -22,7 +22,7 @@
 
 mod client;
 mod error;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "_test"))]
 pub mod fake;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
