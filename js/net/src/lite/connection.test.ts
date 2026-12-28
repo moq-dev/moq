@@ -5,6 +5,7 @@ import { useManualClock } from "../clock.test-util.ts";
 import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
 import { inspect } from "../connection/stats.ts";
+import { socketPair } from "../connection/websocket.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { fromTransport, ProtocolViolation, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
@@ -318,23 +319,10 @@ function finAfterClose(transport: MockTransport) {
 // A qmux session pair over an in-memory socket. Unlike the mock, its receive streams are
 // pull-driven, so a stream's FIN surfaces only to a read.
 function qmuxPair(): { client: WebTransport; server: WebTransport } {
-	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
-		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-		return {
-			url: "",
-			opened: Promise.resolve({ readable, writable, extensions: "", protocol: "qmux-01" }),
-			closed: closed.promise,
-			close: () => closed.resolve({ closeCode: 1000, reason: "" }),
-		};
-	};
-	// Copied, since a sender may reuse its buffer once a write resolves.
-	const pipe = () =>
-		new TransformStream<Uint8Array, Uint8Array>({ transform: (chunk, c) => c.enqueue(chunk.slice()) });
-	const up = pipe();
-	const down = pipe();
+	const sockets = socketPair();
 	const config = { idleTimeout: null };
-	const client = new Qmux(socket(down.readable, up.writable), { config });
-	const server = Qmux.accept(socket(up.readable, down.writable), { config });
+	const client = new Qmux(sockets.client, { config });
+	const server = Qmux.accept(sockets.server, { config });
 	return { client, server };
 }
 

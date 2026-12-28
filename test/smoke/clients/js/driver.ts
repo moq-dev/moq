@@ -87,6 +87,7 @@ try {
 				throw new Error("WebSocket is disabled for this relay");
 			};
 			globalThis.WebSocket = dead;
+			// Keep until npm and jsDelivr ship @moq/qmux without its WebSocketStream preference.
 			globalThis.WebSocketStream = dead;
 		`);
 	}

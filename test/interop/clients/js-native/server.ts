@@ -7,6 +7,7 @@ import { Connection } from "../../../../js/net/src/ietf/connection.ts";
 import { GoAway } from "../../../../js/net/src/ietf/goaway.ts";
 import * as Ietf from "../../../../js/net/src/ietf/index.ts";
 import { Session as Qmux, selectSubprotocol } from "../../../../js/qmux/src/index.ts";
+import { BunSocket } from "../../../qmux/bun-socket.ts";
 
 // Append the group after the newest on a scale-less track, opened with `payload`: its start is the
 // next key.
@@ -34,16 +35,9 @@ if (!ready) throw new Error("the track already exists");
 appendNext(ready, new Uint8Array([42])).finish();
 markerRoute.announce();
 
-type Socket = {
-	protocol: string;
-	url: string;
-	receive?: (data: Uint8Array) => void;
-	end?: (code: number, reason: string) => void;
-};
-
 function listen(publish: Moq.Origin.Consumer, qmux: "qmux-01" | "qmux-02") {
 	const accepted = Promise.withResolvers<Awaited<ReturnType<typeof accept>>>();
-	const server = Bun.serve<Socket>({
+	const server = Bun.serve<BunSocket>({
 		hostname: "127.0.0.1",
 		port: 0,
 		fetch(request, server) {
@@ -56,7 +50,7 @@ function listen(publish: Moq.Origin.Consumer, qmux: "qmux-01" | "qmux-02") {
 			if (
 				server.upgrade(request, {
 					headers: { "Sec-WebSocket-Protocol": protocol },
-					data: { protocol, url: request.url },
+					data: new BunSocket(protocol, request.url),
 				})
 			)
 				return;
@@ -64,41 +58,12 @@ function listen(publish: Moq.Origin.Consumer, qmux: "qmux-01" | "qmux-02") {
 		},
 		websocket: {
 			open(socket) {
-				const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-				const readable = new ReadableStream<Uint8Array>({
-					start(controller) {
-						socket.data.receive = (data) => controller.enqueue(data);
-						socket.data.end = (closeCode, reason) => {
-							controller.close();
-							closed.resolve({ closeCode, reason });
-						};
-					},
-				});
-				const writable = new WritableStream<Uint8Array | string>({
-					write(data) {
-						socket.send(data);
-					},
-				});
-				const quic = Qmux.accept(
-					{
-						url: socket.data.url,
-						opened: Promise.resolve({ readable, writable, protocol: socket.data.protocol, extensions: "" }),
-						closed: closed.promise,
-						close() {
-							socket.close();
-						},
-					},
-					{ protocol: socket.data.protocol },
-				);
+				const quic = Qmux.accept(socket.data);
+				socket.data.attach(socket);
 				void accept(quic, new URL(socket.data.url), publish).then(accepted.resolve, accepted.reject);
 			},
-			message(socket, data) {
-				assert(typeof data !== "string");
-				socket.data.receive?.(new Uint8Array(data));
-			},
-			close(socket, code, reason) {
-				socket.data.end?.(code, reason);
-			},
+			message: (socket, data) => socket.data.onmessage?.({ data }),
+			close: (socket, code, reason) => socket.data.finish(code, reason),
 		},
 	});
 	return { server, url: `http://127.0.0.1:${server.port}/`, accepted: accepted.promise };

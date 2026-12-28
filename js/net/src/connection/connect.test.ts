@@ -11,6 +11,7 @@ import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
 import { type ConnectProps, carried, connect as connectSession, reachable } from "./connect.ts";
 import { VERSIONS } from "./handshake.ts";
+import { StubSocket } from "./websocket.test-util.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -816,32 +817,24 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
-// Dial the fallback over a stubbed native WebSocketStream until `observe` has what the test needs
+// Dial the fallback over a stubbed WebSocket until `observe` has what the test needs
 // from the offered subprotocols or the bytes sent. The peer never answers, so the client stays in
 // the QMux handshake.
 async function observeDial<T>(
 	props: DialOptions,
-	observe: (protocols: string[], sent: ReadableStream<Uint8Array>) => T | Promise<T>,
+	observe: (protocols: string[], sent: Promise<Uint8Array>) => T | Promise<T>,
 ): Promise<T> {
 	stubTransport(undefined);
-	const native = globalThis as { WebSocketStream?: unknown };
-	const original = native.WebSocketStream;
+	const native = globalThis as { WebSocket?: unknown };
+	const original = native.WebSocket;
 	const observed = Promise.withResolvers<T>();
-	native.WebSocketStream = function StubWebSocketStream(url: string, options?: { protocols?: string[] }) {
-		const protocols = options?.protocols ?? [];
-		const sent = new TransformStream<Uint8Array, Uint8Array>();
-		observed.resolve(observe(protocols, sent.readable));
-		return {
-			url,
-			opened: Promise.resolve({
-				readable: new ReadableStream(),
-				writable: sent.writable,
-				protocol: protocols[0] ?? "",
-				extensions: "",
-			}),
-			closed: new Promise(() => {}),
-			close() {},
-		};
+	native.WebSocket = function StubWebSocket(_url: string, protocols: string[]) {
+		const sent = Promise.withResolvers<Uint8Array>();
+		const socket = new StubSocket(protocols[0]);
+		socket.send = sent.resolve;
+		observed.resolve(observe(protocols, sent.promise));
+		socket.open();
+		return socket;
 	};
 	const controller = new AbortController();
 	const attempt = connect(new URL("https://observe-dial.example.com/"), { ...props, signal: controller.signal });
@@ -853,7 +846,7 @@ async function observeDial<T>(
 	} finally {
 		controller.abort();
 		(await attempt.catch(() => undefined))?.abort();
-		native.WebSocketStream = original;
+		native.WebSocket = original;
 	}
 }
 
@@ -897,8 +890,7 @@ interface ReceiveLimits {
 // Read the WebSocket fallback's advertised receive limits from its first QMux record.
 function websocketStreamLimits(props: DialOptions): Promise<ReceiveLimits> {
 	return observeDial({ versions: ["moq-lite-06"], ...props }, async (_protocols, sent) => {
-		const { value } = await sent.getReader().read();
-		if (!value) throw new Error("no QMux record");
+		const value = await sent;
 		for (const frame of decodeRecord(value)) {
 			if (frame.type === "transport_parameters") return frame.params;
 		}
@@ -1354,16 +1346,10 @@ test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "hang");
 	// The WebSocket dials after 200 ms and opens after the hedge starts.
-	const native = globalThis as { WebSocketStream?: unknown };
-	const originalStream = native.WebSocketStream;
-	native.WebSocketStream = class {
-		url: string;
-		opened = sleep(Duration.millis(400)).then(qmuxStreams);
-		closed = new Promise(() => {});
-		constructor(url: string) {
-			this.url = url;
-		}
-		close() {}
+	const native = globalThis as { WebSocket?: unknown };
+	const originalSocket = native.WebSocket;
+	native.WebSocket = function StubWebSocket() {
+		return qmuxSocket(sleep(Duration.millis(400)));
 	};
 	const controller = new AbortController();
 	try {
@@ -1378,7 +1364,7 @@ test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 		await pending.catch(() => undefined);
 		await clock.advance(Duration.ZERO);
 	} finally {
-		native.WebSocketStream = originalStream;
+		native.WebSocket = originalSocket;
 		plan.restore();
 	}
 });
@@ -1388,20 +1374,12 @@ test("when WebTransport and WebSocket open in the same turn, the one not chosen 
 	let open: () => void = () => {};
 	const opened = new Promise<void>((resolve) => (open = resolve));
 	const plan = webTransportPlan(clock, () => ({ openWhen: opened }));
-	// A native-shaped WebSocketStream that opens on the same signal.
+	// A WebSocket that opens on the same signal.
 	let websocketCloses = 0;
-	const native = globalThis as { WebSocketStream?: unknown };
-	const originalStream = native.WebSocketStream;
-	native.WebSocketStream = class {
-		url: string;
-		opened = opened.then(qmuxStreams);
-		closed = new Promise(() => {});
-		constructor(url: string) {
-			this.url = url;
-		}
-		close() {
-			websocketCloses++;
-		}
+	const native = globalThis as { WebSocket?: unknown };
+	const originalSocket = native.WebSocket;
+	native.WebSocket = function StubWebSocket() {
+		return qmuxSocket(opened, () => websocketCloses++);
 	};
 	const controller = new AbortController();
 	try {
@@ -1423,7 +1401,7 @@ test("when WebTransport and WebSocket open in the same turn, the one not chosen 
 		connection?.abort();
 		await clock.advance(Duration.ZERO);
 	} finally {
-		native.WebSocketStream = originalStream;
+		native.WebSocket = originalSocket;
 		plan.restore();
 	}
 });
@@ -1488,18 +1466,22 @@ test("timeout race never returns a closed connection", async () => {
 	}
 });
 
-/** An opened WebSocketStream whose QMux server sent only its TRANSPORT_PARAMETERS (all
- *  defaults), which a session's `ready` waits for. */
-function qmuxStreams() {
-	return {
-		readable: new ReadableStream({
-			start: (controller) =>
-				controller.enqueue(new Uint8Array([0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a, 0])),
-		}),
-		writable: new WritableStream(),
-		protocol: "qmux-01",
-		extensions: "",
+/** Open the socket and send only the server's default TRANSPORT_PARAMETERS. */
+function qmuxSocket(opened: Promise<void>, onClose?: () => void) {
+	const socket = new StubSocket();
+	const close = socket.close.bind(socket);
+	socket.close = () => {
+		onClose?.();
+		close();
 	};
+	void opened.then(
+		() => {
+			socket.open();
+			socket.onmessage?.({ data: new Uint8Array([0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a, 0]) });
+		},
+		(error) => socket.onerror?.({ error }),
+	);
+	return socket;
 }
 
 type WebSocketDial = "hang" | "open" | { failAfter: Duration } | { openAfter: Duration };
@@ -1507,44 +1489,33 @@ type WebSocketDial = "hang" | "open" | { failAfter: Duration } | { openAfter: Du
 // Their own host: a WebSocket that wins drops WebTransport's head start for its host and port afterwards.
 const websocketUrl = new URL("https://websocket-only.example.com/");
 
-// Stub a native WebSocketStream so each dial behaves as `plan` says, recording when it was
+// Stub a WebSocket so each dial behaves as `plan` says, recording when it was
 // dialed (on the Manual clock) and how often it was closed. WebTransport is removed, as in
 // Safari, so the WebSocket is the only transport and dials at once.
 function webSocketPlan(clock: Manual, plan: (dial: number) => WebSocketDial) {
-	const native = globalThis as { WebSocketStream?: unknown; WebTransport?: unknown };
-	const originalStream = native.WebSocketStream;
+	const native = globalThis as { WebSocket?: unknown; WebTransport?: unknown };
+	const originalSocket = native.WebSocket;
 	const originalTransport = native.WebTransport;
 	native.WebTransport = undefined;
 	const dials: { at: number; closes: number }[] = [];
-	const streams = qmuxStreams;
-	native.WebSocketStream = class {
-		url: string;
-		opened: Promise<unknown>;
-		closed = new Promise(() => {});
-		#record: { at: number; closes: number };
-		constructor(url: string) {
-			this.url = url;
-			const index = dials.length;
-			this.#record = { at: clock.now().since(Instant.ZERO).asMillis(), closes: 0 };
-			dials.push(this.#record);
-			const dial = plan(index);
-			if (dial === "hang") this.opened = new Promise(() => {});
-			else if (dial === "open") this.opened = Promise.resolve(streams());
-			else if ("failAfter" in dial)
-				this.opened = sleep(dial.failAfter).then(() => {
-					throw new Error(`refused ${index}`);
-				});
-			else this.opened = sleep(dial.openAfter).then(streams);
-			this.opened.catch(() => {});
-		}
-		close() {
-			this.#record.closes++;
-		}
+	native.WebSocket = function StubWebSocket() {
+		const index = dials.length;
+		const record = { at: clock.now().since(Instant.ZERO).asMillis(), closes: 0 };
+		dials.push(record);
+		const dial = plan(index);
+		const open = async () => {
+			if (dial === "hang") return new Promise<void>(() => {});
+			if (dial === "open") return;
+			if ("openAfter" in dial) return sleep(dial.openAfter);
+			await sleep(dial.failAfter);
+			throw new Error(`refused ${index}`);
+		};
+		return qmuxSocket(open(), () => record.closes++);
 	};
 	return {
 		dials,
 		restore: () => {
-			native.WebSocketStream = originalStream;
+			native.WebSocket = originalSocket;
 			native.WebTransport = originalTransport;
 		},
 	};
@@ -1599,7 +1570,9 @@ test("a WebSocket dial that fails outright is not redialed", async () => {
 		await clock.advance(Duration.millis(20_000));
 		await settle();
 		expect(plan.dials.length).toBe(1);
-		expect((attempt.outcome() as Error).message).toBe("no transport connected: refused 0");
+		expect((attempt.outcome() as Error).message).toBe(
+			"no transport connected: WebSocket connection error: refused 0",
+		);
 	} finally {
 		plan.restore();
 	}

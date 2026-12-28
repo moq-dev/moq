@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,9 +10,9 @@ import * as Frame from "./frame.ts";
 import { DEFAULT_MAX_RECORD_SIZE, type TransportParams } from "./frame.ts";
 import * as QMux from "./index.ts";
 import { type Config, Session } from "./session.ts";
+import type { WebSocketLike } from "./socket.ts";
 import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
-import type { WebSocketLike, WebSocketStreamLike } from "./web-socket-stream.ts";
 
 let clock: Manual;
 let installed: Installed;
@@ -24,109 +24,66 @@ afterEach(() => {
 	installed.close();
 });
 
-// A scripted peer standing in for the `WebSocketStream` transport. The test
-// plays the remote end: it injects frames into the Session's readable and
-// captures frames the Session writes. Installed as `globalThis.WebSocketStream`
-// so `openWebSocketStream` (which Session uses) picks it up instead of the real
-// ponyfill (it's a distinct class, so the `Native !== WebSocketStream` guard
-// holds).
+// The peer injects records into the session and collects what reaches the wire.
+// A blocked socket accepts one record, then reports that backlog until drained.
 class FakePeer {
-	static last: FakePeer | undefined;
-
-	readonly url: string;
-	readonly opened: Promise<{
-		readable: ReadableStream<Uint8Array | ArrayBuffer | string>;
-		writable: WritableStream<Uint8Array>;
-		protocol: string;
-		extensions: string;
-	}>;
-	readonly closed: Promise<{ closeCode?: number; reason?: string }>;
-	#closedResolve: (info: { closeCode?: number; reason?: string }) => void;
-	#closedReject: (err: Error) => void;
-	#recv!: ReadableStreamDefaultController<Uint8Array | ArrayBuffer | string>;
-	#writeBlocked: Promise<void> | undefined;
-	#writeError: Error | undefined;
-	#unblockWrites: (() => void) | undefined;
+	readonly socket: FakeServerSocket;
+	#writeError?: Error;
+	#blocked = false;
+	#pending?: Uint8Array;
 	#pongResolve?: () => void;
-	#writable: WritableStream<Uint8Array>;
-
-	/** Take a turn of the event loop over each write, as draining a busy socket does. */
 	slow = false;
-
-	/** Raw chunks the Session has written. */
 	sent: Uint8Array[] = [];
 	closeInfo: { closeCode?: number; reason?: string } | undefined;
-	/** How many chunks the Session had written when it closed the socket. */
 	sentAtClose: number | undefined;
 
-	/** `options` mirrors the native `WebSocketStream` constructor, which
-	 *  `openWebSocketStream` calls with `{protocols, signal}` - hence `protocol`
-	 *  (the *negotiated* value, which only `Session.accept` tests set) rather than
-	 *  a positional argument that call would fill in. */
 	constructor(url: string, options?: { protocol?: string }) {
-		const protocol = options?.protocol ?? "qmux-01";
-		this.url = url;
-		FakePeer.last = this;
-		const readable = new ReadableStream<Uint8Array | ArrayBuffer | string>({
-			start: (c) => {
-				this.#recv = c;
-			},
-		});
-		const writable = new WritableStream<Uint8Array>({
-			write: async (chunk) => {
-				await this.#writeBlocked;
-				if (this.slow) await yieldNow();
-				if (this.#writeError) throw this.#writeError;
-				this.sent.push(chunk);
-				if (this.#pongResolve && Frame.decodeRecord(chunk).some((frame) => frame.type === "ping_response")) {
-					this.#pongResolve();
-					this.#pongResolve = undefined;
-				}
-			},
-		});
-		this.#writable = writable;
-		const opened = Promise.withResolvers<Awaited<FakePeer["opened"]>>();
-		this.opened = opened.promise;
-		opened.resolve({ readable, writable, protocol, extensions: "" });
-		const closed = Promise.withResolvers<{ closeCode?: number; reason?: string }>();
-		this.closed = closed.promise;
-		this.#closedResolve = closed.resolve;
-		this.#closedReject = closed.reject;
-		// A real WebSocketStream's `closed` can reject; nothing may await it here
-		// until the test does, so keep that from surfacing as an unhandled rejection.
-		this.closed.catch(() => {});
+		this.socket = new FakeServerSocket(url, options?.protocol ?? "qmux-01");
+		this.socket.send = (data) => {
+			if (this.#writeError) throw this.#writeError;
+			const bytes = data as Uint8Array;
+			if (this.#blocked || this.slow) {
+				if (this.#pending) throw new Error("sent into a blocked socket");
+				this.#pending = bytes;
+				this.socket.bufferedAmount = bytes.byteLength;
+				if (this.slow) void yieldNow().then(() => this.unblockWrites());
+			} else this.#receive(bytes);
+		};
+		this.socket.close = () => this.close();
+	}
+
+	#receive(bytes: Uint8Array) {
+		this.sent.push(bytes);
+		if (this.#pongResolve && Frame.decodeRecord(bytes).some((frame) => frame.type === "ping_response")) {
+			this.#pongResolve();
+			this.#pongResolve = undefined;
+		}
 	}
 
 	close(info: { closeCode?: number; reason?: string } = {}) {
 		this.closeInfo = info;
 		this.sentAtClose ??= this.sent.length;
-		this.#closedResolve(info);
+		this.socket.readyState = 3;
+		this.socket.onclose?.({ code: info.closeCode, reason: info.reason });
 	}
-	/** The socket errored out, rather than closing - `WebSocketStream.closed` rejects. */
-	error(err = new Error("socket error")) {
-		this.#closedReject(err);
+	error(error = new Error("socket error")) {
+		this.socket.onerror?.({ error });
 	}
-	setHighWaterMark() {}
-	/** Reject every later write, without the socket reporting that it closed. */
 	failWrites(err = new Error("write failed")) {
 		this.#writeError = err;
 	}
 	blockWrites() {
-		const blocked = Promise.withResolvers<void>();
-		this.#writeBlocked = blocked.promise;
-		this.#unblockWrites = blocked.resolve;
+		this.#blocked = true;
 	}
 	unblockWrites() {
-		this.#unblockWrites?.();
-		this.#writeBlocked = undefined;
-		this.#unblockWrites = undefined;
+		this.#blocked = false;
+		if (this.#pending) this.#receive(this.#pending);
+		this.#pending = undefined;
+		this.socket.bufferedAmount = 0;
+		// An empty record wakes the sender without advancing the manual clock.
+		this.sendRaw(new Uint8Array());
 	}
 
-	// --- test controls ---
-	/** Whether the session took the socket's writable, which it does as it starts. */
-	get started(): boolean {
-		return this.#writable.locked;
-	}
 	/** Wait until the session has handled all preceding inbound frames. */
 	barrier(): Promise<void> {
 		const pong = Promise.withResolvers<void>();
@@ -137,21 +94,21 @@ class FakePeer {
 
 	/** Inject a frame as if sent by the peer. */
 	send(frame: Frame.Any) {
-		this.#recv.enqueue(Frame.encode(frame, "qmux-01"));
+		this.sendRaw(Frame.encode(frame, "qmux-01"));
 	}
 	/** Inject a raw text frame (invalid for QMux). */
 	sendText(text: string) {
-		this.#recv.enqueue(text);
+		this.socket.onmessage?.({ data: text });
 	}
 	/** Inject a raw binary record - bytes the encoder wouldn't normally emit
 	 * (e.g. the no-length 0x30 datagram form). */
 	sendRaw(bytes: Uint8Array) {
-		this.#recv.enqueue(bytes);
+		this.socket.onmessage?.({ data: bytes });
 	}
-	/** Inject a binary record with the shape Chromium's native WebSocketStream
+	/** Inject a binary record with the shape a browser WebSocket
 	 * uses for incoming binary messages. */
 	sendArrayBuffer(frame: Frame.Any) {
-		this.#recv.enqueue(Uint8Array.from(Frame.encode(frame, "qmux-01")).buffer);
+		this.socket.onmessage?.({ data: Uint8Array.from(Frame.encode(frame, "qmux-01")).buffer });
 	}
 	/** All frames the Session has written so far, decoded. */
 	received(): Frame.Any[] {
@@ -165,9 +122,6 @@ class FakePeer {
 	}
 }
 
-/** A plain `WebSocket` as a server host hands it over: already open, with the
- *  subprotocol picked during the upgrade. `Session.accept` has to wrap this
- *  itself - there's no `WebSocketStream` in sight. */
 class FakeServerSocket implements WebSocketLike {
 	binaryType = "blob";
 	bufferedAmount = 0;
@@ -208,7 +162,7 @@ async function waitFor(check: () => boolean, timeoutMs = 1000): Promise<void> {
 /** Wait until the session opened its socket. Its `ready` waits for the peer's transport
  *  parameters too, which most tests send later, if at all. */
 async function started(peer: FakePeer): Promise<void> {
-	await waitFor(() => peer.started);
+	await waitFor(() => peer.sent.length > 0 || peer.socket.bufferedAmount > 0);
 }
 
 /** Yield a few macrotask turns so queued reads and any pending promise rejections
@@ -281,20 +235,18 @@ function peerParams(overrides: Partial<TransportParams> = {}): TransportParams {
 }
 
 function connect(config?: Config): { session: Session; peer: FakePeer } {
-	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 	// Idle timer off so a stray interval can't interfere with the test.
 	// Bare version ALPNs are offered by default (requireProtocol defaults to false).
 	// A one-byte send buffer makes one write stuck in the socket a backlog, so
 	// frames behind it stay queued in the session.
-	const session = new Session("https://example/test", {
+	const peer = new FakePeer("wss://example/test");
+	const session = new Session(peer.socket, {
 		config: { idleTimeout: null, ...config },
 		sendBufferSize: 1,
 	});
-	const peer = FakePeer.last as FakePeer;
+
 	return { session, peer };
 }
-
-const ORIGINAL_WSS = (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
 
 // @moq/net tells the fallback from native WebTransport by this label alone, without loading qmux.
 test("a session labels its transport as websocket", () => {
@@ -335,21 +287,12 @@ async function otherClock(): Promise<typeof import("@moq/clock")> {
 }
 
 test("a non-finite sendBufferSize throws instead of parking every write", () => {
-	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 	for (const sendBufferSize of [Number.NaN, Number.POSITIVE_INFINITY]) {
 		expect(() => new Session("https://example/test", { sendBufferSize })).toThrow(RangeError);
 	}
 });
 
 describe("Session integration (scripted peer)", () => {
-	afterEach(() => {
-		if (ORIGINAL_WSS === undefined) {
-			delete (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
-		} else {
-			(globalThis as { WebSocketStream?: unknown }).WebSocketStream = ORIGINAL_WSS;
-		}
-	});
-
 	test("handshake: sends TRANSPORT_PARAMETERS and resolves ready on the peer's", async () => {
 		const { session, peer } = connect();
 		let ready = false;
@@ -945,7 +888,6 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("serverCertificateHashes is refused rather than silently ignored", () => {
-		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 		// Pinning can't be enforced over WebSocket; connecting anyway would drop the
 		// authentication the caller asked for.
 		expect(
@@ -956,7 +898,7 @@ describe("Session integration (scripted peer)", () => {
 		).toThrow("serverCertificateHashes");
 
 		// An empty list pins nothing, so there's nothing to refuse.
-		new Session("https://example/test", { serverCertificateHashes: [] }).close();
+		new Session(new FakeServerSocket("wss://example/test", "qmux-01"), { serverCertificateHashes: [] }).close();
 	});
 
 	test("a peer that pings without reading gets only its newest ping answered", async () => {
@@ -1241,11 +1183,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("malformed and unsupported config is refused before transport setup", () => {
-		const socket = {
-			opened: new Promise(() => {}),
-			closed: new Promise(() => {}),
-			close: () => {},
-		} as unknown as WebSocketStreamLike;
+		const socket = new FakeServerSocket("wss://example/test", "qmux-01");
 		const invalid = [
 			{ receiveWindow: -1 },
 			{ receiveWindow: null },
@@ -1325,7 +1263,6 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("config sizes that aren't non-negative safe integers are refused up front", () => {
-		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 		expect(() => new Session("https://example/test", { config: { receiveWindow: -1 } })).toThrow("receiveWindow");
 		expect(
 			() => new Session("https://example/test", { config: { maxStreams: Number.MAX_SAFE_INTEGER + 1 } }),
@@ -1497,7 +1434,6 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("a maxRecordSize below the protocol minimum is refused up front", () => {
-		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 		expect(
 			() =>
 				new Session("https://example/test", { config: { maxRecordSize: Number(DEFAULT_MAX_RECORD_SIZE) - 1 } }),
@@ -1505,7 +1441,15 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("requireProtocol fails a handshake that picked no application protocol", async () => {
-		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
+		const peer = new FakePeer("wss://example/test");
+		const native = globalThis as { WebSocket?: unknown };
+		const original = native.WebSocket;
+		native.WebSocket = function StubWebSocket() {
+			return peer.socket;
+		};
+		onTestFinished(() => {
+			native.WebSocket = original;
+		});
 		// The scripted server answers with the bare `qmux-01`, ignoring our pairs.
 		const session = new Session("https://example/test", {
 			protocols: ["moq-lite-04"],
@@ -1517,7 +1461,7 @@ describe("Session integration (scripted peer)", () => {
 		const err = await settleTo(session.ready);
 		expect((err as Error).message).toContain("no application protocol");
 		await expectSessionFailure(session);
-		expect(FakePeer.last?.closeInfo).toBeDefined();
+		expect(peer.closeInfo).toBeDefined();
 	});
 
 	test("STOP_SENDING fails a bidi write parked on stream credit", async () => {
@@ -1733,8 +1677,8 @@ describe("Session integration (scripted peer)", () => {
 			// Why the transport died is the whole value of the rejection, so the socket's
 			// own error has to survive rather than be flattened into a fixed string.
 			const err = await expectSessionFailure(session);
-			expect(err.message).toBe("connection reset");
-			expect((err.cause as Error).message).toBe("connection reset");
+			expect(err.message).toBe("WebSocket connection error: connection reset");
+			expect(((err.cause as Error).cause as Error).message).toBe("connection reset");
 		});
 
 		test("an idle timeout rejects closed when neither direction makes progress", async () => {
@@ -2195,7 +2139,7 @@ describe("Session integration (scripted peer)", () => {
 		session.close();
 	});
 
-	test("native WebSocketStream ArrayBuffer records are normalized before QMux decoding", async () => {
+	test("WebSocket ArrayBuffer records are normalized before QMux decoding", async () => {
 		const { session, peer } = connect();
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
@@ -3148,7 +3092,7 @@ function accept(options?: { config?: Config; protocol?: string; sendBufferSize?:
 	peer: FakePeer;
 } {
 	const peer = new FakePeer("wss://example/test", { protocol: options?.protocol });
-	const session = Session.accept(peer as unknown as WebSocketStreamLike, {
+	const session = Session.accept(peer.socket, {
 		// Idle close off, and probes 9 s apart, so a stray timer can't interfere with the test.
 		config: { idleTimeout: null, ...options?.config },
 		sendBufferSize: options?.sendBufferSize,
@@ -3246,10 +3190,6 @@ describe("Session.accept (server role)", () => {
 	});
 
 	test("ArrayBuffer chunks decode on a transport we were handed directly", async () => {
-		// accept() gets the transport as-is, and Chromium's WebSocketStream yields
-		// ArrayBuffer. Without normalization in the read loop this throws
-		// "Expected ArrayBuffer for the first argument" out of the varint decoder
-		// and the session never opens a stream.
 		const { session, peer } = accept();
 		await started(peer);
 		peer.sendArrayBuffer({ type: "transport_parameters", params: peerParams() });
@@ -3273,7 +3213,7 @@ describe("Session.accept (server role)", () => {
 	test("the protocol option stands in for a socket that doesn't report one", async () => {
 		// Without the override an empty negotiated subprotocol is refused.
 		const peer = new FakePeer("wss://example/test", { protocol: "" });
-		const session = Session.accept(peer as unknown as WebSocketStreamLike, {
+		const session = Session.accept(peer.socket, {
 			config: { idleTimeout: null },
 			protocol: "qmux-01.moq-lite-04",
 		});
@@ -3283,7 +3223,7 @@ describe("Session.accept (server role)", () => {
 		session.close();
 	});
 
-	test("a plain WebSocket is adopted, not just a WebSocketStream", async () => {
+	test("an open WebSocket sends parameters without waiting for onopen", async () => {
 		// What Deno.upgradeWebSocket / `ws` actually hand back.
 		const ws = new FakeServerSocket("wss://example/test", "qmux-01");
 		const session = Session.accept(ws, { config: { idleTimeout: null } });
@@ -3396,7 +3336,7 @@ describe("record batching", () => {
 	});
 
 	test("no lower-priority frame overtakes a write when the buffer has room for several records", async () => {
-		// The ponyfill polls, so a busy socket frees several records' room at once.
+		// The socket polls, so a busy socket frees several records' room at once.
 		const ws = new FakeServerSocket("wss://example/test", "qmux-02");
 		const send = ws.send.bind(ws);
 		ws.send = (data) => {
@@ -3443,14 +3383,6 @@ describe("record batching", () => {
 // advertised (enforced on the record, not on the frame inside it). What we send
 // also keeps the compatibility ceiling required by released receivers.
 describe("STREAM frame size", () => {
-	afterEach(() => {
-		if (ORIGINAL_WSS === undefined) {
-			delete (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
-		} else {
-			(globalThis as { WebSocketStream?: unknown }).WebSocketStream = ORIGINAL_WSS;
-		}
-	});
-
 	/** Read one incoming uni stream to completion. */
 	async function readIncomingUni(session: Session): Promise<Uint8Array> {
 		const incoming = await session.incomingUnidirectionalStreams.getReader().read();

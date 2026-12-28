@@ -61,8 +61,13 @@ Deno.serve((req) => {
 })
 ```
 
-You can also pass Node's `ws` or a `WebSocketStream`. Reject the upgrade
-when `selectSubprotocol` returns `undefined`.
+You can also pass Node's `ws` or an adapter implementing `WebSocketLike`. The session owns
+the socket's event handlers and sets `binaryType` to `arraybuffer`. Reject the upgrade when
+`selectSubprotocol` returns `undefined`.
+
+When a hidden tab has a send backlog, QMux uses a small timer worker to check `bufferedAmount`
+without waiting on throttled page timers. If your Content Security Policy blocks `blob:` workers,
+incoming messages and new sends still wake the scheduler, but a quiet upload may drain more slowly.
 
 Each WebSocket message carries one QMux record, so cap the host's message size at one record where it
 allows it, and an oversized message is refused before it is buffered. With `ws`, set `maxPayload` to

@@ -15,18 +15,19 @@ import { DEFAULT_TRANSPORT_PARAMS, usesRecords } from "./frame.ts";
 import { Queue } from "./queue.ts";
 import { type ReceiveStream, RecvStream } from "./recv.ts";
 import { RecvOpen } from "./recv-open.ts";
-import { BacklogSink, DEFAULT_SEND_ORDER, SendScheduler, type SendSink, WritableStreamSink } from "./scheduler.ts";
+import { DEFAULT_SEND_ORDER, SendScheduler } from "./scheduler.ts";
 import { SendHalf } from "./send.ts";
+import {
+	CLOSED,
+	OPEN,
+	type Socket,
+	type WebSocketLike,
+	WebSocketSink,
+	websocketCloseError,
+	websocketError,
+} from "./socket.ts";
 import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
-import {
-	openWebSocketStream,
-	type Socket,
-	type Transport,
-	type WebSocketLike,
-	WebSocketStream,
-	type WebSocketStreamLike,
-} from "./web-socket-stream.ts";
 
 /** The QMux wire-format versions a caller can advertise. @reexport */
 export type Version = WireFormat;
@@ -548,22 +549,15 @@ export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBuff
 
 /** Default send-buffer high-water mark (bytes).
  *
- *  `bench/upload.ts`: this fills a link up to about 50 Mbps, past which the ponyfill's 10 ms
- *  poll starves it. A larger mark delays urgent frames on every slower link in proportion. */
+ *  `bench/upload.ts`: with a 4 ms poll, 64 KiB fills 100 Mbps and delivers 300 KB in
+ *  24 ms (35 ms at 10 ms polls). 256 KiB fills 400 Mbps but delays an urgent frame
+ *  on a 2 Mbps uplink by 1.1 s instead of 310 ms. Keep those bytes reprioritizable. */
 const DEFAULT_SEND_BUFFER_SIZE = 64 * 1024;
 
 /** How long a closing session waits for a backed-up socket to take its close
  *  frame, matching Rust's `CLOSE_TIMEOUT`. A peer that stopped reading can't
  *  hold the socket open past it. */
 const CLOSE_TIMEOUT = Duration.secs(3);
-
-/** Present the caller's socket as a `WebSocketStreamLike`, whichever they passed.
- *
- * A `WebSocketStream` (native or ponyfill) already has the shape; a plain
- * `WebSocket` gets wrapped, which takes ownership of its event handlers. */
-function toWebSocketStream(socket: Socket | WebSocketStreamLike, highWaterMark: number): WebSocketStreamLike {
-	return "opened" in socket ? socket : WebSocketStream.adopt(socket, { highWaterMark });
-}
 
 /** Get the subprotocol prefix for a QMux wire-format version. */
 function versionPrefix(version: Version): string {
@@ -732,14 +726,9 @@ type End =
 export class Session {
 	/** The transport label MoQ reports, telling this session apart from native WebTransport. */
 	readonly transport = "websocket";
-	// The transport: a native `WebSocketStream` when the platform has one,
-	// otherwise the `WebSocketStream` ponyfill over a plain `WebSocket`. Either
-	// way, one API.
-	#wss?: Transport;
+	readonly #ws: Socket;
+	readonly #sink: WebSocketSink;
 	#scheduler?: SendScheduler;
-	// Counts the send backlog of any transport but the ponyfill, which counts its own.
-	#backlog?: BacklogSink;
-	#sendBufferSize: number;
 	// The stream-id role: false dials (client), true accepts (server). Set by
 	// [[Session.accept]]; every id we mint and every id we allow the peer to mint
 	// keys off it.
@@ -855,12 +844,12 @@ export class Session {
 	 * from the negotiated `Sec-WebSocket-Protocol`. `.protocol` exposes the
 	 * application protocol with the QMux prefix stripped.
 	 *
-	 * Pass an already-connected `WebSocket` (or `WebSocketStream`) instead of a
+	 * Pass an already-connected `WebSocket` instead of a
 	 * URL to run the client role over a socket you opened yourself - the
 	 * subprotocol was chosen when you created it, so `options.protocols` and
 	 * `options.versions` are ignored. See {@link Session.accept} for the server role.
 	 */
-	constructor(source: string | URL | WebSocket | WebSocketLike | WebSocketStreamLike, options?: SessionOptions) {
+	constructor(source: string | URL | WebSocket | WebSocketLike, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
 			throw new Error("not allowed to use WebSocket; requireUnreliable is true");
 		}
@@ -880,7 +869,7 @@ export class Session {
 		this.#config = resolveConfig(options?.config);
 		this.#requireProtocol = dial && (options?.requireProtocol ?? false);
 		this.#ourParams = configToTransportParams(this.#config);
-		this.#sendBufferSize = sendBufferSize(options?.sendBufferSize ?? DEFAULT_SEND_BUFFER_SIZE);
+		const mark = sendBufferSize(options?.sendBufferSize ?? DEFAULT_SEND_BUFFER_SIZE);
 
 		// Receive limits are version-independent.
 		const notify = () => this.#scheduler?.notify();
@@ -911,17 +900,11 @@ export class Session {
 		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReceiveStream>();
 		this.incomingUnidirectionalStreams = this.#incomingUnidirectionalQueue.readable;
 
-		this.#attach(
-			dial
-				? // Open the transport via `WebSocketStream` - native when present, else
-					// the ponyfill over a plain `WebSocket`. One code path for both, so the
-					// path exercised in tests is the one Chromium runs natively.
-					openWebSocketStream(toWebSocketUrl(source as string | URL), {
-						protocols: subprotocols,
-						highWaterMark: this.#sendBufferSize,
-					})
-				: toWebSocketStream(source as Socket | WebSocketStreamLike, this.#sendBufferSize),
-		);
+		if (dial && !globalThis.WebSocket) throw new Error("No WebSocket implementation found");
+		this.#ws = dial ? new globalThis.WebSocket(toWebSocketUrl(source), subprotocols) : source;
+		if (typeof this.#ws.readyState !== "number") throw new TypeError("Expected a WebSocket or WebSocketLike");
+		this.#sink = new WebSocketSink(this.#ws, mark);
+		this.#attach(this.#ws);
 	}
 
 	/** Open a QMux session as the **server**, over a socket you have already
@@ -947,97 +930,61 @@ export class Session {
 	 * return response;
 	 * ```
 	 */
-	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
+	static accept(socket: WebSocket | WebSocketLike, options?: AcceptOptions): Session {
 		const session = new Session(socket, options);
-		// Applied after construction, which is safe because both transports settle
-		// `opened` asynchronously: #startSession, every stream id, and every inbound
-		// frame are interpreted strictly later than this.
+		// An already-open socket starts on the next microtask, or on the
+		// first message the caller delivers after accept() returns.
 		session.#isServer = true;
 		session.#protocolOverride = options?.protocol;
 		return session;
 	}
 
-	/** Drive the session off an opened transport, whichever way we got it. */
-	#attach(wss: Transport) {
-		this.#wss = wss;
-
-		wss.opened.then(
-			(conn) => {
-				// The session may have been closed before the socket finished opening.
-				if (this.#closed) return;
-				try {
-					const protocol = this.#protocolOverride ?? conn.protocol;
-					// Strict application negotiation also refuses a bare QMux version.
-					if (this.#requireProtocol && parseProtocol(protocol, detectVersion(protocol)) === "") {
-						this.#end({
-							clean: false,
-							cause: new Error(`server negotiated no application protocol (${JSON.stringify(protocol)})`),
-						});
-						return;
-					}
-					// Only the ponyfill's `desiredSize` measures bytes; the native API's counts
-					// writes, so it would read as backpressured with any write in flight.
-					let sink: SendSink;
-					if (wss instanceof WebSocketStream) sink = new WritableStreamSink(conn.writable);
-					else sink = this.#backlog = new BacklogSink(conn.writable, this.#sendBufferSize);
-					this.#startSession(protocol, sink);
-					void this.#readLoop(conn.readable.getReader());
-				} catch (error) {
-					this.#end({ clean: false, cause: toError(error, "Invalid QMux subprotocol") });
+	#attach(ws: Socket) {
+		ws.binaryType = "arraybuffer";
+		const open = () => {
+			if (this.#closed || this.#scheduler) return;
+			try {
+				const protocol = this.#protocolOverride ?? ws.protocol;
+				if (this.#requireProtocol && parseProtocol(protocol, detectVersion(protocol)) === "") {
+					throw new Error(`server negotiated no application protocol (${JSON.stringify(protocol)})`);
 				}
-			},
-			(err: unknown) => {
-				this.#end({ clean: false, cause: toError(err, "WebSocketStream failed to open") });
-			},
-		);
-		wss.closed.then(
-			(info) => {
-				// The socket went away without a CONNECTION_CLOSE. A peer close or a
-				// local close() would already have transitioned us (and #end is
-				// idempotent), so reaching here open means the session dropped -
-				// even if the WebSocket itself closed with a "clean" status code.
+				this.#startSession(protocol);
+			} catch (error) {
+				this.#end({ clean: false, cause: toError(error, "Invalid QMux subprotocol") });
+			}
+		};
+		ws.onopen = open;
+		ws.onmessage = ({ data }: { data: unknown }) => {
+			this.#sink.wake();
+			// Some adopted sockets deliver their first record synchronously.
+			if (!this.#scheduler && ws.readyState === OPEN) open();
+			if (this.#closed || !this.#scheduler) return;
+			if (data instanceof ArrayBuffer) this.#onData(new Uint8Array(data));
+			else if (ArrayBuffer.isView(data))
+				this.#onData(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+			else {
+				const reason = "text frames are not valid for QMux";
 				this.#end({
 					clean: false,
-					cause: new Error(`Connection closed: ${info.closeCode ?? 0} ${info.reason ?? ""}`),
+					cause: new Error(reason),
+					send: { code: TransportCode.PROTOCOL_VIOLATION, reason },
 				});
-			},
-			(err: unknown) => {
-				// Keep the socket failure itself - it becomes the SessionError's cause, and
-				// it's the only description of *why* the transport died.
-				this.#end({ clean: false, cause: toError(err, "WebSocketStream closed") });
-			},
-		);
-	}
-
-	async #readLoop(reader: ReadableStreamDefaultReader<Uint8Array | ArrayBuffer | string>) {
-		try {
-			while (true) {
-				const { value, done } = await reader.read();
-				if (done) break;
-				// QMux is binary-only; a text frame is a protocol error, not something
-				// to silently drop (which would desync the session).
-				if (typeof value === "string") {
-					const reason = "text frames are not valid for QMux";
-					this.#end({
-						clean: false,
-						cause: new Error(reason),
-						send: { code: TransportCode.PROTOCOL_VIOLATION, reason },
-					});
-					return;
-				}
-				// Chromium's WebSocketStream yields ArrayBuffer, whether we dialed it or
-				// were handed it. Normalize here so every inbound path reaches the
-				// decoder as a Uint8Array.
-				this.#onData(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
 			}
-		} catch (err) {
-			this.#end({ clean: false, cause: toError(err, "WebSocketStream read error") });
-		}
+		};
+		const fail = (cause: Error) => {
+			this.#sink.fail(cause);
+			this.#end({ clean: false, cause });
+		};
+		ws.onerror = (event: unknown) => fail(websocketError(event, ws.url));
+		// Even a clean WebSocket close is a drop without a QMux close frame.
+		ws.onclose = ({ code, reason }: { code?: number; reason?: string }) => fail(websocketCloseError(code, reason));
+		if (ws.readyState === OPEN) queueMicrotask(open);
+		else if (ws.readyState === CLOSED) fail(new Error("WebSocket is already closed"));
 	}
 
 	/** Derive the wire-format version, start the send scheduler, and (for QMux
-	 *  drafts) exchange transport parameters. Shared by both transports. */
-	#startSession(rawProtocol: string, sink: SendSink) {
+	 *  drafts) exchange transport parameters. */
+	#startSession(rawProtocol: string) {
 		const version = detectVersion(rawProtocol);
 		this.#version = version;
 		this.#protocol = parseProtocol(rawProtocol, version);
@@ -1057,7 +1004,7 @@ export class Session {
 		// boundary; no extra size prefix is required.
 		const params = Frame.encode({ type: "transport_parameters", params: this.#ourParams }, this.#version);
 		this.#validateRecordSize(params);
-		this.#scheduler = new SendScheduler(sink, {
+		this.#scheduler = new SendScheduler(this.#sink, {
 			first: params,
 			onActivity: () => {
 				if (this.#sendCredit) {
@@ -1605,7 +1552,7 @@ export class Session {
 	}
 
 	#handleStreamFrame(frame: Frame.Data) {
-		// The read loop can still deliver frames after #end() has torn down the
+		// A record can contain more frames after #end() has torn down the
 		// incoming-stream controllers and the streams; drop them, matching the
 		// #sendDatagram/#sendPriorityFrame post-close guards.
 		if (this.#closed) return;
@@ -2098,8 +2045,13 @@ export class Session {
 	 *  already travels in the close frame, so the WebSocket-level close is bare
 	 *  (avoids the WebSocket close-code validity constraints). */
 	#transportClose() {
+		this.#sink.fail(this.#closed ?? new Error("Session closed"));
+		this.#ws.onopen = this.#ws.onmessage = this.#ws.onclose = null;
+		// Node's ws emits an error when a connecting socket is closed. Without
+		// a listener, that late error would escape the session and crash Node.
+		this.#ws.onerror = () => {};
 		try {
-			this.#wss?.close();
+			if (this.#ws.readyState <= OPEN) this.#ws.close();
 		} catch {}
 	}
 
@@ -2115,9 +2067,7 @@ export class Session {
 	 *  possible reprioritizable by the send scheduler. */
 	// fallow-ignore-next-line unused-class-member
 	setSendBufferSize(bytes: number) {
-		this.#sendBufferSize = sendBufferSize(bytes);
-		this.#wss?.setHighWaterMark?.(this.#sendBufferSize);
-		this.#backlog?.setHighWaterMark(this.#sendBufferSize);
+		this.#sink.setHighWaterMark(sendBufferSize(bytes));
 	}
 
 	/** Always `"default"`: the underlying TCP connection does its own congestion control. */

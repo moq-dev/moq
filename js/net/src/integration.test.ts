@@ -15,6 +15,7 @@ import {
 	connect as connectSession,
 	type Session,
 } from "./connection/index.ts";
+import { socketPair } from "./connection/websocket.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import {
 	FrameTooLarge,
@@ -3105,22 +3106,9 @@ function qmuxPair(
 	qmux = "qmux-01",
 	serverGrant?: number,
 ): { client: Qmux; server: Qmux } {
-	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
-		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-		return {
-			url: "",
-			opened: Promise.resolve({ readable, writable, extensions: "", protocol: `${qmux}.${protocol}` }),
-			closed: closed.promise,
-			close: () => closed.resolve({ closeCode: 1000, reason: "" }),
-		};
-	};
-	// Copied, since a sender may reuse its buffer once a write resolves.
-	const pipe = () =>
-		new TransformStream<Uint8Array, Uint8Array>({ transform: (chunk, c) => c.enqueue(chunk.slice()) });
-	const up = pipe();
-	const down = pipe();
-	const client = new Qmux(socket(down.readable, up.writable), { config: { idleTimeout: null, maxStreams } });
-	const server = Qmux.accept(socket(up.readable, down.writable), {
+	const sockets = socketPair(`${qmux}.${protocol}`);
+	const client = new Qmux(sockets.client, { config: { idleTimeout: null, maxStreams } });
+	const server = Qmux.accept(sockets.server, {
 		config: { idleTimeout: null, maxStreams: serverGrant },
 	});
 	return { client, server };

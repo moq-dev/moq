@@ -60,8 +60,8 @@ export interface SendStreamStats {
 }
 
 export class Session {
-	constructor(source: URL | WebSocket | WebSocketLike | WebSocketStreamLike | string, options?: SessionOptions);
-	static accept(socket: WebSocket | WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session;
+	constructor(source: URL | WebSocket | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocket | WebSocketLike, options?: AcceptOptions): Session;
 	close(info?: CloseInfo): void;
 	readonly closed: Promise<CloseInfo>;
 	get congestionControl(): "default";
@@ -129,33 +129,6 @@ export interface WebSocketLike {
 	readonly readyState: number;
 	send(data: ArrayBufferLike | ArrayBufferView | string): void;
 	readonly url?: string;
-}
-
-export interface WebSocketStreamCloseEvent {
-	closeCode: number;
-	reason: string;
-}
-
-export interface WebSocketStreamCloseInfo {
-	closeCode?: number;
-	reason?: string;
-}
-
-export type WebSocketStreamData = Uint8Array | string;
-
-export interface WebSocketStreamLike {
-	close(closeInfo?: WebSocketStreamCloseInfo): void;
-	readonly closed: Promise<WebSocketStreamCloseEvent>;
-	readonly opened: Promise<WebSocketStreamOpenEvent>;
-	setHighWaterMark?(bytes: number): void;
-	readonly url: string;
-}
-
-export interface WebSocketStreamOpenEvent {
-	extensions: string;
-	protocol: string;
-	readable: ReadableStream<WebSocketStreamData>;
-	writable: WritableStream<WebSocketStreamData>;
 }
 
 export function selectSubprotocol(offered: null | readonly string[] | string | undefined, options?: Pick<SessionOptions, "protocols" | "requireProtocol" | "versions">): string | undefined;

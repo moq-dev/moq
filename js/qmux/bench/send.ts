@@ -5,36 +5,16 @@
  */
 import * as Frame from "../src/frame.ts";
 import { Session } from "../src/session.ts";
-import type { WebSocketStreamCloseEvent } from "../src/web-socket-stream.ts";
+import { BenchSocket } from "./socket.ts";
 
 const VERSION = "qmux-02";
 
 async function measure(streams: number, payload: number): Promise<{ us: number; messages: number }> {
-	let incoming!: ReadableStreamDefaultController<Uint8Array>;
 	let messages = 0;
-	const closed = Promise.withResolvers<WebSocketStreamCloseEvent>();
-	const session = Session.accept(
-		{
-			url: "https://example.test/qmux-bench",
-			opened: Promise.resolve({
-				protocol: VERSION,
-				extensions: "",
-				readable: new ReadableStream<Uint8Array>({
-					start: (controller) => {
-						incoming = controller;
-					},
-				}),
-				writable: new WritableStream<Uint8Array>({
-					write: () => {
-						messages++;
-					},
-				}),
-			}),
-			closed: closed.promise,
-			close: () => closed.resolve({ closeCode: 1000, reason: "" }),
-		},
-		{ config: { idleTimeout: null } },
-	);
+	const socket = new BenchSocket(VERSION, () => {
+		messages++;
+	});
+	const session = Session.accept(socket, { config: { idleTimeout: null } });
 	const unlimited = 1n << 60n;
 	const params = {
 		...Frame.RECOMMENDED_TRANSPORT_PARAMS,
@@ -42,7 +22,7 @@ async function measure(streams: number, payload: number): Promise<{ us: number; 
 		initialMaxStreamDataUni: unlimited,
 		initialMaxStreamsUni: unlimited,
 	};
-	incoming.enqueue(Frame.encode({ type: "transport_parameters", params }, VERSION));
+	socket.receive(Frame.encode({ type: "transport_parameters", params }, VERSION));
 	await session.ready;
 	const writers = await Promise.all(
 		// Distinct priorities, as MoQ gives each group.
@@ -66,7 +46,7 @@ async function measure(streams: number, payload: number): Promise<{ us: number; 
 	const frames = streams * rounds;
 	const result = { us: (elapsed * 1000) / frames, messages: (messages * 1000) / frames };
 	session.close();
-	await closed.promise;
+	await socket.closed.promise;
 	return result;
 }
 

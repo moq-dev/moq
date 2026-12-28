@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { Session, StreamError, selectSubprotocol, type Version } from "@moq/qmux";
-import { BunSocketStream } from "./bun-socket.ts";
+import { BunSocket } from "./bun-socket.ts";
 
 const BIN = process.env.QMUX_INTEROP_BIN;
 if (!BIN) throw new Error("QMUX_INTEROP_BIN is unset; run `just test qmux`");
@@ -220,7 +220,7 @@ test("A TypeScript client interoperates with the Rust WebSocket server across su
 async function runServerVersion(version: Version): Promise<void> {
 	const sessions = Promise.withResolvers<Session>();
 
-	const server = Bun.serve<{ stream: BunSocketStream }>({
+	const server = Bun.serve<BunSocket>({
 		port: 0,
 		hostname: "127.0.0.1",
 		fetch(req, server) {
@@ -231,17 +231,17 @@ async function runServerVersion(version: Version): Promise<void> {
 			});
 			if (!protocol) return new Response("no supported protocol", { status: 400 });
 
-			const stream = new BunSocketStream(protocol);
+			const stream = new BunSocket(protocol);
 			// Bun's socket doesn't report the negotiated subprotocol, so the session
 			// is told directly; the wire format is derived from it.
 			sessions.resolve(Session.accept(stream, { protocol, config: CONFIG }));
-			if (server.upgrade(req, { data: { stream }, headers: { "sec-websocket-protocol": protocol } })) return;
+			if (server.upgrade(req, { data: stream, headers: { "sec-websocket-protocol": protocol } })) return;
 			return new Response("upgrade failed", { status: 500 });
 		},
 		websocket: {
-			open: (ws) => ws.data.stream.attach(ws),
-			message: (ws, message) => ws.data.stream.push(message),
-			close: (ws, code, reason) => ws.data.stream.finish(code, reason),
+			open: (ws) => ws.data.attach(ws),
+			message: (ws, message) => ws.data.onmessage?.({ data: message }),
+			close: (ws, code, reason) => ws.data.finish(code, reason),
 		},
 	});
 
