@@ -8,7 +8,8 @@ Rolling a cluster across a release also follows the [upgrade guide](https://moq.
 ### Linux relay workers default to `auto` ([#13744](https://github.com/moq-dev/moq/issues/13744))
 
 On Linux, an unset `runtime.workers` now defaults to `auto`, serving QUIC from one
-`SO_REUSEPORT` worker per core. `moq_relay::runtime::Workers::default()` is
+`SO_REUSEPORT` worker per core, capped at 256 workers (or 128 when handoff is
+enabled). `moq_relay::runtime::Workers::default()` is
 `Workers::Auto` on Linux and remains `Workers::Shared` off Linux. A Linux host that
 cannot provide reuseport steering fails at startup instead of silently using the
 shared runtime. Set the following TOML, `--runtime-workers shared`, or
@@ -19,9 +20,13 @@ shared runtime. Set the following TOML, `--runtime-workers shared`, or
 workers = "shared"
 ```
 
-With a served QUIC listener, remove `handoff.socket` when using this opt-out.
-Handoff requires reuseport workers, so keep `auto` or a worker count on a
-Linux host that supports reuseport steering if you need zero-downtime upgrades.
+With a served QUIC listener, disable supervised handoff when using this opt-out.
+For a file-only configuration, remove `handoff.socket` and set
+`handoff.supervise = false`. The packaged systemd handoff drop-in sets
+`MOQ_HANDOFF_SOCKET` and `--handoff-supervise`, so remove that drop-in and run
+`systemctl daemon-reload`; on NixOS, set `services.moq-relay.handoff = false`.
+Handoff requires reuseport workers, so keep `auto` or a worker count on a Linux
+host that supports reuseport steering if you need zero-downtime upgrades.
 
 ### Boolean flags render as `--flag[=BOOL]`, and their fields are `Option<bool>` ([#14741](https://github.com/moq-dev/moq/pull/14741))
 
