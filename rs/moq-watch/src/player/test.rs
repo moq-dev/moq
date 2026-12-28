@@ -697,6 +697,62 @@ async fn a_switch_taken_back_switches_down_again() {
 	presenter.abort();
 }
 
+/// A switch to a rendition whose encoder just restarted keeps the picture until that rendition has
+/// a newer one: its declared stop says nothing about the picture another rendition put up.
+#[tokio::test(start_paused = true)]
+async fn a_switch_to_a_restarted_rendition_never_steps_back() {
+	// The low rendition stops here, and an unscheduled keyframe resumes it five pictures below what
+	// the high one has shown by the switch, as when the uplink grant disables a rung and resumes it.
+	const RESTART: u64 = 26;
+	const SHOWN: u64 = 30;
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	let mut frames = player.frames();
+	let (send, mut shown) = tokio::sync::mpsc::unbounded_channel();
+	let presenter = tokio::spawn(async move {
+		while let Some(frame) = frames.next().await {
+			let index = frame.timestamp.as_micros().unwrap() / FRAME_DURATION.as_micros();
+			send.send((u64::try_from(index).unwrap(), frame.size().height)).unwrap();
+		}
+	});
+
+	let start = Instant::now();
+	for index in 0..=SHOWN {
+		kio::clock::sleep_until(start.saturating_add(FRAME_DURATION * index as u32)).await;
+		hd.write(picture(index)).unwrap();
+		if index < RESTART {
+			sd.write(picture(index)).unwrap();
+		}
+	}
+	let mut seen = Vec::new();
+	while seen.last() != Some(&(SHOWN, 720)) {
+		seen.push(shown.recv().await.unwrap());
+	}
+
+	// The low rendition answers the switch with its last pictures before the stop.
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	until(&mut player, playing("sd")).await;
+	sd.discontinuity().unwrap();
+	let last = SHOWN + 10;
+	for index in RESTART..=last {
+		sd.write(picture(index).with_keyframe(index == RESTART)).unwrap();
+		if index >= SHOWN {
+			kio::clock::sleep(FRAME_DURATION).await;
+		}
+	}
+	while seen.last() != Some(&(last, 360)) {
+		seen.push(shown.recv().await.unwrap());
+	}
+	assert!(seen.is_sorted_by(|a, b| a.0 < b.0), "stepped back: {seen:?}");
+	assert!(seen.contains(&(SHOWN + 1, 360)), "skipped ahead: {seen:?}");
+	presenter.abort();
+}
+
 /// A fixed delay skips the estimator's 2 s reach, sizing audio's staleness budget to
 /// `delay + stretch`.
 #[test]

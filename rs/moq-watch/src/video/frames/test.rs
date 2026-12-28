@@ -1,6 +1,16 @@
 use super::super::decode::tests::poster_burst;
 use super::*;
 
+fn first(run: &Run, frame: moq_video::Frame, restart: bool) -> Picture {
+	let kind = PictureKind::First { frame, restart };
+	Picture { run: run.clone(), kind }
+}
+
+fn next(run: &Run, frame: moq_video::Frame, restart: bool) -> Picture {
+	let kind = PictureKind::Next { frame, restart };
+	Picture { run: run.clone(), kind }
+}
+
 #[tokio::test]
 async fn video_feedback_times_each_stall_from_its_deadline() {
 	tokio::time::pause();
@@ -71,10 +81,8 @@ async fn same_timeline_reconnect_drops_a_replayed_poster() {
 		moq_net::Timestamp::ZERO,
 		moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap(),
 	);
-	media.video.lock().pictures.push_front(Picture::First {
-		frame: replay,
-		restart: false,
-	});
+	let run = Run::default();
+	media.video.lock().pictures.push_front(first(&run, replay, false));
 	assert!(pictures.select().is_none(), "a reconnect must not replay the poster");
 }
 
@@ -91,28 +99,14 @@ async fn pulled_pictures_pace_skip_report_and_drain_the_tail() {
 		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
 		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
 	};
+	let run = Run::default();
 	let video = kio::Shared::new(VideoQueue {
 		pictures: [
-			Picture::First {
-				frame: picture(0),
-				restart: false,
-			},
-			Picture::Next {
-				frame: picture(20),
-				restart: false,
-			},
-			Picture::Next {
-				frame: picture(20),
-				restart: false,
-			},
-			Picture::Next {
-				frame: picture(60),
-				restart: false,
-			},
-			Picture::Next {
-				frame: picture(1000),
-				restart: false,
-			},
+			first(&run, picture(0), false),
+			next(&run, picture(20), false),
+			next(&run, picture(20), false),
+			next(&run, picture(60), false),
+			next(&run, picture(1000), false),
 		]
 		.into(),
 		..Default::default()
@@ -155,27 +149,30 @@ async fn restart_marker_survives_a_queued_old_segment_tail() {
 		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
 		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
 	};
+	let run = Run::default();
 	let video = kio::Shared::new(VideoQueue {
-		pictures: [
-			Picture::First {
-				frame: picture(0),
-				restart: false,
-			},
-			Picture::Next {
-				frame: picture(40),
-				restart: false,
-			},
-		]
-		.into(),
+		pictures: [first(&run, picture(0), false), next(&run, picture(40), false)].into(),
 		..Default::default()
 	});
 	let shared = Arc::new(Shared::new());
 	let mut frames = Frames::new(video.clone(), schedule.consume(), shared);
-	frames.floor = Some(moq_net::Timestamp::from_millis(40).unwrap());
-	video.lock().pictures.push_back(Picture::Next {
-		frame: picture(0),
-		restart: true,
-	});
+	let floor = |run: &Run| {
+		Some(Floor {
+			at: moq_net::Timestamp::from_millis(40).unwrap(),
+			run: run.clone(),
+		})
+	};
+	frames.floor = floor(&run);
+	video.lock().pictures.push_back(next(&run, picture(0), true));
 	frames.select();
-	assert_eq!(frames.floor, None, "the marker resets the floor after old tails drain");
+	assert!(
+		frames.floor.is_none(),
+		"the marker resets the floor after old tails drain"
+	);
+
+	// Another run's restart leaves the picture this one put up.
+	frames.floor = floor(&run);
+	video.lock().pictures = [first(&Run::default(), picture(0), true)].into();
+	assert!(frames.select().is_none(), "an older picture replaced the one on screen");
+	assert!(frames.floor.is_some());
 }

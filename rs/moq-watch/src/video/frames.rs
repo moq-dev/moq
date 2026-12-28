@@ -8,7 +8,7 @@ use std::time::Duration;
 use kio::clock::Instant;
 use moq_mux::sync::Consumer;
 
-use super::{Picture, VideoQueue};
+use super::{Picture, PictureKind, Run, VideoQueue};
 use crate::player::{Shared, State};
 
 /// How early a frame may be shown rather than waiting another wakeup for it.
@@ -20,8 +20,15 @@ const VIDEO_EARLY_TOLERANCE: Duration = Duration::from_millis(2);
 enum Paint {
 	#[default]
 	Repeat,
-	Poster(moq_net::Timestamp),
-	Scheduled(moq_net::Timestamp),
+	Poster(Floor),
+	Scheduled(Floor),
+}
+
+/// A picture handed to the screen, which nothing at or before it replaces.
+struct Floor {
+	at: moq_net::Timestamp,
+	/// The run that decoded it. Only this one starting over ends the timeline the picture is on.
+	run: Run,
 }
 
 /// Decoded pictures, each handed out once the shared clock says it is due.
@@ -42,8 +49,8 @@ pub struct Frames {
 	wake: Wake,
 	report: Option<Screen>,
 	paint: Paint,
-	/// The last timestamp handed to the screen on this continuous timeline.
-	floor: Option<moq_net::Timestamp>,
+	/// The last picture handed to the screen on this continuous timeline.
+	floor: Option<Floor>,
 	/// The broadcast identity generation whose timeline the floor belongs to.
 	identity_generation: u64,
 	next: Option<Instant>,
@@ -98,11 +105,13 @@ impl Frames {
 		self.follow_report();
 		let mut video = self.video.lock();
 		while let Some(front) = video.pictures.front() {
-			if front.restart() {
+			// A replacement's encoder may restart below the picture still up from the rendition it
+			// replaced, which holds until the replacement has a newer one.
+			if front.restart() && self.floor.as_ref().is_some_and(|floor| floor.run == front.run) {
 				self.floor = None;
 			}
-			let Some(floor) = self.floor else { break };
-			if matches!(front, Picture::Poster(_)) || front.timestamp() > floor {
+			let Some(floor) = &self.floor else { break };
+			if matches!(front.kind, PictureKind::Poster(_)) || front.timestamp() > floor.at {
 				break;
 			}
 			video.pictures.pop_front();
@@ -111,9 +120,9 @@ impl Frames {
 		self.next = None;
 		let front = video.pictures.front()?;
 		let now = Instant::now();
-		let cutoff = match front {
-			Picture::First { .. } | Picture::Poster(_) => now,
-			Picture::Next { .. } => now.saturating_add(VIDEO_EARLY_TOLERANCE),
+		let cutoff = match front.kind {
+			PictureKind::First { .. } | PictureKind::Poster(_) => now,
+			PictureKind::Next { .. } => now.saturating_add(VIDEO_EARLY_TOLERANCE),
 		};
 		let frame = if let Some(index) = self
 			.presentation
@@ -123,19 +132,25 @@ impl Frames {
 				&& index > 0
 			{
 				// The poster was already shown, even if we missed its scheduled turn.
-				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
+				let skipped = index - usize::from(matches!(front.kind, PictureKind::Poster(_)));
 				screen.report.late(skipped as u64);
 			}
 			let due = video.pictures.drain(..=index).next_back();
 			video.wake();
 			due.and_then(|picture| {
-				self.paint = Paint::Scheduled(picture.timestamp());
+				self.paint = Paint::Scheduled(Floor {
+					at: picture.timestamp(),
+					run: picture.run.clone(),
+				});
 				picture.into_frame()
 			})
-		} else if let Some(first @ Picture::First { .. }) = video.pictures.front_mut() {
-			let at = first.timestamp();
-			self.paint = Paint::Poster(at);
-			std::mem::replace(first, Picture::Poster(at)).into_frame()
+		} else if let Some(first) =
+			(video.pictures.front_mut()).filter(|front| matches!(front.kind, PictureKind::First { .. }))
+		{
+			let (at, run) = (first.timestamp(), first.run.clone());
+			self.paint = Paint::Poster(Floor { at, run: run.clone() });
+			let kind = PictureKind::Poster(at);
+			std::mem::replace(first, Picture { run, kind }).into_frame()
 		} else {
 			None
 		};
@@ -149,10 +164,6 @@ impl Frames {
 	/// The picture [`select`](Self::select) handed out reached the screen.
 	pub fn shown(&mut self) {
 		let paint = std::mem::take(&mut self.paint);
-		match paint {
-			Paint::Poster(at) | Paint::Scheduled(at) => self.floor = Some(at),
-			Paint::Repeat => {}
-		}
 		if let Some(screen) = &mut self.report {
 			match paint {
 				Paint::Repeat => {}
@@ -163,6 +174,9 @@ impl Frames {
 				}
 				Paint::Scheduled(_) => screen.shown(Instant::now()),
 			}
+		}
+		if let Paint::Poster(floor) | Paint::Scheduled(floor) = paint {
+			self.floor = Some(floor);
 		}
 	}
 
