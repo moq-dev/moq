@@ -617,6 +617,10 @@ struct StepDownRound {
     /// Startup or ProbeBW_UP the flow had the data to fill, and carried no trailing feedback from
     /// the preceding ProbeBW_UP.
     steady: bool,
+    /// Whether the round opened as Drain ended. Its packets left at Drain's pace into the queue
+    /// Drain was emptying, so its low delivery rate is no capacity drop. It can still verify a cut,
+    /// since those packets left after it.
+    after_drain: bool,
     /// Whether any sample was application-limited.
     app_limited: bool,
     /// When the round's first ACK arrived, and the RTT it sampled.
@@ -631,6 +635,7 @@ impl Default for StepDownRound {
             max_bw: 0.0,
             loss: false,
             steady: true,
+            after_drain: false,
             app_limited: false,
             first: None,
         }
@@ -2174,6 +2179,8 @@ impl Bbr3 {
         if self.round_start {
             let round = std::mem::take(&mut detector.round);
             detector.phase = self.step_down_round(detector.phase, round, now, rs);
+            detector.round.after_drain =
+                prior_state == BbrState::Drain && self.state != BbrState::Drain;
         }
         self.rtt_step_down = Some(detector);
     }
@@ -2234,7 +2241,12 @@ impl Bbr3 {
                 // The probe itself can leave a queue until its final feedback arrives.
                 let overloaded =
                     !round.app_limited || round.outran_path(now, rs.rtt, self.max_ack_delay);
-                if !(round.steady && queue_grown && bw_depressed && overloaded) {
+                if !(round.steady
+                    && !round.after_drain
+                    && queue_grown
+                    && bw_depressed
+                    && overloaded)
+                {
                     return StepDownPhase::default();
                 }
                 // An application-limited round is cut while its queue still grows, so its last
