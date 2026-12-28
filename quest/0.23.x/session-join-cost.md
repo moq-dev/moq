@@ -8,6 +8,8 @@ Non-goals: breaking `moq-lite-05/06` publisher discovery or public `moq-net` API
 
 ## Plan
 
+First re-measure join cost on the engine [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md) ships, which deletes the code named below, then retarget or retire this quest.
+
 Tracked in [moq-dev/moq#10327](https://github.com/moq-dev/moq/issues/10327).
 
 Today `SubscriberDriver::new` (`rs/moq-net/src/lite/subscriber.rs`) sets `lazy = false` for every relay-accepted session (`client == false`), so `Discovery::new` (`rs/moq-net/src/discovery.rs`) eagerly snapshots every `origin.allowed()` prefix, and `add_snapshot` / `remove_snapshot` (`rs/moq-net/src/model/origin.rs`) walks every cursor touching that prefix. Every viewer with a permissive publish grant pays this cost even when it publishes nothing.

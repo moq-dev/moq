@@ -19,25 +19,25 @@ Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ expa
 ### Spike scope & evaluation
 
 1. **Unified core in `rs/kuic`**:
-   - Build on [qmux-consolidation/core](/quest/0.24/qmux-consolidation/core.md)'s shared QUIC/QMux connection state machines.
+   - Build on [qmux-kuic-core](/quest/0.23.x/qmux-kuic-core.md)'s shared QUIC/QMux connection state machines.
    - Own the sans-IO endpoint, connection table, timer wheel, and stream/session poll contracts directly in `rs/kuic`.
    - Move the duplicated HTTP/3 WebTransport session/stream framing (`rs/moq-tokio/src/quic/web/` and `rs/moq-uring/src/quic/web/`) into a single feature-gated `kuic::web` (or `webtransport`) sans-IO module so both QUIC and WebTransport exist once.
    - Keep TLS config building via `moq-crypto` (already a `kuic` dependency) without pulling `moq-tokio`'s `tls` module into `kuic`.
    - Preserve hostile-peer resource bounds (including `moq-tokio`'s per-connection datagram bound so control events always get through).
 2. **Runtime-free `transport::poll::Session` adapter & thin OS socket shells**:
    - Because `transport::poll::Session` already lives in `kixel-net` (which depends only on `kio`, with zero `tokio`, `io-uring`, or `moq-net` dependencies), provide the runtime-free `kixel_net::transport::poll::Session` adapter directly on `rs/kuic`'s driver behind an opt-in feature (`transport` / `kixel-net`) so callers with their own event loops (such as `kixel-ai/rust2`'s exporter) can hand `kuic` driver connections straight to `moq-net` / `moq-wire` `Client::connect` and `Server::accept` with no `tokio` or `io-uring` in their dependency tree.
-   - Rewire `rs/moq-tokio/src/quic/` and `rs/moq-uring/src/quic/` as thin runtime/socket I/O loops around `kuic`'s driver, WebTransport module, and `poll::Session` adapter without adding a `moq-net` dependency to `kuic`.
+   - Rewire `rs/moq-tokio/src/quic/` and `rs/moq-uring/src/quic/` as thin runtime/socket I/O loops around `kuic`'s driver, WebTransport module, and `poll::Session` adapter without adding a `moq-net` dependency to `kuic`, specifically running a **single-loop per-endpoint I/O pass across connections** in `moq-tokio` (replacing per-connection send tasks) so outgoing transmits across connections drain in one pass and [tokio-sendmmsg-batch](/quest/0.23.x/tokio-sendmmsg-batch.md) can batch them via `sendmmsg` with zero flush-task wait. Do not serialize packet building and encryption onto one core when one endpoint serves a multi-threaded runtime (`workers = "shared"`, the relay default); share only the socket flush there.
    - Verify whether putting the concrete transport core in `rs/kuic` cleanly unblocks concrete unboxed egress in [unboxed-egress](/quest/0.24/relay-fast-path/unboxed-egress.md) without Cargo cycles.
 3. **Post-implementation evaluation (keep/drop verdict)**:
    - Verify runtime-free callers end-to-end: test the sans-IO `kuic` driver (raw QUIC and WebTransport) implementing `kixel_net::transport::poll::Session` against `moq-tokio`'s server over loopback on simulated time with no `tokio` or `io-uring` in the driver crate's dependency tree.
-   - Measure net LoC deleted across `moq-tokio`, `moq-uring`, and `qmux`, warm incremental rebuild scope, `just bench-runtime`, and `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`).
-   - Land only if the unified `kuic` core demonstrates a clear net improvement in simplicity/duplication while meeting the runtime-free `poll::Session` contract without regressing `moq-uring` or `moq-tokio` performance; otherwise record findings and drop/adjust.
+   - Measure net LoC deleted across `moq-tokio`, `moq-uring`, and `qmux`, warm incremental rebuild scope, `just bench-runtime`, and `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`), including `bench-runtime`'s `tokio-shared` rows.
+   - Land only if the unified `kuic` core demonstrates a clear net improvement in simplicity/duplication while meeting the runtime-free `poll::Session` contract without regressing `moq-uring` or `moq-tokio` performance; otherwise record findings and drop/adjust (and if dropped or landed without `moq-tokio`'s cross-connection single-loop pass, update or retire [tokio-sendmmsg-batch](/quest/0.23.x/tokio-sendmmsg-batch.md) in the same verdict PR rather than leaving it unblocked with no single-loop caller).
 
 Public API: additive in `rs/kuic` (feature-gated driver, WebTransport, and `kixel_net::transport::poll::Session` adapter modules); no breaking changes to `moq-tokio` or `moq-uring`. Wire: none.
 
 ## Required
 
-- [Unify QMux and kuic sans-IO connection state machines](/quest/0.24/qmux-consolidation/core.md) - establishes the shared QUIC/QMux connection state machine contract inside `kuic`
+- [Unify QMux and kuic sans-IO connection state machines](/quest/0.23.x/qmux-kuic-core.md) - establishes the shared QUIC/QMux connection state machine contract inside `kuic`
 
 ## Related
 

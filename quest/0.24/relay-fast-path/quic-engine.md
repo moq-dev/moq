@@ -18,14 +18,12 @@ Workstreams (measure each performance sub-change with `rs/kuic/benches/`, `just 
    - Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())` at `rs/moq-uring/src/quic/driver/endpoint.rs:300`), while keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
    - Stop snapshotting `conn.stats()` + BBR3 metrics on every RX/TX (`connection.rs:898`, `endpoint.rs:351`); compute/export stats lazily or per tick.
    - Cache `SendHdr`/`sockaddr_storage`/CMSG templates per transmit path instead of zeroing and rebuilding them per `sendmsg` (`rs/moq-uring/src/udp.rs:1245-1354`). Keep the transmit's local handle, destination, and interface metadata together and refresh the template when they change. Drive `poll_transmit` directly from the worker's fanout batch instead of bouncing through 2,000 separate `kio::Tasks` `Driver` wakeups.
-   - Define the caller-owned TX buffer / lease contract (`poll_transmit` writing into caller-owned TX pool buffers with stable ownership) that Registered TX buffers, SENDMSG_ZC, and [the runtime-free QUIC driver](/quest/0.24/quic-sansio-driver.md) build on.
+   - Extend [the runtime-free QUIC driver](/quest/0.23.x/quic-sansio-driver.md)'s `poll_transmit` with the caller-owned TX buffer / lease contract (writing into caller-owned TX pool buffers with stable ownership) that Registered TX buffers and SENDMSG_ZC build on.
 4. **`moq-tokio` ingress queue bound and driver contention** (absorbed 2026-12-07 from deleted `quic-lock-contention` and `quic-io-boundary`):
    - **Safety bound (exempt from the measurable-win drop rule)**. Preserve the [per-connection datagram bound](https://github.com/moq-dev/moq/pull/11540#issuecomment-7714370910) in `rs/moq-tokio/src/quic/driver/events.rs`. Excess datagrams drop locally and control events always get through. Evaluate batch dispatch or backpressure against that baseline without letting one stalled peer block the shared socket.
    - Profile `moq-tokio`'s connection mutex under GRO/batching and evaluate whether quinn's batched `read_datagrams` (`2697de1e`) pays off once `kuic` stream scheduling and cipher overhead drop.
-5. **`kuic` allocation sites measured by `swole sim`** (folded 2026-12-08 from deleted `quic-hot-path-allocs`, which [moq-dev/moq#11062](https://github.com/moq-dev/moq/pull/11062) gave these issues):
-   - `PartialDecode::finish` (`rs/kuic/src/packet.rs`, `crypto.rs`): stop `bytes.split_to(header_len).freeze()` promoting every uniquely-owned `BytesMut` to a refcounted `Bytes` (12,802 allocations in `receive_lease_counted`, defeating `moq-uring`'s lone-datagram path), splitting header and payload in place like `PacketKey::encrypt` ([moq-dev/moq#10959](https://github.com/moq-dev/moq/issues/10959)).
-   - `Slots::insert` (`rs/kuic/src/connection/slots.rs`): remove the `malloc(4) -> realloc(64) -> free` churn every 64 packets (21.7% of cycles in `sent_packets::typical_connection`), without bloating idle connections' six `Slots` or unbounding sparse-chunk memory ([moq-dev/moq#10960](https://github.com/moq-dev/moq/issues/10960)).
-   - `Leased::fill` (`rs/kuic/src/connection/streams/lease.rs`): drop its per-call temporary `Vec<Bytes>` (3,072 `grow_one` allocations in `receive_lease_counted[read/streams_16/packets_16]`), keeping eviction ranking intact ([moq-dev/moq#10961](https://github.com/moq-dev/moq/issues/10961)).
+
+Decided 2026-12-28 (maintainer, `/quest-plan` bench gaps to `0.23.x`): ✅ split `#10959` (`PartialDecode::finish`) and `#10960` (`Slots::insert`) out into [kuic-packet-path-allocs](/quest/0.23.x/kuic-packet-path-allocs.md) (and dropped already-closed `#10961`, fixed in `#11434`), keeping this `[XL]` transport rewrite in `0.24`.
 
 Acceptance:
 
@@ -39,8 +37,6 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 - [kuic opens multipath to its users](/quest/0.23/quic-multipath/path-api.md) - the last of the multipath protocol's pieces, which rebuild [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897): the many-path route, and the transmit metadata (`Transmit::local`) the last one makes public; the loops this rewrites are `Conn<R>`'s, compiled once per route, and rewriting them first would port the pieces' per-path changes twice
 
-## Closes
+## Related
 
-- [#10959](https://github.com/moq-dev/moq/issues/10959)
-- [#10960](https://github.com/moq-dev/moq/issues/10960)
-- [#10961](https://github.com/moq-dev/moq/issues/10961)
+- [Eliminate kuic packet-path allocations in PartialDecode::finish and Slots::insert](/quest/0.23.x/kuic-packet-path-allocs.md) - split out of item 5 into `0.23.x`
