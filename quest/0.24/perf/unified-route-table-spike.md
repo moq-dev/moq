@@ -10,6 +10,8 @@ Non-goals: dropping or breaking any published wire version or legacy hop-chain r
 
 Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ spike consolidating both route engines into a single canonical interned `kixel-net::route::Node` with a legacy hop-chain wire-edge adapter in `0.24` (after `moq-wire-crate` completes the `0.23` split keeping `origin::RouteTable` intact during that split), evaluating measured RAM, churn CPU, and complexity before landing or deleting `OriginState::RouteTable` (rejected: bypassing `OwnClaims` on `lite-07+` only while keeping `OriginState::RouteTable` permanently alongside; dropping legacy hop-chain peers; landing without spike evaluation).
 
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ dropped standalone `quest/0.23/route-wakes.md` (which targeted the separate `OriginState` / `kixel-net` front wake index) and folded single-write targeted-front wake elimination into this unified interned store spike so the index is designed once on the consolidated route table.
+
 ### Traced baseline
 
 - Every relay currently mirrors announcements across **two globally-locked monolithic route engines** bridged by a third mutex:

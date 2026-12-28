@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Move Interop's interop job to public-async runners](/quest/0.22.0/ci-interop-public-async.md) - sibling Interop CI quest
+- [Move Interop's interop job to public-async runners](/quest/0.23.x/ci-interop-public-async.md) - sibling Interop CI quest

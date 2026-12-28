@@ -4,7 +4,7 @@
 
 `MoqCatalog` in `moq-ffi` and active UniFFI language wrappers (`py/`, `cpp/`, `c/`; keeping frozen `go/`, `swift/`, and `kt/` compiling) exposes non-empty standard `hang::Catalog` sections (`json`, `text`, `thumbnail`, `sync`, `binary`, `stats`, `echo`, `include`) in-place via a dedicated field (`standard_sections`) while keeping `MoqCatalog.sections` strictly for untyped application `ext` keys, so FFI JSON tracks published via `MoqJsonSnapshotProducer`/`MoqJsonStreamProducer` round-trip visibly through `MoqMediaCatalogConsumer` without breaking `sections` -> `set_section()` republishing loops.
 
-Non-goals: adding a throwaway `0.22.x` additive accessor shim (per `AGENTS.md`, defer in-place record field additions to `phase = "breaking"`), changing `rs/libmoq` (frozen per [c-retire](/quest/parked/c-retire.md)), or duplicating `AudioConfig.preference` ([audio-config-preference](/quest/0.23/audio-config-preference.md)) or encoder `Preset`/`Color` ([ffi-video-encoder-preset-color](/quest/0.23/ffi-video-encoder-preset-color.md)).
+Non-goals: adding a throwaway `0.22.x` additive accessor shim (per `AGENTS.md`, defer in-place record field additions to `phase = "breaking"`), changing `rs/libmoq` (frozen per [c-retire](/quest/parked/c-retire.md)), or duplicating `AudioConfig.preference` (audio-config-preference) or encoder `Preset`/`Color` ([ffi-video-encoder-preset-color](/quest/0.23/ffi-video-encoder-preset-color.md)).
 
 ## Plan
 

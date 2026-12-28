@@ -4,17 +4,17 @@
 
 Replace `.echo` broadcasts and `ANNOUNCE` gossip with `LISTEN(prefix)` + `PUBLISH(<prefix>/<viewer>, "feedback.json")` built on [moq-publish.md](/quest/0.23/moq-publish.md) across Rust (`hang`, `moq-mux`, `moq-audio`, `moq-cli`, `moq-watch`), JS (`@moq/hang`, `@moq/watch`, `@moq/publish`, `@moq/room`), `drafts/draft-lcurley-moq-hang.md`, `doc/`, `test/`, and `demo/web/`. Rename `echo` to `feedback` everywhere (`hang::feedback`, `Hang.Feedback`, `catalog.feedback = { path }`, CLI `--feedback` / `--feedback-path` / `moq export feedback`, `<moq-watch feedback="...">`, `<moq-publish feedback-path="...">`, `@moq/room` `LocalInput.feedbackPath`), drop the `.echo` broadcast suffix (`SUFFIX`) and `is_echo` / `isEcho`, and remove the deprecated `0.22` `.echo` APIs.
 
-Non-goals: sole-viewer publisher encoder bitrate adaptation (owned by [feedback-bitrate-adaptation.md](/quest/0.23/feedback-bitrate-adaptation.md)), `moq-ffi` / native bindings (which do not expose echo/feedback APIs today), or cross-repo changes in downstream repositories.
+Non-goals: sole-viewer publisher encoder bitrate adaptation (owned by [feedback-bitrate-adaptation.md](/quest/0.23.x/feedback-bitrate-adaptation.md)), `moq-ffi` / native bindings (which do not expose echo/feedback APIs today), or cross-repo changes in downstream repositories.
 
 ## Plan
 
 Decided 2026-12-22 (maintainer, `/quest-plan`):
 - ✅ Replace `.echo` broadcasts + `ANNOUNCE` gossip with `LISTEN(prefix)` + `PUBLISH(<prefix>/<viewer>, "feedback.json")` built on [moq-publish.md](/quest/0.23/moq-publish.md), renaming `echo` to `feedback` everywhere and dropping the `.echo` suffix (`SUFFIX`) and `is_echo` / `isEcho` (rejected: keeping the `echo` name; dropping catalog solicitation).
-- ✅ Keep sole-viewer publisher bitrate adaptation in a separate follow-up quest ([feedback-bitrate-adaptation.md](/quest/0.23/feedback-bitrate-adaptation.md)) so `LISTEN`/`PUBLISH` feedback transport and APIs land cleanly first without coupling encoder adaptation (rejected: bundling bitrate adaptation into this quest; dropping sole-viewer bitrate adaptation entirely).
+- ✅ Keep sole-viewer publisher bitrate adaptation in a separate follow-up quest ([feedback-bitrate-adaptation.md](/quest/0.23.x/feedback-bitrate-adaptation.md)) so `LISTEN`/`PUBLISH` feedback transport and APIs land cleanly first without coupling encoder adaptation (rejected: bundling bitrate adaptation into this quest; dropping sole-viewer bitrate adaptation entirely).
 
 Updated 2026-12-24 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/moq-publish.md)): align with prefix-only `LISTEN(prefix)` (collectors accept `"feedback.json"` and refuse other tracks), dedicated `push`/`listen` grants (instead of `publish`/`subscribe`), and watching covering `LISTEN` claims (`CLAIM_START`/`CLAIM_END`) so viewers open unconditional `PUBLISH` only while listeners exist (removing paused/re-offered push registrations).
 
-Updated 2026-12-25 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/moq-publish.md)): align with N:1 anycast `LISTEN`/`PUBLISH`: one listener (or one anycast collector pool) owns each feedback `<prefix>` rather than passively fanning out to multiple independent listeners on the same prefix (so an adapting publisher in [feedback-bitrate-adaptation.md](/quest/0.23/feedback-bitrate-adaptation.md) owns `<prefix>` exclusively and must not share it with `moq export feedback`); deployments where a second consumer also wants feedback either read the publisher's aggregated `stats.json` or re-publish via 1:N `ANNOUNCE`/`SUBSCRIBE` / use a distinct prefix.
+Updated 2026-12-25 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/moq-publish.md)): align with N:1 anycast `LISTEN`/`PUBLISH`: one listener (or one anycast collector pool) owns each feedback `<prefix>` rather than passively fanning out to multiple independent listeners on the same prefix (so an adapting publisher in [feedback-bitrate-adaptation.md](/quest/0.23.x/feedback-bitrate-adaptation.md) owns `<prefix>` exclusively and must not share it with `moq export feedback`); deployments where a second consumer also wants feedback either read the publisher's aggregated `stats.json` or re-publish via 1:N `ANNOUNCE`/`SUBSCRIBE` / use a distinct prefix.
 
 ### 1. Wire specification and `hang` schemas (`drafts/draft-lcurley-moq-hang.md`, `rs/hang`, `js/hang`)
 
@@ -49,7 +49,7 @@ Updated 2026-12-25 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/m
   - Rename `BroadcastInput.echoPath` (`js/publish/src/broadcast.ts`) to `BroadcastInput.feedbackPath` and `<moq-publish echo-path="...">` / `MoqPublish.echoPath` (`js/publish/src/element.ts`) to `<moq-publish feedback-path="...">` / `MoqPublish.feedbackPath`, writing `catalog.feedback = { path }` (preserving root-containment validation).
   - Regenerate `js/publish/api/{index,element}.api.md`.
 - **`@moq/room` (`js/room`)**:
-  - Rename `LocalInput.echoPath` (`js/room/src/local.ts`) to required `LocalInput.feedbackPath: Getter<Moq.Path.Relative | undefined>` (aligning with [js-telemetry-fields-required.md](/quest/0.23/js-telemetry-fields-required.md), keeping `LocalProps` optional via `Inputs<LocalInput>`).
+  - Rename `LocalInput.echoPath` (`js/room/src/local.ts`) to required `LocalInput.feedbackPath: Getter<Moq.Path.Relative | undefined>` (aligning with js-telemetry-fields-required.md, keeping `LocalProps` optional via `Inputs<LocalInput>`).
   - Regenerate `js/room/api/index.api.md`.
 
 ### 4. Demos, test harnesses, docs, migration notes, downstream follow-ups, and verification
@@ -80,6 +80,5 @@ Public API (breaking): removes deprecated `0.22` `.echo` APIs and renames `echo`
 
 ## Related
 
-- [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - re-introduces sole-viewer encoder bitrate adaptation on top of this quest
-- [Make 0.22.x telemetry fields required in @moq/watch, @moq/publish, and @moq/room](/quest/0.23/js-telemetry-fields-required.md) - aligns `LocalInput` required telemetry fields with `LocalInput.feedbackPath`
+- [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23.x/feedback-bitrate-adaptation.md) - re-introduces sole-viewer encoder bitrate adaptation on top of this quest
 - [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - `0.23` deprecated-API sweep (this quest removes the `0.22` `.echo` deprecations together with their replacement)

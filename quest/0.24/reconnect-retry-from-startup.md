@@ -44,5 +44,5 @@ Public API: additive (`retry_from_startup` on `moq-tokio`, additive setter on `m
 ## Related
 
 - [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md) - folds `Backoff` (including `retry_from_startup`) under `Mode::Redial` in `0.23`
-- [Design moq-tokio Connection live-state monitoring and explicit redial](/quest/0.23/tokio-connection-monitor-live-spike.md) - complementary `0.23` connection lifecycle controls
-- [Design @moq/net Connection lifecycle controls](/quest/0.23/js-connection-controls-spike.md) - complementary `0.23` JS connection controls
+- [Design moq-tokio Connection live-state monitoring and explicit redial](/quest/0.23/tokio-connection-monitor-live.md) - complementary `0.23` connection lifecycle controls
+- [Design @moq/net Connection lifecycle controls](/quest/0.23/js-app-api-redesign.md) - complementary `0.23` JS connection controls

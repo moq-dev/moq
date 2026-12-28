@@ -2,7 +2,7 @@
 
 ## Goal
 
-After the upstream `moq-dev/kodecs` draft PR evaluates the swap against a local checkout using an uncommitted `[patch.crates-io]` override (never committed) with a keep verdict and publishes on crates.io, delegate `moq-mux`'s (or `hang`'s, after [hang-media-core](/quest/0.23/hang-media-core.md)) MoQ-independent codec bitstream, config-record, and caption parsers (`codec/{aac,av1,annexb,cea608,flac,vp8,vp9,ac3,eac3,mp2,mp3,color,spatial}` and Annex-B/H.264/H.265/Opus helpers) to the published `moq-dev/kodecs` crates while keeping MoQ catalog translation, track importers, and public API intact.
+After the upstream `moq-dev/kodecs` draft PR evaluates the swap against a local checkout using an uncommitted `[patch.crates-io]` override (never committed) with a keep verdict and publishes on crates.io, delegate `moq-mux`'s (or `hang`'s, after hang-media-core) MoQ-independent codec bitstream, config-record, and caption parsers (`codec/{aac,av1,annexb,cea608,flac,vp8,vp9,ac3,eac3,mp2,mp3,color,spatial}` and Annex-B/H.264/H.265/Opus helpers) to the published `moq-dev/kodecs` crates while keeping MoQ catalog translation, track importers, and public API intact.
 
 Non-goals: breaking public APIs or catalog formats; re-exporting `kodecs-*` types publicly; committing a `[patch.crates-io]` override or adopting before the upstream keep verdict and crates.io publication.
 
@@ -26,5 +26,4 @@ Public API: none (`kodecs-*` stays internal). Wire: none.
 
 ## Related
 
-- [Spike: fold thin MoQ media core from moq-mux into hang](/quest/0.23/hang-media-core.md) - determines whether codec descriptors live in `hang` or `moq-mux` when this adopts them
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO `kodecs` adoption pattern

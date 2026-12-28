@@ -36,4 +36,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [#14140](https://github.com/moq-dev/moq/issues/14140) - cross-browser audio-quality coverage item
-- [Investigate baseline audio-quality artifacts and enforce clipping budgets](/quest/0.22.0/audio-quality-artifact-budgets.md) - sibling split from `#14140` for artifact budgets
+- [Investigate baseline audio-quality artifacts and enforce clipping budgets](/quest/0.23.x/audio-quality-artifact-budgets.md) - sibling split from `#14140` for artifact budgets

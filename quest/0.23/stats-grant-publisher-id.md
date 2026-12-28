@@ -27,7 +27,7 @@ Guidance:
      - Updating a session's `publisher` on `revalidate` transfers the refcount for that session's live ingress announces cleanly from the old ID to the new ID.
      - Enforce a per-path cap on distinct active publisher IDs so hostile or high-cardinality publishers cannot cause unbounded stats growth.
 4. **Stats wire format and consumers (`rs/moq-stats/src/lib.rs`, `produce.rs`, `aggregate.rs`, `js/stats/src/frame.ts`)**:
-   - Expose sorted/deduplicated `publishers` on `moq_stats::Usage` (removing `Copy` from `Usage` in `0.23`), omitted via `skip_serializing_if` when empty and defaulting to empty on decode so older nodes and readers stay compatible.
+   - Expose sorted/deduplicated `publishers` on `moq_stats::Usage` (removing `Copy` from `Usage` in `0.23`, and also dropping `Copy` on `#[non_exhaustive]` `moq_stats::Totals` and `moq_stats::Announced` at the same time, decided 2026-12-28, so future non-`Copy` additions on stats structs stay semver-additive), omitted via `skip_serializing_if` when empty and defaulting to empty on decode so older nodes and readers stay compatible.
    - Mirror the schema and types in `js/stats/src/frame.ts` (using `z.optional(...)` so older stats frames omitting `publishers` stay wire-compatible) and merge per-node publisher sets (union, capped) in `moq-stats::aggregate`.
 5. **Tests**:
    - Integration test matching [#11963](https://github.com/moq-dev/moq/issues/11963): two sessions with the same `label` and distinct `publisher` IDs both announce an unwatched path `p1`, only one announces `p2`, then one withdraws `p1`; verify each bucket reports the exact remaining IDs per path.
@@ -35,7 +35,7 @@ Guidance:
    - Revalidate changing `Grant.publisher` updates active paths in place without reconnecting.
    - Multi-node `moq-stats::aggregate` union test and Rust/JS auth + stats codec round-trip tests; verify media announcements never contain `publisher`.
 
-Public API: additive `Grant.publisher` in `moq-auth` / `@moq/auth` and `SessionInfo` builder in `moq-net`; `Usage.publishers` in `moq-stats` removes `Copy` on `Usage` (breaking change targeted for `0.23`, `phase = "breaking"`). Wire: additive optional JSON field on stats frames and auth `Grant` (strict grant decoding requires upgrading relays before auth servers emit `Grant.publisher`).
+Public API: additive `Grant.publisher` in `moq-auth` / `@moq/auth` and `SessionInfo` builder in `moq-net`; `Usage.publishers` and dropping `Copy` on `#[non_exhaustive]` `moq_stats::{Usage, Totals, Announced}` (breaking change targeted for `0.23`, `phase = "breaking"`). Wire: additive optional JSON field on stats frames and auth `Grant` (strict grant decoding requires upgrading relays before auth servers emit `Grant.publisher`).
 
 ## Closes
 

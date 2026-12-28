@@ -26,6 +26,7 @@ Implementation guidance:
   - Audit every item currently re-exported by `pub use *;` in `rs/moq-relay/src/lib.rs`, `rs/moq-net/src/lib.rs`, and `rs/moq-auth/src/lib.rs`.
   - Replace each glob with an explicit curated `pub use ...::{...};` list (matching `rs/moq-tokio/src/lib.rs`), keeping intentional public entry points at the root and leaving module-internal helpers either `pub(crate)` or scoped inside their owning module.
 - **Narrow `pub mod` visibility and leak-prone helpers in `moq-relay` and `moq-tokio`**:
+  - Drop the duplicate `moq_relay::activity` re-export path (keep one canonical `moq_relay::session::activity` path, decided 2026-12-28).
   - Audit each `pub mod` in `rs/moq-relay/src/lib.rs` and `rs/moq-tokio/src/lib.rs`:
     - Demote crate-only items and modules to `pub(crate)` where no external/embedder contract requires them (for example, `moq_tokio::secret::Redacted`, internal fields/constructors, and non-embedder plumbing inside `moq_relay::{internal,listener,runtime}`, keeping config types referenced by `moq_relay::Config` reachable and any shared workspace helper like `moq_tokio::panic::isolate` / `moq_relay::listener::Server` cleanly scoped or consolidated so `moq-cli` and `moq-ffi` stay clean).
     - Where a module exists only for `moq-cli` or `moq-ffi` within the workspace and has no external stability contract, decide per item whether it belongs as a clean documented public API, a narrowed re-export, or moved to the single crate that uses it.
@@ -37,12 +38,16 @@ Implementation guidance:
 - **Downstream follow-ups**:
   - Update imports in `moq-dev/moq.pro`, `kixel-ai/kixel.ai`, `moq-dev/obs`, and `moq-dev/studio` when upgrading to `0.23`.
 
-Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` (narrowed crate roots and submodule visibility; additive `PartialEq` derives on config structs; lands in `phase = "breaking"`). Wire: none.
+Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` (narrowed crate roots and submodule visibility, removal of duplicate `moq_relay::activity` path; additive `PartialEq` derives on config structs; lands in `phase = "breaking"`). Wire: none.
+
+## Required
+
+- [Move moq_relay programmatic hooks onto Relay::builder and type moq_crypto::tls::{Connect, Listen}](/quest/0.23/relay-programmatic-builder.md) - removes non-serializable hooks from `moq_relay::Config` and `stats::Config`, unlocking `PartialEq`
+- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - settles `moq-net`'s final root surface before locking its explicit re-export list
 
 ## Related
 
 - [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - removes non-serializable hooks from `moq_relay::Config` and `stats::Config`, unlocking `PartialEq`
-- [Audit public API](/quest/0.23/audit-api.md) - recurring breaking-phase public API audit
 - [Clean up relay CLI flags](/quest/0.23/cli-relay-flag-cleanup.md) - companion `0.23` relay config cleanup
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` Rust packaging cleanup
 - [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

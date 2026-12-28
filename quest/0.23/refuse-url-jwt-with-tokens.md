@@ -27,7 +27,7 @@ Implementation guidance:
   - Keep `Reload`'s GOAWAY redirect path (`reload.ts:746-750`) passing a redirect URI's `?jwt=` alongside configured `tokens` into `establish()` without throwing (using an internal flag or validating caller-configured URLs before the redirect loop), and keep the redirect `?jwt=` + AUTH branch in `tokens.ts` intact and tested.
   - Add dedicated unit tests in both Rust (`moq-net`/`moq-tokio`) and JS (`js/net`) verifying that (a) caller-configured `?jwt=` + `tokens` is refused immediately, and (b) a peer GOAWAY redirect to `https://relay:5443/room?jwt=<fresh>` on a connection configured with `tokens: [t]` still succeeds cleanly.
 - **Migration & docs**:
-  - Document the breaking check in `rs/moq-tokio/MIGRATE.md`, `rs/moq-net/MIGRATE.md`, `rs/moq-ffi/MIGRATE.md`, and `js/net/MIGRATE.md` (telling callers to pass credentials solely via `tokens` or strip `?jwt=` before connecting; coordinate with `/quest/0.23/url-redaction-and-auth-renew.md` if shared redaction helpers ship in `0.23`), and mark the PR with `!`.
+  - Document the breaking check in `rs/moq-tokio/MIGRATE.md`, `rs/moq-net/MIGRATE.md`, `rs/moq-ffi/MIGRATE.md`, and `js/net/MIGRATE.md` (telling callers to pass credentials solely via `tokens` or strip `?jwt=` before connecting; coordinate with `/quest/0.23.x/url-redaction-and-auth-renew.md` if shared redaction helpers ship in `0.23.x`), and mark the PR with `!`.
   - Update `doc/lib/rs/moq-tokio.md`, `doc/lib/js/net.md`, and binding docs.
 
 Public API: breaking in `moq-tokio`, `moq-net`, `moq-ffi` (+ all retained bindings), and `@moq/net` (callers that previously combined URL `?jwt=` with non-empty `tokens` now receive a configuration error; lands in `phase = "breaking"`). Wire: none.
@@ -35,5 +35,5 @@ Public API: breaking in `moq-tokio`, `moq-net`, `moq-ffi` (+ all retained bindin
 ## Related
 
 - [moq-ffi MoqError variants for refused connects and invalid local writes](/quest/0.23/ffi-refused-error.md) - `0.23` FFI non-retryable error mapping
-- [Redesign URL redaction and cross-language JWT renewal in 0.23](/quest/0.23/url-redaction-and-auth-renew.md) - `0.23` successor for reverted `#14496`
+- [Redesign URL redaction and cross-language JWT renewal in 0.23](/quest/0.23.x/url-redaction-and-auth-renew.md) - `0.23` successor for reverted `#14496`
 - [Gapless credential switch on live connections](/quest/0.24/connection-credential-switch.md) - `0.24` credential handover work

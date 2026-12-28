@@ -13,7 +13,7 @@ Non-goals:
 ## Plan
 
 Decided 2026-12-27 (maintainer, [#14627](https://github.com/moq-dev/moq/issues/14627)):
-- ✅ Stop adding new shadow ports inside `kixel-ai/rattle2`, plan the remaining unstarted sans-IO session proofs and state machines directly in `quest/0.24/rattle-sansio-sessions/` gated on [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) ([#13783](https://github.com/moq-dev/moq/issues/13783)) and upstream `kixel-ai/rattle2` base-core (`moq_session` / `moq_ietf_session` / `moq_track`) graduation into `moq-dev/moq`, and split `moq-lite` `ranges-asked-proofs` from IETF `moq-transport` proofs/state machines so `moq-lite` is never blocked on IETF work (rejected: parking in `quest/parked/`; scoping only `moq-lite` and dropping IETF; deferring as an unquested issue until `#13783` lands).
+- ✅ Stop adding new shadow ports inside `kixel-ai/rattle2`, plan the remaining unstarted sans-IO session proofs and state machines directly in `quest/0.24/rattle-sansio-sessions/` gated on [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) ([#13783](https://github.com/moq-dev/moq/issues/13783)) and upstream `kixel-ai/rattle2` base-core (`moq_session` / `moq_ietf_session` / `moq_track`) graduation into `moq-dev/moq`, and split `moq-lite` `ranges-asked-proofs` from IETF `moq-transport` proofs/state machines so `moq-lite` is never blocked on IETF work (rejected: parking in `quest/parked/`; scoping only `moq-lite` and dropping IETF; deferring as an unquested issue until `#13783` lands).
 
 Standing rules across all child quests:
 - **Modular single-owner crates:** Keep new and modified sans-IO Rattle crates small (`<= ~1,000` LOC where practical), single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`, bounding every peer-controlled map, queue, and buffer by spent credit or an explicit documented limit well above real use.
@@ -41,7 +41,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) - establishes the standalone `snek` toolchain, foundation crates (`kio`, `paths`, `kixel_net`), and native Rattle workflow in `moq-dev/moq` ([#13783](https://github.com/moq-dev/moq/issues/13783))
+- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - establishes the standalone `snek` toolchain, foundation crates (`kio`, `paths`, `kixel_net`), and native Rattle workflow in `moq-dev/moq` ([#13783](https://github.com/moq-dev/moq/issues/13783))
 
 ## Closes
 
@@ -49,7 +49,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md) - `0.22.x` bwrap-free `snek-v0.2.0` ARM64/x86-64 toolchain and foundation crate prerequisites ([#14480](https://github.com/moq-dev/moq/issues/14480))
+- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.23.x/moq-auth-rattle/README.md) - `0.22.x` bwrap-free `snek-v0.2.0` ARM64/x86-64 toolchain and foundation crate prerequisites ([#14480](https://github.com/moq-dev/moq/issues/14480))
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - Vertical Slice #2 proving the native Rattle workflow in `moq-dev/moq`
 - [Unblock moq Rattle rewrites on azure-arm in parallel with kodecs once bwrap-free ARM64 snek-v0.2.0 ships](https://github.com/moq-dev/moq/issues/14480) - bwrap-free ARM64 `snek-v0.2.0` proving prerequisite
 - [Prove peer request ownership, bounds and queue progress in the IETF session](https://github.com/kixel-ai/rattle2/issues/534) - retired upstream `rattle2` issue superseded by [ietf-request-table-and-progress-proofs.md](/quest/0.24/rattle-sansio-sessions/ietf-request-table-and-progress-proofs.md)

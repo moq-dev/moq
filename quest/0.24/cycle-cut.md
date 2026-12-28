@@ -102,11 +102,13 @@ With `<v>` the published minor (`0.23`), `<prev>` the minor before it
 (`0.22`), `<v+1>` the current holding milestone (`0.24`), and `<v+2>` the next
 one (`0.25`):
 
-1. Create the successor milestones without `## Required` or `## Waiting` yet,
-   so no `quest mv` or `quest rm` sees an empty prerequisite: `<v>.0` (fixes,
-   development velocity, and release ports), `<v>.x` (additive features and
-   hardening), and `<v+2>` (next holding bucket). `<v+1>` already exists and
-   becomes the next breaking milestone.
+1. Create any missing successor milestones without `## Required` or `## Waiting`
+   yet, so no `quest mv` or `quest rm` sees an empty prerequisite: `<v>.0`
+   (fixes, development velocity, and release ports), `<v>.x` (additive features
+   and hardening; if `<v>.x` was pre-created ahead of the cut, preserve it and
+   remove its `## Waiting` and `## Required` sections so it unparks as the
+   active additive milestone), and `<v+2>` (next holding bucket). `<v+1>`
+   already exists and becomes the next breaking milestone.
 2. Sort every leftover quest in `<v+1>`, including recurring audits,
    `vendor-sync/`, and post-publication proofs:
    - Post-publication proofs whose artifacts `<v>` just shipped (such as

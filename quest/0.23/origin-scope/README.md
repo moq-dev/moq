@@ -4,9 +4,9 @@
 
 Make `origin` the single authority and ownership boundary in `moq-net` and `@moq/net` (`js/net`) for `0.23`:
 
-- `origin::Producer::scope` and `origin::Consumer::scope` (and `Origin.Producer.scope` / `Origin.Consumer.scope` in `js/net`) support dynamic, revocable scoping whose narrowing and revocation cascade into every handed-out `broadcast`, `track`, `group`, and `datagram` handle.
+- `origin::Producer::scope` and `origin::Consumer::scope` (and `Origin.Producer.scope` / `Origin.Consumer.scope` in `js/net`) support dynamic, revocable scoping whose narrowing and revocation cascade into every handed-out `broadcast`, `track`, `group`, and `datagram` handle, alongside declarative `origin::View` (replacing `scope_exact`/`exclude`/`exclude_hidden`/`mount`/`mount_exact`), listing options moved off `origin::Consumer`, and named `RouteMeta`.
 - `Session` and `moq-relay` (and `js/net`'s `AuthSession`) enforce live peer limits through the session's dynamically-scoped origin handles instead of duplicated wire-driver `auth::Gate` checks and `auth::Handle::authorize(&Grant)`.
-- Broadcasts always belong to an `origin` (created via `origin::Producer::route` or `origin::Producer::create_broadcast`, mirrored on `js/net` `Origin.Producer`), retiring standalone `broadcast::Info::produce()` / `broadcast::Producer::new()` (and `new Broadcast.Producer()` in `js/net`).
+- Broadcasts always belong to an `origin` (created via `origin::Producer::route` or `origin::Producer::create_broadcast`, mirrored on `js/net` `Origin.Producer`), retiring standalone `broadcast::Info::produce()` / `broadcast::Producer::new()` (and `new Broadcast.Producer()` in `js/net`), and dropping the last Rust `origin::Route` closes its owned `broadcast::Producer`.
 
 Non-goals: moving wire token exchange (`AUTH` streams, retries, peer's `granted` tally, `moq-transport` per-request route tokens) into the model, adding standalone `broadcast::Consumer::revocable()`, or adding `moq-ffi` bindings before a binding caller needs them.
 
@@ -20,4 +20,3 @@ This epic splits cleanly into model-level dynamic scoping, session/relay auth un
 
 - [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557) - revoking a reader's broadcast and everything read through it
 - [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - exact-path scoping (`scope_exact` / `mount_exact`) that dynamic `origin::Scope` must compose with monotonically
-- [Rename AUTH_OK to AUTH_GRANT and allow unsolicited connection grants in moq-lite-08-wip](/quest/0.23/lite-answer-before-auth-verdict.md) - related `0.23` auth stream wire work

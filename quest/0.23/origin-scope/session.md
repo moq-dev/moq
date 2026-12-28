@@ -54,5 +54,4 @@ Public API: breaking in `moq-net` and `@moq/net` (`auth::Handle::authorize` and 
 
 ## Related
 
-- [Rename AUTH_OK to AUTH_GRANT and allow unsolicited connection grants in moq-lite-08-wip](/quest/0.23/lite-answer-before-auth-verdict.md) - touches `DefaultGrant` / `AUTH` stream setup in `0.23`
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner

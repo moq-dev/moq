@@ -2,7 +2,7 @@
 
 ## Goal
 
-Unset `runtime.workers` in `moq-relay` defaults to `"auto"` (one per-core `SO_REUSEPORT` worker) on Linux and stays `"shared"` off Linux, while `"shared"` remains accepted as the explicit opt-out and `auto` still falls back to `"shared"` when no QUIC listener, a QUIC-LB server ID, or (once [external sockets](/quest/0.23/embedder-slots/external-sockets.md) lands) a single pre-bound external QUIC socket is configured.
+Unset `runtime.workers` in `moq-relay` defaults to `"auto"` (one per-core `SO_REUSEPORT` worker) on Linux and stays `"shared"` off Linux, while `"shared"` remains accepted as the explicit opt-out and `auto` still falls back to `"shared"` when no QUIC listener, a QUIC-LB server ID, or (once [external sockets](/quest/0.23.x/external-sockets.md) lands) a single pre-bound external QUIC socket is configured.
 
 Boundaries and non-goals: keep the `auto` fallback to `"shared"` (no QUIC listener, `[listen.lb] id`, or a single external QUIC socket without `io_uring`), worker metrics, and explicit `tokio-shared` benchmark row already on `main`; do not silently fall back to `"shared"` when a Linux host refuses reuseport steering (fail loud at startup and document `"shared"` in `MIGRATE.md`).
 
@@ -22,7 +22,7 @@ Commit `60589e8814` ([PR #13754](https://github.com/moq-dev/moq/pull/13754)) res
    - Move `#[default]` on `Workers` to `#[cfg_attr(target_os = "linux", default)] Auto` and `#[cfg_attr(not(target_os = "linux"), default)] Shared`.
    - Restore platform-gated `#[cfg_attr(target_os = "linux", usage(default = "auto"))]` and `#[cfg_attr(not(target_os = "linux"), usage(default = "shared"))]` on `Config::workers`, update doc comments (including `runtime.io_uring` and `Workers`), and update the `workers_spellings` test.
 2. **Update config validation, handoff docs, and integration tests**:
-   - `rs/moq-relay/src/config.rs`: update `Config::runtime` doc comment and unit tests (`runtime.pin`, `runtime.io_uring`, `handoff.socket`, and `auto_workers_settle_on_what_the_relay_serves`) so unset `runtime.workers` resolves to `Auto` on Linux (falling back to `Shared` for stream-only relays, QUIC-LB relays, and if [external sockets](/quest/0.23/embedder-slots/external-sockets.md) has already landed, a single pre-bound external QUIC socket without `io_uring`, while explicit `Workers::Count(_)` or `runtime.io_uring = true` still fails loud) and refuses `pin`/`handoff.socket` when `workers = "shared"` is set explicitly.
+   - `rs/moq-relay/src/config.rs`: update `Config::runtime` doc comment and unit tests (`runtime.pin`, `runtime.io_uring`, `handoff.socket`, and `auto_workers_settle_on_what_the_relay_serves`) so unset `runtime.workers` resolves to `Auto` on Linux (falling back to `Shared` for stream-only relays, QUIC-LB relays, and if [external sockets](/quest/0.23.x/external-sockets.md) has already landed, a single pre-bound external QUIC socket without `io_uring`, while explicit `Workers::Count(_)` or `runtime.io_uring = true` still fails loud) and refuses `pin`/`handoff.socket` when `workers = "shared"` is set explicitly.
    - `rs/moq-relay/src/handoff.rs`: update `Config::socket` doc comment to state it refuses `runtime.workers = "shared"`.
    - `rs/moq-relay/tests/integration/runtime_workers.rs`: verify default (unset) workers serve QUIC on Linux alongside explicit `Workers::Shared`, `Workers::Count`, QUIC-LB fallback, and stream-only fallback.
 3. **Update NixOS module, packaging, and operator docs**:
@@ -42,6 +42,6 @@ Public API: breaking (`moq_relay::runtime::Workers::default()` changes from `Sha
 
 ## Related
 
-- [Externally bound listener sockets for moq-tokio, moq-uring, and moq-relay](/quest/0.23/embedder-slots/external-sockets.md) - sibling `0.23` quest; unset/`auto` workers settle to `Shared` for a single external QUIC socket
+- [Externally bound listener sockets for moq-tokio, moq-uring, and moq-relay](/quest/0.23.x/external-sockets.md) - sibling `0.23` quest; unset/`auto` workers settle to `Shared` for a single external QUIC socket
 - [PR #13754](https://github.com/moq-dev/moq/pull/13754) - restored `"shared"` for `0.22.x` and settled the `0.23` flip
 - [PR #12880](https://github.com/moq-dev/moq/pull/12880) - original Linux `"auto"` default implementation

@@ -27,5 +27,4 @@ Public API: none (`kodecs-flv` stays internal to `moq-mux` and `moq-rtmp`). Wire
 ## Related
 
 - [Adopt extracted codec bitstream and caption parsers from kodecs](/quest/0.24/kodecs-parsers.md) - upstream `kodecs-parsers` lands before `kodecs-flv`
-- [Spike: fold thin MoQ media core from moq-mux into hang](/quest/0.23/hang-media-core.md) - separates thin MoQ media core from byte-stream containers
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - precedent sans-IO container adoption pattern

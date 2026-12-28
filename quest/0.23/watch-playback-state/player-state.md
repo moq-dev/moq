@@ -13,7 +13,9 @@ Decided 2026-12-22 (maintainer, `/quest-import` of [moq-dev/moq#12923](https://g
 - ✅ Fold the `#12926` "`LIVE` badge while paused/rewound" bullet here (`## Related` to `#12926`; the resize+docs quest in another PR owns `## Closes` for `#12926`).
 - ✅ Report a failed catalog as failed (`"error"` with `broadcast.out.error` set) rather than offline, and design `player.out.state` as plain serializable data (no `Error` instances or DOM nodes) ready for `/quest/0.24/plan-watch-worker.md`, able to absorb retry/error display from `#12920`/`#12922`.
 - ✅ Model `PlayerState` as a discriminated union whose variants carry their own data (per `AGENTS.md`), rejected: a flat bag of independent booleans/strings (permits impossible states like `offline && buffering`) or keeping orthogonal UI flags (`audioBlocked`, `live`, `videoHidden`) on separate side-signals (violates driving the built-in UI solely from `player.out.state`).
-- ✅ Add an optional `connection` input on `PlayerInput` (a narrow structural `Getter` slice of `Moq.Connection` covering `url`, `status`, `error`, `failure`, `probe`, `sample`, and `transport`, wired from `<moq-watch>`'s `out.connection`): keeps `0.22` additive, gives headless `Player` callers full connection/retry state and transport quality, and degrades cleanly to origin/broadcast/media state when omitted (rejected: keeping `Player` connection-free and overlaying in `<moq-watch>` only).
+- ✅ Add an optional `connection` input on `PlayerInput` (superseded 2026-12-28 below: [js-app-api-redesign](/quest/0.23/js-app-api-redesign.md) now accepts `Connection` directly as a first-class source on `Player`, so `player.out.state` reads connection state from that unified source without a separate overlapping `PlayerInput.connection?` slice).
+
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ sequence this quest after [js-app-api-redesign](/quest/0.23/js-app-api-redesign.md) so `player.out.state` derives connection/broadcast/paused state directly from the unified `Connection`/source union and writable `Signal` controls instead of adding a parallel `PlayerInput.connection?` shim.
 
 Decided 2026-12-25 (maintainer, `/quest-plan` resilience & observability audit):
 - ✅ Fold typed viewer buffering/stall attribution (`cause?: "network" | "evicted" | "decoder"`) onto `PlayerState`'s `"buffering"` variant here rather than adding a separate competing watch quest (rejected: leaving `player-state.md` without stall-cause attribution; skipping stall attribution altogether).
@@ -33,7 +35,7 @@ Implementation guidance:
 - **Expose `videoHidden` cause on `Video.Renderer` (`js/watch/src/video/renderer.ts`)**:
   - Today `renderer.out.visible` collapses tab-hidden vs off-screen intersection into one boolean, forcing `hidden-indicator.ts` to attach its own `visibilitychange` listener. Track the plain serializable gate reason internally (or on `Renderer`: `"tab" | "offscreen" | undefined`, omitting `"never"` since that is an explicit caller choice) so `Player` can include it in `player.out.state` without DOM listeners in the UI.
 - **Define serializable `PlayerState` and `player.out.state` (`js/watch/src/player.ts`, `js/watch/src/element.ts`)**:
-  - Add an optional `connection` input on `PlayerInput` accepting a narrow structural `Getter` slice of `Moq.Connection` (`url`, `status`, `error`, `failure`, `probe`, `sample`, `transport`) and wire `<moq-watch>`'s `out.connection` into it. When `connection` is omitted by headless `Player` callers, degrade cleanly to origin/broadcast/media state.
+  - Read connection state (`url`, `status`, `error`, `failure`, `probe`, `sample`, `transport`) directly from `Player`'s unified `Connection` source (from [js-app-api-redesign](/quest/0.23/js-app-api-redesign.md)); when constructed from a standalone `Origin` or direct `Broadcast.Consumer` source without a `Connection`, degrade cleanly to origin/broadcast/media state.
   - Export `PlayerState` as a plain JSON- and `postMessage`-serializable discriminated union keyed by `kind`:
     - `{ kind: "idle"; reason: "disabled" | "no-url"; paused: boolean }`
     - `{ kind: "connecting"; paused: boolean; retry?: { message: string } }` (uses `connection.failure?.message` while the connection is still retrying; one that gave up is `failed` with `source: "connection"`)
@@ -58,7 +60,11 @@ Implementation guidance:
   - Browser checks in `test/interop/clients/js/harness.browser.ts` (`buffering`, `audio-unsupported`, `ui-dom`) and `decoder-recovery.browser.ts` (Retry after a real decoder failure) pass with the UI driven solely from `out.state`.
   - Update `js/watch/api/index.api.md` and `js/watch/api/element.api.md` via `just js fix` and verify `just api-diff --deny js` passes.
 
-Public API: breaking (`Audio.DecoderOutput.blocked: Getter<boolean>`, `PlayerOutput.state: Getter<PlayerState>`, `<moq-watch>` `out.state: Getter<PlayerState>`, `PlayerState` type, and optional `PlayerInput.connection` in `@moq/watch` / `@moq/watch/element`). Wire: none.
+Public API: breaking (`Audio.DecoderOutput.blocked: Getter<boolean>`, `PlayerOutput.state: Getter<PlayerState>`, `<moq-watch>` `out.state: Getter<PlayerState>`, and `PlayerState` type in `@moq/watch` / `@moq/watch/element`). Wire: none.
+
+## Required
+
+- [Redesign @moq/watch, @moq/publish, and @moq/room app APIs](/quest/0.23/js-app-api-redesign.md) - settles `Player`'s unified `Connection`/source union and writable `Signal` controls before exposing `player.out.state`
 
 ## Related
 

@@ -301,20 +301,17 @@ keeps no path ID spare, so `open_path` returns `Limit` with every slot held
 (rejected: reserving a slot); and counts a new row with two paths open,
 one an idle backup.
 
-The remaining children, in merge order (their `Required` links say what
-waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull/11208),
+The remaining `0.23.0` breaking child, after
+[the many-path route](https://github.com/moq-dev/moq/pull/11208),
 [the path lifecycle](https://github.com/moq-dev/moq/pull/11240), and
-[failover](https://github.com/moq-dev/moq/pull/11395):
-[the path API](/quest/0.23/quic-multipath/path-api.md),
-[paths on Linux](/quest/0.23/quic-multipath/paths-linux.md), then
-[striping](/quest/0.23/quic-multipath/stripe.md), with
-the interop case once paths on Linux
-lands. The path lifecycle and failover land in either phase; the path API
-and paths on Linux land in the cycle's breaking phase.
-
-The epic's own work, once they land: a `doc/` guide to bonded contribution
-that says what it needs on both ends, when a backup path carries traffic,
-and how to read per-path stats.
+[failover](https://github.com/moq-dev/moq/pull/11395), is
+[the path API](/quest/0.23/quic-multipath/path-api.md) (which also carries
+`kuic_sock::udp::Transmit`'s `interface_index` and `#[non_exhaustive]` break,
+decided 2026-12-28). The strictly additive Linux driver wiring, striping, and
+bonded-contribution guide moved to
+[the 0.23.x multipath epic](/quest/0.23.x/quic-multipath/README.md)
+([paths on Linux](/quest/0.23.x/quic-multipath/paths-linux.md) and
+[striping](/quest/0.23.x/quic-multipath/stripe.md)).
 
 ## Related
 

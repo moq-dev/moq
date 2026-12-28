@@ -20,6 +20,8 @@ Decided 2026-12-25 (maintainer, [retire private cross-crate features](/quest/0.2
 
 Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ keep all published wire versions intact (never break or drop published `moq-lite` or `moq-transport` versions, codified in `AGENTS.md`; deleted `quest/0.23/js-drop-legacy-lite.md`), keep `origin::RouteTable` / `lite06_churn` for legacy hop-chain peers, AND spike purging IETF-specific types and helpers (`crate::ietf::Version`, `TrackProperties`, `object::Fields`, `timestamp_object_id`) out of `moq-net::model` behind an opaque wire-metadata slot / adapter hook so `moq-wire-ietf` is a pure edge adapter, evaluating after implementation (rebuilt crates, complexity, and allocation/CPU impact) whether the purge is a clear net improvement before keeping it (rejected: dropping legacy wire versions; committing without post-implementation evaluation).
 
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ sequence `moq-wire-crate` cleanly AFTER `drop-no-async-feature`, `drop-unsafe-feature`, `delete-post-022-rolling-shims`, `origin-scope/session`, and `qmux-decouple-from-moq-net` so the wire extraction moves clean post-cleanup code once, and keep the split minimal (2–3 crates: avoid needless crate proliferation and ensure `moq-net` exposes **zero** IETF-only public API types or methods per `AGENTS.md`).
+
 Baseline (2026-12-19, `origin/main` `6b7e4e562d`, measured on `azure-arm`):
 
 - Reproduce the selector baseline from the repository root with
@@ -119,7 +121,15 @@ Approach:
 4. Update `rs/Cargo.nix`, `rs/workspace-hack`, `doc/lib/rs/`, `sh/rs/select.sh` (`send-depth`, `net-fuzz`, and `no-async` if still present before `drop-no-async-feature` lands, targeting `moq-wire` as appropriate), and write the breaking migration note in the PR's Impact section covering every moved type (`moq_net::{Session, Driver, Version, Versions, reconnect}` -> `moq_tokio::*` or `moq_wire::*`, and `moq_net::{Client, Server, ALPNS}` -> `moq_wire::*` or `moq_tokio::wire::*`).
 5. Measure before and after warm incremental build CPU and wall time (through `mbx`) for equivalent publisher-file touches in the Lite and IETF publishers. Report selected tests and actual rebuilt libraries for both sides. The after checks must prove a Lite touch does not select or rebuild IETF tests/libraries, and an IETF touch does not select or rebuild Lite tests/libraries. Do not retain a fixed six-package target: compare the measured before and after sets directly.
 
-Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `Version`, `Versions`, and wire setup/reconnect types from `moq-net` to `moq-wire`, plus a public opaque wire-metadata hook on `moq-net` for `moq-wire-common`/`moq-wire-lite`/`moq-wire-ietf` (`goaway`, `auth`, `transport`, and `route/` stay in `kixel-net` with `moq-net` re-exports; `moq-tokio` keeps its existing root `Client`/`Server` wrappers, re-exports non-colliding session types, and directs wire-builder callers to `moq_wire` or a distinct submodule); downstream crates naming moved `moq_net::*` types migrate accordingly. Wire: none.
+Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `Version`, `Versions`, and wire setup/reconnect types from `moq-net` to `moq-wire`, plus a minimal version-agnostic public wire-metadata hook on `moq-net` with zero IETF-only public API (`goaway`, `auth`, `transport`, and `route/` stay in `kixel-net` with `moq-net` re-exports; `moq-tokio` keeps its existing root `Client`/`Server` wrappers, re-exports non-colliding session types, and directs wire-builder callers to `moq_wire` or a distinct submodule); downstream crates naming moved `moq_net::*` types migrate accordingly. Wire: none.
+
+## Required
+
+- [Make async unconditional and drop the no-async feature matrix](/quest/0.23/drop-no-async-feature.md) - drops `async` cfg branching before splitting `moq-net`
+- [Make unsafe unconditional in kio, kixel-net, and moq-net](/quest/0.23/drop-unsafe-feature.md) - drops `unsafe` cfg branching before splitting `moq-net`
+- [Delete post-022 rolling-upgrade shims across kuic, moq-auth, moq-net, and @moq/net](/quest/0.23/delete-post-022-rolling-shims.md) - deletes temporary rolling shims before moving `lite/` and `ietf/`
+- [Unify Session and moq-relay live auth onto dynamic origin::Scope](/quest/0.23/origin-scope/session.md) - settles `Session` and `origin` auth boundary before extracting `moq-wire`
+- [Decouple qmux from moq-net via kixel-net::bandwidth and remove kuic cfg(any()) hack](/quest/0.23/qmux-decouple-from-moq-net.md) - removes `qmux`'s dependency on `moq-net` ahead of the crate split
 
 ## Related
 

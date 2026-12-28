@@ -36,4 +36,4 @@ Public API: none (`kodecs-mpegts` is internal to `moq-mux`; `From<mpeg2ts::Error
 - TS SI tables repeat on the schedule's grid (ts-si-grid, landed in #10987) - ready `m3` PR lands before extraction starts
 - Harden TS passthrough memory, stall shedding, warm stitch, and follower priming (ts-passthrough-hardening, landed in #10986) - ready `m3` PR lands before extraction starts
 - [Fuzz MoQ MPEG-TS catalog, passthrough, MPTS, and export surfaces](/quest/0.24/ts-verify/fuzz.md) - MoQ remainder after pure-TS fuzzing moves to `moq-dev/kodecs#220`
-- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.22.x/prune-tests-moq-mux-ts.md) - MoQ remainder after pure-TS unit tests move to `moq-dev/kodecs#220`
+- [Prune and consolidate rs/moq-mux and test/ts suites](/quest/0.23.x/prune-tests-moq-mux-ts.md) - MoQ remainder after pure-TS unit tests move to `moq-dev/kodecs#220`

@@ -58,10 +58,3 @@ written where a prefix belongs fails loudly, and so does every path an origin pu
 mounts, or looks up, in Rust and JS, so no broadcast exists that no prefix can name and that
 pre-0.22 subscribers would read as a wildcard. Step 2 decides whether both refusals outlive
 the alias: lifting them together makes `*` an ordinary path byte.
-
-## Waiting
-
-- Maintainer (action): open the breaking phase of the cycle after 0.22, before step 1 lands. A
-  change landed in that cycle's additive phase would ship in a 0.22 patch, which a relay or
-  verifier from before 0.22 reads narrower. Check: `version.json` reads `"minor": "0.22"`
-  and `"phase"` is `"breaking"`.

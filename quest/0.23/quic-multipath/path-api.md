@@ -6,13 +6,18 @@ kuic's public API gains the multipath that
 [failover](https://github.com/moq-dev/moq/pull/11395) builds crate-private:
 the path limit in `transport::Config`, the `path` module, `Connection`'s path
 methods and per-path stats, the five RFC 10069 frame counters in
-`FrameStats`, and `Transmit`'s local handle. The handle is the one breaking
-change, so this lands in the cycle's breaking phase. The PR explains every
-row that rose, multipath's `*_negotiated*` rows included, per
-[the kuic performance rule](/rs/kuic/AGENTS.md).
+`FrameStats`, `kuic::Transmit`'s local handle, and `kuic_sock::udp::Transmit`'s
+egress interface index (`pub interface_index: Option<u32>` with
+`#[non_exhaustive]`). Those two `Transmit` structs are the only breaking API
+changes across `kuic` and `kuic-sock`, so landing both here in `0.23.0` keeps
+[paths on Linux](/quest/0.23.x/quic-multipath/paths-linux.md) and
+[striping](/quest/0.23.x/quic-multipath/stripe.md) 100% semver-additive in
+`0.23.x`. The PR explains every row that rose, multipath's `*_negotiated*` rows
+included, per [the kuic performance rule](/rs/kuic/AGENTS.md).
 
-This is the sans-IO crate only. Drivers, config, and built binaries are
-[paths on Linux](/quest/0.23/quic-multipath/paths-linux.md).
+This is the sans-IO `kuic` and `kuic-sock` API surface only. Drivers, config,
+and built binaries are
+[paths on Linux](/quest/0.23.x/quic-multipath/paths-linux.md).
 
 ## Plan
 
@@ -40,9 +45,14 @@ behavior:
 - `Transmit` gains `pub local: Option<path::Local>` and `#[non_exhaustive]`,
   with no constructor. The handle is an `Option` because stateless replies,
   one-path connections, path 0, and paths the server accepted have no local
-  end the caller assigned. The PR's title takes a `!`, and its Impact
-  section says how a driver migrates, for the breaking cut's `MIGRATE.md`
-  audit.
+  end the caller assigned.
+- `kuic_sock::udp::Transmit` (decided 2026-12-28, moved here from `paths-linux.md`
+  so `paths-linux.md` stays 100% additive in `0.23.x`) gains
+  `pub interface_index: Option<u32>` (matching `RecvMeta::interface_index`,
+  wired to `IP_PKTINFO` / `IPV6_PKTINFO` or defaulted to `None` in existing
+  callers) and `#[non_exhaustive]`. The PR's title takes a `!`, and its Impact
+  section says how drivers migrate both `kuic::Transmit` and
+  `kuic_sock::udp::Transmit`, for the breaking cut's `MIGRATE.md` audit.
 - `FrameStats` gains `path_abandon`, `path_status`, `max_path_id`,
   `paths_blocked`, and `path_cids_blocked`, copied in `Conn::stats()` from
   the many-path route's `PathFrameStats` (`ManyState::frame_tx` and
@@ -79,15 +89,11 @@ Decided 2026-12-12 (maintainer, on
   `Conn::stats()` time, zeros on a one-path connection (rejected: storing
   them in `FrameStats` itself, which grows every connection by 80 B).
 
-Verify: `just api-diff` lists the additions and `Transmit`'s break alone;
+Verify: `just api-diff` lists the additions and `kuic::Transmit` / `kuic_sock::udp::Transmit`'s breaks alone;
 `cargo doc -D warnings`; both kuic suites, plain and through
 `just rs kuic-many`; `just test interop --all`; and `just bench-kuic count`
 against the merge-base, explaining every row that rose.
 
-## Waiting
-
-- Maintainer (action): until `version.json` sets `phase = "breaking"` - `Transmit::local` breaks kuic's public API, which `just api-diff --deny` refuses while `phase = "additive"`; remove this item when the phase opens
-
 ## Related
 
-- [Paths on Linux](/quest/0.23/quic-multipath/paths-linux.md) - builds on the public path API and `Transmit::local`
+- [Paths on Linux](/quest/0.23.x/quic-multipath/paths-linux.md) - builds on the public path API and `Transmit::local`

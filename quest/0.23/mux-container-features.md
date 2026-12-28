@@ -36,6 +36,10 @@ Steps:
 
 Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` and XML/TTML helpers behind optional Cargo features in `0.23`). Wire: none.
 
+## Required
+
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - lands `kodecs-mpegts` before gating `moq-mux`'s `ts` container feature
+
 ## Closes
 
 - [#14035](https://github.com/moq-dev/moq/issues/14035)
@@ -44,7 +48,6 @@ Public API: breaking (moves `moq_mux::container::{flv,fmp4,isobmff,mp4,mkv,ts}` 
 
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` feature-default cleanup
 - [Make async unconditional and drop the no-async feature matrix](/quest/0.23/drop-no-async-feature.md) - removes `moq-mux`'s `async` feature in `0.23`
-- [Spike: fold thin MoQ media core from moq-mux into hang](/quest/0.23/hang-media-core.md) - separates thin MoQ core from byte-stream containers
 - [Adopt kodecs-flv in moq-mux](/quest/0.24/kodecs-flv.md) - future `kodecs` extraction for FLV
 - [Adopt kodecs-mkv in moq-mux](/quest/0.24/kodecs-mkv.md) - future `kodecs` extraction for MKV
 - [Adopt kodecs-mp4 in moq-mux](/quest/0.24/kodecs-mp4.md) - future `kodecs` extraction for MP4/fMP4

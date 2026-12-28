@@ -18,6 +18,8 @@ Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://g
 
 Implementation guidance:
 
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduate `origin-route-drop-closes-broadcast-spike` into settled scope here: dropping the last Rust `origin::Route` closes its owned `broadcast::Producer` cleanly (matching RAII ownership so callers cannot leak live unrouted broadcasts when their last `Route` drops, and mirroring clear teardown semantics in `js/net`). Verify every workspace caller (`moq-relay`, `moq-cli`, `moq-mux`, `moq-transcode`, `moq-ffi`) keeps its `Route` alive for the broadcast's lifetime.
+
 1. **`moq-net` API (`rs/moq-net/src/model/origin.rs`, `rs/moq-net/src/model/broadcast.rs`)**:
    - Add `pub fn create_broadcast(&self) -> broadcast::Producer` on `origin::Producer`, inheriting `self.pool`, `self.cache_duration`, `self.frames`, and `self.edges.clone().with_link(self.link)` from the origin and minting a fresh `Identity`, with no route-table registration.
    - Change `broadcast::Info::new`, `broadcast::Info::produce`, and `broadcast::Producer::new` from `pub` to `pub(crate)` and remove `impl Default for broadcast::Info` from the public API (making `broadcast::Info` read-only via `Consumer::info()` / `Producer::info()`).

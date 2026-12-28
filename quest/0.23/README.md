@@ -2,38 +2,73 @@
 
 ## Goal
 
-All semver-breaking changes for `0.23`: breaking public API, CLI flag, config
-key, environment variable, and binding changes together with wire-changing and
-combined API+wire work (`moq-lite-08-wip`, `kixel-00-wip` default promotion +
-`@kixel/net` JS + `Service::Datagram`, N:1 anycast MoQ `LISTEN`/`PUBLISH` push,
-catalog or container format breaks, cache-aware routing, and in-place MPEG-TS
-descriptor updates).
+A lean, coherent `0.23.0` breaking cut covering semver-breaking public API,
+CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
+
+- **Wave 0 (Foundations & Crate Graph)**: `drop-no-async-feature`,
+  `drop-unsafe-feature`, `delete-kio-log`, `delete-post-022-rolling-shims`,
+  `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
+  `kongest-020-cleanup`, `quic-multipath/path-api` (including
+  `kuic_sock::udp::Transmit`), `kuic-gro-arrival`, `reset-token-owner`,
+  `grant-alias-delete`, `remove-deprecated-apis`.
+- **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `origin-scope/*` (with
+  settled `origin::View`, listing options, `RouteMeta`, and route-drop closes
+  broadcast), `routes-start-hidden` (compile-time visible),
+  `group-finish-end`, `track-finish-unification`, `timestamp-explicit-epochs`,
+  `kixel-net/*` (`js-kixel-net`, `js-kixel-push`, `lite-08-and-defaults` with
+  `AUTH_GRANT`, `drop-moq-cluster`), `moq-publish`, `feedback-publish`,
+  `remove-wire-min-age`, `relay-programmatic-builder` (with typed
+  `tls::{Connect, Listen}`), `cid-generator`, `relay-kixel-embedder-api`
+  (`Cluster::kixel()`), `auth-signing-verifying-keys`, `auth-limit-refusal-023`,
+  `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
+  `tokio-mdns-and-http-cert-features`, `cli-relay-flag-cleanup`,
+  `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
+  `stats-grant-publisher-id`, `stats-scoped-per-level`, `moq-wire-crate`
+  (after cleanups), `retire-private-cross-crate-features`,
+  `narrow-rust-crate-roots`.
+- **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: `js-app-api-redesign`
+  (unified `@moq/{watch,publish,room}` `Connection`/source, writable `Signal`
+  controls, symmetric `Local`/`Member`, unified `@moq/publish` `out.error`,
+  required telemetry/DVR fields), `js-022-additive-shims`,
+  `js-net-dom-free-dts-and-engines`, `js-opaque-zod-schemas`,
+  `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
+  `js-watch-bounded-auto-delay`, `publish-microphone-source`,
+  `delete-preview-transcode`, `json-window-rejoin` (all three JSON consumers +
+  `Delay`/schema/`Timed`), `json-window-checkpoint-event`,
+  `hang-rendition-window` + `catalog-finished-tracks` + `audio-config-selection`,
+  `hls-master-and-kind-extensible`, `delete-hls-dash`, `hls-part-windows`,
+  `hls-include-hash`, `hls-server-no-tokio-spawn`, `mux-container-features`,
+  `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,
+  `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
+  `srt-drop-deprecated-program`, `rtmp-export-source-delay`,
+  `media-capture-symmetry`, `empty-media-default-features`,
+  `video-remove-openh264-decode`, `vulkan-slot-unsafe`, `wgpu-31`,
+  `capture-list`, `transcode-warm-pool`, `archive-producer-summary`,
+  `archive-write-v3`, `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
+  `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
+  `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,
+  `reconnect-mode-enum`, `go-closed-ctx`, plus throwaway spike
+  `moq-net-bounded-groups-spike`.
+
+Strictly additive work sits in [0.23.x](/quest/0.23.x/README.md) (held until
+`0.23.0` publishes and resets `phase = "additive"`), while `0.22.0` active bug
+fixes and `0.22.x/kodecs-mpegts.md` remain ahead in `comparePaths`.
 
 ## Plan
 
-Blocked on [0.22.0](/quest/0.22.0/README.md) and
-[0.22.x](/quest/0.22.x/README.md) and parked while `version.json`
-`phase = "additive"`, so spare agents never start breaking PRs before `0.22`
-fixes and additive work settle or while `just api-diff --deny` refuses them.
+Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
 
-The maintainer opens this milestone in the PR that sets `version.json`
-`phase = "breaking"` (after selected `0.22.0` and `0.22.x` work finishes or
-moves to [0.24](/quest/0.24/README.md) / [parked](/quest/parked/README.md)) by
-removing the phase item under `## Waiting` and `## Required` below. Keeping `0.22.0` and
-`0.22.x` alive until `0.23` publishes leaves `0.22.0` open for `release`
-backport ports, velocity/signal-only flakes, and the recurring on-demand
-`release/cut.md`, and leaves `0.22.x` open for its recurring audits without re-blocking `0.23`; both still sort ahead of `0.23` in
-`comparePaths`.
+- ✅ Flipped `version.json` to `"phase": "breaking"` and unparked `quest/0.23/`
+  (dropping draft `#14335` patch cut, keeping `0/`, active `0.22.0` bugs + open
+  PR quests, and `0.22.x/kodecs-mpegts.md` + `v4l2-jetson-libnvv4l2.md` ahead in
+  `comparePaths`, and moving non-critical `0.22.*` and strictly additive `0.23`
+  quests into [0.23.x](/quest/0.23.x/README.md)).
+- ✅ Kept `moq-net-bounded-groups-spike.md` strictly as a throwaway spike (no
+  `0.23.0` cache/failover redesign).
+- ✅ Did not block `0.23.0` on upstream `snek-v0.2.0` (moved breaking
+  `moq-auth-rattle/{rs,js}-cutover.md` to [0.24](/quest/0.24/moq-auth-rattle/README.md)
+  and non-breaking Rattle foundation setup to [0.23.x](/quest/0.23.x/moq-auth-rattle/README.md)).
+- ✅ Completed the `0.22.x` -> `0.23.0` API audit at `origin/main`
+  `8a3c47bd19` and recreated [quest/0.24/audit-api.md](/quest/0.24/audit-api.md).
 
-Decided 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ evicted the 12 patch-safe nice-to-haves previously punted from `0.22.x` in `#14540` out to [0.24](/quest/0.24/README.md) so `0.23` stays focused on breaking API and wire changes (keeping `relay-session-failure-and-drain-metrics.md` here only because `0.24/session-failure-kinds-024.md` depends on its `0.23` reader-tolerance ship).
-
-Retire this milestone with `quest rm` once empty after `0.23` publishes.
-
-## Waiting
-
-- Maintainer (action): until `version.json` sets `phase = "breaking"` - holds breaking API and wire quests while `phase = "additive"` enforces `just api-diff --deny`; remove this waiting item alongside `## Required` when opening `phase = "breaking"`
-
-## Required
-
-- [0.22.0](/quest/0.22.0/README.md) - `0.22` bug fixes and release ports finish or are deferred before breaking changes start
-- [0.22.x](/quest/0.22.x/README.md) - `0.22` additive changes finish or are deferred before breaking changes start
+Retire this milestone with `quest rm` once empty after `0.23.0` publishes.

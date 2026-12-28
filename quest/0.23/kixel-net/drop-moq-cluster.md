@@ -24,5 +24,4 @@ Public API: removes any first-party `moq-cluster`-specific options if exposed. W
 
 ## Required
 
-- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - promotes `kixel-00-wip` to the default relay mesh wire before removing `moq-cluster`
-- [Add Service::Datagram unicast forwarding](/quest/0.23/kixel-net/unicast-datagram.md) - completes native 1:1 `stream` and `datagram` tunnel forwarding before deleting `drafts/draft-lcurley-moq-socket.md`
+- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - promotes `kixel-00-wip` to the default relay mesh wire before removing `moq-cluster` (Rust `Service::Datagram` already shipped in [moq-dev/moq#14069](https://github.com/moq-dev/moq/pull/14069), so deleting `drafts/draft-lcurley-moq-socket.md` does not wait on browser `@kixel/net` datagram parity)

@@ -28,11 +28,6 @@ Public API: an optional `standby` duration on `MoqOriginConfig` and active langu
 meaning off, matching `origin::Config`. A zero duration is an error in each, as
 in Rust, so generated C needs a way to say unset that isn't zero. Wire: none.
 
-## Waiting
-
-- Maintainer (action): open the breaking phase before this lands. Check: `version.json`'s
-  `"phase"` is `"breaking"`.
-
 ## Required
 
 - [standby-duration](/quest/0.23/standby-duration.md) - switch `standby` to an optional duration first so the bindings never ship the boolean

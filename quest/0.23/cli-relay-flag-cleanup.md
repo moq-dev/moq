@@ -27,10 +27,12 @@ Steps:
     `MOQ_LISTEN_LB_*` and `MOQ_LISTEN_PREFERRED_*` env vars) from `moq`
     (`rs/moq-cli/src/args.rs:549`) while keeping them on `moq-relay`
     (`rs/moq-relay/src/config.rs:34`).
-  - Now that `phase = "breaking"` allows structural changes in `moq-tokio`,
-    replace the `0.22.x` hidden-flag shim in `moq-cli` with a clean split on
-    `moq_tokio::listen` (shared listener flags vs relay-only LB and
-    preferred-address options) so `moq` never carries dead parser definitions.
+  - Now that `phase = "breaking"` allows structural changes in `moq-tokio` (decided 2026-12-28),
+    replace the `0.22.x` hidden-flag shim in `moq-cli` and split relay-only
+    `_relay` / LB / preferred-address fields cleanly off `moq_tokio::listen::Config`
+    into a dedicated relay listener wrapper so `moq` never carries dead parser
+    definitions and `moq_tokio::listen::Config` stays relay-agnostic (coordinating
+    with [retire-private-cross-crate-features](/quest/0.23/retire-private-cross-crate-features.md)).
 - **Unify boolean flag forms across `moq` and `moq-relay`**:
   - Today three inconsistent boolean CLI forms coexist across `moq`,
     `moq-relay`, `moq-tokio`, and `moq-crypto`:

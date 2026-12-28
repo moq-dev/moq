@@ -21,5 +21,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Extract infra/{apt,rpm,go,maven,moq-sh,corpus} to moq-dev/infra](/quest/0.23/extract-infra-repo/README.md) - extracts the six package/release-distribution and corpus `infra/` directories into `moq-dev/infra` in `0.23` (replacing the dropped `moq-dev/moq.dev` target)
+- [Extract infra/{apt,rpm,go,maven,moq-sh,corpus} to moq-dev/infra](/quest/0.23.x/extract-infra-repo/README.md) - extracts the six package/release-distribution and corpus `infra/` directories into `moq-dev/infra` in `0.23` (replacing the dropped `moq-dev/moq.dev` target)
 - [Move root pyproject.toml and uv.lock into sdk/py/](/quest/parked/py-manifest-into-sdk.md) - follow-up after `snek ffi` v2 drops maturin

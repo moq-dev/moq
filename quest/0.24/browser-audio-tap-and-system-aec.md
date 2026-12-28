@@ -40,4 +40,4 @@ Public API: additive played-audio PCM output tap on `@moq/watch` and AEC config 
 
 - [#14139](https://github.com/moq-dev/moq/issues/14139) - independent-context reference bridge and separable unblocked tap/system-AEC scope
 - [Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet](/quest/0.24/browser-wasm-aec.md) - builds `"builtin"` `kodecs-aec` WASM worklet integration on top of this tap and config surface
-- [Implement the @moq/agent TypeScript package](/quest/0.23/agent/js.md) - sibling split from `#13805` (Node/Bun headless audio support)
+- [Implement the @moq/agent TypeScript package](/quest/0.23.x/agent/js.md) - sibling split from `#13805` (Node/Bun headless audio support)

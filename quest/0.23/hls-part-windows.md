@@ -4,7 +4,7 @@
 
 Every HLS rendition lists its low-latency parts from group timing, all at one fixed length, and each part has its own URL that is cut from the cached MoQ groups when a player asks. Writing a playlist no longer cuts media, so the byte-range listing and its background reader go. Segments keep their true `EXTINF`, and `--output` still writes whole segments only.
 
-Non-goals: which renditions start an encoder ([the next quest](/quest/0.23/hls-lazy-demand.md)); today's rules for placing groups into segments.
+Non-goals: which renditions start an encoder ([the next quest](/quest/0.23.x/hls-lazy-demand.md)); today's rules for placing groups into segments.
 
 ## Plan
 

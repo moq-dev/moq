@@ -1,16 +1,18 @@
-# [M] Rejoin a lost newest JSON window group across moq-json and @moq/json
+# [M] Unify moq-json / @moq/json consumers onto Track.Consumer, add window rejoin, and clean up Delay/schema/Timed
 
 ## Goal
 
-In Rust (`moq-json`) and JS (`@moq/json`), a JSON window reader whose newest group is lost rejoins the track, with the same retry bound as the snapshot reader (`MAX_REJOINS = 8`), and never delivers a record twice.
+In Rust (`moq-json`) and JS (`@moq/json`), unify **all three** JSON consumers (`Snapshot`, `Window`, and `Stream`) onto `track::Consumer` / `Track.Consumer`, add bounded lost-group rejoin (`MAX_REJOINS = 8`) to `window::Consumer` / `Window.Consumer` without duplicate records, simplify `Snapshot.Consumer.Delay { min, max }` to a plain `Duration`, add `schema` support to `Window.Producer.Config`, and align `Timed<T>` across Rust and JS.
 
-Boundaries: no wire change; zero public API added to `moq-net` or `@moq/net`; keep decode/refusal errors (`Refused::Frame` / `Refused::Record`) and JS schema errors distinct from transport loss (never rejoin on corrupt frames, and keep JS schema failures terminal); breaking `0.23` (`phase = "breaking"`) constructor change on `window::Consumer` / `Window.Consumer`, `MoqJsonWindowConsumer` (and language bindings), and `@moq/room` `Chat.Consumer`.
+Boundaries: no wire change; zero public API added to `moq-net` or `@moq/net`; keep decode/refusal errors (`Refused::Frame` / `Refused::Record`) and JS schema errors distinct from transport loss (never rejoin on corrupt frames, and keep JS schema failures terminal); breaking `0.23` (`phase = "breaking"`) constructor and config changes across `moq-json`, `@moq/json`, `moq-ffi` + active wrappers (`py/`, `cpp/`, `c/`; keeping frozen `go/`, `kt/`, `swift/` compiling), and `@moq/room` `Chat.Consumer`.
 
 ## Plan
 
 Decided 2026-12-24 (maintainer, [moq-dev/moq#13662](https://github.com/moq-dev/moq/pull/13662)):
 
 - ✅ Move this quest to `0.23` (`phase = "breaking"`) and change `window::Consumer` / `Window.Consumer` to take `track::Consumer` + `window::consumer::Config::subscription` (plus `update()` and `poll_info()` / `info()`, mirroring `snapshot::Consumer`), adding zero public API to `moq-net` / `@moq/net` (rejected: exposing `Subscriber::fork` / `Ordered::fork`, `Control::is_clone`, `window::Consumer::control`, and `rs/moq-ffi` `Join::sync` additively in `0.22.0`; closing [#13522](https://github.com/moq-dev/moq/issues/13522) without window rejoin).
+
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ expand this `0.23.0` `moq-json` / `@moq/json` pass so **all three** consumers (`Snapshot`, `Window`, and `Stream`) take `track::Consumer` / `Track.Consumer` consistently, drop `Snapshot.Consumer.Delay { min, max }` in favor of a plain `Duration` (matching [remove-wire-min-age](/quest/0.23/remove-wire-min-age.md)), add `schema` validation to `Window.Producer.Config`, and align `Timed<T>` across Rust and JS (rejected: leaving `Stream.Consumer` on `Track.Subscriber` while `Snapshot` and `Window` take `Track.Consumer`, or keeping `{ min, max }` delay wrappers after wire `Min Age` removal).
 
 Follow-up to [moq-dev/moq#13524](https://github.com/moq-dev/moq/pull/13524) (`fix(json): read a lost newest snapshot group again`), which added bounded rejoin (`MAX_REJOINS = 8`) to `snapshot::Consumer`. `window::Producer` (`rs/moq-json/src/window/producer.rs`, `js/json/src/window/producer.ts`) keeps a group open across edits until `refresh` or encoder caps roll it, so when a window reader loses its newest group past the origin's two recovery attempts (or on the first loss off a direct session) or receives a pre-frame-0 gap, `window::Consumer` (`rs/moq-json/src/window/consumer.rs`, `js/json/src/window/consumer.ts`) stalls waiting for the next group.
 
@@ -25,6 +27,11 @@ Rejoining therefore requires opening a new sibling `Subscriber` on the same unde
 
 ### 1. `0.23` `moq-json` and `@moq/json` API and shared internals
 
+- **All-three consumer symmetry + Delay/schema/Timed alignment (`rs/moq-json`, `js/json`)**:
+  - Migrate `stream::Consumer` (Rust) and `Stream.Consumer` (JS) to also take `track::Consumer` / `Track.Consumer` + `subscription` (with `update()` and `poll_info()` / `info()`), so `Snapshot`, `Window`, and `Stream` share the exact same construction and subscription contract across Rust, JS, and `moq-ffi`.
+  - Drop `Snapshot.Consumer.Delay { min, max }` (and Rust `snapshot::consumer::Delay` if still carrying `min`/`max`) in favor of plain `Option<Duration>` / `Duration` max-delay, aligned with [remove-wire-min-age](/quest/0.23/remove-wire-min-age.md).
+  - Add optional `schema` to `Window.Producer.Config` in `js/json` (matching `Snapshot.Producer.Config` and `Stream.Producer.Config`).
+  - Align `Timed<T>` field names and timestamp types across `rs/moq-json` and `js/json` (`@moq/json`).
 - **Rust (`rs/moq-json`)**:
   - Add `pub subscription: moq_net::track::Subscription` (defaulting to `moq_net::track::Subscription::default()`) to `window::consumer::Config`. `window::Decoder::new` continues taking `window::consumer::Config` and ignores the subscription field, mirroring `snapshot::Decoder::new`.
   - Change `window::Consumer::new(track: moq_net::track::Consumer, config: Config) -> Self` to take `moq_net::track::Consumer` instead of `moq_net::track::Subscriber`, subscribing right away via the shared internal `Track::join(&track, config.subscription.clone())`.

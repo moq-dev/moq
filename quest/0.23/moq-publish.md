@@ -28,8 +28,8 @@ Decided 2026-12-26 (maintainer): ✅ split JS `Service::MoqPush` over `kixel-00-
 
 Steps:
 - Specify standalone edge N:1 push framing in `drafts/draft-lcurley-moq-lite.md` (`moq-lite-08-wip`), mirroring `kixel-00-wip`'s `Service::MoqPush` (`drafts/draft-lcurley-kixel.md`):
-  - Extend `moq-lite-08-wip` `AUTH_OK` (`drafts/draft-lcurley-moq-lite.md`, `rs/moq-net/src/lite/auth.rs`, and `js/net`) to carry `Push` and `Listen` bare-prefix lists alongside `Publish` and `Subscribe` so `moq-lite-08-wip` clients know their `push`/`listen` grants and can distinguish an unauthorized prefix from an absent `LISTEN` claim.
-  - Edge `LISTEN(prefix)` claim/watch stream (mirroring `ANNOUNCE` watch/claim framing, bounded per session like [announce-watches.md](/quest/0.23/announce-watches.md)).
+  - Extend `moq-lite-08-wip` `AUTH_GRANT` (renamed from `AUTH_OK` in [lite-08-and-defaults](/quest/0.23/kixel-net/lite-08-and-defaults.md); `drafts/draft-lcurley-moq-lite.md`, `rs/moq-net/src/lite/auth.rs`, and `js/net`) to carry `Push` and `Listen` bare-prefix lists alongside `Publish` and `Subscribe` so `moq-lite-08-wip` clients know their `push`/`listen` grants and can distinguish an unauthorized prefix from an absent `LISTEN` claim.
+  - Edge `LISTEN(prefix)` claim/watch stream (mirroring `ANNOUNCE` watch/claim framing, bounded per session like [announce-watches.md](/quest/0.23.x/announce-watches.md)).
   - `PUBLISH(broadcast, track, identity, minted, epoch, publisher_priority, publisher_max_age, timescale, publish_id)` bidi control stream answered by `PUBLISH_OK` carrying one `(Subscriber Priority, Group Order, Max Delay)` (plus subsequent live updates on the same bidi stream; no multi-Range array and no `Forward = 0` paused state) or `PUBLISH_REFUSE` (`REFUSED`, `UNAUTHORIZED`, `UNROUTABLE`, `UNINTERESTED`, `NO_CAPACITY`, `NOT_SUPPORTED`, `0x40+` app codes).
   - Dedicated `Publish Group` uni stream carrying `Publish ID` + `moq-lite` Group framing (opened only after `PUBLISH_OK` arrives).
 - Implement unified Rust/JS session push APIs across `rs/moq-net` and `js/net` (`@moq/net`) in the same PR (Cross-Package Sync), over the JS `Service::MoqPush` from [js-kixel-push.md](/quest/0.23/kixel-net/js-kixel-push.md):
@@ -57,5 +57,5 @@ Public API: unified `moq-net` / `@moq/net` session-level `listen(prefix)` / `pub
 
 ## Related
 
-- [Open independent lite-08 watches on shared announcement streams](/quest/0.23/announce-watches.md) - sibling `moq-lite-08-wip` edge watch framing (`LISTEN` follows the same bounded watch principles)
+- [Open independent lite-08 watches on shared announcement streams](/quest/0.23.x/announce-watches.md) - sibling `moq-lite-08-wip` edge watch framing (`LISTEN` follows the same bounded watch principles)
 - `kixel_net::stream` tunnels ([`rs/kixel-net`](/rs/kixel-net/README.md)) - explicit 1:1 raw byte/datagram tunnel primitive (`dial`/`accept`), contrasted with N:1 anycast MoQ track push here

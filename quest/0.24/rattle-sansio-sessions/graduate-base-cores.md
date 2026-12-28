@@ -8,7 +8,7 @@ Non-goals: cutting `rs/moq-net` or `js/net` over to the graduated Rattle crates 
 
 ## Plan
 
-Follows the canonical graduation pattern established by [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) and Wave 1 (`rangemap`, `moq_msf`, `moq_json`, `moq_mux_core`, `qmux`):
+Follows the canonical graduation pattern established by [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23.x/moq-auth-rattle/foundation-crates.md) and Wave 1 (`rangemap`, `moq_msf`, `moq_json`, `moq_mux_core`, `qmux`):
 
 - **Copy canonical sources and drop `rattle2`-only harness metadata:**
   - Copy `src/`, `specs/`, `proofs/`, `snek.toml`, and text-only `mir/{program.sha256,interface.txt,sources.sha256}` (never `.mir.zst` blobs) for `moq_track`, `moq_session`, `moq_ietf_session`, and every transitive dependency crate in their `snek.toml` `deps` not already present under `rattle/` (reusing `rattle/{kio,paths,kixel_net}` from `moq-auth-rattle` and `rattle/rangemap` from Wave 1 so no crate is duplicated across repositories).
@@ -29,8 +29,8 @@ Public API: none. Wire: none.
 ## Related
 
 - [Port remaining sans-IO moq-lite and moq-transport (IETF) session state machines directly in moq-dev/moq](https://github.com/moq-dev/moq/issues/14627) - parent tracking issue (closed by this epic's `README.md`)
-- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) - canonical template for moving Rattle crates into `moq-dev/moq`
-- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) - Vertical Slice #2 prerequisite (inherited from this epic's `README.md`)
+- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23.x/moq-auth-rattle/foundation-crates.md) - canonical template for moving Rattle crates into `moq-dev/moq`
+- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - Vertical Slice #2 prerequisite (inherited from this epic's `README.md`)
 
 ## Hosts
 

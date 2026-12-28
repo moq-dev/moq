@@ -18,7 +18,11 @@ Settled decisions (2026-12-19, maintainer, `/quest-plan` on [moq-dev/moq#12557](
 
 Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782), superseding the 2026-12-19 Rust-only carve-out): ✅ retire `quest/0.23/rust2-wasm/`, keep `js/net` hand-written until a measured `rattle2` replacement exists, and restore `js/net` cross-package parity here (rejected: replacing all JS protocol packages with `snek js` now; deferring changes until `rattle2`'s WasmGC spike reports).
 
-Note 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit): [origin-view-and-listing-options-spike](/quest/0.23/origin-view-and-listing-options-spike.md) spikes collapsing `scope`, `scope_exact`, `exclude`, `exclude_hidden`, `mount`, and `mount_exact` into a declarative `origin::View` (`view(View)`) while keeping `scope(root, scope)` as a one-line shorthand; whichever lands second should keep dynamic `&origin::Scope` accepted by both `origin::View` and `scope(root, scope)`.
+Note 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduated `origin-view-and-listing-options-spike` into settled scope here so `origin::View`, listing options, `RouteMeta`, and dynamic `origin::Scope` land together in one coherent `origin` API pass across Rust and JS (rejected: spiking `origin::View` separately after `origin::Scope`).
+
+- **Declarative `origin::View`, listing options, and `RouteMeta` (folded from `origin-view-and-listing-options-spike`)**:
+  - Collapse `scope_exact`, `exclude`, `exclude_hidden`, `mount`, and `mount_exact` onto a declarative `origin::View` builder (`producer.view(View)` / `consumer.view(View)`, accepting static `&Prefixes` or dynamic `&origin::Scope` cleanly, while keeping `scope(root, scope)` as the one-line shorthand).
+  - Move `Consumer::covering` (and related listing options) off `origin::Consumer` onto the listing call options (`announced` / `routes` options), and name the previously anonymous route-metadata tuple as `RouteMeta`, mirrored across `js/net` (`Origin.View`, listing options, `RouteMeta`).
 
 Implementation guidance:
 
@@ -64,4 +68,3 @@ Public API: breaking in `moq-net` and `@moq/net` (`origin::Scope` / `Origin.Scop
 - [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
 - [Unify Session and moq-relay live auth onto dynamic origin::Scope](/quest/0.23/origin-scope/session.md) - wires `Session` and `moq-relay` onto this primitive
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner
-- [Spike: Collapse origin scope/mount methods into origin::View, move listing options off origin::Consumer, and name RouteMeta](/quest/0.23/origin-view-and-listing-options-spike.md) - spikes `origin::View` alongside `scope(root, scope)`

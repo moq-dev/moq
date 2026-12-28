@@ -1,6 +1,6 @@
 {
 	"minor": "0.22",
-	"phase": "additive",
+	"phase": "breaking",
 	"exemptions": {
 		"rust": ["kixel-net", "qmux"],
 		"npm": ["@moq/qmux"]

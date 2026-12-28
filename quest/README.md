@@ -45,17 +45,21 @@ order, digits before letters), so finished version directories retire with
   audits, relay/transport performance, and strictly additive opt-in
   default-off unpublished `-wip` wire foundations (such as the Rust
   `kixel-00-wip` MVP) with no public API break and no frozen wire change.
-- [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
-  changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
-  catalog/container format breaks including `moq-lite-08-wip`, `kixel-00-wip`
-  default promotion + JS/datagram completion, and MoQ `LISTEN`/`PUBLISH`), plus
-  the recurring breaking-phase `audit-api.md` and `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
-  `version.json` `phase = "additive"`; opens when the maintainer finishes or
-  defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
-  sets `version.json` `phase = "breaking"`, and removes the phase item
-  under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
-  ports, the recurring on-demand `release/cut.md`, `0.22.x`'s recurring audits,
-  and signal-only flakes until `0.23` publishes).
+- [0.23](/quest/0.23/README.md) (active breaking API and wire cut): all
+  semver-breaking changes for `0.23.0` (public API, CLI, config, env-var,
+  binding, Cargo feature/crate-graph, and wire or catalog/container format
+  breaks including `moq-lite-08-wip`, `kixel-00-wip` default promotion +
+  `@kixel/net` JS, and MoQ `LISTEN`/`PUBLISH`), plus `remove-deprecated-apis.md`.
+  Opened on 2026-12-28 with `version.json` `phase = "breaking"` (leaving
+  `0.22.0` and `0.22.x` open ahead of it in `comparePaths` for active bugs,
+  open PRs, and `0.22.x/kodecs-mpegts.md` until `0.23.0` publishes).
+- [0.23.x](/quest/0.23.x/README.md) (queued `0.23.x` additive features, scale,
+  and hardening): strictly semver-additive features, platform support,
+  unpublished `-wip` extensions, and hardening planned for `0.23.x` so `0.23`
+  stays a lean breaking cut while keeping `0.23.x` separated from `0.24`.
+  Blocked on `0.23` and held behind a `Maintainer (action)` wait until `0.23.0`
+  cuts, publishes, and resets `version.json` `phase = "additive"` during
+  [cycle-cut rollover](/quest/0.24/cycle-cut.md).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut

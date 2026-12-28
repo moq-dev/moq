@@ -50,4 +50,3 @@ Public API: breaking in `0.23` (`@moq/net` / `@moq/qmux` `.d.ts` signatures drop
 ## Related
 
 - [#14358](https://github.com/moq-dev/moq/pull/14358) - `0.22.0` error-detail and doc floor fixes
-- [Audit public API](/quest/0.23/audit-api.md) - recurring `0.23` public API audit

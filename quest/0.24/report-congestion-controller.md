@@ -6,7 +6,7 @@ Operators and benchmark harnesses can observe which congestion control algorithm
 
 ## Plan
 
-Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, and `moq play` `Manifest` and runtime metrics; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix). Put the `moq play` fields in the [0.23 metrics redesign](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md)'s schema. `moq import raw` has no metrics output since `#14382` was reverted; if that redesign ships one, report `congestion_control` there too, once connected.
+Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, and `moq play` `Manifest` and runtime metrics; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix). Put the `moq play` fields in the [0.23 metrics redesign](/quest/0.23/cli-unified-metrics-schema.md)'s schema. `moq import raw` has no metrics output since `#14382` was reverted; if that redesign ships one, report `congestion_control` there too, once connected.
 
 1. **Name congestion controllers (`rs/kongest/`)**:
    - Add a defaulted method `fn name(&self) -> &'static str { "custom" }` to `kongest::Controller` (`rs/kongest/src/lib.rs:34`).
@@ -32,7 +32,7 @@ Public API: additive Rust API (`kongest::Controller::name`, `kuic::connection::P
 
 ## Related
 
-- [Redesign HLS catalog history, TS recording export, and unified CLI metrics in 0.23](/quest/0.23/hls-history-ts-recording-and-cli-metrics.md) - owns the CLI `--metrics` schema and whether `import` keeps one
+- [Redesign HLS catalog history, TS recording export, and unified CLI metrics in 0.23](/quest/0.23/cli-unified-metrics-schema.md) - owns the CLI `--metrics` schema and whether `import` keeps one
 
 ## Closes
 

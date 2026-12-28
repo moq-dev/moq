@@ -25,7 +25,7 @@ Implementation:
 
 ## Related
 
-- [Accept caller-supplied track listings on moq_archive::Producer](/quest/0.23/archive-caller-tracks.md) - both edit `Producer::run()` in `rs/moq-archive/src/producer/mod.rs`
+- [Accept caller-supplied track listings on moq_archive::Producer](/quest/0.23.x/archive-caller-tracks.md) - both edit `Producer::run()` in `rs/moq-archive/src/producer/mod.rs`
 
 ## Closes
 
