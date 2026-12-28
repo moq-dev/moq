@@ -1747,14 +1747,13 @@ impl CaptureArgs {
 	}
 
 	fn video_capture(&self, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<moq_video::encode::Capture> {
-		let mut options = moq_video::encode::Capture::default();
-		options.capture = self.video_config()?;
-		options.bitrate = self.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
-		options.codec = self.encode.codec.into();
-		options.backend = self.encode.backend();
-		options.bandwidth = bandwidth;
+		let mut options = moq_video::encode::Capture::new(self.video_config()?);
+		options.encode.config.bitrate = self.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
+		options.encode.config.codec = self.encode.codec.into();
+		options.encode.config.backend = self.encode.backend();
+		options.encode.bandwidth = bandwidth;
 		options.on_demand = self.video == Mode::Demand;
-		options.device = crate::device(&self.encode.vaapi_device, &self.encode.v4l2_encoder);
+		options.encode.device = crate::device(&self.encode.vaapi_device, &self.encode.v4l2_encoder);
 		options.renditions = self.encode.renditions.clone();
 		options.thumbnail = !self.no_thumbnail;
 		Ok(options)

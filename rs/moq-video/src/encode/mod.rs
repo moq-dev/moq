@@ -51,7 +51,7 @@ mod sink;
 
 pub use backend::NAMES;
 #[cfg(capture)]
-pub use capture::{Capture, Driver, Publication, State, Status, publish_capture};
+pub use capture::{Capture, CaptureConfig, CaptureOptions, Driver, Publication, State, Status, publish_capture};
 pub use encoded::Encoded;
 pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};
 pub use producer::{Opened, Options, Producer, Rung};

@@ -26,9 +26,22 @@ fn small() -> Config {
 /// Capture through the vendored encoder.
 fn software() -> Capture {
 	Capture {
-		backend: encoder::Backend::Software,
+		encode: CaptureOptions {
+			config: CaptureConfig {
+				backend: encoder::Backend::Software,
+				..Default::default()
+			},
+			..Default::default()
+		},
+		on_demand: false,
 		..Capture::default()
 	}
+}
+
+#[test]
+fn capture_builder_defaults_to_on_demand() {
+	let options = Capture::new(capture::Config::default());
+	assert!(options.on_demand);
 }
 
 /// A live subscription with room to replay `max` of what the track holds, oldest first if `ordered`.
@@ -72,7 +85,13 @@ fn the_ladder_derives_each_rung() {
 	let framerate = fps(30, 1);
 	let source = Size::new(1920, 1080);
 	let mut options = Capture {
-		bitrate: Some(moq_net::bandwidth::Rate::from_mbps(5)),
+		encode: CaptureOptions {
+			config: CaptureConfig {
+				bitrate: Some(moq_net::bandwidth::Rate::from_mbps(5)),
+				..Default::default()
+			},
+			..Default::default()
+		},
 		renditions: vec![Rendition::new("ld", 0.1).unwrap(), Rendition::new("sd", 0.25).unwrap()],
 		..Capture::default()
 	};
@@ -87,7 +106,7 @@ fn the_ladder_derives_each_rung() {
 	assert_eq!(configs[2].resolved_bitrate(), moq_net::bandwidth::Rate::from_mbps(5));
 
 	// The quarter's default at 540p30 tops this ceiling.
-	options.bitrate = Some(moq_net::bandwidth::Rate::from_kbps(500));
+	options.encode.config.bitrate = Some(moq_net::bandwidth::Rate::from_kbps(500));
 	let err = options.encoders(source, framerate, None).unwrap_err();
 	assert!(format!("{err}").contains("video/sd"), "{err}");
 }
@@ -228,7 +247,13 @@ mod clock {
 				let mut source = Opens(rx);
 				// Each subscription opens the camera, so a fixture can idle and restart it.
 				let options = Capture {
-					backend: kind,
+					encode: CaptureOptions {
+						config: CaptureConfig {
+							backend: kind,
+							..Default::default()
+						},
+						..Default::default()
+					},
 					on_demand: true,
 					..Capture::default()
 				};
@@ -769,7 +794,13 @@ mod publish {
 			let consumer = broadcast.consume();
 			let options = Capture {
 				// Room for noise, which rate control would otherwise skip frames of.
-				bitrate: Some(moq_net::bandwidth::Rate::from_mbps(4)),
+				encode: CaptureOptions {
+					config: CaptureConfig {
+						bitrate: Some(moq_net::bandwidth::Rate::from_mbps(4)),
+						..Default::default()
+					},
+					..Default::default()
+				},
 				..software()
 			};
 			// Ten nominal fps makes the default two-second GOP twenty frames, which every
@@ -885,7 +916,13 @@ mod publish {
 		] {
 			let (broadcast, catalog) = publication();
 			let options = Capture {
-				backend: kind,
+				encode: CaptureOptions {
+					config: CaptureConfig {
+						backend: kind,
+						..Default::default()
+					},
+					..Default::default()
+				},
 				..Capture::default()
 			};
 			let track = capture_tracks(broadcast.clone(), &catalog, &options)
@@ -1339,9 +1376,16 @@ mod publish {
 		let (camera, stream) = camera();
 		let mut source = Streams::new([stream]);
 		let options = Capture {
-			backend: encoder::Backend::Named(probe::NAME.into()),
-			bitrate: Some(ceiling),
-			bandwidth,
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Named(probe::NAME.into()),
+					bitrate: Some(ceiling),
+					..Default::default()
+				},
+				bandwidth,
+				..Default::default()
+			},
+			on_demand: false,
 			..Capture::default()
 		};
 		let mut capturing = catalog.clone();
@@ -1506,7 +1550,13 @@ mod publish {
 		let (broadcast, catalog) = publication();
 		let consumer = broadcast.consume();
 		let mut options = Capture {
-			backend: encoder::Backend::Named(probe::PIPELINED.into()),
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Named(probe::PIPELINED.into()),
+					..Default::default()
+				},
+				..Default::default()
+			},
 			on_demand,
 			renditions: vec![Rendition::new("sd", 0.25).unwrap()],
 			..Capture::default()
@@ -1716,9 +1766,16 @@ mod publish {
 
 		let (broadcast, catalog) = publication();
 		let options = Capture {
-			backend: encoder::Backend::Named(probe::NAME.into()),
-			bandwidth: bandwidth.clone(),
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Named(probe::NAME.into()),
+					..Default::default()
+				},
+				bandwidth: bandwidth.clone(),
+				..Default::default()
+			},
 			renditions: vec![Rendition::new("sd", 0.25).unwrap()],
+			on_demand: false,
 			..Capture::default()
 		};
 		let framerate = fps(30, 1);
@@ -1808,7 +1865,14 @@ mod publish {
 		let (camera, stream) = camera();
 		let mut source = Streams::new([stream]);
 		let options = Capture {
-			backend: encoder::Backend::Named(probe::NO_CUT.into()),
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Named(probe::NO_CUT.into()),
+					..Default::default()
+				},
+				..Default::default()
+			},
+			on_demand: false,
 			..Capture::default()
 		};
 		let mut capturing = catalog.clone();
@@ -1864,7 +1928,14 @@ mod publish {
 		let mut source = Streams::new([stream]);
 		let opens = source.opens.clone();
 		let options = Capture {
-			backend: encoder::Backend::Named(probe::PIPELINED.into()),
+			encode: CaptureOptions {
+				config: CaptureConfig {
+					backend: encoder::Backend::Named(probe::PIPELINED.into()),
+					..Default::default()
+				},
+				..Default::default()
+			},
+			on_demand: false,
 			..Capture::default()
 		};
 		let mut capturing = catalog.clone();

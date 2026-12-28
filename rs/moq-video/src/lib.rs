@@ -29,9 +29,10 @@
 //!   - `encode::publish_capture` captures a webcam and publishes it (turnkey),
 //!     returning a `Publication` handle and the `Driver` that runs it.
 //!     The track and catalog are advertised up front (the camera opens at
-//!     startup so they can be exact), and the camera stays open and encodes
-//!     whether or not anyone is watching, unless `encode::Capture::on_demand`
-//!     limits it to while a subscriber is. Requires a capture feature.
+//!     startup so they can be exact), and by default the camera opens only
+//!     while a subscriber is watching. Set `encode::Capture::on_demand` to
+//!     `false` to keep it open and encode while nobody is watching. Requires a
+//!     capture feature.
 //!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
 //!     decoder, or your own pixels via [`Surface::rgba`] or [`I420::from_rgb`]
 //!     and its siblings) and publishes them,

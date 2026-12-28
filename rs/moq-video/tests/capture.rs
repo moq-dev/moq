@@ -18,7 +18,7 @@ fn unsupported<T>(request: impl Future<Output = Result<T, Error>>) {
 
 #[test]
 fn capture_features_keep_the_same_api() {
-	let mut config = encode::Capture::default().capture;
+	let mut config = encode::Capture::new(capture::Config::default()).capture;
 	assert_eq!(config.source, capture::Source::Camera(None));
 	if !cfg!(feature = "capture-camera") {
 		unsupported(capture::cameras());

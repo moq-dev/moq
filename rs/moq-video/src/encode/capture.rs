@@ -3,10 +3,9 @@
 //! The track and its catalog rendition are advertised once the camera opens and the encoder probes
 //! succeed (before any frame is encoded), holding the initial catalog so concurrent audio joins the
 //! first publish with `sync.interval`. Capture opens its camera at startup to learn
-//! the mode it negotiates, then keeps it open and encodes whether or not anyone is watching, so a
-//! late subscriber can reach the recent past within its `max_delay`. With
-//! `Capture::on_demand` it instead closes the camera between viewers, encoding only while
-//! [`Demand::wanted`](moq_net::track::Demand::wanted): a subscriber is watching.
+//! the mode it negotiates, then keeps it open and encodes whether or not anyone is watching when
+//! `on_demand` is disabled. By default, `Capture::on_demand` closes the camera between viewers,
+//! encoding only while [`Demand::wanted`](moq_net::track::Demand::wanted): a subscriber is watching.
 //!
 //! Capture advertises [`track::Info::refresh`](moq_net::track::Info::refresh) when its encoder
 //! is sure to honor a cut, and forces a keyframe whenever a joining subscriber asks for a group
@@ -48,56 +47,34 @@ const REFRESH: u32 = 2;
 /// The encoded geometry (width / height / framerate) comes from the capture
 /// source, not the caller. For the bring-your-own-frames
 /// [`Encoder`](super::Encoder) path, where you specify geometry, use
-/// [`Config`](super::Config) instead.
+/// [`Config`](super::Config) instead. The geometry-free [`CaptureOptions::config`]
+/// contains the shared codec settings, so capture and raw-frame publishing use
+/// the same field paths for bitrate, codec, and backend.
 ///
 /// Frames are stamped on the catalog's [`clock`](moq_mux::catalog::Producer::clock), the one
 /// its consumers are told about, so a concurrent audio capture on the same catalog stays aligned.
 ///
-/// `#[non_exhaustive]`: construct via [`Capture::default`] and set fields, so
+/// `#[non_exhaustive]`: construct via [`Capture::new`] or [`Capture::default`] and set fields, so
 /// new settings can be added without breaking callers.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Capture {
 	/// The source to capture. [`publish_capture`] refuses
 	/// [`Cursor::Separate`](capture::Cursor::Separate), which it has no track for.
 	pub capture: capture::Config,
-	/// Target bitrate; `None` derives one from the resolution.
-	///
-	/// This is a ceiling, not a fixed rate: with [`bandwidth`](Self::bandwidth)
-	/// set, the encoder backs off below it while the uplink is congested and
-	/// climbs back afterwards, but never exceeds it.
-	pub bitrate: Option<moq_net::bandwidth::Rate>,
-	/// Output codec. Defaults to [`Codec::H264`].
-	pub codec: Codec,
-	/// Encoder implementation preference.
-	pub backend: encoder::Backend,
-	/// The connection's bandwidth, as an allocator over
-	/// [`Session::send_bandwidth`](moq_net::Session::send_bandwidth) (or
-	/// `moq_tokio::Connection::send_bandwidth`, which survives reconnects).
-	///
-	/// Set it and the encoder reserves this track's ceiling, then tracks its share of
-	/// the estimate per the default [`moq_mux::rate::Policy`], so a closing
-	/// uplink gets a softer picture instead of a stalled one. Pass the same allocator
-	/// to every sender on the connection, including the audio side: that's what keeps
-	/// their bitrates summing to the uplink instead of each matching it.
-	///
-	/// Defaults to [`Allocator::unlimited`](moq_net::bandwidth::Allocator::unlimited),
-	/// which holds [`bitrate`](Self::bitrate) regardless of congestion. That's what you
-	/// want when the estimate isn't meaningful (a local file, a test harness) or
-	/// unavailable (a publisher that only accepts inbound sessions).
-	pub bandwidth: moq_net::bandwidth::Allocator,
+	/// Encoder settings shared with [`super::Options`]. The source supplies the
+	/// picture geometry after it opens.
+	pub encode: CaptureOptions,
 	/// Open the source and encode only while a subscriber wants the track, closing it between
 	/// viewers.
 	///
-	/// Off by default: capture runs for the whole publish, so a late subscriber or fetch finds
-	/// the recent past in the track's cache. On demand saves the capture and encode while nobody
-	/// watches, and leaves nothing to fetch from before the first viewer arrived.
+	/// On by default: capture and encode stop while nobody watches, leaving nothing to fetch from
+	/// before the first viewer arrived. Set it to `false` to capture for the whole publish, so a
+	/// late subscriber or fetch finds the recent past in the track's cache.
 	pub on_demand: bool,
-	/// The hardware the encoder opens; see [`Config::device`](encoder::Config::device).
-	pub device: crate::Device,
 	/// Smaller renditions published beside the captured one, each scaled from the captured frame.
 	///
-	/// They form a simulcast ladder on [`bandwidth`](Self::bandwidth): the smallest is funded
+	/// They form a simulcast ladder on [`bandwidth`](CaptureOptions::bandwidth): the smallest is funded
 	/// first, and a larger one, the captured rendition included, stops encoding while the grant
 	/// can't fund it. Each encodes only while someone watches it, whatever
 	/// [`on_demand`](Self::on_demand) says, and with `on_demand` the source stays open while any
@@ -107,14 +84,65 @@ pub struct Capture {
 	pub thumbnail: bool,
 }
 
+/// Video encoder settings for [`Capture`].
+///
+/// This is deliberately geometry-free. A capture source chooses its width,
+/// height, and framerate when it opens, while these settings stay stable across
+/// source probes and match [`super::Options`] where the fields overlap.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct CaptureOptions {
+	/// Codec settings shared with [`super::Config`].
+	pub config: CaptureConfig,
+	/// The connection's bandwidth allocator. Pass the same allocator to audio
+	/// and video so their bitrates sum to the uplink instead of each matching it.
+	pub bandwidth: moq_net::bandwidth::Allocator,
+	/// The hardware the encoder opens; see [`super::Config::device`].
+	pub device: crate::Device,
+}
+
+impl Default for CaptureOptions {
+	fn default() -> Self {
+		Self {
+			config: CaptureConfig::default(),
+			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
+			device: crate::Device::default(),
+		}
+	}
+}
+
+/// Geometry-free codec settings for a captured video source.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct CaptureConfig {
+	/// Target bitrate; `None` derives one from the source resolution. This is a
+	/// ceiling, not a fixed rate.
+	pub bitrate: Option<moq_net::bandwidth::Rate>,
+	/// Output codec. Defaults to [`Codec::H264`].
+	pub codec: Codec,
+	/// Encoder implementation preference.
+	pub backend: encoder::Backend,
+}
+
 impl Capture {
+	/// Capture `capture` with the default encoder and publication settings.
+	pub fn new(capture: capture::Config) -> Self {
+		Self {
+			capture,
+			encode: CaptureOptions::default(),
+			on_demand: true,
+			renditions: Vec::new(),
+			thumbnail: false,
+		}
+	}
+
 	/// The encoder for a `width` x `height` source at `framerate`, with these options.
 	fn encoder(&self, width: u32, height: u32, framerate: FrameRate) -> encoder::Config {
 		let mut config = encoder::Config::new(width, height, framerate);
-		config.bitrate = self.bitrate;
-		config.codec = self.codec;
-		config.backend = self.backend.clone();
-		config.device = self.device.clone();
+		config.bitrate = self.encode.config.bitrate;
+		config.codec = self.encode.config.codec;
+		config.backend = self.encode.config.backend.clone();
+		config.device = self.encode.device.clone();
 		config
 	}
 
@@ -133,7 +161,7 @@ impl Capture {
 		let mut captured = self.encoder(source.width, source.height, framerate);
 		captured.color = color;
 		// A window or display is any even size, and an AV1 encoder can need a coarser one.
-		if self.codec == Codec::Av1 {
+		if self.encode.config.codec == Codec::Av1 {
 			captured.resize = Some(crate::resize::Config::default());
 		}
 		for rendition in &self.renditions {
@@ -160,6 +188,12 @@ impl Capture {
 			}
 		}
 		Ok(configs)
+	}
+}
+
+impl Default for Capture {
+	fn default() -> Self {
+		Self::new(capture::Config::default())
 	}
 }
 
@@ -232,8 +266,8 @@ fn publish_status(state: &kio::Producer<Published>, status: Status) {
 /// handle that observes the publication plus the [`Driver`] that captures it. The
 /// driver opens the source to probe the mode it negotiates, so the catalog
 /// rendition is exact before a frame is published, then captures and encodes
-/// whether or not anyone is watching. Set [`Capture::on_demand`] to capture only
-/// while a subscriber is watching instead.
+/// captures only while a subscriber is watching by default. Set
+/// [`Capture::on_demand`] to `false` to keep the source open and capture while nobody watches.
 ///
 /// The driver holds the catalog's first publish (a [`Reserved`](moq_mux::catalog::Reserved)) from
 /// here until the probe registers its renditions, so they and any track the caller reserves
@@ -513,7 +547,7 @@ impl<E: CatalogExt> Driver<E> {
 				&self.catalog,
 				config,
 				rendition,
-				options.bandwidth.clone(),
+				options.encode.bandwidth.clone(),
 				lower,
 			)?);
 		}
@@ -562,7 +596,12 @@ fn capture_tracks<E: CatalogExt>(
 ) -> Result<Vec<moq_net::track::Producer>, Error> {
 	// Advertised only when every backend the encoder may open honors a cut, since the info
 	// is fixed before the capture learns which one it got.
-	let ratio = super::backend::always_cuts(options.codec, &options.backend, &options.device).then_some(REFRESH);
+	let ratio = super::backend::always_cuts(
+		options.encode.config.codec,
+		&options.encode.config.backend,
+		&options.encode.device,
+	)
+	.then_some(REFRESH);
 	let refresh = moq_net::track::Refresh::default().with_ratio(ratio);
 	let mut tracks: Vec<moq_net::track::Producer> = Vec::with_capacity(options.renditions.len() + 1);
 	// Each rung takes the priority one below the rendition under it, as `Options::lower` does,
@@ -573,7 +612,7 @@ fn capture_tracks<E: CatalogExt>(
 		let info = catalog.track_info(priority).with_refresh(refresh);
 		let created = match name {
 			Some(name) => broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate),
-			None => Ok(broadcast.unique_track(suffix(options.codec), info)),
+			None => Ok(broadcast.unique_track(suffix(options.encode.config.codec), info)),
 		};
 		// Nobody can have subscribed yet, so a failure drops the tracks made so far unfinished.
 		tracks.push(created?);
