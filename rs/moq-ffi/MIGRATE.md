@@ -3,6 +3,17 @@
 How to update your code for each breaking change, newest first.
 These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in its own casing.
 
+## 0.22 -> 0.23
+
+### Video consumers estimate playout delay by default
+
+`MoqVideo` gains the breaking optional `jitter` record field so catalog metadata reaches the
+decoder. `MoqVideoDecoderOutput` also gains the breaking `estimate: bool` record field, which
+defaults to `true`, and `MoqVideoConsumer::delay()` reports the current playout delay after each
+read. These fields change the generated UniFFI record layouts, so regenerate the bindings and
+rebuild the native library together. Swift and Kotlin aliases inherit the new estimate default. To
+preserve their previous fixed-delay behavior, pass `estimate: false` with the desired `delay.min`.
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

@@ -12,6 +12,8 @@
 //! timestamp.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::bandwidth::{MoqAllocator, MoqReservation};
 use crate::consumer::MoqBroadcastConsumer;
@@ -1008,7 +1010,7 @@ impl MoqVideoProducer {
 }
 
 /// How a subscriber wants video decoded and delivered.
-#[derive(Clone, Default, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct MoqVideoDecoderOutput {
 	/// Ask the decoder to emit frames at this size instead of the stream's
 	/// native one. Best effort: only NVDEC has a built-in scaler and honors it for
@@ -1023,6 +1025,10 @@ pub struct MoqVideoDecoderOutput {
 	/// `None` leaves `min` unset and sets `max` to zero.
 	#[uniffi(default = None)]
 	pub delay: Option<crate::consumer::MoqDelay>,
+	/// Measure the playout delay from arrival timing, never below `delay.min`.
+	/// `false` holds exactly `delay.min`.
+	#[uniffi(default = true)]
+	pub estimate: bool,
 	/// Keep each frame in the surface its decoder produced, for
 	/// [`MoqVideoDecodedFrame::surface`]. `false`, the default, downloads every
 	/// frame to CPU memory as it is decoded, so
@@ -1043,6 +1049,19 @@ pub struct MoqVideoDecoderOutput {
 	/// Raspberry Pi 4. Choose software for lower-latency H.264 playback with OpenH264.
 	#[uniffi(default = None)]
 	pub backend: Option<MoqVideoBackend>,
+}
+
+impl Default for MoqVideoDecoderOutput {
+	fn default() -> Self {
+		Self {
+			resize: None,
+			delay: None,
+			estimate: true,
+			surface: false,
+			start: None,
+			backend: None,
+		}
+	}
 }
 
 /// A video rendition to subscribe to, and how to decode it, for [`MoqVideoConsumer::subscribe`].
@@ -1218,18 +1237,29 @@ impl MoqVideoRead {
 
 struct VideoConsumerInner {
 	consumer: moq_video::decode::Consumer,
+	delay: Arc<AtomicU64>,
 }
 
 impl VideoConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqVideoRead>, MoqError> {
-		Ok(self.consumer.read().await?.map(MoqVideoRead::new))
+		let read = self.consumer.read().await;
+		self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
+		Ok(read?.map(MoqVideoRead::new))
 	}
+}
+
+/// The nanoseconds [`MoqVideoConsumer::delay`] reads back, saturated for FFI durations.
+fn nanos(duration: Duration) -> u64 {
+	crate::ffi::duration(duration).as_nanos() as u64
 }
 
 /// Consumer for a video track decoded inside the bindings.
 #[derive(uniffi::Object)]
 pub struct MoqVideoConsumer {
 	task: crate::ffi::Task<VideoConsumerInner>,
+	/// Mirrors the decoder's delay after each read, so it stays readable while
+	/// [`Self::next`] holds the decoder.
+	delay: Arc<AtomicU64>,
 }
 
 #[uniffi::export]
@@ -1237,6 +1267,18 @@ impl MoqVideoConsumer {
 	/// The next decoded frame, gap, or encoder end, or `None` once the track ends.
 	pub async fn next(&self) -> Result<Option<MoqVideoRead>, MoqError> {
 		self.task.run(|mut state| async move { state.next().await }).await
+	}
+
+	/// The playout delay to hold ahead of the playhead: the fixed
+	/// [`MoqVideoDecoderOutput::delay`]'s min, or with
+	/// [`MoqVideoDecoderOutput::estimate`] the estimate from every frame read
+	/// so far.
+	///
+	/// The estimate measures when [`Self::next`] returns each frame, so call it
+	/// again as soon as the previous frame is handled rather than pacing reads
+	/// to the display.
+	pub fn delay(&self) -> Duration {
+		Duration::from_nanos(self.delay.load(Ordering::Relaxed))
 	}
 
 	/// Make current and future reads return `Cancelled`.
@@ -1285,6 +1327,7 @@ fn video_config(catalog_video: crate::media::MoqVideo) -> Result<hang::catalog::
 	config.bitrate = catalog_video.bitrate;
 	config.preference = catalog_video.preference;
 	config.framerate = catalog_video.framerate;
+	config.jitter = catalog_video.jitter;
 	config.container = catalog_video.container.try_into()?;
 	Ok(config)
 }
@@ -1344,8 +1387,7 @@ impl MoqVideoConsumer {
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
-		// This binding exposes only an explicit playout delay.
-		options.estimate = false;
+		options.estimate = output.estimate;
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 
@@ -1366,8 +1408,14 @@ impl MoqVideoConsumer {
 			})
 			.await?;
 
+		let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
 		Ok(Arc::new(MoqVideoConsumer {
-			task: crate::ffi::Task::new(VideoConsumerInner { consumer }).supervised(broadcast.driver.clone()),
+			task: crate::ffi::Task::new(VideoConsumerInner {
+				consumer,
+				delay: delay.clone(),
+			})
+			.supervised(broadcast.driver.clone()),
+			delay,
 		}))
 	}
 }
@@ -1423,8 +1471,22 @@ mod decode_tests {
 			bitrate: None,
 			enabled: true,
 			framerate: Some(30.0),
+			jitter: None,
 			container: MoqContainer::Legacy,
 		}
+	}
+
+	#[test]
+	fn catalog_video_keeps_the_advertised_jitter() {
+		let mut video = catalog_video("avc1.64001f");
+		video.jitter = Some(Duration::from_millis(60));
+		let config = video_config(video).unwrap();
+		assert_eq!(config.jitter, Some(Duration::from_millis(60)));
+	}
+
+	#[test]
+	fn video_delay_nanos_saturates_for_ffi() {
+		assert_eq!(nanos(Duration::MAX), i64::MAX as u64);
 	}
 
 	#[tokio::test]

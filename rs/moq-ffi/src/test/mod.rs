@@ -305,6 +305,7 @@ fn rendition(id: &str, container: MoqContainer) -> MoqRendition {
 			bitrate: None,
 			enabled: true,
 			framerate: None,
+			jitter: None,
 			container,
 		},
 	}

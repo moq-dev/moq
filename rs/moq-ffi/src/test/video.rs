@@ -647,6 +647,29 @@ async fn video_decode_frame_ownership() {
 	)
 	.await
 	.unwrap();
+	assert!(MoqVideoDecoderOutput::default().estimate, "video estimates by default");
+	assert!(
+		portable.delay() > Duration::ZERO,
+		"the default estimate has a frame floor"
+	);
+	let fixed = crate::video::MoqVideoConsumer::subscribe(
+		&broadcast_consumer,
+		crate::video::MoqVideoTrackConfig {
+			id: track.clone(),
+			rendition: rendition.clone(),
+			output: MoqVideoDecoderOutput {
+				delay: Some(MoqDelay {
+					min: Some(Duration::from_millis(80)),
+					max: None,
+				}),
+				estimate: false,
+				..Default::default()
+			},
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(fixed.delay(), Duration::from_millis(80));
 	let surface_output = MoqVideoDecoderOutput {
 		surface: true,
 		..Default::default()
@@ -691,6 +714,12 @@ async fn video_decode_frame_ownership() {
 		}
 	};
 	let frame = next(&portable).await;
+	let fixed_frame = next(&fixed).await;
+	assert_eq!(fixed.delay(), Duration::from_millis(80));
+	assert!(
+		portable.delay() > Duration::ZERO,
+		"the default estimate remains positive after a read"
+	);
 	let retained = match &retaining {
 		Some(decoder) => Some(next(decoder).await),
 		None => None,
@@ -698,10 +727,11 @@ async fn video_decode_frame_ownership() {
 
 	// Release everything upstream of the frames before reading them.
 	portable.cancel();
+	fixed.cancel();
 	if let Some(decoder) = &retaining {
 		decoder.cancel();
 	}
-	drop((portable, retaining));
+	drop((portable, fixed, retaining, fixed_frame));
 	video.finish().await.unwrap();
 	broadcast.close().unwrap();
 
@@ -1081,6 +1111,7 @@ async fn video_subscribe_configuration_boundary() {
 			display_aspect: None,
 			bitrate: None,
 			framerate: None,
+			jitter: None,
 		};
 		let result = MoqVideoConsumer::subscribe(
 			&consumer,

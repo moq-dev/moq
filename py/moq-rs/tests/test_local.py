@@ -2020,7 +2020,15 @@ async def test_decode_video_frame():
     delay = moq.Delay(max=None)
     backend = cast(moq.video.Backend, moq.video.Backend.SOFTWARE())
     output = moq.video.DecoderOutput(delay=delay, backend=backend)
+    assert output.estimate is True
     decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
+    assert decoder.delay > timedelta(0)
+
+    fixed_output = moq.video.DecoderOutput(
+        delay=moq.Delay(min=timedelta(milliseconds=80), max=None), estimate=False, backend=backend
+    )
+    fixed = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, fixed_output)
+    assert fixed.delay == timedelta(milliseconds=80)
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
@@ -2028,6 +2036,7 @@ async def test_decode_video_frame():
 
     frame = await asyncio.wait_for(anext(decoder), timeout=5.0)
     decoder.cancel()
+    fixed.cancel()
     assert isinstance(frame, moq.video.DecodedFrame)
     assert frame.timestamp().scale == 1_000_000
     assert frame.surface() is None

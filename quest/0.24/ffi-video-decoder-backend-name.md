@@ -42,4 +42,4 @@ Public API: additive (`MoqVideoConsumer::backend_name(&self) -> String` in `moq-
 
 ## Related
 
-- [Expose MoqVideoDecoderOutput.estimate and C implementation tokens](/quest/0.23/ffi-video-estimate-and-c-implementation-tokens.md) - sibling `MoqVideoConsumer` diagnostic addition deferred to `0.23`
+- [Expose MoqVideoDecoderOutput.estimate and C implementation tokens](https://github.com/moq-dev/moq/pull/14784) - sibling `MoqVideoConsumer` diagnostic addition landed in `0.23`

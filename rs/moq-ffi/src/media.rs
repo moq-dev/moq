@@ -181,6 +181,10 @@ pub struct MoqVideo {
 	pub preference: i32,
 	/// The frame rate in frames per second, when specified.
 	pub framerate: Option<f64>,
+	/// The publisher's worst-case delay between a frame being ready and its flush, which
+	/// floors an estimated playout delay. Absent means frames flush at once.
+	#[uniffi(default = None)]
+	pub jitter: Option<std::time::Duration>,
 	/// The framing used to carry this rendition.
 	pub container: MoqContainer,
 }
@@ -726,6 +730,7 @@ pub(crate) fn convert_catalog(
 					enabled: config.enabled,
 					preference: config.preference,
 					framerate: config.framerate,
+					jitter: config.jitter.map(crate::ffi::duration),
 					container: MoqContainer::from_catalog(&config.container)?,
 				},
 			))

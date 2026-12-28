@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 from moq_ffi import MoqVideoBackend as Backend
 from moq_ffi import MoqVideoCodec as Codec
@@ -114,6 +115,8 @@ class DecoderOutput:
     A live player passes ``DecodeStart.LATEST``, which skips the
     cached backlog but reaches back by the playout delay, as far as the max delay and the
     track's max age keep groups, so a player switching renditions drops what it already showed.
+    ``estimate`` measures the playout delay from arrival timing, never below ``delay.min``.
+    Set it to ``False`` to hold exactly ``delay.min``.
     ``backend=None`` prefers a platform hardware decoder, falling back to software, and
     may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``Backend.SOFTWARE()`` to choose
     OpenH264 for H.264.
@@ -121,6 +124,7 @@ class DecoderOutput:
 
     resize: Dimensions | None = None
     delay: Delay = Delay()
+    estimate: bool = True
     surface: bool = False
     start: DecodeStart | None = None
     backend: Backend | None = field(default=None, kw_only=True)
@@ -129,6 +133,7 @@ class DecoderOutput:
         return MoqVideoDecoderOutput(
             resize=self.resize,
             delay=self.delay._ffi(),
+            estimate=self.estimate,
             surface=self.surface,
             start=self.start,
             backend=self.backend,
@@ -294,6 +299,15 @@ class Consumer(_Stream[Read]):
     def cancel(self) -> None:
         """Cancel the subscription and stop delivering video frames."""
         self._inner.cancel()
+
+    @property
+    def delay(self) -> timedelta:
+        """The playout delay to hold ahead of the playhead: the fixed one, or the estimate so far.
+
+        The estimate measures when each frame is read, so read the next frame as
+        soon as the previous one is handled rather than pacing reads to the display.
+        """
+        return self._inner.delay()
 
 
 class Encoder:

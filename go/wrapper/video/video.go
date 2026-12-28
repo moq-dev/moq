@@ -118,7 +118,9 @@ func (o DecoderOutput) ffi() (ffi.MoqVideoDecoderOutput, error) {
 		backend = &o.Backend
 	}
 	delay, err := bridge.Delay(o.Delay)
-	return ffi.MoqVideoDecoderOutput{Resize: o.Resize, Delay: &delay, Surface: o.Surface, Start: start, Backend: backend}, err
+	return ffi.MoqVideoDecoderOutput{
+		Resize: o.Resize, Delay: &delay, Estimate: false, Surface: o.Surface, Start: start, Backend: backend,
+	}, err
 }
 
 // Producer encodes raw pictures and publishes them as a track in a broadcast's catalog.
