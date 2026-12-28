@@ -98,7 +98,7 @@ impl<const N: usize> LevelModel<N> {
 	}
 
 	fn judge(&mut self, task: usize) {
-		let key = WaitKey::AtLeast(Self::wants(task));
+		let key = WaitKey::AtLeast(0, Self::wants(task));
 		self.tasks[task].1 = false;
 		self.tasks[task].0 = match key.met(self.facts.generation, &self.facts) {
 			true => Phase::Done,
@@ -132,8 +132,8 @@ impl<const N: usize> Machine for LevelModel<N> {
 			Publish(level) if self.writes > 0 && !self.facts.closed => {
 				next.writes -= 1;
 				next.drains += 1;
-				next.facts.level = if self.monotone {
-					level.max(self.facts.level)
+				next.facts.levels[0] = if self.monotone {
+					level.max(self.facts.levels[0])
 				} else {
 					level
 				};
@@ -144,7 +144,11 @@ impl<const N: usize> Machine for LevelModel<N> {
 			}
 			Drain if self.drains > 0 => {
 				next.drains -= 1;
-				let reached = if self.facts.closed { u64::MAX } else { self.facts.level };
+				let reached = if self.facts.closed {
+					u64::MAX
+				} else {
+					self.facts.levels[0]
+				};
 				let mut met = BTreeSet::new();
 				next.levels.drain(reached, |bucket| met.extend(bucket));
 				for task in met {
@@ -160,11 +164,12 @@ impl<const N: usize> Machine for LevelModel<N> {
 				let (Phase::Pending(token), _, held) = self.tasks[task] else {
 					return Err(Disabled);
 				};
-				let WaitKey::AtLeast(level) = token.key else {
+				let WaitKey::AtLeast(_, level) = token.key else {
 					unreachable!()
 				};
 				next.tasks[task].0 = Phase::Parked(token);
-				let stands = held.is_some_and(|held| held.stands(SERIAL, level, self.facts.level, self.facts.closed));
+				let stands =
+					held.is_some_and(|held| held.stands(SERIAL, level, self.facts.levels[0], self.facts.closed));
 				if !stands {
 					next.levels.join(level).insert(task);
 					next.tasks[task].2 = Some(Held {
@@ -432,7 +437,7 @@ impl History for RealLevel {
 		use LevelEvent::*;
 		const READERS: usize = 2;
 		const WRITES: usize = 2;
-		let channel = Channel::with_level(std::cell::Cell::new(0u64), std::cell::Cell::get);
+		let channel = Channel::with_levels(std::cell::Cell::new(0u64), |value| [value.get(), 0]);
 		let readers: [_; READERS] = std::array::from_fn(|_| {
 			let (signal, waker) = Signal::new();
 			(signal, Waiter::new(waker))
@@ -465,7 +470,7 @@ impl History for RealLevel {
 				Judge(reader) | Spurious(reader) => {
 					woken[reader] = false;
 					parked[reader] = false;
-					match channel.poll_level(1 + reader as u64) {
+					match channel.poll_level(0, 1 + reader as u64) {
 						Poll::Ready(_) => done[reader] = true,
 						Poll::Pending(token) => tokens[reader] = Some(token),
 					}
@@ -482,8 +487,9 @@ impl History for RealLevel {
 		}
 		let facts = channel.facts();
 		let stranded = drains == 0
-			&& (0..READERS)
-				.any(|reader| parked[reader] && !woken[reader] && WaitKey::AtLeast(1 + reader as u64).met(0, &facts));
+			&& (0..READERS).any(|reader| {
+				parked[reader] && !woken[reader] && WaitKey::AtLeast(0, 1 + reader as u64).met(0, &facts)
+			});
 		let mut enabled = Vec::new();
 		let writes = trace.iter().filter(|event| matches!(event, Publish(_))).count();
 		if !facts.closed {
@@ -698,8 +704,8 @@ fn a_token_waiter_still_needs_hold() {
 			move || reentered.store(outer.try_lock().is_err(), std::sync::atomic::Ordering::SeqCst)
 		})));
 
-		let producer = producer(0u64, |value| *value);
-		let level = Level::new(producer.consume());
+		let producer = producer(0u64, |value| [*value, 0]);
+		let level = Level::new(producer.consume(), 0);
 		let mut park = Park::default();
 		assert!(park.poll(&Context::from_waker(&waker), || level.token(1)).is_pending());
 
@@ -725,8 +731,8 @@ fn a_registration_never_carries_over_to_another_channel() {
 	let cx = Context::from_waker(&waker);
 	for _ in 0..8 {
 		// Each likely lands where the last was freed, with an equal level and generation.
-		let producer = producer(0u64, |value| *value);
-		let level = Level::new(producer.consume());
+		let producer = producer(0u64, |value| [*value, 0]);
+		let level = Level::new(producer.consume(), 0);
 		assert!(park.poll(&cx, || level.token(1)).is_pending());
 		*producer.write().ok().unwrap() = 1;
 		assert!(signal.take(), "the wake went to the last channel's list");

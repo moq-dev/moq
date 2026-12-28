@@ -71,9 +71,9 @@ impl Wait {
 		match arm {
 			Arm::Opaque => Self::Opaque(consumer, Park::default()),
 			Arm::Watch => Self::Watch(Watch::new(consumer), Park::default()),
-			Arm::Keyed => Self::Keyed(Level::new(consumer), Park::default()),
-			Arm::Borrowed => Self::Borrowed(Level::new(consumer), token::Park::default()),
-			Arm::Erased => Self::Erased(Level::new(consumer), token::Park::default()),
+			Arm::Keyed => Self::Keyed(Level::new(consumer, 0), Park::default()),
+			Arm::Borrowed => Self::Borrowed(Level::new(consumer, 0), token::Park::default()),
+			Arm::Erased => Self::Erased(Level::new(consumer, 0), token::Park::default()),
 		}
 	}
 
@@ -122,7 +122,7 @@ impl Readers {
 		let producer = match arm {
 			// Without a level, so it pays nothing for one.
 			Arm::Opaque | Arm::Watch => Producer::new(0),
-			_ => token::producer(0, |value| *value),
+			_ => token::producer(0, |value| [*value, 0]),
 		};
 		let readers = (0..count)
 			.map(|index| {

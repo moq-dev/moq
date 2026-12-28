@@ -116,9 +116,9 @@ impl<T> Channel<T> {
 		}
 	}
 
-	/// A channel whose waiters can wait for a level of the value.
+	/// A channel whose waiters can wait for levels of the value.
 	#[cfg_attr(debug_assertions, track_caller)]
-	pub fn with_level(value: T, level: fn(&T) -> u64) -> Self {
+	pub fn with_levels(value: T, level: fn(&T) -> [u64; token::TOPICS]) -> Self {
 		let keyed = Keyed::new(&value, level);
 		Self {
 			keyed: Some(Box::new(keyed)),
@@ -209,22 +209,22 @@ impl<T> Channel<T> {
 
 	/// Compare the level with `level`, taking no lock and judging no predicate.
 	#[inline]
-	pub fn poll_level(&self, level: u64) -> token::Poll<Result<u64, Closed>, WaitToken<Wake<'_, T>>> {
+	pub fn poll_level(&self, topic: usize, level: u64) -> token::Poll<Result<u64, Closed>, WaitToken<Wake<'_, T>>> {
 		let keyed = self.keyed.as_ref().expect("the channel projects a level");
-		let reached = keyed.reached();
+		let reached = keyed.reached(topic);
 		if reached >= level {
 			return token::Poll::Ready(Ok(reached));
 		}
 		let seen = self.version();
 		if seen & CLOSED != 0 {
 			// The last write may have reached it since.
-			let reached = keyed.reached();
+			let reached = keyed.reached(topic);
 			return token::Poll::Ready(if reached >= level { Ok(reached) } else { Err(Closed) });
 		}
 		token::Poll::Pending(WaitToken {
 			target: Wake(self),
 			seen,
-			key: WaitKey::AtLeast(level),
+			key: WaitKey::AtLeast(topic, level),
 		})
 	}
 
@@ -369,7 +369,7 @@ impl<T> Channel<T> {
 		let generation = self.version();
 		token::Facts {
 			generation,
-			level: self.keyed.as_ref().map_or(0, |keyed| keyed.reached()),
+			levels: std::array::from_fn(|topic| self.keyed.as_ref().map_or(0, |keyed| keyed.reached(topic))),
 			closed: generation & CLOSED != 0,
 			..token::Facts::default()
 		}
@@ -397,9 +397,9 @@ impl<T> Target for Wake<'_, T> {
 	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
 		match key {
 			WaitKey::Changed => self.0.park_value(waiter, seen),
-			WaitKey::AtLeast(level) => {
+			WaitKey::AtLeast(topic, level) => {
 				let keyed = self.0.keyed.as_ref().expect("the channel projects a level");
-				return keyed.park(level, waiter, held, || self.0.is_closed());
+				return keyed.park(topic, level, waiter, held, || self.0.is_closed());
 			}
 			// Nothing in the types stops a token from asking a channel for a queue's key.
 			WaitKey::NonEmpty | WaitKey::HasSpace | WaitKey::Closed => {

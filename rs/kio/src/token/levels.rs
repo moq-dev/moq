@@ -1,6 +1,8 @@
 //! Waiters bucketed by the level they need, generic over the bucket so a model checks the
 //! code the channel runs.
 
+use std::collections::VecDeque;
+
 use crate::waiter::WaiterList;
 
 /// A set of waiters.
@@ -27,15 +29,15 @@ const SPARE: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Levels<B> {
-	/// Ascending by level.
-	buckets: Vec<(u64, B)>,
+	/// Ascending by level. A deque, as levels leave from the front and mostly join at the back.
+	buckets: VecDeque<(u64, B)>,
 	spare: Vec<B>,
 }
 
 impl<B> Default for Levels<B> {
 	fn default() -> Self {
 		Self {
-			buckets: Vec::new(),
+			buckets: VecDeque::new(),
 			spare: Vec::new(),
 		}
 	}

@@ -13,7 +13,14 @@
 //!   [`Level::token_erased`] owns it, as a token stored past the poll or gathered from
 //!   targets of several types must.
 
-use std::{fmt, sync::Arc, task::Context};
+use std::{
+	fmt,
+	sync::{
+		Arc, Mutex, MutexGuard, PoisonError,
+		atomic::{AtomicU64, Ordering},
+	},
+	task::Context,
+};
 
 use crate::{
 	Closed, Consumer, Producer, Queue, Ref, Waiter,
@@ -34,6 +41,10 @@ pub enum Poll<T, W> {
 	Pending(W),
 }
 
+/// Levels one channel projects. Each is a counter of its own, so a wait on one never wakes
+/// for another.
+pub const TOPICS: usize = 2;
+
 /// A condition the target can decide from its own [`Facts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WaitKey {
@@ -43,8 +54,8 @@ pub enum WaitKey {
 	NonEmpty,
 	/// A queue has room, or closed.
 	HasSpace,
-	/// The level reached this, or the channel closed.
-	AtLeast(u64),
+	/// The level of this topic reached this, or the channel closed.
+	AtLeast(usize, u64),
 	/// The target closed.
 	Closed,
 }
@@ -58,8 +69,8 @@ pub struct Facts {
 	pub len: usize,
 	/// Whether another item fits.
 	pub space: bool,
-	/// The highest level published.
-	pub level: u64,
+	/// The highest level published, by topic.
+	pub levels: [u64; TOPICS],
 	/// Closed for good.
 	pub closed: bool,
 }
@@ -74,7 +85,7 @@ impl WaitKey {
 				Self::Changed => facts.generation != seen,
 				Self::NonEmpty => facts.len > 0,
 				Self::HasSpace => facts.space,
-				Self::AtLeast(level) => facts.level >= level,
+				Self::AtLeast(topic, level) => facts.levels[topic] >= level,
 				Self::Closed => false,
 			}
 	}
@@ -94,7 +105,7 @@ pub type Erased = Arc<dyn Target + Send + Sync>;
 
 /// Proof of a registration by level: which bucket it joined, and that bucket's tag.
 ///
-/// Keyed by the target's serial, never its address: a freed target's address comes back
+/// Keyed by the topic's serial, never its address: a freed target's address comes back
 /// for another, and skipping the registration there would lose its wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Held {
@@ -114,14 +125,14 @@ impl Held {
 }
 
 impl<T: Target + ?Sized> Target for &T {
-	#[inline]
+	#[inline(always)]
 	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
 		(**self).park(key, seen, waiter, held)
 	}
 }
 
 impl<T: Target + ?Sized> Target for Arc<T> {
-	#[inline]
+	#[inline(always)]
 	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
 		(**self).park(key, seen, waiter, held)
 	}
@@ -146,7 +157,7 @@ pub trait Wait {
 }
 
 impl<T: Target> Wait for WaitToken<T> {
-	#[inline]
+	#[inline(always)]
 	fn park(&self, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
 		self.target.park(self.key, self.seen, waiter, held)
 	}
@@ -253,26 +264,36 @@ where
 ///
 /// `level` projects the value to a number that a waiter compares with. The channel keeps
 /// the highest one, so a level once reached stays reached.
-pub fn producer<T>(value: T, level: fn(&T) -> u64) -> Producer<T> {
-	Producer::from_channel(Channel::with_level(value, level))
+pub fn producer<T>(value: T, level: fn(&T) -> [u64; TOPICS]) -> Producer<T> {
+	Producer::from_channel(Channel::with_levels(value, level))
 }
 
 /// Waits for a [`producer`]'s level, waking for no other write.
 pub struct Level<T> {
 	consumer: Consumer<T>,
+	topic: usize,
 	held: Option<Held>,
 }
 
 impl<T> Level<T> {
-	/// Watch `consumer`, whose channel came from [`producer`].
-	pub fn new(consumer: Consumer<T>) -> Self {
-		Self { consumer, held: None }
+	/// Watch one topic of `consumer`, whose channel came from [`producer`].
+	pub fn new(consumer: Consumer<T>, topic: usize) -> Self {
+		Self {
+			consumer,
+			topic,
+			held: None,
+		}
+	}
+
+	/// The consumer being watched, to read the value once its level is reached.
+	pub fn consumer(&self) -> &Consumer<T> {
+		&self.consumer
 	}
 
 	/// Keys without tokens: poll for the level to reach `level` with today's `&Waiter`.
 	#[inline]
 	pub fn poll(&mut self, waiter: &Waiter, level: u64) -> std::task::Poll<Result<u64, Closed>> {
-		match self.consumer.state.poll_level(level) {
+		match self.consumer.state.poll_level(self.topic, level) {
 			Poll::Ready(res) => crate::coop::ready(res),
 			Poll::Pending(token) => {
 				self.held = token.park(waiter, self.held);
@@ -284,7 +305,7 @@ impl<T> Level<T> {
 	/// Keys and a borrowed token.
 	#[inline]
 	pub fn token<'a>(&'a self, level: u64) -> Poll<Result<u64, Closed>, WaitToken<impl Target + use<'a, T>>> {
-		self.consumer.state.poll_level(level)
+		self.consumer.state.poll_level(self.topic, level)
 	}
 
 	/// Keys and an owned, type-erased token.
@@ -293,7 +314,7 @@ impl<T> Level<T> {
 	where
 		T: Send + 'static,
 	{
-		match self.consumer.state.poll_level(level) {
+		match self.consumer.state.poll_level(self.topic, level) {
 			Poll::Ready(res) => Poll::Ready(res),
 			Poll::Pending(token) => Poll::Pending(WaitToken {
 				target: self.consumer.state.clone() as Erased,
@@ -304,62 +325,91 @@ impl<T> Level<T> {
 	}
 }
 
-/// The waiters of a channel that projects a level.
+/// The waiters of a channel that projects levels.
 pub(crate) struct Keyed<T> {
-	/// This channel's half of a [`Held`].
+	level: fn(&T) -> [u64; TOPICS],
+	topics: [Topic; TOPICS],
+}
+
+struct Topic {
+	/// This topic's half of a [`Held`].
 	serial: u64,
-	level: fn(&T) -> u64,
 	/// The highest level published. Stored under the value lock, before the drain.
-	reached: std::sync::atomic::AtomicU64,
-	levels: std::sync::Mutex<levels::Levels<WaiterList>>,
+	reached: AtomicU64,
+	levels: Mutex<levels::Levels<WaiterList>>,
 }
 
 impl<T> Keyed<T> {
-	pub fn new(value: &T, level: fn(&T) -> u64) -> Self {
+	pub fn new(value: &T, level: fn(&T) -> [u64; TOPICS]) -> Self {
 		Self {
-			serial: crate::waiter::serial(),
-			reached: level(value).into(),
 			level,
-			levels: Default::default(),
+			topics: level(value).map(|reached| Topic {
+				serial: crate::waiter::serial(),
+				reached: reached.into(),
+				levels: Default::default(),
+			}),
 		}
 	}
 
 	#[inline]
-	pub fn reached(&self) -> u64 {
-		self.reached.load(std::sync::atomic::Ordering::Acquire)
+	pub fn reached(&self, topic: usize) -> u64 {
+		self.topics[topic].reached.load(Ordering::Acquire)
 	}
 
-	/// Record the level of `value`, from a writer holding its lock.
+	/// Record the levels of `value`, from a writer holding its lock.
 	pub fn publish(&self, value: &T) {
-		// Never lowered: a waiter skips registering again while its level is unreached,
-		// which only proves its entry is still there if no drain could have come and gone.
-		self.reached
-			.fetch_max((self.level)(value), std::sync::atomic::Ordering::Release);
-	}
-
-	fn levels(&self) -> std::sync::MutexGuard<'_, levels::Levels<WaiterList>> {
-		self.levels.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+		for (topic, level) in self.topics.iter().zip((self.level)(value)) {
+			// Never lowered: a waiter skips registering again while its level is unreached,
+			// which only proves its entry is still there if no drain could have come and gone.
+			if level > topic.reached.load(Ordering::Relaxed) {
+				topic.reached.store(level, Ordering::Release);
+			}
+		}
 	}
 
 	/// Wake the waiters whose level is reached, or everyone once `closed`.
 	pub fn wake(&self, closed: bool) {
-		let mut met = smallvec::SmallVec::<[WaiterList; 1]>::new();
-		let reached = if closed { u64::MAX } else { self.reached() };
-		self.levels().drain(reached, |list| met.push(list));
-		for list in &mut met {
-			list.wake();
+		for topic in &self.topics {
+			topic.wake(closed);
 		}
 	}
 
 	#[inline]
-	pub fn park(&self, level: u64, waiter: &Waiter, held: Option<Held>, closed: impl Fn() -> bool) -> Option<Held> {
+	pub fn park(
+		&self,
+		topic: usize,
+		level: u64,
+		waiter: &Waiter,
+		held: Option<Held>,
+		closed: impl Fn() -> bool,
+	) -> Option<Held> {
+		let topic = &self.topics[topic];
 		if let Some(held) = held
 			&& waiter.holds(held.tag)
-			&& held.stands(self.serial, level, self.reached(), closed())
+			&& held.stands(topic.serial, level, topic.reached.load(Ordering::Acquire), closed())
 		{
 			return Some(held);
 		}
-		self.join(level, waiter, closed)
+		topic.join(level, waiter, closed)
+	}
+}
+
+impl Topic {
+	fn levels(&self) -> MutexGuard<'_, levels::Levels<WaiterList>> {
+		self.levels.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	fn wake(&self, closed: bool) {
+		let mut met = smallvec::SmallVec::<[WaiterList; 1]>::new();
+		let reached = if closed {
+			u64::MAX
+		} else {
+			self.reached.load(Ordering::Acquire)
+		};
+		self.levels().drain(reached, |list| met.push(list));
+		for list in &mut met {
+			list.wake();
+		}
 	}
 
 	#[inline(never)]
@@ -370,7 +420,7 @@ impl<T> Keyed<T> {
 			list.register(waiter);
 			// The drain takes this lock after the level or the close is stored, so either it
 			// finds this entry or this sees what it drained for.
-			(list.tag(), self.reached() >= level || closed())
+			(list.tag(), self.reached.load(Ordering::Acquire) >= level || closed())
 		};
 		if met {
 			waiter.waker().wake_by_ref();

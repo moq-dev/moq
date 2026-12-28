@@ -343,7 +343,7 @@ impl<T> Target for Wake<'_, T> {
 				let list = match key {
 					WaitKey::NonEmpty => &mut state.waiters_pop,
 					WaitKey::HasSpace => &mut state.waiters_push,
-					WaitKey::Changed | WaitKey::AtLeast(_) | WaitKey::Closed => {
+					WaitKey::Changed | WaitKey::AtLeast(..) | WaitKey::Closed => {
 						unreachable!("a queue cannot decide {key:?}")
 					}
 				};
