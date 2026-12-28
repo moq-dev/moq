@@ -44,7 +44,6 @@ js/net/src/window.test.ts
 js/publish/bench/audio-page.ts
 js/publish/bench/audio.ts
 js/publish/src/audio/types.test.ts
-js/publish/src/preview-transcode.test.ts
 js/publish/src/preview.test.ts
 js/publish/src/source-state.test.ts
 js/publish/src/source/device.test.ts

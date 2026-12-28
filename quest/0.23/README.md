@@ -35,7 +35,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `js-net-dom-free-dts-and-engines`, `js-opaque-zod-schemas`,
   `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,
-  `delete-preview-transcode`, `json-window-rejoin` (all three JSON consumers +
+  `json-window-rejoin` (all three JSON consumers +
   `Delay`/schema/`Timed`), `json-window-checkpoint-event`,
   `hang-rendition-window` + `catalog-finished-tracks` + `audio-config-selection`,
   `hls-master-and-kind-extensible`, `delete-hls-dash`, `hls-part-windows`,

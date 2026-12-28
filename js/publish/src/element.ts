@@ -128,8 +128,8 @@ function parseIdle(value: string | null): IdleMode {
 
 function parsePreview(value: string | null): Preview.Mode {
 	if (value === null) return "source";
-	if (value === "encoded" || value === "source" || value === "none") return value;
-	throw invalidAttribute("preview", value, '"encoded", "source", or "none"');
+	if (value === "source" || value === "none") return value;
+	throw invalidAttribute("preview", value, '"source" or "none"');
 }
 
 // Parse the `echo-path` attribute: a path relative to the broadcast, or undefined when absent.
@@ -173,7 +173,7 @@ export default class MoqPublish extends HTMLElement {
 		video: {
 			/** Whether to publish video. See {@link Visible}. */
 			visible: new Signal<Visible>("always"),
-			/** What a <canvas> preview renders: the raw capture, or a decoded copy of the encoded video. */
+			/** Whether to preview the captured video. */
 			preview: new Signal<Preview.Mode>("source"),
 			/** Which graphics API draws a <canvas> preview. */
 			backend: new Signal<Preview.Backend>("auto"),
@@ -407,7 +407,7 @@ export default class MoqPublish extends HTMLElement {
 		scope.run((effect) => {
 			const preview = effect.get(this.#preview);
 			if (!preview) return;
-			// A <canvas> renders the decoded frames; a <video> shows the raw source via srcObject.
+			// A <canvas> draws captured frames. A <video> shows the source via srcObject.
 			if (preview instanceof HTMLCanvasElement) {
 				// Own only the empty-state rule, leaving the page's inline and stylesheet display intact.
 				const hidden = "moq-publish-preview-hidden";
@@ -447,7 +447,6 @@ export default class MoqPublish extends HTMLElement {
 						display: this.#capture.out.display,
 						flip: this.#flip,
 						rotation: this.#capture.out.rotation,
-						encoder: this.video,
 						mode: this.controls.video.preview,
 						enabled: this.#videoEnabled,
 						backend: this.controls.video.backend,
@@ -506,14 +505,6 @@ export default class MoqPublish extends HTMLElement {
 			effect.cleanup(() => {
 				preview.srcObject = null;
 			});
-		});
-
-		// `encoded` decodes the wire output to a <canvas>; a <video> can only show the raw source.
-		// Warn once per state change rather than on every source/frame update.
-		scope.run((effect) => {
-			if (!(effect.get(this.#preview) instanceof HTMLVideoElement)) return;
-			if (effect.get(this.controls.video.preview) !== "encoded") return;
-			console.warn('moq-publish: preview="encoded" requires a <canvas> element; showing the raw source.');
 		});
 	}
 
@@ -802,7 +793,7 @@ export default class MoqPublish extends HTMLElement {
 		this.#accept("idle");
 	}
 
-	/** What a <canvas> preview renders, mirrored by the `preview` attribute. */
+	/** Whether to preview the captured video, mirrored by the `preview` attribute. */
 	get preview(): Preview.Mode {
 		return this.controls.video.preview.peek();
 	}

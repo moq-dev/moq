@@ -31,7 +31,7 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 | `source` | `"camera"`, `"screen"`, or `"file"`. |
 | `muted`, `visible` | Pause audio (`muted`) or video (`visible="never"`). Muted microphones stay subscribed so viewers hear comfort noise and instant unmute. |
 | `idle` | `"hold"` (default: keep camera/mic open for instant resume) or `"release"` (close devices when muted/hidden). |
-| `preview` | `"source"` (default: raw preview), `"encoded"` (decoded loopback), or `"none"`. `"encoded"` and file sources need a nested `<canvas>` instead of a `<video>`. |
+| `preview` | `"source"` (default) shows the captured video. `"none"` hides the preview. File previews require a nested `<canvas>`. |
 | `backend` | Canvas preview renderer (`"auto"`, `"webgpu"`, `"2d"`); see [WebGPU or Canvas2D](/lib/js/watch#webgpu-or-canvas2d). |
 | `announce` | `"source"` (default: announce once media is live) or `"always"`. |
 | `versions` | Comma-separated protocol version override. |

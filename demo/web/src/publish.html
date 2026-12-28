@@ -22,11 +22,6 @@
 			<!--
 				announce="source": wait for the enabled source tracks before advertising,
 				then keep a camera announced across capture gaps until it is deselected.
-
-				The preview renders into the <canvas>. With "Encoded preview" off it shows
-				the raw capture (preview="source"); on, it decodes a copy of the *encoded*
-				video (preview="encoded") so you see exactly what viewers receive, at the
-				cost of an extra encode + decode.
 			-->
 			<moq-publish-ui>
 				<!-- `stats` reports what each rendition sends, and `echo-path` asks viewers to report
@@ -59,10 +54,6 @@
 				<h3 class="text-sm font-semibold text-neutral-300 flex items-center gap-2">
 					Video encode <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-900 text-sky-200 font-medium">WebCodecs</span>
 				</h3>
-				<label class="flex items-center gap-2 text-xs text-neutral-400">
-					<input id="encoded-preview" type="checkbox" class="accent-blue-600">
-					Accurate preview <span class="text-neutral-500">(decode a copy of the stream)</span>
-				</label>
 				<label class="block text-xs text-neutral-400">
 					Codec
 					<div class="mt-1 flex items-center gap-2">

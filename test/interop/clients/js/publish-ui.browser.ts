@@ -631,6 +631,7 @@ test("canvas previews wait for dimensions and paint fresh frames under a strict 
 			const fixture = {
 				publish,
 				preview,
+				readerOpened: Promise.withResolvers<void>(),
 				writer: undefined as WritableStreamDefaultWriter<VideoFrame> | undefined,
 				violations: [] as string[],
 			};
@@ -648,6 +649,12 @@ test("canvas previews wait for dimensions and paint fresh frames under a strict 
 			navigator.mediaDevices.getUserMedia = async (constraints) => {
 				if (!constraints?.video) return original(constraints);
 				const track = new MediaStreamTrackGenerator({ kind: "video" });
+				const clone = track.clone.bind(track);
+				track.clone = () => {
+					const input = clone();
+					fixture.readerOpened.resolve();
+					return input;
+				};
 				fixture.writer = track.writable.getWriter();
 				return new MediaStream([track]);
 			};
@@ -705,9 +712,13 @@ test("canvas previews wait for dimensions and paint fresh frames under a strict 
 				else publish.preview = "none";
 			}, control);
 			await hidden();
-			await fixture.evaluate(({ publish }, control) => {
-				if (control === "visible") publish.visible = "always";
-				else publish.preview = "source";
+			// The old reader drains a pending read before capture opens its next clone.
+			// Wait for that clone so the old reader cannot consume our only blue frame.
+			await fixture.evaluate((fixture, control) => {
+				fixture.readerOpened = Promise.withResolvers<void>();
+				if (control === "visible") fixture.publish.visible = "always";
+				else fixture.publish.preview = "source";
+				return fixture.readerOpened.promise;
 			}, control);
 			// A different picture proves recovery draws new content, not merely a retained bitmap.
 			await frame("blue");
@@ -1185,6 +1196,7 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 				["moq-watch", "catalog-format", "guess", "catalogFormat", "manual"],
 				["moq-publish", "source", "monitor", "source", undefined],
 				["moq-publish", "preview", "mse", "preview", "none"],
+				["moq-publish", "preview", "encoded", "preview", "source"],
 				["moq-publish", "backend", "gpu", "backend", "auto"],
 				["moq-publish", "announce", "never", "announce", "source"],
 			];

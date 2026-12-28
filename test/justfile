@@ -21,7 +21,6 @@ harness_browser_tests := '''
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
     ./decoder-recovery.browser.ts
-    ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
     ./open-gop.browser.ts
