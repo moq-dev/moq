@@ -19,7 +19,7 @@ use super::{Options, Peer};
 /// It counts in the relay's drain from the moment it is taken, as the relay's own
 /// dialed links do, and the drain waits for that count with no deadline: one never
 /// drained or dropped keeps [`Relay::run`](crate::Relay::run) from returning. Once
-/// the [cluster drain](crate::Config::cluster_shutdown) starts (by default,
+/// the [cluster drain](crate::Builder::with_cluster_shutdown) starts (by default,
 /// [`Relay::shutdown`](crate::Relay::shutdown)), stop redialing the link, then
 /// pass the live session to [`drain`](Self::drain), or drop the link if no session is
 /// up; a session redialed after that runs uncounted and is cut off when the relay
@@ -104,7 +104,7 @@ impl PeerLink {
 	pub fn stats(&self) -> &moq_net::stats::Session {
 		&self.stats
 	}
-	/// Run this link until the [cluster drain](crate::Config::cluster_shutdown) or a terminal reconnect result.
+	/// Run this link until the [cluster drain](crate::Builder::with_cluster_shutdown) or a terminal reconnect result.
 	///
 	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
 	/// Override it with [`moq_net::Client::with_peer_node`] when the peer identity is known.

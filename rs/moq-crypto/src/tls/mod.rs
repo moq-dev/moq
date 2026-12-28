@@ -1,9 +1,10 @@
 //! TLS trust, certificates, and keys, split by role.
 //!
-//! [`Connect`] (`--connect-tls-*`) picks who to trust: system roots, custom roots,
-//! a pinned SHA-256 fingerprint, or nothing at all. [`Listen`] (`--listen-tls-*`)
-//! supplies the certificate chain to serve, loaded from disk or self-signed on
-//! startup, and chooses whether to request client certificates.
+//! [`Connect`] picks who to [`Trust`]: system roots, custom roots, a pinned SHA-256
+//! fingerprint, or anyone at all. [`Listen`] supplies the certificate chain to serve, loaded
+//! from disk or self-signed on startup, and its [`ClientAuth`] chooses whether to request
+//! client certificates. [`cli`] holds the flat `--connect-tls-*` and `--listen-tls-*` settings
+//! that convert into them.
 //!
 //! With the `watch` feature, certificates, keys, and custom root CAs loaded from disk are
 //! hot reloaded for new handshakes, and `Watcher` watches other files the same way;
@@ -13,6 +14,7 @@
 //! Needs no QUIC stack or async runtime, so an HTTPS-only client can build the same
 //! [`Connect`] config the MoQ transports use.
 
+pub mod cli;
 #[cfg(test)]
 mod test;
 mod watch;
@@ -45,6 +47,9 @@ pub enum Error {
 	/// A shared TLS policy was combined with another configured identity.
 	#[error("a shared TLS policy cannot be combined with listen.tls settings")]
 	ConflictingServe,
+	/// A dialer's typed TLS policy was combined with configured settings.
+	#[error("a typed TLS policy cannot be combined with connect.tls settings")]
+	ConflictingConnect,
 	/// A certificate file couldn't be opened, usually a bad path or permissions.
 	#[error("failed to open certificate file")]
 	Open(#[source] std::io::Error),
@@ -79,15 +84,19 @@ pub enum Error {
 	#[error("no roots found in {}", .0.display())]
 	EmptyRoots(PathBuf),
 
-	/// A listener requires client certificates but names no root to verify them.
-	#[error("a required client certificate needs a root to verify it against")]
-	RequireRoots,
+	/// [`ClientAuth::Roots`] names no root file, so no client could ever be verified.
+	#[error("verifying client certificates needs at least one root file")]
+	NoClientRoots,
 
 	/// Nothing is configured that could ever verify a server certificate.
 	#[error(
 		"no trusted roots: set tls.root, enable tls.system_roots, or use tls.fingerprint / tls.insecure (--connect-tls-root, --connect-tls-system-roots, --connect-tls-fingerprint, or --connect-tls-insecure)"
 	)]
 	NoRoots,
+
+	/// [`Trust::Fingerprints`] is empty, so no server could ever match.
+	#[error("pinning a server needs at least one fingerprint")]
+	NoFingerprints,
 
 	/// A configured fingerprint isn't valid hex.
 	#[error("invalid TLS fingerprint (expected hex-encoded SHA-256): {0}")]
@@ -103,12 +112,6 @@ pub enum Error {
 		"tls.fingerprint cannot be combined with tls.root or tls.system_roots (--connect-tls-fingerprint with --connect-tls-root or --connect-tls-system-roots): fingerprint pinning bypasses CA verification"
 	)]
 	FingerprintWithRoots,
-
-	/// An in-memory client identity was combined with a certificate from disk.
-	#[error(
-		"tls.identity cannot be combined with tls.cert or tls.key (--connect-tls-cert or --connect-tls-key): only one client certificate can be presented"
-	)]
-	ConflictingClientAuth,
 
 	/// Trust material was configured alongside the flag that ignores all of it.
 	#[error(
@@ -189,10 +192,6 @@ pub enum Error {
 	/// payload is the migration to print.
 	#[error("{0}")]
 	Deprecated(crate::cli::Deprecated),
-
-	/// An issuer-independent client certificate policy was combined with CA verification.
-	#[error("any_client_cert cannot be combined with root or require")]
-	ConflictingClientRoots,
 }
 
 impl From<rcgen::Error> for Error {
@@ -323,8 +322,8 @@ impl fmt::Debug for Certified {
 /// a peer is the same principal whether it dialed or accepted, which is what
 /// lets a listener name the peer that just connected to it.
 ///
-/// Set it on [`Listen::identity`] to serve it and [`Connect::identity`] to
-/// present it. Generated in memory and never written to disk, so it lasts as
+/// Set it on [`Listen::identity`] to serve it, and convert it into a [`ClientIdentity`] for
+/// [`Connect::identity`] to present it. Generated in memory and never written to disk, so it lasts as
 /// long as the process and a restart is a new principal.
 #[derive(Clone)]
 pub struct Identity {
@@ -351,7 +350,7 @@ impl Identity {
 
 	/// The certificate's SHA-256 fingerprint, hex encoded.
 	///
-	/// This is what peers pin in [`Connect::fingerprint`] to reach this process.
+	/// This is what peers pin with [`Trust::fingerprints`] to reach this process.
 	/// The same value [`Certificates::fingerprints`] reports for the served certificate.
 	pub fn fingerprint(&self) -> &str {
 		&self.fingerprint
@@ -428,319 +427,122 @@ impl rustls::client::ResolvesClientCert for ReloadingClientCert {
 
 // ── Client ──────────────────────────────────────────────────────────
 
+/// How a dialer verifies the server it reaches.
+///
+/// Exactly one policy, so a pin can never sit beside a root that it would ignore.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Trust {
+	/// A certificate chain ending at one of the platform's native roots.
+	#[default]
+	System,
+
+	/// A certificate chain ending at one of these PEM root files, or at a platform root too when
+	/// `system` is set.
+	///
+	/// The files are hot reloaded for new connections, retaining the last valid roots while a
+	/// rotation is missing or malformed. No files without `system` could never verify anyone, so
+	/// that fails with [`Error::NoRoots`].
+	Roots {
+		/// PEM files of trusted roots, each holding at least one certificate.
+		roots: Vec<PathBuf>,
+		/// Also trust the platform's native roots.
+		system: bool,
+	},
+
+	/// A leaf certificate with one of these SHA-256 fingerprints, bypassing the CA chain and the
+	/// server name.
+	///
+	/// The native equivalent of the browser's WebTransport `serverCertificateHashes`. Parse the
+	/// hex a server reports with [`Trust::fingerprints`]. An empty list could never verify anyone,
+	/// so that fails with [`Error::NoFingerprints`].
+	Fingerprints(Vec<[u8; 32]>),
+
+	/// Danger: any certificate at all, so anyone on the path can impersonate the server.
+	Insecure,
+}
+
+impl Trust {
+	/// Pin the hex-encoded SHA-256 fingerprints a server reports, such as
+	/// [`Certificates::fingerprints`] or [`Identity::fingerprint`].
+	pub fn fingerprints(values: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self> {
+		let pins = values.into_iter().map(|value| parse_fingerprint(value.as_ref()));
+		Ok(Self::Fingerprints(pins.collect::<Result<_>>()?))
+	}
+}
+
+/// The certificate a dialer presents when a server asks for one (mTLS).
+#[derive(Clone, Default, Debug)]
+#[non_exhaustive]
+pub enum ClientIdentity {
+	/// Present nothing.
+	#[default]
+	None,
+
+	/// A certificate chain and private key in PEM files.
+	///
+	/// Both are hot reloaded for new connections, retaining the last valid pair while a rotation
+	/// is missing, malformed, or mismatched.
+	Files {
+		/// The certificate chain, leaf first. Any private key in the file is ignored.
+		cert: PathBuf,
+		/// The leaf's private key. Any certificate in the file is ignored.
+		key: PathBuf,
+	},
+
+	/// A certificate chain and private key held in memory, such as an [`Identity`].
+	Der {
+		/// The certificate chain, leaf first.
+		certs: Vec<CertificateDer<'static>>,
+		/// The leaf's private key.
+		key: Arc<PrivateKeyDer<'static>>,
+	},
+}
+
+impl From<Identity> for ClientIdentity {
+	fn from(identity: Identity) -> Self {
+		Self::Der {
+			certs: vec![identity.pair.cert.clone()],
+			key: identity.pair.key.clone(),
+		}
+	}
+}
+
 /// The dial side's TLS: who to trust, and the optional mTLS identity to present.
-#[serde_with::serde_as]
-#[derive(Clone, Default, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-#[serde(default, deny_unknown_fields)]
+///
+/// Flags and config files hold [`cli::Connect`], which converts into this.
+#[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 pub struct Connect {
 	/// Override the process-default rustls provider for this dialer.
-	#[usage(skip)]
-	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
 	/// Group file reloads with other TLS configurations.
 	///
-	/// This programmatic-only field disables OS file watches, even with the `watch` feature,
-	/// and reloads file-backed material only when [`ReloadTrigger::reload`] is called.
-	/// Clones share the same reload group. It is not settable from CLI or config files.
-	#[usage(skip)]
-	#[serde(skip)]
+	/// This disables OS file watches, even with the `watch` feature, and reloads file-backed
+	/// material only when [`ReloadTrigger::reload`] is called. Clones share the same reload group.
 	pub reload: Option<ReloadTrigger>,
 
-	/// Trust the TLS root at this path, encoded as PEM.
-	///
-	/// This value can be provided multiple times for multiple roots.
-	/// In config files, accepts either a single string or a TOML array.
-	///
-	/// These roots are added on top of the system roots. By default the system
-	/// roots are only loaded when no custom root is given, so passing a root
-	/// replaces them; set `--connect-tls-system-roots` to trust both (e.g. to reach a
-	/// local relay with a private CA and a remote one with a public CA).
-	/// Files are hot reloaded for new connections, retaining the last valid roots
-	/// if a rotation is temporarily missing or malformed.
-	#[serde(skip_serializing_if = "Vec::is_empty")]
-	#[usage(
-		name = "connect-tls-root",
-		delimiter = ',',
-		long = "connect-tls-root",
-		env = "MOQ_CONNECT_TLS_ROOT",
-		setting = "connect.tls.root"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
-	pub root: Vec<PathBuf>,
+	/// How to verify the server.
+	pub trust: Trust,
 
-	/// Also trust the platform's native root certificates.
-	///
-	/// Defaults to enabled only when no `--connect-tls-root` is given. Set it
-	/// explicitly to trust the system roots alongside any custom roots, or set it
-	/// to false to trust only the custom roots. Trusting neither (no custom root
-	/// and system roots disabled) is rejected, since verification could never pass.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "connect-tls-system-roots",
-		long = "connect-tls-system-roots",
-		env = "MOQ_CONNECT_TLS_SYSTEM_ROOTS",
-		setting = "connect.tls.system_roots",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	pub system_roots: Option<bool>,
-
-	/// Pin the peer to a certificate with one of these SHA-256 fingerprints, encoded as hex.
-	///
-	/// This is the native equivalent of the browser's WebTransport `serverCertificateHashes`,
-	/// and accepts the same values a server reports via its certificate fingerprints. Use it to
-	/// trust a self-signed certificate without disabling verification or fetching the hash over
-	/// an insecure `http://` request. When set, the normal CA/root chain is bypassed: only the
-	/// leaf certificate's fingerprint is checked.
-	///
-	/// This value can be provided multiple times to accept any of several fingerprints (e.g.
-	/// across a certificate rotation). In config files, accepts either a single string or a TOML array.
-	#[serde(skip_serializing_if = "Vec::is_empty")]
-	#[usage(
-		name = "connect-tls-fingerprint",
-		delimiter = ',',
-		long = "connect-tls-fingerprint",
-		env = "MOQ_CONNECT_TLS_FINGERPRINT",
-		setting = "connect.tls.fingerprint"
-	)]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
-	pub fingerprint: Vec<String>,
-
-	/// Present this in-memory [`Identity`] as the mTLS client certificate.
-	///
-	/// The programmatic alternative to the `cert`/`key` pair, for a peer that
-	/// generates its identity at startup rather than loading one from disk.
-	/// Setting both is an error. Not settable from the CLI or a config file,
-	/// since it never exists on disk.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub identity: Option<Identity>,
-
-	/// PEM file containing the client certificate chain for mTLS.
-	///
-	/// Only certificates are extracted; any private keys in the file are ignored.
-	/// Must be paired with `--connect-tls-key`. Both files
-	/// are hot reloaded for new connections, retaining the last valid pair while a
-	/// rotation is missing, malformed, or mismatched. Dialing `http://`, `ws://`,
-	/// `tcp://`, or `unix://` with a client certificate fails, since none can present it.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "connect-tls-cert",
-		long = "connect-tls-cert",
-		env = "MOQ_CONNECT_TLS_CERT",
-		setting = "connect.tls.cert"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
-	pub cert: Option<PathBuf>,
-
-	/// PEM file containing the private key for mTLS.
-	///
-	/// Only the private key is extracted; any certificates in the file are ignored.
-	/// Must be paired with `--connect-tls-cert`.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "connect-tls-key",
-		long = "connect-tls-key",
-		env = "MOQ_CONNECT_TLS_KEY",
-		setting = "connect.tls.key"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "key"))]
-	pub key: Option<PathBuf>,
-
-	/// Danger: Disable TLS certificate verification.
-	///
-	/// Fine for local development and between relays, but should be used in caution in production.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "connect-tls-insecure",
-		long = "connect-tls-insecure",
-		env = "MOQ_CONNECT_TLS_INSECURE",
-		setting = "connect.tls.insecure",
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	pub insecure: Option<bool>,
-
-	/// The released `disable_verify` key, kept so [`deprecated`](Self::deprecated) can name [`insecure`](Self::insecure).
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) disable_verify: Option<bool>,
+	/// The certificate to present when the server asks for one.
+	pub identity: ClientIdentity,
 
 	/// Override the TLS SNI and certificate verification hostname for outbound connections.
 	///
-	/// When unset, the connect URL's host is used (default behavior). Useful when dialing a
-	/// raw IP address but needing to present/verify a DNS name the server certificate covers.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "connect-tls-host-name",
-		long = "connect-tls-host-name",
-		env = "MOQ_CONNECT_TLS_HOST_NAME",
-		setting = "connect.tls.host_name"
-	)]
+	/// When unset, the connect URL's host is used. Useful when dialing a raw IP address but
+	/// needing to present or verify a DNS name the server certificate covers.
 	pub host_name: Option<String>,
 
-	/// Released `--tls-*` spellings, never read as settings. Private and hidden so
-	/// they stay off the public surface; not a TOML field (config files use the
-	/// canonical names).
-	#[usage(flatten)]
-	#[serde(skip)]
-	deprecated: ConnectDeprecated,
-
 	/// The custom roots every [`build`](Self::build) of this config (or a clone) trusted, for [`peer`](Self::peer).
-	#[usage(skip)]
-	#[serde(skip)]
 	trusted: TrustedRoots,
 }
-
-/// Holds the released spellings this section replaced: the bare `--tls-*` flags and
-/// the `--client-tls-*` pair of flag and env var.
-///
-/// Flattened into [`Connect`] so they keep parsing, which is what lets
-/// [`Connect::deprecated`] name their replacement instead of Usage reporting an
-/// unexpected argument. Each carries its original env var, since a Usage alias renames
-/// the flag but not the variable, and a deployment that configures a relay through
-/// the environment would otherwise slip past the check entirely. Not TOML fields:
-/// config files use the canonical names.
-#[derive(Clone, Default, Debug, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-struct ConnectDeprecated {
-	#[usage(long = "tls-root", hide = true)]
-	root: Vec<PathBuf>,
-
-	#[usage(
-		long = "tls-system-roots",
-		hide = true,
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	system_roots: Option<bool>,
-
-	#[usage(long = "tls-fingerprint", hide = true)]
-	fingerprint: Vec<String>,
-
-	#[usage(
-		long = "tls-disable-verify",
-		hide = true,
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	insecure: Option<bool>,
-
-	#[usage(
-		name = "client-tls-root",
-		long = "client-tls-root",
-		env = "MOQ_CLIENT_TLS_ROOT",
-		hide = true
-	)]
-	client_root: Vec<PathBuf>,
-
-	#[usage(
-		name = "client-tls-system-roots",
-		long = "client-tls-system-roots",
-		env = "MOQ_CLIENT_TLS_SYSTEM_ROOTS",
-		hide = true,
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	client_system_roots: Option<bool>,
-
-	#[usage(
-		name = "client-tls-fingerprint",
-		long = "client-tls-fingerprint",
-		env = "MOQ_CLIENT_TLS_FINGERPRINT",
-		hide = true
-	)]
-	client_fingerprint: Vec<String>,
-
-	#[usage(
-		name = "client-tls-cert",
-		long = "client-tls-cert",
-		env = "MOQ_CLIENT_TLS_CERT",
-		hide = true
-	)]
-	client_cert: Option<PathBuf>,
-
-	#[usage(
-		name = "client-tls-key",
-		long = "client-tls-key",
-		env = "MOQ_CLIENT_TLS_KEY",
-		hide = true
-	)]
-	client_key: Option<PathBuf>,
-
-	#[usage(
-		name = "client-tls-disable-verify",
-		long = "client-tls-disable-verify",
-		alias = "client-tls-insecure",
-		env = "MOQ_CLIENT_TLS_DISABLE_VERIFY",
-		hide = true,
-		default_missing = "true",
-		num_args = 0..=1,
-		require_equals = true,
-	)]
-	client_insecure: Option<bool>,
-
-	#[usage(
-		name = "client-tls-host-name",
-		long = "client-tls-host-name",
-		env = "MOQ_CLIENT_TLS_HOST_NAME",
-		hide = true
-	)]
-	client_host_name: Option<String>,
-}
-
 /// Refuse a TLS server name no handshake can use, so a dial fails before it connects rather than on every retry.
 fn server_name(name: &str) -> Result<()> {
 	match rustls::pki_types::ServerName::try_from(name) {
 		Ok(_) => Ok(()),
 		Err(_) => Err(Error::InvalidHostName(name.to_string())),
-	}
-}
-
-/// The last valid contents of a set of custom root files.
-///
-/// Quiche consumes concrete DER roots per connection, while rustls consumes a
-/// verifier. Keeping the parsed roots here gives both paths identical
-/// last-known-good behavior when a file is briefly absent or incomplete during
-/// rotation.
-#[derive(Clone)]
-pub(crate) struct CustomRoots {
-	paths: Vec<PathBuf>,
-	current: Arc<RwLock<Vec<CertificateDer<'static>>>>,
-}
-
-impl CustomRoots {
-	fn new(paths: Vec<PathBuf>) -> Result<Self> {
-		let current = read_roots(&paths)?;
-		Ok(Self {
-			paths,
-			current: Arc::new(RwLock::new(current)),
-		})
-	}
-
-	fn load(&self) -> Result<Vec<CertificateDer<'static>>> {
-		read_roots(&self.paths)
-	}
-
-	/// Only a build that reloads has a second set of roots to install.
-	fn replace(&self, roots: Vec<CertificateDer<'static>>) {
-		*self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = roots;
-	}
-
-	pub(crate) fn current(&self) -> Vec<CertificateDer<'static>> {
-		self.current
-			.read()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.clone()
 	}
 }
 
@@ -835,195 +637,12 @@ impl<T: ?Sized + Send + Sync + 'static> std::fmt::Debug for Reloading<T> {
 	}
 }
 
-/// The resolved server-certificate verification policy.
-///
-/// Computed once by [`Connect::verification`] and used by [`Connect::build`].
-#[derive(Clone)]
-pub(crate) enum Verification {
-	/// No verification at all. Insecure; only via `--connect-tls-insecure`.
-	Disabled,
-
-	/// Pin the leaf certificate by SHA-256. The CA chain is not consulted, so
-	/// this is mutually exclusive with any roots.
-	Fingerprints(Vec<[u8; 32]>),
-
-	/// Standard CA verification. When `system` is set the platform/default trust
-	/// store is trusted too; the QUIC backend uses the OS platform verifier.
-	/// `custom` are extra PEM roots trusted in addition.
-	Roots { custom: CustomRoots, system: bool },
-}
-
 impl Connect {
-	/// The released spellings in use, each paired with what replaced it.
-	///
-	/// Two generations of them: the bare `--tls-*` flags, which split by role, and
-	/// the `--client-tls-*` pair that replaced those before `connect` did.
-	///
-	/// Public because this type is flattened into parsers of its own, not only
-	/// through MoQ's `connect::Config`. Such a caller should report this and stop
-	/// while it still can; [`build`](Self::build) refuses either way, since a
-	/// released `--client-tls-root` silently falling back to the system store is a
-	/// downgrade of exactly the setting that was meant to restrict trust.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let old = &self.deprecated;
-		let mut found = crate::cli::Deprecated::default();
-		if self.disable_verify.is_some() {
-			found.toml("disable_verify", "insecure", None);
-		}
-
-		for (used, flag, env, new) in [
-			(
-				!old.root.is_empty(),
-				"--tls-root",
-				None,
-				"--connect-tls-root / MOQ_CONNECT_TLS_ROOT",
-			),
-			(
-				old.system_roots.is_some(),
-				"--tls-system-roots",
-				None,
-				"--connect-tls-system-roots / MOQ_CONNECT_TLS_SYSTEM_ROOTS",
-			),
-			(
-				!old.fingerprint.is_empty(),
-				"--tls-fingerprint",
-				None,
-				"--connect-tls-fingerprint / MOQ_CONNECT_TLS_FINGERPRINT",
-			),
-			(
-				old.insecure.is_some(),
-				"--tls-disable-verify",
-				None,
-				"--connect-tls-insecure / MOQ_CONNECT_TLS_INSECURE",
-			),
-			(
-				!old.client_root.is_empty(),
-				"--client-tls-root",
-				Some("MOQ_CLIENT_TLS_ROOT"),
-				"--connect-tls-root / MOQ_CONNECT_TLS_ROOT",
-			),
-			(
-				old.client_system_roots.is_some(),
-				"--client-tls-system-roots",
-				Some("MOQ_CLIENT_TLS_SYSTEM_ROOTS"),
-				"--connect-tls-system-roots / MOQ_CONNECT_TLS_SYSTEM_ROOTS",
-			),
-			(
-				!old.client_fingerprint.is_empty(),
-				"--client-tls-fingerprint",
-				Some("MOQ_CLIENT_TLS_FINGERPRINT"),
-				"--connect-tls-fingerprint / MOQ_CONNECT_TLS_FINGERPRINT",
-			),
-			(
-				old.client_cert.is_some(),
-				"--client-tls-cert",
-				Some("MOQ_CLIENT_TLS_CERT"),
-				"--connect-tls-cert / MOQ_CONNECT_TLS_CERT",
-			),
-			(
-				old.client_key.is_some(),
-				"--client-tls-key",
-				Some("MOQ_CLIENT_TLS_KEY"),
-				"--connect-tls-key / MOQ_CONNECT_TLS_KEY",
-			),
-			(
-				old.client_insecure.is_some(),
-				"--client-tls-disable-verify",
-				Some("MOQ_CLIENT_TLS_DISABLE_VERIFY"),
-				"--connect-tls-insecure / MOQ_CONNECT_TLS_INSECURE",
-			),
-			(
-				old.client_host_name.is_some(),
-				"--client-tls-host-name",
-				Some("MOQ_CLIENT_TLS_HOST_NAME"),
-				"--connect-tls-host-name / MOQ_CONNECT_TLS_HOST_NAME",
-			),
-		] {
-			if used {
-				found.flag(flag, env, new);
-			}
-		}
-		found
-	}
-
-	/// Resolve the verification policy from the configured flags.
-	///
-	/// Precedence and rules (shared by all backends):
-	/// - `--connect-tls-insecure` disables verification, and combining it with any
-	///   trust material is rejected rather than silently ignoring that material.
-	/// - `--connect-tls-fingerprint` pins the leaf and bypasses the CA chain; combining
-	///   it with `--connect-tls-root` or `--connect-tls-system-roots` is rejected rather than
-	///   silently ignoring one of them.
-	/// - Otherwise, verify against the system roots (default) plus any custom
-	///   roots. The system roots are dropped once a custom root is given unless
-	///   `--connect-tls-system-roots` re-enables them.
-	///
-	/// Every combination that would quietly drop one setting is an error. Silently
-	/// weakening trust is the worst outcome here: someone moving off
-	/// `insecure` by adding a fingerprint would otherwise still accept every
-	/// certificate, with the UI showing the pin as configured.
-	pub(crate) fn verification(&self) -> Result<Verification> {
-		// Every path that resolves a trust policy comes through here, which is what
-		// makes this the one place a released spelling has to be caught: the fields
-		// below are the canonical ones, so an unrefused `--client-tls-root` would
-		// read as "no custom roots" and quietly widen trust to the system store.
-		self.refuse_deprecated()?;
-
-		let fingerprints = self.fingerprints()?;
-		let roots = self.root.clone();
-		let system_roots = self.system_roots;
-
-		if self.insecure.unwrap_or_default() {
-			if !fingerprints.is_empty() || !roots.is_empty() || system_roots == Some(true) {
-				return Err(Error::DisableVerifyWithTrust);
-			}
-			return Ok(Verification::Disabled);
-		}
-
-		if !fingerprints.is_empty() {
-			if !roots.is_empty() || system_roots == Some(true) {
-				return Err(Error::FingerprintWithRoots);
-			}
-			return Ok(Verification::Fingerprints(fingerprints));
-		}
-
-		// Default to system roots only when no custom root is given, so passing a
-		// root replaces them unless the system roots are explicitly re-enabled.
-		let system = system_roots.unwrap_or(roots.is_empty());
-
-		let custom = CustomRoots::new(roots)?;
-
-		// WebPKI needs at least one trusted root to ever succeed, so fail fast
-		// instead of producing confusing handshake errors later. With system
-		// trust enabled the verifier supplies its own roots, so custom roots are
-		// optional.
-		if !system && custom.current().is_empty() {
-			return Err(Error::NoRoots);
-		}
-
-		Ok(Verification::Roots { custom, system })
-	}
-
-	/// Parse the configured fingerprints into fixed-size SHA-256 digests.
-	fn fingerprints(&self) -> Result<Vec<[u8; 32]>> {
-		self.fingerprint.iter().map(|fp| parse_fingerprint(fp)).collect()
-	}
-
-	/// Refuse a section parsed from released spellings, naming what replaced each.
-	fn refuse_deprecated(&self) -> Result<()> {
-		let deprecated = self.deprecated();
-		match deprecated.is_empty() {
-			true => Ok(()),
-			false => Err(Error::Deprecated(deprecated)),
-		}
-	}
-
 	/// Build a [`rustls::ClientConfig`] from this configuration.
 	///
-	/// Resolves the verification policy, optionally attaches a client identity
-	/// for mTLS, and installs the matching verifier. Refuses a section parsed from
-	/// released `--tls-*` / `--client-tls-*` spellings rather than building one that
-	/// silently ignored them.
+	/// Installs the verifier [`trust`](Self::trust) names and attaches the optional
+	/// [`identity`](Self::identity) for mTLS, reading any files they hold. Fails when the trust
+	/// could never verify a server.
 	///
 	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
 	/// it to its own connector as the server name, as MoQ's transports do.
@@ -1033,30 +652,31 @@ impl Connect {
 
 	fn build_with(&self, source: Source<'_>) -> Result<rustls::ClientConfig> {
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
-		let verification = self.verification()?;
 		if let Some(name) = &self.host_name {
 			server_name(name)?;
 		}
 		let reloadable = source.enabled()
-			&& (self.cert.is_some()
-				|| matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty()));
+			&& (matches!(&self.identity, ClientIdentity::Files { .. })
+				|| matches!(&self.trust, Trust::Roots { roots, .. } if !roots.is_empty()));
 
 		// Allow TLS 1.2 in addition to 1.3 for WebSocket compatibility.
 		// QUIC always negotiates TLS 1.3 regardless of this setting.
 		let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
 			.with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
 
-		let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match verification {
-			Verification::Disabled => {
+		let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match &self.trust {
+			Trust::Insecure => {
 				tracing::warn!(
 					"TLS server certificate verification is disabled; A man-in-the-middle attack is possible."
 				);
 				Arc::new(NoCertificateVerification(provider))
 			}
-			Verification::Fingerprints(fingerprints) => Arc::new(FingerprintVerifier::new(provider, fingerprints)?),
-			Verification::Roots { custom, system } => {
-				Self::root_server_verifier(custom, system, provider, self.trusted.clone(), source)?
-			}
+			// Nothing here could ever verify a server, so fail now instead of on every handshake.
+			Trust::Fingerprints(pins) if pins.is_empty() => return Err(Error::NoFingerprints),
+			Trust::Roots { roots, system: false } if roots.is_empty() => return Err(Error::NoRoots),
+			Trust::Fingerprints(pins) => Arc::new(FingerprintVerifier::new(provider, pins.clone())?),
+			Trust::System => self.root_server_verifier(&[], true, provider, source)?,
+			Trust::Roots { roots, system } => self.root_server_verifier(roots, *system, provider, source)?,
 		};
 
 		let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
@@ -1073,38 +693,35 @@ impl Connect {
 		Ok(tls)
 	}
 
-	/// Build a reloadable verifier for custom roots and system/default trust.
+	/// Build a reloadable verifier for the root files in `paths` and system/default trust.
 	///
 	/// Uses the OS-native platform verifier (Keychain/SecTrust, Windows
 	/// CryptoAPI, or the native store on Linux) everywhere it works, optionally
-	/// extended with `custom` PEM roots. Android's platform verifier needs JNI
+	/// extended with the custom PEM roots. Android's platform verifier needs JNI
 	/// setup (see [`init_android`]); until that has run we trust the bundled
 	/// Mozilla roots so verification still works out of the box.
 	fn root_server_verifier(
-		custom: CustomRoots,
+		&self,
+		paths: &[PathBuf],
 		system: bool,
 		provider: crypto::Provider,
-		trusted: TrustedRoots,
 		source: Source<'_>,
 	) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
-		let initial = Self::build_root_server_verifier(&custom.current(), system, &provider)?;
-		trusted.extend(custom.current());
-
-		if !custom.paths.is_empty() {
-			let paths = custom.paths.clone();
-			let reload = custom.clone();
-			let reload_provider = provider.clone();
-			let verifier = ReloadingServerVerifier::new(source, &paths, initial, move || {
-				let roots = reload.load()?;
-				let verifier = Self::build_root_server_verifier(&roots, system, &reload_provider)?;
-				trusted.extend(roots.clone());
-				reload.replace(roots);
+		let build = {
+			let paths = paths.to_vec();
+			let trusted = self.trusted.clone();
+			move || {
+				let roots = read_roots(&paths)?;
+				let verifier = Self::build_root_server_verifier(&roots, system, &provider)?;
+				trusted.extend(roots);
 				Ok(verifier)
-			})?;
-			return Ok(Arc::new(verifier));
+			}
+		};
+		let initial = build()?;
+		if paths.is_empty() {
+			return Ok(initial);
 		}
-
-		Ok(initial)
+		Ok(Arc::new(ReloadingServerVerifier::new(source, paths, initial, build)?))
 	}
 
 	fn build_root_server_verifier(
@@ -1157,9 +774,9 @@ impl Connect {
 
 	/// The identity of a server whose certificate chain, leaf first, a handshake with a
 	/// verifier this config [`build`](Self::build)s accepted, or `None` when that verifier
-	/// is [`insecure`](Self::insecure) and so authenticated nothing.
+	/// is [`Trust::Insecure`] and so authenticated nothing.
 	///
-	/// It carries every custom [`root`](Self::root) a build of this config has trusted, so
+	/// It carries every custom [`Trust::Roots`] root a build of this config has trusted, so
 	/// [`PeerIdentity::lineage`] ends at the one the chain verified against even when the
 	/// server did not send it. A chain the system store verified reaches only the roots
 	/// the server sent. The chain is traced here, once, so call this as the handshake
@@ -1168,7 +785,7 @@ impl Connect {
 	/// [`PeerIdentity::expiry`] is the leaf's own `notAfter`, so it can outlast an
 	/// intermediate the handshake relied on.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> Option<PeerIdentity> {
-		if self.insecure.unwrap_or_default() {
+		if self.trust == Trust::Insecure {
 			return None;
 		}
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
@@ -1182,18 +799,15 @@ impl Connect {
 		builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
 		source: Source<'_>,
 	) -> Result<rustls::ClientConfig> {
-		if let Some(identity) = &self.identity {
-			if self.cert.is_some() || self.key.is_some() {
-				return Err(Error::ConflictingClientAuth);
+		let (cert, key) = match &self.identity {
+			ClientIdentity::None => return Ok(builder.with_no_client_auth()),
+			ClientIdentity::Der { certs, .. } if certs.is_empty() => return Err(Error::Empty),
+			ClientIdentity::Der { certs, key } => {
+				let signer =
+					rustls::sign::CertifiedKey::from_der(certs.clone(), key.clone_key(), builder.crypto_provider())?;
+				return Ok(builder.with_client_cert_resolver(Arc::new(IdentityResolver(Arc::new(signer)))));
 			}
-			let resolver = Arc::new(IdentityResolver(identity.pair.sign(builder.crypto_provider())?));
-			return Ok(builder.with_client_cert_resolver(resolver));
-		}
-
-		let (cert, key) = match (&self.cert, &self.key) {
-			(Some(cert), Some(key)) => (cert.clone(), key.clone()),
-			(None, None) => return Ok(builder.with_no_client_auth()),
-			_ => return Err(Error::IncompleteClientAuth),
+			ClientIdentity::Files { cert, key } => (cert.clone(), key.clone()),
 		};
 
 		let provider = builder.crypto_provider().clone();
@@ -1208,7 +822,7 @@ impl Connect {
 /// Keep the DER so one identity can be used by roles with different signing backends.
 struct Generated {
 	cert: CertificateDer<'static>,
-	key: PrivateKeyDer<'static>,
+	key: Arc<PrivateKeyDer<'static>>,
 }
 
 impl Generated {
@@ -1243,7 +857,7 @@ fn generate(hostnames: &[String]) -> Result<Generated> {
 
 	Ok(Generated {
 		cert: cert.into(),
-		key: key.into(),
+		key: Arc::new(key.into()),
 	})
 }
 
@@ -1280,16 +894,46 @@ pub fn init_android(env: &mut jni::Env, context: jni::objects::JObject) -> Resul
 
 // ── Listen ──────────────────────────────────────────────────────────
 
-/// TLS configuration for the server.
+/// Whether a listener asks clients for a certificate, and which it accepts.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientAuth {
+	/// Ask for none.
+	#[default]
+	None,
+
+	/// A certificate chaining to one of these PEM root files (mTLS).
+	///
+	/// The files are hot reloaded for new handshakes. No files could never verify anyone, so that
+	/// fails with [`Error::NoClientRoots`].
+	Roots {
+		/// PEM files of trusted roots, each holding at least one certificate.
+		roots: Vec<PathBuf>,
+		/// Refuse a client that presents no certificate, instead of admitting it unauthenticated.
+		///
+		/// For a listener only its own peers dial; a public listener leaves it off, since some
+		/// browsers abort a connection whose server asks.
+		require: bool,
+	},
+
+	/// A certificate from any issuer, including self-signed.
+	///
+	/// TLS verifies possession of the leaf key only. Authorize the peer by its
+	/// [fingerprint](PeerIdentity::fingerprint), never by the presence of a certificate, its name
+	/// or its issuer.
+	Any {
+		/// Refuse a client that presents no certificate, instead of admitting it unauthenticated.
+		require: bool,
+	},
+}
+
+/// The listen side's TLS: the certificates to serve, and which clients to accept.
 ///
-/// Certificate and keys must currently be files on disk.
-/// Alternatively, you can generate a self-signed certificate given a list of hostnames.
+/// Certificates come from PEM files, a self-signed one generated for a list of hostnames, an
+/// in-memory [`Identity`], or an external resolver, and any mix of them can serve at once.
 ///
-/// In config files, each list field accepts either a single string or a TOML array.
-#[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-#[serde(deny_unknown_fields)]
+/// Flags and config files hold [`cli::Listen`], which converts into this.
+#[derive(Clone, Default, Debug)]
 #[non_exhaustive]
 pub struct Listen {
 	/// Override the process-default rustls provider for this listener.
@@ -1297,65 +941,29 @@ pub struct Listen {
 	/// With client authentication, a TLS 1.3 SHA-256 suite is required to
 	/// fingerprint every accepted certificate. An external resolver supplies
 	/// its own signing keys.
-	#[usage(skip)]
-	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
 	/// Group file reloads with other TLS configurations.
 	///
-	/// This programmatic-only field disables OS file watches, even with the `watch` feature,
-	/// and reloads file-backed material only when [`ReloadTrigger::reload`] is called.
-	/// Clones share the same reload group. It is not settable from CLI or config files.
-	#[usage(skip)]
-	#[serde(skip)]
+	/// This disables OS file watches, even with the `watch` feature, and reloads file-backed
+	/// material only when [`ReloadTrigger::reload`] is called. Clones share the same reload group.
 	pub reload: Option<ReloadTrigger>,
 
-	/// Load the given certificate from disk.
-	#[usage(
-		long = "listen-tls-cert",
-		name = "listen-tls-cert",
-		delimiter = ',',
-		env = "MOQ_LISTEN_TLS_CERT",
-		setting = "listen.tls.cert"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
+	/// PEM files of certificate chains, each paired by index with an entry of [`key`](Self::key).
 	pub cert: Vec<PathBuf>,
 
-	/// Load the given key from disk.
-	#[usage(
-		long = "listen-tls-key",
-		name = "listen-tls-key",
-		delimiter = ',',
-		env = "MOQ_LISTEN_TLS_KEY",
-		setting = "listen.tls.key"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "key"))]
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
+	/// PEM files of private keys, each paired by index with an entry of [`cert`](Self::cert).
 	pub key: Vec<PathBuf>,
 
-	/// Or generate a new certificate and key with the given hostnames.
+	/// Generate a self-signed certificate for these hostnames.
+	///
 	/// This won't be valid unless the client uses the fingerprint or disables verification.
-	#[usage(
-		long = "listen-tls-generate",
-		name = "listen-tls-generate",
-		delimiter = ',',
-		env = "MOQ_LISTEN_TLS_GENERATE",
-		setting = "listen.tls.generate"
-	)]
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub generate: Vec<String>,
 
 	/// Serve this in-memory [`Identity`] alongside anything loaded from disk.
 	///
-	/// The programmatic alternative to `generate`, for a peer that hands the same
-	/// identity to [`Connect::identity`] so both roles share one fingerprint. Not
-	/// settable from the CLI or a config file, since it never exists on disk.
-	#[usage(skip)]
-	#[serde(skip)]
+	/// The alternative to `generate` for a peer that also presents the same identity as a
+	/// [`ClientIdentity`], so both roles share one fingerprint.
 	pub identity: Option<Identity>,
 
 	/// Consult this resolver first on every handshake; when it returns `None`, the
@@ -1364,105 +972,12 @@ pub struct Listen {
 	/// For an embedder that obtains some or all of its certificates itself, such as
 	/// from an ACME CA. A resolver alone is enough to serve. Client authentication
 	/// still follows the listener policy. Fingerprints cover only the loaded
-	/// certificates, never the resolver's. Not settable from the CLI or a config file.
-	#[usage(skip)]
-	#[serde(skip)]
+	/// certificates, never the resolver's.
 	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 
-	/// Request an optional client certificate from any issuer, including self-signed.
-	///
-	/// TLS verifies possession of the leaf key only. Authorize the peer by its
-	/// [fingerprint](PeerIdentity::fingerprint), never by the presence of a
-	/// certificate, its name or its issuer. Incompatible with [root](Self::root)
-	/// and [require](Self::require). Only settable in memory.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub any_client_cert: bool,
-
-	/// Refuse a client that presents no certificate chaining to [`root`](Self::root),
-	/// instead of admitting it unauthenticated. Needs `root`.
-	///
-	/// Set by an embedder for a listener only its own peers dial; a public listener
-	/// leaves it off, since some browsers abort a connection whose server asks.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub require: bool,
-
-	/// PEM file(s) of root CAs for validating optional client certificates (mTLS).
-	///
-	/// When set, clients *may* present a certificate during the TLS handshake.
-	/// Valid presentations are reported as the accepted request's peer identity
-	/// and can be used by the application to grant elevated access. Clients that
-	/// do not present a certificate are unaffected.
-	///
-	/// Plain-TLS listeners also use these roots
-	/// for optional mTLS. Root files are hot reloaded for new handshakes.
-	#[usage(
-		long = "listen-tls-root",
-		name = "listen-tls-root",
-		delimiter = ',',
-		env = "MOQ_LISTEN_TLS_ROOT",
-		setting = "listen.tls.root"
-	)]
-	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("pem", "crt", "cer"))]
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	#[serde_as(as = "serde_with::OneOrMany<_>")]
-	pub root: Vec<PathBuf>,
-
-	/// The released `--server-tls-*` spellings and env vars, folded into the fields
-	/// above by [`Self::resolved`].
-	#[usage(flatten)]
-	#[serde(skip)]
-	pub(crate) deprecated: ListenDeprecated,
+	/// Which client certificates to ask for.
+	pub client_auth: ClientAuth,
 }
-
-/// The released served-identity spellings, kept parsing but hidden.
-///
-/// The flags themselves mostly survived this rename (`--tls-cert` is still
-/// `--tls-cert`); what they carry here is their original env var, which a Usage
-/// alias cannot. A relay configured through the environment would otherwise come
-/// up with no certificate at all.
-#[derive(Clone, Default, Debug, usage_rs::Args)]
-#[usage(unknown_flags = "error", args_override_self = false)]
-pub(crate) struct ListenDeprecated {
-	#[usage(
-		name = "server-tls-cert",
-		long = "tls-cert",
-		alias = "server-tls-cert",
-		env = "MOQ_SERVER_TLS_CERT",
-		hide = true
-	)]
-	cert: Vec<PathBuf>,
-
-	#[usage(
-		name = "server-tls-key",
-		long = "tls-key",
-		alias = "server-tls-key",
-		env = "MOQ_SERVER_TLS_KEY",
-		hide = true
-	)]
-	key: Vec<PathBuf>,
-
-	#[usage(
-		name = "server-tls-generate",
-		long = "tls-generate",
-		alias = "server-tls-generate",
-		delimiter = ',',
-		env = "MOQ_SERVER_TLS_GENERATE",
-		hide = true
-	)]
-	generate: Vec<String>,
-
-	#[usage(
-		name = "server-tls-root",
-		long = "server-tls-root",
-		delimiter = ',',
-		env = "MOQ_SERVER_TLS_ROOT",
-		hide = true
-	)]
-	root: Vec<PathBuf>,
-}
-
 impl Listen {
 	/// Load one served identity and client-auth policy, sharing reloads across listeners.
 	///
@@ -1472,11 +987,10 @@ impl Listen {
 	}
 
 	fn load_with(&self, source: Source<'_>) -> Result<Serve> {
-		self.refuse_deprecated()?;
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
 		let certs = Arc::new(ServeCerts::new(provider.clone()));
 		certs.load_certs(self)?;
-		let ClientAuth { verifier, roots } = self.client_auth(provider, source)?;
+		let ClientVerifier { verifier, roots } = self.client_verifier(provider, source)?;
 		let reload = Reload::spawn(certs.clone(), self.clone(), source)?;
 		// Once the watch's own read is done, so startup warns once about what it ended up serving.
 		certs.warn_expired();
@@ -1489,120 +1003,38 @@ impl Listen {
 		})))
 	}
 
-	/// Returns whether any field is set, so a listener given a shared [`Serve`] can
-	/// refuse a second policy instead of silently ignoring it.
-	pub fn configured(&self) -> bool {
-		!self.cert.is_empty()
-			|| !self.key.is_empty()
-			|| !self.generate.is_empty()
-			|| !self.root.is_empty()
-			|| self.any_client_cert
-			|| self.require
-			|| self.identity.is_some()
-			|| self.resolver.is_some()
-			|| self.reload.is_some()
-			|| self.provider.is_some()
-	}
-
-	/// The released spellings in use, each paired with what replaced it.
-	///
-	/// Public for the same reason as [`Connect::deprecated`]: this type is flattened
-	/// into custom listener parsers, not only through MoQ's `listen::Config`. The methods that build a server config refuse
-	/// anyway, since a dropped `--server-tls-root` would take the mTLS client CAs
-	/// with it and leave the listener accepting unauthenticated peers.
-	pub fn deprecated(&self) -> crate::cli::Deprecated {
-		let old = &self.deprecated;
-		let mut found = crate::cli::Deprecated::default();
-
-		for (used, flag, env, new) in [
-			(
-				!old.cert.is_empty(),
-				"--tls-cert",
-				Some("MOQ_SERVER_TLS_CERT"),
-				"--listen-tls-cert / MOQ_LISTEN_TLS_CERT",
-			),
-			(
-				!old.key.is_empty(),
-				"--tls-key",
-				Some("MOQ_SERVER_TLS_KEY"),
-				"--listen-tls-key / MOQ_LISTEN_TLS_KEY",
-			),
-			(
-				!old.generate.is_empty(),
-				"--tls-generate",
-				Some("MOQ_SERVER_TLS_GENERATE"),
-				"--listen-tls-generate / MOQ_LISTEN_TLS_GENERATE",
-			),
-			(
-				!old.root.is_empty(),
-				"--server-tls-root",
-				Some("MOQ_SERVER_TLS_ROOT"),
-				"--listen-tls-root / MOQ_LISTEN_TLS_ROOT",
-			),
-		] {
-			if used {
-				found.flag(flag, env, new);
-			}
-		}
-		found
-	}
-
-	/// Refuse a section parsed from released spellings, naming what replaced each.
-	fn refuse_deprecated(&self) -> Result<()> {
-		let deprecated = self.deprecated();
-		match deprecated.is_empty() {
-			true => Ok(()),
-			false => Err(Error::Deprecated(deprecated)),
-		}
-	}
-
-	/// Load all configured root CAs into a [`rustls::RootCertStore`].
-	pub fn load_roots(&self) -> Result<rustls::RootCertStore> {
-		self.refuse_deprecated()?;
-		root_store(&read_roots(&self.root)?)
-	}
-
-	/// The client-certificate policy for this listener, or `None` to ask for no
-	/// certificate at all, with the roots it verifies against.
+	/// The verifier [`client_auth`](Self::client_auth) asks for, or none to request no
+	/// certificate at all, with the roots it verifies against. Reloads those roots in place.
 	///
 	/// QUIC and plain TLS share this policy, including TLS on the HTTPS port.
-	fn client_auth(&self, provider: crypto::Provider, source: Source<'_>) -> Result<ClientAuth> {
-		// An accepted client certificate must always yield a fingerprint for auth.
-		if self.any_client_cert || !self.root.is_empty() {
-			sha(&provider)?;
-		}
-		match (self.root.is_empty(), self.require, self.any_client_cert) {
-			(false, _, true) | (true, true, true) => Err(Error::ConflictingClientRoots),
-			(false, _, false) => self.client_verifier(provider, source),
-			(true, true, false) => Err(Error::RequireRoots),
-			(true, false, true) => Ok(ClientAuth {
-				verifier: Some(Arc::new(NoCertificateVerification(provider))),
-				..Default::default()
-			}),
-			(true, false, false) => Ok(ClientAuth::default()),
-		}
-	}
-
-	/// Build the client-auth verifier, reloading configured roots in place.
-	fn client_verifier(&self, provider: crypto::Provider, source: Source<'_>) -> Result<ClientAuth> {
-		self.refuse_deprecated()?;
-		let roots = TrustedRoots::default();
-		let require = self.require;
-		let initial = Self::build_client_verifier(&self.root, require, &provider, &roots)?;
-
-		let verifier = {
-			let paths = self.root.clone();
-			let reload_paths = paths.clone();
-			let reload_provider = provider.clone();
-			let reload_roots = roots.clone();
-			let verifier = ReloadingClientVerifier::new(source, &paths, initial, move || {
-				Self::build_client_verifier(&reload_paths, require, &reload_provider, &reload_roots)
-			})?;
-			Arc::new(verifier)
+	fn client_verifier(&self, provider: crypto::Provider, source: Source<'_>) -> Result<ClientVerifier> {
+		let (paths, require) = match &self.client_auth {
+			ClientAuth::None => return Ok(ClientVerifier::default()),
+			ClientAuth::Any { require } => {
+				// An accepted client certificate must always yield a fingerprint for auth.
+				sha(&provider)?;
+				return Ok(ClientVerifier {
+					verifier: Some(Arc::new(AnyClientCert {
+						provider,
+						require: *require,
+					})),
+					..Default::default()
+				});
+			}
+			ClientAuth::Roots { roots, .. } if roots.is_empty() => return Err(Error::NoClientRoots),
+			ClientAuth::Roots { roots, require } => (roots.clone(), *require),
 		};
+		sha(&provider)?;
 
-		Ok(ClientAuth {
-			verifier: Some(verifier),
+		let roots = TrustedRoots::default();
+		let build = {
+			let (paths, roots) = (paths.clone(), roots.clone());
+			move || Self::build_client_verifier(&paths, require, &provider, &roots)
+		};
+		let initial = build()?;
+		let verifier = ReloadingClientVerifier::new(source, &paths, initial, build)?;
+		Ok(ClientVerifier {
+			verifier: Some(Arc::new(verifier)),
 			roots,
 		})
 	}
@@ -1666,8 +1098,8 @@ struct Serving {
 
 /// A listener's client-certificate verifier and the roots behind it.
 #[derive(Default)]
-pub(crate) struct ClientAuth {
-	pub(crate) verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+struct ClientVerifier {
+	verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 	roots: TrustedRoots,
 }
 
@@ -1789,7 +1221,7 @@ impl Serve {
 	/// call this as the handshake completes, and only with a chain it accepted.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> PeerIdentity {
 		let roots = self.0.roots.current();
-		// Without roots, `any_client_cert` accepted the leaf on its own.
+		// Without roots, `ClientAuth::Any` accepted the leaf on its own.
 		let rooted = !roots.is_empty();
 		PeerIdentity::new(self.0.certs.provider.clone(), chain, &roots, rooted)
 	}
@@ -1798,7 +1230,7 @@ impl Serve {
 /// A peer's certificate chain from a TLS handshake.
 ///
 /// Returned by MoQ's `server::Request::peer_identity` when a client presented a
-/// certificate under [`Listen::root`] or [`Listen::any_client_cert`], and by MoQ's
+/// certificate under its [`ClientAuth`], and by MoQ's
 /// `Connection::peer_identity` for the server a dial verified. Built for a
 /// listener outside this crate by [`Serve::peer`], and for a dialer by [`Connect::peer`]. Owns the chain (leaf first) so
 /// callers can inspect it, e.g. [`expiry`](Self::expiry).
@@ -1886,7 +1318,7 @@ impl PeerIdentity {
 	/// A peer sends whatever certificates it likes after its leaf, including public
 	/// intermediates it was never issued under, so only one whose key signed a link of
 	/// a path up from the leaf is listed. Every path is followed, so the order the peer
-	/// sent them in does not matter. A client of a listener with [`Listen::root`] lists
+	/// sent them in does not matter. A client of a listener with [`ClientAuth::Roots`] lists
 	/// only paths that end at one of those roots.
 	///
 	/// Traced once, when the identity was built, so it is the same on every call.
@@ -1915,7 +1347,7 @@ impl PeerIdentity {
 
 	/// When the certificate stops vouching for the peer, saturated to the wall range.
 	///
-	/// For a client of a listener with [`Listen::root`], the earliest `notAfter` among the
+	/// For a client of a listener with [`ClientAuth::Roots`], the earliest `notAfter` among the
 	/// certificates [`lineage`](Self::lineage) lists. A configured root's dates count only
 	/// where it sits below another root, as TLS trusts the root a path ends at whatever its
 	/// dates.
@@ -2397,11 +1829,18 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 	}
 }
 
-// Skip issuer checks in either direction, but always verify CertificateVerify
-// with the presented leaf key and the negotiated signature scheme.
-impl rustls::server::danger::ClientCertVerifier for NoCertificateVerification {
+/// Accepts any client certificate, issuer unchecked, that proves its leaf key.
+#[derive(Debug)]
+struct AnyClientCert {
+	provider: crypto::Provider,
+	require: bool,
+}
+
+// Skip issuer checks, but always verify CertificateVerify with the presented leaf key and the
+// negotiated signature scheme.
+impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
 	fn client_auth_mandatory(&self) -> bool {
-		false
+		self.require
 	}
 
 	fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
@@ -2423,7 +1862,7 @@ impl rustls::server::danger::ClientCertVerifier for NoCertificateVerification {
 		cert: &CertificateDer<'_>,
 		dss: &rustls::DigitallySignedStruct,
 	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-		rustls::client::danger::ServerCertVerifier::verify_tls12_signature(self, message, cert, dss)
+		rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
 	}
 
 	fn verify_tls13_signature(
@@ -2432,11 +1871,11 @@ impl rustls::server::danger::ClientCertVerifier for NoCertificateVerification {
 		cert: &CertificateDer<'_>,
 		dss: &rustls::DigitallySignedStruct,
 	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-		rustls::client::danger::ServerCertVerifier::verify_tls13_signature(self, message, cert, dss)
+		rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
 	}
 
 	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-		rustls::client::danger::ServerCertVerifier::supported_verify_schemes(self)
+		self.provider.signature_verification_algorithms.supported_schemes()
 	}
 }
 
@@ -2445,7 +1884,7 @@ impl rustls::server::danger::ClientCertVerifier for NoCertificateVerification {
 /// Accepts a server whose leaf certificate has one of these SHA-256 fingerprints,
 /// ignoring the CA chain and the server name.
 ///
-/// What [`Connect::fingerprint`] installs; public for a dialer that learns a pin
+/// What [`Trust::Fingerprints`] installs; public for a dialer that learns a pin
 /// per connection and swaps it into a clone of a built config.
 #[derive(Debug)]
 pub struct FingerprintVerifier {

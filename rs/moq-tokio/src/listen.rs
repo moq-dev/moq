@@ -88,7 +88,7 @@ pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = moq_net::server::DEFAULT
 ///
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
 /// `#[usage(flatten)]`. The dial side is [`crate::connect::Config`].
-#[derive(usage_rs::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -160,20 +160,6 @@ pub struct Config {
 	#[serde(skip)]
 	pub ietf: bool,
 
-	/// Decline MoQ Solicit, acting as a moq-transport peer without it. Behind the
-	/// `test-support` feature: a test's door, not a setting.
-	#[cfg(feature = "test-support")]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub decline_solicit: bool,
-
-	/// The implementation to advertise in SETUP, as space-separated `name/version`
-	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
-	/// nothing. Set by the embedding binary, not configured.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub implementation: Option<String>,
-
 	/// Maximum time for one accepted connection to finish its handshake: the
 	/// QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, whatever the
 	/// server runs under (admission, say), until the session is accepted. Defaults to
@@ -195,7 +181,7 @@ pub struct Config {
 	/// (`--listen-tls-*`).
 	#[usage(flatten)]
 	#[serde(default)]
-	pub tls: crate::tls::Listen,
+	pub tls: crate::tls::cli::Listen,
 
 	/// IPv4 address advertised as the QUIC preferred_address.
 	///
@@ -256,7 +242,7 @@ pub struct Config {
 ///
 /// Exposed via the private `_relay` feature for `moq-relay`'s cluster listener.
 #[cfg(any(feature = "_relay", test))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreHandshake {
 	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
 	/// IPv6 /64 prefix.
@@ -264,7 +250,7 @@ pub struct PreHandshake {
 }
 
 /// QUIC stateless reset settings (`[listen.reset]`, `--listen-reset-*`).
-#[derive(usage_rs::Args, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -319,8 +305,6 @@ pub struct Resolved {
 	pub bind: Option<Bind>,
 	/// The versions to accept, every one when none was configured.
 	pub versions: moq_net::Versions,
-	/// The implementation to advertise in SETUP, or the runtime's own when unset.
-	pub implementation: Option<String>,
 	/// The handshake deadline, from [`Config::resolved_timeout`].
 	pub timeout: Option<std::time::Duration>,
 	/// The served identity and the roots that authenticate mTLS clients.
@@ -347,7 +331,7 @@ pub(crate) use kuic_sock::shard::Socket;
 /// They carry their original env vars, which is why these are separate args rather
 /// than Usage aliases: an alias renames the flag but not the variable, and a relay
 /// deployed through the environment is the common case.
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(name = "server-bind", long = "server-bind", env = "MOQ_SERVER_BIND", hide = true)]
@@ -538,7 +522,6 @@ impl Config {
 	/// Refuse what only the QUIC listener reads, for a server that has none.
 	pub(crate) fn validate_stream_only(&self) -> crate::Result<()> {
 		let tcp_tls = self.tcp.tls == Some(true);
-		let identity = self.tls.identity.is_some();
 
 		let refused = [
 			(
@@ -552,22 +535,6 @@ impl Config {
 			(
 				!tcp_tls && !self.tls.generate.is_empty(),
 				"--listen-tls-generate needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && identity,
-				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.provider.is_some(),
-				"tls.provider needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.resolver.is_some(),
-				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
-			),
-			(
-				!tcp_tls && self.tls.reload.is_some(),
-				"tls.reload needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
 				self.preferred_v4.is_some(),
@@ -621,9 +588,6 @@ impl Config {
 			// listener reads.
 			#[cfg(feature = "_relay")]
 				ietf: _,
-			#[cfg(feature = "test-support")]
-				decline_solicit: _,
-			implementation,
 			timeout: _,
 			tls,
 			preferred_v4,
@@ -647,9 +611,8 @@ impl Config {
 		Ok(Resolved {
 			bind: bind.clone(),
 			versions: self.versions(),
-			implementation: implementation.clone(),
 			timeout: self.resolved_timeout()?,
-			tls: tls.clone(),
+			tls: tls.clone().try_into()?,
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
 			lb: lb.clone(),
@@ -968,27 +931,10 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 10] = [
-			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
+		let cases: [(&str, Set); 7] = [
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
-			("tls.reload", |c| {
-				c.tls.reload = Some(crate::tls::ReloadTrigger::default())
-			}),
-			("tls.resolver", |c| {
-				#[derive(Debug)]
-				struct NoCert;
-				impl rustls::server::ResolvesServerCert for NoCert {
-					fn resolve(
-						&self,
-						_: rustls::server::ClientHello<'_>,
-					) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
-						None
-					}
-				}
-				c.tls.resolver = Some(std::sync::Arc::new(NoCert));
-			}),
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),
@@ -1091,7 +1037,7 @@ mod duration_tests {
 }
 
 /// QUIC-LB settings for a listener, unset until a server ID is supplied.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoadBalancer {
@@ -1131,7 +1077,7 @@ pub struct LoadBalancer {
 /// packet whose connection ID names another server to the owner, which processes it as if the
 /// client had sent it there and keeps replying from the shared address. Only packets after the
 /// handshake are forwarded, so the front end must still keep a handshake on one server.
-#[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Forward {

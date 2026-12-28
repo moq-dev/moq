@@ -408,7 +408,6 @@ fn identity_uses_the_configured_provider() {
 	let provider = Arc::new(counting());
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.provider = Some(provider.clone());
-	assert!(listen.configured());
 	listen.identity = Some(identity.clone());
 	COUNTS.reset();
 	let serve = listen.load().unwrap();
@@ -418,7 +417,7 @@ fn identity_uses_the_configured_provider() {
 
 	let mut connect = moq_tokio::tls::Connect::default();
 	connect.provider = Some(provider);
-	connect.identity = Some(identity);
+	connect.identity = identity.into();
 	COUNTS.reset();
 	connect.build().unwrap();
 	assert!(COUNTS.key.load(Ordering::Relaxed) > 0);

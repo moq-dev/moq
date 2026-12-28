@@ -542,7 +542,7 @@ async fn metrics_render_exposition() {
 		..Default::default()
 	};
 	assert!(config.check(&Default::default()).unwrap().is_none());
-	let (producer, publisher) = config.build(moq_tokio::origin::spawn()).unwrap();
+	let (producer, publisher) = config.build(Default::default(), moq_tokio::origin::spawn()).unwrap();
 	assert!(publisher.is_none());
 	let body = media_exposition(producer.registry().clone()).await;
 	assert!(!body.contains("region/sjc"));

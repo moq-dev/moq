@@ -469,11 +469,7 @@ fn embedded_cli_merges_only_relay_settings() {
 		std::ffi::OsStr::new("9"),
 	])
 	.expect("parse embedding CLI");
-	let (_, observer) = moq_relay::shutdown::Observer::new(TIMEOUT);
-	parsed.relay.cluster_shutdown = Some(observer);
 	parsed.relay.merge(&cli).unwrap();
-	assert_eq!(parsed.relay.cluster_shutdown.as_ref().unwrap().drain_timeout, TIMEOUT);
-	assert!(!toml::to_string(&parsed.relay).unwrap().contains("cluster_shutdown"));
 	assert_eq!(parsed.worker_name.as_deref(), Some("recorder"));
 	assert_eq!(parsed.relay.cluster.max_hops, Some(9));
 	assert_eq!(parsed.relay.source("cluster.max_hops"), Some("--cluster-max-hops"));
@@ -602,8 +598,8 @@ async fn cluster_listener_outlives_external_drain() {
 	config.cluster.listen.key = vec![server_key];
 	config.cluster.listen.root = vec![root];
 	config.drain_timeout = Some(Duration::ZERO.into());
-	config.cluster_shutdown = Some(peers.clone());
-	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
+	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());
+	let mut relay = relay.load().await.unwrap().with_signals(false);
 	let mut admissions = relay.admissions().unwrap();
 	tokio::spawn(async move {
 		while let Some(admission) = admissions.next().await {
@@ -704,8 +700,8 @@ async fn dialed_peer_outlives_external_drain() {
 	public_auth(&mut config);
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some(window.into());
-	config.cluster_shutdown = Some(peers.clone());
-	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());
+	let relay = relay.load().await.unwrap().with_signals(false);
 	let tcp = relay.tcp_addr().unwrap();
 	let trigger = relay.shutdown_trigger().clone();
 	let mut external = relay.shutdown().clone();

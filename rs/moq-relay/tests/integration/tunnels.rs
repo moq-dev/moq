@@ -53,7 +53,8 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 	config.web.ws = true;
 	config.kixel.enabled = true;
 	set(&mut config);
-	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let relay = Relay::builder(config).with_implementation("edge/1");
+	let mut relay = relay.load().await.expect("load relay").with_signals(false);
 	let quic = relay.quic_addr().expect("QUIC is configured").port();
 	let tcp = relay.tcp_addr().expect("TCP is configured").port();
 	let web = relay.web_addrs().http.expect("HTTP is configured").port();
@@ -274,11 +275,7 @@ async fn reached(near: &End, accepts: &Acceptor) {
 }
 
 async fn every_transport(set: impl FnOnce(&mut Config)) {
-	let relay = spawn(|config| {
-		config.listen.implementation = Some("edge/1".to_owned());
-		set(config);
-	})
-	.await;
+	let relay = spawn(set).await;
 	let mut ends = Vec::new();
 	for (transport, url) in &relay.urls {
 		let end = End::new(url, &format!("/{transport}")).await;
@@ -387,9 +384,7 @@ async fn links_outrank_moq(set: impl FnOnce(&mut Config)) {
 		.find(|(at, _)| *at == Transport::WebTransport)
 		.unwrap()
 		.1;
-	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
-	let mut tls = tls.build().unwrap();
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"h3".to_vec()];
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).unwrap();

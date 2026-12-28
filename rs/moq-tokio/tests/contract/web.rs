@@ -284,7 +284,7 @@ fn count_yields<T>(mut poll: impl FnMut(&Waiter) -> Poll<T>) -> (usize, T) {
 /// `no_application_protocol`, never reaching the application, and the server serves the next.
 pub async fn a_dial_without_a_shared_protocol_is_refused<S: Server>(dial: Dial<S>) {
 	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
+	tls.trust = moq_tokio::tls::Trust::Insecure;
 	let mut tls = tls.build().unwrap();
 	tls.alpn_protocols = vec![b"unknown".to_vec()];
 	let config = client::Config::new(Arc::new(tls));

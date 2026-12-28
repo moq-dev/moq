@@ -157,14 +157,13 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// A setting added to `listen` must be honored or refused here too. The
-		// implementation is mapped onto the moq handshake by `listen.server()`, and the
-		// load balancer's nonce and forwarding need an id, refused below.
+		// A setting added to `listen` must be honored or refused here too. The TLS policy
+		// is loaded by `load_tls`, and the load balancer's nonce and forwarding need an
+		// id, refused below.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
 			timeout,
-			tls: listen_tls,
 			preferred_v4,
 			preferred_v6,
 			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
@@ -172,7 +171,7 @@ impl Workers {
 			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
-		let moq = server.listen.server()?;
+		let moq = server.server()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
 			(preferred_v4.is_some(), "listen.preferred_v4"),
@@ -189,17 +188,7 @@ impl Workers {
 				 QUIC-LB server id (listen.lb.id)"
 			);
 		}
-		let serve = match server.tls {
-			Some(tls) => {
-				// A second configured source must not be silently ignored.
-				anyhow::ensure!(
-					!listen_tls.configured(),
-					"a shared TLS policy cannot be combined with listen.tls settings"
-				);
-				tls
-			}
-			None => listen_tls.load()?,
-		};
+		let serve = server.load_tls()?;
 
 		// One resolution for the whole group, so a DNS answer that rotates
 		// between queries cannot hand members different addresses.

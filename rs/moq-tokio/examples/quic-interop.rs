@@ -225,7 +225,7 @@ async fn fetch_all(fetch: Fetch) -> anyhow::Result<()> {
 	// The runner tests QUIC, not the PKI: `amplificationlimit` serves a chain deeper than
 	// webpki verifies. The handshake signature is still checked.
 	let mut connect = moq_tokio::tls::Connect::default();
-	connect.insecure = Some(true);
+	connect.trust = moq_tokio::tls::Trust::Insecure;
 	let mut tls = connect.build()?;
 	tls.alpn_protocols = vec![ALPN.to_vec()];
 	tls.key_log = Arc::new(rustls::KeyLogFile::new());

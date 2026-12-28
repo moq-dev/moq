@@ -371,9 +371,7 @@ async fn synced_listing(url: url::Url) -> BTreeSet<String> {
 /// bytes no URL type touched. The relay may close it once admission decides;
 /// the caller watches the auth server for what it was admitted as.
 async fn raw_setup(addr: SocketAddr, target: &str) -> (driver::endpoint::Endpoint, driver::connection::Connection) {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.insecure = Some(true);
-	let mut tls = connect.tls.build().expect("tls config");
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];
 	let endpoint =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap())

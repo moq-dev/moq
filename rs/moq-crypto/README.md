@@ -32,10 +32,17 @@ A listener that verifies client certificates needs a TLS 1.3 SHA-256 suite for p
 
 ## TLS
 
-`tls::Connect` builds a rustls `ClientConfig` (custom or platform roots, fingerprint pinning, and an
-mTLS identity that reloads when its files change), so an HTTPS-only client such as `reqwest` can
-present the same identity as a MoQ dial without compiling QUIC. `tls::Listen` and `tls::Serve`
-build the matching server side. `moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`), and
+`tls::Connect` builds a rustls `ClientConfig`, so an HTTPS-only client such as `reqwest` can
+present the same identity as a MoQ dial without compiling QUIC. Its `trust` is one `Trust` (platform
+or custom roots, pinned fingerprints, or `Insecure`) and its `identity` one `ClientIdentity` (key
+files that reload when they change, or in-memory DER). `tls::Listen` and `tls::Serve` build the
+matching server side, whose `client_auth` is one `ClientAuth`: no client certificates, ones chaining
+to its `Roots`, or `Any`.
+
+`tls::cli::Connect` and `tls::cli::Listen` are the same policies as flat command line flags and TOML
+keys. `TryFrom` turns each into its typed form, refusing flags that contradict each other.
+
+`moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`), and
 `moq_tokio::cli::Deprecated` re-exports `cli::Deprecated`.
 
 For explicit rotation, create a `tls::ReloadTrigger::default()`, assign

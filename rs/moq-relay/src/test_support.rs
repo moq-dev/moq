@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 use std::net::SocketAddr;
 
-use crate::{Config, Relay};
+use crate::{Builder, Config, Relay};
 
 /// A bound relay with generated TLS and ephemeral QUIC and HTTP ports.
 pub struct TestRelay {
@@ -47,11 +47,11 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 }
 
 impl TestRelay {
-	/// Load a relay from `config`, which must keep the QUIC and HTTP listeners and the
-	/// generated certificate that [`test_config`] sets. Stats it enables are read through
-	/// [`Relay::stats`].
-	pub async fn start(config: Config) -> anyhow::Result<Self> {
-		let relay = Relay::load(config).await?.with_signals(false);
+	/// Load a relay from a [`Config`], or a [`Builder`] with hooks on it. Either must keep
+	/// the QUIC and HTTP listeners and the generated certificate that [`test_config`] sets.
+	/// Stats it enables are read through [`Relay::stats`].
+	pub async fn start(relay: impl Into<Builder>) -> anyhow::Result<Self> {
+		let relay = relay.into().load().await?.with_signals(false);
 		let quic = relay.quic_addr().context("relay has no QUIC listener")?;
 		let http = relay.web_addrs().http.context("relay has no HTTP listener")?;
 		let fingerprint = relay

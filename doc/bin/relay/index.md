@@ -55,6 +55,7 @@ relay.with_web(web).run().await?;
 ```
 
 - `Relay::load` binds all sockets; clone any handles (`origin`, `shutdown_trigger`, `admissions`, `webrtc`, `srt`, `rtmp`) before calling `run()`.
+- `Relay::builder(config)` adds what no flag or TOML key can say before its own `load()`: crypto providers, in-memory certificates and resolvers, mandatory client certificates, a custom congestion controller, a stats observer, or a separate cluster drain.
 - Build custom routes on `relay.web().routes()` so built-in endpoints stay intact.
 - To run WebSocket sessions yourself, build a `moq_relay::web::Web` and serve its `session_routes(handler)`, which has only the certificate fingerprint and WebSocket routes.
 - Serve WHIP and WHEP on the relay's own QUIC port by passing `relay.webrtc()` to `moq_webrtc::Server::feed`.

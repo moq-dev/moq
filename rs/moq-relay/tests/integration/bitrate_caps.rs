@@ -312,9 +312,7 @@ async fn qmux_websocket() {
 /// Before admission the relay credits only the SETUP window, so a client cannot bank
 /// the full one; once admitted, the window opens.
 async fn window_opens_once_admitted(dial: &Dial, admissions: &mut Admissions, host: std::net::IpAddr) {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.tls.insecure = Some(true);
-	let mut tls = connect.tls.build().expect("tls config");
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"moq-lite-06".to_vec()];
 	let endpoint = dial.endpoint(host);
 	let conn = endpoint

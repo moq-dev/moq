@@ -207,7 +207,7 @@ async fn connect_dials_only_a_trusted_rtmps_server() {
 	let other = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
 	let pinned = |identity: &moq_tokio::tls::Identity| {
 		let mut tls = moq_tokio::tls::Connect::default();
-		tls.fingerprint = vec![identity.fingerprint().to_string()];
+		tls.trust = moq_tokio::tls::Trust::fingerprints([identity.fingerprint()]).unwrap();
 		std::sync::Arc::new(tls.build().unwrap())
 	};
 	for (tls, trusted) in [

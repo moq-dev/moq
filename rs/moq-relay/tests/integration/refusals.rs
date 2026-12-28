@@ -706,9 +706,7 @@ async fn uri_setup_paths(io_uring: bool) {
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
-	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
-	let mut tls = tls.build().unwrap();
+	let mut tls = crate::insecure_tls();
 	tls.alpn_protocols = vec![b"h3".to_vec()];
 	let endpoint =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();

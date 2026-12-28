@@ -177,7 +177,7 @@ impl Relay {
 		connect.tls.fingerprint = listener.certificates().fingerprints();
 		let started = cluster
 			.clone()
-			.with_connect(connect, Default::default())
+			.with_connect(connect.into())
 			.with_dialer(dialer)
 			.start()
 			.await

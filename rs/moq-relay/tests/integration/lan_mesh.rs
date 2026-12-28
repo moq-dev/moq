@@ -48,7 +48,7 @@ async fn moq_import_cluster_lan_beside_a_relay() {
 	config.node = Some(format!("https://127.0.0.1:{port}/"));
 
 	let cluster = crate::spawn_cluster(cluster::Options::new(config))
-		.with_connect(connect, Default::default())
+		.with_connect(connect.into())
 		.with_advertise(cluster::LanAdvertise::new(port).with_fingerprint(fingerprint));
 
 	match kio::clock::timeout(Duration::from_secs(10), cluster.start()).await {

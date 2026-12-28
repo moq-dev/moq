@@ -1,6 +1,6 @@
 //! Graceful shutdown coordination: the first shutdown signal fires a broadcast
 //! that drains sessions with a GOAWAY. An embedder can supply a separate
-//! [final drain](crate::Config::cluster_shutdown) for cluster links.
+//! [final drain](crate::Builder::with_cluster_shutdown) for cluster links.
 //!
 //! Each drain has one deadline, fixed when it starts. A session accepted after
 //! that (a cached DNS resolve, a pool alias) is sent a GOAWAY at once, carrying
@@ -41,7 +41,7 @@ pub struct Trigger {
 impl Trigger {
 	/// Start the drain: every [`Observer`] handle's [`started`](Observer::started)
 	/// resolves and sessions begin sending GOAWAY. By default later arrivals
-	/// get a GOAWAY too. With a [separate peer drain](crate::Config::cluster_shutdown)
+	/// get a GOAWAY too. With a [separate peer drain](crate::Builder::with_cluster_shutdown)
 	/// the external trigger refuses new transports immediately.
 	/// Calling it again keeps the first deadline.
 	pub fn start(&self) {
@@ -352,7 +352,7 @@ impl Observer {
 	}
 
 	/// Whether this drain has started, or on a relay with a
-	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
+	/// [separate peer drain](crate::Builder::with_cluster_shutdown), the external one.
 	pub(crate) fn is_draining(&self) -> bool {
 		self.deadline().is_some() || self.clients().deadline().is_some()
 	}

@@ -55,7 +55,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Handing this relay's sockets to the relay that replaces it. Linux only.
-#[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {

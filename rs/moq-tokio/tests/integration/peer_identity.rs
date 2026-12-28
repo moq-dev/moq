@@ -171,18 +171,24 @@ async fn any_client_cert_reports_the_dialers_fingerprint() {
 	listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tcp.tls = Some(true);
-	listen.tls.generate = vec!["localhost".into()];
-	listen.tls.any_client_cert = true;
-	let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	let mut tls = moq_tokio::tls::Listen::default();
+	tls.generate = vec!["localhost".into()];
+	tls.client_auth = moq_tokio::tls::ClientAuth::Any { require: false };
+	let mut config = moq_tokio::server::Config::default();
+	config.listen = listen;
+	config.tls = Some(tls.load().unwrap());
+	let mut server = config.init().unwrap().listen().await.unwrap();
 	let quic = server.local_addr().unwrap().port();
 	let tcp = server.tcp_local_addr().unwrap().port();
 
 	for identity in [Some(moq_tokio::tls::Identity::generate(["client"]).unwrap()), None] {
 		let expected = identity.as_ref().map(|id| id.fingerprint().to_owned());
-		let mut connect = moq_tokio::connect::Config::default();
-		connect.tls.insecure = Some(true);
-		connect.tls.identity = identity;
-		let client = connect.init(Default::default()).unwrap();
+		let mut tls = moq_tokio::tls::Connect::default();
+		tls.trust = moq_tokio::tls::Trust::Insecure;
+		tls.identity = identity.map(Into::into).unwrap_or_default();
+		let mut config = moq_tokio::client::Config::default();
+		config.tls = Some(tls);
+		let client = config.init().unwrap();
 		for url in [
 			format!("moqt://127.0.0.1:{quic}/"),
 			format!("https://127.0.0.1:{quic}/"),

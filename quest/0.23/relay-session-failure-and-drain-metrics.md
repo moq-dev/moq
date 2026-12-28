@@ -20,7 +20,7 @@ Implementation:
   - Emit the typed `Failure` kinds directly on `OutcomeTrack::write` (`outcomes.json`), `Outcome::Summary`, `moq-stats` aggregates, and `moq_relay_sessions_failed_total{kind,tier}` (no temporary shim).
   - Update `js/stats/src/frame.ts`: add optional `protocol_violation`, `unauthorized`, `too_many_requests` counters to `FailuresSchema`, and widen `OutcomeSchema` `"failed"` `reason` directly to include `"protocol_violation"`, `"unauthorized"`, and `"too_many_requests"` wrapped in `z.catch(..., "application")` so future reasons remain forward-compatible. Refresh `js/stats/api/index.api.md`.
 - **Two-phase external drain-forced counter (`rs/moq-relay/src/internal.rs`, `rs/moq-relay/src/shutdown.rs`)**:
-  - Export `moq_relay_drain_forced_total{tier}` on `/metrics` for forced closes from the external phase of a two-phase drain (`Config::cluster_shutdown` / `Relay::builder`, where the process remains running during the subsequent cluster drain and scrapes observe the count). Document on the metric that single-phase final drains exit at the deadline and are observed via `moq_relay_draining_sessions` and the exit log.
+  - Export `moq_relay_drain_forced_total{tier}` on `/metrics` for forced closes from the external phase of a two-phase drain (`Builder::with_cluster_shutdown`, where the process remains running during the subsequent cluster drain and scrapes observe the count). Document on the metric that single-phase final drains exit at the deadline and are observed via `moq_relay_draining_sessions` and the exit log.
 
 Verification:
 

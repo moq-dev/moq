@@ -308,10 +308,8 @@ impl World {
 
 	/// A dialer for `client`'s relay from `addr`, and that relay's URL.
 	pub fn dialer(&self, client: Client, addr: SocketAddr) -> (moq_tokio::Client, url::Url) {
-		let mut config = moq_tokio::client::Config::default();
-		config.connect = self.dial();
+		let mut config = self.dial();
 		config.connect.bind = Some(addr);
-		config.quic = quic();
 		config.sim = Some(moq_tokio::client::Sim::Host(self.network.host(addr.ip())));
 		let url = format!("moqt://{}/", relay_addr(self.case.relay(client)));
 		(config.init().expect("init client"), url.parse().unwrap())
@@ -353,13 +351,15 @@ impl World {
 	/// The dial settings every client and peer uses. Retries never give up, but a dial does: a
 	/// handshake's probes back off without bound, so one begun into a fault outlasts it by as
 	/// long again.
-	fn dial(&self) -> moq_tokio::connect::Config {
-		let mut connect = moq_tokio::connect::Config::default();
+	fn dial(&self) -> moq_tokio::client::Config {
+		let mut client = moq_tokio::client::Config::default();
+		client.quic = quic();
+		let connect = &mut client.connect;
 		connect.timeout = Some(IDLE.into());
 		connect.tls.fingerprint = self.tls.certificates().fingerprints();
 		connect.backoff.initial = Some(Duration::from_millis(50).into());
 		connect.backoff.max = Some(Duration::from_millis(200).into());
-		connect
+		client
 	}
 
 	async fn start_relay(&self, index: usize) {
@@ -489,7 +489,7 @@ impl Relay {
 		let dialer = listener.dialer().expect("a QUIC listener");
 		let started = cluster
 			.clone()
-			.with_connect(world.dial(), quic())
+			.with_connect(world.dial())
 			.with_dialer(dialer)
 			.start()
 			.await

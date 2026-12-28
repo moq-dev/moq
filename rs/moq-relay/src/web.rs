@@ -26,7 +26,7 @@ use crate::{auth, cluster};
 pub mod rtmp;
 
 /// Configuration for the HTTP/HTTPS web server.
-#[derive(usage_rs::Args, Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -70,7 +70,7 @@ impl Config {
 }
 
 /// Plain HTTP listener configuration.
-#[derive(usage_rs::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -87,16 +87,11 @@ pub struct Http {
 
 /// HTTPS listener configuration with TLS certificates and keys.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Https {
-	/// Override the process-default rustls provider for this HTTPS and WSS listener.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub provider: Option<moq_tokio::crypto::Provider>,
-
 	/// Socket address to bind the HTTPS listener to.
 	#[usage(
 		long = "web-https-listen",
@@ -155,42 +150,17 @@ pub struct Https {
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
-
-	/// Consult this resolver first on every handshake; when it returns `None`, the
-	/// certificates from `cert` and `key` answer by SNI as usual.
-	///
-	/// The HTTPS counterpart of [`moq_tokio::tls::Listen::resolver`], with the same
-	/// semantics: a resolver alone is enough to serve, client authentication still
-	/// follows `root`, and fingerprints cover only the certificate files. Not
-	/// settable from the CLI or a config file.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
-
-	/// Answer ACME's TLS-ALPN-01 challenge (RFC 8737) on this listener.
-	///
-	/// A ClientHello offering `acme-tls/1` completes its handshake on the
-	/// certificate the [`resolver`](Self::resolver) picks, under a TLS config that
-	/// offers only that ALPN and never resumes a session, and the connection closes
-	/// once the handshake is done, without reaching the HTTP server. Needs a
-	/// resolver to serve the validation certificate. Not settable from the CLI or a
-	/// config file.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub acme_tls_alpn01: bool,
-
-	/// The `listen.tls.generate` certificate, set while resolving when this listener has none of its own.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub(crate) generated: Option<moq_tokio::tls::Identity>,
 }
 
-// These settings only forward the provider and resolver to the TLS builder.
-// A panic in either cannot leave the settings half-updated.
-impl std::panic::UnwindSafe for Https {}
-impl std::panic::RefUnwindSafe for Https {}
-impl std::panic::UnwindSafe for Config {}
-impl std::panic::RefUnwindSafe for Config {}
+/// What the HTTPS listener serves beside its [`Https`] settings.
+#[derive(Default)]
+pub(crate) struct Hooks {
+	pub provider: Option<moq_tokio::crypto::Provider>,
+	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	pub acme_tls_alpn01: bool,
+	/// The `listen.tls.generate` certificate, set while resolving when this listener has none of its own.
+	pub generated: Option<moq_tokio::tls::Identity>,
+}
 
 /// Shared state passed to all web handler routes. An internal detail: callers
 /// build a [`Web`] from its parts via [`Builder`] rather than constructing this.
@@ -233,6 +203,8 @@ pub struct Addrs {
 pub struct Builder {
 	state: WebState,
 	config: Config,
+	hooks: Hooks,
+	implementation: Option<String>,
 	/// The versions [`WebState::server`] accepts, which pick the WebSocket subprotocol.
 	versions: moq_net::Versions,
 	tls_stream: Option<moq_tokio::tcp::TlsAcceptor>,
@@ -267,13 +239,15 @@ impl Builder {
 				),
 			},
 			config,
+			hooks: Hooks::default(),
+			implementation: None,
 			versions: listen.versions(),
 			tls_stream: None,
 		}
 	}
 
 	/// Accept WebSocket sessions as `listen` describes, the way the relay's other listeners do:
-	/// its versions, the extensions and implementation SETUP offers, and its timeout.
+	/// its versions, the extensions SETUP offers, and its timeout.
 	///
 	/// The timeout closes a connection that sits that long with no complete request in
 	/// flight, including one stalled in its TLS handshake or headers or idle in keep-alive,
@@ -286,6 +260,50 @@ impl Builder {
 		self.state.server = listen.server()?;
 		self.versions = listen.versions();
 		Ok(self)
+	}
+
+	/// Name this server to each WebSocket client, as space-separated `name/version` product
+	/// tokens. Empty names nothing. Defaults to [`moq_net::IMPLEMENTATION`].
+	pub fn with_implementation(mut self, implementation: impl Into<String>) -> Self {
+		self.implementation = Some(implementation.into());
+		self
+	}
+
+	/// Override the process-default rustls provider for the HTTPS and WSS listener. Requires
+	/// `https.listen`.
+	pub fn with_https_provider(mut self, provider: moq_tokio::crypto::Provider) -> Self {
+		self.hooks.provider = Some(provider);
+		self
+	}
+
+	/// Consult this resolver first on every HTTPS handshake; when it returns `None`, the
+	/// certificates from `https.cert` and `https.key` answer by SNI as usual. Requires
+	/// `https.listen`.
+	///
+	/// The HTTPS counterpart of [`moq_tokio::tls::Listen::resolver`], with the same
+	/// semantics: a resolver alone is enough to serve, client authentication still
+	/// follows `https.root`, and fingerprints cover only the certificate files.
+	pub fn with_https_resolver(mut self, resolver: Arc<dyn rustls::server::ResolvesServerCert>) -> Self {
+		self.hooks.resolver = Some(resolver);
+		self
+	}
+
+	/// Answer ACME's TLS-ALPN-01 challenge (RFC 8737) on the HTTPS listener.
+	///
+	/// A ClientHello offering `acme-tls/1` completes its handshake on the
+	/// certificate the [resolver](Self::with_https_resolver) picks, under a TLS config that
+	/// offers only that ALPN and never resumes a session, and the connection closes
+	/// once the handshake is done, without reaching the HTTP server. Needs a
+	/// resolver to serve the validation certificate.
+	pub fn with_acme_tls_alpn01(mut self) -> Self {
+		self.hooks.acme_tls_alpn01 = true;
+		self
+	}
+
+	/// Everything a [`crate::Builder`] was given for the HTTPS listener.
+	pub(crate) fn with_hooks(mut self, hooks: Hooks) -> Self {
+		self.hooks = hooks;
+		self
 	}
 
 	/// Count accepted public connections in the relay drain and send WebSockets a GOAWAY.
@@ -326,9 +344,13 @@ impl Builder {
 		if let Some(link) = self.state.cluster.links(self.state.quic.receive_window) {
 			self.state.quic.initial_bidi_window = link.initial_window;
 		}
+		if let Some(implementation) = self.implementation {
+			self.state.server = self.state.server.with_implementation(implementation);
+		}
 		Web {
 			state: Arc::new(self.state),
 			config: self.config,
+			hooks: self.hooks,
 			versions: self.versions,
 			health: moq_tokio::accept::Health::new("web"),
 			http_listener: None,
@@ -345,6 +367,7 @@ impl Builder {
 pub struct Web {
 	state: Arc<WebState>,
 	config: Config,
+	hooks: Hooks,
 	/// The versions [`WebState::server`] accepts, which pick the WebSocket subprotocol.
 	versions: moq_net::Versions,
 	health: moq_tokio::accept::Health,
@@ -389,20 +412,22 @@ impl Web {
 				("--web-https-cert", !https.cert.is_empty()),
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
-				("web::Https::resolver", https.resolver.is_some()),
-				("web::Https::provider", https.provider.is_some()),
-				("web::Https::acme_tls_alpn01", https.acme_tls_alpn01),
+				("with_https_resolver", self.hooks.resolver.is_some()),
+				("with_https_provider", self.hooks.provider.is_some()),
+				("with_acme_tls_alpn01", self.hooks.acme_tls_alpn01),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
 			}
 		}
 		anyhow::ensure!(
-			!https.acme_tls_alpn01 || https.resolver.is_some(),
-			"web::Https::acme_tls_alpn01 needs web::Https::resolver to serve the validation certificate"
+			!self.hooks.acme_tls_alpn01 || self.hooks.resolver.is_some(),
+			"with_acme_tls_alpn01 needs with_https_resolver to serve the validation certificate"
 		);
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			self.https_tls =
-				Some(build_https_tls(&self.config.https).context("check --web-https-cert and --web-https-key")?);
+			self.https_tls = Some(
+				build_https_tls(&self.config.https, &self.hooks)
+					.context("check --web-https-cert and --web-https-key")?,
+			);
 		}
 		if let Some(listen) = self.config.http.listen
 			&& self.http_listener.is_none()
@@ -470,7 +495,7 @@ impl Web {
 	}
 
 	/// A live handle to the certificates the HTTPS listener loaded, without any a
-	/// [`resolver`](Https::resolver) picks, or `None` before [`bind`](Self::bind) or without `https.listen`.
+	/// [resolver](Builder::with_https_resolver) picks, or `None` before [`bind`](Self::bind) or without `https.listen`.
 	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
 		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
 	}
@@ -691,11 +716,11 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 }
 
 /// Build the HTTPS listener's TLS: its HTTP config and, for
-/// [`acme_tls_alpn01`](Https::acme_tls_alpn01), a separate config that answers
+/// [`acme_tls_alpn01`](Hooks::acme_tls_alpn01), a separate config that answers
 /// only the challenge.
-fn build_https_tls(https: &Https) -> anyhow::Result<crate::listener::Tls> {
-	let (serve, http) = build_https_config(https)?;
-	let acme = match https.acme_tls_alpn01 {
+fn build_https_tls(https: &Https, hooks: &Hooks) -> anyhow::Result<crate::listener::Tls> {
+	let (serve, http) = build_https_config(https, hooks)?;
+	let acme = match hooks.acme_tls_alpn01 {
 		true => Some(acme_tls_config(&serve)?),
 		false => None,
 	};
@@ -727,11 +752,14 @@ fn acme_tls_config(serve: &moq_tokio::tls::Serve) -> anyhow::Result<Arc<rustls::
 /// The policy reloads the certificate, key, and root files in place, so the config
 /// serves each rotation without a rebuild. TLS version is left at the rustls default
 /// (1.2 + 1.3) so older clients can still hit the HTTPS API; the QUIC server
-/// separately forces 1.3. A [`resolver`](Https::resolver), when set, answers each
+/// separately forces 1.3. A [`resolver`](Hooks::resolver), when set, answers each
 /// handshake before the files do.
-fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
+fn build_https_config(
+	https: &Https,
+	hooks: &Hooks,
+) -> anyhow::Result<(moq_tokio::tls::Serve, Arc<rustls::ServerConfig>)> {
 	anyhow::ensure!(
-		!https.cert.is_empty() || https.resolver.is_some() || https.generated.is_some(),
+		!https.cert.is_empty() || hooks.resolver.is_some() || hooks.generated.is_some(),
 		"web.https.cert must include at least one certificate when web.https.listen is configured"
 	);
 	anyhow::ensure!(
@@ -740,12 +768,17 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	);
 
 	let mut tls = moq_tokio::tls::Listen::default();
-	tls.provider = https.provider.clone();
+	tls.provider = hooks.provider.clone();
 	tls.cert = https.cert.clone();
 	tls.key = https.key.clone();
-	tls.root = https.root.clone();
-	tls.resolver = https.resolver.clone();
-	tls.identity = https.generated.clone();
+	if !https.root.is_empty() {
+		tls.client_auth = moq_tokio::tls::ClientAuth::Roots {
+			roots: https.root.clone(),
+			require: false,
+		};
+	}
+	tls.resolver = hooks.resolver.clone();
+	tls.identity = hooks.generated.clone();
 
 	let serve = tls
 		.load()
@@ -1670,12 +1703,10 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn http_reads_refuse_unaccountable_tiers() {
 		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let mut config = crate::stats::Config {
-			mode: Some(crate::stats::Mode::Full),
-			..Default::default()
-		};
-		config.registry.max_tiers = 0;
-		let cluster = crate::cluster::Cluster::spawn(crate::cluster::Options::default().with_stats(config)).unwrap();
+		let mut options = crate::cluster::Options::default();
+		options.stats.mode = Some(crate::stats::Mode::Full);
+		options.stats_registry.max_tiers = 0;
+		let cluster = crate::cluster::Cluster::spawn(options).unwrap();
 		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
 		let (response, ()) = tokio::join!(read(&web, "/announced/room"), async {
 			let mut grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
@@ -2446,7 +2477,7 @@ mod tests {
 				root: roots,
 				..Default::default()
 			};
-			let (_, config) = build_https_config(&https).expect("build_https_config");
+			let (_, config) = build_https_config(&https, &Hooks::default()).expect("build_https_config");
 			assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 		}
 	}
@@ -2493,10 +2524,13 @@ mod tests {
 		let both = Https {
 			cert: vec![cert.clone()],
 			key: vec![key],
-			resolver: Some(resolver.clone()),
 			..Default::default()
 		};
-		let (serve, config) = build_https_config(&both).unwrap();
+		let hooks = Hooks {
+			resolver: Some(resolver),
+			..Default::default()
+		};
+		let (serve, config) = build_https_config(&both, &hooks).unwrap();
 		assert_eq!(
 			serve.certificates().fingerprints().len(),
 			1,
@@ -2505,11 +2539,7 @@ mod tests {
 		assert_eq!(served(config.clone(), "moq.pro").await, leaf(&managed_cert));
 		assert_eq!(served(config, "localhost").await, leaf(&cert));
 
-		let alone = Https {
-			resolver: Some(resolver),
-			..Default::default()
-		};
-		let (serve, config) = build_https_config(&alone).unwrap();
+		let (serve, config) = build_https_config(&Https::default(), &hooks).unwrap();
 		assert!(serve.certificates().fingerprints().is_empty());
 		assert_eq!(served(config, "moq.pro").await, leaf(&managed_cert));
 	}
@@ -2542,12 +2572,12 @@ mod tests {
 		let key = PrivateKeyDer::from_pem_file(&key).unwrap();
 		let certified = rustls::sign::CertifiedKey::from_der(chain, key, &moq_tokio::crypto::provider()).unwrap();
 		let resolver = Arc::new(Counting(Arc::new(certified), Default::default()));
-		let https = Https {
+		let hooks = Hooks {
 			resolver: Some(resolver.clone()),
 			acme_tls_alpn01: true,
 			..Default::default()
 		};
-		let tls = build_https_tls(&https).unwrap();
+		let tls = build_https_tls(&Https::default(), &hooks).unwrap();
 		assert_eq!(
 			tls.http.get_inner().alpn_protocols,
 			vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -2619,7 +2649,6 @@ mod tests {
 				listen: Some("127.0.0.1:0".parse().unwrap()),
 				cert: vec![cert],
 				key: vec![key],
-				acme_tls_alpn01: true,
 				..Default::default()
 			},
 			..Default::default()
@@ -2630,9 +2659,10 @@ mod tests {
 			certificates(),
 			config,
 		)
+		.with_acme_tls_alpn01()
 		.build();
 		let err = web.bind().err().expect("refused").to_string();
-		assert!(err.contains("needs web::Https::resolver"), "{err}");
+		assert!(err.contains("needs with_https_resolver"), "{err}");
 	}
 
 	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
@@ -2656,9 +2686,11 @@ mod tests {
 				root: roots,
 				..Default::default()
 			};
-			assert!(build_https_config(&https).is_err(), "{name}");
+			assert!(build_https_config(&https, &Hooks::default()).is_err(), "{name}");
 		}
-		let error = build_https_config(&Https::default()).unwrap_err().to_string();
+		let error = build_https_config(&Https::default(), &Hooks::default())
+			.unwrap_err()
+			.to_string();
 		assert!(error.contains("web.https.cert must include"), "{error}");
 	}
 
@@ -2857,13 +2889,17 @@ mod tests {
 		let mut config = crate::Config::default();
 		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.tls.generate = vec!["localhost".into()];
-		config.listen.tls.provider = Some(quic.clone());
 		config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.web.https.cert = vec![cert];
 		config.web.https.key = vec![key];
-		config.web.https.provider = Some(web.clone());
 		config.auth.public = vec![moq_auth::Prefix::all()];
-		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let relay = crate::Relay::builder(config)
+			.with_listen_provider(quic.clone())
+			.with_https_provider(web.clone())
+			.load()
+			.await
+			.unwrap()
+			.with_signals(false);
 		let udp = relay.quic_addr().unwrap();
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
@@ -2872,10 +2908,12 @@ mod tests {
 		ready.wait().await.unwrap();
 
 		for (provider, matches_quic) in [(quic, true), (web, false)] {
-			let mut config = moq_tokio::connect::Config::default();
-			config.tls.provider = Some(provider);
-			config.tls.insecure = Some(true);
-			let client = config.init(Default::default()).unwrap().with_reconnect(false);
+			let mut tls = moq_tokio::tls::Connect::default();
+			tls.provider = Some(provider);
+			tls.trust = moq_tokio::tls::Trust::Insecure;
+			let mut config = moq_tokio::client::Config::default();
+			config.tls = Some(tls);
+			let client = config.init().unwrap().with_reconnect(false);
 			for (scheme, addr, expected) in [("moqt", udp, matches_quic), ("wss", https, !matches_quic)] {
 				let url: url::Url = format!("{scheme}://{addr}/room").parse().unwrap();
 				let result = client.connect(url.clone()).await;
@@ -3121,30 +3159,37 @@ mod tests {
 			}
 		}
 
-		type Set = fn(&mut Https);
+		type Set = fn(Builder) -> Builder;
+		fn https(mut builder: Builder, set: impl FnOnce(&mut Https)) -> Builder {
+			set(&mut builder.config.https);
+			builder
+		}
 		let cases: [(&str, Set); 6] = [
-			("web::Https::provider", |https| {
-				https.provider = Some(moq_tokio::crypto::provider())
+			("with_https_provider", |web| {
+				web.with_https_provider(moq_tokio::crypto::provider())
 			}),
-			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
-			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
-			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),
-			("web::Https::resolver", |https| {
-				https.resolver = Some(Arc::new(NoCertificate))
+			("--web-https-cert", |web| {
+				https(web, |https| https.cert = vec!["cert.pem".into()])
 			}),
-			("web::Https::acme_tls_alpn01", |https| https.acme_tls_alpn01 = true),
+			("--web-https-key", |web| {
+				https(web, |https| https.key = vec!["key.pem".into()])
+			}),
+			("--web-https-root", |web| {
+				https(web, |https| https.root = vec!["ca.pem".into()])
+			}),
+			("with_https_resolver", |web| {
+				web.with_https_resolver(Arc::new(NoCertificate))
+			}),
+			("with_acme_tls_alpn01", Builder::with_acme_tls_alpn01),
 		];
 		for (flag, set) in cases {
-			let mut config = Config::default();
-			set(&mut config.https);
 			let web = Builder::new(
 				crate::auth::Auth::refuse("test"),
 				spawn_cluster(),
 				certificates(),
-				config,
-			)
-			.build();
-			let err = match web.bind() {
+				Config::default(),
+			);
+			let err = match set(web).build().bind() {
 				Ok(_) => panic!("{flag} was ignored"),
 				Err(err) => err.to_string(),
 			};
@@ -3693,7 +3738,7 @@ mod tests {
 				key: vec![key],
 				..Default::default()
 			};
-			let (serve, tls) = build_https_config(&https).unwrap();
+			let (serve, tls) = build_https_config(&https, &Hooks::default()).unwrap();
 			let mut roots = rustls::RootCertStore::empty();
 			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
 				roots.add(cert.unwrap()).unwrap();

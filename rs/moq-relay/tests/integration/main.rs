@@ -194,6 +194,13 @@ fn client() -> moq_tokio::Client {
 		.with_reconnect(false)
 }
 
+/// A client TLS config that trusts any certificate, for dialing the transport directly.
+fn insecure_tls() -> rustls::ClientConfig {
+	let mut tls = moq_tokio::tls::Connect::default();
+	tls.trust = moq_tokio::tls::Trust::Insecure;
+	tls.build().expect("tls config")
+}
+
 /// The next route and whether it is active.
 async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
 	match announced.next().await? {

@@ -5,7 +5,8 @@
 //! or any other stream. Clustering, JWT authentication, WebSocket
 //! fallback, and an HTTP API are all included.
 //!
-//! [`Relay::load`] assembles every piece from a [`Config`]. Embedders clone the
+//! [`Relay::load`] assembles every piece from a [`Config`], and [`Relay::builder`] adds
+//! what no flag or file can say, such as a crypto provider. Embedders clone the
 //! application handles they need, mount extra routes, and call [`Relay::run`],
 //! which keeps the listeners, workers, and shutdown joins. `main.rs` is a thin
 //! wrapper over the two.
@@ -20,6 +21,7 @@
 )]
 #![cfg_attr(not(test), warn(clippy::panic))]
 pub mod auth;
+mod builder;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.
 pub mod cluster;
@@ -74,6 +76,7 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 	}
 }
 
+pub use builder::Builder;
 pub use config::*;
 pub use connection::*;
 #[cfg(feature = "test-support")]

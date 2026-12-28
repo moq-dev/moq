@@ -570,14 +570,16 @@ impl Client {
 
 	pub fn new(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 	) -> Result<Self> {
-		Self::udp(config, quic, provider, client_udp)
+		Self::udp(config, tls, quic, provider, client_udp)
 	}
 
 	fn udp(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		default: impl FnOnce() -> std::io::Result<(net::SocketAddr, net::UdpSocket)>,
@@ -587,6 +589,7 @@ impl Client {
 		if let Some(addr) = config.bind {
 			return Self::bound(
 				config,
+				tls,
 				quic,
 				Bind {
 					socket: Socket::Udp(addr),
@@ -600,18 +603,20 @@ impl Client {
 			provider,
 		};
 		let endpoint = bind.start(socket.into(), None)?;
-		Self::started(config, quic, bind, endpoint)
+		Self::started(config, tls, quic, bind, endpoint)
 	}
 
 	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
 	pub fn shared(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		dialer: Dialer,
 	) -> Result<Self> {
 		Self::bound(
 			config,
+			tls,
 			quic,
 			Bind {
 				socket: Socket::Server(dialer),
@@ -624,12 +629,14 @@ impl Client {
 	#[cfg(feature = "test-support")]
 	pub fn simulated(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		provider: crate::crypto::Provider,
 		host: driver::sim::Host,
 	) -> Result<Self> {
 		Self::bound(
 			config,
+			tls,
 			quic,
 			Bind {
 				socket: Socket::Sim(host, config.resolve().bind.port()),
@@ -638,13 +645,19 @@ impl Client {
 		)
 	}
 
-	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
+	fn bound(
+		config: &connect::Config,
+		tls: &crate::tls::Connect,
+		quic: &crate::quic::Config,
+		bind: Bind,
+	) -> Result<Self> {
 		let endpoint = bind.endpoint()?;
-		Self::started(config, quic, bind, endpoint)
+		Self::started(config, tls, quic, bind, endpoint)
 	}
 
 	fn started(
 		config: &connect::Config,
+		tls: &crate::tls::Connect,
 		quic: &crate::quic::Config,
 		bind: Bind,
 		endpoint: driver::endpoint::Endpoint,
@@ -676,8 +689,8 @@ impl Client {
 			endpoints,
 			owner: None,
 			transport,
-			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
-			host_name: config.tls.host_name.clone(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(tls),
+			host_name: tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
 			keylog,

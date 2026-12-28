@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 use crate::{Size, auth, cluster::Scoped, connection::Session};
 
 /// Kixel connections, and the tunnels, flows, and pushed tracks they carry (`[kixel]`).
-#[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -63,7 +63,7 @@ pub struct Config {
 }
 
 /// Limits on the tunnels, flows, and pushes of one client.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Client {
@@ -140,7 +140,7 @@ impl Default for Client {
 }
 
 /// Limits on the tunnels, flows, and pushes over one connection to another relay.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Peer {

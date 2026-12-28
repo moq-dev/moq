@@ -101,8 +101,7 @@ pub(crate) struct Shared {
 	/// Dial template every peer dial is built from; see [`Cluster::peer_config`].
 	/// The dial state sits behind `Arc`s because it is several KiB inline, and every
 	/// clone and every future holding one would copy it, on the stack in debug builds.
-	connect: Option<Arc<moq_tokio::connect::Config>>,
-	quic: Option<Arc<moq_tokio::quic::Config>>,
+	connect: Option<Arc<moq_tokio::client::Config>>,
 	/// What peer dials go from in place of real sockets; see [`Options::sim`].
 	#[cfg(feature = "test-support")]
 	sim: Option<moq_tokio::client::Sim>,
@@ -258,6 +257,8 @@ impl Cluster {
 			client,
 			peer,
 			stats,
+			stats_registry,
+			stats_observer,
 			stats_hold,
 			shutdown,
 			#[cfg(feature = "test-support")]
@@ -301,7 +302,13 @@ impl Cluster {
 			moq_net::clock::run(driver).await;
 		}));
 		// Publish through the same origin cluster peers read from.
-		let (stats_producer, publisher) = stats.build(origin.clone())?;
+		let (stats_producer, publisher) = stats.build(
+			crate::stats::Hooks {
+				registry: stats_registry,
+				observer: stats_observer,
+			},
+			origin.clone(),
+		)?;
 		let stats_producer = Arc::new(stats_producer);
 		let shutdown = shutdown.unwrap_or_else(crate::shutdown::Observer::disabled);
 		if let Some(mut publisher) = publisher {
@@ -367,7 +374,6 @@ impl Cluster {
 				peer_quic: peer.quic,
 				config,
 				connect: None,
-				quic: None,
 				#[cfg(feature = "test-support")]
 				sim,
 				handoff: false,
@@ -418,9 +424,16 @@ impl Cluster {
 	///
 	/// Required when any peer is configured; [`start`](Self::start) returns an
 	/// error otherwise.
-	pub fn with_connect(mut self, connect: moq_tokio::connect::Config, quic: moq_tokio::quic::Config) -> Self {
-		self.shared_mut().connect = Some(Arc::new(connect));
-		self.shared_mut().quic = Some(Arc::new(quic));
+	pub fn with_connect(mut self, mut client: moq_tokio::client::Config) -> Self {
+		let shared = self.shared_mut();
+		if let Some(dialer) = client.dialer.take() {
+			shared.dialer = Some(dialer);
+		}
+		#[cfg(feature = "test-support")]
+		if let Some(sim) = client.sim.take() {
+			shared.sim = Some(sim);
+		}
+		shared.connect = Some(Arc::new(client));
 		self
 	}
 

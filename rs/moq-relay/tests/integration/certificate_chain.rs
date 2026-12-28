@@ -87,9 +87,11 @@ fn issue(dir: &Path, ending: &str) -> Vec<String> {
 /// A client TLS config presenting the chain and offering `alpn`.
 fn client_config(dir: &Path, alpn: &str) -> Arc<rustls::ClientConfig> {
 	let mut connect = moq_tokio::tls::Connect::default();
-	connect.insecure = Some(true);
-	connect.cert = Some(dir.join("client.pem"));
-	connect.key = Some(dir.join("client.key"));
+	connect.trust = moq_tokio::tls::Trust::Insecure;
+	connect.identity = moq_tokio::tls::ClientIdentity::Files {
+		cert: dir.join("client.pem"),
+		key: dir.join("client.key"),
+	};
 	let mut tls = connect.build().unwrap();
 	tls.alpn_protocols = vec![alpn.into()];
 	Arc::new(tls)

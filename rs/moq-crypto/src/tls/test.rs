@@ -102,8 +102,24 @@ fn signed_certificates() -> Signed {
 /// A client that trusts any server.
 fn insecure() -> Connect {
 	Connect {
-		insecure: Some(true),
+		trust: Trust::Insecure,
 		..Default::default()
+	}
+}
+
+/// Verify client certificates against the CA at `root`, admitting a client without one.
+fn optional(root: PathBuf) -> ClientAuth {
+	ClientAuth::Roots {
+		roots: vec![root],
+		require: false,
+	}
+}
+
+/// Trust only the CA at `root`.
+fn rooted(root: PathBuf) -> Trust {
+	Trust::Roots {
+		roots: vec![root],
+		system: false,
 	}
 }
 
@@ -146,7 +162,7 @@ fn no_sha256_refuses_fingerprints() {
 
 	assert!(matches!(Identity::generate(["localhost"]), Err(Error::NoSha256)));
 	let pinned = Connect {
-		fingerprint: vec![hex::encode([0u8; 32])],
+		trust: Trust::Fingerprints(vec![[0u8; 32]]),
 		..Default::default()
 	};
 	assert!(matches!(pinned.build(), Err(Error::NoSha256)));
@@ -177,10 +193,9 @@ fn no_sha256_still_serves_files() {
 		assert_eq!(peer.fingerprint(), None);
 		assert!(matches!(peer.lineage(), Err(Error::NoSha256)));
 	}
-	config.any_client_cert = true;
+	config.client_auth = ClientAuth::Any { require: false };
 	assert!(matches!(config.load(), Err(Error::NoSha256)));
-	config.any_client_cert = false;
-	config.root = config.cert.clone();
+	config.client_auth = optional(config.cert[0].clone());
 	assert!(matches!(config.load(), Err(Error::NoSha256)));
 }
 
@@ -222,177 +237,178 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 	assert_eq!(resolved.rustls.cert[0], leaf);
 }
 
-/// Every way to verify a server, and each combination that would silently ignore some of what
-/// it was given.
+/// Every way to ask for a verified server, and each combination that would silently ignore some
+/// of what it was given.
 #[test]
-fn build_refuses_ambiguous_verification() {
-	type Outcome = fn(&Result<rustls::ClientConfig>) -> bool;
-	let pin = || vec![hex::encode(sha256(self_signed().as_ref()))];
-	// A conflict is found before any root file is read, so the path need not exist.
-	let root = || vec![PathBuf::from("/does-not-exist.pem")];
-	let builds: Outcome = |built| built.is_ok();
-	let disabled: Outcome = |built| matches!(built, Err(Error::DisableVerifyWithTrust));
-	let pinned: Outcome = |built| matches!(built, Err(Error::FingerprintWithRoots));
-	let cases: [(Connect, Outcome); 13] = [
-		(insecure(), builds),
+fn flags_convert_to_one_trust_policy() {
+	type Outcome = std::result::Result<Trust, fn(&Error) -> bool>;
+	let pin = sha256(self_signed().as_ref());
+	let root = PathBuf::from("/does-not-exist.pem");
+	let roots = |system| {
+		Ok(Trust::Roots {
+			roots: vec![root.clone()],
+			system,
+		})
+	};
+	let pinned = || Ok(Trust::Fingerprints(vec![pin]));
+	let ignored: Outcome = Err(|err| matches!(err, Error::DisableVerifyWithTrust));
+	let bypassed: Outcome = Err(|err| matches!(err, Error::FingerprintWithRoots));
+	let nobody: Outcome = Err(|err| matches!(err, Error::NoRoots));
+
+	// (insecure, pinned, rooted) for each of system roots unset, off, and on.
+	let cases: [((bool, bool, bool), [Outcome; 3]); 8] = [
+		((false, false, false), [Ok(Trust::System), nobody, Ok(Trust::System)]),
+		((false, false, true), [roots(false), roots(false), roots(true)]),
+		((false, true, false), [pinned(), pinned(), bypassed.clone()]),
 		(
-			Connect {
-				system_roots: Some(false),
-				..insecure()
-			},
-			builds,
+			(false, true, true),
+			[bypassed.clone(), bypassed.clone(), bypassed.clone()],
 		),
 		(
-			Connect {
-				fingerprint: pin(),
-				..insecure()
-			},
-			disabled,
+			(true, false, false),
+			[Ok(Trust::Insecure), Ok(Trust::Insecure), ignored.clone()],
 		),
-		(
-			Connect {
-				root: root(),
-				..insecure()
-			},
-			disabled,
-		),
-		(
-			Connect {
-				system_roots: Some(true),
-				..insecure()
-			},
-			disabled,
-		),
-		// A pin bypasses the CA chain. A bogus one still builds, as the handshake checks it.
-		(
-			Connect {
-				fingerprint: pin(),
-				..Default::default()
-			},
-			builds,
-		),
-		(
-			Connect {
-				fingerprint: pin(),
-				system_roots: Some(false),
-				..Default::default()
-			},
-			builds,
-		),
-		(
-			Connect {
-				fingerprint: pin(),
-				system_roots: Some(true),
-				..Default::default()
-			},
-			pinned,
-		),
-		(
-			Connect {
-				fingerprint: pin(),
-				root: root(),
-				..Default::default()
-			},
-			pinned,
-		),
-		(
-			Connect {
-				fingerprint: vec!["not-hex".into()],
-				..Default::default()
-			},
-			|built| matches!(built, Err(Error::Fingerprint(_))),
-		),
-		(
-			Connect {
-				fingerprint: vec!["abcd".into()],
-				..Default::default()
-			},
-			|built| matches!(built, Err(Error::FingerprintLength(2))),
-		),
-		// Nothing could ever verify.
-		(
-			Connect {
-				system_roots: Some(false),
-				..Default::default()
-			},
-			|built| matches!(built, Err(Error::NoRoots)),
-		),
-		// Only one client certificate can go on the wire.
-		(
-			Connect {
-				identity: Some(Identity::generate(["mesh.invalid"]).unwrap()),
-				cert: Some("/nonexistent/cert.pem".into()),
-				key: Some("/nonexistent/key.pem".into()),
-				..Default::default()
-			},
-			|built| matches!(built, Err(Error::ConflictingClientAuth)),
-		),
+		((true, false, true), [ignored.clone(), ignored.clone(), ignored.clone()]),
+		((true, true, false), [ignored.clone(), ignored.clone(), ignored.clone()]),
+		((true, true, true), [ignored.clone(), ignored.clone(), ignored.clone()]),
 	];
-	for (index, (connect, expected)) in cases.into_iter().enumerate() {
-		let built = connect.build();
-		assert!(expected(&built), "case {index}: {:?}", built.map(drop));
+	for ((insecure, pinned, rooted), outcomes) in cases {
+		for (system_roots, expected) in [None, Some(false), Some(true)].into_iter().zip(outcomes) {
+			let flags = cli::Connect {
+				insecure: insecure.then_some(true),
+				fingerprint: pinned.then(|| hex::encode(pin)).into_iter().collect(),
+				root: rooted.then(|| root.clone()).into_iter().collect(),
+				system_roots,
+				..Default::default()
+			};
+			let label = format!("{flags:?}");
+			match (Connect::try_from(flags), expected) {
+				(Ok(connect), Ok(trust)) => assert_eq!(connect.trust, trust, "{label}"),
+				(Err(err), Err(expected)) => assert!(expected(&err), "{label}: {err}"),
+				(converted, _) => panic!("{label}: {converted:?}"),
+			}
+		}
 	}
+
+	let malformed = |fingerprint: &str| {
+		Connect::try_from(cli::Connect {
+			fingerprint: vec![fingerprint.into()],
+			..Default::default()
+		})
+	};
+	assert!(matches!(malformed("not-hex"), Err(Error::Fingerprint(_))));
+	assert!(matches!(malformed("abcd"), Err(Error::FingerprintLength(2))));
+	assert!(matches!(
+		Trust::fingerprints(["abcd"]),
+		Err(Error::FingerprintLength(2))
+	));
+	assert_eq!(Trust::fingerprints([hex::encode(pin)]).unwrap(), pinned().ok().unwrap());
+}
+
+/// A typed policy that could never verify a peer is refused up front, not read as "trust the
+/// platform" or left to fail every handshake.
+#[test]
+fn empty_trust_is_refused() {
+	let build = |trust| {
+		Connect {
+			trust,
+			..Default::default()
+		}
+		.build()
+		.map(drop)
+	};
+	let nobody = |system| Trust::Roots {
+		roots: Vec::new(),
+		system,
+	};
+	assert!(matches!(
+		build(Trust::Fingerprints(Vec::new())),
+		Err(Error::NoFingerprints)
+	));
+	assert!(matches!(build(nobody(false)), Err(Error::NoRoots)));
+	build(nobody(true)).unwrap();
+
+	for require in [false, true] {
+		let listen = Listen {
+			generate: vec!["localhost".into()],
+			client_auth: ClientAuth::Roots {
+				roots: Vec::new(),
+				require,
+			},
+			..Default::default()
+		};
+		assert!(matches!(listen.load(), Err(Error::NoClientRoots)));
+	}
+	let identity = Connect {
+		identity: ClientIdentity::Der {
+			certs: Vec::new(),
+			key: Identity::generate(["localhost"]).unwrap().pair.key.clone(),
+		},
+		..insecure()
+	};
+	assert!(matches!(identity.build(), Err(Error::Empty)));
+}
+
+/// An in-memory certificate is refused with a key that isn't its own.
+#[test]
+fn a_client_identity_needs_its_own_key() {
+	let [identity, other] = [(); 2].map(|()| Identity::generate(["localhost"]).unwrap());
+	let presenting = |key: &Identity| Connect {
+		identity: ClientIdentity::Der {
+			certs: vec![identity.pair.cert.clone()],
+			key: key.pair.key.clone(),
+		},
+		..insecure()
+	};
+	presenting(&identity).build().unwrap();
+	assert!(matches!(presenting(&other).build(), Err(Error::Rustls(_))));
 }
 
 #[test]
 fn config_errors_name_rust_fields_and_cli_flags() {
 	let pin = hex::encode([0u8; 32]);
-	let root = PathBuf::from("/does-not-exist.pem");
-	let identity = Identity::generate(["mesh.invalid"]).unwrap();
 	let cases = [
 		(
-			Connect {
+			cli::Connect {
 				system_roots: Some(false),
 				..Default::default()
-			}
-			.build()
-			.unwrap_err(),
+			},
 			"no trusted roots: set tls.root, enable tls.system_roots, or use tls.fingerprint / tls.insecure (--connect-tls-root, --connect-tls-system-roots, --connect-tls-fingerprint, or --connect-tls-insecure)",
 		),
 		(
-			Connect {
+			cli::Connect {
 				fingerprint: vec![pin.clone()],
-				root: vec![root.clone()],
+				root: vec!["/does-not-exist.pem".into()],
 				..Default::default()
-			}
-			.build()
-			.unwrap_err(),
+			},
 			"tls.fingerprint cannot be combined with tls.root or tls.system_roots (--connect-tls-fingerprint with --connect-tls-root or --connect-tls-system-roots): fingerprint pinning bypasses CA verification",
 		),
 		(
-			Connect {
+			cli::Connect {
 				insecure: Some(true),
 				fingerprint: vec![pin],
 				..Default::default()
-			}
-			.build()
-			.unwrap_err(),
+			},
 			"tls.insecure cannot be combined with tls.fingerprint, tls.root, or tls.system_roots (--connect-tls-insecure with --connect-tls-fingerprint, --connect-tls-root, or --connect-tls-system-roots): it accepts every certificate, so the trust material would be ignored",
 		),
 		(
-			Connect {
-				identity: Some(identity),
+			cli::Connect {
 				cert: Some("/nonexistent/cert.pem".into()),
-				key: Some("/nonexistent/key.pem".into()),
 				..Default::default()
-			}
-			.build()
-			.unwrap_err(),
-			"tls.identity cannot be combined with tls.cert or tls.key (--connect-tls-cert or --connect-tls-key): only one client certificate can be presented",
+			},
+			"both tls.cert and tls.key (--connect-tls-cert and --connect-tls-key) must be provided",
 		),
 		(
-			Connect {
-				cert: Some("/nonexistent/cert.pem".into()),
+			cli::Connect {
+				key: Some("/nonexistent/key.pem".into()),
 				..Default::default()
-			}
-			.build()
-			.unwrap_err(),
+			},
 			"both tls.cert and tls.key (--connect-tls-cert and --connect-tls-key) must be provided",
 		),
 	];
 
-	for (error, expected) in cases {
-		assert_eq!(error.to_string(), expected);
+	for (flags, expected) in cases {
+		assert_eq!(Connect::try_from(flags).unwrap_err().to_string(), expected);
 	}
 }
 
@@ -451,14 +467,14 @@ fn an_identity_is_the_same_principal_in_both_roles() {
 	let identity = Identity::generate(["localhost"]).unwrap();
 	let serve = Listen {
 		identity: Some(identity.clone()),
-		any_client_cert: true,
+		client_auth: ClientAuth::Any { require: false },
 		..Default::default()
 	}
 	.load()
 	.unwrap();
 	assert_eq!(serve.certificates().fingerprints(), [identity.fingerprint()]);
 	let client = Connect {
-		identity: Some(identity.clone()),
+		identity: identity.clone().into(),
 		..insecure()
 	};
 	let client = Arc::new(client.build().unwrap());
@@ -469,44 +485,69 @@ fn an_identity_is_the_same_principal_in_both_roles() {
 	}
 }
 
-/// Client auth is off unless something asked for it, and `any_client_cert` cannot be combined
-/// with roots it would ignore.
+/// Each client-auth policy admits exactly the clients it names: with no certificate, with one
+/// from its CA, and with a stranger's.
 #[test]
 fn client_auth_follows_its_policy() {
-	let auth = |listen: &Listen| listen.client_auth(crypto::provider(), Source::Default);
-	assert!(!Listen::default().configured());
-	assert!(auth(&Listen::default()).unwrap().verifier.is_none());
-	// A trigger alone still configures the listener.
-	assert!(
-		Listen {
-			reload: Some(ReloadTrigger::default()),
+	let (trusted, stranger) = (signed_certificates(), signed_certificates());
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().join("root.pem");
+	std::fs::write(&root, trusted.ca).unwrap();
+	let clients = [
+		Arc::new(insecure().build().unwrap()),
+		presenting(trusted.client),
+		presenting(stranger.client),
+	];
+	let roots = |require| ClientAuth::Roots {
+		roots: vec![root.clone()],
+		require,
+	};
+	for (client_auth, admitted) in [
+		(ClientAuth::None, [true, true, true]),
+		(roots(false), [true, true, false]),
+		(roots(true), [false, true, false]),
+		(ClientAuth::Any { require: false }, [true, true, true]),
+		(ClientAuth::Any { require: true }, [false, true, true]),
+	] {
+		let server = Listen {
+			generate: vec!["localhost".into()],
+			client_auth: client_auth.clone(),
 			..Default::default()
 		}
-		.configured()
-	);
-
-	let require = Listen {
-		require: true,
-		..Default::default()
-	};
-	assert!(matches!(auth(&require), Err(Error::RequireRoots)));
-	let any = Listen {
-		any_client_cert: true,
-		..Default::default()
-	};
-	assert!(any.configured());
-	for conflict in [
-		Listen {
-			require: true,
-			..any.clone()
-		},
-		Listen {
-			root: vec!["ca.pem".into()],
-			..any
-		},
-	] {
-		assert!(matches!(auth(&conflict), Err(Error::ConflictingClientRoots)));
+		.server_config(Vec::new())
+		.unwrap();
+		let outcomes = clients
+			.clone()
+			.map(|client| handshake_kinds(client, server.clone()).is_ok());
+		assert_eq!(outcomes, admitted, "{client_auth:?}");
 	}
+}
+
+/// The listen flags carry over unchanged, and their roots stay optional: nothing on the command
+/// line may lock out browsers, which send no certificate.
+#[test]
+fn listen_flags_convert_without_requiring_a_certificate() {
+	let flags = cli::Listen {
+		cert: vec!["cert.pem".into()],
+		key: vec!["key.pem".into()],
+		generate: vec!["localhost".into()],
+		..Default::default()
+	};
+	assert!(flags.configured());
+	assert!(!cli::Listen::default().configured());
+	let listen = Listen::try_from(flags.clone()).unwrap();
+	assert_eq!(
+		(&listen.cert, &listen.key, &listen.generate),
+		(&flags.cert, &flags.key, &flags.generate)
+	);
+	assert_eq!(listen.client_auth, ClientAuth::None);
+
+	let listen = Listen::try_from(cli::Listen {
+		root: vec!["ca.pem".into()],
+		..flags
+	})
+	.unwrap();
+	assert_eq!(listen.client_auth, optional("ca.pem".into()));
 }
 
 /// A name no certificate covers on a listener holding several can mean one is missing, so it
@@ -546,7 +587,6 @@ fn external_resolver_answers_every_handshake() {
 		resolver: Some(resolver.clone()),
 		..Default::default()
 	};
-	assert!(listen.configured());
 	let serve = listen.load().unwrap();
 	assert!(serve.certificates().fingerprints().is_empty());
 	let client = Arc::new(insecure().build().unwrap());
@@ -574,7 +614,7 @@ fn external_resolver_retains_client_roots() {
 	let key = rustls::sign::CertifiedKey::from_der(vec![cert], key, &crypto::provider()).unwrap();
 	let serve = Listen {
 		resolver: Some(Arc::new(rustls::sign::SingleCertAndKey::from(key))),
-		root: vec![root],
+		client_auth: optional(root),
 		..Default::default()
 	}
 	.load()
@@ -738,18 +778,17 @@ async fn rotating_the_files_reloads_the_served_certificate() {
 }
 
 #[test]
-fn any_client_cert_requires_proof_of_the_leaf_key() {
+fn any_client_certificate_proves_its_leaf_key() {
 	let listen = Listen {
 		generate: vec!["localhost".into()],
-		any_client_cert: true,
+		client_auth: ClientAuth::Any { require: false },
 		..Default::default()
 	};
 	let server = listen.load().unwrap().config(Vec::new()).unwrap();
 	let identity = Identity::generate(["client"]).unwrap();
 	let mut client = Connect {
-		insecure: Some(true),
-		identity: Some(identity.clone()),
-		..Default::default()
+		identity: identity.clone().into(),
+		..insecure()
 	}
 	.build()
 	.unwrap();
@@ -923,13 +962,13 @@ fn both_sides_trace_a_peer_to_their_root() {
 
 	let listen = Listen {
 		generate: vec!["localhost".into()],
-		root: vec![path.clone()],
+		client_auth: optional(path.clone()),
 		..Default::default()
 	};
 	assert_eq!(listen.load().unwrap().peer(chain.clone()).lineage().unwrap(), full);
 
 	let connect = Connect {
-		root: vec![path],
+		trust: rooted(path),
 		..Default::default()
 	};
 	let lineage = || connect.peer(chain.clone()).unwrap().lineage().unwrap();
@@ -1100,11 +1139,12 @@ fn client_certificate_reloads_for_new_handshakes() {
 	let (cert, key) = write_pair(dir.path(), "a");
 	let trigger = ReloadTrigger::default();
 	let config = Connect {
-		insecure: Some(true),
-		cert: Some(cert.clone()),
-		key: Some(key.clone()),
+		identity: ClientIdentity::Files {
+			cert: cert.clone(),
+			key: key.clone(),
+		},
 		reload: Some(trigger.clone()),
-		..Default::default()
+		..insecure()
 	}
 	.build()
 	.unwrap();
@@ -1162,18 +1202,16 @@ fn manual_reload_stops_with_the_last_config() {
 	let root = dir.path().join("root.pem");
 	std::fs::write(&root, signed_certificates().ca).unwrap();
 	let connect = Connect {
-		root: vec![root.clone()],
+		trust: rooted(root.clone()),
+		reload: Some(trigger.clone()),
 		..Default::default()
 	};
-	let mut connect = connect;
-	connect.reload = Some(trigger.clone());
 	let client = connect.build().unwrap();
 	let listen = Listen {
-		root: vec![root.clone()],
+		client_auth: optional(root.clone()),
+		reload: Some(trigger.clone()),
 		..pem_identity(dir.path())
 	};
-	let mut listen = listen;
-	listen.reload = Some(trigger.clone());
 	let serve = listen.load().unwrap();
 	let server = serve.config(Vec::new()).unwrap();
 	let server_roots = serve.0.roots.clone();
@@ -1197,9 +1235,9 @@ fn manual_reload_stops_with_the_last_config() {
 #[usage(settings)]
 struct Cli {
 	#[usage(flatten)]
-	connect: Connect,
+	connect: cli::Connect,
 	#[usage(flatten)]
-	listen: Listen,
+	listen: cli::Listen,
 }
 
 fn parse(args: &[&str]) -> Cli {
@@ -1231,8 +1269,8 @@ fn list_environment_splits_on_commas() {
 /// A host name override that can never be a TLS server name is refused before any dial.
 #[test]
 fn the_client_builder_refuses_an_invalid_host_name() {
-	let mut tls = parse(&["--connect-tls-insecure"]).connect;
-	tls.host_name = Some("not a host".to_string());
+	let flags = parse(&["--connect-tls-insecure", "--connect-tls-host-name=not a host"]).connect;
+	let mut tls = Connect::try_from(flags).unwrap();
 
 	let Err(err) = tls.build() else {
 		panic!("building a client config must refuse an invalid host name");
@@ -1447,7 +1485,7 @@ fn reloadable_identities_disable_resumption() {
 	assert_eq!(kinds(&client, &resuming), (Resumed, Resumed));
 
 	let serve = Listen {
-		root: roots.clone(),
+		client_auth: optional(roots[0].clone()),
 		generate: vec!["localhost".into()],
 		..Default::default()
 	};
@@ -1458,7 +1496,7 @@ fn reloadable_identities_disable_resumption() {
 
 	let reload = Some(ReloadTrigger::default());
 	let rooted = Connect {
-		root: roots,
+		trust: rooted(roots[0].clone()),
 		reload: reload.clone(),
 		..Default::default()
 	};
@@ -1477,8 +1515,7 @@ fn reloadable_identities_disable_resumption() {
 	);
 	let (cert, key) = write_pair(dir.path(), "a");
 	let identity = Connect {
-		cert: Some(cert),
-		key: Some(key),
+		identity: ClientIdentity::Files { cert, key },
 		reload,
 		..insecure()
 	};
@@ -1503,17 +1540,21 @@ fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
 		let serve = Listen {
 			cert: vec![path("server.pem")],
 			key: vec![path("server.key")],
-			root: vec![path("root.pem")],
-			require: true,
+			client_auth: ClientAuth::Roots {
+				roots: vec![path("root.pem")],
+				require: true,
+			},
 			reload: Some(trigger.clone()),
 			..Default::default()
 		}
 		.load()
 		.unwrap();
 		let client = Connect {
-			cert: Some(path("client.pem")),
-			key: Some(path("client.key")),
-			root: vec![path("root.pem")],
+			identity: ClientIdentity::Files {
+				cert: path("client.pem"),
+				key: path("client.key"),
+			},
+			trust: rooted(path("root.pem")),
 			reload: Some(trigger.clone()),
 			..Default::default()
 		}
@@ -1593,7 +1634,7 @@ fn released_spellings_are_reported_not_applied() {
 	let listen = &cli.listen;
 	assert!(listen.cert.is_empty() && listen.key.is_empty() && listen.generate.is_empty());
 
-	let toml: Connect = toml::from_str("disable_verify = true").expect("parse");
+	let toml: cli::Connect = toml::from_str("disable_verify = true").expect("parse");
 	assert_eq!(toml.insecure, None);
 
 	for (reported, lines) in [
@@ -1623,13 +1664,13 @@ fn released_spellings_are_reported_not_applied() {
 	}
 }
 
-/// The public builders refuse a released spelling too, not just the configs that own this
-/// section: moq-cli's `export hls`, like any consumer, flattens these types into its own parser.
+/// Converting refuses a released spelling too, not just the configs that own this section:
+/// moq-cli's `export hls`, like any consumer, flattens these types into its own parser.
 /// An unrefused `--client-tls-root` would fall back to the system store, widening the trust it
 /// was written to narrow, and a dropped `--server-tls-root` leaves the listener accepting
 /// unauthenticated peers. A canonical root beside a released one excuses nothing.
 #[test]
-fn every_builder_refuses_a_released_spelling() {
+fn conversion_refuses_a_released_spelling() {
 	let replaced = |result: Option<Error>, by: &str| {
 		let err = result.expect("a released spelling is refused");
 		assert!(matches!(err, Error::Deprecated(_)), "{err}");
@@ -1640,13 +1681,33 @@ fn every_builder_refuses_a_released_spelling() {
 	for args in [&[released][..], &[canonical, released]] {
 		let tls = parse(args).connect;
 		assert_eq!(tls.root.len(), args.len() - 1);
-		replaced(tls.build().err(), "--connect-tls-root");
+		replaced(Connect::try_from(tls).err(), "--connect-tls-root");
 	}
-	assert!(parse(&[canonical]).connect.deprecated().is_empty());
+	Connect::try_from(parse(&[canonical]).connect).unwrap();
 
 	let tls = parse(&["--server-tls-root=/tmp/ca.pem"]).listen;
-	replaced(tls.load_roots().err(), "--listen-tls-root");
-	replaced(tls.server_config(Vec::new()).err(), "--listen-tls-root");
+	replaced(Listen::try_from(tls).err(), "--listen-tls-root");
+}
+
+/// The flat settings are data: a TOML round trip compares equal, and a changed value does not.
+#[test]
+fn flags_round_trip_through_toml() {
+	let cli = parse(&[
+		"--connect-tls-root=ca.pem",
+		"--connect-tls-system-roots=false",
+		"--connect-tls-cert=client.pem",
+		"--connect-tls-key=client.key",
+		"--connect-tls-host-name=relay.example.com",
+		"--listen-tls-cert=a.pem,b.pem",
+		"--listen-tls-key=a.key,b.key",
+		"--listen-tls-generate=localhost",
+		"--listen-tls-root=clients.pem",
+	]);
+	let connect: cli::Connect = toml::from_str(&toml::to_string(&cli.connect).unwrap()).unwrap();
+	assert_eq!(connect, cli.connect);
+	let listen: cli::Listen = toml::from_str(&toml::to_string(&cli.listen).unwrap()).unwrap();
+	assert_eq!(listen, cli.listen);
+	assert_ne!(listen, cli::Listen::default());
 }
 
 /// Write a certificate for `key` that expires at `not_after`.

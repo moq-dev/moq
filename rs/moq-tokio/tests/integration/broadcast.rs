@@ -593,9 +593,10 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 		Ok::<_, anyhow::Error>(())
 	});
 
-	let mut config = client_config();
-	config.backoff.healthy = Some(HEALTHY.into());
-	let connection = config.init(Default::default()).unwrap().connect(url("https", addr));
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = client_config();
+	config.healthy = Some(HEALTHY);
+	let connection = config.init().unwrap().connect(url("https", addr));
 	let connection = within("connect", connection).await.unwrap();
 	within("accept", accepts.recv()).await.unwrap();
 	kio::clock::sleep(HEALTHY).await;

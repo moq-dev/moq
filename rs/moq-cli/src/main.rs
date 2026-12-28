@@ -116,10 +116,10 @@ impl Net {
 		server.listen = config;
 		let listen = &mut server.listen;
 		if listen.serves_quic() || (listen.tcp.bind.is_some() && listen.tcp.tls == Some(true)) {
-			server.tls =
-				Some(std::mem::take(&mut listen.tls).load().context(
-					"check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root",
-				)?);
+			let tls = moq_tokio::tls::Listen::try_from(std::mem::take(&mut listen.tls))
+				.and_then(|tls| tls.load())
+				.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
+			server.tls = Some(tls);
 		}
 		server.admission = admission;
 		server.quic = self.quic.clone();
@@ -162,7 +162,10 @@ async fn spawn_server(
 	let node = moq.cluster.node.clone().unwrap_or_default();
 	let auth = match moq.auth.is_empty() && !moq.server.has_explicit_bind() {
 		true => moq_relay::auth::Auth::refuse(node),
-		false => moq.auth.init(node, &moq.client.tls, moq.client_ca())?,
+		false => {
+			let tls = moq.client.tls.clone().try_into()?;
+			moq.auth.init(node, &tls, moq.client_ca())?
+		}
 	};
 	// Advertise before accepting, so a `/.cluster` dial is verified against a
 	// live credential rather than refused as "LAN discovery is not enabled".
@@ -727,7 +730,9 @@ async fn spawn_moq(
 	directions: Directions,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Attached> {
-	let cluster = cluster.with_connect(moq.client.clone(), moq.quic.clone());
+	let mut template = moq_tokio::client::Config::from(moq.client.clone());
+	template.quic = moq.quic.clone();
+	let cluster = cluster.with_connect(template);
 	let origin = cluster.origin.clone();
 
 	// Built only to dial `--connect`: the cluster binds its own client from the

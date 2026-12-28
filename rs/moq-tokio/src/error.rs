@@ -138,7 +138,8 @@ pub enum Error {
 	#[error("quic.keylog needs a nonempty path; boolean keylog settings require SSLKEYLOGFILE")]
 	KeylogUnset,
 
-	/// A zero `Backoff::healthy`, which would count every session as healthy.
+	/// A zero [`client::Config::healthy`](crate::client::Config::healthy), which would count every
+	/// session as healthy.
 	#[error("the healthy backoff bar must be non-zero")]
 	BackoffHealthy,
 

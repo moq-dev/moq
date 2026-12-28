@@ -102,13 +102,9 @@ impl Workers {
 		mut group: kuic_sock::shard::Bound,
 		pin: bool,
 	) -> Result<Self> {
-		if server.tls.is_some() && server.listen.tls.configured() {
-			return Err(crate::tls::Error::ConflictingServe.into());
-		}
-		if server.tls.is_none() {
-			server.tls = Some(server.listen.tls.load()?);
-			server.listen.tls = Default::default();
-		}
+		// Loaded once, so every worker serves from the same live resolver.
+		server.tls = Some(server.load_tls()?);
+		server.listen.tls = Default::default();
 
 		let cores = pin.then(cores).unwrap_or_default();
 

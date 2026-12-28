@@ -180,7 +180,7 @@ fn default_bind() -> net::SocketAddr {
 ///
 /// Still parsed, and still carrying their original env vars, so a process can name
 /// the replacement and stop. Nothing reads the values: see [`Config::deprecated`].
-#[derive(Clone, Debug, Default, usage_rs::Args)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub(crate) struct Legacy {
 	#[usage(
@@ -388,7 +388,7 @@ mod test;
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
 /// `#[usage(flatten)]`. Which peer to dial is a [`Target`]; a binary that dials one
 /// peer flattens both as a [`Peer`]. The accept side is [`crate::listen::Config`].
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -503,24 +503,10 @@ pub struct Config {
 	#[serde(skip)]
 	pub ietf: bool,
 
-	/// Decline MoQ Solicit, acting as a moq-transport peer without it. Behind the
-	/// `test-support` feature: a test's door, not a setting.
-	#[cfg(feature = "test-support")]
-	#[usage(skip)]
-	#[serde(skip)]
-	pub decline_solicit: bool,
-
-	/// The implementation to advertise in SETUP, as space-separated `name/version`
-	/// product tokens. `None` advertises [`moq_net::IMPLEMENTATION`]; empty advertises
-	/// nothing. Set by the embedding binary, not configured.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub implementation: Option<String>,
-
 	/// TLS trust and client-certificate settings (`--connect-tls-*`).
 	#[usage(flatten)]
 	#[serde(default)]
-	pub tls: crate::tls::Connect,
+	pub tls: crate::tls::cli::Connect,
 
 	/// The released reconnect key, parsed only to explain its removal.
 	///
@@ -651,7 +637,7 @@ pub struct Resolved {
 /// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
 /// template those flags combine with is [`Config`], and [`Peer`] holds both.
 #[serde_with::serde_as]
-#[derive(Clone, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -722,7 +708,7 @@ impl Target {
 /// Flattens a [`Target`] and the [`Config`] template into one section, so a file
 /// writes `url`, `tokens`, and the dial knobs side by side. A key neither one knows
 /// is refused, as each refuses on its own.
-#[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(try_from = "PeerFile")]
 #[non_exhaustive]

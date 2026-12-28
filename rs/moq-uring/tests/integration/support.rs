@@ -42,7 +42,7 @@ impl Certs {
 /// A client TLS policy offering `alpn` and trusting whatever certificate the server presents.
 pub fn client_tls(alpn: &[&str]) -> std::sync::Arc<rustls::ClientConfig> {
 	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
+	tls.trust = moq_tokio::tls::Trust::Insecure;
 	let mut tls = tls.build().expect("client tls");
 	tls.alpn_protocols = alpn.iter().map(|proto| proto.as_bytes().to_vec()).collect();
 	std::sync::Arc::new(tls)
@@ -97,7 +97,7 @@ pub async fn web_connect(
 		.expect("an address");
 
 	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
+	tls.trust = moq_tokio::tls::Trust::Insecure;
 	let mut crypto = tls.build().expect("tls");
 	crypto.alpn_protocols = vec![web::ALPN.as_bytes().to_vec()];
 	let mut config = driver::client::Config::new(std::sync::Arc::new(crypto));

@@ -236,7 +236,7 @@ async fn accept_one(server: &mut Server, tls: Option<&tokio_rustls::TlsConnector
 fn tls_fixture() -> (std::sync::Arc<rustls::ServerConfig>, tokio_rustls::TlsConnector) {
 	let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
 	let mut connect = moq_tokio::tls::Connect::default();
-	connect.fingerprint = vec![identity.fingerprint().to_string()];
+	connect.trust = moq_tokio::tls::Trust::fingerprints([identity.fingerprint()]).unwrap();
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.identity = Some(identity);
 	let connector = std::sync::Arc::new(connect.build().unwrap()).into();

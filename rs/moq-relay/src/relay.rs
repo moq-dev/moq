@@ -2,7 +2,8 @@
 //!
 //! [`Relay::load`] turns a [`Config`] into the running pieces (server, auth,
 //! cluster, stats, internal + web listeners), and [`Relay::run`] drives
-//! them. `main.rs` is a thin wrapper over the two.
+//! them. `main.rs` is a thin wrapper over the two. [`Relay::builder`] is `load` for
+//! an embedder with more to say than a [`Config`] can.
 //!
 //! # Why this is a type and not just `main`
 //!
@@ -25,7 +26,7 @@ use std::{pin::Pin, task::Poll};
 use anyhow::Context;
 use axum::Router;
 
-use crate::{Config, Connection, auth, auth::Admissions, cluster, internal, shutdown, web};
+use crate::{Builder, Config, Connection, auth, auth::Admissions, cluster, internal, shutdown, web};
 
 /// A handle that waits until a relay has finished startup.
 #[derive(Clone)]
@@ -132,26 +133,37 @@ pub struct Relay {
 }
 
 impl Relay {
-	/// Assemble a relay from its configuration: bind the listeners, resolve
-	/// auth, and build the cluster with its cache and stats attached.
-	///
-	/// This performs the side effects of starting up (binding every socket,
-	/// reading key material), so a returned `Relay` reports its ephemeral ports and
-	/// a taken port fails here. Nothing runs yet: the cluster's
-	/// [`Driver`](crate::cluster::Driver), which holds the origin's lifecycle work and
-	/// the cache governor and stats publisher, is only stored, and no session is admitted until
-	/// [`Self::run`] drives both.
+	/// Assemble a relay from its configuration alone: [`Self::builder`] with nothing added.
 	pub fn load(config: Config) -> impl Future<Output = anyhow::Result<Self>> + Send {
-		// Only a pointer reaches the caller: a debug build reserves room in the
-		// awaiting poll frame for each copy of an awaited future, and an embedder's
-		// main thread pays for that frame.
-		Box::pin(Self::load_inner(config))
+		Self::builder(config).load()
 	}
 
-	async fn load_inner(config: Config) -> anyhow::Result<Self> {
-		let resolved = config.resolve()?;
-		let resolved_config = Box::new(Config::clone(&resolved));
-		let config = resolved.into_inner();
+	/// Start from `config`, to add what no flag or file can say: crypto providers,
+	/// certificate resolvers, stats observers, and the like. Finish with
+	/// [`Builder::load`].
+	pub fn builder(config: Config) -> Builder {
+		config.into()
+	}
+
+	pub(crate) async fn assemble(builder: Builder) -> anyhow::Result<Self> {
+		let resolved = builder.resolve()?;
+		let resolved_config = Box::new(resolved.config.clone());
+		// A stream-only relay has no port to advertise; `Config::resolve` refused LAN
+		// discovery for it.
+		let pins_lan_fingerprint = resolved.pins_lan_fingerprint();
+		let crate::config::Resolved {
+			mut config,
+			quic,
+			tls: mut listen_tls,
+			connect_tls,
+			implementation,
+			healthy,
+			cluster_shutdown,
+			cluster_provider,
+			stats: stats_hooks,
+			https: https_hooks,
+		} = resolved;
+		config.quic = quic;
 		let drain_timeout = config.drain_timeout();
 		// The name this relay reports in every auth request: the stats node label,
 		// else the cluster node URL, else nothing.
@@ -169,19 +181,16 @@ impl Relay {
 				(auth, Some(admissions))
 			}
 			false => {
-				let client_ca = !(config.listen.tls.root.is_empty()
-					&& config.web.https.root.is_empty()
-					&& config.cluster.listen.root.is_empty());
-				(config.auth.init(node, &config.connect.tls, client_ca)?, None)
+				let client_ca = matches!(listen_tls.client_auth, moq_tokio::tls::ClientAuth::Roots { .. })
+					|| !config.web.https.root.is_empty()
+					|| !config.cluster.listen.root.is_empty();
+				(config.auth.init(node, &connect_tls, client_ca)?, None)
 			}
 		};
 
 		// Bind each transport to the same drain that will supervise its sessions.
 		let (mut shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
-		shutdown_trigger.cluster = config
-			.cluster_shutdown
-			.clone()
-			.map(|peers| peers.with_external(&shutdown));
+		shutdown_trigger.cluster = cluster_shutdown.map(|peers| peers.with_external(&shutdown));
 		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown);
 		let handshake_timeout = config.listen.resolved_timeout()?;
 
@@ -196,18 +205,17 @@ impl Relay {
 		// Load once for all workers and streams, leaving plaintext-only configurations
 		// intact for the server to reject unused TLS settings.
 		let mut listen = config.listen.clone();
-		if config.web.https.generated.is_some() {
+		if let Some(generated) = &https_hooks.generated {
 			// Already generated, and HTTPS serves it even with no TLS listener here.
 			listen.tls.generate.clear();
+			listen_tls.generate.clear();
+			listen_tls.identity = Some(generated.clone());
 		}
-		let tcp_tls = listen.tcp.bind.is_some() && listen.tcp.tls == Some(true);
-		let served = (config.runtime.workers().is_some() || listen.serves_quic() || tcp_tls)
+		let served = config
+			.serves_tls()
 			.then(|| {
-				let mut tls = std::mem::take(&mut listen.tls);
-				if let Some(generated) = &config.web.https.generated {
-					tls.identity = Some(generated.clone());
-				}
-				tls.load()
+				listen.tls = Default::default();
+				listen_tls.load()
 			})
 			.transpose()
 			.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
@@ -227,6 +235,7 @@ impl Relay {
 				let mut server = moq_tokio::server::Config::default();
 				server.listen = listen.clone();
 				server.tls = served.clone();
+				server.implementation = Some(implementation.clone());
 				server.quic = config.quic.clone();
 				server.admission = shutdown.admission.clone();
 				server.demux = demux.clone();
@@ -258,6 +267,7 @@ impl Relay {
 				server.listen = listen.clone();
 				server.quic = config.quic.clone();
 				server.tls = served.clone();
+				server.implementation = Some(implementation.clone());
 				server.demux = demux.clone();
 				server.link = link;
 				Some(
@@ -283,6 +293,7 @@ impl Relay {
 		}
 		server_config.listen = listen;
 		server_config.tls = served;
+		server_config.implementation = Some(implementation.clone());
 		server_config.quic = config.quic.clone();
 		server_config.admission = shutdown.admission.clone();
 		server_config.demux = demux.clone();
@@ -294,14 +305,19 @@ impl Relay {
 
 		// The cluster's own listener, on the shared runtime whichever backend serves
 		// the public port: its peers are few, and it has its own identity to serve.
-		let peers = match config.cluster.listen.server(&config.listen) {
-			Some(listen) => {
+		let peers = match config.cluster.listen.server(&config.listen, cluster_provider) {
+			Some((listen, tls)) => {
 				let mut peers = moq_tokio::server::Config::default();
 				peers.listen = listen;
+				peers.implementation = Some(implementation.clone());
 				peers.quic = config.quic.clone();
 				peers.admission = peer_shutdown.admission.clone();
 				peers.link = link;
-				Some(peers.init().context(
+				let peers = tls.load().map_err(moq_tokio::Error::from).and_then(|tls| {
+					peers.tls = Some(tls);
+					peers.init()
+				});
+				Some(peers.context(
 					"failed to start the cluster listener (--cluster-listen-cert, --cluster-listen-key, --cluster-listen-root)",
 				)?)
 			}
@@ -330,13 +346,10 @@ impl Relay {
 			(None, Some(certificates)) => certificates,
 			(None, None) => server.certificates(),
 		};
-		// A stream-only relay has no port to advertise; `Config::resolve` refused LAN
-		// discovery for it.
-		let generated = config.pins_lan_fingerprint();
 		let advertise = addr.map(|addr| {
 			let advertise = crate::cluster::LanAdvertise::new(addr.port());
 			match certificates.fingerprints().into_iter().next() {
-				Some(fingerprint) if generated => advertise.with_fingerprint(fingerprint),
+				Some(fingerprint) if pins_lan_fingerprint => advertise.with_fingerprint(fingerprint),
 				_ => advertise,
 			}
 		});
@@ -344,7 +357,9 @@ impl Relay {
 			.with_cache(cache)
 			.with_stats(config.stats);
 		cluster_options.kixel = config.kixel;
-		cluster_options.implementation = config.listen.implementation.clone();
+		cluster_options.implementation = Some(implementation.clone());
+		cluster_options.stats_registry = stats_hooks.registry;
+		cluster_options.stats_observer = stats_hooks.observer;
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());
@@ -356,7 +371,14 @@ impl Relay {
 			alone
 		});
 		let (cluster, driver) = cluster::Cluster::new(cluster_options)?;
-		let mut cluster = cluster.with_connect(config.connect.clone(), config.quic.clone());
+		let mut client = moq_tokio::client::Config::default();
+		client.connect = config.connect;
+		client.connect.tls = Default::default();
+		client.tls = Some(connect_tls);
+		client.implementation = Some(implementation.clone());
+		client.healthy = healthy;
+		client.quic = config.quic.clone();
+		let mut cluster = cluster.with_connect(client);
 		cluster.shared_mut().handoff = config.handoff.socket.is_some();
 		// Every cluster dial leaves from the socket peers reach this node at, so a NAT in
 		// front of it admits their replies and dials alike: the cluster port when there is
@@ -396,6 +418,8 @@ impl Relay {
 		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
 			.with_listen(&config.listen)?
+			.with_implementation(implementation)
+			.with_hooks(https_hooks)
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
 			.with_tls_acceptor(tls_acceptor)
@@ -581,7 +605,7 @@ impl Relay {
 	}
 
 	/// Starts graceful shutdown. By default even sessions accepted during the
-	/// drain receive a GOAWAY. With [`Config::cluster_shutdown`], new external
+	/// drain receive a GOAWAY. With [`Builder::with_cluster_shutdown`], new external
 	/// connections are refused immediately and peers drain separately.
 	/// Clone the trigger before [`Self::run`] consumes the relay.
 	pub fn shutdown_trigger(&self) -> &shutdown::Trigger {
@@ -666,8 +690,9 @@ impl Relay {
 	/// everything is up. Returns once a drain started by a signal (see
 	/// [`Self::with_signals`]) or [`shutdown::Trigger::start`] ends, as soon as
 	/// every session has left and every public HTTP response has ended, or at the
-	/// drain deadline, with every listener released and every worker joined. With [`Config::cluster_shutdown`], waits
-	/// for both drains, keeping the cluster running between them.
+	/// drain deadline, with every listener released and every worker joined. With
+	/// [`Builder::with_cluster_shutdown`], waits for both drains, keeping the cluster
+	/// running between them.
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
 	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.

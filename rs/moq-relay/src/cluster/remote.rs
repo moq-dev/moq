@@ -562,18 +562,19 @@ impl Cluster {
 	///
 	/// A LAN `target` keeps only request-path versions, and without a dialer binds an
 	/// ephemeral port beside the static peers' socket. A `target` fingerprint is
-	/// pinned on a clean TLS config, so the relay's CA roots cannot combine with it.
+	/// pinned on a clean TLS policy, which presents no client certificate.
 	pub(super) fn peer_config(
 		&self,
 		ephemeral: bool,
 		target: Option<&DialTarget>,
 	) -> anyhow::Result<moq_tokio::client::Config> {
-		let mut connect = self
+		let mut config = self
 			.shared
 			.connect
 			.as_deref()
 			.cloned()
 			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
+		let connect = &mut config.connect;
 		let lan = target.is_some_and(|target| target.lan);
 		// LAN-only startup validates the template on the same kind of ephemeral
 		// socket as the actual LAN dials, leaving a configured fixed port alone.
@@ -596,15 +597,12 @@ impl Cluster {
 		}
 		if let Some(fingerprint) = target.and_then(|target| target.fingerprint.as_deref()) {
 			let mut pinned = moq_tokio::tls::Connect::default();
-			pinned.provider = connect.tls.provider;
-			pinned.fingerprint = vec![fingerprint.to_string()];
-			connect.tls = pinned;
+			pinned.provider = config.resolve_tls()?.provider;
+			pinned.trust = moq_tokio::tls::Trust::fingerprints([fingerprint])?;
+			config.connect.tls = Default::default();
+			config.tls = Some(pinned);
 		}
-		let mut quic = self.shared.quic.as_deref().cloned().unwrap_or_default();
-		self.shared.peer_quic.dial(&mut quic);
-		let mut config = moq_tokio::client::Config::default();
-		config.connect = connect;
-		config.quic = quic;
+		self.shared.peer_quic.dial(&mut config.quic);
 		config.dialer = self.shared.dialer.clone();
 		#[cfg(feature = "test-support")]
 		{

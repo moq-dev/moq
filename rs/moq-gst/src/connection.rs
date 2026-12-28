@@ -116,7 +116,6 @@ impl Settings {
 		// Tests sit out short backoffs instead of the real seconds; elements expose none of these.
 		#[cfg(test)]
 		{
-			connect.backoff.healthy = Some(TEST_HEALTHY.into());
 			connect.backoff.initial = Some(Duration::from_millis(10).into());
 			connect.backoff.max = Some(Duration::from_millis(50).into());
 		}
@@ -137,6 +136,20 @@ impl Settings {
 			.then(|| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
 		Ok((connect, quic))
 	}
+}
+
+/// Build the client an element dials with.
+pub(crate) fn client(
+	connect: moq_tokio::connect::Config,
+	quic: moq_tokio::quic::Config,
+) -> moq_tokio::Result<moq_tokio::Client> {
+	let mut config = moq_tokio::client::Config::from(connect);
+	config.quic = quic;
+	#[cfg(test)]
+	{
+		config.healthy = Some(TEST_HEALTHY);
+	}
+	config.init()
 }
 
 /// Wait until the reconnect loop `monitor` follows has closed.

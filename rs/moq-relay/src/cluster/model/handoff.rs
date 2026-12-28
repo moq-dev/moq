@@ -52,7 +52,7 @@ impl Handoff {
 		options.shutdown = Some(shutdown.clone());
 		let (cluster, driver) = Cluster::new(options).unwrap();
 		drop(spawn(async move { driver.run().await.unwrap() }));
-		let cluster = cluster.with_connect(Default::default(), Default::default());
+		let cluster = cluster.with_connect(Default::default());
 		let target = DialTarget::parse(&net.url("b")).unwrap();
 		let key = target.key.clone();
 		let own = tokio::sync::watch::Sender::new(DialTarget {

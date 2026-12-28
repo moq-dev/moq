@@ -173,10 +173,10 @@ impl Tls {
 		found
 	}
 
-	fn into_config(self) -> anyhow::Result<moq_tokio::tls::Listen> {
+	fn into_config(self) -> anyhow::Result<moq_tokio::tls::cli::Listen> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		let mut config = moq_tokio::tls::Listen::default();
+		let mut config = moq_tokio::tls::cli::Listen::default();
 		config.cert = self.cert;
 		config.key = self.key;
 		config.generate = self.generate;
@@ -311,7 +311,7 @@ pub async fn export(
 		Some(listen) => Some(serve(server.clone(), listen, tls, &args.cors)?),
 		None => {
 			anyhow::ensure!(
-				tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() && tls.root.is_empty(),
+				!tls.configured(),
 				"the HLS listener's TLS flags only apply with `export hls --hls-listen`"
 			);
 			anyhow::ensure!(
@@ -376,7 +376,7 @@ fn server(
 fn serve(
 	server: moq_hls::Server,
 	listen: SocketAddr,
-	tls: moq_tokio::tls::Listen,
+	tls: moq_tokio::tls::cli::Listen,
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = cors.layer(server.router(), &[Method::GET])?;
@@ -385,7 +385,8 @@ fn serve(
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 		Some(
-			tls.server_config(alpn)
+			moq_tokio::tls::Listen::try_from(tls)
+				.and_then(|tls| tls.server_config(alpn))
 				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
 		)
 	};

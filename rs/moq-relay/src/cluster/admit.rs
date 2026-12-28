@@ -50,7 +50,7 @@ impl Admitted {
 	/// origins on the [`moq_net::Server`]. Each request is checked against the live
 	/// grant, so lease updates and in-band AUTH can widen or narrow publish and
 	/// subscribe prefixes without reconnecting. Counts the session before the SETUP
-	/// reply in the external drain, or the [cluster drain](crate::Config::cluster_shutdown)
+	/// reply in the external drain, or the [cluster drain](crate::Builder::with_cluster_shutdown)
 	/// for a link grant. Abandons a reply pending at that drain's deadline, then holds
 	/// the session with [`supervise`](crate::supervise), which brings re-checks,
 	/// revocation, and the drain's GOAWAY. Pass the `registration` from

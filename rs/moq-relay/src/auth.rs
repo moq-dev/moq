@@ -41,7 +41,7 @@ pub(crate) const RELAY: &str = concat!("moq-relay/", env!("CARGO_PKG_VERSION"));
 /// Where every session's grant comes from. Exactly one of `url` and the public
 /// prefixes is set; [`validate`](Self::validate) refuses anything else.
 #[serde_as]
-#[derive(usage_rs::Args, Clone, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]

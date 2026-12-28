@@ -4,7 +4,7 @@
 
 Gate `moq-relay`'s standalone server dependencies (HTTP/WebSocket server `web`: `axum`, `axum-server`, `tower-service`; Prometheus `/metrics` encoder `metrics`: `prometheus-client`; Linux `io_uring` workers `uring`: `moq-uring`; and TOML config parsing `toml`: `dep:toml`, `moq-tokio/toml`) behind Cargo features in `0.23` (`phase = "breaking"`), on by default for the `moq-relay` binary and opt-out via `default-features = false` for embedded library consumers (such as `kixel-ai/kixel.ai`) that run `moq_relay::Relay` in-process and serve their own HTTP.
 
-Non-goals: redesigning `moq_relay::Config`'s programmatic hooks (tracked in [Move moq_relay::Config programmatic hooks onto a builder](/quest/0.23/relay-programmatic-builder.md)) or narrowing `moq-relay`'s crate root globs (tracked in [Narrow public crate roots](/quest/0.23/narrow-rust-crate-roots.md)); changing runtime behavior for default-feature builds or the `moq-relay` binary.
+Non-goals: narrowing `moq-relay`'s crate root globs (tracked in [Narrow public crate roots](/quest/0.23/narrow-rust-crate-roots.md)); changing runtime behavior for default-feature builds or the `moq-relay` binary.
 
 ## Plan
 
@@ -44,7 +44,6 @@ Public API: breaking (gates `moq_relay::web`, Prometheus metrics encoding, Linux
 
 ## Related
 
-- [Move moq_relay::Config programmatic hooks onto a builder and simplify tls::Listen client auth](/quest/0.23/relay-programmatic-builder.md) - companion `0.23` embedder config cleanup
 - [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - companion `0.23` `moq-relay` crate-surface cleanup
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` feature-default cleanup
 - [Feature-gate mdns-sd and reqwest in moq-tokio](/quest/0.23/tokio-mdns-and-http-cert-features.md) - gates `mdns` and `http-cert` in `moq-tokio` while keeping both enabled for default `moq-relay`

@@ -405,8 +405,9 @@ impl Client {
 	fn new(config: MoqClientConfig) -> Result<Self, MoqError> {
 		let _guard = crate::ffi::enter();
 
-		let mut connect = moq_tokio::connect::Config::default();
-		connect.implementation = Some(implementation(config.implementation.as_deref())?);
+		let mut client = moq_tokio::client::Config::default();
+		client.implementation = Some(implementation(config.implementation.as_deref())?);
+		let connect = &mut client.connect;
 		if let Some(bind) = config.bind {
 			let bind = bind.parse().map_err(|err| MoqError::Config {
 				reason: format!("invalid bind address {bind}: {err}"),
@@ -435,12 +436,12 @@ impl Client {
 
 		config.backoff.apply(&mut connect.backoff)?;
 
-		let quic = config.quic.try_into()?;
+		client.quic = config.quic.try_into()?;
 
 		// Building the endpoint here, not at connect, is what surfaces an unreadable
 		// certificate or a half-configured mTLS identity from `new`.
-		let client = connect
-			.init(quic)
+		let client = client
+			.init()
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?

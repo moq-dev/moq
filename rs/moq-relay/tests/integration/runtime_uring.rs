@@ -887,9 +887,7 @@ async fn uring_forwards_the_setup_token() {
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	let tls = config.tls.build().unwrap();
+	let tls = crate::insecure_tls();
 	let client =
 		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
 	for webtransport in [false, true] {
@@ -1026,9 +1024,7 @@ fn uring_workers_bound_stalled_handshakes() {
 		let running = tokio::spawn(relay.run());
 		ready.wait().await.expect("relay ready");
 
-		let mut config = moq_tokio::connect::Config::default();
-		config.tls.insecure = Some(true);
-		let tls = config.tls.build().expect("tls config");
+		let tls = crate::insecure_tls();
 		let crypto = |alpn: &[u8]| {
 			let mut tls = tls.clone();
 			tls.alpn_protocols = vec![alpn.to_vec()];

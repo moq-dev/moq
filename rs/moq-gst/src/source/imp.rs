@@ -234,7 +234,7 @@ fn connect(
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
 	let quic = settings.quic.clone();
-	let client = config.init(quic)?.with_subscriber(origin);
+	let client = crate::connection::client(config, quic)?.with_subscriber(origin);
 	let connection = client.connect(settings.url.clone());
 	Ok((client, connection, consumer))
 }

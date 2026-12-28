@@ -48,7 +48,7 @@ fn programmatic_peers_require_named_stats() {
 		options.stats.mode = Some(crate::stats::Mode::Full);
 		options.stats.node = node.map(str::to_owned);
 		let (cluster, _driver) = Cluster::new(options).unwrap();
-		let cluster = cluster.with_connect(Default::default(), Default::default());
+		let cluster = cluster.with_connect(Default::default());
 		let dial = cluster.connect(Peer::new("https://peer.example"));
 		assert_eq!(dial.is_ok(), node == Some("west"), "{node:?}");
 	}
@@ -58,9 +58,9 @@ fn programmatic_peers_require_named_stats() {
 fn register_peer_without_runtime() {
 	let (cluster, _driver) = Cluster::new(Options::default()).unwrap();
 	let traces = tempfile::tempdir().unwrap();
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.qlog = Some(traces.path().to_owned());
-	let cluster = cluster.with_connect(Default::default(), quic);
+	let mut client = moq_tokio::client::Config::default();
+	client.quic.qlog = Some(traces.path().to_owned());
+	let cluster = cluster.with_connect(client);
 	let dial = cluster.connect(Peer::new("https://peer.example?jwt=secret")).unwrap();
 	assert!(traces.path().read_dir().unwrap().next().is_none());
 	assert_eq!(format!("{dial:?}"), r#"Dial(PeerKey("https://peer.example/"))"#);
@@ -78,7 +78,7 @@ async fn peer_handles_restore_policy_and_respect_other_sources() {
 	let cluster = Cluster::spawn(Options::new(config)).unwrap();
 	let peer = Peer::new("https://peer.example").with_cost(3);
 	assert!(cluster.connect(peer.clone()).is_err());
-	let cluster = cluster.with_connect(Default::default(), Default::default());
+	let cluster = cluster.with_connect(Default::default());
 	let _own = cluster.connect(Peer::new("https://SELF.example:443/")).unwrap();
 	let static_peer = cluster
 		.connect(Peer::new("https://static.example").with_cost(1))
@@ -128,7 +128,7 @@ async fn idle_mesh_leaves_a_fixed_bind_to_its_owner() {
 	connect.bind = Some(owner.local_addr().unwrap());
 	let mut cluster = Cluster::spawn(Options::new(Config::default()))
 		.unwrap()
-		.with_connect(connect, Default::default());
+		.with_connect(connect.into());
 	let started = cluster.clone().start().await.unwrap();
 	let peer = Peer::new("https://peer.example");
 	assert!(cluster.connect(peer.clone()).is_err());
@@ -319,7 +319,7 @@ fn cluster_tier_is_reserved_before_the_first_dial() {
 	let options = |max_tiers| {
 		let mut options = with_stats();
 		options.config.tier = Some("peer".into());
-		options.stats.registry.max_tiers = max_tiers;
+		options.stats_registry.max_tiers = max_tiers;
 		options
 	};
 	assert!(Cluster::new(options(0)).is_err());
@@ -454,18 +454,12 @@ async fn only_peers_publish_under_the_stats_prefix() {
 /// `.stats/node` under it, cannot publish there, and generates no traffic row.
 #[tokio::test(start_paused = true)]
 async fn a_root_reads_its_own_stats() {
-	let mut config = crate::stats::Config {
-		mode: Some(crate::stats::Mode::Full),
-		roots: true,
-		..Default::default()
-	};
-	let direct = config
-		.registry
-		.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
-	let mounted = config
-		.registry
-		.track_excluded_egress("a/.stats".parse().unwrap(), Tier::default());
-	let cluster = Cluster::spawn(Options::default().with_stats(config)).expect("cluster");
+	let mut options = with_stats();
+	options.stats.roots = true;
+	let registry = &mut options.stats_registry;
+	let direct = registry.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+	let mounted = registry.track_excluded_egress("a/.stats".parse().unwrap(), Tier::default());
+	let cluster = Cluster::spawn(options).expect("cluster");
 	let grant = || moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 	let lease = |root| auth::Lease::new(root, moq_auth::lease::Consumer::fixed(grant())).unwrap();
 	let (a, b) = (lease("/a"), lease("/b"));
@@ -1498,7 +1492,7 @@ async fn lan_startup_names_what_is_missing() {
 			cluster = cluster.with_advertise(LanAdvertise::new(4443));
 		}
 		if connect {
-			cluster = cluster.with_connect(Default::default(), Default::default());
+			cluster = cluster.with_connect(Default::default());
 		}
 		let err = cluster.start().await.expect_err(needle).to_string();
 		assert!(err.contains(needle) && !err.contains("--cluster-lan-secret"), "{err}");
@@ -1632,7 +1626,7 @@ async fn remote_plaintext_api_refuses_startup() {
 		config.api.url = Some(url.into());
 		let result = new_cluster(config)
 			.unwrap()
-			.with_connect(Default::default(), Default::default())
+			.with_connect(Default::default())
 			.start()
 			.await;
 		let Err(err) = result else { panic!("accepted {url}") };
@@ -1728,7 +1722,7 @@ async fn lan_cluster_path_carries_broadcasts_both_ways() {
 
 	let connect = moq_tokio::connect::Config::default();
 	let fingerprint = fingerprint
-		.with_connect(connect, Default::default())
+		.with_connect(connect.into())
 		.with_advertise(LanAdvertise::new(port).with_fingerprint(fp.clone()));
 	let url: Url = format!("moqt://127.0.0.1:{port}{CLUSTER_PATH}/listener-proof")
 		.parse()
@@ -1924,7 +1918,7 @@ async fn rotate_over(version: &'static str, new: Option<&'static str>, refuse: u
 
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.version = vec![version.parse().unwrap()];
-	let a = spawn(net.options("a", &[])).with_connect(connect, Default::default());
+	let a = spawn(net.options("a", &[])).with_connect(connect.into());
 	let peer = Peer::new(net.url("b"));
 	let mut handle = a.connect(peer.clone().with_token("old")).unwrap();
 	let started = a.clone().start().await.unwrap();
@@ -2053,9 +2047,7 @@ async fn an_undialable_static_peer_fails_startup() {
 		};
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.websocket.enabled = websocket;
-		let cluster = new_cluster(config)
-			.expect("cluster")
-			.with_connect(connect, Default::default());
+		let cluster = new_cluster(config).expect("cluster").with_connect(connect.into());
 		let Err(err) = cluster.start().await else {
 			panic!("{peer} started");
 		};
@@ -2073,7 +2065,7 @@ async fn an_undialable_late_peer_is_not_redialed() {
 	moq_tokio::crypto::install_default();
 	let cluster = new_cluster(Config::default())
 		.expect("cluster")
-		.with_connect(Default::default(), Default::default());
+		.with_connect(Default::default());
 	let logs = crate::connection::logs::Logs::default();
 	let _capture = logs.capture();
 	let mut target = DialTarget::parse("ftp://peer.example/").unwrap();
@@ -2119,9 +2111,7 @@ async fn a_failed_start_leaves_the_dial_bind_free() {
 			.local_addr()
 			.expect("probe addr"),
 	);
-	let cluster = new_cluster(config)
-		.expect("cluster")
-		.with_connect(connect, Default::default());
+	let cluster = new_cluster(config).expect("cluster").with_connect(connect.into());
 
 	let err = cluster.clone().start().await.expect_err("the token file is missing");
 	assert!(format!("{err:#}").contains("cluster token"), "{err:#}");
@@ -2199,9 +2189,9 @@ async fn cancelling_run_stops_its_dynamic_dials() {
 		},
 		..Default::default()
 	};
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.idle_timeout = Some((IDLE).into());
-	let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
+	let mut client = moq_tokio::client::Config::from(connect);
+	client.quic.idle_timeout = Some((IDLE).into());
+	let cluster = new_cluster(config).expect("cluster").with_connect(client);
 	let started = cluster.clone().start().await.expect("start");
 	let running = tokio::spawn(crate::task::boxed(started.run()));
 
@@ -2241,8 +2231,8 @@ async fn a_critical_failure_closes_the_dials() {
 		connect: vec![Peer::new(format!("moql://127.0.0.1:{port}/"))],
 		..Default::default()
 	};
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.idle_timeout = Some((IDLE).into());
+	let mut client = moq_tokio::client::Config::from(connect);
+	client.quic.idle_timeout = Some((IDLE).into());
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(1)
 		.enable_all()
@@ -2250,7 +2240,7 @@ async fn a_critical_failure_closes_the_dials() {
 		.expect("dialer runtime");
 	let (cluster, running) = runtime
 		.spawn(async move {
-			let cluster = new_cluster(config).expect("cluster").with_connect(connect, quic);
+			let cluster = new_cluster(config).expect("cluster").with_connect(client);
 			let started = cluster.clone().start().await.expect("start");
 			(cluster, tokio::spawn(crate::task::boxed(started.run())))
 		})
@@ -2349,14 +2339,14 @@ async fn closing_a_cluster_closes_its_lan_dials() {
 	const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 	const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 	moq_tokio::crypto::install_default();
-	let mut quic = moq_tokio::quic::Config::default();
-	quic.idle_timeout = Some((IDLE).into());
+	let mut client = moq_tokio::client::Config::default();
+	client.quic.idle_timeout = Some((IDLE).into());
 
 	let node = new_cluster(Config::default()).expect("node cluster");
 	let mut listen = moq_tokio::listen::Config::default();
 	listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	listen.tls.generate = vec!["moq-cluster-lan".to_string()];
-	let server = listen.init(quic.clone()).expect("bind");
+	let server = listen.init(client.quic.clone()).expect("bind");
 	let port = server.local_addr().expect("local addr").port();
 	let fp = server
 		.certificates()
@@ -2399,7 +2389,7 @@ async fn closing_a_cluster_closes_its_lan_dials() {
 		.spawn(async move {
 			let dialer = new_cluster(Config::default())
 				.expect("dialer cluster")
-				.with_connect(Default::default(), quic);
+				.with_connect(client);
 			let broadcast = dialer
 				.origin
 				.route("from-dialer", moq_net::origin::RouteOptions::default())

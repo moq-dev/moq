@@ -26,7 +26,7 @@ use super::{
 /// topology: a moq-lite-07 route names each relay it crossed, and older versions
 /// carry that hop list on each broadcast.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
@@ -250,7 +250,7 @@ impl Config {
 /// so a rack or a home lab meshes with no seed list and no shared rendezvous.
 /// A LAN peer authenticates with its mDNS credential on `/.cluster/<credential>`
 /// and is never handed [`Config::token`].
-#[derive(usage_rs::Args, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(usage_rs::Args, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde_with::skip_serializing_none]
 #[serde(default, deny_unknown_fields)]
@@ -433,6 +433,13 @@ pub struct Options {
 
 	/// Stats publishing on the cluster's origin. Disabled by default.
 	pub stats: crate::stats::Config,
+
+	/// Collect stats as this describes, in full and aggregate modes; see
+	/// [`Builder::with_stats_registry`](crate::Builder::with_stats_registry).
+	pub stats_registry: moq_net::stats::Config,
+
+	/// Observe each drained stats report synchronously. Requires `stats.mode = "full"`.
+	pub stats_observer: Option<moq_stats::produce::Observer>,
 
 	/// Holds the stats broadcasts unannounced until this resolves, or its sender drops, so
 	/// a relay serving beside the one it replaces announces the node's broadcast only once

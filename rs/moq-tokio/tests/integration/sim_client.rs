@@ -448,7 +448,7 @@ fn lossy_link() -> Link {
 }
 
 /// How long each session on a bouncing fleet lives before its server sends the GOAWAY. Twice
-/// the 50ms healthy bar [`bounced_backoff`] sets, so every session counts as healthy.
+/// the 50ms healthy bar [`client`] takes from [`bounced_backoff`], so every session counts as healthy.
 const LIFE: Duration = Duration::from_millis(100);
 
 /// Send every session `server` accepts the GOAWAY `uri(n)` once it has lived [`LIFE`], `n`
@@ -475,12 +475,10 @@ fn bounce(
 	}));
 }
 
-/// A backoff starting at 50ms that doubles up to `max`, giving up after `timeout`, and that
-/// counts a session as healthy once it outlives the initial delay.
+/// A backoff starting at 50ms that doubles up to `max`, giving up after `timeout`.
 fn bounced_backoff(max: Duration, timeout: Option<Duration>) -> moq_tokio::Backoff {
 	let mut backoff = moq_tokio::Backoff::default();
 	backoff.initial = Some((Duration::from_millis(50)).into());
-	backoff.healthy = Some((Duration::from_millis(50)).into());
 	backoff.multiplier = 2;
 	backoff.max = Some((max).into());
 	backoff.timeout = Some((timeout).into());
@@ -532,13 +530,15 @@ fn server_url(server: SocketAddr) -> url::Url {
 	format!("moqt://{server}/").parse().unwrap()
 }
 
-/// A client on `host` following GOAWAYs under `backoff`.
+/// A client on `host` following GOAWAYs under `backoff`, which counts a session as healthy once it
+/// outlives the initial delay `backoff` sets.
 fn client(network: &Network, host: IpAddr, fingerprints: &[String], backoff: moq_tokio::Backoff) -> moq_tokio::Client {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.bind = Some(SocketAddr::new(host, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();
-	connect.backoff = backoff;
 	let mut config = moq_tokio::client::Config::default();
+	config.healthy = backoff.initial.map(Into::into);
+	connect.backoff = backoff;
 	config.connect = connect;
 	config.sim = Some(moq_tokio::client::Sim::Host(network.host(host)));
 	config.init().expect("init client")

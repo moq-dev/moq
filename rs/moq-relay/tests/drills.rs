@@ -1311,8 +1311,10 @@ mod sim {
 			))];
 			let edge = spawn(cluster::Options::new(config));
 			let dialer = serve(&network, EDGE, &relays.quic, relays.edge, &edge, &auth).await;
+			let mut client = moq_tokio::client::Config::from(relays.connect);
+			client.quic = relays.quic;
 			let started = edge
-				.with_connect(relays.connect, relays.quic)
+				.with_connect(client)
 				.with_dialer(dialer)
 				.start()
 				.await

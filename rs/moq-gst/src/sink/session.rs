@@ -290,8 +290,7 @@ impl Session {
 		// below. During an outage the pad threads keep writing (bounded
 		// by moq-net's per-group eviction) and the relay catches up from a group boundary on
 		// reconnect. A bounded policy is available via `ClientConfig::backoff`.
-		let client = connect_config(&settings)
-			.init(quic_config(&settings))?
+		let client = crate::connection::client(connect_config(&settings), quic_config(&settings))?
 			.with_publisher(origin.consume());
 		let reconnect = client.connect(settings.url.clone());
 		// Persistent handles that survive reconnects; the getters read them without touching the loop.

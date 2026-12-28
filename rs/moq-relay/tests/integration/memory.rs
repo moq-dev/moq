@@ -168,7 +168,7 @@ pub fn record(mut announced: moq_net::origin::Routes) -> std::sync::Arc<std::syn
 pub async fn start(cluster: cluster::Cluster, connect: moq_tokio::connect::Config) -> cluster::Cluster {
 	let started = cluster
 		.clone()
-		.with_connect(connect, Default::default())
+		.with_connect(connect.into())
 		.start()
 		.await
 		.expect("cluster start");

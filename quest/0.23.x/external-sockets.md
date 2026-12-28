@@ -67,10 +67,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   `rs/moq-relay/src/config.rs`, `rs/moq-relay/src/runtime.rs`)**:
   - Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan, superseding the
     2026-12-01 `#[serde(skip)]` `Config` decision): ✅ attach every pre-bound
-    socket programmatically on `Relay::builder(config)` from
-    [relay-programmatic-builder](/quest/0.23/relay-programmatic-builder.md)
-    (rather than adding `#[serde(skip)]` socket fields onto `moq_relay::Config`),
-    keeping `moq_relay::Config` pure serializable `PartialEq` data and
+    socket programmatically on `Relay::builder(config)` (rather than adding
+    `#[serde(skip)]` socket fields onto `moq_relay::Config`), keeping `moq_relay::Config` pure serializable `PartialEq` data and
     eliminating cloneable take-once wrappers on `Config` (methods on
     `relay::Builder` for `quic` single `UdpSocket` or Linux worker
     `Vec<UdpSocket>`, `cluster` `UdpSocket`, `web_https`/`web_http`/`tcp`/
@@ -129,8 +127,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   - Also fail loud at load if a worker socket vector is supplied without a
     per-worker `CidGenerator`.
 - **Release timing**: strictly semver-additive on `Relay::builder(config)` in
-  `0.23.x` once [relay-programmatic-builder](/quest/0.23/relay-programmatic-builder.md)
-  and [cid-generator](/quest/0.23/cid-generator.md) ship in `0.23.0`.
+  `0.23.x` once it and [cid-generator](/quest/0.23/cid-generator.md) ship in
+  `0.23.0`.
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
   single-socket tokio (including default `listen.bind == None` with
   `serves_quic() == true`, plus `--cluster-listen` and `--web-https-listen`),
@@ -147,7 +145,6 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 
 ## Required
 
-- [Move moq_relay programmatic hooks onto Relay::builder and type moq_crypto::tls::{Connect, Listen}](/quest/0.23/relay-programmatic-builder.md) - provides `Relay::builder(config)` where pre-bound sockets attach without `#[serde(skip)]` fields on `Config`
 - [Composable CidGenerator](/quest/0.23/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets
 
 ## Related

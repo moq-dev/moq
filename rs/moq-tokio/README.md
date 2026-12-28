@@ -46,8 +46,9 @@ Call `Client::rebind(address)` when the device changes networks: live QUIC sessi
 socket on the new address without a redial, and later dials leave from it. Watching the network
 interfaces belongs to the caller.
 
-Set `listen.tls.provider` and `connect.tls.provider` in Rust to choose a rustls crypto provider
-per listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
+`listen.tls` and `connect.tls` hold flags and TOML keys. For what they cannot say, set
+`server::Config::tls` or `client::Config::tls` to a policy built in Rust, such as one whose
+`provider` chooses a rustls crypto provider for that listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.
 A client sharing a listener's socket inherits its provider. An explicit provider must be the
 same handle. Other unset fields use the process default, installing rind if needed. See `moq_tokio::crypto` for
 what stays on rind. On rind, TLS setup checks support

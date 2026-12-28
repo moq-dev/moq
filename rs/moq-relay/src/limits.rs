@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::Size;
 
 /// Session and transport limits grouped by the authorized connection's role.
-#[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
@@ -19,7 +19,7 @@ pub struct Config {
 }
 
 /// Session limits for ordinary client sessions.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Client {
@@ -103,7 +103,7 @@ impl Client {
 }
 
 /// Session limits and QUIC limits for authenticated cluster peer sessions.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Peer {
@@ -174,7 +174,7 @@ impl Peer {
 }
 
 /// QUIC limits for peer sessions and the links the relay dials, keyed like `[quic]`.
-#[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Quic {

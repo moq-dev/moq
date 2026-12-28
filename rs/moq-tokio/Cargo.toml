@@ -33,7 +33,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tokio/signal"]
 # `quic::driver::sim` carries datagrams over seeded, impaired `kuic::sim::Link`s with
 # no sockets, `client::Config::sim` and `server::Config::sim` bind a `Client` or `Server`
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
-# It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
+# It also exposes the `decline_solicit` field of `client::Config` and `server::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
 test-support = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.

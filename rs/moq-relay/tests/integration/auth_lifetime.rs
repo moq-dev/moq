@@ -215,11 +215,22 @@ async fn spawn_relay_with(
 async fn spawn_relay_config(
 	auth: moq_relay::auth::Auth,
 	cluster: cluster::Cluster,
-	mut config: moq_tokio::listen::Config,
+	listen: moq_tokio::listen::Config,
+) -> (u16, tokio::task::JoinHandle<()>) {
+	let mut config = moq_tokio::server::Config::default();
+	config.listen = listen;
+	spawn_relay_server(auth, cluster, config).await
+}
+
+/// [`spawn_relay_config`], for a server set up in code too.
+async fn spawn_relay_server(
+	auth: moq_relay::auth::Auth,
+	cluster: cluster::Cluster,
+	mut config: moq_tokio::server::Config,
 ) -> (u16, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
-	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	let server = config.init(Default::default()).expect("server init");
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	let server = config.init().expect("server init");
 	let mut server = server.listen().await.expect("listen");
 	let port = server.tcp_local_addr().expect("TCP listener is configured").port();
 
@@ -2125,14 +2136,14 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 #[tokio::test]
 async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	let script = Script::new(Grant::new(all(), all()));
-	let mut server = moq_tokio::listen::Config::default();
+	let mut server = moq_tokio::server::Config::default();
 	server.decline_solicit = true;
 	let cluster = crate::spawn_cluster(cluster::Options::default());
-	let (port, relay) = spawn_relay_config(build_auth(script.spawn().await), cluster, server).await;
-	let mut config = moq_tokio::connect::Config::default();
-	config.version = vec!["moq-transport-22".parse().unwrap()];
+	let (port, relay) = spawn_relay_server(build_auth(script.spawn().await), cluster, server).await;
+	let mut config = moq_tokio::client::Config::default();
+	config.connect.version = vec!["moq-transport-22".parse().unwrap()];
 	config.decline_solicit = true;
-	let client = config.init(Default::default()).unwrap().with_reconnect(false);
+	let client = config.init().unwrap().with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 	let publisher = client
 		.clone()

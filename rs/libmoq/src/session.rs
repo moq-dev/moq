@@ -165,14 +165,14 @@ pub(crate) struct Connect {
 impl Connect {
 	/// Resolve files and backend configuration before the session is inserted.
 	pub fn prepare(self) -> Result<PreparedConnect, Error> {
-		let mut client = self
-			.config
-			.connect
-			.clone()
-			.init(self.config.quic.clone())
+		let mut client = moq_tokio::client::Config::from(self.config.connect);
+		client.implementation = self.config.implementation;
+		client.quic = self.config.quic;
+		let mut client = client
+			.init()
 			.map_err(|err| Error::InvalidConfig(err.to_string()))?
-			.with_credentials(self.config.tokens.clone());
-		client = client.with_reconnect(!self.config.once);
+			.with_credentials(self.config.tokens)
+			.with_reconnect(!self.config.once);
 		if let Some(publish) = &self.publish {
 			client = client.with_publisher(&publish.producer);
 		}

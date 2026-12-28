@@ -466,7 +466,7 @@ async fn cluster_api_url_http_attaches_client_tls() {
 		.to_string();
 	assert!(err.contains("Cluster::with_connect"), "{err}");
 	cluster
-		.with_connect(moq.client.clone(), moq.quic.clone())
+		.with_connect(moq.client.clone().into())
 		.start()
 		.await
 		.expect("HTTP API uses the dial template's TLS");

@@ -61,7 +61,8 @@ pub struct MoqServerTls {
 
 /// What a server's configuration resolves to, fixed at construction.
 struct Settings {
-	config: moq_tokio::listen::Config,
+	listen: moq_tokio::listen::Config,
+	implementation: String,
 	quic: moq_tokio::quic::Config,
 }
 
@@ -242,7 +243,7 @@ async fn serve(
 impl Settings {
 	fn new(config: MoqServerConfig) -> Result<(Self, Origins), MoqError> {
 		let mut listen = moq_tokio::listen::Config::default();
-		listen.implementation = Some(crate::session::implementation(config.implementation.as_deref())?);
+		let implementation = crate::session::implementation(config.implementation.as_deref())?;
 		if let Some(bind) = config.bind {
 			let parsed = bind.parse().map_err(|_| MoqError::Config {
 				reason: format!("invalid bind address: {bind}"),
@@ -264,7 +265,12 @@ impl Settings {
 			publish: config.publish,
 			consume: config.consume,
 		};
-		Ok((Self { config: listen, quic }, origins))
+		let settings = Self {
+			listen,
+			implementation,
+			quic,
+		};
+		Ok((settings, origins))
 	}
 }
 
@@ -304,14 +310,13 @@ impl MoqServer {
 		MoqError,
 	> {
 		let _guard = crate::ffi::enter();
-		let server = self
-			.settings
-			.config
-			.clone()
-			.init(self.settings.quic.clone())
-			.map_err(|err| MoqError::Bind {
-				reason: format!("{err}"),
-			})?;
+		let mut server = moq_tokio::server::Config::default();
+		server.listen = self.settings.listen.clone();
+		server.implementation = Some(self.settings.implementation.clone());
+		server.quic = self.settings.quic.clone();
+		let server = server.init().map_err(|err| MoqError::Bind {
+			reason: format!("{err}"),
+		})?;
 		let certificates = server.certificates();
 		let (bound, addr) = tokio::sync::oneshot::channel();
 		let (queue, requests) = tokio::sync::mpsc::channel(1);

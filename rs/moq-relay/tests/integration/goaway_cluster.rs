@@ -408,7 +408,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let mid_a_upstream = within(
 		"MID-A connects to TOP",
 		connect_once(
-			net.client("mid-a", lite07.clone())
+			net.client("mid-a", lite07.clone().into())
 				.with_subscriber(mid_a_origin.clone().with_link(moq_net::origin::Link::Upstream)),
 			net.url("top"),
 		),
@@ -684,15 +684,16 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 	let mut black_hole = net.black_hole("black-hole");
 
 	let handover = Duration::from_millis(200);
-	let mut config = moq_tokio::connect::Config::default();
-	config.goaway.handover = Some(handover.into());
+	let mut config = moq_tokio::client::Config::default();
+	config.connect.goaway.handover = Some(handover.into());
 	// The GOAWAY has to land on a *healthy* session, which is the path that goes
 	// straight into the replacement dial. Below this bar it takes the immediate
 	// redirect path instead, whose sleep polls the drain either way.
 	let healthy = Duration::from_millis(100);
-	config.backoff.healthy = Some(healthy.into());
+	config.healthy = Some(healthy);
 	// Longer than the test holds it, so the dial hangs throughout.
-	assert!(config.resolve().timeout.is_none_or(|timeout| timeout > handover * 10));
+	let timeout = config.connect.resolve().timeout;
+	assert!(timeout.is_none_or(|timeout| timeout > handover * 10));
 
 	let connection = within(
 		"client connects",

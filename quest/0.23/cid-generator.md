@@ -39,12 +39,10 @@ Decided 2026-12-01 (maintainer, /quest-import of
 [#10152](https://github.com/moq-dev/moq/issues/10152)): embedder-only relay
 inputs initially rode serde-skipped `Config` fields. **Superseded 2026-12-28
 (maintainer, `0.23` audit & roadmap plan):** ✅ wire `moq-relay`'s custom CID
-generator hook onto `Relay::builder(config)` from
-[relay-programmatic-builder](/quest/0.23/relay-programmatic-builder.md) rather
-than adding new `#[serde(skip)]` fields onto `moq_relay::Config`, keeping
-`moq_relay::Config` pure serializable `PartialEq` data. The same builder
-pattern applies to [external sockets](/quest/0.23.x/external-sockets.md) in
-`0.23.x`.
+generator hook onto `Relay::builder(config)` rather than adding new
+`#[serde(skip)]` fields onto `moq_relay::Config`, keeping `moq_relay::Config`
+pure serializable `PartialEq` data. The same builder pattern applies to
+[external sockets](/quest/0.23.x/external-sockets.md) in `0.23.x`.
 
 Reference implementation: `refs/pull/10136/head`
 (`91326a6b109eb0dc0e5ad7587f12702c1eb556e0`, closed draft
@@ -121,10 +119,6 @@ Scope:
   short-header packets to the owning worker without stateless resets, preserves
   `validate()` / `entropy_bits()`, keeps `grease_quic_bit` disabled on
   `io_uring`, and rejects conflicting `listen.lb.id` configuration.
-
-## Required
-
-- [Move moq_relay programmatic hooks onto Relay::builder and type moq_crypto::tls::{Connect, Listen}](/quest/0.23/relay-programmatic-builder.md) - provides `Relay::builder(config)` so `moq-relay`'s CID generator attaches programmatically without `#[serde(skip)]` fields on `Config`
 
 ## Closes
 

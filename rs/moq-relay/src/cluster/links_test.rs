@@ -205,7 +205,7 @@ impl Net {
 		sim::spawn(async move { driver.run().await.expect("cluster driver failed") });
 		let mut connect = moq_tokio::connect::Config::default();
 		connect.tls.insecure = Some(true);
-		let cluster = cluster.with_connect(connect, Default::default());
+		let cluster = cluster.with_connect(connect.into());
 		// Discovery would multicast on the host's network.
 		if !lan {
 			let started = cluster.clone().start().await.unwrap();

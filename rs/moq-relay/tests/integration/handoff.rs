@@ -141,9 +141,10 @@ async fn stays(url: &str) -> moq_tokio::Connection {
 
 /// The client behind [`stays`].
 fn staying() -> moq_tokio::Client {
-	let mut config = dial();
-	config.backoff.healthy = Some(Duration::from_secs(3600).into());
-	config.init(quic()).unwrap().with_restart(moq_tokio::Restart::Handoff)
+	let mut config = moq_tokio::client::Config::from(dial());
+	config.healthy = Some(Duration::from_secs(3600));
+	config.quic = quic();
+	config.init().unwrap().with_restart(moq_tokio::Restart::Handoff)
 }
 
 /// Wait for the GOAWAY a draining relay sends `connection`.
@@ -628,15 +629,15 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	config_peer.quic = quic();
 	config_peer.connect.tls.insecure = Some(true);
 	config_peer.connect.websocket.enabled = Some(false);
-	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
-	config_peer.connect.backoff.healthy = Some(Duration::from_millis(1).into());
 	config_peer.connect.goaway.handover = Some(HANDOVER.into());
 	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
 	config_peer.kixel.enabled = on_old || on_new;
 	if config_peer.kixel.enabled {
 		config_peer.kixel.metadata.insert("service".into(), "peer".into());
 	}
-	let mut peer = Relay::load(config_peer).await.unwrap().with_signals(false);
+	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
+	let peer = Relay::builder(config_peer).with_connect_healthy(Duration::from_millis(1));
+	let mut peer = peer.load().await.unwrap().with_signals(false);
 	admit(&mut peer, None);
 	let peer_tunnels = peer.cluster().tunnels().cloned();
 	let peer_origin = peer.cluster().origin.clone();

@@ -172,11 +172,11 @@ async fn token_server(
 	tokio::sync::oneshot::Receiver<()>,
 ) {
 	let version: moq_net::Version = version.parse().unwrap();
-	let mut config = moq_tokio::listen::Config::default();
-	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.version = vec![version];
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.version = vec![version];
 	config.decline_solicit = true;
-	let mut listener = config.init(Default::default()).unwrap().listen().await.unwrap();
+	let mut listener = config.init().unwrap().listen().await.unwrap();
 	let addr = listener.tcp_local_addr().unwrap();
 	let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 	let (accepted_tx, accepted) = tokio::sync::oneshot::channel();

@@ -2108,9 +2108,10 @@ pub struct moq_server_config {
 /// # Safety
 /// - Every non-NULL pointer in `config` must be valid for its length.
 pub(crate) unsafe fn parse_server(config: &moq_server_config) -> Result<moq_tokio::Server, Error> {
-	let mut listen = moq_tokio::listen::Config::default();
+	let mut server = moq_tokio::server::Config::default();
 	let prefix = unsafe { ffi::parse_str_optional(config.implementation, config.implementation_len)? };
-	listen.implementation = Some(crate::client::implementation(prefix)?);
+	server.implementation = Some(crate::client::implementation(prefix)?);
+	let listen = &mut server.listen;
 	if let Some(bind) = unsafe { ffi::parse_str_optional(config.bind, config.bind_len)? } {
 		let bind = moq_tokio::listen::Bind::from_str(bind)
 			.map_err(|_| Error::InvalidConfig(format!("invalid bind address: {bind}")))?;
@@ -2128,7 +2129,7 @@ pub(crate) unsafe fn parse_server(config: &moq_server_config) -> Result<moq_toki
 	listen.version =
 		crate::client::parse_versions(&unsafe { ffi::parse_strings(config.versions, config.versions_len)? })?;
 
-	let quic = unsafe {
+	server.quic = unsafe {
 		crate::client::Quic {
 			max_streams: config.has_quic_max_streams.then_some(config.quic_max_streams),
 			idle_timeout_us: config.has_quic_idle_timeout.then_some(config.quic_idle_timeout_us),
@@ -2144,7 +2145,7 @@ pub(crate) unsafe fn parse_server(config: &moq_server_config) -> Result<moq_toki
 		}
 	}
 	.parse()?;
-	listen.init(quic).map_err(|err| Error::InvalidConfig(err.to_string()))
+	server.init().map_err(|err| Error::InvalidConfig(err.to_string()))
 }
 
 /// Listen for incoming sessions.

@@ -82,14 +82,14 @@ fn auth_error(err: &Error) -> moq_net::Error {
 
 /// Exponential backoff configuration for reconnection attempts.
 ///
-/// Three knobs, each with one job: `initial` and `multiplier` set the wait before
-/// each retry, `max` caps it, and `healthy` decides which sessions count as failed
-/// attempts. See [`moq_net::reconnect::Backoff`], which this resolves to, for how
+/// `initial` and `multiplier` set the wait before each retry, and `max` caps it.
+/// [`client::Config::healthy`](crate::client::Config::healthy) decides which sessions count as
+/// failed attempts. See [`moq_net::reconnect::Backoff`], which this resolves to, for how
 /// the policy applies them. Until the peer has accepted a session's credential or drained a
 /// session with a GOAWAY (or, on moq-lite 03/04, which never answer the credential, a session
 /// stayed up past `healthy`), a failed dial or a closed session ends the connection instead
 /// of retrying, unless the peer closed it for lack of capacity ([`moq_net::Error::busy`]).
-#[derive(Clone, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -129,16 +129,6 @@ pub struct Backoff {
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub max: Option<crate::cli::Bound>,
-
-	/// How long a session must stay up to count as healthy. Defaults to 1s; zero is refused.
-	///
-	/// A healthy session establishes the connection even when its peer never answered the
-	/// credential, as on moq-lite 03/04. A healthy session's end resets the delay and the timeout. One that ends sooner is a
-	/// failed attempt, so a peer that accepts and then drops every session still escalates
-	/// the delay and exhausts the timeout. Set by the embedding binary, not configured.
-	#[usage(skip)]
-	#[serde(skip)]
-	pub healthy: Option<crate::cli::Duration>,
 
 	/// Maximum time to spend retrying before giving up. Unset or `none` retries forever, and
 	/// zero gives up at the first failure.
@@ -195,7 +185,6 @@ impl Default for Backoff {
 			initial: None,
 			multiplier: moq_net::reconnect::Backoff::default().multiplier,
 			max: None,
-			healthy: None,
 			timeout: None,
 			legacy_initial: None,
 			legacy_multiplier: None,
@@ -225,14 +214,8 @@ impl Backoff {
 	pub(crate) fn resolve(&self) -> moq_net::reconnect::Backoff {
 		let mut backoff = moq_net::reconnect::Backoff::default();
 		backoff.multiplier = self.multiplier;
-		let knobs = [
-			(&mut backoff.initial, self.initial),
-			(&mut backoff.healthy, self.healthy),
-		];
-		for (knob, set) in knobs {
-			if let Some(set) = set {
-				*knob = set.into();
-			}
+		if let Some(initial) = self.initial {
+			backoff.initial = initial.into();
 		}
 		let bounds = [(&mut backoff.max, self.max), (&mut backoff.timeout, self.timeout)];
 		for (bound, set) in bounds {
@@ -243,12 +226,8 @@ impl Backoff {
 		backoff
 	}
 
-	/// Refuse a zero healthy threshold, which would count every session as healthy and
-	/// reset the timeout forever under a peer that drops each one on sight.
-	pub(crate) fn validate(&self) -> crate::Result<()> {
-		if self.resolve().healthy.is_zero() {
-			return Err(Error::BackoffHealthy);
-		}
+	/// Warn about each bound whose zero meant "none" in an earlier release.
+	pub(crate) fn warn_zero(&self) {
 		// TODO(next release): delete, with `cli::bound::warn_zero`.
 		let zero: Vec<_> = [("max", self.max), ("timeout", self.timeout)]
 			.into_iter()
@@ -256,7 +235,6 @@ impl Backoff {
 			.map(|(name, _)| format!("connect.backoff.{name}"))
 			.collect();
 		crate::cli::bound::warn_zero(&zero);
-		Ok(())
 	}
 
 	pub(crate) fn deprecated(&self) -> crate::cli::Deprecated {
@@ -322,7 +300,7 @@ impl From<Redirect> for moq_net::reconnect::Redirect {
 }
 
 /// How a reconnect loop hands over to a new session after a peer's GOAWAY.
-#[derive(Clone, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -2002,8 +1980,8 @@ impl Connection {
 	/// [`crate::server::Request::peer_identity`].
 	///
 	/// `None` while disconnected, and when that trust authenticated nothing: a plaintext
-	/// transport (`tcp://`, `ws://`, `unix://`), [`insecure`](crate::tls::Connect::insecure)
-	/// verification, or an `http://` dial pinning a fingerprint fetched over plaintext.
+	/// transport (`tcp://`, `ws://`, `unix://`), [`Insecure`](crate::tls::Trust::Insecure)
+	/// trust, or an `http://` dial pinning a fingerprint fetched over plaintext.
 	/// Fixed for a session's lifetime; a reconnect may reach a different server.
 	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
 		self.state.read().lifecycle.live()?.info.identity.clone()
@@ -2394,13 +2372,20 @@ mod tests {
 		assert_eq!(resolved.handover, Duration::from_secs(3));
 	}
 
+	/// A client dialing as `connect` says, counting a session as healthy once it outlasts `healthy`.
+	fn healthy_after(healthy: Duration, connect: crate::connect::Config) -> crate::Result<crate::Client> {
+		crate::client::Config {
+			connect,
+			healthy: Some(healthy),
+			..Default::default()
+		}
+		.init()
+	}
+
 	/// A zero healthy bar would count every session healthy, so it is refused at build.
 	#[test]
 	fn a_zero_healthy_bar_is_refused() {
-		let mut config = crate::connect::Config::default();
-		config.backoff.healthy = Some((Duration::ZERO).into());
-		let err = config
-			.init(Default::default())
+		let err = healthy_after(Duration::ZERO, Default::default())
 			.err()
 			.expect("zero healthy built a client");
 		assert!(matches!(err, Error::BackoffHealthy), "{err}");
@@ -2933,7 +2918,7 @@ mod tests {
 	/// server task.
 	async fn redialing(
 		host: &str,
-		mut config: crate::connect::Config,
+		config: crate::connect::Config,
 	) -> (
 		Connection,
 		std::net::SocketAddr,
@@ -2942,9 +2927,7 @@ mod tests {
 	) {
 		let (live, mut accepted, task) = serve(crate::origin::spawn()).await;
 		crate::resolve::hosts::point(host, [live]);
-		config.backoff.healthy = Some((FAST).into());
-		let connection = config
-			.init(Default::default())
+		let connection = healthy_after(FAST, config)
 			.unwrap()
 			.connect(url(&format!("tcp://{host}:1/")))
 			.await
@@ -3062,9 +3045,7 @@ mod tests {
 		};
 		config.backoff.initial = Some((FAST).into());
 		config.backoff.max = Some((FAST).into());
-		config.backoff.healthy = Some((FAST).into());
-		let connection = config
-			.init(Default::default())
+		let connection = healthy_after(FAST, config)
 			.unwrap()
 			.connect(url(&format!("tcp://{addr}/")));
 		let auth = connection.auth();
@@ -3126,9 +3107,7 @@ mod tests {
 		let mut config = crate::connect::Config::default();
 		config.backoff.initial = Some((FAST).into());
 		config.backoff.max = Some((FAST).into());
-		config.backoff.healthy = Some((FAST).into());
-		let connection = config
-			.init(Default::default())
+		let connection = healthy_after(FAST, config)
 			.unwrap()
 			.connect(url(&format!("tcp://{addr}/")));
 		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
@@ -3465,11 +3444,7 @@ mod tests {
 		let mut config = crate::connect::Config::default();
 		config.goaway.handover = Some((HANDOVER).into());
 		config.backoff.initial = Some((FAST).into());
-		config.backoff.healthy = Some((FAST).into());
-		let client = config
-			.init(Default::default())
-			.unwrap()
-			.with_subscriber(subscriber.clone());
+		let client = healthy_after(FAST, config).unwrap().with_subscriber(subscriber.clone());
 		let url: Url = format!("tcp://{HOST}:1/").parse().unwrap();
 		let connection = client.connect(url);
 
@@ -3552,11 +3527,7 @@ mod tests {
 		// Long enough that only the replacement's drop can change what serves.
 		config.goaway.handover = Some((WAIT * 3).into());
 		config.backoff.initial = Some((FAST).into());
-		config.backoff.healthy = Some((FAST).into());
-		let client = config
-			.init(Default::default())
-			.unwrap()
-			.with_subscriber(subscriber.clone());
+		let client = healthy_after(FAST, config).unwrap().with_subscriber(subscriber.clone());
 		let connection = client.connect(url(&format!("tcp://{HOST}:1/"))).await.unwrap();
 		let monitor = connection.monitor();
 		let session_a = kio::clock::timeout(WAIT, accepted_a.recv()).await.unwrap().unwrap();
@@ -3673,9 +3644,7 @@ mod tests {
 		let mut config = crate::connect::Config::default();
 		config.goaway.handover = Some((WAIT * 3).into());
 		config.backoff.initial = Some((FAST).into());
-		config.backoff.healthy = Some((FAST).into());
-		let connection = config
-			.init(Default::default())
+		let connection = healthy_after(FAST, config)
 			.unwrap()
 			.with_subscriber(subscriber.clone())
 			.connect(url(&format!("tcp://{HOST}:1/")))
@@ -3895,9 +3864,7 @@ mod tests {
 		let subscriber = crate::origin::spawn();
 		let mut config = crate::connect::Config::default();
 		config.backoff.initial = Some((FAST).into());
-		config.backoff.healthy = Some(Duration::from_secs(3600).into());
-		let client = config
-			.init(Default::default())
+		let client = healthy_after(Duration::from_secs(3600), config)
 			.unwrap()
 			.with_subscriber(subscriber.clone())
 			.with_restart(Restart::Handoff);

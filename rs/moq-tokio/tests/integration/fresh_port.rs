@@ -147,8 +147,10 @@ pub(crate) async fn listen(
 	let ip = host.as_ref().map_or(Ipv4Addr::LOCALHOST.into(), sim::Host::ip);
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(SocketAddr::new(ip, 0)));
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.tls.provider = provider;
+	let mut tls = moq_tokio::tls::Listen::default();
+	tls.generate = vec!["localhost".into()];
+	tls.provider = provider;
+	config.tls = Some(tls.load().unwrap());
 	config.sim = host;
 	config.init().unwrap().listen().await.unwrap()
 }
@@ -163,6 +165,14 @@ pub(crate) async fn accept(
 		let session = request.ok().await.unwrap();
 		sessions.send((remote, session)).unwrap();
 	}
+}
+
+/// Trust any server, on `provider` or the process default.
+pub(crate) fn insecure(provider: Option<moq_tokio::crypto::Provider>) -> moq_tokio::tls::Connect {
+	let mut tls = moq_tokio::tls::Connect::default();
+	tls.trust = moq_tokio::tls::Trust::Insecure;
+	tls.provider = provider;
+	tls
 }
 
 /// Dials that fail after [`DIAL`] and redial at once.
@@ -182,7 +192,8 @@ fn client(bind: SocketAddr, host: Option<sim::Host>) -> Client {
 	config.connect = template();
 	config.connect.bind = Some(bind);
 	// Both the initial and replacement endpoints must use this exact handle.
-	config.connect.tls.provider = Some(Arc::new(rind_rustls::default_provider()));
+	config.connect.tls = Default::default();
+	config.tls = Some(insecure(Some(Arc::new(rind_rustls::default_provider()))));
 	config.sim = host.map(moq_tokio::client::Sim::Host);
 	config.init().unwrap()
 }
