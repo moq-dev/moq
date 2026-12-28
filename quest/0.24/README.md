@@ -4,7 +4,7 @@
 
 Low-priority work nobody waits on yet (benchmarks, speculative optimizations,
 tooling, and lower-priority features), plus the current cycle's ending cut
-(`/quest/0.24/cycle-cut.md`), recurring cycle audits, post-publication install
+(`/quest/0.24/cycle-cut.md`), the recurring `audit-api.md`, post-publication install
 or archive proofs for artifacts the breaking cut will publish (such as
 `c-publish.md`), and breaking retirements that wait on those proofs (such as
 `c-retire.md`).

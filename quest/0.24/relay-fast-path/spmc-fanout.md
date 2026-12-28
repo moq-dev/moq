@@ -41,4 +41,3 @@ Public API: none. Wire: none.
 
 - [Spike: bounded groups and group-boundary failover in moq-net](/quest/0.23/moq-net-bounded-groups-spike.md) - its `0.23` Slice 2 verdict decides whether `TrackLog` switches at group boundaries or retains mid-group `contiguous_frontier()` stitching
 - [Prove moq-net multi-hop failover and source-closure ordering with klaw and retire FailoverChain.tla](/quest/0.24/formal-invariants/moq-net-failover-chain.md) - retargets onto writer-side `TrackLog` failover if this quest lands first
-- [Performance audit](/quest/0.24/audit-perf.md) - reruns the release pairing after the cut

@@ -20,7 +20,7 @@ BASELINE = Path(__file__).with_name("interop-baseline.json")
 
 
 def load_baseline(path=BASELINE):
-    """The optional (client, relay, mode) cells the last interop audit saw green."""
+    """The optional (client, relay, mode) cells the baseline lists as green."""
     relays = json.loads(path.read_text())["runner"]
     cells = [
         (client, relay, mode) for relay, clients in relays.items() for client in clients for mode in clients[client]

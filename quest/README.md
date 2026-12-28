@@ -41,8 +41,8 @@ order, digits before letters), so finished version directories retire with
   break and no wire change.
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
   scale, telemetry, peripherals, and remaining hardening, parser fuzzing,
-  secondary verification waves, video quality, agent guardrails, recurring
-  audits, relay/transport performance, and strictly additive opt-in
+  secondary verification waves, video quality, agent guardrails,
+  relay/transport performance, and strictly additive opt-in
   default-off unpublished `-wip` wire foundations (such as the Rust
   `kixel-00-wip` MVP) with no public API break and no frozen wire change.
 - [0.23](/quest/0.23/README.md) (active breaking API and wire cut): all
@@ -63,7 +63,7 @@ order, digits before letters), so finished version directories retire with
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet
   (`moq.pro` `m4`-`m5`), plus the current cycle's ending cut
-  (`/quest/0.24/cycle-cut.md`), recurring cycle audits, post-publication proofs
+  (`/quest/0.24/cycle-cut.md`), the recurring `audit-api.md`, post-publication proofs
   for artifacts the breaking cut will publish, and retirements waiting on them.
   Blocked on `0.23`.
 - [parked](/quest/parked/README.md) (outside-gated and speculative work): work
@@ -94,30 +94,19 @@ closed 2026-12-23 with no children left). Skills that plan follow-ups
 plan a reported flake without asking whether or where; the planning PR's review
 is the check.
 
-**Recurring audits** (`audit-*.md`, `## Role` `advice`): each quest's Goal
-says what it checks and its Plan holds repo-specific baselines, exclusions, and
-check-first notes. The run fixes mechanical or already-decided findings in its
-own PR, plus what let each class of finding in (a gate check, test, simpler
-design, or an `AGENTS.md` rule proposed under `## Waiting`). Work needing its
-own PR becomes follow-up quests (cross-repo work becomes issues), and each
-decision the PR's own changes need goes under PR `## Waiting` with a
-recommendation. The same PR plans the next run: it deletes the finished quest with `quest rm`
-and creates a fresh next-run quest (or epic, for `vendor-sync/`) in the
-next-cycle holding milestone (currently `0.24/`) with `## Required` on its
-`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md`), keeping
-Goal, Role, and any standing procedures or settled decisions in Plan alongside
-updated baselines, exclusions, and check-first notes (dropping only one-off run
-findings and results), and setting `## Scheduled` one week out where
-applicable. Breaking-phase recurring quests (`audit-api.md`, which is read-only
-and files breaking quests with `Maintainer:` `## Waiting` choices instead of
-editing code, and `remove-deprecated-apis.md`) follow the same `quest rm` +
-recreate pattern into the holding milestone gated on `cycle-cut.md`, except
-rollover keeps them in `<v+1>/` rather than moving them into `<v>.x/` so they
-become ready when the next `phase = "breaking"` opens. Never move a finished recurring audit or `vendor-sync/` with
-`quest mv`: `quest mv` rewrites `cycle-cut.md`'s `## Required` into the holding
-milestone and forms a `quest check` cycle. Until 2026-12-11 `quest audit <name>`
-shipped these prompts; `quest` v0.39.6 removed it
-([kixel-ai/quest#1825](https://github.com/kixel-ai/quest/pull/1825)).
+**Recurring quests** (`audit-api.md`, `remove-deprecated-apis.md`, and
+`vendor-sync/`): the PR that finishes a run plans the next one by deleting the
+finished quest (or epic) with `quest rm` and creating a fresh next-run quest in
+the next-cycle holding milestone (currently `0.24/`) with `## Required` on its
+`cycle-cut.md` (currently `/quest/0.24/cycle-cut.md`), keeping Goal, Role, and
+any standing procedures, exclusions, or last-checked heads in Plan while
+dropping one-off run findings. `audit-api.md` is read-only and files breaking
+quests with `Maintainer:` `## Waiting` choices instead of editing code. It and
+`remove-deprecated-apis.md` stay in `<v+1>/` at rollover rather than moving into
+`<v>.x/`, so they become ready when the next `phase = "breaking"` opens. Never
+move a finished recurring quest or `vendor-sync/` with `quest mv`: `quest mv`
+rewrites `cycle-cut.md`'s `## Required` into the holding milestone and forms a
+`quest check` cycle.
 
 Settled backlog rules (2026-12-02 to 2026-12-10; older pre-`0.22.0` milestone
 history lives in git):

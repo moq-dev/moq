@@ -25,7 +25,7 @@ After apt.moq.dev publishes a release tag, [`apt-repo.yml`](../../.github/workfl
 
 ## Baseline
 
-[`interop-baseline.json`](interop-baseline.json) lists the third-party cells known to pass, so a cell that breaks stands out from the ones that never worked. The weekly [interop audit](../../quest/0.24/audit-interop.md) updates it. `runner.py` and `relays.sh` sort each listed cell that did not pass:
+[`interop-baseline.json`](interop-baseline.json) lists the third-party cells known to pass, so a cell that breaks stands out from the ones that never worked. `runner.py` and `relays.sh` sort each listed cell that did not pass:
 
 | Verdict | Meaning | Annotation |
 | --- | --- | --- |

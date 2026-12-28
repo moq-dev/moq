@@ -49,7 +49,3 @@ behavior follows upstream's fixes.
 ## Required
 
 - [Cycle cut](/quest/0.24/cycle-cut.md) - run once per release cycle
-
-## Related
-
-- [Dependency audit](/quest/0.24/audit-deps.md) - lists quinn's RustSec and GHSA advisories each run
