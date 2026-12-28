@@ -194,7 +194,8 @@ fn pending(case: Waiting) -> Pending {
 		let parent = origin.route("room/live", hidden()).unwrap();
 		catalogs.push(publish(parent.broadcast(), &root));
 		parent.announce().unwrap();
-		let server = Server::new(origin.consume(), Default::default());
+		let (server, driver) = Server::new(origin.consume(), Default::default());
+		tokio::spawn(driver.run());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		let broadcasters = (0..case.requests)
 			.map(|_| {

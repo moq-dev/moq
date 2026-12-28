@@ -369,7 +369,9 @@ fn server(
 	let mut config = moq_hls::server::Config::from(export);
 	config.references = Some(origin.clone());
 	config.low_latency = low_latency;
-	Ok(moq_hls::Server::new(served, config))
+	let (server, driver) = moq_hls::Server::new(served, config);
+	tokio::spawn(driver.run());
+	Ok(server)
 }
 
 /// Bind the HLS listener, returning the server to run.

@@ -115,7 +115,7 @@ impl Edge {
 				None,
 			)
 			.unwrap();
-		let server = Server::new(origin.consume(), low_latency());
+		let server = Server::spawned(origin.consume(), low_latency());
 		let app = server.router();
 		Self {
 			_origin: origin,
@@ -565,7 +565,7 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 		write_group(&mut track, &[0, 500, 1_000, 1_500], Some(2_000));
 		write_group(&mut track, &[2_000, 2_500], Some(4_000));
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		wait_listed(&app, &format!("/room/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 
@@ -646,7 +646,7 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 		write_group(&mut track, &[0, 500, 1_000, 1_500], Some(2_000));
 		write_group(&mut track, &[2_000, 2_500], Some(4_000));
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		wait_listed(&app, &format!("/room/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 
@@ -710,7 +710,7 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 			.unwrap();
 		let mut sibling_requests = sibling_route.broadcast().requests();
 
-		let server = Server::new(
+		let server = Server::spawned(
 			origin.consume(),
 			crate::server::Config {
 				named: true,
@@ -764,7 +764,7 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 				.collect::<moq_net::Prefixes>(),
 			)
 			.unwrap();
-		let server = Server::new(
+		let server = Server::spawned(
 			restricted,
 			crate::server::Config {
 				named: true,
@@ -839,7 +839,7 @@ async fn mixed_broadcast_aligns_audio_parts_to_decode_step() {
 		group.finish_at(start + 100).unwrap();
 	}
 
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let app = server.router();
 	wait_listed(&app, &format!("/live/@{AT}/audio/audio0/media.m3u8"), ".0.m4s").await;
 
@@ -986,7 +986,7 @@ async fn named_server_refuses_minted_sibling_without_ending_or_advertising_it() 
 	write_group(&mut local_track, &[2_000, 2_500], Some(4_000));
 	let mut sibling_requests = sibling_route.broadcast().requests();
 
-	let server = Server::new(
+	let server = Server::spawned(
 		origin.consume(),
 		crate::server::Config {
 			named: true,

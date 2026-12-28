@@ -1204,7 +1204,7 @@ mod tests {
 		let (_catalog, _registration, _track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 
-		let app = Server::new(origin.consume(), Default::default()).router();
+		let app = Server::spawned(origin.consume(), Default::default()).router();
 		assert_eq!(status(&app, "/live/master.m3u8").await, StatusCode::NOT_FOUND);
 
 		write_three_gops(&mut media);
@@ -1221,7 +1221,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		media.write(vp8_frame(0, true)).unwrap();
 
-		let app = Server::new(origin.consume(), low_latency()).router();
+		let app = Server::spawned(origin.consume(), low_latency()).router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		let request = tokio::spawn(async move { oneshot(app, &playlist).await });
 		kio::clock::sleep(READY_TIMEOUT.saturating_mul(2)).await;
@@ -1240,7 +1240,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), inline, timed());
 		write_three_gops(&mut media);
 
-		let app = Server::new(origin.consume(), Default::default()).router();
+		let app = Server::spawned(origin.consume(), Default::default()).router();
 		let response = oneshot(app, "/live/manifest.mpd").await;
 		assert_eq!(response.status(), StatusCode::OK);
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -1263,7 +1263,7 @@ mod tests {
 
 		// Learn the deterministic init hash from a separate eager broadcaster. The server under
 		// test is a fresh cold edge and receives only the init request below.
-		let warm = Server::new(origin.consume(), Default::default());
+		let warm = Server::spawned(origin.consume(), Default::default());
 		let broadcaster = warm.broadcaster("live").await.expect("announced");
 		broadcaster.ready().await;
 		broadcaster
@@ -1280,7 +1280,7 @@ mod tests {
 		drop(broadcaster);
 		drop(warm);
 
-		let cold = Server::new(origin.consume(), Default::default());
+		let cold = Server::spawned(origin.consume(), Default::default());
 		let uri = format!("/live/@{AT}/video/video0/init.{hash}.mp4");
 		let response = oneshot(cold.router(), &uri).await;
 		let status = response.status();
@@ -1301,7 +1301,7 @@ mod tests {
 		write_three_gops(&mut media);
 
 		// Followed, but nothing has built the video init yet.
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let broadcaster = server.broadcaster("live").await.expect("announced");
 		broadcaster.ready().await;
 		// Finished cleanly, so its playlists end rather than fail.
@@ -1335,7 +1335,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, &playlist, ".0.m4s").await;
@@ -1400,7 +1400,7 @@ mod tests {
 				&moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap()),
 			)
 			.unwrap();
-		let app = Server::new(restricted, Default::default()).router();
+		let app = Server::spawned(restricted, Default::default()).router();
 		let start = kio::clock::now();
 		let response = oneshot(app, "/room/live/manifest.mpd").await;
 		assert!(start.elapsed() < READY_TIMEOUT, "waited {:?}", start.elapsed());
@@ -1422,7 +1422,7 @@ mod tests {
 			publish_video(&mut old.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut old_media);
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, "/live/master.m3u8", &format!("@{AT}/video/video0/media.m3u8")).await;
@@ -1476,7 +1476,7 @@ mod tests {
 		// Keyframes at 0, 2, and 4 s list segments 0 and 1; the third waits for its successor.
 		write_three_gops(&mut old_media);
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		let old_playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		wait_listed(&app, &old_playlist, ".1.m4s").await;
@@ -1567,7 +1567,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".1.m4s").await;
 
@@ -1606,7 +1606,7 @@ mod tests {
 		write_three_gops(&mut media);
 		media.write(vp8_frame(6_000_000, true)).unwrap();
 
-		let app = Server::new(origin.consume(), Default::default()).router();
+		let app = Server::spawned(origin.consume(), Default::default()).router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".2.m4s").await;
 		assert_eq!(status(&app, "/live/manifest.mpd").await, StatusCode::OK);
 
@@ -1646,7 +1646,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		write_three_gops(&mut media);
 
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::spawned(origin.consume(), Default::default());
 		let app = server.router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 		let broadcaster = server.broadcaster("live").await.expect("broadcaster");
@@ -1752,7 +1752,7 @@ mod tests {
 			.map(|path| path.parse::<moq_net::Prefix>().unwrap())
 			.collect();
 		let restricted = origin.consume().scope("", &prefixes).unwrap();
-		let server = Server::new(restricted, Default::default());
+		let server = Server::spawned(restricted, Default::default());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		broadcaster.ready().await;
 		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().resolved_tag();
@@ -1828,7 +1828,7 @@ mod tests {
 				&moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap()),
 			)
 			.unwrap();
-		let all_denied = Server::new(only_catalog, Default::default());
+		let all_denied = Server::spawned(only_catalog, Default::default());
 		all_denied.broadcaster("room/live").await.unwrap().ready().await;
 		assert_eq!(
 			oneshot(all_denied.router(), denied_uri).await.status(),

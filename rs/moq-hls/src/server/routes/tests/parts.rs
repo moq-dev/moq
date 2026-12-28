@@ -71,7 +71,7 @@ impl Live {
 		let (catalog, _, _track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		frames(&mut media, 0, 2_800);
-		let server = Server::new(origin.consume(), low_latency());
+		let server = Server::spawned(origin.consume(), low_latency());
 		let app = server.router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 		let tag = server
@@ -506,7 +506,7 @@ async fn a_cold_server_serves_the_first_part_at_once() {
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin.route("live", run()).expect("publish");
 	let (_catalog, _, _track, mut media) = publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let app = server.router();
 	let stale = format!(
 		"/live/@{AT}/video/video0/seg/r{}-00000000.0.m4s",

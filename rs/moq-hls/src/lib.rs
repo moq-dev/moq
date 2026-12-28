@@ -13,7 +13,8 @@
 //!   [`export::Config::fallback_interval`] supplies one, a non-lazy server also holds
 //!   metadata subscriptions on its video and audio tracks, so an
 //!   on-demand publisher produces the media its interval is measured from.
-//!   It serves every request; gate access by layering your own middleware onto
+//!   Run the [`export::Driver`] returned by [`Server::new`](server::Server::new) alongside requests.
+//!   The server answers every request. Gate access by layering your own middleware onto
 //!   [`Server::router`](server::Server::router), or parse and authorize each request
 //!   yourself and answer it with [`Server::respond`](server::Server::respond).
 //!

@@ -12,7 +12,7 @@ async fn a_removed_segment_is_served_until_its_track_expires_it() {
 	let info = timed().with_max_age(Duration::from_secs(30));
 	let (_catalog, _registration, mut track, _media) =
 		publish_video(&mut broadcast.broadcast().clone(), video_config(), info);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::spawned(origin.consume(), Default::default());
 	let app = server.router();
 	let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 	let publish = async |track: &mut moq_net::track::Producer, gop: u64| {

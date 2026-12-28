@@ -193,7 +193,7 @@ async fn the_server_probes_the_catalog_the_name_picks() {
 	let origin = produce_origin();
 	let msf = OneCatalog::new(&origin, "live.msf", CatalogFormat::Msf, Some(INTERVAL)).await;
 	let hang = OneCatalog::new(&origin, "live", CatalogFormat::Hang, None).await;
-	let server = crate::Server::new(origin.consume(), Default::default());
+	let server = crate::Server::spawned(origin.consume(), Default::default());
 	for path in ["live.msf", "live"] {
 		let broadcaster = server.broadcaster(path).await.expect("announced");
 		kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
@@ -207,7 +207,7 @@ async fn the_server_probes_the_catalog_the_name_picks() {
 	let msf = OneCatalog::new(&origin, "live", CatalogFormat::Msf, Some(INTERVAL)).await;
 	let mut config = crate::server::Config::default();
 	config.export.catalog_format = Some(CatalogFormat::Msf);
-	let server = crate::Server::new(origin.consume(), config);
+	let server = crate::Server::spawned(origin.consume(), config);
 	let broadcaster = server.broadcaster("live").await.expect("announced");
 	kio::clock::timeout(Duration::from_secs(5), broadcaster.ready())
 		.await

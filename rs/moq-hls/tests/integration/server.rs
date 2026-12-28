@@ -17,10 +17,8 @@ async fn caller_drives_the_server() {
 	kio::clock::sim::spawn(moq_net::clock::run(driver));
 	let mut publisher = Publisher::new(&origin, "live", Default::default());
 	publisher.write(0, 5, 1);
-	let server = moq_hls::Server::new(origin.consume(), Default::default());
-
-	let driving = kio::clock::sim::spawn(server.take_driver().unwrap().run());
-	assert!(server.clone().take_driver().is_none());
+	let (server, driver) = moq_hls::Server::new(origin.consume(), Default::default());
+	let driving = kio::clock::sim::spawn(driver.run());
 	let app = server.router();
 	let media = media_uri(&app, "live").await;
 	let playlist = get(&app, &media).await;
@@ -117,8 +115,8 @@ async fn packaging_version_tracks_served_bytes() {
 	}
 
 	let serve = |config| {
-		let server = moq_hls::Server::new(origin.consume(), config);
-		kio::clock::sim::spawn(server.take_driver().unwrap().run());
+		let (server, driver) = moq_hls::Server::new(origin.consume(), config);
+		kio::clock::sim::spawn(driver.run());
 		server.router()
 	};
 	let app = serve(Default::default());
@@ -311,7 +309,7 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 		export.window = Duration::from_secs(64);
 		let mut config = moq_hls::server::Config::from(export);
 		config.low_latency = opted;
-		let app = moq_hls::Server::new(pair.subscriber.consume(), config).router();
+		let app = spawn_server(pair.subscriber.consume(), config).router();
 		let media = media_uri(&app, "live").await;
 		// The manifest lists the grid without reading a segment.
 		listed(&app, "/live/manifest.mpd", "<S t=\"60000\"").await;
@@ -368,7 +366,7 @@ impl Tail {
 	fn router(pair: &Pair) -> axum::Router {
 		let mut config = moq_hls::export::Config::default();
 		config.window = Duration::from_secs(28);
-		moq_hls::Server::new(pair.subscriber.consume(), low_latency(config)).router()
+		spawn_server(pair.subscriber.consume(), low_latency(config)).router()
 	}
 
 	async fn load(app: &axum::Router, media: &str) -> Self {
@@ -599,7 +597,7 @@ async fn a_fallback_grid_outlives_a_later_declared_interval() {
 	let mut publisher = Publisher::measured(&pair.publisher, "live");
 	let mut config = moq_hls::export::Config::default();
 	config.fallback_interval = Some(Duration::from_secs(4));
-	let server = moq_hls::Server::new(pair.subscriber.consume(), config.into());
+	let server = spawn_server(pair.subscriber.consume(), config.into());
 	let app = server.router();
 
 	// Listed before any media measures an interval: on the fallback grid.

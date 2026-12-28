@@ -20,9 +20,9 @@
 //! group on the first playlist render (in the background on a manifest render) to build its
 //! init, then caches it.
 //!
-//! That background work (the catalog and media watchers, and init builds) runs on the
-//! [`Driver`] [`Broadcaster::new`] returns: poll it or spawn [`Driver::run`] wherever the
-//! embedder runs tasks.
+//! The [`Driver`] returned by [`Broadcaster::new`] or [`Server::new`](crate::Server::new)
+//! runs the catalog and media watchers and init builds. Poll it or spawn [`Driver::run`]
+//! wherever the embedder runs tasks.
 //!
 //! The live playlists cover a sliding window. [`Rendition::vod`] renders one over a whole recording
 //! or any range of it instead, reading that range when it renders, and any server answers its

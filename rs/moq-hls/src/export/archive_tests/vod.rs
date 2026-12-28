@@ -892,7 +892,7 @@ async fn the_catalog_a_recording_ends_with_hides_nothing() {
 			let mut uri = format!("/rec/master.m3u8{query}");
 			let replay = Replay::open(&store, CACHE).await;
 			for _ in 0..2 {
-				let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+				let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 				let (status, body) = get(&app, &uri).await;
 				assert_eq!(status, axum::http::StatusCode::OK, "{uri}: {body:?}");
 				let body = String::from_utf8(body.to_vec()).unwrap();
@@ -937,7 +937,7 @@ async fn a_server_answers_ranges() {
 	let text = |body: Bytes| String::from_utf8(body.to_vec()).unwrap();
 	let store = segments(20).await.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 
 	let (status, master) = get(&app, "/rec/master.m3u8?jwt=x&start=4.5&end=9").await;
 	assert_eq!(status, StatusCode::OK);
@@ -963,7 +963,7 @@ async fn a_server_answers_ranges() {
 	assert!(map.ends_with(".mp4?jwt=x"), "{body}");
 
 	let cold = Replay::open(&store, CACHE).await;
-	let cold = crate::Server::new(cold.served.origin.consume(), Default::default()).router();
+	let cold = crate::Server::spawned(cold.served.origin.consume(), Default::default()).router();
 	let base = media.rsplit_once('/').unwrap().0;
 	// Each replay is a publisher of its own.
 	let master = text(get(&cold, "/rec/master.m3u8").await.1);
@@ -1025,7 +1025,7 @@ async fn a_cold_server_reads_recorded_resources_without_live_watchers() {
 	let counting = recording.counting.clone();
 	let store = recording.finish().await;
 	let served = Served::open(&store, CACHE).await;
-	let server = Server::new(served.origin.consume(), Default::default());
+	let server = Server::spawned(served.origin.consume(), Default::default());
 	let text = |body: Bytes| String::from_utf8(body.to_vec()).unwrap();
 	let read = |response: axum::response::Response| async move {
 		(
@@ -1124,7 +1124,7 @@ async fn a_recorded_master_lists_past_an_unreadable_window() {
 	let store = recording.finish().await;
 	counting.fail(&[format!("rec/360p/{:019}-", 32_000_000)]);
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 
 	for (query, video) in [("", false), ("?start=0", true), ("?end=8", true)] {
 		let (status, master) = get(&app, &format!("/rec/master.m3u8{query}")).await;
@@ -1255,7 +1255,7 @@ async fn a_recorded_master_lists_a_disabled_rendition() {
 		.unwrap();
 	let store = recording.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.served.origin.consume(), Default::default()).router();
 	for (query, video) in [("", false), ("?start=0", true)] {
 		let (_, master) = get(&app, &format!("/rec/master.m3u8{query}")).await;
 		let master = String::from_utf8(master.to_vec()).unwrap();
@@ -1278,7 +1278,7 @@ async fn a_catalog_of_includes_recalls_nothing() {
 		.unwrap();
 	let store = recording.finish().await;
 	let replay = Served::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 	let (status, master) = get(&app, "/rec/master.m3u8").await;
 	assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{master:?}");
 }
@@ -1484,7 +1484,7 @@ async fn variants_start_together() {
 			counting.fail(&[format!("rec/360p/{:019}-", 0)]);
 		}
 		let replay = Served::open(&store, CACHE).await;
-		let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+		let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 		for (query, from) in [("start=0", 0), ("start=3", 1), ("start=3&end=31", 1)] {
 			let (status, master) = get(&app, &format!("/rec/master.m3u8?{query}")).await;
 			assert_eq!(status, axum::http::StatusCode::OK);
@@ -1539,7 +1539,7 @@ async fn a_pruned_recording_starts_at_what_is_left() {
 	}
 	let store = recording.finish().await;
 	let replay = Served::open(&store, CACHE).await;
-	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(replay.origin.consume(), Default::default()).router();
 	for (status, body) in aligned(&app, "start=0").await.into_values() {
 		assert_eq!(status, axum::http::StatusCode::OK, "{body}");
 		let expected: Vec<_> = (LEFT / 2..LEFT / 2 + 20).map(|n| (n, false)).collect();
@@ -1596,7 +1596,7 @@ async fn a_range_completes_under_the_numbers_it_grew_by() {
 	};
 	let growing = Replay::open(&recording.store, CACHE).await;
 	assert_eq!(growing.broadcaster.vod_start(..).await, None);
-	let app = crate::Server::new(growing.served.origin.consume(), Default::default()).router();
+	let app = crate::Server::spawned(growing.served.origin.consume(), Default::default()).router();
 	let (_, master) = get(&app, "/rec/master.m3u8?start=6").await;
 	let master = String::from_utf8(master.to_vec()).unwrap();
 	assert!(master.contains("?start=6"), "{master}");

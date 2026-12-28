@@ -87,12 +87,12 @@ impl Pair {
 
 	/// An HLS server exporting everything the subscriber receives.
 	pub fn server(&self) -> Server {
-		Server::new(self.subscriber.consume(), Default::default())
+		spawn_server(self.subscriber.consume(), Default::default())
 	}
 
 	/// [`server`](Self::server), opted into Low-Latency HLS.
 	pub fn low_latency(&self) -> Server {
-		Server::new(self.subscriber.consume(), low_latency(Default::default()))
+		spawn_server(self.subscriber.consume(), low_latency(Default::default()))
 	}
 
 	/// Everything the publisher's session served so far.
@@ -108,6 +108,12 @@ impl Pair {
 	pub fn disconnect(&mut self) {
 		drop(self.server.take().expect("connected"));
 	}
+}
+
+pub fn spawn_server(origin: moq_net::origin::Consumer, config: moq_hls::server::Config) -> Server {
+	let (server, driver) = Server::new(origin, config);
+	tokio::spawn(driver.run());
+	server
 }
 
 /// A server running `export` that opted into Low-Latency HLS.

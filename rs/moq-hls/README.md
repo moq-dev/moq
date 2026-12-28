@@ -8,12 +8,17 @@ MoQ broadcasts. Given an origin consumer, mount the export router in your axum a
 
 ```bash
 cargo add moq-hls axum
+cargo add tokio --features rt
 ```
 
 ```rust
-let server = moq_hls::Server::new(origin, Default::default());
+let (server, driver) = moq_hls::Server::new(origin, Default::default());
+tokio::spawn(driver.run());
 let app = axum::Router::new().nest("/media", server.router());
 ```
+
+Run the driver alongside requests on your executor. All server clones share it,
+and a recording can keep it running after the server drops.
 
 Add access control before exposing the router. The default `server` feature includes
 the HTTP server. For import and export without axum, disable default features.

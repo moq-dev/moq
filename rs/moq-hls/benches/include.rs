@@ -105,7 +105,8 @@ fn fixture(case: Case) -> Fixture {
 		catalogs.push(publish_catalog(route.broadcast(), &root));
 		route.announce().unwrap();
 		publications.push(route);
-		let server = Server::new(origin.consume(), Default::default());
+		let (server, driver) = Server::new(origin.consume(), Default::default());
+		tokio::spawn(driver.run());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		kio::clock::timeout(Duration::from_secs(5), async {
 			while broadcaster.master_playlist(None).matches("#EXT-X-STREAM-INF:").count()
