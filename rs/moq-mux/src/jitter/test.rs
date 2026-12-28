@@ -584,6 +584,25 @@ async fn acquisition_drops_timely_arrivals_only_when_read_past_their_deadline() 
 	}
 }
 
+/// Once acquired, a clock follows the source even if the output takes twice as long to
+/// read each frame. The frames all arrived on time and are already due when read.
+#[kio::test]
+async fn a_slow_reader_does_not_move_the_clock() {
+	let start = kio::clock::now();
+	let mut buffer = Buffer::new(DELAY);
+	buffer.push(1, arrival(start, 0, 0)).unwrap();
+	kio::clock::sleep(DELAY).await;
+	assert_eq!(released(&mut buffer), [(0, 0)]);
+	for i in 1..=10 {
+		kio::clock::sleep(STEER).await;
+		let at = STEER * i / 2;
+		let frame = arrival(start.saturating_add(at), at.as_millis() as u64, i);
+		let read = kio::clock::now();
+		buffer.push(1, Arrival { read, ..frame }).unwrap();
+		assert_eq!(released(&mut buffer), [(i, 0)]);
+	}
+}
+
 /// A shed drops what is due before the cut and resumes the track at its next sync frame
 /// already queued, losing that frame's leading frames too, as a late frame would.
 #[kio::test]

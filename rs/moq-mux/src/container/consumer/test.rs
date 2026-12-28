@@ -1512,6 +1512,42 @@ async fn a_paused_reader_resumes_within_its_max_delay() {
 	}
 }
 
+/// Read one frame for every two published, then keep pace. Each group arrives fresh, but once
+/// the reader falls a budget behind it must pass over one group per read until it keeps up.
+#[kio::test]
+async fn a_slow_reader_stays_within_its_max_delay() {
+	let mut rig = Rig::new(&local(Kind::Video, live(ms(500))), "").await;
+	assert_eq!(rig.run("g0 r").await, ["0"]);
+	for tick in 1..=60_u64 {
+		let now = tick * 100;
+		rig.run(&format!("~100 g{now}")).await;
+		if tick <= 40 && tick % 2 != 0 {
+			continue;
+		}
+		let frame = rig.reader().read_frame().await.unwrap().unwrap();
+		let expected = (now / 2).max(now.saturating_sub(500));
+		assert_eq!(frame.timestamp, ts(expected * 1_000), "at {now} ms");
+	}
+	assert_eq!(drained(rig.reader()), "5600 5700 5800 5900 6000");
+}
+
+#[kio::test]
+async fn a_slow_reader_finishes_the_started_group_before_shedding() {
+	let video = || local(Kind::Video, live(ms(100)));
+	#[rustfmt::skip]
+	check([
+		("by media time", video(), "g0,10,20,30 r g100 r g200 r g300 r end => 0 10 20 30 gap30+170 200 300 done"),
+		("through markers", video(), "g0,10 r g100 g200e g210e g300 g400 end => 0 10 gap10+290 300 400 done"),
+		("by wall time", video(), "g0,10 r g100 g200 r ~100 g210 end => 0 10 gap10+190 200 210 done"),
+		("paced replay without another arrival", video(), "g0,10 r g100 g200 r ~100 end => 0 10 100 200 done"),
+		("an audio drain after its end", local(Kind::Audio, live(ms(100))),
+			"g0e,10 r g100 g200 end => end0 10 100 200 done"),
+		("a decode error survives", video(), "g0,10,20,30 r g100x r g200 r g300 r end => 0 10 20 30 error done"),
+		("a rewind survives", video(), "g100,110,120,130 r g200,50 r g300 r g400 r end => 100 110 120 130 rewind done"),
+	])
+	.await;
+}
+
 /// A paused payload reader must not retain metadata for cache entries that were evicted.
 #[kio::test]
 async fn receiving_under_backpressure_releases_aborted_group_handles() {

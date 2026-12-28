@@ -1591,7 +1591,7 @@ impl<F: Container> Consumer<F> {
 			let held = self.pending.back().map(|group| group.start);
 			let finished = self.poll_read_finish(waiter).is_ready();
 			if self.pending.back().map(|group| group.start) != held {
-				self.shed(held, payload, waiter);
+				self.shed(payload, waiter);
 				// What it dropped may leave room for groups a full max buffer held back.
 				if self.gated && !self.pull_gated() {
 					// Room to pull is a retry, which would swallow the yield.
@@ -1672,11 +1672,10 @@ impl<F: Container> Consumer<F> {
 		}
 	}
 
-	// Drop each group pulled past `held` that fell the subscription's live max behind while it waited, as
-	// the publisher does one it still has to send. The track hands over whatever it holds, so a decoder
-	// slower than the media would otherwise fall behind without bound. Judged once, by where their keys
-	// say they start unless `payload`: as pulled, or once the next is, for one only its start bounds.
-	fn shed(&mut self, held: Option<u64>, payload: bool, waiter: &kio::Waiter) {
+	// Judge the oldest undelivered group again as newer groups arrive. Stop at the first fresh
+	// one so each pull need not walk the whole live window. Without new groups the edge hasn't
+	// advanced: a recording can play out at its own pace.
+	fn shed(&mut self, payload: bool, waiter: &kio::Waiter) {
 		let Some(budget) = widest(&self.subscriber().subscription()) else {
 			return;
 		};
@@ -1691,40 +1690,68 @@ impl<F: Container> Consumer<F> {
 				read.max(named.and_then(|named| self.key(named)))
 			}
 		};
-		// Where the groups above start presenting, and when the next one landed.
-		let mut above: Option<(Option<std::time::Duration>, Instant)> = (self.pending.back())
-			.filter(|back| largest.is_some_and(|largest| largest > back.start))
-			.map(|_| (None, kio::clock::now()));
-		for i in (0..self.pending.len()).rev() {
-			let end = self.pending[i].group.end().and_then(|end| self.key(end));
-			let named = self.key(self.pending[i].start).filter(|_| !self.opaque_groups);
-			let group = &mut self.pending[i];
-			if held.is_some_and(|held| group.start <= held) && !(group.unjudged && group.delivered == 0) {
+		let more = self
+			.pending
+			.back()
+			.is_some_and(|back| largest.is_some_and(|largest| largest > back.start));
+		// A first frame or endpoint (which can precede audio drain packets) starts the group.
+		// Let that group play until it finishes or stalls.
+		let started = self.edge.is_some() && self.pending.front().is_some_and(|group| group.start == self.group);
+		let first = usize::from(started);
+		let mut keep = first;
+		// The next group bounds wall age, the next one presenting frames bounds media age.
+		// Advance both once across a run of evictions or markers.
+		let mut next = first + 1;
+		let mut media = next;
+		while let Some(group) = self.pending.get(keep) {
+			debug_assert_eq!(group.delivered, 0);
+			let end = group.group.end().and_then(|end| self.key(end));
+			next = next.max(keep + 1);
+			while self.pending.get_mut(next).is_some_and(|group| group.reapable(waiter)) {
+				next += 1;
+			}
+			let landed = match self.pending.get(next) {
+				Some(group) => group.passed.unwrap_or_else(|| group.group.created()),
+				// A full buffer can leave the successor in the transport.
+				None if more => kio::clock::now(),
+				None => break,
+			};
+			let reach = end.or_else(|| {
+				media = media.max(next);
+				while let Some(group) = self.pending.get_mut(media) {
+					if payload {
+						match group.poll_min_timestamp(waiter, &self.format, false) {
+							Poll::Ready(Some(at)) => return time(at),
+							Poll::Ready(None) => {
+								media += 1;
+								continue;
+							}
+							Poll::Pending => {}
+						}
+					}
+					// Receipt and a full buffer leave the payload unread. Its key still says.
+					let start = group.start;
+					return self.key(start);
+				}
+				None
+			});
+			let behind = newest.zip(reach).map(|(newest, reach)| newest.saturating_sub(reach));
+			if landed.elapsed() < budget && behind.is_none_or(|behind| behind < budget) {
 				break;
 			}
-			let landed = group.group.created();
-			let start = match payload {
-				true => match group.poll_min_timestamp(waiter, &self.format, false) {
-					Poll::Ready(start) => start.and_then(time),
-					// A full max buffer leaves it unread, and its key still says.
-					Poll::Pending => named,
-				},
-				false => named,
-			};
-			// A full max buffer pulls one group at a time, so what bounds it may still be in the transport.
-			group.unjudged = above.is_some_and(|(next, _)| end.or(next).is_none());
-			let stale = above.is_some_and(|(next, landed)| {
-				let behind = (newest.zip(end.or(next))).map(|(newest, reach)| newest.saturating_sub(reach));
-				landed.elapsed() >= budget || behind.is_some_and(|behind| behind >= budget)
-			});
-			// A group that failed before any of it arrived replaces nothing.
-			if !group.reapable(waiter) {
-				let landed = group.passed.unwrap_or(landed);
-				above = Some((start.or(above.and_then(|(next, _)| next)), landed));
+			let group = &mut self.pending[keep];
+			if let Some(err) = Self::discard_fault(self.start, group) {
+				// Leave just the fault to be read in order, after any started group.
+				group.buffered.clear();
+				group.markers.clear();
+				group.refund(group.charged - std::mem::size_of::<GroupBuffer<F>>());
+				group.fault = Some(err);
+				break;
 			}
-			if stale && let Some(group) = self.pending.remove(i) {
-				Self::skip(self.joined, &mut self.backlog, &group);
-			}
+			keep += 1;
+		}
+		for group in self.pending.drain(first..keep) {
+			Self::skip(self.joined, &mut self.backlog, &group);
 		}
 	}
 
@@ -2059,9 +2086,6 @@ struct GroupBuffer<F: Container> {
 	// When the groups the ordered reader gave up just below this one landed, if any did.
 	passed: Option<Instant>,
 
-	// Whether a newer group exists but not yet where this one ends, so its age is still to be judged.
-	unjudged: bool,
-
 	// The current frame index within the group.
 	index: usize,
 
@@ -2110,7 +2134,6 @@ impl<F: Container> GroupBuffer<F> {
 		let mut this = Self {
 			group,
 			passed: None,
-			unjudged: false,
 			index: 0,
 			content: Content::Empty,
 			fault: None,

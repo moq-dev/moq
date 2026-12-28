@@ -52,6 +52,72 @@ async fn a_stop_behind_an_unread_reply_ends_the_wait() {
 		.unwrap();
 }
 
+/// A viewer reading at half the frame rate keeps up by skipping whole groups. The pipe holds
+/// less than one video message, so each read backpressures the FLV export through the server.
+#[tokio::test(start_paused = true)]
+async fn a_slow_viewer_skips_whole_groups() {
+	const FRAME: Duration = Duration::from_millis(40);
+	const GOP: u32 = 25;
+	const DELAY: Duration = Duration::from_millis(500);
+	const SECONDS: u32 = 120;
+	const WINDOW: usize = 4096; // Enough for the handshake, filled by a single NAL unit.
+	let origin = moq_tokio::origin::spawn();
+	let (_route, mut importer, _catalog) = publish_flv(&origin, moq_net::Identity::random(), &[&avc_header()]);
+	let feed = async {
+		let mut slice = [0x80; WINDOW];
+		slice[1] = 0x88;
+		for index in 0..SECONDS * GOP {
+			slice[0] = if index % GOP == 0 { IDR[0] } else { 0x41 };
+			let stamp = (FRAME * index).as_millis() as u32;
+			importer
+				.decode(&flv::tag(flv::TAG_VIDEO, stamp, &avc_frame(&slice)))
+				.unwrap();
+			kio::clock::sleep(FRAME).await;
+		}
+	};
+	let (viewer, server) = tokio::io::duplex(WINDOW);
+	let consumer = origin.consume();
+	let serve = async {
+		let mut export = Export::new(&consumer, cam0());
+		export.delay = Some(DELAY);
+		play_request(server).await.accept(export).await
+	};
+	let mut next = Duration::ZERO;
+	let watch = async {
+		let mut wire = Wire::new(viewer);
+		let ask = kodecs_rtmp::Client::<client::Player>::play(client::Config::default(), APP, "cam0", SEED);
+		let mut player = peer::dial(&mut wire, ask).await.unwrap().unwrap();
+		loop {
+			while let Some(message) = player.poll_message(wire.elapsed()).unwrap() {
+				if let client::Message::Video { data, timestamp } = message
+					&& data[1] == 1
+				{
+					let at = Duration::from_millis(timestamp.value.into());
+					if at != next {
+						assert!(
+							at > next && next.subsec_nanos() == 0 && at.subsec_nanos() == 0,
+							"{next:?} to {at:?}"
+						);
+						assert_eq!(data[0], 0x17, "resume on a keyframe");
+					}
+					next = at + FRAME;
+					kio::clock::sleep(FRAME * 2).await;
+				}
+			}
+			wire.flush(player.io()).await.unwrap();
+			assert!(wire.read(player.io()).await.unwrap());
+		}
+	};
+	tokio::select! {
+		() = watch => unreachable!(),
+		result = serve => panic!("play ended early: {result:?}"),
+		() = feed => {}
+	}
+	// Allow a group for rounding to a keyframe and another for finishing it at half speed.
+	let live = FRAME * GOP * SECONDS;
+	assert!(live - next <= DELAY + FRAME * GOP * 2, "reached {next:?} at {live:?}");
+}
+
 /// A play stays on the identity it resolved: a publisher taking over the path never reaches
 /// it, so the session never splices in another timeline or codec state, and the play fails
 /// once its identity's route dies.

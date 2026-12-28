@@ -58,7 +58,7 @@ pub(crate) fn avc_header() -> Vec<u8> {
 /// A video tag body carrying one AVC NAL unit, a keyframe when it is an IDR.
 pub(crate) fn avc_frame(nalu: &[u8]) -> Vec<u8> {
 	let frame = if nalu[0] == IDR[0] { 0x17 } else { 0x27 };
-	[&[frame, 1, 0, 0, 0, 0, 0, 0, nalu.len() as u8], nalu].concat()
+	[&[frame, 1, 0, 0, 0], &(nalu.len() as u32).to_be_bytes()[..], nalu].concat()
 }
 
 /// An AVC sequence header and keyframe.

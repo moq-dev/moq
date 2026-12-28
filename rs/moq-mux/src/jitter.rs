@@ -2204,6 +2204,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let (Some(clock), Some(deadline)) = (self.clock, deadline) else {
 			return Ok(());
 		};
+		// A frame here by its deadline but read past it measures output backpressure.
+		// Steering on that lag would re-anchor behind a slow viewer and reject even the
+		// on-time groups it skips forward to.
+		if arrival.arrived <= deadline && deadline < arrival.read {
+			return Ok(());
+		}
 		let delay = self.delay.as_secs_f64();
 		let now = arrival.decode.as_nanos() as f64 / 1e9;
 		let elapsed = now - clock.base.as_nanos() as f64 / 1e9;
