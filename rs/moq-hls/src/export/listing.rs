@@ -13,7 +13,7 @@ use super::{
 impl Broadcaster {
 	/// The same visible renditions as the master, with the include each belongs to, if any.
 	#[cfg(feature = "server")]
-	pub(crate) fn siblings(&self) -> Vec<(Arc<Rendition>, Option<Arc<Include>>)> {
+	pub(crate) fn siblings(&self) -> Vec<(Arc<Rendition>, Option<Arc<super::include::Listed>>)> {
 		self.listed_with_includes(false).collect()
 	}
 
@@ -74,7 +74,10 @@ impl Broadcaster {
 	}
 
 	/// The renditions the master lists, with the include each belongs to, if any.
-	fn listed_with_includes(&self, recorded: bool) -> impl Iterator<Item = (Arc<Rendition>, Option<Arc<Include>>)> {
+	fn listed_with_includes(
+		&self,
+		recorded: bool,
+	) -> impl Iterator<Item = (Arc<Rendition>, Option<Arc<super::include::Listed>>)> {
 		let included = (self.include.iter()).flat_map(move |include| include.listed(recorded));
 		(self.listed(recorded).map(|rendition| (rendition, None))).chain(included.map(|(r, at)| (r, Some(at))))
 	}
@@ -118,8 +121,13 @@ impl Broadcaster {
 		// Rendering applies the exact limit. This one keeps the entries that can't fit from being built.
 		let mut room = [limit::Room::new(limit::MASTER), limit::Room::new(limit::MASTER / 2)];
 		for (rendition, at) in self.listed_with_includes(recorded) {
-			let at = at.as_deref();
-			let least = rendition.name.len() + at.map_or(0, |at| at.id.len()) + query.map_or(0, str::len);
+			let (id, at) = at.as_deref().map(|include| (&*include.id, &include.at)).unzip();
+			// Only an audio rendition without a label is named after its include.
+			let named = match rendition.kind {
+				Kind::Audio if !rendition.is_labelled() => id.map_or(0, str::len),
+				_ => 0,
+			};
+			let least = rendition.name.len() + at.map_or(0, |at| at.hash.len()) + named + query.map_or(0, str::len);
 			let [videos, audios] = &mut room;
 			let room = match rendition.kind {
 				Kind::Video => videos,
@@ -138,7 +146,7 @@ impl Broadcaster {
 					height: rendition.height,
 					codec: rendition.codec.clone(),
 				}),
-				Kind::Audio => audio.push(rendition.audio_variant(uri, at.map(|at| &*at.id))),
+				Kind::Audio => audio.push(rendition.audio_variant(uri, id)),
 			}
 		}
 		for room in room {

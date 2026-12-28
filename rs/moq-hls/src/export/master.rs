@@ -57,7 +57,7 @@ pub(crate) fn include_uri(
 	let mut uri = format!(
 		"@{}/include/{}/{}/{}/@{}/media.m3u8",
 		utf8_percent_encode(parent, PATH_SEGMENT),
-		utf8_percent_encode(&at.id, PATH_SEGMENT),
+		utf8_percent_encode(&at.hash, PATH_SEGMENT),
 		rendition.kind.as_str(),
 		utf8_percent_encode(&rendition.name, PATH_SEGMENT),
 		utf8_percent_encode(&at.token, PATH_SEGMENT)

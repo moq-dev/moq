@@ -129,12 +129,13 @@ pub fn token(identity: &moq_net::Identity) -> Arc<str> {
 	let mut hash = rind::digest::Context::new(&rind::digest::SHA256);
 	hash.update(&[u8::from(identity.is_minted())]);
 	hash.update(identity.as_str().as_bytes());
-	// 64 bits: the token only has to tell apart the identities one path ever serves.
-	hash.finish().as_ref()[..8]
-		.iter()
-		.map(|b| format!("{b:02x}"))
-		.collect::<String>()
-		.into()
+	// The token only has to tell apart the identities one path ever serves.
+	short_hash(&hash.finish()).into()
+}
+
+/// The first 64 bits of `digest` in hex, which name something in a URL.
+fn short_hash(digest: &rind::digest::Digest) -> String {
+	digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// All renditions of one broadcast, kept in sync with its catalog.

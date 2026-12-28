@@ -12,7 +12,7 @@ pub struct Route {
 	/// The broadcast path, each URL segment percent-decoded and escaped into one path segment.
 	/// An embedder that scopes its origin rewrites this relative to that scope before looking it up.
 	pub broadcast: moq_net::Path,
-	/// The include ID and publisher identity, when the resource belongs to one.
+	/// The include and its publisher identity, when the resource belongs to one.
 	pub include: Option<Include>,
 	/// The resource requested under the broadcast.
 	pub resource: Resource,
@@ -21,16 +21,18 @@ pub struct Route {
 /// The include catalog and stream named inside a broadcast's identity URL.
 ///
 /// An include's resource nests under the served broadcast as
-/// `{broadcast}/@{token}/include/{id}/{kind}/{rendition}/@{include-token}/`
+/// `{broadcast}/@{token}/include/{hash}/{kind}/{rendition}/@{include-token}/`
 /// followed by the [`Resource`] file (`media.m3u8`, `init.{hash}.mp4`, or `seg/{segment}.m4s`).
+/// The include's `{hash}` has a fixed length, so a long ID is not repeated in every URL.
 /// The broadcast's own `@{token}` comes first, so [`Route::broadcast`] stays the parent's
 /// path and a path-based policy check covers its includes. A denied include answers
 /// `403`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Include {
-	/// The include ID in the parent catalog, percent-decoded.
-	pub id: String,
+	/// The hash naming the include, percent-decoded: the first 8 bytes of the SHA-256 of its ID
+	/// in the parent catalog, as 16 lowercase hex digits. Any other text names no include.
+	pub hash: String,
 	/// The include's identity token, percent-decoded and without its `@`.
 	pub token: String,
 }
@@ -79,6 +81,14 @@ pub enum Resource {
 	},
 }
 
+impl Include {
+	/// The [`hash`](Self::hash) naming the include `id`.
+	pub(crate) fn hash(id: &str) -> String {
+		// The hash only has to tell apart the includes one catalog lists.
+		super::short_hash(&rind::digest::digest(&rind::digest::SHA256, id.as_bytes()))
+	}
+}
+
 impl Route {
 	/// Parse a request path such as `/project/live/@{token}/video/hd/media.m3u8`, or `None`
 	/// when it addresses nothing, including a broadcast that is no valid [`moq_net::Path`].
@@ -116,7 +126,7 @@ impl Route {
 		let end = parts.len() - tail;
 		let include = if tail != 0 {
 			match &parts[..end] {
-				[.., parent, directory, id, kind, _, child]
+				[.., parent, directory, hash, kind, _, child]
 					if directory == "include"
 						&& parse_token(parent).is_some()
 						&& Kind::parse(kind).is_some()
@@ -125,7 +135,7 @@ impl Route {
 					// Every slot has the include shape; otherwise the ordinary arms below
 					// parse the untouched parts as a longer broadcast path.
 					let include = Include {
-						id: id.clone(),
+						hash: hash.clone(),
 						token: parse_token(child)?,
 					};
 					parts.remove(end - 1);

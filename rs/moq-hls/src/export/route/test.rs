@@ -133,7 +133,7 @@ fn include_resources_keep_the_parent_policy_path() {
 		assert_eq!(
 			route.include,
 			Some(Include {
-				id: "a/b".into(),
+				hash: "a/b".into(),
 				token: "child".into()
 			})
 		);

@@ -360,6 +360,11 @@ impl Rendition {
 		self.metadata().label.clone()
 	}
 
+	/// Whether the catalog names it for display, instead of its rendition name.
+	pub(in crate::export) fn is_labelled(&self) -> bool {
+		self.metadata().label.is_some()
+	}
+
 	/// Whether automatic selection may choose this rendition. Explicit selection may still use it.
 	pub fn autoselect(&self) -> bool {
 		self.metadata().autoselect

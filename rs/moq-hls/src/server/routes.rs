@@ -409,20 +409,15 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 					let mut room = limit::Room::new(limit::MASTER);
 					for (sibling, include) in siblings {
 						// Two includes of one broadcast share its renditions but not their URLs.
-						let id = |include: Option<&crate::export::Include>| include.map(|at| at.id.clone());
-						if Arc::ptr_eq(&sibling, &rendition) && id(include.as_deref()) == id(at.route.include.as_ref())
-						{
+						let include = include.as_deref().map(|include| &include.at);
+						let hash = |include: Option<&crate::export::Include>| include.map(|at| at.hash.clone());
+						if Arc::ptr_eq(&sibling, &rendition) && hash(include) == hash(at.route.include.as_ref()) {
 							continue;
 						}
 						let Some((msn, part)) = sibling.last_part() else {
 							continue;
 						};
-						let uri = (visit.broadcaster).sibling_uri(
-							&sibling,
-							include.as_deref(),
-							query,
-							at.route.include.is_some(),
-						);
+						let uri = (visit.broadcaster).sibling_uri(&sibling, include, query, at.route.include.is_some());
 						if !room.take(uri.len()) {
 							continue;
 						}

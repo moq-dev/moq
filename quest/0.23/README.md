@@ -34,7 +34,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `Delay`/schema/`Timed`), `json-window-checkpoint-event`,
   `hang-rendition-window` + `catalog-finished-tracks` + `audio-config-selection`,
   `hls-master-and-kind-extensible`, `hls-part-windows`,
-  `hls-include-hash`, `hls-server-no-tokio-spawn`, `mux-container-features`,
+  `hls-server-no-tokio-spawn`, `mux-container-features`,
   `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,
   `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
   `media-capture-symmetry`, `empty-media-default-features`,

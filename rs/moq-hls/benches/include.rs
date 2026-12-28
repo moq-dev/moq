@@ -118,7 +118,7 @@ fn fixture(case: Case) -> Fixture {
 		.await
 		.expect("every catalog is listed without media");
 		let route = Route::parse(&format!(
-			"/room/live/@{parent}/include/c0/video/missing/@{}/media.m3u8",
+			"/room/live/@{parent}/include/122c597083bd438b/video/missing/@{}/media.m3u8",
 			first.unwrap()
 		))
 		.unwrap();

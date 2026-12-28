@@ -49,7 +49,3 @@ Public API: none beyond the part windows. Wire: none beyond lite-08.
 ## Closes
 
 - [#12403](https://github.com/moq-dev/moq/issues/12403)
-
-## Related
-
-- [Name an HLS include by a short hash](/quest/0.23/hls-include-hash.md) - also changes include URLs
