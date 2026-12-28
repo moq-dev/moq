@@ -28,7 +28,11 @@ This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cl
   - Keep `rs/moq-net/tests/integration/push` green throughout the cutover.
 - **Migrate workspace callers & delete legacy pull `rs/moq-net`:**
   - Update workspace crates (`rs/moq-relay`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-mux`, `rs/moq-archive`, `rs/moq-hls`, `rs/moq-transcode`, `rs/moq-json`, `rs/hang`, `rs/moq-cli`, `rs/moq-ffi` + active `py/`, `cpp/`, `c/` wrappers, `rs/libmoq`, `rs/moq-bench`, `rs/moq-net-tests`, `rs/moq-interop`).
-  - Delete legacy pull `rs/moq-net/src/{model,lite,ietf}` (including `model/resume/`, `model/track/misses.rs`, `model/track/flight.rs`, `model/pace.rs`, `lite/ietf.rs`, `OriginState::RouteTable`, `OwnClaims`, and pre-`0.22.4` `Stall` / `Dominators` / relative-Unix-path shims) and obsolete `rs/moq-net/verify/*.tla` models.
+  - Delete legacy pull `rs/moq-net/src/{model,lite,ietf}` (including `model/front.rs`, `model/resume/`, `model/track/miss.rs`, `model/track/flight.rs`, `model/pace.rs`, `lite/ietf.rs`, `OriginState::RouteTable`, `OwnClaims`, and pre-`0.22.4` `Stall` / `Dominators` / relative-Unix-path shims) and obsolete `rs/moq-net/verify/*.tla` models.
+  - **Folded legacy-engine issues closed at cutover (decided 2026-12-28, maintainer, `/quest-import`):**
+    - ✅ `#14710` (`capacity = 0` warm-relay `SUBSCRIBE_DROP(0..1)` -> late `Insert(0)` -> `Fetch 0` hang): closed when legacy `rs/moq-net/src/model/track/miss.rs` is deleted; confirm the slim oracle in [track-bridge-and-reader.md](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) covers and passes this scenario (rejected: patching legacy `0.22` `model/track/miss.rs` specifically for `#14710`; [nightly-cache-oracle-warm-relay.md](/quest/0/nightly-cache-oracle-warm-relay.md) remains authorized to patch `miss.rs` if needed to fix Nightly's distinct `capacity: None` `Rule::Cached` breach 3 on `main`).
+    - ✅ `#14711` (`moq-lite-06` relay copy fed only past the track's end `700..=700` never asks for lower groups `175..176`): closed when legacy `rs/moq-net/src/model/track/miss.rs` is deleted (with legacy `js/net/src/track.ts` deleted next in [cutover-js.md](/quest/0.23/moq-net-redesign/cutover-js.md)); pin `#14711`'s `a_copy_fed_only_past_the_end_still_asks_for_what_is_below` integration test in `rs/moq-net/tests/integration/finished_copy_history.rs` across `moq-lite-05`+ and `moq-transport` (rejected: patching legacy `0.22` `model/track/miss.rs` + `js/net/src/track.ts`).
+    - ✅ `#14738` (relayed finished-track read with persistent retryable `Internal` refusal ending as gap after >=1 delivered group vs aborting after 0 groups): closed when legacy `rs/moq-net/src/model/front.rs` and `rs/moq-net/src/model/resume/` are deleted; require a direct + relayed finished-track persistent retryable `Internal` refusal regression test proving the reader fails consistently regardless of whether any group was already delivered, honoring `#13487` (`Fill::refuse_groups`, `rs/moq-net/src/model/track/fill.rs:1659-1667`), while damaged archive objects stay final `MalformedTrack` gaps per `#14734` (rejected: reversing `#13487` to skip as a gap in both cases; patching legacy `0.22` `model/front.rs` + `model/resume/reader.rs` + `js/net`).
   - Keep `rs/moq-net/tests/integration/` (including `push`, `startup_rtts.rs`, `fault_schedules`, failover, auth, `moq-archive` replay, `moq-json` streaming logs including `Start::Position(G, k)` failover continuing cleanly on a front-shed compressed group when `k >= first_frame` and returning `Evicted` when `k < first_frame` or for a late joiner missing frames `0..first_frame`, and wire-compat tests) green on the new engine, migrating unique regression coverage from `vectors/cache-oracle/` into the slim oracle where applicable and retiring `0.22`-only `Hole::Old` / `capacity=0` paradox vectors.
 - **Verification & performance check:**
   - Mark PR title `!` and document every breaking API change and migration step in PR `## Impact` (for `MIGRATE.md` at release cut).
@@ -47,6 +51,12 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 - [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) - provides native `moq-lite-08` and `kixel-00` Rattle adapters
 - [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) - provides permanent `moq-lite-01..07` compatibility
 - [Implement isolated moq-transport adapter with opaque ext property proxying](/quest/0.23/moq-net-redesign/wire-ietf.md) - provides client and relay-edge `moq-transport` adapter
+
+## Closes
+
+- [#14710](https://github.com/moq-dev/moq/issues/14710)
+- [#14711](https://github.com/moq-dev/moq/issues/14711)
+- [#14738](https://github.com/moq-dev/moq/issues/14738)
 
 ## Related
 

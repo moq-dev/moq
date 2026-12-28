@@ -34,9 +34,10 @@ Runs in Wave 3 in parallel with [wire-lite08.md](/quest/0.23/moq-net-redesign/wi
   - **Ingress (`moq-lite-01..06` are scale-less on receipt, matching `rs/moq-net/src/lite/track.rs:181-185` and `rs/moq-net/src/lite/group.rs:85`):** Map dense `Group Sequence` <-> `key = seq`, `prev = if seq == 0 { Prev::First } else { Prev::Group(seq - 1) }`, `timescale = 0`. For `moq-lite-05` and `moq-lite-06`, validate wire `Timescale` (non-zero) and frame timestamps on decode and deliberately drop them (since `lite-05/06` timestamps are untrusted send times rather than monotonic media time, preserving the core invariant `key = start_ts` on timed tracks).
   - **Egress (`moq-lite-05` and `moq-lite-06`, matching `rs/moq-net/src/lite/version.rs:404-416`):** Because `lite-05/06` forbid `Timescale = 0`, declare `Timescale::MILLI` and write `0` frame timestamps when serving a scale-less track to a `lite-05/06` peer (or preserve the track's declared `Timescale` and frame timestamps when serving a timed track outbound).
   - Map `lite-01..06` `SUBSCRIBE` -> core live `SUBSCRIBE`, `FETCH` -> core `FETCH`, `ANNOUNCE` -> `route_node` edge view, and `RESET_STREAM_AT` / reset for incomplete groups (`Drop`/`abort()`).
+  - **Finished-track fetch below a past-the-end subscription (`#14711`):** Guarantee `rattle/moq_wire_lite06` still fetches lower groups (e.g. `175..176`) once a track finishes even when the copy's only prior subscription asked past the track's end (e.g. `700..=700` while groups `0, 175, 200` finish), never treating a subscription resolved past the track's end as proving absence of lower groups.
 - **MIR proofs & bidirectional interop tests:**
   - Prove `#![never_panics]`, `#![total]`, `MAX_RANGES` / message / stream bounds, and `Prev::Unknown` soundness (never fabricating `Prev::Group` without a `lite-07` proof) in Rattle MIR for the Rattle codec/state crates (host `flate2` adapter stays outside the MIR proof boundary and is explicitly documented as tested-only).
-  - Add permanent bidirectional wire-compat tests against existing `0.22` `rs/moq-net` `moq-lite-07` and `moq-lite-01..06` endpoints (live, lookback, bounded range, multi-range update, `SUBSCRIBE_OLD`, DEFLATE passthrough with `Inflated Size`, `Meta=1`, `0x6 TRACK`, pinning `lite_05_06_groups_keep_their_wire_sequence` and `a_lite06_copy_ignores_received_timestamps`, and multi-relay `lite-07` `ROUTE` failover).
+  - Add permanent bidirectional wire-compat tests against existing `0.22` `rs/moq-net` `moq-lite-07` and `moq-lite-01..06` endpoints (live, lookback, bounded range, multi-range update, `SUBSCRIBE_OLD`, DEFLATE passthrough with `Inflated Size`, `Meta=1`, `0x6 TRACK`, pinning `lite_05_06_groups_keep_their_wire_sequence`, `a_lite06_copy_ignores_received_timestamps`, and `#14711`'s `a_copy_fed_only_past_the_end_still_asks_for_what_is_below` integration scenario from `rs/moq-net/tests/integration/finished_copy_history.rs`, and multi-relay `lite-07` `ROUTE` failover).
   - Run `snek prove --check` on Linux (`x86_64` or `aarch64`), upload MIR to `https://mir.moq.dev` via `snek upload`, and pass `snek upload --check` and `just ci`.
 
 Public API: none. Wire: preserves published `moq-lite-01..07` wire compatibility permanently.
@@ -52,6 +53,7 @@ Public API: none. Wire: preserves published `moq-lite-01..07` wire compatibility
 ## Related
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - wires `moq_wire_lite07` / `lite06` into `rs/moq-net` / `rs/moq-wire-lite`
+- [#14711](https://github.com/moq-dev/moq/issues/14711) - `moq-lite-06` copy fed only past the track's end must still fetch lower groups once finished (closed by `/quest/0.23/moq-net-redesign/cutover-rs.md`)
 
 ## Hosts
 
