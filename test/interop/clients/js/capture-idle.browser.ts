@@ -1,7 +1,29 @@
 /** Demand gaps keep the device open without pumping frames, on both window capture paths. */
 import { expect, test } from "bun:test";
 import { createServer } from "./fixture-server";
-import { launch } from "./harness";
+import { launch, open, throwPageErrors } from "./harness";
+
+test("a camera reopened during frame delivery keeps producing frames", async () => {
+	const server = await createServer({ server: { host: "127.0.0.1", port: 0 } });
+	await server.listen();
+	const browser = await launch(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]);
+	try {
+		const [page, errors] = await open(
+			browser,
+			`${server.resolvedUrls?.local[0]}capture-idle.html?reopen`,
+			browser.version(),
+		);
+		await page.evaluate(() => window.reopenCamera());
+		// Collect only after the last reopen. Doing so between cycles hides Chromium's leak.
+		const cdp = await page.context().newCDPSession(page);
+		await cdp.send("HeapProfiler.collectGarbage");
+		throwPageErrors(errors);
+		expect(errors.warnings.filter((line) => line.includes("VideoFrame"))).toEqual([]);
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
 
 for (const path of ["native", "element"]) {
 	test(`unread ${path} video capture idles and resumes`, async () => {

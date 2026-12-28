@@ -1,10 +1,12 @@
 /** Real camera capture with independently attachable readers, including the element fallback. */
+import { Duration, timeout, yieldNow } from "@moq/clock";
 import * as Publish from "@moq/publish";
 import { Effect } from "@moq/signals";
 
 declare global {
 	interface Window {
 		captureIdle: Awaited<ReturnType<typeof open>>;
+		reopenCamera: typeof reopenCamera;
 	}
 }
 
@@ -84,4 +86,43 @@ async function open() {
 	};
 }
 
-window.captureIdle = await open();
+// Reproduce #14628 on one page. Before Chromium 160, cancelling between the two tasks that
+// deliver a camera frame leaks it inside Chromium. Three such frames can silence a live camera.
+async function reopenCamera() {
+	if (!("MediaStreamTrackProcessor" in window)) throw new Error("missing native capture");
+	for (let cycle = 1; cycle <= 12; cycle++) {
+		const camera = new Publish.Source.Camera();
+		const effect = new Effect();
+		let capture: Publish.Video.Capture | undefined;
+		try {
+			const track = (await camera.out.source.changed())?.video;
+			if (!(track instanceof MediaStreamTrack)) throw new Error("missing camera track");
+			capture = new Publish.Video.Capture({ source: track });
+			const frames = await capture.out.frames.changed();
+			if (!frames) throw new Error("missing capture");
+			const reader = frames.subscribe(effect).getReader();
+			// The issue's first-frame deadline, measured from a live track, excluding permission.
+			const first = await timeout(Duration.secs(3), reader.read()).catch((cause) => {
+				throw new Error(`cycle ${cycle}: no frame in 3 s, ${track.readyState}, muted=${track.muted}`, {
+					cause,
+				});
+			});
+			if (!first.value) throw new Error(`cycle ${cycle}: capture ended early`);
+			first.value.close();
+
+			// Let Capture ask for another frame. Keep the page busy past the fake camera's next
+			// 50 ms frame, then yield one task to begin delivery before stopping the track.
+			await yieldNow();
+			const until = performance.now() + 70;
+			while (performance.now() < until) {}
+			await yieldNow();
+		} finally {
+			camera.close();
+			capture?.close();
+			effect.close();
+		}
+	}
+}
+
+if (new URLSearchParams(location.search).has("reopen")) window.reopenCamera = reopenCamera;
+else window.captureIdle = await open();

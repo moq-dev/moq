@@ -5,13 +5,18 @@
 // drops frames at the capture source instead of queueing them (and their GPU memory) in the message
 // port. Timestamps are rewritten by the main thread: a worker's performance.now() has its own time
 // origin, and audio and video have to share one epoch.
+import { NativeReader } from "./native.ts";
 
 /** A message from the main thread to the worker. */
 export type ToWorker =
 	// Hand over the track. It is transferred, so the worker owns it from here.
 	| { type: "start"; track: MediaStreamTrack }
 	// Ask for the next frame. Exactly one is in flight at a time.
-	| { type: "pull" };
+	| { type: "pull"; enabled: boolean }
+	// A still picture can leave the same pull pending across a mute or unmute.
+	| { type: "enabled"; enabled: boolean }
+	// Acknowledge with "done" once the reader and transferred track are released.
+	| { type: "stop" };
 
 /** A message from the worker back to the main thread. */
 export type FromWorker =
@@ -31,8 +36,8 @@ declare const self: {
 	addEventListener(type: "message", listener: (event: MessageEvent<ToWorker>) => void): void;
 };
 
-let reader: ReadableStreamDefaultReader<VideoFrame> | undefined;
-let source: MediaStreamTrack | undefined;
+let reader: NativeReader | undefined;
+let stopping = false;
 
 self.addEventListener("message", (event) => {
 	void handle(event.data);
@@ -45,48 +50,42 @@ async function handle(msg: ToWorker): Promise<void> {
 	try {
 		switch (msg.type) {
 			case "start":
-				start(msg.track);
+				reader = new NativeReader(msg.track);
 				return;
-			case "pull":
-				await pull();
+			case "enabled":
+				if (reader && !stopping) reader.enabled = msg.enabled;
 				return;
+			case "pull": {
+				if (!reader) throw new Error("not started");
+				const frame = await reader.read(msg.enabled);
+				if (stopping) {
+					frame?.close();
+					return;
+				}
+				if (frame) {
+					// biome-ignore lint/style/noRestrictedGlobals: a Unix-anchored stamp the main thread maps onto its clock.
+					const at = performance.timeOrigin + performance.now();
+					try {
+						self.postMessage({ type: "frame", frame, at }, [frame]);
+					} catch (error) {
+						frame.close();
+						throw error;
+					}
+					return;
+				}
+				break;
+			}
+			case "stop":
+				break;
 		}
+		if (stopping) return;
+		stopping = true;
+		await reader?.stop();
+		self.postMessage({ type: "done" });
 	} catch (err) {
-		stop();
+		if (stopping) return;
+		stopping = true;
+		await reader?.stop(err);
 		self.postMessage({ type: "error", message: `${err}` });
 	}
-}
-
-function start(track: MediaStreamTrack): void {
-	source = track;
-
-	// @ts-expect-error TypeScript's DOM lib lacks the Chrome-only `MediaStreamTrackProcessor`.
-	const processor = new MediaStreamTrackProcessor({ track });
-	reader = (processor.readable as ReadableStream<VideoFrame>).getReader();
-}
-
-async function pull(): Promise<void> {
-	if (!reader) throw new Error("not started");
-
-	const { value } = await reader.read();
-	// biome-ignore lint/style/noRestrictedGlobals: a Unix-anchored stamp the main thread maps onto its clock.
-	const at = performance.timeOrigin + performance.now();
-
-	if (!value) {
-		stop();
-		self.postMessage({ type: "done" });
-		return;
-	}
-
-	// Transferring detaches our handle, so the frame is the main thread's to close.
-	self.postMessage({ type: "frame", frame: value, at }, [value]);
-}
-
-function stop(): void {
-	void reader?.cancel();
-	reader = undefined;
-
-	// We own the transferred clone, so release it rather than waiting on termination.
-	source?.stop();
-	source = undefined;
 }
