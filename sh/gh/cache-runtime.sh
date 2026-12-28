@@ -89,6 +89,8 @@ if [[ "$mbx_enabled" == true ]]; then
         IFS='|' read -r flake_package cargo_package features <<<"$package"
         warm_mbx_package "$flake_package" "$cargo_package" "$features"
     done
+    # Nix runs the final build as nixbld, so make every warmed cache entry
+    # readable and every directory traversable regardless of the runner umask.
     chmod -R a+rwX "$MBX_CACHE_DIR"
 fi
 
