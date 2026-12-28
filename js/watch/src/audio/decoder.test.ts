@@ -2350,10 +2350,17 @@ function legacyFrame(media: Duration): Moq.Group.Frame {
 }
 
 // A live "auto" playback reading real tracks through real container consumers on a manual clock.
-// One 20ms Opus frame per group, flushed in runs of `burst`, so each run's first frame lands that
+// Groups of 20ms Opus frames, flushed in runs of `burst` frames, so each run's first frame lands that
 // much late. Each tick renders 20ms from the decoder's ring the way the worklet does. `priority` is
 // what the decoder subscribes with.
-async function livePlayback(burst: number, priority?: Signal<number>, initial: Delay = "auto") {
+async function livePlayback(
+	burst: number,
+	{
+		priority,
+		initial = "auto",
+		groupFrames = 1,
+	}: { priority?: Signal<number>; initial?: Delay; groupFrames?: number } = {},
+) {
 	const FRAME = 20;
 	const clock = manualAt(0);
 	const insert = spyOn(AudioRingBuffer.prototype, "write");
@@ -2393,6 +2400,7 @@ async function livePlayback(burst: number, priority?: Signal<number>, initial: D
 	const counts = { inserted: 0, played: 0, silent: 0 };
 	let frame = 0;
 	let sequence = 0n;
+	let group: Moq.Group.Producer | undefined;
 	let held: number[] = [];
 	let owed: Moq.Track.Requests | undefined;
 
@@ -2402,6 +2410,8 @@ async function livePlayback(burst: number, priority?: Signal<number>, initial: D
 		delay,
 		enabled,
 		error: decoder.out.error,
+		stats: decoder.out.stats,
+		stalled: decoder.out.stalled,
 		jitter: defined(decoder.out.jitter),
 		// A muted preview observing the same arrivals through its own subscription.
 		preview(path: Moq.Path.Valid) {
@@ -2424,11 +2434,11 @@ async function livePlayback(burst: number, priority?: Signal<number>, initial: D
 		// An open fill nobody serves stands in for a session's feed, which owes the group until the
 		// reader gives up on it.
 		async hole() {
-			if (held.length) throw new Error("a hole needs an empty delivery burst");
+			if (held.length || group) throw new Error("a hole needs a group boundary and an empty delivery burst");
 			owed ??= track.requests();
 			sequence++;
-			frame++;
-			await clock.advance(FRAME);
+			frame += groupFrames;
+			await clock.advance(FRAME * groupFrames);
 		},
 		counts,
 		ring,
@@ -2472,9 +2482,12 @@ async function livePlayback(burst: number, priority?: Signal<number>, initial: D
 					held.push(frame * FRAME);
 					if (held.length < burst) continue;
 					for (const timestamp of held) {
-						const group = hooks.createEmpty(track, sequence++);
+						group ??= hooks.createEmpty(track, sequence++);
 						group.writeFrame(legacyFrame(Duration.millis(timestamp)));
-						group.finish();
+						if ((timestamp / FRAME + 1) % groupFrames === 0) {
+							group.finish();
+							group = undefined;
+						}
 					}
 					held = [];
 				}
@@ -2550,7 +2563,7 @@ it("exposes the measured arrival jitter while decoding", async () => {
 });
 
 it("keeps measuring late audio in bounded automatic mode", async () => {
-	const playback = await livePlayback(12, undefined, { max: Duration.millis(100) });
+	const playback = await livePlayback(12, { initial: { max: Duration.millis(100) } });
 	try {
 		await playback.run(20_000);
 		expect(playback.jitter.peek()?.asMillis()).toBeGreaterThan(200);
@@ -2572,13 +2585,66 @@ it("subscribes at the hang audio priority unless given one, and follows a change
 	}
 
 	const priority = new Signal(127);
-	const playback = await livePlayback(1, priority);
+	const playback = await livePlayback(1, { priority });
 	try {
 		await playback.run(100);
 		expect(playback.priority).toBe(127);
 		priority.set(-128);
 		await playback.run(200);
 		expect(playback.priority).toBe(-128);
+	} finally {
+		await playback.close();
+	}
+});
+
+it("recovers from one live stall without resetting on adjacent 100 ms Opus groups", async () => {
+	outputLatency = 0.03;
+	const playback = await livePlayback(1, { groupFrames: 5 });
+	const reset = spyOn(AudioDecoder.prototype, "reset");
+	const flush = spyOn(AudioDecoder.prototype, "flush");
+	try {
+		await playback.run(19_980);
+		expect(playback.stalled.peek()).toBe(false);
+		const delay = playback.sync.out.delay.peek();
+		// With 30 ms of device latency the starved reader waits just the delay
+		// (held + 30 ms), less than the 80 ms span of a single group.
+		expect(delay.asMillis()).toBeLessThan(80);
+		// Hold two groups through a single underrun, then deliver both at once.
+		playback.burst = 10;
+		await playback.run(20_160);
+		expect(playback.stalled.peek()).toBe(true);
+		await playback.run(20_180);
+		playback.burst = 1;
+		await playback.run(22_980);
+		expect(playback.stalled.peek()).toBe(false);
+		expect(playback.stats.peek()?.stalls).toBe(1);
+		expect(playback.sync.out.delay.peek()).toEqual(delay);
+		expect(audioInputs.filter((t) => t >= 20_000_000 && t < 20_200_000)).toEqual(
+			Array.from({ length: 10 }, (_, i) => 20_000_000 + i * 20_000),
+		);
+		expect(reset).not.toHaveBeenCalled();
+		expect(flush).not.toHaveBeenCalled();
+	} finally {
+		await playback.close();
+	}
+});
+
+it("a starved reader gives up a missing 100 ms Opus group at its shorter deadline", async () => {
+	outputLatency = 0.03;
+	const playback = await livePlayback(1, { initial: Duration.millis(70), groupFrames: 5 });
+	const reset = spyOn(AudioDecoder.prototype, "reset");
+	try {
+		await playback.run(980);
+		expect(playback.stalled.peek()).toBe(false);
+		await playback.hole();
+		// The successor lands at 1100. Its first 60 ms drain the ring. A starved
+		// reader waits 40 ms held + 30 ms from arrival, even if the successor stops.
+		await playback.run(1160);
+		expect(playback.stalled.peek()).toBe(true);
+		await clock.advance(Duration.millis(9));
+		expect(reset).not.toHaveBeenCalled();
+		await clock.advance(Duration.millis(1));
+		expect(reset).toHaveBeenCalledTimes(1);
 	} finally {
 		await playback.close();
 	}

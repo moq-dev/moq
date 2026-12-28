@@ -1092,6 +1092,8 @@ export class Consumer {
 		const start = this.#groups[0]?.consumer.start;
 		// The span left after each further skip, computed once the first skip shows more may follow.
 		let spans: Spans | undefined;
+		// Skipping from the front cannot change the newest stamped group's start.
+		let newestStart: number | undefined;
 		// The index of the first stamped group past the head, kept across skips so a run of unstamped
 		// groups ahead of it stays linear: each skip shifts it down one, and only a skip onto it rescans.
 		let stamped = 0;
@@ -1110,6 +1112,7 @@ export class Consumer {
 			if (skipped === 0) {
 				for (const group of this.#groups) {
 					if (group.latest === undefined) continue;
+					newestStart = group.start;
 
 					const frame = group.frames.at(0)?.timestamp.asMicros() ?? group.latest;
 					if (min === undefined || frame < min) min = frame;
@@ -1148,7 +1151,11 @@ export class Consumer {
 				// a blocking group, which measures from `poll_next_group`.
 				if (stamped < 1) stamped = this.#groups.findIndex((group, i) => i > 0 && group.start !== undefined);
 				const successor = stamped < 1 ? undefined : this.#groups[stamped].start;
-				if (successor === undefined || max - successor < threshold) break;
+				// Rust reads ready frames before checking for a stall. Here the watcher can run while
+				// the decoder is busy. Age queued audio by group starts so a successor longer than
+				// the budget cannot evict its predecessor. A blocked head still uses the newest frame.
+				const edge = this.#format.kind === "audio" && first.frames.length > 0 ? newestStart : max;
+				if (successor === undefined || edge === undefined || edge - successor < threshold) break;
 			}
 
 			// A live tail may have finished since its last picture was delivered.
@@ -1502,6 +1509,9 @@ export class Consumer {
 				// has already been reached by this group's duration, skip ahead now
 				// rather than waiting for the stalled group to resume.
 				if (this.#tryDurationSkip()) continue;
+				// Draining the last buffered packet may have left a blocked audio group whose
+				// successor already advanced a full budget while this group was readable.
+				if (this.#format.kind === "audio" && this.#checkMaxDelay()) continue;
 				// The successor can go quiet too. Its arrival starts one bounded wait for late
 				// audio, even if neither group ever supplies another frame or closes.
 				const successor = this.#groups[1]?.frames.at(0);

@@ -622,6 +622,8 @@ async fn a_stalled_group_is_skipped_at_the_max_delay() {
 		("groups the budget holds between them", skipping(100),
 			"o0 => 0 | g30 g60 g90 g120 g150 end => gap0+30 30 60 90 120 150 done"),
 		("groups of several frames", skipping(0), "o0 => 0 | g50,55,60 g100,105,110 end => gap0+50 50 55 60 100 105 110 done"),
+		("an adjacent audio group's own frames cannot evict a readable tail", Setup { kind: Kind::Audio, ..skipping(60) },
+			"o0 => 0 | +0:20,40,60,80 .0 g100,120,140,160,180 => 20 40 60 80 100 120 140 160 180"),
 		// What the older group could still present runs up to where the newer one begins.
 		("not one a newer group raced ahead of within the budget", skipping(2_000),
 			"o0,500 => 0 500 | o2500,3000 => | +0:1000 => 1000 | .0 => 2500 3000 | o5000,7000 => gap3000+2000 5000 7000"),
