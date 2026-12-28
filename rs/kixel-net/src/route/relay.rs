@@ -3423,26 +3423,32 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					}
 					Change::Lost
 				}
-				// Unavailable is only ever news of a run this neighbour gave before: one first
-				// seen unavailable, which nothing can serve, is not there until it is
-				// available. A neighbour that moved to it no longer gives the run it gave.
-				Change::Live(claim)
-					if claim.unavailable
-						&& !(self.peers[&from].given(&broadcast))
-							.is_some_and(|had| precedence(&had.item) == precedence(&claim.item)) =>
-				{
-					match self.peers[&from].given(&broadcast).is_some() {
-						true => Change::Lost,
-						false => continue,
-					}
-				}
 				Change::Live(claim) => {
-					let port = &self.peers[&from].port;
-					let mut claim = claim.adopted(self.me.relay, self.forwards, port).expect("taken");
-					if self.forwards && port.client() {
+					let peer = &self.peers[&from];
+					let had = peer.given(&broadcast).map(|had| precedence(&had.item));
+					// Adopted before anything reads its mark, which the link it came over may set.
+					let mut claim = claim.adopted(self.me.relay, self.forwards, &peer.port).expect("taken");
+					if self.forwards && peer.port.client() {
 						claim.chain.rotate_right(1);
 					}
-					Change::Live(claim)
+					// Unavailable is only ever news of a run this neighbour gave before: one first
+					// seen unavailable, which nothing can serve, is not there until it is
+					// available. A neighbour that moved to it no longer gives the run it gave.
+					if claim.unavailable && had != Some(precedence(&claim.item)) {
+						if had.is_none() {
+							continue;
+						}
+						// A routing neighbour needs the replacement's announce ID so a
+						// later explicit end can retire it. Other neighbours keep the
+						// original offline handoff behavior.
+						let owner = if claim.marked { self.me_marked } else { self.me };
+						match self.sent_to.contains_key(&owner) {
+							true => Change::Live(claim),
+							false => Change::Lost,
+						}
+					} else {
+						Change::Live(claim)
+					}
 				}
 				change => change,
 			};
@@ -3468,6 +3474,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						}
 						self.ungive(&broadcast, from);
 						touched.insert(broadcast, cause);
+					} else if cause == Change::Ended {
+						// An explicit end may arrive after an unavailable copy was already
+						// dropped. Keep it for the reader and any exports still held here.
+						self.ended.insert(broadcast.clone());
+						self.dirty.insert(broadcast.clone());
+						touched.insert(broadcast, Change::Ended);
 					}
 				}
 			}
@@ -3509,14 +3521,24 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				.or_insert(cause);
 		}
 		type PendingChanges<I, A> = BTreeMap<NodeName, Vec<(Broadcast<I>, Change<A>)>>;
-
 		while !pending.is_empty() {
 			let mut live: PendingChanges<I, A> = BTreeMap::new();
 			let mut gone: PendingChanges<I, A> = BTreeMap::new();
 			let mut dropped: BTreeMap<(NodeName, Broadcast<I>), Claim<A>> = BTreeMap::new();
 
 			for (broadcast, cause) in &pending {
-				let cheapest = (self.givers.get(broadcast).into_iter().flatten())
+				let held_me = self.known.get(&self.me).and_then(|known| known.items.get(broadcast));
+				let held_marked = self
+					.known
+					.get(&self.me_marked)
+					.and_then(|known| known.items.get(broadcast));
+				let was_held = |claim: &Claim<A>| {
+					[held_me, held_marked]
+						.into_iter()
+						.flatten()
+						.any(|held| held.item == claim.item && held.marked == claim.marked)
+				};
+				let candidates: Vec<_> = (self.givers.get(broadcast).into_iter().flatten())
 					.filter(|(peer, claim)| !self.stale_copy(broadcast, claim, Holder::Peer(**peer)))
 					.map(|(&peer, claim)| {
 						self.visit();
@@ -3527,24 +3549,38 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						claim.draining |= self.peers.get(&peer).is_some_and(Peer::demoted);
 						(claim, peer)
 					})
-					// Precedence first and then the order `closest` takes, an unavailable claim last.
-					.min_by_key(|(claim, peer)| {
-						let owner = match claim.marked {
-							true => self.me_marked,
-							false => self.me,
-						};
-						(
-							precedence(&claim.item),
-							claim.unavailable,
-							claim_order(claim, None, owner),
-							*peer,
-						)
-					});
-				let held_me = self.known.get(&self.me).and_then(|known| known.items.get(broadcast));
-				let held_marked = self
-					.known
-					.get(&self.me_marked)
-					.and_then(|known| known.items.get(broadcast));
+					.collect();
+				let order = |(claim, peer): &(Claim<A>, N)| {
+					let owner = match claim.marked {
+						true => self.me_marked,
+						false => self.me,
+					};
+					(
+						precedence(&claim.item),
+						claim.unavailable,
+						claim_order(claim, None, owner),
+						*peer,
+					)
+				};
+				let available = candidates
+					.iter()
+					.filter(|(claim, _)| !claim.unavailable)
+					.min_by_key(|pair| order(pair));
+				let unavailable = candidates
+					.iter()
+					.filter(|(claim, _)| claim.unavailable)
+					.min_by_key(|pair| order(pair));
+				let cheapest = match (available, unavailable) {
+					(Some(available), Some(unavailable))
+						if was_held(&unavailable.0)
+							&& precedence(&unavailable.0.item) < precedence(&available.0.item) =>
+					{
+						Some(unavailable.clone())
+					}
+					(Some(available), _) => Some(available.clone()),
+					(None, Some(unavailable)) => Some(unavailable.clone()),
+					(None, None) => None,
+				};
 
 				match cheapest {
 					Some((claim, peer)) => {
@@ -3641,13 +3677,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 			if !live_only {
 				for (broadcast, change) in &changes {
-					if *change == Change::Lost {
-						if let Some(was) = dropped.remove(&(id, broadcast.clone())) {
-							let source = self.sources.remove(broadcast);
-							self.drop_claim(broadcast.clone(), id, was, source);
-						}
-					} else if *change == Change::Ended {
+					if *change == Change::Ended {
 						self.sources.remove(broadcast);
+					} else if *change == Change::Lost
+						&& let Some(was) = dropped.remove(&(id, broadcast.clone()))
+					{
+						let source = self.sources.remove(broadcast);
+						self.drop_claim(broadcast.clone(), id, was, source);
 					}
 				}
 			}

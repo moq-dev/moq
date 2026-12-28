@@ -89,11 +89,11 @@ fn at<A>(path: &str, change: Change<A>) -> (Broadcast<u64>, Change<A>) {
 }
 
 fn claims<A>(origin: u64, changes: Vec<(Broadcast<u64>, Change<A>)>, floor: Rev) -> Msg<u64, A> {
-	Msg::Claims {
-		origin: node(origin),
-		changes,
-		floor,
-	}
+	claims_from(node(origin), changes, floor)
+}
+
+fn claims_from<A>(origin: NodeName, changes: Vec<(Broadcast<u64>, Change<A>)>, floor: Rev) -> Msg<u64, A> {
+	Msg::Claims { origin, changes, floor }
 }
 
 fn announce<A>(changes: Vec<(Broadcast<u64>, Change<A>)>) -> Msg<u64, A> {
@@ -731,6 +731,181 @@ fn a_lost_copy_beside_an_ended_claim_ends_no_other_path() {
 	router.recv(2, claims(2, changes, 2)).unwrap();
 	assert!(!shows(&router, "live/sd"), "ended, not lost");
 	assert!(shows(&router, "live/hd"), "still waiting out the debounce");
+}
+
+#[test]
+fn a_lost_marked_copy_after_an_end_stays_ended() {
+	let mut router = claimants(&[2]);
+	let marked = marked_id(node(4));
+	router
+		.recv(
+			2,
+			along(marked, vec![hop(marked, 0), hop(node(4), 0), hop(node(2), 1)], 2, true),
+		)
+		.unwrap();
+	router
+		.recv(2, claims(2, vec![at("live", filed(&[9, 2], 0, 0))], 1))
+		.unwrap();
+	router
+		.recv(
+			2,
+			claims_from(
+				marked,
+				vec![at("live", with(filed(&[9, 4], 0, 0), |claim| claim.marked = true))],
+				1,
+			),
+		)
+		.unwrap();
+	assert!(shows(&router, "live"));
+	router.events();
+	router.recv(2, claims(2, vec![at("live", Change::Ended)], 2)).unwrap();
+	assert_eq!(kinds(&mut router), [Kind::End]);
+	router
+		.recv(2, claims_from(marked, vec![at("live", Change::Lost)], 2))
+		.unwrap();
+	router.timeout(Instant::ZERO.saturating_add(debounce(HOP)));
+	assert_eq!(kinds(&mut router), []);
+}
+
+/// The changes `out` tells routing neighbour `peer` of `origin`'s claims, in order.
+fn relayed(out: &[(usize, Msg<u64, Run>)], peer: usize, origin: NodeName) -> Vec<Change<Run>> {
+	(out.iter())
+		.filter_map(|(to, msg)| match msg {
+			Msg::Claims {
+				origin: by, changes, ..
+			} if *to == peer && *by == origin => Some(changes.clone()),
+			_ => None,
+		})
+		.flatten()
+		.map(|(_, change)| change)
+		.collect()
+}
+
+/// A scoped giver that moves to a newer run it cannot serve yet, then ends it, ends the
+/// broadcast at a routing neighbour too. The run is adopted as any claim is, so over an
+/// upstream link it stays under the marked claimant that announced the older one.
+#[test]
+fn a_late_scoped_end_reaches_routing_neighbours() {
+	for marked in [false, true] {
+		let mut router = runs();
+		let source = Role::Scoped(vec![p(ROOT)]);
+		connect(&mut router, 2, if marked { upstream(source) } else { port(source) });
+		open(&mut router, 3, Role::Routing(node(3)));
+		let (owner, other) = match marked {
+			true => (router.me_marked(), router.me()),
+			false => (router.me(), router.me_marked()),
+		};
+		let taken = |epoch| {
+			with(filed(&[1], epoch, 0), |claim| {
+				claim.cost = 1;
+				claim.priority = 0;
+				claim.marked = marked;
+			})
+		};
+		for (change, told) in [
+			(claim(run(0), 0), taken(0)),
+			(unavailable(claim(run(1), 0)), unavailable(taken(1))),
+			(Change::Ended, Change::Ended),
+		] {
+			router.recv(2, announce(vec![at("live", change)])).unwrap();
+			let out = router.drain();
+			assert_eq!(relayed(&out, 3, owner), [told], "marked={marked}: {out:?}");
+			assert_eq!(relayed(&out, 3, other), [], "marked={marked}: {out:?}");
+		}
+		assert_eq!(kinds(&mut router).last(), Some(&Kind::End), "marked={marked}");
+	}
+}
+
+/// An explicit end after a newer run first told unavailable reaches this relay's own
+/// reader at once, whether or not a routing neighbour has the replacement held here.
+#[test]
+fn a_late_end_of_a_newer_run_reaches_the_reader() {
+	for routed in [false, true] {
+		for marked in [false, true] {
+			let mut router = runs();
+			let source = Role::Scoped(vec![p(ROOT)]);
+			connect(&mut router, 2, if marked { upstream(source) } else { port(source) });
+			if routed {
+				open(&mut router, 3, Role::Routing(node(3)));
+			}
+			let why = format!("routed={routed} marked={marked}");
+			router.recv(2, announce(vec![at("live", claim(run(0), 0))])).unwrap();
+			router.drain();
+			assert_eq!(kinds(&mut router), [Kind::Start], "{why}");
+			router
+				.recv(2, announce(vec![at("live", unavailable(claim(run(1), 0)))]))
+				.unwrap();
+			router.drain();
+			router.events();
+			assert!(shows(&router, "live"), "{why}");
+			router.recv(2, announce(vec![at("live", Change::Ended)])).unwrap();
+			assert_eq!(kinds(&mut router), [Kind::End], "{why}");
+			assert_eq!(router.deadline(), None, "{why}: nothing waits out the debounce");
+		}
+	}
+}
+
+/// A broadcast withdrawn while its peer moves from a draining session to a new one ends
+/// once, at the reader and at a routing neighbour, however far the move got: with the old
+/// session's end, unless the new one serves the run already, whose copy ends by its own.
+#[test]
+fn a_broadcast_withdrawn_during_a_move_ends() {
+	// What the new session gave before the withdrawal: nothing, a run it cannot serve
+	// yet, or the run itself.
+	for (moved, last) in [
+		(None, 2),
+		(Some(unavailable(filed(&[9], 1, 0))), 2),
+		(Some(filed(&[9], 1, 0)), 4),
+	] {
+		let mut router = runs();
+		open(&mut router, 2, Role::Scoped(vec![p(ROOT)]));
+		open(&mut router, 3, Role::Routing(node(3)));
+		router.recv(2, announce(vec![at("live", filed(&[9], 0, 0))])).unwrap();
+		assert_eq!(
+			relayed(&router.drain(), 3, router.me()).len(),
+			1,
+			"told before the move"
+		);
+		router.goaway(2);
+		open(&mut router, 4, Role::Scoped(vec![p(ROOT)]));
+		router
+			.recv(2, announce(vec![at("live", unavailable(filed(&[9], 1, 0)))]))
+			.unwrap();
+		if let Some(change) = moved.clone() {
+			router.recv(4, announce(vec![at("live", change)])).unwrap();
+		}
+		router.drain();
+		router.events();
+
+		for session in [2, 4] {
+			router.recv(session, announce(vec![at("live", Change::Ended)])).unwrap();
+			let out = router.drain();
+			let ends = session == last;
+			let shown: &[Kind] = if ends { &[Kind::End] } else { &[] };
+			assert_eq!(kinds(&mut router), shown, "{moved:?}: session {session}");
+			let ended = relayed(&out, 3, router.me()).contains(&Change::Ended);
+			assert_eq!(ended, ends, "{moved:?}: session {session}: {out:?}");
+		}
+		router.disconnect(2);
+		router.timeout(Instant::ZERO.saturating_add(debounce(HOP)));
+		assert_eq!(kinds(&mut router), [], "{moved:?}");
+		assert!(!shows(&router, "live"), "{moved:?}");
+	}
+}
+
+/// An explicit end after an unavailable scoped claim reaches this relay's own reader.
+#[test]
+fn a_late_scoped_end_reaches_the_reader() {
+	let mut router = runs();
+	open(&mut router, 2, Role::Scoped(vec![p(ROOT)]));
+	router.recv(2, announce(vec![at("live", claim(run(0), 0))])).unwrap();
+	assert_eq!(kinds(&mut router), [Kind::Start]);
+	router
+		.recv(2, announce(vec![at("live", unavailable(claim(run(0), 0)))]))
+		.unwrap();
+	assert_eq!(kinds(&mut router), [Kind::Unavailable]);
+	router.recv(2, announce(vec![at("live", Change::Ended)])).unwrap();
+	assert_eq!(kinds(&mut router), [Kind::End]);
 }
 
 /// A publisher that withdraws its claim and announces it again at the same epoch, as
