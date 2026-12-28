@@ -1,0 +1,105 @@
+//! What a shard may hold, in bytes that move by linear tokens, so that none is billed twice or forgotten.
+
+/// So many bytes that are in no budget.
+pub struct Unbilled {
+    bytes: u64,
+}
+
+/// So many bytes that a budget counts as used, until it gets this back.
+pub struct Bill {
+    bytes: u64,
+}
+
+impl Unbilled {
+    pub fn new(bytes: u64) -> Unbilled
+        ensures { result.bytes ≡ bytes }
+    {
+        Unbilled { bytes }
+    }
+
+    /// Lets go of bytes that nothing holds any more.
+    pub fn forget(self) {
+        let Unbilled { bytes: _ } = self;
+    }
+}
+
+impl Bill {
+    pub fn bytes(&self) -> u64
+        ensures { result ≡ self.now.bytes }
+    {
+        self.bytes
+    }
+}
+
+#[derive(Drop)]
+pub struct Budget {
+    used: u64,
+    cap: u64,
+    ghost within: { used ≤ cap },
+}
+
+impl Budget {
+    pub fn new(cap: u64) -> Budget
+        ensures { (result.used ≡ 0) × (result.cap ≡ cap) }
+    {
+        Budget { used: 0, cap }
+    }
+
+    pub fn used(&self) -> u64
+        ensures { result ≡ self.now.used }
+        ensures within { result ≤ self.now.cap }
+    {
+        self.used
+    }
+
+    pub fn cap(&self) -> u64
+        ensures { result ≡ self.now.cap }
+    {
+        self.cap
+    }
+
+    /// Whether so many more bytes fit.
+    pub fn fits(&self, bytes: u64) -> bool
+        ensures { result ≡ leb bytes (self.now.cap - self.now.used) }
+    {
+        bytes <= self.cap - self.used
+    }
+
+    /// Counts them as used, or gives them back if they don't fit.
+    pub fn charge(&mut self, bytes: Unbilled) -> Result<Bill, Unbilled>
+        ensures {
+            elim result [
+                | Ok bill ↦ (bill.bytes ≡ bytes.bytes) × (self.new.used ≡ self.old.used + bytes.bytes)
+                    × (self.new.cap ≡ self.old.cap)
+                | Err back ↦ (back ≡ bytes) × (self.new ≡ self.old) × (self.old.cap < self.old.used + bytes.bytes)
+            ]
+        }
+    {
+        if !self.fits(bytes.bytes) {
+            return Err(bytes);
+        }
+        let Unbilled { bytes } = bytes;
+        self.used += bytes;
+        Ok(Bill { bytes })
+    }
+
+    /// Takes a bill back.
+    pub fn refund(&mut self, bill: Bill) -> Unbilled
+        requires { bill.bytes ≤ self.old.used }
+        ensures bytes { result.bytes ≡ bill.bytes }
+        ensures used { self.new.used + bill.bytes ≡ self.old.used }
+        ensures cap { self.new.cap ≡ self.old.cap }
+    {
+        let Bill { bytes } = bill;
+        self.used -= bytes;
+        Unbilled { bytes }
+    }
+
+    /// Changes the cap, once what is used fits.
+    pub fn set_cap(&mut self, cap: u64)
+        requires { self.old.used ≤ cap }
+        ensures { (self.new.cap ≡ cap) × (self.new.used ≡ self.old.used) }
+    {
+        self.cap = cap;
+    }
+}

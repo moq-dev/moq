@@ -14,7 +14,10 @@ its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 | `moq_coding` | `rs/moq-net`'s variable-length integers, bounded reader and writer, timestamps, and error codes |
 | `slab_store` | The slabs that `rs/moq-net` keeps frame payloads in (`src/model/frame/segment.rs`) |
 | `rangemap` | crates.io's `rangemap` 1.10, with a `before_mut` it lacks |
-| `parity` | Nothing: it runs the others through scripts, for the tests [below](#tests) |
+| `group_cache` | Nothing yet: the past groups of many tracks, within a budget of bytes that can change |
+| `fetch_coalesce` | Nothing yet: who waits for which fetch of a track, so that viewers share them |
+| `parity` | Nothing: it runs the ports through scripts, for the tests [below](#tests) |
+| `cache_cases` | Nothing: it runs the cache and the coalescer through scripts, and gives safe Rust calls to them |
 
 A `kixel_*` crate never depends on a `moq_*` one, and `moq_coding` knows no wire version and nothing of
 `moq-transport`.
@@ -30,21 +33,48 @@ flake's `rattle2` input changes. No login is needed. The first proof downloads a
 
 After an edit, `snek prove CRATE` proves a crate. One that Rust, C, or JS is made of, by an `[rs]`, `[c]`, or `[js]` in
 its `snek.toml`, also commits hashes in its `mir/`: `snek prove --write` updates those, and `snek upload` publishes the
-MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity` has one. The rest are libraries that it uses,
-so an edit to one of them takes a `snek prove --write parity` and a `snek upload parity` too.
+MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity` and `cache_cases` have one. The rest are libraries that
+they use, so an edit to one of them takes a `snek prove --write` and a `snek upload` of each that `just rattle` names too.
 
 ## What is proven
 
 Rattle proves the 64-bit MIR that its compiler makes of these crates and of the parts of `core` and `alloc` they use: that
 it has no undefined behavior, that it never panics or always returns where a crate says `#![never_panics]` or
 `#![total]`, and what the crate's `specs/` state. It proves nothing about the Rust that ships, a 32-bit target, or what
-turns MIR into a program. The rest is only tested:
+turns MIR into a program. The rest is only tested.
+
+Of the group cache it proves this, for any calls in any order:
+
+- **Bytes:** what a shard holds weighs exactly what it counts, and never more than its capacity, right after a `resize`
+  too. The capacities of the shards add up to no more than the cache's, and each gets at least half of an equal part. With
+  none, nothing is ever held.
+- **Answers:** for any track that agrees with all that was put in, a look-up by key, by time, or for the oldest group gives
+  what the track would, or misses. It says that there is no group only if there is none. A group that isn't complete never
+  proves where the next one starts, and a truncated one is only ever a fallback.
+- **Wakes:** a `Ticket` can't be dropped, so a path that forgets a waiter for `poll_charged` doesn't compile. `close` gives
+  back all of them.
+
+And of the coalescer:
+
+- **Fetches:** a track has at most 16 at once, and the spans that they claim never overlap.
+- **Clipping:** a piece of a span is left out only if the cache holds it or nothing is there, for any track that agrees with
+  the cache.
+- **Priority:** once there is nothing more to send, upstream knows the highest priority of those who wait for each fetch.
+- **Viewers:** whoever waits does so for a fetch that is still open, and gets an `Owed` that can't be dropped when it ends,
+  fails, or the track closes.
+
+An owner can still ignore whom `due`, `settled` or `close` tells it to wake, and a track that breaks its own word gets
+whatever answer it led to. The coalescer keeps a few words for each request, and doesn't limit how many there are: each comes
+on a stream that its peer had credit for.
 
 | Not proven | Tested by |
 | --- | --- |
-| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
+| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests` and `rattle/cache_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
 | That a port does what the Rust it ports does | `route/node/parity.rs` in `rs/kixel-net` and `coding/parity.rs` in `rs/moq-net` |
 | That `rangemap` does what crates.io's does | `rattle/parity/tests/ranges.rs` |
+| That the cache hits when it could, evicts what was used longest ago, ages groups, and answers `LiveBack` | `rattle/cache_cases/tests/cache.rs` |
+| What the coalescer asks of upstream, step by step | `rattle/cache_cases/tests/fetch.rs` |
+| That each viewer gets all that it asked for, and upstream sends no group twice while viewers share it | `rattle/cache_cases/tests/model.rs`, in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 
 ## Tests
 
@@ -52,10 +82,11 @@ Each script in `parity/src` reads a case's bytes as a list of steps, takes them,
 interpreter ran every case, and `parity/mir/cases.txt` has a hash of each answer. `just rattle-rust` checks that the
 translated Rust answers the same, and so does the Rust that ships, which the scripts also compile against: `api.rt` and
 `codec.rt` name what they call, and the `api.rs` and `codec.rs` of the Rust tests give the same names to the Rust. So a
-script uses only what is both Rattle and Rust.
+script uses only what is both Rattle and Rust. `cache_cases` works the same way, but nothing ships that it could compare
+with.
 
 `just check` runs `just rattle-rust` beside `just rattle`. The weekly tests run `just rattle-rust asan` and
 `just rattle-rust miri`, which need a nightly Rust with `miri` and `rust-src`.
 
-To add a case, add a line with the function and the input in hex to `cases.txt`, and `snek prove --write parity` adds
+To add a case, add a line with the function and the input in hex to `cases.txt`, and `snek prove --write CRATE` adds
 the answer. A `miri` at the end of the line runs it under Miri too, so keep that to short ones.

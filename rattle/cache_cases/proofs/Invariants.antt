@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.cache_cases.crate.given use world-impl-Parts-close-given
+from RattleGenerated.Prelude use length, ⊤
+
+abbrev pub world-impl-Parts-close {𝓁} : world-impl-Parts-close-given {𝓁, _}
+world-impl-Parts-close = record {
+  answers = λ now. ⊤;
+  answers-measure = λ now. length now.answers;
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.settled;
+  tickets = λ now. ⊤;
+  tickets-measure = λ now. length now.tickets;
+}

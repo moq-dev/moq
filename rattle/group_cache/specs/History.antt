@@ -1,0 +1,119 @@
+-- What a publisher's track has had, and what a cache may say of it. No code can see a `Past`: a lookup is sound if its
+-- answer is right for each one that agrees with what is held.
+
+from Rattle.group_cache.types use
+    group-Cut as Cut, group-Prev as Prev, group-State as State, resolve-Kind as Kind, resolve-Lookup as Lookup,
+    resolve-View as View
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, leb, ltb, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+
+-- Each key of a track that ever has a group, and the end of that group if it has an explicit one.
+abbrev pub Past : Type 0
+Past = ℕ → Option (Option ℕ)
+
+abbrev pub IsThere : Past → ℕ → Type 0
+IsThere past key = (end : Option ℕ) × (past key ≡ Some end)
+
+-- Nothing exists from `from` up to `to`.
+abbrev pub Empty : Past → (from to : ℕ) → Type 0
+Empty past from to = (key : ℕ) → from ≤ key → key < to → past key ≡ None
+
+-- A group's end is never above the next group's key.
+abbrev pub WellMade : Past → Type 0
+WellMade past = (key end : ℕ) → past key ≡ Some (Some end) → Empty past (key + 1) end
+
+-- ---- What is held
+
+abbrev pub floor_of : Prev → ℕ → ℕ
+floor_of Prev.First _ = 0
+floor_of (Prev.Group prev) key = cond (ltb prev key) (prev + 1) key
+floor_of Prev.Unknown key = key
+
+abbrev pub IsKind : Past → ℕ → Kind → Type 0
+IsKind past key (Kind.Group (State.Complete end)) = past key ≡ Some end
+IsKind past key (Kind.Group (State.Incomplete _)) = IsThere past key
+IsKind past key Kind.Skipped = past key ≡ None
+-- It may yet be retracted.
+IsKind past key Kind.Coming = ⊤
+
+abbrev pub is_skip : Kind → Bool
+is_skip (Kind.Group _) = false
+is_skip Kind.Skipped = true
+is_skip Kind.Coming = false
+
+abbrev pub Held : Past → View → Type 0
+Held past view = Empty past view.floor view.key × IsKind past view.key view.kind
+
+abbrev pub IfHeld : Past → Option View → Type 0
+IfHeld _ None = ⊤
+IfHeld past (Some view) = Held past view
+
+-- The track has no group from there on, if it ended.
+abbrev pub EndsBy : Past → Option ℕ → Type 0
+EndsBy _ None = ⊤
+EndsBy past (Some end) = (key : ℕ) → end ≤ key → past key ≡ None
+
+abbrev pub IfUpTo : ℕ → Option View → Type 0
+IfUpTo _ None = ⊤
+IfUpTo key (Some view) = view.key ≤ key
+
+abbrev pub IfFrom : ℕ → Option View → Type 0
+IfFrom _ None = ⊤
+IfFrom key (Some view) = key ≤ view.key
+
+abbrev pub Around : ℕ → (below above : Option View) → Type 0
+Around t below above = IfUpTo t below × IfFrom (t + 1) above
+
+-- ---- What the publisher would answer
+
+abbrev pub Later : ℕ → Option ℕ → Type 0
+Later _ None = ⊤
+Later t (Some end) = t < end
+
+-- The span of the group at `key` holds `t`.
+abbrev pub Holds : Past → (t key : ℕ) → Type 0
+Holds past t key =
+    (end : Option ℕ) × (past key ≡ Some end) × (key ≤ t) × Empty past (key + 1) (t + 1) × ((key ≡ t) ⊎ Later t end)
+
+-- Which group a request for the time `t` is about: the one that holds it, or else the next.
+abbrev pub IsAt : Past → (t key : ℕ) → Type 0
+IsAt past t key =
+    Holds past t key
+    ⊎ (((held : ℕ) → Holds past t held → ⊥) × (t < key) × Empty past (t + 1) key × IsThere past key)
+
+abbrev pub AnswersTime : Past → ℕ → Lookup → Type 0
+AnswersTime past t (Lookup.Hit key) = IsAt past t key
+AnswersTime past t (Lookup.MissWithFallback key) = IsAt past t key
+AnswersTime past t Lookup.Ended = (key : ℕ) → IsAt past t key → ⊥
+AnswersTime _ _ Lookup.Skipped = ⊥
+AnswersTime _ _ Lookup.Miss = ⊤
+
+abbrev pub AnswersKey : Past → ℕ → Lookup → Type 0
+AnswersKey past asked (Lookup.Hit key) = (key ≡ asked) × IsThere past key
+AnswersKey past asked (Lookup.MissWithFallback key) = (key ≡ asked) × IsThere past key
+AnswersKey past asked Lookup.Skipped = past asked ≡ None
+AnswersKey past asked Lookup.Ended = past asked ≡ None
+AnswersKey _ _ Lookup.Miss = ⊤
+
+abbrev pub AnswersOldest : Past → Lookup → Type 0
+AnswersOldest past (Lookup.Hit key) = Empty past 0 key × IsThere past key
+AnswersOldest past (Lookup.MissWithFallback key) = Empty past 0 key × IsThere past key
+AnswersOldest past Lookup.Ended = (key : ℕ) → past key ≡ None
+AnswersOldest _ Lookup.Skipped = ⊥
+AnswersOldest _ Lookup.Miss = ⊤
+
+-- ---- The code's own steps
+
+abbrev pub answer_by : ℕ → Kind → Lookup
+answer_by key (Kind.Group (State.Complete _)) = Lookup.Hit key
+answer_by key (Kind.Group (State.Incomplete Cut.Declared)) = Lookup.Hit key
+answer_by key (Kind.Group (State.Incomplete Cut.Truncated)) = Lookup.MissWithFallback key
+answer_by _ Kind.Skipped = Lookup.Miss
+answer_by _ Kind.Coming = Lookup.Miss
+
+abbrev pub answer : View → Lookup
+answer view = answer_by view.key view.kind
+
+abbrev pub is_last : ℕ → Option ℕ → Bool
+is_last _ None = false
+is_last key (Some end) = leb end (key + 1)

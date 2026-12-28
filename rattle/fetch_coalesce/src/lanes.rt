@@ -1,0 +1,266 @@
+//! The spans that are being fetched. No two overlap, so no group comes twice.
+
+use crate::span::{End, Start, Order, Span};
+
+/// The most fetches that a track has open at once. A request that needs another waits for one to end.
+pub const MAX_LANES: usize = 16;
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Lane {
+    pub(crate) id: u64,
+    pub(crate) from: Start,
+    /// It will still bring the groups from here up to `end`. Before it is resolved it may also bring some below, and then
+    /// nothing else is asked for that could be the same.
+    pub(crate) at: u64,
+    pub(crate) end: u64,
+    /// What upstream is asked for in place of `end`, if that is `u64::MAX`.
+    pub(crate) tail: End,
+    pub(crate) order: Order,
+    /// It asks where its span starts, and for no groups.
+    pub(crate) is_probe: bool,
+    /// Upstream said where it starts, or the request did by its key.
+    pub(crate) is_resolved: bool,
+    /// It has yet to bring a group at `at`, so it has whichever group holds a time from there on.
+    pub(crate) is_anchored: bool,
+    /// The priority that upstream knows, once it was asked.
+    pub(crate) told: Option<i8>,
+}
+
+/// Which lane to look for.
+#[derive(Clone, Copy, Drop)]
+pub(crate) enum Seek {
+    Id(u64),
+    /// The one that brings the group at this key.
+    Holding(u64),
+    /// One that has all of a request that begins like this, up to where the lane ends.
+    Covering(Start),
+    /// One that was not sent yet and looks less far back than this.
+    Narrower(u64),
+    /// One that may bring groups from this key on, but nobody knows which.
+    Unresolved(u64),
+    /// One that asks where such a span starts.
+    Probing(Start, End),
+    /// One that has groups that a request like this may begin with.
+    Near(Start),
+}
+
+impl Lane {
+    fn holds(self, key: u64) -> bool
+        ensures { result ≡ true → (self.at ≤ key) × (key < self.end) }
+    {
+        self.at <= key && key < self.end
+    }
+
+    fn covers(self, from: Start) -> bool {
+        match (self.from, from) {
+            _ if self.is_probe => false,
+            _ if !self.is_resolved && self.from == from => true,
+            (Start::LiveBack(back), Start::LiveBack(asked)) => asked <= back && !self.is_resolved,
+            (Start::Time(_), Start::Time(t)) => self.holds(t),
+            (Start::Key(_), Start::Time(t)) => self.is_anchored && self.holds(t),
+            _ => false,
+        }
+    }
+
+    /// Whether it leaves nothing out below its end that a span with this end has. The latest group may be such a thing, until
+    /// upstream says which one that is.
+    pub(crate) fn reaches(self, end: End) -> bool {
+        self.end < u64::MAX || self.tail != End::BeforeLatest || end == End::BeforeLatest
+    }
+
+    fn is_sought(self, seek: Seek) -> bool
+        ensures holds { (key : ℕ) → seek ≡ types.lanes-Seek.Holding key → result ≡ true → key < self.end }
+    {
+        match seek {
+            Seek::Id(id) => self.id == id,
+            Seek::Holding(key) => self.holds(key),
+            Seek::Covering(from) => self.covers(from),
+            Seek::Narrower(asked) => match self.from {
+                Start::LiveBack(back) => back < asked && !self.is_resolved && !self.is_probe && self.told.is_none(),
+                _ => false,
+            },
+            Seek::Unresolved(key) => !self.is_resolved && !self.is_probe && key < self.end,
+            Seek::Probing(from, end) => self.is_probe && !self.is_resolved && self.from == from && self.reaches(end),
+            Seek::Near(_) if self.is_probe => false,
+            // It may start below `at`.
+            Seek::Near(_) if !self.is_resolved => true,
+            Seek::Near(from) => self.at < self.end && match from {
+                Start::Key(key) | Start::Time(key) => self.at <= key,
+                Start::LiveBack(_) => true,
+            },
+        }
+    }
+
+    /// What to ask upstream for.
+    pub(crate) fn span(self) -> Span {
+        let end = if self.end == u64::MAX { self.tail } else { End::Before(self.end) };
+        Span { from: self.from, end, order: self.order }
+    }
+}
+
+/// The lanes of one track.
+#[derive(Drop)]
+pub(crate) struct Table {
+    lanes: Vec<Lane>,
+    ids: u64,
+    ghost few: { length lanes ≤ types.lanes-MAX_LANES },
+    ghost apart: { specs.Apart lanes },
+    ghost fresh: { specs.Each (specs.IsBelow ids) lanes },
+}
+
+fn find(lanes: &[Lane], id: u64) -> Option<usize>
+    ensures some { (index : ℕ) → result ≡ Some index → (index < length lanes.now) × specs.IsAtIndex lanes.now index id }
+    ensures none { result ≡ None → specs.HasLane id lanes.now → ⊥ }
+{
+    let mut index = 0;
+    for lane in lanes.iter() {
+        if lane.id == id {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn first(lanes: &[Lane], seek: Seek) -> Option<Lane>
+    ensures there { (lane : types.lanes-Lane) → result ≡ Some lane → specs.HasLane lane.id lanes.now }
+    ensures holds {
+        (key : ℕ) (lane : types.lanes-Lane) → seek ≡ types.lanes-Seek.Holding key → result ≡ Some lane → key < lane.end
+    }
+{
+    for lane in lanes.iter() {
+        if lane.is_sought(seek) {
+            return Some(*lane);
+        }
+    }
+    None
+}
+
+/// How far the gap above `key` goes.
+fn gap_to(lanes: &[Lane], key: u64, end: u64) -> u64
+    requires { key < end }
+    ensures { (key < result) × (result ≤ end) }
+{
+    let mut to = end;
+    for lane in lanes.iter() {
+        if key < lane.at && lane.at < to && lane.at < lane.end {
+            to = lane.at;
+        }
+    }
+    to
+}
+
+/// Whether no lane has a key from `key` up to `to`.
+fn is_free(lanes: &[Lane], key: u64, to: u64) -> bool
+    ensures { result ≡ true → specs.Each (specs.IsClear key to) lanes.now }
+{
+    for lane in lanes.iter() {
+        if lane.end > key && lane.at < to && lane.at < lane.end {
+            return false;
+        }
+    }
+    true
+}
+
+impl Table {
+    pub(crate) fn new() -> Table
+        ensures { result.lanes ≡ [] }
+    {
+        Table { lanes: Vec::new(), ids: 0 }
+    }
+
+    pub(crate) fn lanes(&self) -> &[Lane]
+        ensures { result.now ≡ self.now.lanes }
+    {
+        &self.lanes
+    }
+
+    pub(crate) fn first(&self, seek: Seek) -> Option<Lane>
+        ensures there { (lane : types.lanes-Lane) → result ≡ Some lane → specs.HasLane lane.id self.now.lanes }
+        ensures holds {
+            (key : ℕ) (lane : types.lanes-Lane) → seek ≡ types.lanes-Seek.Holding key → result ≡ Some lane → key < lane.end
+        }
+    {
+        first(&self.lanes, seek)
+    }
+
+    /// The lane with this id.
+    pub(crate) fn find(&self, id: u64) -> Option<Lane> {
+        self.first(Seek::Id(id))
+    }
+
+    pub(crate) fn gap_to(&self, key: u64, end: u64) -> u64
+        requires { key < end }
+        ensures { (key < result) × (result ≤ end) }
+    {
+        gap_to(&self.lanes, key, end)
+    }
+
+    /// Takes a lane out.
+    pub(crate) fn take(&mut self, id: u64) -> Option<Lane>
+        ensures shorter { (lane : types.lanes-Lane) → result ≡ Some lane → length self.new.lanes + 1 ≡ length self.old.lanes }
+        ensures is { (lane : types.lanes-Lane) → result ≡ Some lane → lane.id ≡ id }
+        ensures below { (lane : types.lanes-Lane) → result ≡ Some lane → id < self.old.ids }
+        ensures away { (lane : types.lanes-Lane) → result ≡ Some lane → specs.Each (specs.Away lane) self.new.lanes }
+        ensures ids { self.new.ids ≡ self.old.ids }
+        ensures still {
+            (other : ℕ) → other ≢ id → specs.HasLane other self.old.lanes → specs.HasLane other self.new.lanes
+        }
+        ensures none { result ≡ None → (self.new ≡ self.old) × (specs.HasLane id self.old.lanes → ⊥) }
+    {
+        let index = find(&self.lanes, id)?;
+        Some(self.lanes.remove(index))
+    }
+
+    /// Puts one in, or back.
+    fn put(&mut self, lane: Lane)
+        requires room { length self.old.lanes < types.lanes-MAX_LANES }
+        requires below { lane.id < self.old.ids }
+        requires away { specs.Each (specs.Away lane) self.old.lanes }
+        ensures longer { length self.new.lanes ≡ length self.old.lanes + 1 }
+        ensures there { specs.HasLane lane.id self.new.lanes }
+        ensures still { (other : ℕ) → specs.HasLane other self.old.lanes → specs.HasLane other self.new.lanes }
+    {
+        self.lanes.push(lane);
+    }
+
+    /// Starts a lane that brings what `span` asks for from `at` up to `end`, or nothing for a probe. `None` if there are too
+    /// many already, or one has some of that.
+    pub(crate) fn open(&mut self, span: Span, at: u64, end: u64, is_probe: bool) -> Option<u64>
+        ensures there { (id : ℕ) → result ≡ Some id → specs.HasLane id self.new.lanes }
+        ensures length { length self.old.lanes ≤ length self.new.lanes }
+        ensures still { (other : ℕ) → specs.HasLane other self.old.lanes → specs.HasLane other self.new.lanes }
+    {
+        if self.lanes.len() >= MAX_LANES || at < end && !is_free(&self.lanes, at, end) {
+            return None;
+        }
+        let id = self.ids;
+        self.ids = id.checked_add(1)?;
+        let is_resolved = matches!(span.from, Start::Key(_));
+        self.put(Lane {
+            id,
+            from: span.from,
+            at,
+            end,
+            tail: span.end,
+            order: span.order,
+            is_probe,
+            is_resolved,
+            is_anchored: false,
+            told: None,
+        });
+        Some(id)
+    }
+
+    /// Puts `new` in the place of the lane with its id. Its span gets smaller, or takes in what is free below it.
+    pub(crate) fn change(&mut self, new: Lane)
+        ensures length { length self.new.lanes ≡ length self.old.lanes }
+        ensures still { (other : ℕ) → specs.HasLane other self.old.lanes → specs.HasLane other self.new.lanes }
+    {
+        let Some(lane) = self.take(new.id) else { return };
+        let is_free = new.at >= lane.at || is_free(&self.lanes, new.at, lane.at);
+        let at = if is_free { new.at } else { lane.at };
+        let end = new.end.min(lane.end);
+        self.put(Lane { at, end, ..new });
+    }
+}

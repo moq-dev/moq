@@ -1,0 +1,171 @@
+//! All shards of a cache in one place.
+//!
+//! A host with a worker per shard keeps the [`Shard`]s apart instead, and has a [`Rebalance`] and a [`Meter`] of its own.
+
+use slab_store::store::StreamSlab;
+
+use crate::meter::{Meter, Ticket};
+use crate::shard::Shard;
+
+/// Parts a capacity among shards by what each uses: with room to spare each gets the same more, and otherwise each gives
+/// up the same part. But each gets at least half of an equal part, or one that has nothing yet could never begin.
+#[derive(Clone, Copy, Drop)]
+pub struct Rebalance {
+    capacity: u64,
+    used: u64,
+    shards: u64,
+    least: u64,
+}
+
+impl Rebalance {
+    /// `used` is what all `shards` use.
+    pub fn new(capacity: u64, used: u64, shards: u64) -> Rebalance
+        ensures { (result.capacity ≡ capacity) × (result.shards ≡ shards) }
+        ensures least { result.least * shards ≤ capacity }
+        ensures half { 1 ≤ shards → result.least ≡ capacity / shards / 2 }
+    {
+        Rebalance { capacity, used, shards, least: if shards == 0 { 0 } else { capacity / shards / 2 } }
+    }
+
+    /// The capacity of the next shard, which uses `used`.
+    pub fn next(&mut self, used: u64) -> u64
+        ensures parts { result + self.new.capacity ≡ self.old.capacity }
+        ensures shards { self.new.shards ≡ self.old.shards - 1 }
+        ensures least {
+            self.old.least * self.old.shards ≤ self.old.capacity → 1 ≤ self.old.shards
+            → (self.old.least ≤ result) × (self.new.least * self.new.shards ≤ self.new.capacity)
+        }
+        ensures same { self.new.least ≡ self.old.least }
+    {
+        let share = if self.used <= self.capacity {
+            let spare = self.capacity - self.used;
+            used.saturating_add(if self.shards == 0 { spare } else { spare / self.shards })
+        } else {
+            let part = used as u128 * self.capacity as u128 / self.used as u128;
+            if part < self.capacity as u128 { part as u64 } else { self.capacity }
+        };
+        // What the others get at least.
+        let kept = self.least.saturating_mul(self.shards.saturating_sub(1));
+        let share = share.min(self.capacity.saturating_sub(kept)).max(self.least).min(self.capacity);
+        self.capacity -= share;
+        self.used = self.used.saturating_sub(used);
+        self.shards = self.shards.saturating_sub(1);
+        share
+    }
+}
+
+/// It has to be [closed](GroupCache::close), and each call gets the slab that has the bytes of its groups.
+pub struct GroupCache {
+    shards: Vec<Shard>,
+    meter: Meter,
+    ghost some: { 1 ≤ length shards },
+}
+
+/// What all shards add up to, for the gauges.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Totals {
+    /// The bytes held, never more than `capacity`.
+    pub used: u64,
+    pub capacity: u64,
+    /// All bytes that were ever taken in.
+    pub charged: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+fn resize_each(shards: &mut [Shard], mut rest: Rebalance, slab: &mut StreamSlab)
+    ensures caps { specs.caps shards.new ≤ rest.capacity }
+    ensures least {
+        rest.shards ≡ length shards.old → rest.least * rest.shards ≤ rest.capacity
+        → specs.Each (specs.HasRoom rest.least) shards.new
+    }
+    ensures length { length shards.new ≡ length shards.old }
+{
+    let Some((first, more)) = shards.split_first_mut() else { return };
+    let used = first.used();
+    first.resize(rest.next(used), slab);
+    resize_each(more, rest, slab);
+}
+
+impl GroupCache {
+    /// At least one shard, since a track has to be somewhere.
+    pub fn new(shards: usize, capacity: u64) -> GroupCache
+        ensures caps { specs.caps result.shards ≤ capacity }
+    {
+        let count = shards.max(1);
+        let mut rest = Rebalance::new(capacity, 0, count as u64);
+        let mut made = Vec::with_capacity(count);
+        'made: while made.len() < count {
+            made.push(Shard::new(rest.next(0)));
+        }
+        GroupCache { shards: made, meter: Meter::new() }
+    }
+
+    /// The shard that has the track. Its owner numbers the tracks one after another, so they spread by themselves.
+    pub fn shard(&self, track: u32) -> &Shard {
+        let at = track as usize % self.shards.len();
+        &self.shards[at]
+    }
+
+    /// The same, to change it. Whatever goes in may make tickets due, so look for [those](Self::due) afterwards.
+    pub fn shard_mut(&mut self, track: u32) -> &mut Shard {
+        let at = track as usize % self.shards.len();
+        &mut self.shards[at]
+    }
+
+    /// Changes what all shards may hold together, by what each uses, and evicts what no longer fits at once. The same
+    /// capacity again rebalances them.
+    pub fn resize(&mut self, capacity: u64, slab: &mut StreamSlab)
+        ensures caps { specs.caps self.new.shards ≤ capacity }
+        ensures least {
+            specs.Each (specs.HasRoom (capacity / length self.old.shards / 2)) self.new.shards
+        }
+    {
+        let rest = Rebalance::new(capacity, self.totals().used, self.shards.len() as u64);
+        resize_each(&mut self.shards, rest, slab);
+    }
+
+    pub fn totals(&self) -> Totals
+        ensures within { result.used ≤ result.capacity }
+        ensures caps { result.capacity ≤ specs.caps self.now.shards }
+    {
+        let mut sum = Totals { used: 0, capacity: 0, charged: 0, hits: 0, misses: 0, evictions: 0 };
+        for shard in self.shards.iter() {
+            let counts = shard.counts();
+            sum = Totals {
+                used: sum.used.saturating_add(shard.used()),
+                capacity: sum.capacity.saturating_add(shard.capacity()),
+                charged: sum.charged.saturating_add(shard.charged()),
+                hits: sum.hits.saturating_add(counts.hits),
+                misses: sum.misses.saturating_add(counts.misses),
+                evictions: sum.evictions.saturating_add(counts.evictions),
+            };
+        }
+        sum
+    }
+
+    /// Waits until so much was charged in all. Gives the ticket back if it was already.
+    pub fn poll_charged(&mut self, ticket: Ticket) -> Option<Ticket> {
+        self.meter.poll(self.totals().charged, ticket)
+    }
+
+    /// Takes a ticket out that came due.
+    pub fn due(&mut self) -> Option<Ticket> {
+        self.meter.due(self.totals().charged)
+    }
+
+    pub fn cancel(&mut self, waiter: u64) -> Option<Ticket> {
+        self.meter.cancel(waiter)
+    }
+
+    /// Gives back all that it holds, and every ticket, whose waiters learn that way that it is gone.
+    pub fn close(self, slab: &mut StreamSlab) -> Vec<Ticket> {
+        let GroupCache { mut shards, meter } = self;
+        'shards: while let Some(shard) = shards.pop() {
+            shard.close(slab);
+        }
+        shards.destroy_empty();
+        meter.close()
+    }
+}

@@ -1,0 +1,84 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.group_cache.crate.given use
+    cache-impl-GroupCache-close-given, cache-impl-GroupCache-new-given, cache-impl-GroupCache-totals-given,
+    group-impl-Group-cost-given, group-release_all-given, meter-due_at-given,
+    meter-place_of-given, shard-impl-Shard-close-given,
+    shard-impl-Shard-close_track-given, shard-impl-Shard-live_back-given, shard-impl-Shard-make_room-given,
+    shard-impl-Shard-next-given
+from Rattle.group_cache.specs.Shards use AllAbove, Keeps, Shrinks, billed, caps
+from Rattle.group_cache.types use cache-Rebalance as Rebalance, group-ENTRY_BYTES as ENTRY_BYTES, shard-Shard as Shard
+from Rattle.slab_store.types use store-StreamSlab as StreamSlab
+from RattleOwnership.References use MutValue
+from RattleGenerated.Prelude use List, length, ℕ, ⊤, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+
+-- What a shard keeps true by itself.
+abbrev pub Exact : Shard → Type 0
+Exact shard = (shard.budget.used ≡ billed shard.entries) × (shard.budget.used ≤ shard.budget.cap)
+
+abbrev pub group-release_all {𝓁} : group-release_all-given {𝓁, _}
+group-release_all = record { left = λ now. ⊤; left-measure = λ now. length now.left; }
+
+abbrev pub group-impl-Group-cost {𝓁} : group-impl-Group-cost-given {𝓁, _}
+group-impl-Group-cost = record { frames = λ now. ENTRY_BYTES ≤ now.cost; }
+
+abbrev pub shard-impl-Shard-close {𝓁} : shard-impl-Shard-close-given {𝓁, _}
+shard-impl-Shard-close = record {
+  held = λ now. Exact now.self;
+  held-measure = λ now. length now.self.entries;
+}
+
+abbrev pub shard-impl-Shard-close_track {𝓁} : shard-impl-Shard-close_track-given {𝓁, _}
+shard-impl-Shard-close_track = record {
+  held = λ now. Exact now.self.old × Shrinks now.args.self.old now.self.old;
+  held-measure = λ now. length now.self.entries;
+}
+
+abbrev pub shard-impl-Shard-make_room {𝓁} : shard-impl-Shard-make_room-given {𝓁, _}
+shard-impl-Shard-make_room = record {
+  room = λ now. Exact now.self.old × Shrinks now.args.self.old now.self.old;
+  room-measure = λ now. length now.self.entries;
+}
+
+abbrev pub shard-impl-Shard-next {𝓁} : shard-impl-Shard-next-given {𝓁, _}
+shard-impl-Shard-next = record {
+  seek = λ now. Exact now.self.old × Keeps now.args.self.old now.self.old;
+  seek-measure = λ now. length now.self.entries;
+}
+
+abbrev pub shard-impl-Shard-live_back {𝓁} : shard-impl-Shard-live_back-given {𝓁, _}
+shard-impl-Shard-live_back = record { chain = λ now. ⊤; chain-measure = λ now. now.floor; }
+
+abbrev pub meter-due_at {𝓁} : meter-due_at-given {𝓁, _}
+meter-due_at = record {
+  loop-ticket = λ now.
+    (now.at + length now.ticket-iterator ≡ length now.args.parked.now)
+    × (AllAbove now.args.charged now.ticket-iterator → AllAbove now.args.charged now.args.parked.now);
+}
+
+abbrev pub meter-place_of {𝓁} : meter-place_of-given {𝓁, _}
+meter-place_of = record {
+  loop-ticket = λ now. now.at + length now.ticket-iterator ≡ length now.args.parked.now;
+}
+
+abbrev pub cache-resize_each-size : MutValue (List Shard) → Rebalance → MutValue StreamSlab → ℕ
+cache-resize_each-size shards _ _ = length shards.old
+
+abbrev pub cache-impl-GroupCache-new {𝓁} : cache-impl-GroupCache-new-given {𝓁, _}
+cache-impl-GroupCache-new = record {
+  made = λ now. (caps now.made + now.rest.capacity ≡ now.args.capacity) × (length now.made ≤ now.count);
+  made-measure = λ now. now.count - length now.made;
+}
+
+abbrev pub cache-impl-GroupCache-totals {𝓁} : cache-impl-GroupCache-totals-given {𝓁, _}
+cache-impl-GroupCache-totals = record {
+  loop-shard = λ now.
+    (now.sum.used ≤ now.sum.capacity)
+    × (now.sum.capacity + caps now.shard-iterator ≤ caps now.args.self.now.shards);
+}
+
+abbrev pub cache-impl-GroupCache-close {𝓁} : cache-impl-GroupCache-close-given {𝓁, _}
+cache-impl-GroupCache-close = record { shards = λ now. ⊤; shards-measure = λ now. length now.shards; }

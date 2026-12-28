@@ -1,0 +1,113 @@
+//! Which part of a span the cache answers, piece by piece from its start.
+
+use group_cache::group::{Cut, State};
+use group_cache::resolve::{Kind, Lookup, View};
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use slab_store::store::StreamSlab;
+
+/// What begins at a key.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// The cache holds the group at the key, and no other exists from there up to this one.
+    Held { to: u64 },
+    /// No group exists from the key up to this one.
+    Nothing { to: u64 },
+    /// Ask upstream, from the key up to this one.
+    Ask { to: u64 },
+}
+
+/// Where a request for a time begins.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// With the group at this key, which is above the whole span if its end is no higher.
+    At(u64),
+    /// No group answers it.
+    Nowhere,
+    /// Ask upstream, from the time up to this key.
+    Ask { to: u64 },
+}
+
+/// Whether upstream may have more than the cache does of what this entry is about.
+fn is_short(view: View) -> bool {
+    matches!(view.kind, Kind::Group(State::Incomplete(Cut::Truncated)))
+}
+
+/// Up to where to ask, given that `key` is not held. It goes on through groups that upstream may have more of, so that one
+/// fetch covers them all.
+fn ask_to(shard: &mut Shard, track: u32, key: u64, end: u64, now: Instant, slab: &mut StreamSlab) -> u64
+    ensures within { key ≤ end → (key ≤ result) × (result ≤ end) }
+    ensures keeps { specs.Keeps shard.old shard.new }
+{
+    let mut to = key;
+    'miss: while to < end {
+        let Some(view) = shard.next(track, to, now, slab) else { return end };
+        if !is_short(view) || view.key >= end {
+            return to.max(view.floor.min(end));
+        }
+        to = view.key + 1;
+    }
+    to
+}
+
+/// Up to where no other group exists after the one at `key`. An explicit end is never above the next.
+fn past(state: State, key: u64, end: u64) -> u64
+    requires { key < end }
+    ensures within { (key < result) × (result ≤ end) }
+    ensures empty {
+        (past : specs.Past) → specs.WellMade past → specs.HasGroup past key state
+        → specs.Empty past (key + 1) result
+    }
+{
+    match state {
+        State::Complete { end_ts: Some(to) } if to > key => to.min(end),
+        _ => key + 1,
+    }
+}
+
+/// The piece of a span that begins at `key`, which is below its `end`. `can_ask` says whether anything upstream can answer: if
+/// not, what the cache holds of a group is as good as it gets.
+pub fn piece(shard: &mut Shard, track: u32, key: u64, end: u64, can_ask: bool, now: Instant, slab: &mut StreamSlab) -> Piece
+    requires { key < end }
+    ensures keeps { specs.Keeps shard.old shard.new }
+    ensures within { specs.Within key end result }
+    ensures sound {
+        (pasts : specs.Pasts) → specs.WellMade (pasts track) → specs.Honest pasts shard.old
+        → specs.IsPiece (pasts track) key result
+    }
+{
+    let Some(view) = shard.next(track, key, now, slab) else {
+        return match shard.end(track) {
+            Some(last) if last <= key => Piece::Nothing { to: end },
+            _ => Piece::Ask { to: end },
+        };
+    };
+    if view.floor > key || view.key == key && can_ask && is_short(view) {
+        return Piece::Ask { to: ask_to(shard, track, key, end, now, slab).max(key + 1) };
+    }
+    if view.key > key {
+        return Piece::Nothing { to: view.key.min(end) };
+    }
+    match view.kind {
+        Kind::Group(state) => Piece::Held { to: past(state, key, end) },
+        Kind::Skipped => Piece::Nothing { to: key + 1 },
+        // Only upstream has what there is of it so far.
+        Kind::Coming => Piece::Ask { to: key + 1 },
+    }
+}
+
+/// Where a request for the time `t` begins, below `end`.
+pub fn begin(shard: &mut Shard, track: u32, t: u64, end: u64, now: Instant, slab: &mut StreamSlab) -> Begin
+    ensures keeps { specs.Keeps shard.old shard.new }
+    ensures sound {
+        (pasts : specs.Pasts) → specs.WellMade (pasts track) → specs.Honest pasts shard.old
+        → specs.IsBegin (pasts track) t result
+    }
+{
+    match shard.lookup_time(track, t, now, slab) {
+        Lookup::Hit(key) | Lookup::MissWithFallback(key) => Begin::At(key),
+        Lookup::Ended => Begin::Nowhere,
+        // The group that holds `t` is at `t` at the highest.
+        _ => if t < end { Begin::Ask { to: ask_to(shard, track, t + 1, end, now, slab) } } else { Begin::Ask { to: end } },
+    }
+}

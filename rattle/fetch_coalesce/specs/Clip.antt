@@ -1,0 +1,27 @@
+-- What a piece of a span says of its track.
+
+from Rattle.fetch_coalesce.types use clip-Begin as Begin, clip-Piece as Piece
+from Rattle.group_cache.specs.History use IsAt, IsKind, IsThere
+from Rattle.group_cache.types use group-State as State, resolve-Kind as Kind
+pub from Rattle.group_cache.specs.History use Empty, Past, WellMade
+pub from Rattle.group_cache.specs.Shards use Honest, Keeps, Pasts
+from RattleGenerated.Prelude use ℕ, ⊤, ◌+◌, ◌≤◌, ◌<◌
+
+abbrev pub HasGroup : Past → ℕ → State → Type 0
+HasGroup past key state = IsKind past key (Kind.Group state)
+
+-- Each piece takes a step, and none leaves the span.
+abbrev pub Within : (key end : ℕ) → Piece → Type 0
+Within key end (Piece.Held to) = (key < to) × (to ≤ end)
+Within key end (Piece.Nothing to) = (key < to) × (to ≤ end)
+Within key end (Piece.Ask to) = (key < to) × (to ≤ end)
+
+abbrev pub IsPiece : Past → ℕ → Piece → Type 0
+IsPiece past key (Piece.Held to) = IsThere past key × Empty past (key + 1) to
+IsPiece past key (Piece.Nothing to) = Empty past key to
+IsPiece _ _ (Piece.Ask _) = ⊤
+
+abbrev pub IsBegin : Past → ℕ → Begin → Type 0
+IsBegin past t (Begin.At key) = IsAt past t key
+IsBegin past t Begin.Nowhere = (key : ℕ) → IsAt past t key → ⊥
+IsBegin _ _ (Begin.Ask _) = ⊤

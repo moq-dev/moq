@@ -1,0 +1,74 @@
+//! Whoever answers a fetch, and how the answers get to those who wait.
+
+use group_cache::group::Group;
+use slab_store::store::StreamSlab;
+
+use crate::coalesce::{Action, Coalescer};
+use crate::span::Span;
+
+/// What a handler says of a fetch, in the order in which `FETCH`'s answers come.
+pub enum Answer {
+    /// `FETCH_OK`: the span starts with the group at `start`, or has none, and has no key from `end` on.
+    Resolved { start: Option<u64>, end: Option<u64> },
+    /// A group is there as a whole, or as much of it as the handler has. Its state says who knows that nothing is missing:
+    /// `Declared` is for a handler that is the original publisher, and any other says `Truncated`.
+    Group(Group),
+    /// No group exists from one key up to the other, nor ever will.
+    Skipped { from: u64, to: u64 },
+    /// The handler can't serve what may be there. It holds for this fetch alone, so nothing remembers it.
+    Gone { from: u64, to: u64 },
+    /// That was all.
+    End,
+    /// It can't answer.
+    Failed,
+}
+
+/// An upstream session, an archive or a transcoder. It is pulled from: it does nothing until it is asked, and holds back its
+/// source while nobody takes its answers.
+pub trait FetchHandler {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8);
+
+    fn update(&mut self, fetch: u64, priority: i8);
+
+    /// Nobody waits any more. No answer to this fetch may follow.
+    fn cancel(&mut self, fetch: u64);
+
+    /// The next answer to any fetch, or `None` if there is none yet, and then it has to wake its caller once there is.
+    fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)>;
+}
+
+/// What a [`step`] did.
+pub enum Step {
+    /// It told the handler something. Take another.
+    Told,
+    /// The handler answered. Give this to the cache, and to each of the [`Coalescer::readers`] of the fetch, even if the
+    /// cache has no room for it.
+    Got { fetch: u64, answer: Answer },
+    /// Nothing is left to do for now.
+    Idle,
+}
+
+/// Takes one step between a track's waiters and its handler. The caller decides how many to take in a row.
+pub fn step<H: FetchHandler>(coalescer: &mut Coalescer, handler: &mut H, slab: &mut StreamSlab) -> Step {
+    if let Some(action) = coalescer.next_action() {
+        match action {
+            Action::Open { fetch, span, is_probe, priority } => handler.open(fetch, span, is_probe, priority),
+            Action::Update { fetch, priority } => handler.update(fetch, priority),
+            Action::Cancel { fetch } => handler.cancel(fetch),
+        }
+        return Step::Told;
+    }
+    let Some((fetch, answer)) = handler.next(slab) else { return Step::Idle };
+    match &answer {
+        Answer::Resolved { start, end } => coalescer.resolved(fetch, *start, *end),
+        Answer::Group(group) => {
+            let key = group.key();
+            coalescer.passed(fetch, group.prev().floor(key), key.saturating_add(1), true);
+        }
+        Answer::Skipped { from, to } | Answer::Gone { from, to } => coalescer.passed(fetch, *from, *to, false),
+        // Those who wait for the end get to know from the coalescer.
+        Answer::End => coalescer.end(fetch, false),
+        Answer::Failed => coalescer.end(fetch, true),
+    }
+    Step::Got { fetch, answer }
+}

@@ -1,0 +1,37 @@
+-- What a piece of a span says is what the cache holds.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Clip ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fetch_coalesce.crate.needs use clip-piece-returns-clause-sound-goal
+from Rattle.fetch_coalesce.specs.Clip use Empty, HasGroup, IsPiece, Past
+from Rattle.group_cache.specs.History use IfFrom, IfHeld, IsKind, IsThere
+from Rattle.group_cache.types use group-State as State
+from RattleGenerated.Prelude use None, inl, inr, ℕ, ◌+◌, ◌≡◌
+from std.Path use subst, subst⁻¹
+
+there : (past : Past) (key : ℕ) (state : State) → HasGroup past key state → IsThere past key
+there past key (State.Complete end) is = (end, is)
+there past key (State.Incomplete _) is = is
+
+only-one : (past : Past) (key : ℕ) → past key ≡ None → Empty past key (key + 1)
+only-one past key none at from to = subst (λ it. past it ≡ None) {x = key} {y = at} omega none
+
+pub clip-piece-returns-clause-sound {𝓁} : clip-piece-returns-clause-sound-goal {𝓁}
+clip-piece-returns-clause-sound known pasts made honest =
+    let past = pasts known.args.track in
+    let key = known.args.key in
+    let view = known.in-Some.field-0 in
+    let held = subst (IfHeld past) known.in-Some.is (known.next-view.ensures.honest pasts honest) in
+    let at : view.key ≡ key = omega only (known.if-key-key-2.is, subst (IfFrom key) known.in-Some.is known.next-view.ensures.from) in
+    let is = subst (λ it. IsKind past it view.kind) at held.1 in
+    elim known.match-kind.branch [
+      | inl way ↦
+          let has : HasGroup past key way.in-Group.field-0 = subst (IsKind past key) way.in-Group.is is in
+          subst⁻¹ (IsPiece past key) way.value-is
+            (there past key way.in-Group.field-0 has, way.past.ensures.empty past made has)
+      | inr (inl way) ↦
+          let none : past key ≡ None = subst (IsKind past key) way.in-Skipped.is is in
+          subst⁻¹ (IsPiece past key) way.value-is (only-one past key none)
+      | inr (inr way) ↦ subst⁻¹ (IsPiece past key) way.value-is tt
+    ]

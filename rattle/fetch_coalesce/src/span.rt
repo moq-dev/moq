@@ -1,0 +1,102 @@
+//! What a request asks for.
+
+use std::time::Duration;
+
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The first group at or above this key. `Oldest` is `Key(0)`.
+    Key(u64),
+    /// The group whose span holds this time, or else the next one.
+    Time(u64),
+    /// The group that was live so many milliseconds behind the live edge.
+    LiveBack(u64),
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Order {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Only groups below this key.
+    Before(u64),
+    /// Up to the latest group, whichever that is once the fetch is answered.
+    Latest,
+    /// The same without that group.
+    BeforeLatest,
+}
+
+impl End {
+    /// The same end as a key, once the live edge is known.
+    pub fn settle(self, live: Option<Live>) -> End {
+        match (self, live) {
+            (End::Latest, Some(live)) => End::Before(live.key.saturating_add(1)),
+            (End::BeforeLatest, Some(live)) => End::Before(live.key),
+            _ => self,
+        }
+    }
+
+    /// No group in the span has this key or a higher one. No group ever has the key `u64::MAX`.
+    pub fn limit(self) -> u64
+        ensures { result ≡ specs.limit self }
+    {
+        match self {
+            End::Before(key) => key,
+            End::Latest | End::BeforeLatest => u64::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub from: Start,
+    pub end: End,
+    /// The groups are the same in any order, so this is only a wish: who shares another's fetch gets that one's.
+    pub order: Order,
+}
+
+/// What a live subscription says of the live edge.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Live {
+    /// The latest group's key.
+    pub key: u64,
+    /// The newest frame timestamp.
+    pub ts: u64,
+    /// The track's ticks per second, or 0 if its timestamps have no scale.
+    pub timescale: u64,
+}
+
+/// So many milliseconds in a track's ticks, rounded up.
+pub fn ticks(millis: u64, timescale: u64) -> u64
+    ensures { result ≡ min ((millis * timescale + 999) / 1000) (2 ^ 64 - 1) }
+{
+    let ticks = (millis as u128 * timescale as u128 + 999) / 1000;
+    if ticks < u64::MAX as u128 { ticks as u64 } else { u64::MAX }
+}
+
+/// Turns `LiveBack` into a start that other requests can share, if that can be proven here. Without a live subscription it
+/// can't, since the latest group that this relay knows of may be long past.
+pub fn normalize(from: Start, live: Option<Live>, shard: &Shard, track: u32, now: Instant) -> Start
+    ensures timed {
+        (millis : ℕ) (edge : types.span-Live) → from ≡ types.span-Start.LiveBack millis → live ≡ Some edge → 0 < edge.timescale
+        → result ≡ specs.back_from edge (min ((millis * edge.timescale + 999) / 1000) (2 ^ 64 - 1))
+    }
+    ensures others { ((millis : ℕ) → from ≢ types.span-Start.LiveBack millis) → result ≡ from }
+{
+    let Start::LiveBack(millis) = from else { return from };
+    let Some(live) = live else { return from };
+    if live.timescale > 0 {
+        let t = live.ts.saturating_sub(ticks(millis, live.timescale));
+        // The latest group holds all times from its key on.
+        return if live.key <= t { Start::Key(live.key) } else { Start::Time(t) };
+    }
+    match shard.live_back(track, live.key, Duration::from_millis(millis), now) {
+        Some(key) => Start::Key(key),
+        None => from,
+    }
+}

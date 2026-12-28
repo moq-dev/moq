@@ -1,0 +1,170 @@
+-- What a shard says of each track is what its maps say.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shards ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Cmp use Greater, Less, nat_cmp
+from Rattle.group_cache.crate.needs use
+    shard-impl-Shard-at-returns-clause-honest-goal, shard-impl-Shard-at_or_above-returns-clause-honest-goal,
+    shard-impl-Shard-at_or_below-returns-clause-honest-goal, shard-forget-returns-clause-agrees-goal,
+    shard-impl-Shard-clear-returns-clause-empty-goal, shard-impl-Shard-lookup_key-returns-clause-sound-goal,
+    shard-impl-Shard-lookup_oldest-returns-clause-sound-goal, shard-impl-Shard-lookup_time-returns-clause-sound-goal,
+    shard-keep-returns-clause-agrees-goal, shard-known-returns-clause-agrees-goal
+from Rattle.group_cache.crate.proofs.Maps use alters, found
+from Rattle.group_cache.crate.proofs.Slots use not-greater, not-less, read, read-at
+from Rattle.group_cache.specs.History use AnswersKey, AnswersOldest, AnswersTime, Empty, IfHeld, IsKind, Past, is_skip
+from Rattle.group_cache.specs.Shards use Agrees
+from Rattle.group_cache.types use
+    resolve-Kind as Kind, resolve-Lookup as Lookup, resolve-View as View, shard-Track as Track
+from Rattle.std.specs.Collections.BTree use Each, lookup, seen
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ⊤, ◌≡◌, ◌+◌, ◌*◌, ◌^◌, ◌-◌, ◌<◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, min, true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+pub shard-known-returns-clause-agrees {𝓁} : shard-known-returns-clause-agrees-goal {𝓁}
+shard-known-returns-clause-agrees known pasts ends =
+    let track = known.args.track in
+    let it = found (λ (it : ℕ × Track). Agrees (pasts it.0) it.1) track known.args.tracks.now ends in
+    grind_qf only (known.get.ensures.value, known.copied.ensures.value, it)
+
+pub shard-keep-returns-clause-agrees {𝓁} : shard-keep-returns-clause-agrees-goal {𝓁}
+shard-keep-returns-clause-agrees known pasts ends now =
+    let P : ℕ × Track → Type 0 = λ it. Agrees (pasts it.0) it.1 in
+    subst⁻¹ (Each P) known.insert.ensures.value.1.1
+      (alters P known.args.track (Some (known.args.track, known.args.now)) (Some known.args.now) known.args.tracks.old
+        ends now now)
+
+pub shard-forget-returns-clause-agrees {𝓁} : shard-forget-returns-clause-agrees-goal {𝓁}
+shard-forget-returns-clause-agrees known pasts ends =
+    let P : ℕ × Track → Type 0 = λ it. Agrees (pasts it.0) it.1 in
+    subst⁻¹ (Each P) known.remove.ensures.removes.1.1
+      (alters P known.args.track None None known.args.tracks.old ends tt tt)
+
+pub shard-impl-Shard-at-returns-clause-honest {𝓁} : shard-impl-Shard-at-returns-clause-honest-goal {𝓁}
+shard-impl-Shard-at-returns-clause-honest known pasts honest =
+    let entry = known.in_ok-get.field-0.now in
+    let is : lookup (nat_cmp (known.args.track * 2 ^ 64 + known.args.key)) known.args.self.now.entries ≡ Some entry =
+      grind_qf only (known.get.ensures.value, known.in_ok-get.is, known.slot.ensures.value) in
+    let held = read pasts known.args.track known.args.key known.ranges.key known.args.self.now.entries entry honest.0 is in
+    grind_qf only (held, known.view.ensures.value)
+
+-- What is left of a view after its expiry says no more than it did.
+kept : (past : Past) (found result : Option View) → (result ≡ None) ⊎ (result ≡ found) → IfHeld past found
+    → IfHeld past result
+kept past found result (inl is) held = subst⁻¹ (IfHeld past) is tt
+kept past found result (inr is) held = subst⁻¹ (IfHeld past) is held
+
+pub shard-impl-Shard-lookup_time-returns-clause-sound {𝓁} : shard-impl-Shard-lookup_time-returns-clause-sound-goal {𝓁}
+shard-impl-Shard-lookup_time-returns-clause-sound known pasts made honest =
+    let past = pasts known.args.track in
+    let one = known.unexpired-below.ensures.keeps.1 pasts honest in
+    let two = known.unexpired-above.ensures.keeps.1 pasts one in
+    let below = kept past known.at_or_below-below.result known.unexpired-below.result known.unexpired-below.ensures.same
+      (known.at_or_below-below.ensures.honest pasts honest) in
+    let found : IfHeld past known.if-t-lt18446744073709551615.above =
+      elim known.if-t-lt18446744073709551615.branch [
+        | inl way ↦ subst⁻¹ (IfHeld past) way.above-is (way.above-above.ensures.honest pasts honest)
+        | inr way ↦ subst⁻¹ (IfHeld past) way.above-is tt
+      ] in
+    let above = kept past known.if-t-lt18446744073709551615.above known.unexpired-above.result
+      known.unexpired-above.ensures.same found in
+    subst⁻¹ (AnswersTime past known.args.t) known.count.ensures.same
+      (known.time.ensures.sound past made below above (known.end-end.ensures.honest pasts two))
+
+pub shard-impl-Shard-lookup_key-returns-clause-sound {𝓁} : shard-impl-Shard-lookup_key-returns-clause-sound-goal {𝓁}
+shard-impl-Shard-lookup_key-returns-clause-sound known pasts honest =
+    let past = pasts known.args.track in
+    let one = known.unexpired-held.ensures.keeps.1 pasts honest in
+    let held = kept past known.above-held.result known.unexpired-held.result known.unexpired-held.ensures.same
+      (known.above-held.ensures.honest pasts honest) in
+    subst⁻¹ (AnswersKey past known.args.key) known.count.ensures.same
+      (known.key.ensures.sound past held (known.end-end.ensures.honest pasts one))
+
+pub shard-impl-Shard-lookup_oldest-returns-clause-sound {𝓁} : shard-impl-Shard-lookup_oldest-returns-clause-sound-goal {𝓁}
+shard-impl-Shard-lookup_oldest-returns-clause-sound known pasts honest =
+    let past = pasts known.args.track in
+    let one = known.unexpired-held.ensures.keeps.1 pasts honest in
+    let held = kept past known.above-held.result known.unexpired-held.result known.unexpired-held.ensures.same
+      (known.above-held.ensures.honest pasts honest) in
+    subst⁻¹ (AnswersOldest past) known.count.ensures.same
+      (known.oldest.ensures.sound past held (known.end-end.ensures.honest pasts one))
+
+pub shard-impl-Shard-at_or_below-returns-clause-honest {𝓁} : shard-impl-Shard-at_or_below-returns-clause-honest-goal {𝓁}
+shard-impl-Shard-at_or_below-returns-clause-honest known pasts honest =
+    let track = known.args.track in
+    let at = known.in_ok-at.field-0.0.now in
+    let entry = known.in_ok-at.field-0.1.now in
+    let entries = known.args.self.now.entries in
+    let is : lookup (nat_cmp at) entries ≡ Some entry =
+      grind_qf only (known.at_or_before-at.ensures, known.in_ok-at.is) in
+    let order : nat_cmp known.slot.result at ≢ Less =
+      grind_qf only (known.at_or_before-at.ensures, known.in_ok-at.is) in
+    let below = not-less known.slot.result at order in
+    let held = read-at pasts track at
+      (omega only (known.slot-base.ensures.value, known.if-at-base.is))
+      (omega only (known.slot.ensures.value, known.ranges.key, below)) entries entry honest.0 is in
+    grind_qf only (held, known.view.ensures.value, known.slot-base.ensures.value)
+
+pub shard-impl-Shard-at_or_above-returns-clause-honest {𝓁} : shard-impl-Shard-at_or_above-returns-clause-honest-goal {𝓁}
+shard-impl-Shard-at_or_above-returns-clause-honest known pasts honest =
+    let track = known.args.track in
+    let at = known.in_ok-at.field-0.0.now in
+    let entry = known.in_ok-at.field-0.1.now in
+    let entries = known.args.self.now.entries in
+    let is : lookup (nat_cmp at) entries ≡ Some entry =
+      grind_qf only (known.at_or_after-at.ensures, known.in_ok-at.is) in
+    let order : nat_cmp known.slot.result at ≢ Greater =
+      grind_qf only (known.at_or_after-at.ensures, known.in_ok-at.is) in
+    let above = not-greater known.slot.result at order in
+    let held = read-at pasts track at
+      (omega only (known.slot.ensures.value, above))
+      (omega only (known.slot-2.ensures.value, known.if-at-slot.is)) entries entry honest.0 is in
+    grind_qf only (held, known.view.ensures.value, known.slot-3.ensures.value)
+
+-- Two spans that end at the same key are one, from the lower start on.
+lowest : (past : Past) (one other to : ℕ) → Empty past one to → Empty past other to → Empty past (min one other) to
+lowest past one other to first second key from below = grind
+
+-- A skip joins the span below it to the one above.
+joined : (past : Past) (from at to : ℕ) → 0 < at → Empty past from (at - 1) → past (at - 1) ≡ None → Empty past at to
+    → Empty past from to
+joined past from at to some first is second key above below = grind
+
+skipped : (past : Past) (key : ℕ) (kind : Kind) → is_skip kind ≡ true → IsKind past key kind → past key ≡ None
+skipped past key (Kind.Group _) is held = absurd (grind only is)
+skipped past key Kind.Skipped is held = held
+skipped past key Kind.Coming is held = absurd (grind only is)
+
+pub shard-impl-Shard-clear-returns-clause-empty {𝓁} : shard-impl-Shard-clear-returns-clause-empty-goal {𝓁}
+shard-impl-Shard-clear-returns-clause-empty known pasts honest given =
+    let past = pasts known.args.track in
+    let key = known.args.key in
+    let first : Empty past known.after-match-at.floor key = elim known.after-match-at.branch [
+      | inl way ↦
+          let held = subst (IfHeld past) way.in-Some.is (known.at.ensures.honest pasts honest) in
+          let at = known.at.ensures.key way.in-Some.field-0 way.in-Some.is in
+          subst⁻¹ (λ it. Empty past it key) (way.floor-is ∙ way.min-floor.ensures.value)
+            (lowest past known.args.floor way.in-Some.field-0.floor key given (subst (Empty past way.in-Some.field-0.floor) at held.0))
+      | inr way ↦ subst⁻¹ (λ it. Empty past it key) way.floor-is given
+    ] in
+    let after = known.remove.ensures.shrinks.0.1 pasts honest in
+    elim known.if-floor-gt0.branch [
+      | inl way ↦ subst⁻¹ (λ it. Empty past it key) way.floor-is
+          (elim way.after-match-at-then-floor-gt0.branch [
+            | inl some ↦ subst⁻¹ (λ it. Empty past it key) some.floor-is
+                (elim some.if-is_skip.branch [
+                  | inl skip ↦
+                      let view = some.in-Some-at.field-0 in
+                      let held = subst (IfHeld past) some.in-Some-at.is (way.at-then-floor-gt0.ensures.honest pasts after) in
+                      let at = way.at-then-floor-gt0.ensures.key view some.in-Some-at.is in
+                      let from = known.after-match-at.floor in
+                      let none = skipped past view.key view.kind (sym some.is_skip.ensures.value ∙ skip.if-is_skip.is) held.1 in
+                      subst⁻¹ (λ it. Empty past it key) (skip.floor-is ∙ skip.min-floor-then-is_skip.ensures.value)
+                        (lowest past from view.floor key first
+                          (joined past view.floor from key way.if-floor-gt0.is (subst (Empty past view.floor) at held.0)
+                            (subst (λ it. past it ≡ None) at none) first))
+                  | inr other ↦ subst⁻¹ (λ it. Empty past it key) other.floor-is first
+                ])
+            | inr none ↦ subst⁻¹ (λ it. Empty past it key) none.floor-is first
+          ])
+      | inr way ↦ subst⁻¹ (λ it. Empty past it key) way.floor-is first
+    ]

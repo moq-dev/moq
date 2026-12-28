@@ -1,0 +1,103 @@
+-- The three steps that change a shard's map.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Entries ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.group_cache.crate.needs use
+    entries-amend-returns-clause-billed-goal, entries-amend-returns-clause-fits-goal,
+    entries-amend-returns-clause-length-goal, entries-amend-returns-clause-still-goal, entries-put-returns-clause-billed-goal, entries-put-returns-clause-fits-goal,
+    entries-take-returns-clause-billed-goal, entries-take-returns-clause-fits-goal,
+    entries-take-returns-clause-still-goal, entries-take-returns-in_err-held-clause-still-goal,
+    entries-take-returns-in_err-held-clause-billed-goal, entries-take-returns-in_err-held-clause-fits-goal
+from Rattle.group_cache.crate.proofs.Maps use
+    alters, as_long, billed-added, billed-changed, found-it, gone, shorter, still-changed, still-removed
+from Rattle.group_cache.specs.Shards use Fits, Permits, billed
+from Rattle.group_cache.types use entries-Entry as Entry
+from Rattle.std.specs.Collections.BTree use Each, Lends
+from RattleGenerated.Prelude use None, Option, Some, length, ℕ, ◌≡◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+pub entries-take-returns-in_err-held-clause-billed {𝓁} : entries-take-returns-in_err-held-clause-billed-goal {𝓁}
+entries-take-returns-in_err-held-clause-billed known =
+    let removes = known.remove-held.ensures.removes in
+    removes.1.1 ∙ gone (nat_cmp known.args.slot) known.args.entries.old (sym removes.0 ∙ known.in_err-held.is)
+
+pub entries-take-returns-in_err-held-clause-fits {𝓁} : entries-take-returns-in_err-held-clause-fits-goal {𝓁}
+entries-take-returns-in_err-held-clause-fits known pasts fits =
+    let removes = known.remove-held.ensures.removes in
+    subst⁻¹ (Each (Fits pasts)) removes.1.1
+      (alters (Fits pasts) known.args.slot None None known.args.entries.old fits tt tt)
+
+pub entries-take-returns-clause-billed {𝓁} : entries-take-returns-clause-billed-goal {𝓁}
+entries-take-returns-clause-billed known =
+    let removes = known.remove-held.ensures.removes in
+    let query = nat_cmp known.args.slot in
+    let old = known.args.entries.old in
+    let is = sym removes.0 ∙ known.in_ok-held.is in
+    (grind_qf only
+       (removes.1.1, billed-changed query None old known.in_ok-held.field-0 is, known.take.ensures.value),
+     grind_qf only (removes.1.1, shorter query old known.in_ok-held.field-0 is))
+
+pub entries-take-returns-clause-fits {𝓁} : entries-take-returns-clause-fits-goal {𝓁}
+entries-take-returns-clause-fits known pasts fits =
+    let removes = known.remove-held.ensures.removes in
+    subst⁻¹ (Each (Fits pasts)) removes.1.1
+      (alters (Fits pasts) known.args.slot None None known.args.entries.old fits tt tt)
+
+pub entries-put-returns-clause-billed {𝓁} : entries-put-returns-clause-billed-goal {𝓁}
+entries-put-returns-clause-billed known =
+    ap billed known.insert.ensures.value.1.1
+    ∙ billed-added (nat_cmp known.args.slot) known.args.slot known.args.entry known.args.entries.old known.requires
+
+pub entries-put-returns-clause-fits {𝓁} : entries-put-returns-clause-fits-goal {𝓁}
+entries-put-returns-clause-fits known pasts fits new =
+    subst⁻¹ (Each (Fits pasts)) known.insert.ensures.value.1.1
+      (alters (Fits pasts) known.args.slot (Some (known.args.slot, known.args.entry)) (Some known.args.entry)
+        known.args.entries.old fits new new)
+
+pub entries-amend-returns-clause-billed {𝓁} : entries-amend-returns-clause-billed-goal {𝓁}
+entries-amend-returns-clause-billed known =
+    let query = nat_cmp known.args.slot in
+    let old = known.args.entries.old in
+    let lends = subst (Lends nat_cmp old known.args.entries.new query) known.in-Some.is known.get_mut-entry.ensures.value in
+    let value = known.in-Some.field-0 in
+    let held : value.new.held ≡ value.old.held = grind_qf only known.match-change.branch in
+    let sum = billed-changed query (Some value.new) old value.old lends.0 in
+    grind_qf only (lends.1.1, sum, held)
+
+pub entries-amend-returns-clause-length {𝓁} : entries-amend-returns-clause-length-goal {𝓁}
+entries-amend-returns-clause-length known =
+    let query = nat_cmp known.args.slot in
+    let old = known.args.entries.old in
+    let lends = subst (Lends nat_cmp old known.args.entries.new query) known.in-Some.is known.get_mut-entry.ensures.value in
+    ap length lends.1.1 ∙ as_long query known.in-Some.field-0.new old known.in-Some.field-0.old lends.0
+
+pub entries-amend-returns-clause-fits {𝓁} : entries-amend-returns-clause-fits-goal {𝓁}
+entries-amend-returns-clause-fits known pasts fits may =
+    let slot = known.args.slot in
+    let old = known.args.entries.old in
+    let lends = subst (Lends nat_cmp old known.args.entries.new (nat_cmp slot)) known.in-Some.is
+      known.get_mut-entry.ensures.value in
+    let value = known.in-Some.field-0 in
+    let was : Fits pasts (slot, value.old) = found-it (Fits pasts) slot old fits value.old lends.0 in
+    let now : Fits pasts (slot, value.new) = grind_qf only (known.match-change.branch, was, may) in
+    subst⁻¹ (Each (Fits pasts)) lends.1.1 (alters (Fits pasts) slot None (Some value.new) old fits tt now)
+
+pub entries-take-returns-in_err-held-clause-still {𝓁} : entries-take-returns-in_err-held-clause-still-goal {𝓁}
+entries-take-returns-in_err-held-clause-still known sought none =
+    let removes = known.remove-held.ensures.removes in
+    still-removed known.args.slot sought known.args.entries.old known.args.entries.new removes.1 none
+
+pub entries-take-returns-clause-still {𝓁} : entries-take-returns-clause-still-goal {𝓁}
+entries-take-returns-clause-still known sought none =
+    let removes = known.remove-held.ensures.removes in
+    still-removed known.args.slot sought known.args.entries.old known.args.entries.new removes.1 none
+
+pub entries-amend-returns-clause-still {𝓁} : entries-amend-returns-clause-still-goal {𝓁}
+entries-amend-returns-clause-still known sought none =
+    let slot = known.args.slot in
+    let old = known.args.entries.old in
+    let lends = subst (Lends nat_cmp old known.args.entries.new (nat_cmp slot)) known.in-Some.is
+      known.get_mut-entry.ensures.value in
+    still-changed slot sought old known.args.entries.new known.in-Some.field-0.old known.in-Some.field-0.new lends.0 lends.1 none

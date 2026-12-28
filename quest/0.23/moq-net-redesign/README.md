@@ -49,7 +49,7 @@ Execution waves:
   2. Done: [`rattle/`](/rattle/README.md) has `slab_store`, `rangemap`, `kixel_route`, `kixel_relay`, `kixel_node`, and `moq_coding`, with parity tests against the Rust
 - **Wave 2 (Isolated core Rattle engine crates):**
   3. [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) (`[M]`, parallel)
-  4. [Implement sharded GroupCache and FetchCoalescer with 1x backbone deduplication in Rattle](/quest/0.23/moq-net-redesign/group-cache.md) (`[M]`, parallel)
+  4. Done: [`rattle/`](/rattle/README.md) has `group_cache` and `fetch_coalesce`, tested through `cache_cases`
   5. [Implement unified interned RouteNode, ScopeView, and HealthMonitor sidecar in Rattle](/quest/0.23/moq-net-redesign/route-node.md) (`[M]`, parallel)
   6. [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) (`[M]`, after 3–5)
 - **Wave 3 (Isolated wire protocol adapters, parallel):**

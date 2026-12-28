@@ -1,0 +1,36 @@
+-- Spans that no two fetches share.
+
+from Rattle.fetch_coalesce.types use lanes-Lane as Lane
+pub from Rattle.core.specs.Sequences.Slice use HasAt
+pub from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use List, [], ℕ, ⊤, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, ◌∷◌
+
+abbrev pub IsBelow : ℕ → Lane → Type 0
+IsBelow ids lane = lane.id < ids
+
+-- It is another fetch than `id`, and no key from `at` up to `end` is in it.
+abbrev pub IsAway : (id at end : ℕ) → Lane → Type 0
+IsAway id at end other =
+    (id ≢ other.id) × ((end ≤ other.at) ⊎ (other.end ≤ at) ⊎ (end ≤ at) ⊎ (other.end ≤ other.at))
+
+abbrev pub Away : Lane → Lane → Type 0
+Away lane = IsAway lane.id lane.at lane.end
+
+abbrev pub Apart : List Lane → Type 0
+Apart [] = ⊤
+Apart (lane ∷ rest) = Each (Away lane) rest × Apart rest
+
+-- Some of them is.
+abbrev pub Among : {A : Type 0} → (A → Type 0) → List A → Type 0
+Among _ [] = ⊥
+Among P (it ∷ rest) = P it ⊎ Among P rest
+
+abbrev pub HasLane : ℕ → List Lane → Type 0
+HasLane id = Among (λ lane. lane.id ≡ id)
+
+abbrev pub IsAtIndex : List Lane → (index id : ℕ) → Type 0
+IsAtIndex lanes index id = (lane : Lane) → HasAt lanes index lane → lane.id ≡ id
+
+-- It has no key from `key` up to `to`.
+abbrev pub IsClear : (key to : ℕ) → Lane → Type 0
+IsClear key to lane = (lane.end ≤ key) ⊎ (to ≤ lane.at) ⊎ (lane.end ≤ lane.at)

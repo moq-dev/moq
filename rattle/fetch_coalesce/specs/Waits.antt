@@ -1,0 +1,54 @@
+-- Who waits, and for which lane.
+
+from Rattle.fetch_coalesce.specs.Lanes use Among, Each, HasLane
+from Rattle.fetch_coalesce.types use
+    coalesce-Coalescer as Coalescer, lanes-Lane as Lane, span-End as End, owed-Owed as Owed, owed-Settled as Settled
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ℤ, ⊤, ◌+◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌∷◌
+
+-- How many waits a waiter has, and how many of its waits ended.
+abbrev pub waits : ℕ → List Owed → ℕ
+waits _ [] = 0
+waits waiter (it ∷ rest) = cond (eqb it.waiter waiter) 1 0 + waits waiter rest
+
+abbrev pub ends : ℕ → List Settled → ℕ
+ends _ [] = 0
+ends waiter (it ∷ rest) = cond (eqb it.waiter waiter) 1 0 + ends waiter rest
+
+-- How often it will hear from what it asked.
+abbrev pub hears : ℕ → Coalescer → ℕ
+hears waiter it = waits waiter it.waits + ends waiter it.settled
+
+-- No group that a span asks for has this key or a higher one.
+abbrev pub limit : End → ℕ
+limit (End.Before key) = key
+limit End.Latest = 2 ^ 64 - 1
+limit End.BeforeLatest = 2 ^ 64 - 1
+
+-- What it waits for will end, so it isn't stranded: a lane that is there, or for one of them to make room.
+abbrev pub IsPlacedAt : List Lane → Option ℕ → Type 0
+IsPlacedAt lanes None = 1 ≤ length lanes
+IsPlacedAt lanes (Some id) = HasLane id lanes
+
+abbrev pub IsPlaced : List Lane → Owed → Type 0
+IsPlaced lanes owed = IsPlacedAt lanes owed.lane
+
+abbrev pub IsElsewhere : ℕ → Owed → Type 0
+IsElsewhere lane owed = (owed.lane ≢ None) × (owed.lane ≢ Some lane)
+
+abbrev pub AtMost : ℕ → ℤ → Owed → Type 0
+AtMost lane priority owed = owed.lane ≡ Some lane → owed.priority ≤ℤ priority
+
+abbrev pub IsWith : ℕ → ℤ → Owed → Type 0
+IsWith lane priority owed = (owed.lane ≡ Some lane) × (owed.priority ≡ priority)
+
+abbrev pub IsNotAt : ℕ → Owed → Type 0
+IsNotAt lane owed = owed.lane ≢ Some lane
+
+-- The highest priority of a lane's waiters.
+abbrev pub IsTop : ℕ → List Owed → Option ℤ → Type 0
+IsTop lane list None = Each (IsNotAt lane) list
+IsTop lane list (Some priority) = Each (AtMost lane priority) list × Among (IsWith lane priority) list
+
+-- Upstream knows the highest priority of those who wait.
+abbrev pub IsTold : List Owed → Lane → Type 0
+IsTold list lane = (priority : ℤ) × (lane.told ≡ Some priority) × IsTop lane.id list (Some priority)

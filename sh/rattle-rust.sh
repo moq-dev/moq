@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Test what Rattle's proofs don't cover: sh/rattle-rust.sh [asan|miri]
 #
-# - The Rust that `snek` makes of rattle/parity, and so of every crate there, answers what Rattle's interpreter
-#   answered, in debug and in release, and slab_store and rangemap also from safe Rust.
+# - The Rust that `snek` makes of rattle/parity and rattle/cache_cases, and so of every crate there, answers what Rattle's
+#   interpreter answered, in debug and in release, and slab_store, rangemap and the group cache also from safe Rust.
 # - The Rust that ships, in rs/kixel-net and rs/moq-net, answers the same as the port of it.
 #
 # `asan` runs the first under AddressSanitizer with its leak check instead, and `miri` some of its cases under Miri. They
@@ -19,14 +19,19 @@ case "$mode" in
         ;;
 esac
 
-snek fetch parity
-# rattle/parity is a workspace of its own, without the profiles of the root's .config/nextest.toml.
-separate() { env -u NEXTEST_PROFILE cargo "$@"; }
-translated=(--locked --manifest-path rattle/parity/Cargo.toml --target-dir "target/rattle${mode:+-$mode}")
+crates=(parity cache_cases)
+snek fetch "${crates[@]}"
+# Runs Cargo in each crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
+translated() {
+    for crate in "${crates[@]}"; do
+        env -u NEXTEST_PROFILE cargo "$@" --locked --manifest-path "rattle/$crate/Cargo.toml" \
+            --target-dir "target/rattle${mode:+-$mode}"
+    done
+}
 
 if [[ -z "$mode" ]]; then
-    separate nextest run "${translated[@]}"
-    separate nextest run "${translated[@]}" --release
+    translated nextest run
+    translated nextest run --release
     cargo nextest run --locked -p kixel-net -p moq-net --lib -E 'test(/::parity::[a-z]+_agree$/)'
     exit
 fi
@@ -38,9 +43,9 @@ if [[ "$mode" == miri ]]; then
         exit 1
     fi
     # A process each, since Miri runs the threads of one in turn.
-    separate miri nextest run "${translated[@]}"
+    translated miri nextest run
 else
     host=$(rustc -vV | sed -n 's/^host: //p')
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Zsanitizer=address" ASAN_OPTIONS=detect_leaks=1 \
-        separate nextest run "${translated[@]}" --target "$host"
+        translated nextest run --target "$host"
 fi

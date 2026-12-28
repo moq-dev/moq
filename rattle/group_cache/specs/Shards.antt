@@ -1,0 +1,99 @@
+-- What a shard's map says.
+
+from Rattle.group_cache.specs.History use Empty, EndsBy, Held, Past, floor_of
+from Rattle.group_cache.types use
+    entries-Amend as Amend, entries-Entry as Entry, entries-Holding as Holding, group-Group as Group, meter-Ticket as Ticket,
+    resolve-Kind as Kind, resolve-View as View, shard-Head as Head, shard-Shard as Shard, shard-Track as Track
+pub from Rattle.std.specs.Collections.BTree use Each, entries, lookup, seen
+pub from Rattle.core.specs.Traits.Cmp use nat_cmp
+from RattleGenerated.Prelude use List, None, Option, Some, [], ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ⊤
+
+abbrev pub IsFull : Option Holding → Type 0
+IsFull None = ⊥
+IsFull (Some _) = ⊤
+
+abbrev pub bill_of : Option Holding → ℕ
+bill_of None = 0
+bill_of (Some held) = held.bill.bytes
+
+abbrev pub group_of : Option Holding → Option Group
+group_of None = None
+group_of (Some held) = held.group
+
+-- What all entries are billed.
+abbrev pub billed : List (ℕ × Entry) → ℕ
+billed [] = 0
+billed (it ∷ rest) = bill_of it.1.held + billed rest
+
+abbrev pub kind_of : Option Group → Kind
+kind_of None = Kind.Skipped
+kind_of (Some group) = Kind.Group group.state
+
+abbrev pub view_of : ℕ → Entry → View
+view_of key entry = record { key = key; floor = entry.floor; kind = kind_of (group_of entry.held) }
+
+-- Every entry agrees with what each track has had.
+abbrev pub Fits : (ℕ → Past) → ℕ × Entry → Type 0
+Fits pasts it = Held (pasts (it.0 / 2 ^ 64)) (view_of (it.0 % 2 ^ 64) it.1)
+
+abbrev pub Pasts : Type 0
+Pasts = ℕ → Past
+
+abbrev pub AllFit : Pasts → List (ℕ × Entry) → Type 0
+AllFit pasts = Each (Fits pasts)
+
+-- Only a floor says something of the track.
+abbrev pub Permits : Pasts → ℕ → Amend → Type 0
+Permits pasts slot (Amend.Floor floor) = Empty (pasts (slot / 2 ^ 64)) floor (slot % 2 ^ 64)
+Permits _ _ _ = ⊤
+
+-- Nothing exists right below the group that arrives.
+abbrev pub Comes : Past → Option Head → Type 0
+Comes _ None = ⊤
+Comes past (Some head) = Empty past head.floor head.key
+
+abbrev pub Agrees : Past → Track → Type 0
+Agrees past track = EndsBy past track.end × Comes past track.head
+
+abbrev pub IfAgrees : Past → Option Track → Type 0
+IfAgrees _ None = ⊤
+IfAgrees past (Some track) = Agrees past track
+
+abbrev pub AllAgree : Pasts → List (ℕ × Track) → Type 0
+AllAgree pasts = Each (λ (it : ℕ × Track). Agrees (pasts it.0) it.1)
+
+abbrev pub Honest : Pasts → Shard → Type 0
+Honest pasts shard =
+    AllFit pasts shard.entries × AllAgree pasts shard.tracks
+
+-- It has the same capacity, and says nothing that it couldn't say before.
+abbrev pub Keeps : Shard → Shard → Type 0
+Keeps old new = (new.budget.cap ≡ old.budget.cap) × ((pasts : Pasts) → Honest pasts old → Honest pasts new)
+
+-- What a group says that comes from a peer, before anything is known of its neighbours.
+abbrev pub view_given : Group → View
+view_given group = record { key = group.key; floor = floor_of group.prev group.key; kind = Kind.Group group.state }
+
+abbrev pub StaysGone : (old new : List (ℕ × Entry)) → Type 0
+StaysGone old new = (slot : ℕ) → lookup (nat_cmp slot) old ≡ None → lookup (nat_cmp slot) new ≡ None
+
+-- It lost entries at most.
+abbrev pub Shrinks : Shard → Shard → Type 0
+Shrinks old new =
+    Keeps old new
+    × StaysGone old.entries new.entries
+    × (new.budget.used ≤ old.budget.used)
+    × (new.charged ≡ old.charged)
+
+-- What all shards may hold together.
+abbrev pub caps : List Shard → ℕ
+caps [] = 0
+caps (it ∷ rest) = it.budget.cap + caps rest
+
+abbrev pub HasRoom : ℕ → Shard → Type 0
+HasRoom least shard = least ≤ shard.budget.cap
+
+-- No ticket of these is due.
+abbrev pub AllAbove : ℕ → List Ticket → Type 0
+AllAbove charged [] = ⊤
+AllAbove charged (it ∷ rest) = (charged < it.next) × AllAbove charged rest

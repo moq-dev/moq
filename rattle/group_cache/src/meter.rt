@@ -1,0 +1,107 @@
+//! Who waits for the cache to take in more: `moq-relay`'s memory governor, which looks at the memory in use again after so
+//! many bytes.
+
+/// The wait of one waiter. It is linear, so none is lost: whoever waits gets it back when its bytes were taken in, when it
+/// gives up, or when the cache goes.
+pub struct Ticket {
+    waiter: u64,
+    next: u64,
+}
+
+impl Ticket {
+    /// `waiter` waits until `next` bytes were charged in all.
+    pub fn new(waiter: u64, next: u64) -> Ticket
+        ensures { (result.waiter ≡ waiter) × (result.next ≡ next) }
+    {
+        Ticket { waiter, next }
+    }
+
+    /// Whom to wake.
+    pub fn redeem(self) -> u64
+        ensures { result ≡ self.waiter }
+    {
+        let Ticket { waiter, next: _ } = self;
+        waiter
+    }
+}
+
+/// It holds one ticket of each waiter at most.
+pub struct Meter {
+    parked: Vec<Ticket>,
+}
+
+/// The place of the first ticket that is due.
+fn due_at(parked: &[Ticket], charged: u64) -> Option<usize>
+    ensures none { result ≡ None → specs.AllAbove charged parked.now }
+    ensures some { (at : ℕ) → result ≡ Some at → at < length parked.now }
+{
+    let mut at = 0;
+    for ticket in parked.iter() {
+        if ticket.next <= charged {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn place_of(parked: &[Ticket], waiter: u64) -> Option<usize>
+    ensures some { (at : ℕ) → result ≡ Some at → at < length parked.now }
+{
+    let mut at = 0;
+    for ticket in parked.iter() {
+        if ticket.waiter == waiter {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+impl Meter {
+    pub fn new() -> Meter
+        ensures { result.parked ≡ [] }
+    {
+        Meter { parked: Vec::new() }
+    }
+
+    /// Gives the ticket back if it is due already, and parks it otherwise, in place of one that its waiter had.
+    pub fn poll(&mut self, charged: u64, ticket: Ticket) -> Option<Ticket>
+        ensures ready { ticket.next ≤ charged → result ≡ Some ticket }
+        ensures parked {
+            charged < ticket.next
+            → (result ≡ None) × (others : List types.meter-Ticket) × (self.new.parked ≡ others ++ [ ticket ])
+        }
+    {
+        if let Some(before) = self.cancel(ticket.waiter) {
+            before.redeem();
+        }
+        if ticket.next <= charged {
+            return Some(ticket);
+        }
+        self.parked.push(ticket);
+        None
+    }
+
+    /// Takes one ticket out that is due. Call it until there is none, whenever more was charged.
+    pub fn due(&mut self, charged: u64) -> Option<Ticket>
+        ensures none { result ≡ None → (self.new ≡ self.old) × specs.AllAbove charged self.new.parked }
+        ensures some { (it : types.meter-Ticket) → result ≡ Some it → length self.new.parked + 1 ≡ length self.old.parked }
+    {
+        let at = due_at(&self.parked, charged)?;
+        Some(self.parked.remove(at))
+    }
+
+    pub fn cancel(&mut self, waiter: u64) -> Option<Ticket> {
+        let at = place_of(&self.parked, waiter)?;
+        Some(self.parked.remove(at))
+    }
+
+    /// Every ticket that is left, for the waiters to learn that nothing more comes.
+    pub fn close(self) -> Vec<Ticket>
+        ensures { result ≡ self.parked }
+    {
+        let Meter { parked } = self;
+        parked
+    }
+}

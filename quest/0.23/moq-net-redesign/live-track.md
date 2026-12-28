@@ -8,11 +8,11 @@ Implement the live-forwarding data plane in native Rattle as small, single-owner
 - **`rattle/live_datagrams`:** Bounded SPMC datagram ring (`key`/`ts`, payload `SliceRef`, per-reader local `max_delay`, coalesced wakes, zero per-reader shared mutation).
 - **Companion `Mode::Timing` track support:** Independent timing-only group/frame-timestamp ring (zero frame sizes) so lazy encoders and transcoders emit source frame timestamps without waking payload caches or poisoning payload tracks.
 
-Non-goals: historical group caching or `FETCH` coalescing (owned by [group-cache.md](/quest/0.23/moq-net-redesign/group-cache.md)), route failover (owned by [track-bridge-and-reader.md](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md)), wire codecs, or `rs/moq-net` cutover.
+Non-goals: historical group caching or `FETCH` coalescing (done in [`rattle/group_cache` and `rattle/fetch_coalesce`](/rattle/README.md)), route failover (owned by [track-bridge-and-reader.md](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md)), wire codecs, or `rs/moq-net` cutover.
 
 ## Plan
 
-Runs in Wave 2 in parallel with [group-cache.md](/quest/0.23/moq-net-redesign/group-cache.md) and [route-node.md](/quest/0.23/moq-net-redesign/route-node.md), reusing the lock-free SPMC ring and per-worker wake patterns proven in `kixel-ai/rattle2`'s `rattle/fanout` and `rattle/worker` benchmarks (`~348-417` instr/msg/reader).
+Runs in Wave 2 in parallel with [route-node.md](/quest/0.23/moq-net-redesign/route-node.md), reusing the lock-free SPMC ring and per-worker wake patterns proven in `kixel-ai/rattle2`'s `rattle/fanout` and `rattle/worker` benchmarks (`~348-417` instr/msg/reader).
 
 - **Core `LiveTrack` invariants and state (`rattle/live_track`):**
   - **Live tail with bounded out-of-order group admission:** Historical `FETCH` backfills NEVER write into `LiveTrack`. Because each group rides its own QUIC stream (and `Order::Descending` or network reordering can deliver group `11`'s header before group `10`'s), `LiveTrack` admits any unique `key: u64` inside the active live window (ordering/indexing active ring slots by `key` within a bounded reorder window, tracking `live_head = max(key)` separately from ring insertion order so a late lower key inside the live window is delivered to live readers rather than permanently skipped). Every group carries `prev: Prev { First, Group(prev_key), Unknown }` enforcing `prev_key < key` (making predecessor cycles unrepresentable) and `first_frame: u64` (`0` for normal intact groups; `k > 0` for cold middle-relay failover slots or front-shed open groups).

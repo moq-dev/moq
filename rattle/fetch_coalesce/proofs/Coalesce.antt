@@ -1,0 +1,111 @@
+-- Whoever waits, waits for a fetch that is there.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Coalesce ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fetch_coalesce.crate.needs use
+    coalesce-impl-Coalescer-change-invariant_of-self-goal, coalesce-impl-Coalescer-end-invariant_of-self-goal,
+    coalesce-impl-Coalescer-open-invariant_of-self-goal, coalesce-impl-Coalescer-park-invariant_of-self-2-goal,
+    coalesce-impl-Coalescer-park-returns-clause-more-goal,
+    coalesce-impl-Coalescer-park-returns-then-is_empty-clause-more-goal,
+    coalesce-impl-Coalescer-wait-invariant_of-self-goal,
+    coalesce-impl-Coalescer-wait-returns-clause-more-goal
+from Rattle.fetch_coalesce.crate.proofs.Lists use each-map, each-map2, each-more
+from Rattle.fetch_coalesce.crate.proofs.Owed use ends-more, waits-more
+from Rattle.fetch_coalesce.specs.Lanes use Each, HasLane
+from Rattle.fetch_coalesce.specs.Waits use IsElsewhere, IsPlaced, IsPlacedAt, ends, waits
+from Rattle.fetch_coalesce.types use lanes-Lane as Lane, owed-Owed as Owed
+from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+moved : (old new : List Lane) → length old ≤ length new → ((id : ℕ) → HasLane id old → HasLane id new)
+    → (at : Option ℕ) → IsPlacedAt old at → IsPlacedAt new at
+moved old new longer still None is = omega
+moved old new longer still (Some id) is = still id is
+
+all-moved : (old new : List Lane) → length old ≤ length new → ((id : ℕ) → HasLane id old → HasLane id new)
+    → (list : List Owed) → Each (IsPlaced old) list → Each (IsPlaced new) list
+all-moved old new longer still list =
+    each-map (IsPlaced old) (IsPlaced new) (λ owed. moved old new longer still owed.lane) list
+
+left : (gone : ℕ) (old new : List Lane) → ((id : ℕ) → id ≢ gone → HasLane id old → HasLane id new)
+    → (at : Option ℕ) → IsPlacedAt old at → (at ≢ None) × (at ≢ Some gone) → IsPlacedAt new at
+left gone old new still None is apart = absurd (apart.0 refl)
+left gone old new still (Some id) is apart = still id (λ same. apart.1 (ap Some same)) is
+
+pub coalesce-impl-Coalescer-open-invariant_of-self {𝓁} : coalesce-impl-Coalescer-open-invariant_of-self-goal {𝓁}
+coalesce-impl-Coalescer-open-invariant_of-self known =
+    let old = known.args.self.old in
+    record {
+      placed =
+        all-moved old.table.lanes known.borrow-open.new.lanes known.open.ensures.length known.open.ensures.still old.waits
+          known.ranges.self-invariant.placed;
+    }
+
+pub coalesce-impl-Coalescer-change-invariant_of-self {𝓁} : coalesce-impl-Coalescer-change-invariant_of-self-goal {𝓁}
+coalesce-impl-Coalescer-change-invariant_of-self known =
+    let old = known.args.self.old in
+    record {
+      placed =
+        all-moved old.table.lanes known.borrow-change.new.lanes (omega only known.change.ensures.length)
+          known.change.ensures.still old.waits known.ranges.self-invariant.placed;
+    }
+
+pub coalesce-impl-Coalescer-end-invariant_of-self {𝓁} : coalesce-impl-Coalescer-end-invariant_of-self-goal {𝓁}
+coalesce-impl-Coalescer-end-invariant_of-self known =
+    let old = known.args.self.old.table.lanes in
+    let new = known.borrow-take.new.lanes in
+    let fetch = known.args.fetch in
+    record {
+      placed =
+        each-map2 (IsPlaced old) (IsElsewhere fetch) (IsPlaced new)
+          (λ owed. left fetch old new known.take.ensures.still owed.lane) known.borrow-settle.new
+          (known.settle.ensures.placed old known.ranges.self-invariant.placed)
+          (known.settle.ensures.ended fetch known.args.is_failed refl);
+    }
+
+pub coalesce-impl-Coalescer-wait-invariant_of-self {𝓁} : coalesce-impl-Coalescer-wait-invariant_of-self-goal {𝓁}
+coalesce-impl-Coalescer-wait-invariant_of-self known =
+    let old = known.args.self.old in
+    let P = IsPlaced old.table.lanes in
+    record {
+      placed =
+        subst⁻¹ (Each P) known.push.ensures.value
+          (each-more P old.waits known.new.result known.ranges.self-invariant.placed
+            (subst⁻¹ P known.new.ensures.value known.requires));
+    }
+
+pub coalesce-impl-Coalescer-wait-returns-clause-more {𝓁} : coalesce-impl-Coalescer-wait-returns-clause-more-goal {𝓁}
+coalesce-impl-Coalescer-wait-returns-clause-more known =
+    let waiter = known.args.waiter in
+    grind_qf only
+      (known.end-self, ap (waits waiter) known.push.ensures.value,
+       waits-more waiter known.args.self.old.waits known.new.result, known.new.ensures.value)
+
+pub coalesce-impl-Coalescer-park-invariant_of-self-2 {𝓁} : coalesce-impl-Coalescer-park-invariant_of-self-2-goal {𝓁}
+coalesce-impl-Coalescer-park-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let P = IsPlaced old.table.lanes in
+    let some : 1 ≤ length old.table.lanes =
+      grind_qf only (known.lanes.ensures.value, known.is_empty.ensures.value, known.if-is_empty.is) in
+    record {
+      placed =
+        subst⁻¹ (Each P) known.push-2.ensures.value
+          (each-more P old.waits known.new-2.result known.ranges.self-invariant.placed
+            (subst⁻¹ P known.new-2.ensures.value some));
+    }
+
+pub coalesce-impl-Coalescer-park-returns-then-is_empty-clause-more {𝓁}
+    : coalesce-impl-Coalescer-park-returns-then-is_empty-clause-more-goal {𝓁}
+coalesce-impl-Coalescer-park-returns-then-is_empty-clause-more known =
+    let waiter = known.args.waiter in
+    grind_qf only
+      (known.end-self, ap (ends waiter) known.push.ensures.value,
+       ends-more waiter known.args.self.old.settled known.new.result, known.new.ensures.value)
+
+pub coalesce-impl-Coalescer-park-returns-clause-more {𝓁} : coalesce-impl-Coalescer-park-returns-clause-more-goal {𝓁}
+coalesce-impl-Coalescer-park-returns-clause-more known =
+    let waiter = known.args.waiter in
+    grind_qf only
+      (known.end-self, ap (waits waiter) known.push-2.ensures.value,
+       waits-more waiter known.args.self.old.waits known.new-2.result, known.new-2.ensures.value)

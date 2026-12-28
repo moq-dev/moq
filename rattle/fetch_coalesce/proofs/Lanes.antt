@@ -1,0 +1,138 @@
+-- No two lanes overlap, whichever goes, comes or changes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Lanes ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fetch_coalesce.crate.needs use
+    lanes-find-loop-lane-preserved-goal, lanes-find-returns-then-id-id-clause-some-goal,
+    lanes-impl-Table-change-put-requires-clause-away-goal, lanes-impl-Table-open-invariant_of-self-goal,
+    lanes-impl-Table-open-put-requires-clause-away-goal, lanes-impl-Table-put-invariant_of-self-goal,
+    lanes-impl-Table-put-returns-clause-still-goal, lanes-impl-Table-put-returns-clause-there-goal,
+    lanes-impl-Table-take-invariant_of-self-goal, lanes-impl-Table-take-returns-clause-away-goal,
+    lanes-impl-Table-take-returns-clause-below-goal, lanes-impl-Table-take-returns-clause-still-goal
+from Rattle.fetch_coalesce.crate.proofs.Lists use
+    among-last, among-more, among-without, apart-more, apart-without, at-drop, away-at, changed, each-at, each-map, each-more,
+    each-without, longer, opened
+from Rattle.fetch_coalesce.specs.Lanes use Among, Apart, Away, Each, HasAt, HasLane, IsAway, IsBelow, IsClear
+from Rattle.fetch_coalesce.types use lanes-Lane as Lane
+from RattleGenerated.Prelude use Some, drop, length, take, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌<◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌
+
+pub lanes-find-returns-then-id-id-clause-some {𝓁} : lanes-find-returns-then-id-id-clause-some-goal {𝓁}
+lanes-find-returns-then-id-id-clause-some known index is =
+    let left = known.loop-lane.invariant in
+    let lane = known.in-Some.field-0.now in
+    let split : lane ∷ known.borrow-next.new ≡ known.loop-lane.lane-iterator =
+      grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let found = at-drop known.loop-lane.index known.args.lanes.now known.borrow-next.new lane (split ∙ left.0) in
+    let same : known.loop-lane.index ≡ index = grind only is in
+    (grind_qf only (same, left.1, split),
+     λ it there. grind_qf only (same, found.0, there, known.if-id-id.is))
+
+pub lanes-find-loop-lane-preserved {𝓁} : lanes-find-loop-lane-preserved-goal {𝓁}
+lanes-find-loop-lane-preserved known =
+    let left = known.loop-lane.invariant in
+    let lane = known.in-Some.field-0.now in
+    let split : lane ∷ known.borrow-next.new ≡ known.loop-lane.lane-iterator =
+      grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let found = at-drop known.loop-lane.index known.args.lanes.now known.borrow-next.new lane (split ∙ left.0) in
+    (subst⁻¹ (λ at. known.borrow-next.new ≡ drop at known.args.lanes.now) known.index.is found.1,
+     grind_qf only (left.1, split, known.index.is),
+     λ has. grind_qf only (subst⁻¹ (HasLane known.args.id) split (left.2 has), known.if-id-id.is))
+
+pub lanes-impl-Table-take-invariant_of-self {𝓁} : lanes-impl-Table-take-invariant_of-self-goal {𝓁}
+lanes-impl-Table-take-invariant_of-self known =
+    let table = known.args.self.old in
+    let index = known.in_ok-index.field-0 in
+    let is = known.remove.ensures.rest in
+    let old = known.ranges.self-invariant in
+    record {
+      few = omega only (old.few, known.remove.ensures.len);
+      apart = subst⁻¹ Apart is (apart-without index table.lanes old.apart);
+      fresh = subst⁻¹ (Each (IsBelow table.ids)) is (each-without (IsBelow table.ids) index table.lanes old.fresh);
+    }
+
+pub lanes-impl-Table-take-returns-clause-below {𝓁} : lanes-impl-Table-take-returns-clause-below-goal {𝓁}
+lanes-impl-Table-take-returns-clause-below known lane is =
+    let table = known.args.self.old in
+    let below = each-at (IsBelow table.ids) known.in_ok-index.field-0 table.lanes known.remove.result
+      known.ranges.self-invariant.fresh known.remove.ensures.value in
+    let index = known.in_ok-index.field-0 in
+    let there = subst⁻¹ (λ lanes. HasAt lanes index known.remove.result) known.deref.ensures.value known.remove.ensures.value in
+    subst (λ id. id < table.ids)
+      ((known.find-index.ensures.some index known.in_ok-index.is).1 known.remove.result there) below
+
+pub lanes-impl-Table-take-returns-clause-away {𝓁} : lanes-impl-Table-take-returns-clause-away-goal {𝓁}
+lanes-impl-Table-take-returns-clause-away known lane is =
+    let table = known.args.self.old in
+    let index = known.in_ok-index.field-0 in
+    let new : known.args.self.new.lanes ≡ take index table.lanes ++ drop (index + 1) table.lanes =
+      grind_qf only (known.end-self, known.remove.ensures.rest) in
+    let same : known.remove.result ≡ lane = grind only is in
+    subst (λ it. Each (Away it) known.args.self.new.lanes) same
+      (subst⁻¹ (Each (Away known.remove.result)) new
+        (away-at index table.lanes known.remove.result known.ranges.self-invariant.apart known.remove.ensures.value))
+
+pub lanes-impl-Table-take-returns-clause-still {𝓁} : lanes-impl-Table-take-returns-clause-still-goal {𝓁}
+lanes-impl-Table-take-returns-clause-still known other apart has =
+    let table = known.args.self.old in
+    let index = known.in_ok-index.field-0 in
+    let new : known.args.self.new.lanes ≡ take index table.lanes ++ drop (index + 1) table.lanes =
+      grind_qf only (known.end-self, known.remove.ensures.rest) in
+    let there = subst⁻¹ (λ lanes. HasAt lanes index known.remove.result) known.deref.ensures.value known.remove.ensures.value in
+    let id = known.find-index.ensures.some index known.in_ok-index.is in
+    subst⁻¹ (HasLane other) new
+      (among-without (λ lane. lane.id ≡ other) index table.lanes known.remove.result known.remove.ensures.value
+        (λ same. apart (sym same ∙ id.1 known.remove.result there)) has)
+
+pub lanes-impl-Table-put-invariant_of-self {𝓁} : lanes-impl-Table-put-invariant_of-self-goal {𝓁}
+lanes-impl-Table-put-invariant_of-self known =
+    let table = known.args.self.old in
+    let is = known.push.ensures.value in
+    let old = known.ranges.self-invariant in
+    record {
+      few = omega only (ap length is, longer table.lanes known.args.lane, known.requires.room);
+      apart = subst⁻¹ Apart is (apart-more table.lanes known.args.lane old.apart known.requires.away);
+      fresh = subst⁻¹ (Each (IsBelow table.ids)) is
+        (each-more (IsBelow table.ids) table.lanes known.args.lane old.fresh known.requires.below);
+    }
+
+pub lanes-impl-Table-put-returns-clause-there {𝓁} : lanes-impl-Table-put-returns-clause-there-goal {𝓁}
+lanes-impl-Table-put-returns-clause-there known =
+    let id = known.args.lane.id in
+    subst⁻¹ (HasLane id) (ap (λ table. table.lanes) known.end-self ∙ known.push.ensures.value)
+      (among-last (λ lane. lane.id ≡ id) known.args.self.old.lanes known.args.lane refl)
+
+pub lanes-impl-Table-put-returns-clause-still {𝓁} : lanes-impl-Table-put-returns-clause-still-goal {𝓁}
+lanes-impl-Table-put-returns-clause-still known other has =
+    subst⁻¹ (HasLane other) (ap (λ table. table.lanes) known.end-self ∙ known.push.ensures.value)
+      (among-more (λ lane. lane.id ≡ other) known.args.self.old.lanes known.args.lane has)
+
+pub lanes-impl-Table-open-invariant_of-self {𝓁} : lanes-impl-Table-open-invariant_of-self-goal {𝓁}
+lanes-impl-Table-open-invariant_of-self known =
+    let table = known.args.self.old in
+    let old = known.ranges.self-invariant in
+    let next : known.in_ok-ids.field-0 ≡ table.ids + 1 =
+      grind_qf only (known.checked_add-ids.ensures.value, known.in_ok-ids.is) in
+    record {
+      few = old.few;
+      apart = old.apart;
+      fresh = each-map (IsBelow table.ids) (IsBelow known.in_ok-ids.field-0) (λ lane below. omega) table.lanes old.fresh;
+    }
+
+pub lanes-impl-Table-open-put-requires-clause-away {𝓁} : lanes-impl-Table-open-put-requires-clause-away-goal {𝓁}
+lanes-impl-Table-open-put-requires-clause-away known =
+    let args = known.args in
+    let gap : Each (IsClear args.at args.end) args.self.old.lanes ⊎ (args.end ≤ args.at) = grind_qf in
+    opened args.self.old.ids args.at args.end args.self.old.lanes known.ranges.self-invariant.fresh gap
+
+pub lanes-impl-Table-change-put-requires-clause-away {𝓁} : lanes-impl-Table-change-put-requires-clause-away-goal {𝓁}
+lanes-impl-Table-change-put-requires-clause-away known =
+    let lane = known.in-Some.field-0 in
+    let lanes = known.borrow-take.new.lanes in
+    let at = known.if-is_free-2.at in
+    let may : (lane.at ≤ at) ⊎ Each (IsClear at lane.at) lanes = grind_qf in
+    let away = known.take-lane.ensures.away lane known.in-Some.is in
+    let same = known.take-lane.ensures.is lane known.in-Some.is in
+    changed known.args.new.id lane.at at lane.end known.min-end.result lanes (omega only known.min-end.ensures.value) may
+      (subst (λ id. Each (IsAway id lane.at lane.end) lanes) same away)
