@@ -3231,21 +3231,17 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16c6e9e94c620692dd7700d819501bd7a7b0b180d797a1adacfd44f10d707bf6"
-dependencies = [
- "thiserror 2.0.24",
-]
+checksum = "859026f70aa8d3369150e37c94243346ab51654e41f7831440c918ce2b9d0752"
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6560d0673de7f6e942e9819feca96df08993f6ed72e95c6b224bee794eed517d"
+checksum = "c05d3d7e81e0185c64d8432d06e5353c455d0ee36b5340881a92f7833e5c5d0a"
 dependencies = [
  "kodecs-h264",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4528,6 +4524,7 @@ dependencies = [
  "futures-util",
  "hang",
  "kio",
+ "kodecs-h264",
  "moq-audio",
  "moq-json",
  "moq-mux",

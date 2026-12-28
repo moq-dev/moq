@@ -42,6 +42,7 @@ v4l2 = ["moq-video/v4l2"]
 bytes = { workspace = true }
 hang = { workspace = true }
 kio = { workspace = true }
+kodecs-h264 = { workspace = true }
 moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }

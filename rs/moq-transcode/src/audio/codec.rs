@@ -285,7 +285,12 @@ impl Source for AudioConfig {
 		Ok(())
 	}
 
-	async fn boundary(decoder: &mut Decoder, end: Option<Timestamp>, sender: &Sender<Item<Pcm>>) -> Result<(), Error> {
+	async fn boundary(
+		decoder: &mut Decoder,
+		end: Option<(u64, Option<Timestamp>)>,
+		sender: &Sender<Item<Pcm>>,
+	) -> Result<(), Error> {
+		let end = end.and_then(|(_, time)| time);
 		decoder.end = end;
 		decoder.release(end, &mut publish(sender))?;
 		if decoder.terminal.is_some() {
@@ -298,7 +303,7 @@ impl Source for AudioConfig {
 		decoder.finish(&mut publish(sender))
 	}
 
-	async fn lost(decoder: &mut Decoder) -> Result<(), Error> {
+	async fn lost(decoder: &mut Decoder, _: &Sender<Item<Pcm>>) -> Result<(), Error> {
 		decoder.reset()
 	}
 }
