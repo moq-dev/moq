@@ -548,7 +548,6 @@ export class Reload {
 				this.#suspended.set(false);
 				this.#returned();
 			});
-			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
 			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
 			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
 			// to hidden (`doc.hidden` is still true), followed by `visibilitychange` when visible,

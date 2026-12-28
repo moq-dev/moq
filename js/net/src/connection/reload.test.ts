@@ -903,18 +903,10 @@ test("page: closing removes every listener", () => {
 		};
 	}
 	const reload = net.reload({ enabled: false });
-	const expected = [
-		"pagehide",
-		"pageshow",
-		"unload",
-		"online",
-		"offline",
-		"freeze",
-		"resume",
-		"visibilitychange",
-		"change",
-	];
+	const expected = ["pagehide", "pageshow", "online", "offline", "freeze", "resume", "visibilitychange", "change"];
 	expect(types).toEqual(expect.arrayContaining(expected));
+	// Chromium can forbid `unload` by permissions policy, and logs an error when it does. `pagehide` covers it.
+	expect(types).not.toContain("unload");
 	expect(signals.every((signal) => signal?.aborted === false)).toBe(true);
 	reload.close();
 	expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
