@@ -21,7 +21,7 @@ import {
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks, staleHole } from "../internal.ts";
+import { type DropRun, hooks, staleHole } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
@@ -704,6 +704,8 @@ async function servedSubscription(
 		span?: bigint;
 		// Runs the track's source gave up before the SUBSCRIBE arrives, as a relay's copy records.
 		dropped?: [bigint, bigint][];
+		// Runs the track's source gave up before the SUBSCRIBE arrives, each with its own verdict.
+		givenUp?: DropRun[];
 		// A newer largest group the track's source reported before the SUBSCRIBE arrives.
 		reported?: bigint;
 		// Make the track a copy received from upstream before the SUBSCRIBE arrives, whose own feed
@@ -768,6 +770,11 @@ async function servedSubscription(
 		for (const frame of frames) group.writeFrame(textFrame(frame, Timestamp.fromMillis(Number(key))));
 		if (options.span === undefined) group.finish();
 		else group.finishAt(key + options.span);
+	}
+	for (const { start, end, ...hole } of options.givenUp ?? []) {
+		if (!track) throw new Error("a pending track holds nothing to give up");
+		if (hole.reason === "skip") hooks.skipTrackGroups(track, start, end);
+		else hooks.dropTrackGroups(track, start, end, hole);
 	}
 	for (const [start, end] of options.dropped ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to drop");
@@ -3651,6 +3658,125 @@ test("lite-07 a stop waits for a join to be placed", async () => {
 	} finally {
 		await sub.close();
 	}
+});
+
+// What a relay's copy of a track with `maxAge` seconds, holding group 4000 alone, tells a reader of `ranges`
+// it gave up of groups 0 and 2000: a live reader asking `judged` seconds had the upstream name them in
+// SUBSCRIBE_OLD.
+async function toldOfAnother(maxAge: number, judged: number, ranges: WireRange[], verdicts?: DropRun[]) {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		maxAge: Duration.secs(maxAge),
+		received: { start: 0n },
+		ranges,
+		givenUp: verdicts ?? [
+			{ start: 0n, end: 1n, ...staleHole(judged * 1000) },
+			{ start: 1n, end: 2000n, reason: "skip" },
+			{ start: 2000n, end: 2001n, ...staleHole(judged * 1000) },
+			{ start: 2001n, end: 4000n, reason: "skip" },
+		],
+		prefill: [4000n],
+	});
+	const told: [bigint, bigint, number | undefined][] = [];
+	void (async () => {
+		for (;;) {
+			const resp = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("old" in resp) told.push([resp.old.start, resp.old.end, resp.old.maxAge]);
+			if ("drop" in resp) told.push([resp.drop.start, resp.drop.end, undefined]);
+		}
+	})().catch(() => {});
+	try {
+		// The upstream names its largest, without which no start is answered.
+		hooks.reportLatest(sub.track, {});
+		hooks.answerEdge(sub.track);
+		await settle();
+		return told;
+	} finally {
+		await sub.close();
+	}
+}
+
+const joinedAtZero = (max: number | null): WireRange => ({ start: { joined: { absolute: 0n, frame: 0, max } } });
+const history: WireRange = { start: { absolute: 0n } };
+const live: WireRange = { start: { live: { latest: false, max: 3000 } } };
+
+// A verdict past the publisher's max age settles every reader, so one a narrower reader left cached is
+// named by the max age this reader asked. No max age outlasts the history range, nor a join without one,
+// so theirs is a drop. Mirrors the Rust `lite07_a_cached_verdict_names_the_max_age_each_reader_asked`.
+test.each<[string, number, number, WireRange[], number | undefined]>([
+	["a live join beside history", 0, 1, [live, history], undefined],
+	["a placed join beside history", 0, 1, [joinedAtZero(3000), history], undefined],
+	["a wider join", 0, 1, [joinedAtZero(3000)], 3000],
+	["a wider join past a max age of 1s", 1, 2, [joinedAtZero(5000)], 5000],
+	["a join without a max age", 0, 1, [joinedAtZero(null)], undefined],
+	["history", 0, 1, [history], undefined],
+	// No wider than the reader it was judged for: as the upstream named it.
+	["a narrower join", 0, 2, [joinedAtZero(1000)], 2000],
+])("lite-07 a cached verdict names the max age %s asked", async (_, maxAge, judged, ranges, named) => {
+	expect(await toldOfAnother(maxAge, judged, ranges)).toEqual([
+		[0n, 1n, named],
+		[2000n, 2001n, named],
+	]);
+});
+
+// Mirrors the Rust `lite07_a_cached_verdict_is_cut_where_the_max_age_asked_changes`.
+test("lite-07 a cached verdict is cut where the max age asked changes", async () => {
+	const ranges: WireRange[] = [joinedAtZero(3000), { ...history, end: { absolute: 1000n } }];
+	expect(await toldOfAnother(0, 1, ranges, [{ start: 0n, end: 4000n, ...staleHole(1000) }])).toEqual([
+		[0n, 1000n, undefined],
+		[1000n, 4000n, 3000],
+	]);
+});
+
+// A cached verdict below the publisher's max age proves nothing to a wider reader, who is told nothing and
+// asks upstream. Mirrors the Rust `lite07_a_cached_verdict_within_the_max_age_leaves_a_wider_reader_asking`.
+test("lite-07 a cached verdict within the max age leaves a wider reader asking", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		maxAge: Duration.secs(5),
+		received: { start: 0n },
+		ranges: [joinedAtZero(3000)],
+		givenUp: [{ start: 0n, end: 1n, ...staleHole(1000) }],
+		prefill: [4000n],
+	});
+	try {
+		using requests = sub.track.requests();
+		const { read, done } = readResponse(sub, version);
+		done.catch(() => {});
+		const fill = defined(await requests.requestedFill());
+		expect(fill.start).toBe(0n);
+		await settle();
+		expect(read.msg === undefined || "start" in read.msg).toBe(true);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A front names a verdict it queued before its reader widened by what the reader asks now. Mirrors the Rust
+// `a_front_names_a_queued_verdict_by_the_widened_max_age`.
+test("a front names a queued verdict by the widened max age", async () => {
+	const broadcast = new BroadcastProducer();
+	const front = new Front();
+	front.serve(broadcast.consume());
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: Duration.ZERO }));
+	hooks.receiveTrack(track);
+	const join = (secs: number) => ({ ranges: [{ start: { live: { min: null, max: Duration.secs(secs) } } }] });
+	const reader = front.consumer.track("video").subscribe(join(1));
+	await settle();
+	hooks.startTrack(track, { start: 0n });
+	for (const key of [0n, 2000n]) hooks.dropTrackGroups(track, key, key + 1n, staleHole(1000));
+	const group = hooks.createEmpty(track, 4000n);
+	group.writeFrame(textFrame("hello", Timestamp.fromMillis(4000)));
+	group.finish();
+	await settle();
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 0n, end: 1n, maxAge: 1000 });
+	reader.update(join(3));
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 2000n, end: 2001n, maxAge: 3000 });
+	reader.close();
+	front.consumer.close();
+	broadcast.close();
 });
 
 // A copy whose source has yet to say where its feed starts serves each lite-07 group as it lands,

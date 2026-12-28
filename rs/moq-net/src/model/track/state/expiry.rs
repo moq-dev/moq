@@ -896,19 +896,30 @@ impl TrackState {
 			.unwrap_or(0)
 	}
 
-	/// The first drop of `run` this track holds that settles a reader within `budget`
-	/// judging against `judged`, with why; see [`settled`].
+	/// The first drop of `run` this track holds that settles a reader asking `asked` and
+	/// judging against `judged`, with why; see [`settled`] and [`Self::named_settled`].
 	pub(in crate::model::track) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
-		budget: &Budget,
+		asked: &Budget,
 		judged: Option<Servable>,
 	) -> Option<(ops::Range<u64>, Hole)> {
+		let budget = asked.clone().clamped(self.max_age_bound());
 		self.data.drops.map.overlapping(&run).find_map(|(held, hole)| {
 			let part = held.start.max(run.start)..held.end.min(run.end);
-			let part = settled(budget, judged, part, hole).into_iter().next()?;
-			Some((part, hole.clone()))
+			let part = settled(&budget, judged, part, hole).into_iter().next()?;
+			Some(self.named_settled(asked, part, hole))
 		})
+	}
+
+	/// [`named_settled`] under this track's bounds.
+	pub(in crate::model::track) fn named_settled(
+		&self,
+		asked: &Budget,
+		run: ops::Range<u64>,
+		hole: &Hole,
+	) -> (ops::Range<u64>, Hole) {
+		named_settled(asked, self.max_age_bound(), self.stale_naming_bound(), run, hole)
 	}
 
 	/// The lowest key a reader asking `budget` judges. A finite subscription cannot admit a

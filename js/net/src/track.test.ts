@@ -5859,7 +5859,8 @@ test("superseding withdraws a partly reported stale run", () => {
 	hooks.dropTrackGroups(producer, 4n, 5n, { reason: "drop" });
 	expect(hooks.tryDrop(reader)).toMatchObject({ start: 4n, end: 5n });
 	hooks.dropTrackGroups(producer, 3n, 7n, staleHole(500));
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, maxAge: 500 });
+	// Past the track's max age, so named by what this reader asked of its history: no max age.
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, maxAge: NO_MAX_DELAY });
 	hooks.supersedeStale(producer);
 	// 5 and 6 are unknown again.
 	expect(hooks.tryDrop(reader)).toBeUndefined();

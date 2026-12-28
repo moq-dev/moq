@@ -55,6 +55,17 @@ impl Hole {
 		self
 	}
 
+	/// This verdict, named by `budget` instead; anything but a judged staleness verdict stays as is.
+	pub fn named(mut self, budget: Duration) -> Self {
+		if let Self::Old {
+			max_age: Some(judged), ..
+		} = &mut self
+		{
+			*judged = budget;
+		}
+		self
+	}
+
 	/// A run a reader's misses gave up: stale under `stale` when that is the verdict,
 	/// otherwise simply dropped. Never a skip, which only the publisher declares.
 	pub fn missed(stale: Option<Duration>) -> Self {

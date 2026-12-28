@@ -56,6 +56,7 @@ import {
 	LegacyDrop,
 	mergeRuns,
 	NO_MAX_DELAY,
+	namedSettled,
 	type Oldest,
 	type Opening,
 	type ReadCursor,
@@ -6670,12 +6671,14 @@ export class Subscriber {
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
 		if (this.#resume) return this.#resume.nextSettledDrop(start, end);
 		// The budget alone: the drift's live edge plays no part in whether a verdict settles.
-		const budget = this.#window.budget().clamped(this.#state.info.peek()?.maxAge?.asMillis());
+		const asked = this.#window.budget();
+		const bound = this.#state.info.peek()?.maxAge?.asMillis();
+		const budget = asked.clamped(bound);
 		const coverage = this.#coverage();
 		for (const held of this.#state.drops.walk(start, end)) {
 			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
 			const [part] = settled(run, budget, coverage);
-			if (part) return part;
+			if (part) return namedSettled(part, asked, bound);
 		}
 		return undefined;
 	}
@@ -10334,7 +10337,7 @@ export class Subscriber {
 		const refusalEnd = refusalFeed && this.#state.end.peek();
 		const refusalStart = refusalFeed && this.#state.startChanged.peek();
 		const revision = this.#revision;
-		const { budget } = this.#drift();
+		const { budget, named, bound } = this.#drift();
 		const coverage = this.#coverage();
 		const seen = this.#dropsSeen;
 		const full =
@@ -10404,6 +10407,8 @@ export class Subscriber {
 				}
 				run = { ...run, start: max(run.start, held.start), end: min(run.end, held.end) };
 			}
+			// Named only now, so what is pending still matches the track's own run.
+			run = namedSettled(run, named, bound);
 			const dropped = this.#report(run.start, run.end, run);
 			const through = dropped?.end ?? run.end;
 			if (through < head.end) head.start = through;
@@ -10544,10 +10549,17 @@ export class Subscriber {
 	// The lowest queued run's first part nothing already reported blocks, now reported; the rest
 	// of that run waits its turn. Mirrors the Rust `Record::next_pending`.
 	#nextResumedDrop(): (Recv & { kind: "drop" }) | undefined {
+		const resume = this.#resume;
 		while (this.#pending.first) {
 			const run = this.#pending.first;
-			const dropped = this.#reportRun(run.start, run.end, run);
-			if (dropped && dropped.end < run.end) run.start = dropped.end;
+			// Queued under what the reader asked then, which it may have widened since.
+			const named =
+				run.maxAge === undefined || !resume
+					? run
+					: namedSettled(run, resume.askedBudget(), resume.maxAgeBound());
+			const dropped = this.#reportRun(named.start, named.end, named);
+			const through = dropped?.end ?? named.end;
+			if (through < run.end) run.start = through;
 			else this.#pending.shift();
 			if (dropped) return dropped;
 		}

@@ -78,7 +78,7 @@ to their merged PRs.
     a live reader with a 1 s `max_age` at a warm relay holding open group `0`
     gets one frame of group `0`, a reset as `Old`, and never gets group `0`
     whole after lifting `max_age` with `widen: true`.
-11. [warm-relay-narrower-old-verdict](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-narrower-old-verdict.md)
+11. [warm-relay-narrower-old-verdict](https://github.com/moq-dev/moq/pull/14662)
     (`[S]`, `Rule::Old` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
     two live readers with 1 s and 3 s `max_age` on a `0 s` track result in the
     3 s reader receiving `SUBSCRIBE_OLD` naming a 1 s `max_age` for groups `0`

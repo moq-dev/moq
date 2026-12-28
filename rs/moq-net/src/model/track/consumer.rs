@@ -1389,7 +1389,6 @@ impl Consumer {
 	}
 
 	/// The local cache ceiling this track judges by; see [`Subscriber::ceiling`].
-	#[cfg(feature = "async")]
 	pub(crate) fn ceiling(&self) -> Option<Duration> {
 		if let Some(serving) = self.serving() {
 			return serving.ceiling();

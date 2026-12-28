@@ -1375,6 +1375,13 @@ class Reader implements ResumeSource {
 
 	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
 	gapBudget(): Budget {
+		const budget = this.askedBudget().clamped(this.maxAgeBound());
+		this.#lastGapBudget = budget;
+		return budget;
+	}
+
+	/** {@link gapBudget} as the reader asked it, before the bound clamps it. */
+	askedBudget(): Budget {
 		this.sync();
 		const window = this.#window();
 		const resolved = window.resolved();
@@ -1409,9 +1416,7 @@ class Reader implements ResumeSource {
 			cover.add(floor, end, 1);
 			return [[NO_MAX_DELAY, cover.runs()] as const];
 		});
-		const budget = window.budgetOf(ranges).withLayers(layers).clamped(this.maxAgeBound());
-		this.#lastGapBudget = budget;
-		return budget;
+		return window.budgetOf(ranges).withLayers(layers);
 	}
 
 	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */

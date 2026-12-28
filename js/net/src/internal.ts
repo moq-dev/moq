@@ -504,6 +504,25 @@ export function settled<T extends Run & Hole>(run: T, budget: Budget, coverage: 
 		.filter((part) => settles(part, budget, coverage));
 }
 
+/**
+ * The first part of `run`, which settles a reader asking `asked`, that goes by one name, so named. A
+ * stale verdict past the track's max age `bound` settles a reader wider than the budget it was judged
+ * under, perhaps another reader's, so it is named by what this one asked. Any other keeps its name,
+ * since nothing proves the group gone for a wider reader. Mirrors the Rust `named_settled`.
+ */
+export function namedSettled<T extends Run & Hole>(run: T, asked: Budget, bound: number | undefined): T {
+	const judged = run.maxAge;
+	if (judged === undefined || bound === undefined || judged < bound) return run;
+	const [budget, cut] = asked.stretch(run.start);
+	const maxAge = Math.max(judged, budget);
+	for (let at = cut; at !== undefined && at < run.end; ) {
+		const [wider, next] = asked.stretch(at);
+		if (Math.max(judged, wider) !== maxAge) return { ...run, end: at, maxAge };
+		at = next;
+	}
+	return { ...run, maxAge };
+}
+
 /** A run of keys given up, with why. */
 export interface DropRun extends Run, Hole {
 	/** Copied into a cursor from the track's runs, which it folds in afresh on each change. */
@@ -944,6 +963,8 @@ export interface ResumeSource {
 	staleHeld(start: bigint, end: bigint): Run[];
 	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
 	gapBudget(): Budget;
+	/** {@link gapBudget} as the reader asked it, before the bound clamps it. */
+	askedBudget(): Budget;
 	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */
 	hasStaleDrops(): boolean;
 	/** Bumped if a stale drop narrower than the last gap budget enters the drop queue. */

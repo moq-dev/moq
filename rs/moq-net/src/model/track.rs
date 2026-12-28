@@ -1153,8 +1153,8 @@ use cursor::{
 };
 pub(super) use cursor::{FoldTerms, Joined, Pick, Ranking, Reservation, Scan, Servable};
 use expiry::settled;
-pub(super) use expiry::settles;
 use expiry::{Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded};
+pub(super) use expiry::{named_settled, settles};
 use flight::{Admit, OpenGroups, commit_abort, commit_cut, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,

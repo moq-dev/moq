@@ -2618,6 +2618,15 @@ impl Reader {
 		let Some((open, err)) = next else {
 			return Poll::Pending;
 		};
+		// Queued under what the reader asked then, which it may have widened since.
+		let (open, err) = match err.stale_budget() {
+			Some(_) => {
+				let asked = self.asked_budget();
+				let ceiling = self.copies.last().and_then(|copy| copy.track.ceiling());
+				track::named_settled(&asked, self.max_age_bound, ceiling, open, &err)
+			}
+			None => (open, err),
+		};
 		// Reported once. As on a plain cursor, the report is not final: a miss (a fill given
 		// up) may still land, and is handed out if it does.
 		self.remove_drop(open.clone());
@@ -2735,6 +2744,12 @@ impl Reader {
 	/// copy can ask upstream. Retains the last resolved bound while a new route's info is still
 	/// resolving, even if the replaced copy has already been let go.
 	pub(super) fn gap_budget(&mut self) -> Budget {
+		self.asked_budget().clamped(self.max_age_bound)
+	}
+
+	/// [`Self::gap_budget`] as the reader asked it, before the bound clamps it, resolving
+	/// [`Self::max_age_bound`] on the way.
+	fn asked_budget(&mut self) -> Budget {
 		if let Some(resolved) = self
 			.copies
 			.iter()
@@ -2763,10 +2778,7 @@ impl Reader {
 		} else {
 			Vec::new()
 		};
-		self.window()
-			.budget_of(&ranges)
-			.with_layers(layers)
-			.clamped(self.max_age_bound)
+		self.window().budget_of(&ranges).with_layers(layers)
 	}
 
 	/// Rejudge stale pending runs, queued copy drops, and (when `withdrawable`) unreturned stale

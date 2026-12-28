@@ -1960,9 +1960,8 @@ impl Subscriber {
 	) -> Poll<Option<(ops::Range<u64>, Hole)>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
-				let state = cursor.state.read();
-				let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-				Poll::Ready(state.next_settled_drop(run, &budget, cursor.judged()))
+				let asked = cursor.filter.window.budget();
+				Poll::Ready((cursor.state.read()).next_settled_drop(run, &asked, cursor.judged()))
 			}
 			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
 		}

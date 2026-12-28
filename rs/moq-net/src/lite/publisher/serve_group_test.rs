@@ -8611,6 +8611,156 @@ async fn lite07_a_joined_start_names_the_groups_its_max_expired() {
 	}
 }
 
+/// A relay's copy of a track with `max_age`, holding group 4000 alone: a live reader asking
+/// `judged` had the upstream give up groups 0 and 2000 in SUBSCRIBE_OLD.
+fn given_up_for_another(max_age: Duration, judged: Duration) -> track::Producer {
+	let info = crate::track::Info::default()
+		.with_timescale(crate::Timescale::MILLI)
+		.with_max_age(max_age);
+	let mut track = track::Producer::new(Arc::new(broadcast::Info::default()), "test", info);
+	track.received();
+	for key in [0, 2000] {
+		track.give_up(key..key + 1, Hole::stale(judged));
+		track.skip_groups(key + 1..key + 2000);
+	}
+	write_group(&mut track, 4000, 4000);
+	track
+}
+
+/// A live join placed at group 0 whose groups go stale `max` behind the edge.
+fn joined_at_zero(max: Option<Duration>) -> lite::Range {
+	lite::Range {
+		start: Some(lite::Anchor::Joined {
+			at: track::Position::group(0),
+			max,
+		}),
+		end: None,
+		..lite::Range::OPEN
+	}
+}
+
+/// What `track` tells a reader of `ranges` it gave up: each key with the max age SUBSCRIBE_OLD
+/// names, or `None` for a SUBSCRIBE_DROP.
+async fn told(track: &track::Producer, ranges: &[lite::Range]) -> Vec<(Range<u64>, Option<Duration>)> {
+	let (mut run, mut writer, _, log) = placed_run(track, ranges);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	(responses(&mut writer, &log).await.into_iter())
+		.filter_map(|msg| match msg {
+			lite::SubscribeResponse::Old(old) => Some((old.groups, Some(old.max_age))),
+			lite::SubscribeResponse::Drop(drop) => Some((drop.groups, None)),
+			_ => None,
+		})
+		.collect()
+}
+
+/// A verdict past the publisher's max age settles every reader, so one a narrower reader left
+/// cached is named by the max age this reader asked. No max age outlasts the history range, nor a
+/// join without one, so theirs is a drop.
+#[kio::test]
+async fn lite07_a_cached_verdict_names_the_max_age_each_reader_asked() {
+	let secs = Duration::from_secs;
+	let history = from_group(0, 0, Order::Descending);
+	let live = live_at(secs(3), 0, Order::Descending);
+	for (max_age, judged, ranges, named) in [
+		(0, 1, vec![live, history], None),
+		(0, 1, vec![joined_at_zero(Some(secs(3))), history], None),
+		(0, 1, vec![joined_at_zero(Some(secs(3)))], Some(secs(3))),
+		(1, 2, vec![joined_at_zero(Some(secs(5)))], Some(secs(5))),
+		(0, 1, vec![joined_at_zero(None)], None),
+		(0, 1, vec![history], None),
+		// No wider than the reader it was judged for: as the upstream named it.
+		(0, 2, vec![joined_at_zero(Some(secs(1)))], Some(secs(2))),
+	] {
+		let track = given_up_for_another(secs(max_age), secs(judged));
+		assert_eq!(
+			told(&track, &ranges).await,
+			[(0..1, named), (2000..2001, named)],
+			"max age {max_age}s, judged {judged}s, {ranges:?}"
+		);
+	}
+}
+
+/// One run is named piece by piece where what the reader asked changes: history up to group 1000
+/// has no max age, and the live join above it does.
+#[kio::test]
+async fn lite07_a_cached_verdict_is_cut_where_the_max_age_asked_changes() {
+	let secs = Duration::from_secs;
+	let mut track = track::Producer::new(
+		Arc::new(broadcast::Info::default()),
+		"test",
+		crate::track::Info::default()
+			.with_timescale(crate::Timescale::MILLI)
+			.with_max_age(Duration::ZERO),
+	);
+	track.received();
+	track.give_up(0..4000, Hole::stale(secs(1)));
+	write_group(&mut track, 4000, 4000);
+	let history = lite::Range {
+		end: Some(lite::Anchor::Absolute(track::Position::group(1000))),
+		..from_group(0, 0, Order::Descending)
+	};
+	assert_eq!(
+		told(&track, &[joined_at_zero(Some(secs(3))), history]).await,
+		[(0..1000, None), (1000..4000, Some(secs(3)))]
+	);
+}
+
+/// A cached verdict below the publisher's max age proves nothing to a wider reader, who is told
+/// nothing and asks upstream.
+#[kio::test]
+async fn lite07_a_cached_verdict_within_the_max_age_leaves_a_wider_reader_asking() {
+	let secs = Duration::from_secs;
+	let track = given_up_for_another(secs(5), secs(1));
+	let requests = track.requests();
+	let (mut run, mut writer, _, log) = placed_run(&track, &[joined_at_zero(Some(secs(3)))]);
+	let waiter = kio::Waiter::noop();
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(
+		holes(&mut writer, &log)
+			.await
+			.iter()
+			.filter(|(kind, _)| *kind != "skip")
+			.count(),
+		0
+	);
+	let mut asked = Vec::new();
+	while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) {
+		asked.push(fill.start().group..fill.end());
+	}
+	for key in [0, 2000] {
+		assert!(asked.iter().any(|run| run.contains(&key)), "group {key}: {asked:?}");
+	}
+}
+
+/// A front names a verdict it queued before its reader widened by what the reader asks now.
+#[kio::test]
+async fn a_front_names_a_queued_verdict_by_the_widened_max_age() {
+	let secs = Duration::from_secs;
+	let info = crate::track::Info::timed().with_max_age(Duration::ZERO);
+	let mut routed = track::Routed::new("test", info);
+	routed.copy.received();
+	let join = |max| {
+		track::Subscription::default().with_ranges([track::Range {
+			start: track::Start::live(Some(max)),
+			..track::Range::ALL
+		}])
+	};
+	let mut reader = (routed.logical.consume().subscribe(join(secs(1))).now_or_never())
+		.expect("an accepted logical track answers at once")
+		.unwrap();
+	for key in [0, 2000] {
+		routed.copy.give_up(key..key + 1, Hole::stale(secs(1)));
+	}
+	write_group(&mut routed.copy, 4000, 4000);
+	let waiter = kio::Waiter::noop();
+	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((0..1, Hole::stale(secs(1)))));
+	reader.update(join(secs(3))).unwrap();
+	assert_eq!(
+		reader.poll_drop(&waiter),
+		Poll::Ready((2000..2001, Hole::stale(secs(3))))
+	);
+}
+
 /// A bounded placed join over history the publisher skipped starts where it was placed, though
 /// delivery starts past its end at another range, so the skip is named and the one-shot
 /// SUBSCRIBE closes at once rather than wait for the track to end.

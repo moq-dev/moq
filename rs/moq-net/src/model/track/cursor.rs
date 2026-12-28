@@ -1016,14 +1016,19 @@ impl DropScan {
 			let Some(clipped) = clipped else {
 				continue;
 			};
+			// Named only now, so what is pending still matches the track's own run.
+			let (clipped, hole) = match pending.hole.stale_budget() {
+				Some(_) => state.named_settled(&window.budget(), clipped, &pending.hole),
+				None => (clipped, pending.hole.clone()),
+			};
 			if clipped.end < range.end {
 				record.pending.insert(clipped.end..range.end, pending.clone());
 			}
-			if let Some(gap) = record.report(clipped, &pending.hole, withdrawable) {
+			if let Some(gap) = record.report(clipped, &hole, withdrawable) {
 				if gap.end < range.end {
 					record.pending.insert(gap.end..range.end, pending.clone());
 				}
-				return Some((gap, pending.hole));
+				return Some((gap, hole));
 			}
 		}
 		None

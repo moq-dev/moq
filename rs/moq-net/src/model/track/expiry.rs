@@ -68,6 +68,35 @@ pub(super) fn settled(
 		.collect()
 }
 
+/// The first part of `run`, which `hole` settles for a reader asking `asked`, that goes by one
+/// name, with that name. A stale verdict past the track's max age `bound` settles a reader wider
+/// than the budget it was judged under, perhaps another reader's, so it is named by what this one
+/// asked, up to the local cache `ceiling` when that is the bound: see [`Drift::named_for`] and
+/// [`TrackState::stale_name`], which name one judged here. Any other keeps its name, since nothing
+/// proves the group gone for a wider reader.
+pub(in super::super) fn named_settled(
+	asked: &Budget,
+	bound: Option<Duration>,
+	ceiling: Option<Duration>,
+	run: ops::Range<u64>,
+	hole: &Hole,
+) -> (ops::Range<u64>, Hole) {
+	let Some(judged) = (hole.stale_budget()).filter(|judged| bound.is_some_and(|bound| *judged >= bound)) else {
+		return (run, hole.clone());
+	};
+	let name = |budget| judged.max(clamp_max_delay(budget, ceiling));
+	let (budget, mut cut) = asked.stretch(run.start);
+	let named = name(budget);
+	while let Some(at) = cut.filter(|at| *at < run.end) {
+		let (budget, next) = asked.stretch(at);
+		if name(budget) != named {
+			return (run.start..at, hole.clone().named(named));
+		}
+		cut = next;
+	}
+	(run, hole.clone().named(named))
+}
+
 impl Drift {
 	/// The runs of `keys` below the cache's floor for this reader, lowest first: past judging
 	/// across the gap a resumed feed left, whatever the cache holds there. Key by key, since a
