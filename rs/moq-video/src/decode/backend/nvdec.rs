@@ -17,8 +17,10 @@
 //! each access unit went in with, even across reordering.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
+use cudarc::driver::CudaContext;
 use kodecs_nvenc::decode;
 use moq_net::Timestamp;
 
@@ -39,6 +41,52 @@ fn decode_err(error: decode::Error) -> Error {
 	}
 }
 
+/// How to decode `stream`, or `None` when this backend does not take its codec.
+fn options(stream: &Stream, config: &super::Config) -> Option<decode::Config> {
+	let mut options = decode::Config::new(match stream.codec {
+		Codec::H264 => decode::Codec::H264,
+		Codec::H265 => decode::Codec::H265,
+		Codec::Av1 => decode::Codec::Av1,
+		_ => return None,
+	});
+	let size = |size: crate::Size| kodecs_nvenc::cuda::Size::new(size.width, size.height);
+	options.size = stream.size.map(size);
+	options.scale = config.scale_hint.map(size);
+	options.deinterlace = match config.deinterlace.for_stream(stream.interlaced) {
+		Deinterlace::Auto => decode::Deinterlace::Auto,
+		Deinterlace::Off => decode::Deinterlace::Off,
+		Deinterlace::Always => decode::Deinterlace::Always,
+	};
+	options.pool = config.pool.as_ref().map(|pool| pool.nvdec().clone());
+	Some(options)
+}
+
+/// The primary context of the device `config` names, the same one the NVENC backend uses,
+/// so frames pass between them without a copy.
+fn context(config: &super::Config) -> Result<Arc<CudaContext>, Error> {
+	let ordinal = cuda::ordinal(&config.device)?.unwrap_or(0);
+	kodecs_nvenc::cuda::open(ordinal)
+		.map_err(|e| Error::codec(anyhow::anyhow!("NVDEC unavailable: CUDA device {ordinal}: {e}")))
+}
+
+/// Create an idle decoder in `pool` for a stream of `codec` opened with `config`. Does nothing
+/// when no such stream would take one here: the codec does not pool, the device is not
+/// NVIDIA's, or this host has no NVIDIA driver.
+pub(crate) fn prewarm(pool: &decode::Pool, codec: Codec, config: &super::Config) -> Result<(), Error> {
+	let Some(options) = options(&codec.into(), config) else {
+		return Ok(());
+	};
+	// As backend selection does, which passes over NVDEC for a device of another kind.
+	if !config.device.takes(crate::device::Drives::Nvidia)? {
+		return Ok(());
+	}
+	if !cuda::driver_present() || kodecs_nvenc::cuvid::Api::get().is_err() {
+		return Ok(());
+	}
+	pool.prewarm(&context(config)?, &options).map_err(decode_err)?;
+	Ok(())
+}
+
 pub(crate) struct Nvdec {
 	decoder: decode::Decoder,
 	frames: cuda::Frames,
@@ -54,31 +102,13 @@ pub(crate) struct Nvdec {
 impl Nvdec {
 	pub(crate) fn open(stream: &Stream, config: &super::Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = stream.codec;
-		let mut options = decode::Config::new(match codec {
-			Codec::H264 => decode::Codec::H264,
-			Codec::H265 => decode::Codec::H265,
-			Codec::Av1 => decode::Codec::Av1,
-			other => {
-				return Err(Error::codec(anyhow::anyhow!(
-					"NVDEC {} decode is not wired",
-					other.label()
-				)));
-			}
-		});
-		let size = |size: crate::Size| kodecs_nvenc::cuda::Size::new(size.width, size.height);
-		options.size = stream.size.map(size);
-		options.scale = config.scale_hint.map(size);
-		options.deinterlace = match config.deinterlace.for_stream(stream.interlaced) {
-			Deinterlace::Auto => decode::Deinterlace::Auto,
-			Deinterlace::Off => decode::Deinterlace::Off,
-			Deinterlace::Always => decode::Deinterlace::Always,
+		let Some(options) = options(stream, config) else {
+			return Err(Error::codec(anyhow::anyhow!(
+				"NVDEC {} decode is not wired",
+				codec.label()
+			)));
 		};
-
-		// The device's primary context, the same one the NVENC backend uses, so
-		// frames pass between them without a copy.
-		let ordinal = cuda::ordinal(&config.device)?.unwrap_or(0);
-		let ctx = kodecs_nvenc::cuda::open(ordinal)
-			.map_err(|e| Error::codec(anyhow::anyhow!("NVDEC unavailable: CUDA device {ordinal}: {e}")))?;
+		let ctx = context(config)?;
 		let gpu = gpu::Context::open(gpu::Identity::Uuid(cuda::uuid(ctx.cu_device())?));
 		let decoder = decode::Decoder::open(&ctx, &options).map_err(decode_err)?;
 		tracing::info!(decoder = NAME, codec = ?codec, resize = ?config.scale_hint, "opened video decoder");

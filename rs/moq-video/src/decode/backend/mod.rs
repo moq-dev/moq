@@ -53,7 +53,7 @@ mod mediacodec;
 mod submitted;
 
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
-mod nvdec;
+pub(crate) mod nvdec;
 
 // Crate-visible so `decode::Consumer`'s end-of-track test can name the one
 // backend that holds pictures back; nothing outside the tests reaches for it.

@@ -401,7 +401,7 @@ fn dimensions(config: &VideoConfig) -> Option<(u64, u64)> {
 }
 
 /// The decoder a rendition needs, if `moq-video` has one for its codec at all.
-fn codec(config: &VideoConfig) -> Option<Codec> {
+pub(crate) fn codec(config: &VideoConfig) -> Option<Codec> {
 	match &config.codec {
 		VideoCodec::H264(_) => Some(Codec::H264),
 		VideoCodec::H265(_) => Some(Codec::H265),
@@ -600,7 +600,10 @@ pub(crate) async fn rung_entry(
 	let config = transcode.encoder(rung);
 
 	// The probe opens a session like any rung encoder, on the one the budget keeps for probes.
-	let session = transcode.sessions.probe().await;
+	let session = match transcode.lifecycle.sessions() {
+		Some(sessions) => Some(sessions.probe().await),
+		None => None,
+	};
 	let (entry, _session) = crate::config::opening(session, async move { config.probe().await }).await;
 	let mut entry = entry?;
 	entry.framerate = rung.framerate.map(moq_video::FrameRate::as_f64);

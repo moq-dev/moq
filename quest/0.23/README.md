@@ -40,7 +40,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
   `media-capture-symmetry`, `empty-media-default-features`,
   `video-remove-openh264-decode`, `wgpu-31`,
-  `capture-list`, `transcode-warm-pool`,
+  `capture-list`,
   `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
   `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
   `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,

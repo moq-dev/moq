@@ -255,7 +255,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	config.deinterlace = args.deinterlace.0;
 	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
-		config.sessions = moq_transcode::Sessions::new(serving);
+		config.lifecycle = moq_transcode::Lifecycle::Limited(moq_transcode::Sessions::new(serving));
 	}
 	config.decoder.device = crate::device(&args.vaapi_device, &args.v4l2_decoder);
 	config.encoder.device = crate::device(&args.vaapi_device, &args.v4l2_encoder);

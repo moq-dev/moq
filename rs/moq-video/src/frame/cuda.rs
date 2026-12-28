@@ -109,11 +109,16 @@ fn kernels(ctx: &Arc<CudaContext>) -> Result<Arc<Kernels>, String> {
 	Ok(kernels)
 }
 
+/// Whether this host has the CUDA driver.
+pub(crate) fn driver_present() -> bool {
+	// SAFETY: this only loads the CUDA driver, whose initializers are safe to run.
+	unsafe { cudarc::driver::sys::is_culib_present() }
+}
+
 /// The CUDA devices this process sees, or an error without the driver, where
 /// `CudaContext::device_count` panics.
 pub(crate) fn device_count() -> Result<i32, Error> {
-	// SAFETY: this only loads the CUDA driver, whose initializers are safe to run.
-	if !unsafe { cudarc::driver::sys::is_culib_present() } {
+	if !driver_present() {
 		return Err(Error::codec(anyhow::anyhow!("CUDA driver library not found (libcuda)")));
 	}
 	CudaContext::device_count().map_err(|e| Error::codec(anyhow::anyhow!("CUDA enumerate: {e:?}")))

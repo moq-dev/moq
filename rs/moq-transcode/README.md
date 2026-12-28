@@ -11,9 +11,9 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 
 - **Subscribe** through the live edge to start live encoding. Before a rung
   sees its first source group, use a live join or an open-ended range.
-  Active rungs share one source subscription and decoder. Set `Config::linger`
-  to keep encoding across brief gaps in live demand. A session budget disables
-  linger. Track-info queries, specific group fetches and past-only subscriptions
+  Active rungs share one source subscription and decoder. A linger in
+  `Config::lifecycle` keeps encoding across brief gaps in live demand.
+  Track-info queries, specific group fetches and past-only subscriptions
   never extend it. After linger, the rung finishes its open group unless it goes
   eight seconds without a decoded frame. Then it aborts the unwatched group
   and releases the session.
@@ -75,6 +75,25 @@ scaling. Other decoders that return fields use a CPU filter that keeps the top
 field and interpolates missing rows before sharing the frame. OpenH264 and VA-API cannot
 open sources advertised as interlaced. Use `always` for combed video marked
 progressive or `off` to leave the decoded rows untouched.
+
+An idle rung holds no codec by default. A GPU driver opens NVDEC decoders and NVENC
+encoders one at a time across every process, so rungs gaining demand together wait for
+each other's. `Config::lifecycle` is one policy for the encoders:
+
+- `Lifecycle::OnDemand { linger }`, the default with no linger, opens one per rung with demand.
+- `Lifecycle::Limited(sessions)` does too, within a budget shared between transcoders.
+- `Lifecycle::Warm { linger }` keeps one open per published video rung, trading GPU memory
+  and idle sessions for the wait.
+
+`Config::decoder.pool` is the same trade for decoders, whatever the policy: it reuses NVDEC
+decoders between the transcoders sharing the pool.
+
+```rust
+config.lifecycle = moq_transcode::Lifecycle::Warm { linger: std::time::Duration::from_secs(5) };
+let idle = std::num::NonZeroUsize::new(4).unwrap();
+let pool = moq_video::decode::Pool::new(moq_video::decode::PoolConfig::new(idle));
+config.decoder.pool = Some(pool);
+```
 
 `Config::ladder` is a `Ladder`, built from rungs in any order:
 

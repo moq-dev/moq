@@ -72,6 +72,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 		media: Video {
 			rendition: active.rendition(&info),
 			anchor: Default::default(),
+			warm: None,
 			info,
 			config,
 			transcode: software(&[]),
@@ -382,7 +383,8 @@ async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_l
 async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (mut rung, source, _retire) = idle_rung();
-	rung.media.transcode.sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
+	let sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
+	rung.media.transcode.lifecycle = crate::Lifecycle::Limited(sessions.clone());
 	let mut activity = rung.media.active.consume();
 	let video = source_track(&source);
 	let mut group = media_group(&video, Open::Append, frames(0, 1));
@@ -393,7 +395,7 @@ async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 	let (mut serving, reader) = open_fetch(&rung, &track, &fills, &limit).await;
 	assert!(activity.try_next().unwrap().encoding);
 	assert_eq!(limit.available_permits(), 0);
-	assert_eq!(rung.media.transcode.sessions.available(), 0);
+	assert_eq!(sessions.available(), 0);
 	drop(reader);
 	assert!(futures_util::poll!(&mut serving).is_pending());
 	clock.advance(GROUP_STALL * 2).unwrap();
@@ -959,8 +961,9 @@ async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
 		let (mut rung, source, _retire) = idle_rung();
 		let (catalog, ending) = Retire::channel();
 		rung.ending = ending;
-		rung.media.transcode.sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
-		let held = rung.media.transcode.sessions.serve().await;
+		let sessions = crate::Sessions::new(std::num::NonZeroUsize::MIN);
+		rung.media.transcode.lifecycle = crate::Lifecycle::Limited(sessions.clone());
+		let held = sessions.serve().await;
 		let video = source.create_track("video", None).unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
@@ -980,7 +983,7 @@ async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
 			.expect("an ending rung does not serve");
 		assert!(matches!(ended, Ok(Ended::Unfinished)));
 		assert!(!video.demand().wanted(), "no feed subscribed to the source");
-		assert_eq!(rung.media.transcode.sessions.available(), 1);
+		assert_eq!(sessions.available(), 1);
 	}
 }
 
