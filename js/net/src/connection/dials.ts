@@ -42,7 +42,8 @@ export class Dial {
 
 	/**
 	 * Present `tokens` only on this dial's session. The first is the connection credential
-	 * and the rest ride AUTH. If the URL supplies `?jwt=`, all tokens ride AUTH.
+	 * and the rest ride AUTH. A caller-configured URL carrying `?jwt=` is rejected alongside
+	 * configured tokens. A peer-supplied GOAWAY redirect may carry `?jwt=` for that dial.
 	 * Only the first answer counts.
 	 */
 	present(tokens: readonly string[]): void {

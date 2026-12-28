@@ -48,6 +48,10 @@ while using the [origin](/lib/rs/#quick-start) across reconnects. Use `monitor.f
 to inspect the last failed attempt. Close each connection before closing the client
 so queued data can drain.
 
+A caller-configured URL carrying `?jwt=` cannot be combined with non-empty credentials or
+per-dial signers, including an empty `?jwt=`. A `GOAWAY` redirect supplied by the peer may
+carry `?jwt=` alongside the configured credentials.
+
 ## Accept sessions
 
 Given a configured `Server` and an origin containing only public broadcasts, serve

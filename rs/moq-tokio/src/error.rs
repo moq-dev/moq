@@ -67,6 +67,10 @@ pub(crate) fn status_retryable(status: u16) -> bool {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
+
 	/// A peer redirected a connection whose addresses were fixed by the caller.
 	#[error("peer redirect refused for a connection with fixed addresses")]
 	PinnedRedirect,
@@ -426,6 +430,7 @@ impl Error {
 			return Retry::Never;
 		}
 		match self {
+			Self::UrlJwtWithTokens => Retry::Never,
 			// One transport failing says nothing about the other, so the race asks again
 			// unless both halves never work.
 			Self::TransportRace { quic, websocket } => match (quic.retry(), websocket.retry()) {
@@ -472,6 +477,7 @@ impl From<moq_net::reconnect::Failure> for Error {
 	fn from(failure: moq_net::reconnect::Failure) -> Self {
 		use moq_net::reconnect::Failure;
 		match failure {
+			Failure::UrlJwtWithTokens => Self::UrlJwtWithTokens,
 			Failure::Timeout(timeout) => Self::ConnectTimeout(timeout),
 			Failure::Refused(reason) => Self::RefusedRedirect(reason.to_string()),
 			Failure::Fixed => Self::PinnedRedirect,
@@ -563,6 +569,7 @@ mod tests {
 			websocket: Arc::new(websocket),
 		};
 		let cases = [
+			(Error::UrlJwtWithTokens, Retry::Never),
 			(Error::ConnectFailed, Retry::Same),
 			(Error::ConnectTimeout(std::time::Duration::from_secs(1)), Retry::Same),
 			(

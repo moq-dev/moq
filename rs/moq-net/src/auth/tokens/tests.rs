@@ -586,6 +586,18 @@ fn a_configured_credential_replaces_a_lone_empty_jwt() {
 	assert_eq!(path.as_deref(), Some("/room?x=1&jwt=a"));
 }
 
+#[test]
+fn has_jwt_includes_empty_and_unix_request_queries() {
+	for url in [
+		"https://relay.example.com/room?jwt=",
+		"https://relay.example.com/room?j%77t=caller",
+		"unix:///tmp/moq.sock?path=%2Froom%3Fjwt%3Dcaller",
+	] {
+		assert!(has_jwt(&url.parse().unwrap()), "{url}");
+	}
+	assert!(!has_jwt(&"unix:///tmp/moq.sock?path=%2Froom%3Fx%3D1".parse().unwrap()));
+}
+
 /// A URL credential stays the connection credential, so every token rides AUTH, except
 /// one equal to it, which would be granted twice.
 #[test]

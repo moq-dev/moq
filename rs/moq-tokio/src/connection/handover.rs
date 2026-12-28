@@ -253,19 +253,18 @@ async fn the_send_estimate_follows_the_serving_session() {
 	assert_eq!(connection.live().unwrap().transport, crate::Transport::WebSocket);
 }
 
-/// New addresses reach the loop at any point: before its first dial, while a session serves, and
-/// during a dial, which gives way to them. A session whose address stays listed is left alone.
-#[tokio::test(start_paused = true)]
-async fn set_addrs_moves_the_loop() {
-	const WAIT: Duration = Duration::from_secs(120);
-	let url = |name: &str| -> url::Url { format!("https://{name}.test/").parse().unwrap() };
+/// What each dial of [`dialable`] reached: its URL, and the server's session unless it hangs.
+type Dialed = tokio::sync::mpsc::UnboundedReceiver<(url::Url, Option<moq_net::Session>)>;
+
+/// A client whose every dial connects in memory, except that `hangs.test` never answers.
+fn dialable() -> (Client, Dialed) {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let config = crate::connect::Config {
 		version: vec![version],
 		..Default::default()
 	};
 	let mut client = config.init(Default::default()).unwrap();
-	let (dialed, mut dials) = tokio::sync::mpsc::unbounded_channel();
+	let (dialed, dials) = tokio::sync::mpsc::unbounded_channel();
 	client.dialer = Some(Arc::new(move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
 		let dialed = dialed.clone();
 		Box::pin(async move {
@@ -295,24 +294,36 @@ async fn set_addrs_moves_the_loop() {
 			Ok(crate::client::Dialed::new(session, crate::Transport::Quic, None))
 		})
 	}));
+	(client, dials)
+}
+
+/// New addresses reach the loop at any point: before its first dial, while a session serves, and
+/// during a dial, which gives way to them. A session whose address stays listed is left alone.
+#[tokio::test(start_paused = true)]
+async fn set_addrs_moves_the_loop() {
+	const WAIT: Duration = Duration::from_secs(120);
+	let url = |name: &str| -> url::Url { format!("https://{name}.test/").parse().unwrap() };
+	let (client, mut dials) = dialable();
 
 	let connecting = client.connect(url("replaced"));
-	connecting.set_addrs(url("first"));
+	connecting.set_addrs(url("first")).unwrap();
 	let connection = kio::clock::timeout(WAIT, connecting).await.unwrap().unwrap();
 	let (first, _first) = dials.recv().await.unwrap();
 	assert_eq!(first, url("first"));
 
-	connection.set_addrs(Addrs::new(url("first")).or(url("fallback")));
+	connection
+		.set_addrs(Addrs::new(url("first")).or(url("fallback")))
+		.unwrap();
 	kio::clock::sleep(Duration::from_secs(5)).await;
 	assert!(dials.try_recv().is_err(), "left an address still listed");
 
-	connection.set_addrs(url("hangs"));
+	connection.set_addrs(url("hangs")).unwrap();
 	let (hangs, _) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
 	assert_eq!(hangs, url("hangs"));
 	assert_eq!(connection.connects(), 1);
 	assert!(connection.live().is_some(), "stopped serving before a replacement did");
 
-	connection.set_addrs(url("second"));
+	connection.set_addrs(url("second")).unwrap();
 	let (second, _second) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
 	assert_eq!(second, url("second"));
 	kio::clock::timeout(WAIT, async {
@@ -938,4 +949,43 @@ async fn retirement_keeps_a_new_fallback() {
 		seen = watch.changed().await.unwrap();
 	}
 	assert!(crate::websocket::won(&url));
+}
+
+/// Tokens set before the loop applies an accepted address update refuse it there: the session and
+/// its addresses stay, a redial queued with it still happens, and setting it again is refused.
+#[tokio::test(start_paused = true)]
+async fn an_update_refused_by_later_tokens_keeps_the_session() {
+	const WAIT: Duration = Duration::from_secs(120);
+	let first: url::Url = "https://first.test/".parse().unwrap();
+	let jwt: url::Url = "https://second.test/?jwt=caller".parse().unwrap();
+	let (client, mut dials) = dialable();
+	let connection = kio::clock::timeout(WAIT, client.connect(first.clone()))
+		.await
+		.unwrap()
+		.unwrap();
+	let (dialed, _first) = dials.recv().await.unwrap();
+	assert_eq!(dialed, first);
+
+	// Nothing awaits between these, so the loop sees them together.
+	connection.set_addrs(jwt.clone()).unwrap();
+	connection.tokens().set(vec!["configured".parse().unwrap()]);
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert!(connection.live().is_some(), "the refused update ended the session");
+	assert!(dials.try_recv().is_err(), "the refused update moved the session");
+	assert!(matches!(
+		connection.set_addrs(jwt.clone()),
+		Err(Error::UrlJwtWithTokens)
+	));
+
+	connection.tokens().set(Vec::new());
+	connection.set_addrs(jwt.clone()).unwrap();
+	connection.tokens().set(vec!["configured".parse().unwrap()]);
+	connection.redial();
+	let (dialed, _again) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
+	assert_eq!(dialed, first, "the redial kept the applied address");
+
+	connection.tokens().set(Vec::new());
+	connection.set_addrs(jwt.clone()).unwrap();
+	let (dialed, _second) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
+	assert_eq!(dialed, jwt);
 }

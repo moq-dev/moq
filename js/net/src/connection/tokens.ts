@@ -28,8 +28,9 @@ export interface Carrier {
 /**
  * Decide what one dial presents.
  *
- * A URL that already carries a `jwt` keeps it (a per-peer credential), so every token rides
- * AUTH. Otherwise the first token is the connection credential: it rides the URL's `auth`
+ * A peer-supplied GOAWAY URL that carries a `jwt` keeps it (a per-peer credential), so every
+ * token rides AUTH. A caller-configured URL carrying `jwt` is rejected alongside tokens.
+ * Otherwise the first token is the connection credential: it rides the URL's `auth`
  * parameter alone when the carrier asks, else SETUP, and the URL's `jwt` too when no `setupToken`
  * is carried, since the URL is fixed before the version is negotiated.
  *

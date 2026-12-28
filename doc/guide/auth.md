@@ -49,7 +49,7 @@ export async function mintRoomToken(roomId: string, userId: string): Promise<str
 }
 ```
 
-Pass the token to clients via `tokens: [token]`, or `?jwt=<token>` on the relay URL. `tokens` rides `SETUP`, but clients also copy the first one into `?jwt=` while they offer versions older than `moq-lite-07`. To keep tokens out of URL logs entirely, offer only `versions: ["moq-lite-07"]` (`--connect-version moq-lite-07` on the CLI), which older relays refuse.
+Pass the token to clients via `tokens: [token]`, or `?jwt=<token>` on the relay URL, but do not configure both together. A caller-configured URL carrying even an empty `?jwt=` is rejected alongside non-empty `tokens`. The token configuration rides `SETUP`, and older protocol versions may add the first token to the dial URL internally. To keep tokens out of URL logs entirely, offer only `versions: ["moq-lite-07"]` (`--connect-version moq-lite-07` on the CLI), which older relays refuse. Peer-supplied GOAWAY redirects may carry their own `?jwt=` alongside configured tokens.
 
 ## Pattern 2: Custom `--auth-url` webhook
 

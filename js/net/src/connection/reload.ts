@@ -12,7 +12,17 @@ import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
 import { Budget } from "./budget.ts";
-import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
+import {
+	CALLER_JWT_TOKENS_ERROR,
+	type ConnectProps,
+	callerJwtConflicts,
+	establish,
+	normalizeVersions,
+	Reached,
+	reachable,
+	refusedCredential,
+	rejectCallerJwtTokens,
+} from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
@@ -471,6 +481,11 @@ export class Reload {
 		const tokens = props?.tokens ?? [];
 		this.#dials = tokens instanceof Dials ? tokens : undefined;
 		this.tokens = Signal.from(tokens instanceof Dials ? [] : tokens);
+		if (props?.url instanceof URL) {
+			const hasTokens =
+				tokens instanceof Dials || (tokens instanceof Signal ? tokens.peek().length > 0 : tokens.length > 0);
+			rejectCallerJwtTokens(props.url, props.websocket, hasTokens);
+		}
 		this.#verdict = new Verdict(this.#dials ? undefined : this.tokens, this.auth);
 		this.redirect = this.#redirect;
 		// Resolved and validated once here rather than by every attempt.
@@ -722,17 +737,24 @@ export class Reload {
 		});
 
 		effect.spawn(async () => {
+			let reached: Reached | undefined;
 			// Whether the last failure was a dial to a GOAWAY redirect's target.
 			let redirectFailed = false;
 
 			try {
 				// The WebTransport session a probe opened, which the next dial finishes its MoQ
 				// handshake over instead of racing.
-				let reached: Reached | undefined;
 				// Loops only to migrate: a GOAWAY off a healthy session dials its replacement
 				// straight away, with no backoff.
 				for (;;) {
 					const dialing = this.#redirect.peek() ?? url;
+					if (this.#redirect.peek() === undefined) {
+						rejectCallerJwtTokens(
+							url,
+							this.#dial.websocket,
+							this.#dials !== undefined || this.tokens.peek().length > 0,
+						);
+					}
 					// The retry window counts from the first dial of a run, so a dial that hangs
 					// spends it too.
 					this.#deadline ??= this.#window(now());
@@ -979,6 +1001,11 @@ export class Reload {
 				}
 			} catch (err) {
 				if (signal.aborted) return;
+				if (err instanceof TypeError && err.message === CALLER_JWT_TOKENS_ERROR) {
+					reached?.transport.close();
+					this.#giveUp(err, "never");
+					return;
+				}
 
 				// An ended auth handle refuses every later session, so no retry can recover.
 				const closed = ended(this.auth);
@@ -1046,6 +1073,16 @@ export class Reload {
 				await sleep(delay.mul(0.5 + Math.random() / 2), { signal });
 				// Leaving this session would cut short one still draining, so it finishes first.
 				while (this.#draining) await untilAborted(this.#retired.changed(), signal);
+				// Tokens set since this session was dialed can't join its caller URL's `jwt` on a new
+				// dial. It serves on without the probe, which resumes once they are cleared.
+				const hasTokens = this.#dials !== undefined || this.tokens.peek().length > 0;
+				if (
+					this.#redirect.peek() === undefined &&
+					callerJwtConflicts(dialing, this.#dial.websocket, hasTokens)
+				) {
+					console.warn("skipping a probe:", CALLER_JWT_TOKENS_ERROR);
+					continue;
+				}
 				let signed: Signed;
 				try {
 					// The serving session is fine, so the probe reports no failure.

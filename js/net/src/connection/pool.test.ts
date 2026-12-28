@@ -64,6 +64,12 @@ function stubTransports(): { count: () => number } {
 	return { count: () => count };
 }
 
+test("a reconnecting connection rejects caller URL jwt with tokens or dials", () => {
+	const target = new URL("https://example.com/pool?jwt=");
+	expect(() => new Connection({ url: target, tokens: ["configured"] })).toThrow(TypeError);
+	expect(() => new Connection({ url: target, tokens: new Connection.Dials() })).toThrow(TypeError);
+});
+
 test("two handles on one URL share a connection and an origin", async () => {
 	const dials = stubTransports();
 

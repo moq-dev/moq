@@ -11,10 +11,11 @@ public final class Client: Sendable {
     ///   - bind: The local UDP address to bind; `nil` binds an ephemeral dual-stack port.
     ///   - versions: Protocol versions to offer, most preferred first (`"moq-lite-03"`);
     ///     empty offers every supported version, which `versions()` lists.
-    ///   - tokens: Credentials every dial presents. The first is the connection credential,
-    ///     sent in SETUP and, while an offered version can't carry it there, the URL's `?jwt=`;
-    ///     each other one widens the session's grant over in-band AUTH. A URL that already
-    ///     carries `?jwt=` keeps it, and then every token rides AUTH. Replace a session's
+    ///   - tokens: Credentials every dial presents. A caller-configured URL carrying `?jwt=`
+    ///     cannot be combined with a non-empty list. The first token is the connection credential,
+    ///     and each other one widens the session's grant over in-band AUTH. A peer-supplied GOAWAY
+    ///     redirect's own non-empty `?jwt=` is the connection credential instead, and then every
+    ///     token rides AUTH. Replace a session's
     ///     through `Session.tokens()`.
     ///   - timeout: How long one connect may take, dial and handshake together; 0 is refused.
     ///   - timeoutUnlimited: Wait forever for a connect instead. Refused with `timeout` set.

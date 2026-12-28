@@ -27,9 +27,10 @@ pub struct MoqClientConfig {
 	/// Empty offers every supported version; [`moq_versions`] lists them.
 	#[uniffi(default = [])]
 	pub versions: Vec<String>,
-	/// Credentials each session's dials present. The first is the connection credential, unless
-	/// the URL carries its own `?jwt=`; each other one widens the session's grant. Replace a
-	/// session's through [`MoqSession::tokens`].
+	/// Credentials each session's dials present. A caller-configured URL carrying `?jwt=` cannot
+	/// be combined with a non-empty list. Peer-supplied GOAWAY redirects may carry their own
+	/// `?jwt=` alongside these credentials. Each token after the first widens the session's grant.
+	/// Replace a session's tokens through [`MoqSession::tokens`].
 	#[uniffi(default = [])]
 	pub tokens: Vec<String>,
 	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
@@ -497,6 +498,9 @@ struct Dialing {
 /// broken connection.
 pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 	match err {
+		moq_tokio::Error::UrlJwtWithTokens => MoqError::Config {
+			reason: "a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials".into(),
+		},
 		moq_tokio::Error::Panic => MoqError::Task {
 			reason: "background task panicked".into(),
 		},
@@ -535,6 +539,14 @@ mod tests {
 		assert!(matches!(
 			map_closed_error(moq_tokio::ConnectError::Forbidden.into()),
 			MoqError::Forbidden
+		));
+	}
+
+	#[test]
+	fn maps_url_jwt_with_tokens_to_config() {
+		assert!(matches!(
+			map_closed_error(moq_tokio::Error::UrlJwtWithTokens),
+			MoqError::Config { .. }
 		));
 	}
 
@@ -720,6 +732,19 @@ mod tests {
 		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
 	}
 
+	#[tokio::test]
+	async fn connect_rejects_caller_url_jwt_with_tokens() {
+		let client = MoqClient::new(MoqClientConfig {
+			tokens: vec!["configured".into()],
+			..Default::default()
+		})
+		.unwrap();
+		for url in ["https://127.0.0.1:1/?jwt=", "https://127.0.0.1:1/?jwt=caller"] {
+			let err = client.connect(url.into()).await.err().expect("URL jwt must be refused");
+			assert!(matches!(err, MoqError::Config { .. }), "{err:?}");
+		}
+	}
+
 	/// A URL no transport dials fails for good, so a caller stops redialing it.
 	#[tokio::test]
 	async fn connect_refuses_a_url_no_transport_dials() {
@@ -826,10 +851,13 @@ pub struct MoqTokens {
 impl MoqTokens {
 	/// Replace the credentials every dial presents, such as before the current ones expire.
 	///
-	/// The first is the connection credential, unless the URL carries its own `?jwt=`; each
-	/// other one widens the grant over in-band AUTH. The next dial presents them, and a live
-	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
-	/// token once its replacements are answered, even when one is refused.
+	/// A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list.
+	/// This does not check that: the next dial of such a URL ends the session with `Config`. The
+	/// first token is the connection credential, and each other one widens the grant over in-band
+	/// AUTH. A peer-supplied GOAWAY redirect's own non-empty `?jwt=` is the connection credential
+	/// instead, and then every token rides AUTH. The next dial presents them, and a live session
+	/// that supports in-band AUTH presents them at once, withdrawing each replaced token once its
+	/// replacements are answered, even when one is refused.
 	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
 		self.inner.set(parse_tokens(tokens)?);
 		Ok(())

@@ -648,7 +648,8 @@ pub struct Target {
 	/// Supports WebTransport (`https`/`http`), WebSocket (`ws`/`wss`), raw QUIC
 	/// (`moqt`/`moql`), and QMux over `tcp`, `tls`, or `unix`. The URL path is the
 	/// request/auth path (e.g. `/anon` for a public relay) and `?jwt=` supplies a
-	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
+	/// token. A caller-configured `?jwt=` cannot be combined with non-empty `tokens`,
+	/// while a peer-supplied GOAWAY redirect may carry it. `http://` first fetches `/certificate.sha256` for the (insecure)
 	/// self-signed fingerprint; `https://` connects directly. With a client
 	/// certificate set, dialing `http`, `ws`, `tcp`, or `unix` fails: none can present it.
 	// `DisplayFromStr` keeps a malformed URL out of the config file's error, which url's
@@ -660,11 +661,11 @@ pub struct Target {
 
 	/// Credentials to present on every dial, kept apart from the URL.
 	///
-	/// The first is the connection credential: it rides SETUP, and the URL query too
-	/// while an offered version can't carry it in SETUP (lite before 07). Each other
-	/// token rides its own AUTH stream, widening the session's grant. A URL that
-	/// already has a `?jwt=` keeps it as the connection credential, and then every
-	/// token rides AUTH. Replace a connection's through `Connection::tokens`.
+	/// A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list.
+	/// The first token is the connection credential, and each other token rides its own AUTH
+	/// stream, widening the session's grant. A peer-supplied GOAWAY redirect's own non-empty
+	/// `?jwt=` is that session's connection credential instead, and then every token rides AUTH.
+	/// Replace a connection's tokens through `Connection::tokens`.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-token",

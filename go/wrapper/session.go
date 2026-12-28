@@ -269,9 +269,17 @@ type Tokens struct {
 }
 
 // Set replaces the credentials every dial presents, such as before the current
-// ones expire. The first is the connection credential, unless the URL carries
-// its own ?jwt=; each other one widens the grant over in-band AUTH. The next
-// dial presents them, and a live session with in-band AUTH presents them at
+// ones expire. The first is the connection credential, and each other one
+// widens the grant over in-band AUTH. A peer-supplied GOAWAY redirect's own
+// non-empty ?jwt= is the connection credential instead, and then every token
+// rides AUTH.
+//
+// A caller-configured URL carrying ?jwt= cannot be combined with a non-empty
+// list. Set does not check that: it returns nil and the live session serves on,
+// but the next dial of that URL ends the session with a config error. Remove
+// ?jwt= from the URL before relying on Set.
+//
+// The next dial presents them, and a live session with in-band AUTH presents them at
 // once, withdrawing each replaced token once its replacements are answered,
 // even when one is refused. An empty token is refused.
 func (t *Tokens) Set(tokens ...string) error {

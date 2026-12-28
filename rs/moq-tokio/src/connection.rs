@@ -1185,9 +1185,11 @@ impl Live {
 }
 
 /// Caller updates coalesce until the reconnect task takes them together.
-#[derive(Default)]
 struct Updates {
-	addrs: Option<Addrs>,
+	/// The caller's latest accepted addresses, which the task applies when `readdress` is set.
+	addrs: Addrs,
+	/// `addrs` changed since the task last took it.
+	readdress: bool,
 	redial: bool,
 }
 
@@ -1212,6 +1214,8 @@ pub struct Connection {
 	auth: moq_net::auth::Handle,
 	/// The tokens every dial of the loop presents.
 	tokens: moq_net::auth::Tokens,
+	/// Whether caller-provided target updates use per-dial signing.
+	has_dials: bool,
 	/// Persistent send-bitrate estimate, fed by the loop from each live session.
 	send_bandwidth: moq_net::bandwidth::Weak,
 	/// Divides `send_bandwidth`, and every session the loop dials probes for its reservations.
@@ -1341,8 +1345,8 @@ impl Connecting {
 	}
 
 	/// Replace the addresses being dialed; see [`Connection::set_addrs`].
-	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
-		self.connection.set_addrs(addrs);
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) -> crate::Result<()> {
+		self.connection.set_addrs(addrs)
 	}
 }
 
@@ -1454,7 +1458,11 @@ impl Connecting {
 
 impl Connection {
 	fn new(mut client: Client, addrs: Addrs) -> Self {
-		let updates = kio::Shared::default();
+		let updates = kio::Shared::new(Updates {
+			addrs: addrs.clone(),
+			readdress: false,
+			redial: false,
+		});
 		let pending = updates.clone();
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
@@ -1466,6 +1474,7 @@ impl Connection {
 			}
 			crate::client::Credentials::Dials(dials) => (Vec::new(), Some(dials.clone())),
 		};
+		let has_dials = dials.is_some();
 		let tokens = moq_net::auth::Tokens::new(fixed);
 		let auth = tokens.handle();
 		// Built before the task, so dials it takes close with it even if the task never runs.
@@ -1511,7 +1520,7 @@ impl Connection {
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
-			let res = crate::panic::isolate(Self::run(shared, client, policy, pending))
+			let res = crate::panic::isolate(Self::run(shared, client, policy, addrs, pending))
 				.await
 				.unwrap_or(Err(Error::Panic));
 			if let Err(err) = res {
@@ -1536,6 +1545,7 @@ impl Connection {
 			updates,
 			auth,
 			tokens,
+			has_dials,
 			send_bandwidth,
 			recv_bandwidth,
 			bandwidth,
@@ -1579,9 +1589,25 @@ impl Connection {
 	///
 	/// A [pinned](crate::connect::Addr::pinned) address is the same one only with the same socket
 	/// addresses in the same order, so sort those a resolver returns. Setting the current list
-	/// again does nothing.
-	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
-		self.updates.lock().addrs = Some(addrs.into());
+	/// again does nothing. A caller-configured URL carrying `?jwt=` is rejected when this
+	/// connection presents non-empty tokens or uses per-dial signing. The current addresses and
+	/// live session remain unchanged, and the error is [`Error::UrlJwtWithTokens`]. Tokens set
+	/// right after an accepted update can still refuse it before it applies, which logs a warning
+	/// and keeps the addresses in use.
+	pub fn set_addrs(&self, addrs: impl Into<Addrs>) -> crate::Result<()> {
+		let addrs = addrs.into();
+		let mut updates = self.updates.lock();
+		if updates.addrs == addrs {
+			return Ok(());
+		}
+		if (self.has_dials || !self.tokens.is_empty())
+			&& addrs.as_slice().iter().any(|addr| moq_net::auth::has_jwt(addr.url()))
+		{
+			return Err(Error::UrlJwtWithTokens);
+		}
+		updates.addrs = addrs;
+		updates.readdress = true;
+		Ok(())
 	}
 
 	/// Request a fresh dial for every clone, for example after a network or credential change.
@@ -1765,6 +1791,8 @@ impl Connection {
 		shared: &Shared,
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
+		// The addresses `policy` holds, which a refused update falls back to.
+		mut applied: Addrs,
 		updates: kio::Shared<Updates>,
 	) -> crate::Result<()> {
 		// What failed in the dial in flight, for the error if it runs out its deadline.
@@ -1797,20 +1825,31 @@ impl Connection {
 			let action = kio::wait(|waiter| {
 				loop {
 					if let Poll::Ready(mut pending) = updates.poll(waiter, |updates| {
-						if updates.addrs.is_some() || updates.redial {
+						if updates.readdress || updates.redial {
 							Poll::Ready(())
 						} else {
 							Poll::Pending
 						}
 					}) {
-						let updates = std::mem::take(&mut *pending);
+						let redial = std::mem::take(&mut pending.redial);
+						let addrs = std::mem::take(&mut pending.readdress).then(|| pending.addrs.clone());
 						drop(pending);
-						if let Some(addrs) = updates.addrs {
-							policy
-								.set_targets(addrs.as_slice().to_vec())
-								.expect("addresses are never empty");
+						if let Some(addrs) = addrs {
+							match policy.set_targets(addrs.as_slice().to_vec()) {
+								Ok(()) => applied = addrs,
+								// Tokens set since `set_addrs` accepted these. The policy changed nothing,
+								// so the session serves on.
+								Err(err) => {
+									tracing::warn!(%err, "refused an address update; keeping the current addresses");
+									let mut updates = updates.lock();
+									// A newer update stands on its own.
+									if !updates.readdress {
+										updates.addrs = applied.clone();
+									}
+								}
+							}
 						}
-						if updates.redial {
+						if redial {
 							policy.redial();
 						}
 						// Abandon a superseded attempt before polling its completion again.
@@ -2613,6 +2652,16 @@ mod tests {
 		let mut config = crate::connect::Config::default();
 		config.tls.insecure = Some(true);
 		config.init(Default::default()).expect("build client")
+	}
+
+	#[test]
+	fn set_addrs_rejects_url_jwt_without_closing_the_connection() {
+		let client = client().with_credentials(vec!["configured".parse().unwrap()]);
+		let connecting = client.connect(url("tcp://relay.example.com/room"));
+		let err = connecting
+			.set_addrs(url("tcp://relay.example.com/room?jwt=caller"))
+			.expect_err("URL jwt must be refused alongside configured tokens");
+		assert!(matches!(err, Error::UrlJwtWithTokens));
 	}
 
 	#[test]

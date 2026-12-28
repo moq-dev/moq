@@ -84,11 +84,11 @@ class Client:
     ``versions`` restricts the protocol versions offered, most preferred first, spelled
     like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
 
-    ``tokens`` are credentials every dial presents. The first is the connection credential,
-    sent in SETUP and, while an offered version can't carry it there, the URL's ``?jwt=``;
-    each other one widens the session's grant over in-band AUTH. A URL that already carries
-    ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
-    through :meth:`tokens`.
+    ``tokens`` are credentials every dial presents. A caller-configured URL carrying
+    ``?jwt=`` cannot be combined with a non-empty list. The first token is the connection
+    credential and each other one widens the session's grant over in-band AUTH. A peer-supplied
+    GOAWAY redirect's own non-empty ``?jwt=`` is the connection credential instead, and then
+    every token rides AUTH. Replace them before they expire through :meth:`tokens`.
 
     ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
     ``timeout_unlimited=True`` waits forever instead.

@@ -286,6 +286,9 @@ pub enum Verdict {
 #[non_exhaustive]
 #[cfg_attr(feature = "test-support", derive(Hash))]
 pub enum Failure {
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
 	/// An address with another to fall back on did not connect in time.
 	#[error("timed out connecting to {0}")]
 	Attempt(String),
@@ -327,6 +330,9 @@ pub enum ConfigError {
 	/// There is no address to dial.
 	#[error("no target to dial")]
 	Empty,
+	/// A caller-configured URL carries `?jwt=` beside configured tokens or a dial signer.
+	#[error("a caller-configured URL carrying ?jwt= cannot be combined with tokens or dials")]
+	UrlJwtWithTokens,
 	/// [`Backoff::healthy`] is zero, which would count every session as healthy and reset
 	/// the timeout forever under a peer that drops each one on sight.
 	#[error("the healthy threshold must be nonzero")]
@@ -707,6 +713,16 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		if self.core.io.urls.is_none() {
 			return self;
 		}
+		if !tokens.is_empty()
+			&& self
+				.core
+				.configured
+				.iter()
+				.any(|target| self.core.io.url(target).is_some_and(auth::has_jwt))
+		{
+			self.core.done(Err(Failure::UrlJwtWithTokens.into()));
+			return self;
+		}
 		if self.core.io.dials.is_some() {
 			tokens.drive();
 		}
@@ -735,6 +751,14 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			true => {
 				self.core.io.tokens.as_ref().expect("installed tokens").drive();
 				self.core.io.dials = Some(dials);
+				if self
+					.core
+					.configured
+					.iter()
+					.any(|target| self.core.io.url(target).is_some_and(auth::has_jwt))
+				{
+					self.core.done(Err(Failure::UrlJwtWithTokens.into()));
+				}
 			}
 			false => self.core.done(Err(Failure::Taken.into())),
 		}
@@ -1007,6 +1031,9 @@ where
 		}
 		if self.configured == targets {
 			return Ok(());
+		}
+		if targets.iter().any(|target| self.refuses(target)) {
+			return Err(ConfigError::UrlJwtWithTokens);
 		}
 		let old = std::mem::replace(&mut self.configured, targets);
 		self.targets.clone_from(&self.configured);
@@ -1474,10 +1501,19 @@ where
 		}
 	}
 
+	/// Whether `target`, one the caller configured, carries a `?jwt=` beside configured tokens
+	/// or a signer. A peer's redirect may, so never ask about one.
+	fn refuses(&self, target: &A) -> bool {
+		self.io.rejects_url_jwt() && self.io.url(target).is_some_and(auth::has_jwt)
+	}
+
 	/// Start a walk, unless the tokens ended. Only a retry's backoff checks the window, so
 	/// the first dial of a run, a healthy migration, and a restart's redial always happen,
 	/// even under a zero window.
 	fn start(&mut self) {
+		if self.redirect_origin.is_none() && self.configured.iter().any(|target| self.refuses(target)) {
+			return self.done(Err(Failure::UrlJwtWithTokens.into()));
+		}
 		// An ended auth handle refuses every later session, so no dial can recover. A fresh
 		// watch only reports an error once its handle has ended.
 		if let Some(err) = self.io.ended() {
@@ -1493,6 +1529,18 @@ where
 			unreachable!("only a live session probes");
 		};
 		let target = live.target.clone();
+		// Tokens set since the session was dialed can't join its caller URL's `?jwt=` on a new
+		// dial. The serving session does without the probe, which resumes once they are cleared.
+		let redirected = self.io.url(&live.origin) != self.io.url(&target);
+		if !redirected && self.refuses(&target) {
+			tracing::warn!("skipping a probe: {}", Failure::UrlJwtWithTokens);
+			if let Phase::Live(live) = &mut self.phase
+				&& let Some(probe) = live.probe.as_mut()
+			{
+				probe.failed(now, C::probe_jitter);
+			}
+			return None;
+		}
 		let deadline = self.config.timeout.map(|timeout| now.saturating_add(timeout));
 		// The serving session is fine, so the probe reports no failure.
 		if let Some(pending) = self.io.request(self.io.url(&target)?, None) {
@@ -1556,8 +1604,13 @@ where
 	}
 
 	/// Ask the caller to dial the target at `index`, or, with [`Dials`], to answer its dial
-	/// first, returning `None` while that is pending.
+	/// first, returning `None` while that is pending or once the target's credentials conflict.
 	fn dial(&mut self, now: Instant, index: usize) -> Option<Step<A, E, C::Handle>> {
+		// Tokens can be set while a walk is under way, after `start` checked its targets.
+		if self.redirect_origin.is_none() && self.refuses(&self.targets[index]) {
+			self.done(Err(Failure::UrlJwtWithTokens.into()));
+			return None;
+		}
 		// This dial takes the latest tokens, so it is the successor any earlier handover asked for.
 		self.requested = false;
 		let url = self.io.url(&self.targets[index]);
@@ -2026,6 +2079,9 @@ trait Signer<A, E, P, D> {
 	fn probe_jitter(delay: Duration) -> Duration;
 	fn retry_jitter(delay: Duration) -> Duration;
 	fn ended(&self) -> Option<Error>;
+	fn rejects_url_jwt(&self) -> bool {
+		false
+	}
 	fn request(&mut self, url: &Url, failure: Option<&E>) -> Option<P>;
 	fn answer(&mut self, pending: &P, waiter: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, E>>;
 	fn attempt(&mut self, target: A, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<D>);
@@ -2066,6 +2122,9 @@ impl<A, E: Clone + From<Failure>> Signer<A, E, dials::Pending<E>, auth::Dial> fo
 			return Some(err);
 		}
 		None
+	}
+	fn rejects_url_jwt(&self) -> bool {
+		self.dials.is_some() || self.tokens.as_ref().is_some_and(|tokens| !tokens.is_empty())
 	}
 	fn request(&mut self, url: &Url, failure: Option<&E>) -> Option<dials::Pending<E>> {
 		self.dials

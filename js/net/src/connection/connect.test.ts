@@ -127,6 +127,18 @@ test("a raw QUIC URL dials WebTransport over https", async () => {
 	expect(dialed).toBe("https://example.com:4443/anon?jwt=x");
 });
 
+test("a caller URL jwt cannot be combined with configured tokens", async () => {
+	for (const target of [new URL("https://example.com/test?jwt="), authUrl]) {
+		await expect(connect(target, { tokens: ["configured"] })).rejects.toThrow(TypeError);
+	}
+	await expect(
+		connect(url, {
+			tokens: ["configured"],
+			websocket: { url: new URL("wss://example.com/test?jwt=fallback") },
+		}),
+	).rejects.toThrow(TypeError);
+});
+
 // Serve `/certificate.sha256` from `respond`.
 function fingerprintServer(respond: (request: Request) => Response | Promise<Response>) {
 	let requests = 0;

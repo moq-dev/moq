@@ -304,7 +304,7 @@ test("a closed connection ends its dials, and a dial it abandoned is never hande
 	expect(await clock.drive(dials.next())).toBeUndefined();
 });
 
-for (const url of [URL_, new URL("?jwt=relay", URL_)]) {
+for (const url of [URL_]) {
 	test(`signed extras stay on their own session across GOAWAY (${url.search})`, async () => {
 		using clock = manual();
 		const served = relay();
@@ -329,9 +329,7 @@ for (const url of [URL_, new URL("?jwt=relay", URL_)]) {
 					await clock.drive(goaway(first.server));
 				}
 			}
-			expect(served.map((session) => session.inband)).toEqual(
-				["one", "two"].map((name) => (url.search ? [name, `extra-${name}`] : [`extra-${name}`])),
-			);
+			expect(served.map((session) => session.inband)).toEqual([["extra-one"], ["extra-two"]]);
 			expect(reload.watch("extra-one").peek().grant).toBeUndefined();
 		} finally {
 			reload.close();

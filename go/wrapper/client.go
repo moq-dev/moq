@@ -46,9 +46,12 @@ type ClientConfig struct {
 	// spelled like "moq-lite-03". Empty offers every supported version, which
 	// the Versions function lists.
 	Versions []string
-	// Tokens are the credentials every dial presents. The first is the
-	// connection credential, unless the URL carries its own ?jwt=; each other
-	// one widens the session's grant. Replace them with Session.Tokens.
+	// Tokens are the credentials every dial presents. A caller-configured URL
+	// carrying ?jwt= cannot be combined with a non-empty list. The first is the
+	// connection credential, and each other one widens the session's grant. A
+	// peer-supplied GOAWAY redirect's own non-empty ?jwt= is the connection
+	// credential instead, and then every token rides AUTH. Replace them with
+	// Session.Tokens.
 	Tokens []string
 	// Timeout bounds one connect, dial and handshake together. Nil uses 30s, and
 	// zero is refused.

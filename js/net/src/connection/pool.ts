@@ -27,6 +27,7 @@ import {
 	checkVersions,
 	connect,
 	normalizeVersions,
+	rejectCallerJwtTokens,
 	type WebSocketProps as WebSocketPropsType,
 	type WebTransportProps as WebTransportPropsType,
 } from "./connect.ts";
@@ -310,6 +311,20 @@ export class Connection {
 		// later changes nothing. A live list is checked as it changes, failing on `error`.
 		const fixed = normalizeVersions({ ...props, versions: Array.isArray(given) ? given : undefined });
 		const isPrivate = refuse(props);
+		if (props?.url instanceof URL) {
+			const tokens = props.tokens;
+			const hasTokens =
+				tokens instanceof DialsClass ||
+				(tokens instanceof Signal ? tokens.peek().length > 0 : (tokens?.length ?? 0) > 0);
+			rejectCallerJwtTokens(props.url, props.websocket, hasTokens);
+		} else if (props?.url instanceof Signal) {
+			const url = props.url.peek();
+			const tokens = props.tokens;
+			const hasTokens =
+				tokens instanceof DialsClass ||
+				(tokens instanceof Signal ? tokens.peek().length > 0 : (tokens?.length ?? 0) > 0);
+			if (url) rejectCallerJwtTokens(url, props.websocket, hasTokens);
+		}
 		this.#signals = new Effect();
 		if (props?.tokens instanceof DialsClass) {
 			// One connection answers them: another would sign for this one's dials.

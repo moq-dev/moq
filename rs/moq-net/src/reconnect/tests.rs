@@ -1043,9 +1043,95 @@ async fn an_ended_auth_handle_ends_the_policy() {
 const FIRST: &str = "https://peer:1/";
 const SECOND: &str = "https://peer:2/";
 const REDIRECT: &str = "https://peer:4443/";
+const REDIRECT_JWT: &str = "https://peer:4443/?jwt=fresh";
 
 fn urls(targets: &[&str]) -> Vec<Url> {
 	targets.iter().map(|target| url(target)).collect()
+}
+
+/// A caller URL cannot carry even an empty `jwt` parameter beside fixed tokens, while a
+/// peer-supplied redirect may carry its own credential beside those tokens.
+#[kio::test]
+async fn caller_jwt_with_tokens_is_refused_but_redirect_jwt_is_allowed() {
+	for target in ["https://peer:1/?jwt=", "https://peer:1/?jwt=caller"] {
+		let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+		let mut machine = policy(config(INITIAL, None), &[target]).with_tokens(tokens);
+		let action = expect(&mut machine, &["done"]).await;
+		assert!(
+			matches!(action, Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))),
+			"{action:?}"
+		);
+	}
+	let mut machine = policy(config(INITIAL, None), &["https://peer:1/?jwt=caller"]).with_dials(Dials::new());
+	let action = expect(&mut machine, &["done"]).await;
+	assert!(matches!(
+		action,
+		Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))
+	));
+	let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+	let mut machine = policy(config(INITIAL, None), &[FIRST]).with_tokens(tokens);
+	assert_eq!(
+		machine.set_targets(urls(&["https://peer:2/?jwt=updated"])),
+		Err(ConfigError::UrlJwtWithTokens)
+	);
+
+	let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+	let mut rig = Rig::over(policy(config(INITIAL, None), &[FIRST]).with_tokens(tokens));
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+	kio::clock::sleep(config(INITIAL, None).backoff.healthy * 2).await;
+	rig.goaway(REDIRECT_JWT);
+	rig.expect(&["migrating"]).await;
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT_JWT));
+}
+
+/// Tokens set while a walk is under way refuse its next target when that caller URL carries a
+/// `jwt`, before it is dialed.
+#[kio::test]
+async fn tokens_set_mid_walk_refuse_a_later_jwt_target() {
+	let tokens = auth::Tokens::new(Vec::new());
+	let mut machine = policy(config(INITIAL, None), &[FIRST, "https://peer:2/?jwt=caller"]).with_tokens(tokens.clone());
+	assert_eq!(dial(&mut machine).await.target(), &url(FIRST));
+	tokens.set(vec!["configured".parse().unwrap()]);
+	machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	let action = expect(&mut machine, &["done"]).await;
+	assert!(
+		matches!(action, Action::Done(Err(TestError::Policy(Failure::UrlJwtWithTokens)))),
+		"{action:?}"
+	);
+}
+
+/// Tokens set while a session serves on a fallback stop its probes when its caller URL carries a
+/// `jwt`, but not when a peer's redirect does. The session serves on, and clearing the tokens
+/// brings the probes back.
+#[kio::test]
+async fn tokens_beside_a_jwt_skip_probes_unless_a_peer_redirected() {
+	let token = || vec!["configured".parse().unwrap()];
+	let tokens = auth::Tokens::new(Vec::new());
+	let machine = policy(config(INITIAL, None), &["https://peer:1/?jwt=caller"]).with_tokens(tokens.clone());
+	let mut rig = Rig::over(machine);
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.machine.fallback(kio::clock::now());
+	rig.expect(&["established"]).await;
+	tokens.set(token());
+	let skipped = kio::clock::timeout(Duration::from_secs(600), next(&mut rig.machine)).await;
+	assert!(skipped.is_err(), "{skipped:?}");
+	tokens.set(Vec::new());
+	probe(&mut rig.machine).await;
+
+	let tokens = auth::Tokens::new(token());
+	let mut rig = Rig::over(policy(config(INITIAL, None), &[FIRST]).with_tokens(tokens));
+	rig.expect(&["dial"]).await;
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+	kio::clock::sleep(config(INITIAL, None).backoff.healthy * 2).await;
+	rig.goaway(REDIRECT_JWT);
+	rig.expect(&["migrating", "dial"]).await;
+	rig.connect().await;
+	rig.machine.fallback(kio::clock::now());
+	rig.expect(&["established", "retired", "probe"]).await;
 }
 
 /// A rig over `targets`, serving the last after failing to dial the others, past the healthy bar.
@@ -2403,15 +2489,11 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 }
 
 /// A dial a signer answered presents its proof once, in SETUP: its moq-transport requests
-/// carry no token, so a decider admitting a proof once never sees it again, and a token change
-/// brings none, nor does a `jwt` its URL holds. A held token rides them instead.
+/// carry no token, so a decider admitting a proof once never sees it again. A held token rides
+/// the requests instead.
 #[kio::test]
 async fn a_signed_dial_carries_no_token_on_its_requests() {
-	for (signed, peer) in [
-		(true, "tcp://peer:1/"),
-		(true, "tcp://peer:1/?jwt=url"),
-		(false, "tcp://peer:1/"),
-	] {
+	for (signed, peer) in [(true, "tcp://peer:1/"), (false, "tcp://peer:1/")] {
 		let machine = policy(config(INITIAL, None), &[peer]);
 		let mut machine = match signed {
 			true => machine.with_dials(answered(|_| Reply::Sign).0),
@@ -2495,40 +2577,6 @@ async fn signing_disables_set_in_either_builder_order() {
 		set.set(vec!["ignored".parse().unwrap()]);
 		assert!(matches!(set.poll_answered(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 	}
-}
-
-#[kio::test]
-async fn a_signed_attempt_waits_for_its_own_auth_streams() {
-	let dials = Dials::<TestError>::new();
-	let set = auth::Tokens::new(Vec::new());
-	let mut machine = policy(config(INITIAL, None), &["tcp://peer:1/?jwt=relay"])
-		.with_tokens(set.clone())
-		.with_dials(dials.clone());
-	let extra = "extra".parse().unwrap();
-	let watch = set.watch(&extra);
-	let (attempt, ()) = futures_util::future::join(dial(&mut machine), async {
-		dials.next().await.unwrap().present(vec![extra]);
-	})
-	.await;
-	let link = Link {
-		withhold: true,
-		..Default::default()
-	};
-	let client = attempt.client(&crate::Client::new());
-	let (session, _server, requests) = pair(client, crate::Server::new(), link).await;
-	machine.connected(kio::clock::now(), session);
-	let mut requests = requests.unwrap();
-	let mut grants = Vec::new();
-	for _ in 0..2 {
-		let request = kio::wait(|waiter| requests.poll_next(waiter)).await.unwrap();
-		if !request.token().is_empty() {
-			assert_eq!(request.token().as_ref(), b"extra");
-			assert!(set.poll_answered(&kio::Waiter::noop()).is_pending());
-		}
-		grants.push(request.accept(auth::Grant::all()));
-	}
-	set.answered().await.unwrap();
-	assert_eq!(watch.peek().grant, Some(auth::Grant::moq()));
 }
 
 /// A client and server feeding `subscriber` from what `publisher` serves, over a slow link. Every

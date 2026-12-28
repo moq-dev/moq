@@ -333,10 +333,10 @@ export interface ConnectProps {
 	/**
 	 * Credentials to present, kept apart from the URL.
 	 *
-	 * The first is the connection credential: it rides SETUP, and the URL's `jwt` query too
-	 * while an offered version can't carry it in SETUP (moq-lite before 07). Each other token
-	 * rides its own AUTH stream, widening the session's grant. A URL that already has a `jwt`
-	 * keeps it as the connection credential, and then every token rides AUTH.
+	 * A caller-configured URL carrying `?jwt=` cannot be combined with a non-empty list. Peer-
+	 * supplied GOAWAY redirects may carry `?jwt=` alongside these credentials. Otherwise, the
+	 * first is the connection credential and each other token rides its own AUTH stream, widening
+	 * the session's grant.
 	 */
 	tokens?: readonly string[];
 
@@ -414,8 +414,8 @@ export interface ConnectProps {
 	 * tokens is replaced for each dial without changing the URL. Replacing it on a live session
 	 * takes a redial: the new credential rides no AUTH stream, so `answered()` waits for it.
 	 *
-	 * An `auth` parameter the URL already has is replaced. A URL's own `jwt` still wins: then
-	 * every token rides AUTH.
+	 * An `auth` parameter the URL already has is replaced. Caller-configured `jwt` URLs are
+	 * rejected alongside non-empty `tokens`; peer-supplied GOAWAY redirects may carry `jwt`.
 	 */
 	urlAuth?: boolean;
 
@@ -461,7 +461,26 @@ const NEVER_ABORTED = new AbortController().signal;
  * @returns A promise that resolves to an established session
  */
 export function connect(props: ConnectProps): Promise<Session> {
+	try {
+		rejectCallerJwtTokens(props.url, props.websocket, (props.tokens?.length ?? 0) > 0);
+	} catch (err) {
+		return Promise.reject(err);
+	}
 	return establish(props);
+}
+
+export const CALLER_JWT_TOKENS_ERROR = "tokens cannot be combined with a caller-configured URL jwt";
+
+/** Whether a caller-configured URL carries a `jwt` beside tokens. @internal */
+export function callerJwtConflicts(url: URL, websocket: WebSocketProps | undefined, hasTokens: boolean): boolean {
+	return hasTokens && (url.searchParams.has("jwt") || (websocket?.url?.searchParams.has("jwt") ?? false));
+}
+
+/** Refuse caller credentials that would make a URL `jwt` silently override them. @internal */
+export function rejectCallerJwtTokens(url: URL, websocket: WebSocketProps | undefined, hasTokens: boolean): void {
+	if (callerJwtConflicts(url, websocket, hasTokens)) {
+		throw new TypeError(CALLER_JWT_TOKENS_ERROR);
+	}
 }
 
 /**

@@ -656,11 +656,9 @@ async fn a_configured_token_is_the_connection_credential() {
 	}
 }
 
-/// A signed token's whole life, against the reference auth server. It admits the sessions dialed
-/// with it, even past a lone empty `?jwt=`, which the dial replaces rather than sending a second
-/// `jwt` the verifier refuses as a duplicate. A token refreshed in band outlives the one it
-/// replaces, whose expiry closes the sessions that never refreshed. Removing the key closes what
-/// its tokens still hold, and admits nobody after.
+/// A signed token's whole life, against the reference auth server. A token refreshed in band
+/// outlives the one it replaces, whose expiry closes the sessions that never refreshed. Removing
+/// the key closes what its tokens still hold, and admits nobody after.
 #[tokio::test]
 async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 	let clock = crate::manual();
@@ -688,7 +686,8 @@ async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 	let life = CADENCE * 10;
 	let (publisher, subscriber) = connect_and_round_trip(&dial(&mint(life))).await;
 	let configured = client().with_credentials(vec![mint(life).parse().unwrap()]);
-	let configured = connect(configured.with_subscriber(moq_tokio::origin::spawn()), &dial("")).await;
+	let plain: url::Url = format!("tcp://127.0.0.1:{port}/room").parse().unwrap();
+	let configured = connect(configured.with_subscriber(moq_tokio::origin::spawn()), &plain).await;
 	granted(&configured).await;
 	let refreshed = mint(Duration::from_secs(3600));
 	let token = subscriber.auth().add(refreshed.clone()).unwrap();

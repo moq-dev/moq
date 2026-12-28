@@ -24,7 +24,3 @@ Validation:
 - Run `just rs fast moq-net`, `just rs fast moq-rtsp`, `just rs fast moq-auth`, `just js fast auth`, `just js fast net`, `just test interop --all`, and `quest gate just ci`.
 
 Public API: `0.23` Rust (`moq-auth`/`moq-net`) and JS (`@moq/auth`/`@moq/net`) URL redaction and renewal APIs. Wire: none.
-
-## Related
-
-- [Refuse combining URL ?jwt= with configured tokens](/quest/0.23/refuse-url-jwt-with-tokens.md) - `0.23` URL `?jwt=` policy
