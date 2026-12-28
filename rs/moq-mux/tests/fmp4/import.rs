@@ -1938,4 +1938,21 @@ async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
 			"fragment_ms: {fragment_ms}"
 		);
 	}
+
+	// Trailing cue-free gaps (`vtte`) in a durationed WebVTT fragment still count toward how late
+	// the published cue (`vttc`) arrives once the whole fragment finishes muxing.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer.decode(&webvtt_init("WEBVTT\n")).unwrap();
+		let vtte = subtitle_box(b"vtte", &[]);
+		let vttc = subtitle_box(b"vttc", &subtitle_box(b"payl", b"Hello"));
+		// 4 s fragment: vtte [0..1s], vttc [1..2s], vtte [2..3s], vtte [3..4s].
+		// The cue at 1 s waits until 4 s (3 s behind its timestamp).
+		importer
+			.decode(&webvtt_fragment(0, &[vtte.clone(), vttc, vtte.clone(), vtte], 1000))
+			.unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
+	}
 }

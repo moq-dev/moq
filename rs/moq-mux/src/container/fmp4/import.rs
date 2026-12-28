@@ -971,6 +971,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				held: None,
 				ended: None,
 				fragment_earliest: None,
+				fragment_end: None,
 			},
 		);
 		Ok(true)

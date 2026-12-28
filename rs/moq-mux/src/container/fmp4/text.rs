@@ -50,6 +50,8 @@ pub(super) struct Track {
 	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
 	/// Earliest presentation timestamp of a durationed cue published from the current moof.
 	pub fragment_earliest: Option<Timestamp>,
+	/// Latest presentation end across all samples (including cue-free gaps) in the current moof.
+	pub fragment_end: Option<Timestamp>,
 }
 
 /// The largest text sample held across fragments for its duration: one per track stays within
@@ -82,6 +84,7 @@ impl Track {
 		timebase: &mut crate::catalog::Timebase<E>,
 	) -> crate::Result<Vec<Sample>> {
 		self.fragment_earliest = None;
+		self.fragment_end = None;
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
 		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
 		// A refused successor leaves the sample held, so finishing still fails its track.
@@ -139,6 +142,12 @@ impl Track {
 					return Err(Error::UnendedTextSampleTooLarge(sample.range.len()).into());
 				}
 				self.held = Some(Held::Planned);
+			} else if let Some(duration) = duration {
+				let reach = sample.timestamp.checked_add(duration)?;
+				self.fragment_end = Some(match self.fragment_end {
+					Some(end) => crate::container::later(end, reach),
+					None => reach,
+				});
 			}
 			samples.push(sample);
 		}
@@ -229,7 +238,11 @@ impl Track {
 				_ => sample.timestamp,
 			};
 			self.fragment_earliest = Some(earliest);
-			std::time::Duration::try_from(end.checked_sub(earliest)?)?
+			let reached = match self.fragment_end {
+				Some(fragment_end) => crate::container::later(fragment_end, end),
+				None => end,
+			};
+			std::time::Duration::try_from(reached.checked_sub(earliest)?)?
 		} else {
 			std::time::Duration::try_from(duration)?
 		};
