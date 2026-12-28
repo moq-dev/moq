@@ -579,7 +579,7 @@ impl<R: Route> Conn<R> {
 					// target-paced duplicate use positive credit, charging its actual size
 					// on transmit. The pacer repays the overshoot before the next packet.
 					let pace_bytes =
-						if bandwidth_probe && !bandwidth_probe::paces_probe(&*self.paths[path].data.congestion) {
+						if bandwidth_probe && !bandwidth_probe::paces_probe(&mut *self.paths[path].data.congestion) {
 							untracked_bytes + 1
 						} else {
 							bytes_to_send

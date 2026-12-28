@@ -8,13 +8,7 @@ Operators and benchmark harnesses can observe which congestion control algorithm
 
 Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) -> &'static str` (defaulting to `"custom"` for embedder controllers, overridden by built-in controllers to match `[quic]` config keys), carry it through `kuic` stats and `moq_net::session::Stats`, and expose optional `congestion_control` on relay `/sessions`, and `moq play` `Manifest` and runtime metrics; omit the field on non-QUIC transports (WebSocket, TCP, TLS, Unix). Put the `moq play` fields in the [0.23 metrics redesign](/quest/0.23/cli-unified-metrics-schema.md)'s schema. `moq import raw` has no metrics output since `#14382` was reverted; if that redesign ships one, report `congestion_control` there too, once connected.
 
-1. **Name congestion controllers (`rs/kongest/`)**:
-   - Add a defaulted method `fn name(&self) -> &'static str { "custom" }` to `kongest::Controller` (`rs/kongest/src/lib.rs:34`).
-   - Override `name()` on built-in controllers to match `[quic] congestion_control` keys (`rs/moq-tokio/src/quic.rs:163-183`):
-     - `Bbr3` (`rs/kongest/src/bbr3/mod.rs:2265`): `"kbr"` when KBR delay-based step-down is enabled, `"bbr"` for plain BBRv3.
-     - `Cubic` (`rs/kongest/src/cubic.rs:239`): `"cubic"`.
-     - `Unlimited` (`rs/kongest/src/unlimited.rs:12`): `"unlimited"`.
-     - `#[cfg(feature = "lab")]` controllers `Gcc` (`rs/kongest/src/gcc/mod.rs:350`) and `Scream` (`rs/kongest/src/scream.rs:415`): `"gcc"` and `"scream"`.
+1. **Name congestion controllers**: done in `kongest 0.2.0`; `kongest::Controller::name()` returns `"kbr"`, `"bbr"`, `"cubic"`, `"unlimited"`, `"gcc"`, `"scream"`, or `"custom"`.
 2. **Thread through `kuic`, `kixel-net`, `moq-net`, `moq-tokio`, and `moq-uring`**:
    - Add `pub congestion_control: Option<&'static str>` to `kuic::connection::PathStats` (`rs/kuic/src/connection/stats.rs:151`, `#[non_exhaustive]`, `Copy`), populated in `PathStats::set_gauges` (`rs/kuic/src/connection/stats.rs:200`) from `data.congestion.name()` (so `Client::with_congestion` in `rs/moq-tokio/src/client.rs:454` and `Request::with_congestion` in `rs/moq-tokio/src/server.rs:1687` are reflected automatically).
    - Add a defaulted `fn congestion_control(&self) -> Option<&'static str> { None }` on `kixel_net::transport::Metrics` (`rs/kixel-net/src/transport.rs:285`, re-exported as `moq_net::transport::poll::Metrics`), forward it through `Measured<A, B>` (`rs/moq-tokio/src/link/session.rs:265-293`) and `rs/moq-net/src/transport/boxed.rs:872`, and add `pub congestion_control: Option<&'static str>` on `moq_net::session::Stats` (`rs/moq-net/src/session.rs:140`, `#[non_exhaustive]`, `Copy`), populated in `snapshot()` (`rs/moq-net/src/session.rs:1589`).
@@ -28,7 +22,7 @@ Decided 2026-12-25 (maintainer): ✅ add a defaulted `Controller::name(&self) ->
    - Unit and integration tests covering built-in controller names (`kbr`, `bbr`, `cubic`, `unlimited`), custom controllers (`"custom"`), runtime switches via `with_congestion`, omission on non-QUIC transports, relay `/sessions`, and `moq play` `Manifest` and runtime metrics.
    - Run `just api-diff --deny` and `just check`.
 
-Public API: additive Rust API (`kongest::Controller::name`, `kuic::connection::PathStats::congestion_control`, `moq_net::session::Stats::congestion_control`, `moq_relay::session::Stats::congestion_control`) and additive optional JSON/metrics `congestion_control` field. Wire: none.
+Public API: additive Rust API (`kuic::connection::PathStats::congestion_control`, `moq_net::session::Stats::congestion_control`, `moq_relay::session::Stats::congestion_control`) and additive optional JSON/metrics `congestion_control` field. Wire: none.
 
 ## Related
 

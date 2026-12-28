@@ -1172,13 +1172,17 @@ impl Controller for Cluster {
 		true
 	}
 
-	fn paces_probe(&self) -> bool {
-		self.paces_probe
+	fn probe_clusters(&mut self) -> Option<&mut dyn congestion::ProbeClusters> {
+		self.paces_probe.then_some(self as _)
 	}
 
 	fn clone_box(&self) -> Box<dyn Controller> {
 		Box::new(self.clone())
 	}
+}
+
+impl congestion::ProbeClusters for Cluster {
+	fn set_target(&mut self, _bytes_per_second: Option<std::num::NonZeroU64>) {}
 }
 
 impl Factory for Cluster {

@@ -32,9 +32,9 @@ use crate::{
 };
 
 /// Whether `controller` paces its own probe cluster, which only a `lab` candidate (GoogCC) does
-pub(super) fn paces_probe(controller: &dyn congestion::Controller) -> bool {
+pub(super) fn paces_probe(controller: &mut dyn congestion::Controller) -> bool {
 	#[cfg(feature = "lab")]
-	return controller.paces_probe();
+	return controller.probe_clusters().is_some();
 	#[cfg(not(feature = "lab"))]
 	{
 		let _ = controller;
@@ -46,7 +46,9 @@ pub(super) fn paces_probe(controller: &dyn congestion::Controller) -> bool {
 /// its probes at
 pub(super) fn report_target(controller: &mut dyn congestion::Controller, bytes_per_second: u64) {
 	#[cfg(feature = "lab")]
-	controller.on_probe_target(std::num::NonZeroU64::new(bytes_per_second));
+	if let Some(clusters) = controller.probe_clusters() {
+		clusters.set_target(std::num::NonZeroU64::new(bytes_per_second));
+	}
 	#[cfg(not(feature = "lab"))]
 	let _ = (controller, bytes_per_second);
 }
@@ -337,7 +339,7 @@ impl<R: Route> Conn<R> {
 		// flight of a few packets, as a small BDP has, most of a packet short of the bound, which
 		// is the whole of the gain past BBR.bw the probe has to measure. A probe packet is also
 		// often smaller than the segment, holding only the little a sparse sender has in flight.
-		let data = &self.paths[path].data;
+		let data = &mut self.paths[path].data;
 		if data.in_flight.bytes + untracked >= inflight {
 			// Before the first duplicate, media alone past the bound, as when another flow's queue
 			// inflates the round trip over BBR.min_rtt, is all the sender has: taking its samples
@@ -350,7 +352,7 @@ impl<R: Route> Conn<R> {
 		// A controller that paces its own probe cluster reads it at the rate it was sent, so the
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = data.current_mtu();
-		if !paces_probe(&*data.congestion)
+		if !paces_probe(&mut *data.congestion)
 			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));

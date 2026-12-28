@@ -237,6 +237,10 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
+    fn name(&self) -> &'static str {
+        "cubic"
+    }
+
     fn on_sent(&mut self, sent: Sent, _packet: &mut Packet) {
         self.pacer.on_transmit(sent.bytes);
     }

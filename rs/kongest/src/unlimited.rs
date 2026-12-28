@@ -10,6 +10,10 @@ use crate::Instant;
 pub struct Unlimited;
 
 impl Controller for Unlimited {
+    fn name(&self) -> &'static str {
+        "unlimited"
+    }
+
     fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
     fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}

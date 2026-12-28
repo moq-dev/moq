@@ -41,7 +41,7 @@ pub struct Packet {
     /// fields above. GoogCC's clusters and the prober's restarts each wrap within half of them,
     /// far more than either starts in the two seconds a cluster is kept.
     #[cfg(feature = "lab")]
-    pub probe_cluster: Option<NonZeroU16>,
+    pub(crate) probe_cluster: Option<NonZeroU16>,
 }
 
 /// An empty stamp, for a packet sent before anything was counted.

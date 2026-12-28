@@ -917,6 +917,10 @@ fn each_algorithm_builds_its_controller() {
 	let unlimited = build(CongestionControl::Unlimited);
 	assert_eq!(unlimited.window(), u64::MAX);
 	assert!(!unlimited.probes());
+
+	for key in ["kbr", "bbr", "cubic", "unlimited"] {
+		assert_eq!(build(key.parse().unwrap()).name(), key);
+	}
 }
 
 /// What each end of a live loopback connection reports of its congestion controller.

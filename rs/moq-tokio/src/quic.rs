@@ -140,8 +140,8 @@ pub enum CongestionControl {
 	///
 	/// The controller gets the built-in ones' per-packet inputs, with two limits: moq-tokio
 	/// never enables peer receive timestamps, so [`kongest::Acked::received`] is always `None`,
-	/// and kongest's probe hooks (`Controller::paces_probe`, `on_probe_target`) stay behind its
-	/// `lab` feature, so the controller can't size native bandwidth probes.
+	/// and kongest's probe hook (`Controller::probe_clusters`) stays behind its `lab`
+	/// feature, so the controller can't size native bandwidth probes.
 	#[serde(skip)]
 	Custom(std::sync::Arc<dyn kongest::Factory + Send + Sync>),
 }

@@ -25,8 +25,8 @@ default = []
 # driver that runs QUIC on kio's simulator. Meant for dev-dependencies.
 sim = ["kio/sim"]
 
-# Calls the congestion controller's probe hooks that kongest's `lab` candidates override
-# (`Controller::paces_probe`, `Controller::on_probe_target`). Meant for dev-dependencies.
+# Calls the congestion controller's probe hook that kongest's `lab` candidates override
+# (`Controller::probe_clusters`). Meant for dev-dependencies.
 lab = ["kongest/lab"]
 
 # Exposes `Connection::poll_quiesce` and `abandon_quiesce`, the wait moq-tokio's and
@@ -95,7 +95,7 @@ klaw = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
 # ablations the probe suite's nightly guards hold KBR against.
 kongest = { path = "../kongest", features = ["lab", "_ablation"] }
-# The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
+# The probe hook GoogCC overrides, so the comparisons run it as it probes, the quiesce the
 # tests drive, and the path limit the benches set.
 kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }
 proptest = { workspace = true }
