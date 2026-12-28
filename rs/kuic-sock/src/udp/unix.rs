@@ -689,15 +689,17 @@ impl ControlMetadata {
 			(libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
 				// Temporary hack around broken macos ABI. Remove once upstream fixes it.
 				// https://bugreport.apple.com/web/?problemID=48761855
-				#[cfg_attr(
-					all(target_os = "linux", target_env = "gnu"),
-					expect(clippy::unnecessary_cast, reason = "glibc defines cmsg_len as size_t")
-				)]
-				let bits = if cfg!(apple) && cmsg.cmsg_len as usize == unsafe { libc::CMSG_LEN(size_of::<u8>() as _) } as usize {
-					unsafe { cmsg.decode::<u8>() }
-				} else {
-					unsafe { cmsg.decode::<libc::c_int>() }.map(|tclass| tclass as u8)
+				#[cfg(apple)]
+				let bits = {
+					use cmsg::CMsgHdr as _;
+					if cmsg.len() == libc::cmsghdr::cmsg_len(size_of::<u8>()) {
+						unsafe { cmsg.decode::<u8>() }
+					} else {
+						unsafe { cmsg.decode::<libc::c_int>() }.map(|tclass| tclass as u8)
+					}
 				};
+				#[cfg(not(apple))]
+				let bits = unsafe { cmsg.decode::<libc::c_int>() }.map(|tclass| tclass as u8);
 				if let Some(bits) = bits {
 					self.ecn_bits = bits;
 				}
