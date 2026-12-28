@@ -10,10 +10,15 @@ Fix every product bug surfaced by the cache-oracle random sweeps in
 [#14417](https://github.com/moq-dev/moq/issues/14417),
 [#14418](https://github.com/moq-dev/moq/issues/14418),
 [#14470](https://github.com/moq-dev/moq/issues/14470),
-[#14507](https://github.com/moq-dev/moq/issues/14507), and
-[#14610](https://github.com/moq-dev/moq/issues/14610), pin each shrunk script
+[#14507](https://github.com/moq-dev/moq/issues/14507),
+[#14610](https://github.com/moq-dev/moq/issues/14610),
+[#14658](https://github.com/moq-dev/moq/issues/14658),
+[#14659](https://github.com/moq-dev/moq/issues/14659),
+[#14660](https://github.com/moq-dev/moq/issues/14660),
+[#14661](https://github.com/moq-dev/moq/issues/14661), and
+[#14668](https://github.com/moq-dev/moq/issues/14668), pin each shrunk script
 under `vectors/cache-oracle/cases/` with no `KNOWN` exemption, and run a final
-multi-seed verification sweep once all twelve child quests land so all four
+multi-seed verification sweep once all seventeen child quests land so all four
 independent vectors from [#14365](https://github.com/moq-dev/moq/issues/14365)
 and all three independent oracle rules from
 [#14610](https://github.com/moq-dev/moq/issues/14610) pass together on the
@@ -33,8 +38,8 @@ Boundaries and non-goals:
 
 ## Plan
 
-The nine issues span twelve independent child quests. Completed quests link
-to their merged PRs.
+The fourteen issues span seventeen independent child quests. Completed quests
+link to their merged PRs.
 
 1. [warm-relay-live-loses-held-group](https://github.com/moq-dev/moq/pull/14471)
    (`[M]`, closes [#14329](https://github.com/moq-dev/moq/issues/14329)): live
@@ -89,12 +94,36 @@ to their merged PRs.
     `5` through three relays still receives group `0`, which a cold relay
     refuses. The relays were right: the oracle dated each arrival by the step it
     came in, not by the wire.
+13. [forget-departed-expiry-wakeup](/quest/0.22.0/cache-oracle-sweep-bugs/forget-departed-expiry-wakeup.md)
+    (`[S]`, closes [#14658](https://github.com/moq-dev/moq/issues/14658)):
+    evicting a group calls `forget_departed_above` without waking readers parked
+    in `expiry::Wakes`, moving the group's max-age deadline without waking the
+    publisher parked on it (`front_untells_copy` lost wakeup on seed
+    `1759502628`).
+14. [warm-relay-skipped-open-group-fetch](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-skipped-open-group-fetch.md)
+    (`[M]`, closes [#14659](https://github.com/moq-dev/moq/issues/14659)):
+    a warm relay on a `0 s` `max_age` track ends a fetch of a group skipped
+    while open with `NotFound` instead of `Skip` (`Rule::Ended`).
+15. [warm-relay-fetch-races-finish](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-fetch-races-finish.md)
+    (`[M]`, closes [#14660](https://github.com/moq-dev/moq/issues/14660)):
+    a warm relay warmed by a bounded-time read fails a fetch of a held group
+    with `NotFound` when the fetch races track `Finish` (`Rule::Owed`).
+16. [zero-capacity-oldest-range-hang](/quest/0.22.0/cache-oracle-sweep-bugs/zero-capacity-oldest-range-hang.md)
+    (`[M]`, closes [#14661](https://github.com/moq-dev/moq/issues/14661)):
+    bounded `Oldest..=end` reads still hang at warm relays with `capacity: 0`
+    across single- and multi-hop chains (`Rule::Owed`).
+17. [aborted-successor-reported-edge-old](/quest/0.22.0/cache-oracle-sweep-bugs/aborted-successor-reported-edge-old.md)
+    (`[M]`, closes [#14668](https://github.com/moq-dev/moq/issues/14668)):
+    cold and warm relays emit `SUBSCRIBE_OLD` for group `0` behind an aborted
+    `reported_largest` successor, matching `moq-lite-07`'s reported-largest
+    expiration rule while `check.rs::old_at` has no term for it (`Rule::Old`).
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history
 failures. All three wave-3 quests (10–12) from
-[#14610](https://github.com/moq-dev/moq/issues/14610) can proceed in parallel
-on `main` as independent oracle violations until a shared invariant is proven.
+[#14610](https://github.com/moq-dev/moq/issues/14610) have landed, and the five
+wave-4 quests (13–17) can proceed in parallel on `main` as independent oracle
+violations until a shared invariant is proven.
 
 Every child pins its shrunk script(s) under `vectors/cache-oracle/cases/` with
 no `KNOWN` entry in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and
@@ -113,7 +142,7 @@ Pair each schedule-dependent vector with a focused deterministic Rust test
 that runs in normal `just ci`. [PR #14463](https://github.com/moq-dev/moq/pull/14463)
 also makes `found_bugs_stay_fixed` honor `KIO_SIM_SEED`.
 
-### Final task (this epic README, after all twelve children land)
+### Final task (this epic README, after all seventeen children land)
 
 [PR #14463](https://github.com/moq-dev/moq/pull/14463) covers sub-case 4 and
 [PR #14499](https://github.com/moq-dev/moq/pull/14499) covers sub-cases 1–3 of
@@ -151,15 +180,11 @@ issues only after every pinned vector passes together on the same head.
    to tell a regression from an older bug. File separate issues for any newly
    uncovered product bugs rather than adding `KNOWN` entries.
 
-A first pass on `main` at 6e1426bebb found bugs no child above covers, so steps 2
-and 4 fail until they are fixed:
+Children 13–17 cover
+[#14658](https://github.com/moq-dev/moq/issues/14658)–[#14661](https://github.com/moq-dev/moq/issues/14661)
+and [#14668](https://github.com/moq-dev/moq/issues/14668). One separate issue
+outside this epic still affects step 4 until it is fixed:
 
-- [#14658](https://github.com/moq-dev/moq/issues/14658): step 2 fails under seed
-  `1759502628`, on a lost publisher wakeup in `front_untells_copy`.
-- [#14659](https://github.com/moq-dev/moq/issues/14659),
-  [#14660](https://github.com/moq-dev/moq/issues/14660), and
-  [#14661](https://github.com/moq-dev/moq/issues/14661): sweeps in step 4 break
-  `Rule::Ended` and `Rule::Owed`.
 - [#14495](https://github.com/moq-dev/moq/issues/14495): sweeps in step 4 also
   break `Rule::Old` before the max age has passed.
 
