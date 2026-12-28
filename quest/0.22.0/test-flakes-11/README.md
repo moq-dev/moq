@@ -19,6 +19,10 @@ grouping only those that share a fixture.
 Where a new flake goes (this epic or `0`) follows the routing rule in
 the [questline](/quest/README.md); this epic does not restate it.
 
+The [JS history-after-live fix](https://github.com/moq-dev/moq/pull/14854)
+drives the manual clock once per drain and uses `fixture()` to release readers
+and relay sessions even when Bun times out a suspended test.
+
 Rules every child keeps:
 
 - Prefer a paused clock over wall time, or assert on an event instead of a

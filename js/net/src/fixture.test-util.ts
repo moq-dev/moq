@@ -1,5 +1,5 @@
 import { onTestFinished } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, timeout } from "@moq/clock";
 import { manual } from "./mock.ts";
 
 /**
@@ -14,7 +14,7 @@ export function fixture() {
 	onTestFinished(async () => {
 		using _installed = clock;
 		scope.dispose();
-		// Let the in-flight advance finish before draining close notifications.
+		// Manual forbids overlapping advances, including one made by drive.
 		await advancing;
 		await advance(Duration.ZERO);
 	});
@@ -24,10 +24,14 @@ export function fixture() {
 		if (scope.disposed) await new Promise<never>(() => {});
 		return work;
 	}
-	clock.advance = (duration) => {
-		const work = advance(duration);
+	function track<T>(work: Promise<T>): Promise<T> {
 		advancing = Promise.allSettled([work]);
 		return during(work);
-	};
-	return { scope, clock, during, advance: clock.advance };
+	}
+	// Teardown waits for the driver, so even work that outlives the scope needs a deadline.
+	function drive<T>(limit: Duration, work: PromiseLike<T>): Promise<T> {
+		return track(clock.drive(timeout(limit, work)));
+	}
+	clock.advance = (duration) => track(advance(duration));
+	return { scope, clock, during, advance: clock.advance, drive };
 }
