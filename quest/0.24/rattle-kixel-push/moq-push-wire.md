@@ -11,7 +11,7 @@ Non-goals:
 
 ## Plan
 
-Runs in parallel with [graduate-kixel-route.md](/quest/0.24/rattle-kixel-push/graduate-kixel-route.md) and [kixel-link-driver.md](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) as soon as [kixel-link-wire.md](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) lands. Re-verify `rs/moq-net/src/lite/{push.rs,group.rs}`, `rs/moq-net/src/link/push/account.rs`, and `drafts/draft-lcurley-kixel.md` on `main` when starting (including any `Version::Kixel` Group Stream timing-only metadata changes from [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md)).
+Runs in parallel with [kixel-link-driver.md](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) as soon as [kixel-link-wire.md](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) lands. Re-verify the preserved `Service::MoqPush` codecs in `rs/moq-wire-lite` (moved from `rs/moq-net/src/lite/` by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md)), `rs/moq-net/src/link/push/account.rs`, and `drafts/draft-lcurley-kixel.md` on `main` when starting (including any `Version::Kixel` Group Stream timing-only metadata changes from [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md)).
 
 - **`Service::MoqPush` wire codecs (`rattle/moq_push_wire`, matching `rs/moq-net/src/lite/push.rs` and `drafts/draft-lcurley-kixel.md` `#push-messages`):**
   - Stream type constants: `GROUP = 0x30` (unidirectional Publish Group stream carrying `Publish ID`, `Group Start`, and `Frame Start`, matching `lite::Group` under `Version::Kixel`) and `PUBLISH = 0x32` (bidirectional Publish stream).
@@ -31,7 +31,7 @@ Runs in parallel with [graduate-kixel-route.md](/quest/0.24/rattle-kixel-push/gr
     - FIFO eviction strictly bounds `past.len() <= limit` and `known.len() <= active_streams + limit` without ever evicting an entry whose `known` pass was superseded by a newer stream or report.
     - `total` is monotonically non-decreasing and increments at most once per `dropped`/`arrived` call.
 - **Parity tests, docs, and MIR upload:**
-  - Add permanent bidirectional Rust parity tests against `rs/moq-net/src/lite/push.rs`, `rs/moq-net/src/lite/group.rs`, and `rs/moq-net/src/link/push/account.rs` (round-trips, malformed `Metadata` isolation vs link-fatal framing errors, unknown `RefuseCode` pass-through, and `Counted` interleavings across `arrived`/`dropped`/`closed`, duplicates, and `> 1024` evictions).
+  - Add permanent bidirectional Rust parity tests against the preserved `Service::MoqPush` codecs in `rs/moq-wire-lite` and `rs/moq-net/src/link/push/account.rs` (round-trips, malformed `Metadata` isolation vs link-fatal framing errors, unknown `RefuseCode` pass-through, and `Counted` interleavings across `arrived`/`dropped`/`closed`, duplicates, and `> 1024` evictions).
   - Document the explicit trust boundary (Rattle proves 64-bit MIR only; `mir2rs`, ASan/Miri, and `rs/moq-net` parity tests remain tested only).
   - Run `snek prove --check` on Linux (`x86_64` or `aarch64`), upload MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and confirm `snek upload --check` and `just ci` pass.
 

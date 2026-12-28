@@ -30,9 +30,7 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/rattle2: `snek-v0.2.0` release published (containing bwrap-free staged-tempdir proving + `aarch64-linux` proving + pre-compiled `aarch64-linux` stdlib on `https://mir.moq.dev`; `snek-v0.1.0` is currently latest). Check that `kixel-ai/rattle2` has published the `snek-v0.2.0` release archives and `https://mir.moq.dev` serves the pinned `aarch64-linux` and `x86_64-linux` stdlib.
+Verified 2026-12-28: `kixel-ai/rattle2` published `snek-v0.2.0` (`b8be3f3bb5951f0e482e4121be6db2e2745bc4f5`) with all four platform release archives (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-windows`) and both `x86_64-linux` and `aarch64-linux` stdlib bundles are live (`HTTP/2 200`) on `https://mir.moq.dev`.
 
 ## Closes
 

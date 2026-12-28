@@ -27,7 +27,7 @@ Steps:
 
 1. **Redesign giving up a group in `moq-net` (and mirror in `js/net`)**:
    - Delete `group::Producer::abort()` and give `Drop` its new meaning. Check each place that drops a writer early, such as on `?`, since its readers now keep the frames instead of being cancelled.
-   - `abort()` means "incomplete group, rest unknown" rather than immediate cache eviction (`abandon()`): committed frames stay cached in `TrackState` under normal `max_age`/budget eviction while still allowing a newer/whole copy or failover route to replace/complete the incomplete group (verify failover, resume, and retry-on-missing-frame semantics against `accounting_model`, `relay_model`, `resume-model`, and `moq-archive` replay tests).
+   - `abort()` means "incomplete group, rest unknown" rather than immediate cache eviction (`abandon()`): committed frames of a `first_frame == 0` dropped/aborted group stay retained in `GroupCache` as `Incomplete` (`end() == None`, bare `FIN`) under normal shard budget and `max_age` eviction (never acting as a proven `GROUP_END` boundary, and replaceable atomically by a `Complete` copy from a failover route, matching [group-cache.md](/quest/0.23/moq-net-redesign/group-cache.md) and the updated `AGENTS.md`). Verify failover, `GroupCache` upgrade, and `moq-archive` `end() == None` replay tests.
    - On `moq-lite-07+` (`rs/moq-net/src/lite/publisher.rs` and `js/net/src/lite/publisher.ts`), serve committed frames of an aborted group and close the uni stream with bare `FIN` (no `GROUP_END`) so browser `WebTransport` receivers get every committed frame and observe `end() == None` (not whole).
    - On older wire versions that do not distinguish bare `FIN` from `GROUP_END`, deliver committed frames up to the abort offset and close with `RESET_STREAM_AT` (or reset when reliable reset is unavailable) so older peers still learn the group is incomplete.
    - Distinguish dropping an unwritten/errored copy vs aborting a partially committed group where failover/retry semantics require clearing an empty slot.
@@ -43,6 +43,11 @@ Steps:
 4. **Verify**: `just test resume-model`, `just test accounting-model`, `just test interop --all`, and full `just ci`.
 
 Public API: breaking removal of end-less `group::Producer::finish`, `track::Producer::write_frame` and Rust's `group::Producer::abort`, rename of `group::Producer::finish_at(end)` to `finish(end)`, and new semantics for dropping a Rust group writer and for `abort()` in `@moq/net` and the bindings. Wire: `moq-lite-07+` uses existing bare `FIN` (no `GROUP_END`) for aborted groups with committed frames; older versions use `RESET_STREAM_AT`/reset.
+
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - lands the redesigned `rs/moq-net` group termination core so workspace callers and bindings migrate once
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands the redesigned `js/net` group termination surface before migrating JS callers
 
 ## Related
 

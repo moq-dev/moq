@@ -2,7 +2,7 @@
 
 ## Goal
 
-Implement modular, single-owner (`&mut self` + events), `#![never_panics]`, `#![total]`, memory-bounded sans-IO `Service::MoqPush` publisher and listener state machines directly in `moq-dev/moq` (`<= ~1,000`-LOC crates such as `rattle/moq_push_egress`, `rattle/moq_push_ingress`, and `rattle/moq_push_session`, built on `rattle/kixel_link_driver`, `rattle/moq_push_wire`, `rattle/moq_push_account`, and graduated `rattle/moq_track`) covering `PUBLISH_OK` gating before groups, live `PUBLISH_UPDATE` `Tune` (`Subscriber Priority`, `Group Order`, `Max Delay`), per-link `Minted` identity scoping, relay-verified `Metadata` enforcement, clean track-end accounting, and bounded `Limits`, proven in 64-bit Rattle MIR with bidirectional `rs/moq-net` interop and `klaw` verification.
+Implement modular, single-owner (`&mut self` + events), `#![never_panics]`, `#![total]`, memory-bounded sans-IO `Service::MoqPush` publisher and listener state machines directly in `moq-dev/moq` (`<= ~1,000`-LOC crates such as `rattle/moq_push_egress`, `rattle/moq_push_ingress`, and `rattle/moq_push_session`, built on `rattle/kixel_link_driver`, `rattle/moq_push_wire`, `rattle/moq_push_account`, and `rattle/live_track`) covering `PUBLISH_OK` gating before groups, live `PUBLISH_UPDATE` `Tune` (`Subscriber Priority`, `Group Order`, `Max Delay`), per-link `Minted` identity scoping, relay-verified `Metadata` enforcement, clean track-end accounting, and bounded `Limits`, proven in 64-bit Rattle MIR with bidirectional `rs/moq-net` interop and `klaw` verification.
 
 Non-goals:
 - Cutting `rs/moq-net`, `js/net`, or native Rattle servers over via `mir2rs`, `snek js`, or native bindings (Scope #3 of [#14679](https://github.com/moq-dev/moq/issues/14679) is deferred to follow-up issues after `mir2llvm` wasm32 and measured perf/parity settle).
@@ -40,9 +40,9 @@ Public API: none. Wire: none.
 
 ## Required
 
+- [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) - provides `rattle/live_track` bounded group/frame ring primitives
 - [Implement sans-IO kixel-00-wip link control driver in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-driver.md) - provides the sans-IO `kixel-00-wip` link control driver, `Grant` updates, `kixel_node` routing plane, and `0x30..=0x3f` stream dispatch
 - [Implement Service::MoqPush wire codecs and bounded Counted group accounting in Rattle](/quest/0.24/rattle-kixel-push/moq-push-wire.md) - provides `PUBLISH`/`Answer`/`Tune`/`Report`/`Group` codecs and proven `Counted` group accounting
-- [Graduate base moq_track, moq_session, and moq_ietf_session Rattle crates into moq](/quest/0.24/rattle-sansio-sessions/graduate-base-cores.md) - provides graduated `rattle/moq_track` / group framing cores reused by pushed tracks
 
 ## Related
 

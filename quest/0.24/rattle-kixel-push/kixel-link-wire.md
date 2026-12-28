@@ -11,7 +11,7 @@ Non-goals:
 
 ## Plan
 
-Runs in parallel with [graduate-kixel-route.md](/quest/0.24/rattle-kixel-push/graduate-kixel-route.md), depending only on the foundation crates (`rattle/{kio,paths,kixel_net}`) established by [moq-auth-rattle](/quest/0.24/moq-auth-rattle/README.md).
+Depends only on the foundation crates (`rattle/{kio,paths,kixel_net}`) established by [moq-auth-rattle](/quest/0.24/moq-auth-rattle/README.md).
 
 - **Modular codec crate layout (`<= ~1,000` LOC each):**
   - Build `rattle/kixel_link_wire` (splitting `rattle/kixel_metadata` and/or `rattle/kixel_route_wire` if a single crate approaches ~1,000 LOC) on top of `rattle/{kio,paths,kixel_net}`, keeping zero dependency on `rattle/moq_*` crates.

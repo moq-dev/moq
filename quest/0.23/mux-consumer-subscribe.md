@@ -12,7 +12,7 @@ Decided 2026-12-25 (maintainer, on the closed spike [moq-dev/moq#13991](https://
 
 - Extend `Delivery { max_delay, order }` with what the spike showed one-step subscribe needs, since it leaves no built range to chain on:
   - `warmup`: how far before the start the decoder needs media, capped at `DELAY_MAX`.
-  - `ranges`: the spans to read, carrying each range's priority and end. Unset reads the one range `max_delay` and `order` describe. A caller's range keeps its own order, the rule `remove-wire-min-age` sets.
+  - `range`: optional single span to read, carrying its priority and end (aligned with single-range `Subscription` in [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md)). Unset reads the one range `max_delay` and `order` describe. A caller's range keeps its own order, the rule `remove-wire-min-age` sets.
   - `edge`: whether subscribing also waits for the live edge to be known.
 - `Consumer::subscribe(&track, format, delivery)` returns a pollable `kio::Task`, not an `async fn`: `moq-audio` opens a sibling timing subscription in the same step.
 - `Binding::media(&name, format, delivery)` does the same through a binding, which may retry the open. It needs `Clone` on `hang::Wire` and `fmp4::Wire`. `libmoq`, `moq-ffi`, `moq-video`, and `moq-watch` use it; `moq-gst` holds a bare `track::Consumer`.

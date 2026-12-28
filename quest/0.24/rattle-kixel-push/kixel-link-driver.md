@@ -41,7 +41,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Graduate kixel_route, kixel_relay, and kixel_node Rattle crates into moq](/quest/0.24/rattle-kixel-push/graduate-kixel-route.md) - provides graduated `rattle/kixel_node` for the link's per-service routing planes
+- [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) - provides graduated `rattle/kixel_{route,relay,node}` crates
 - [Implement kixel-00-wip link control and Metadata codecs in Rattle](/quest/0.24/rattle-kixel-push/kixel-link-wire.md) - provides `SETUP`, `AUTH`, `ROUTE`, and `GOAWAY` wire codecs
 
 ## Related

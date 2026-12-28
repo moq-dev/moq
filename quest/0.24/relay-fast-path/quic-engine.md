@@ -8,7 +8,7 @@ Non-goals: kernel bypass via `AF_XDP` (owned by AF_XDP QUIC); changing QUIC wire
 
 ## Plan
 
-Baseline (2026-11-28 audit): QUIC + TLS + sockets cost ~49.8k to 51.0k instructions/frame in `chat`/`fanout` (23 to 27% of the current relay, and ~80%+ once [SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) and [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md) land).
+Baseline (2026-11-28 audit): QUIC + TLS + sockets cost ~49.8k to 51.0k instructions/frame in `chat`/`fanout` (23 to 27% of the current relay, and ~80%+ once SPMC fanout and [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md) land).
 
 Workstreams (measure each performance sub-change with `rs/kuic/benches/`, `just bench-runtime`, and `just bench-profile instructions`; drop any pure performance sub-change that shows no measurable win, never dropping the item 4 ingress safety bound below):
 

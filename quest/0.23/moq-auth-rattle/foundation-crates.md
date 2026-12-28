@@ -28,7 +28,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.23.x/moq-auth-rattle/toolchain-and-ci.md) - provides root `snek.toml`, `snek` in `flake.nix`, and `sh/dispatch.sh` `rattle` verification
+- [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.23/moq-auth-rattle/toolchain-and-ci.md) - provides root `snek.toml`, `snek` in `flake.nix`, and `sh/dispatch.sh` `rattle` verification
 
 ## Related
 

@@ -23,6 +23,11 @@ Steps:
 
 Public API: breaking in `moq-net` and `@moq/net` (unified `track::Producer::finish` / `Track.Producer.finish`). Wire: none.
 
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - cuts `rs/moq-net` onto the redesigned Rattle core so track-finish unification is not implemented twice
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - cuts `js/net` onto the redesigned engine before unifying `Track.Producer.finish`
+
 ## Related
 
 - [Require an explicit group end on finish and make dropping a group keep its frames](/quest/0.23/group-finish-end.md) - sibling `0.23` group termination cleanup
