@@ -5,6 +5,21 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+`MoqError` gains three cases, so add them to an exhaustive match. `MoqError::retry` answers `Never` for each.
+
+- `Refused { reason }`: a connection failure every later dial repeats, such as a URL no transport dials, a refused GOAWAY redirect, or a settled HTTP status like 404. It was `Connect`, which now means dialing again may work.
+- `Invalid { reason }`: a timestamp you passed that does not fit its track, with the fix in its reason. It was a `Protocol` of kind `TimestampMismatch`, which now only reports a peer's frame. A scaled `MoqRange` time and a `MoqJsonWindowProducer` over an untimed track report it too. So does a media write that goes back before the previous group, which was `Codec` for encoded frames and `Mux` for raw ones, and an unscaled encoded frame, which was `Codec`.
+- `Duplicate`: a track name the broadcast already holds. It was `Internal` from raw, datagram, and video tracks, `Media` from audio tracks, and `Codec` from importers.
+
+```rust
+// Before
+Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch => restamp(),
+// After
+Err(MoqError::Invalid { .. }) => restamp(),
+```
+
 ### Video consumers estimate playout delay by default
 
 `MoqVideo` gains the breaking optional `jitter` record field so catalog metadata reaches the

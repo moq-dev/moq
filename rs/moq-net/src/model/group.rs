@@ -74,7 +74,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use crate::{Error, Result, StreamError, Timestamp};
+use crate::{Error, Result, StreamError, Timestamp, TimestampError};
 
 /// Maximum size of a group copy's live tail, and of one frame.
 ///

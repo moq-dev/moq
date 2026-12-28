@@ -171,15 +171,7 @@ async fn raw_untimed_frames_roundtrip() {
 	assert_eq!(read.payload, b"frame");
 	assert_eq!(read.timestamp, MoqTimestamp::unscaled(5));
 	let mismatched = track.append_group(frame(MoqTimestamp::unscaled(5), b"group"));
-	assert!(matches!(
-		mismatched,
-		Err(MoqError::Protocol {
-			details: MoqProtocolError {
-				kind: MoqProtocolKind::TimestampMismatch,
-				..
-			}
-		})
-	));
+	assert!(matches!(mismatched, Err(MoqError::Invalid { .. })));
 	let group = track.append_group(frame(MoqTimestamp::unscaled(6), b"group")).unwrap();
 	assert_eq!(group.start(), 6);
 	let reader = group.consume().unwrap();
@@ -201,7 +193,12 @@ fn append_group_starts_at_its_timestamp() {
 		scale: Some(1_000),
 	};
 	assert_eq!(track.append_group(frame(millis, b"")).unwrap().start(), 2_000);
-	assert!(track.append_group(frame(us(2_000), b"")).is_err());
+	let repeated = track.append_group(frame(us(2_000), b"")).err().unwrap();
+	assert_eq!(
+		repeated.to_string(),
+		"a group can't start at 2ms, with the newest group at 2ms: stamp it at or after 2001µs"
+	);
+	assert!(matches!(repeated, MoqError::Invalid { .. }), "{repeated:?}");
 	assert!(track.append_group(frame(MoqTimestamp::unscaled(3_000), b"")).is_err());
 	assert_eq!(track.append_group(frame(us(2_001), b"")).unwrap().start(), 2_001);
 }
@@ -215,17 +212,7 @@ fn raw_timed_writes_need_a_scale() {
 		payload: b"ready".to_vec(),
 		timestamp: MoqTimestamp::unscaled(0),
 	};
-	let refused = |err: MoqError| {
-		matches!(
-			err,
-			MoqError::Protocol {
-				details: MoqProtocolError {
-					kind: MoqProtocolKind::TimestampMismatch,
-					..
-				}
-			}
-		)
-	};
+	let refused = |err: MoqError| matches!(err, MoqError::Invalid { .. });
 	assert!(refused(track.write_frame(untimed()).unwrap_err()));
 	assert!(refused(track.append_group(untimed()).err().unwrap()));
 	let group = track.append_group(frame(us(0), b"")).unwrap();
@@ -970,19 +957,13 @@ async fn range_times_select_the_containing_groups() {
 		end: None,
 		..Default::default()
 	};
-	assert!(matches!(
-		scaled.resolve(),
-		Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch
-	));
+	assert!(matches!(scaled.resolve(), Err(MoqError::Invalid { .. })));
 	let scaled_end = MoqRange {
 		start: None,
 		end: Some(us(1_500)),
 		..Default::default()
 	};
-	assert!(matches!(
-		scaled_end.resolve(),
-		Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch
-	));
+	assert!(matches!(scaled_end.resolve(), Err(MoqError::Invalid { .. })));
 	// No start is the range a subscription's delay places.
 	let joined = MoqRange {
 		start: None,
@@ -1070,4 +1051,36 @@ async fn subscribe_meta_reads_headers() {
 	track.finish().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();
 	assert!(end.is_none(), "the track finished");
+}
+
+/// A name a live track holds is `Duplicate` whichever producer asks for it, so a caller can
+/// pick another one.
+#[tokio::test]
+async fn a_taken_track_name_is_a_duplicate() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let catalog = crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	let named = || MoqMediaTarget::Named {
+		name: Some("taken".into()),
+	};
+	let _track = broadcast.publish_track("taken".into(), None).unwrap();
+	// Datagram tracks have a namespace of their own.
+	let _datagrams = broadcast.create_datagrams("taken".into(), None).unwrap();
+
+	let video = crate::video::MoqVideoProducer::open(&catalog, on_demand::camera(Some("taken".into()))).await;
+	let audio = crate::audio::MoqAudioProducer::new(&catalog, on_demand::microphone(Some("taken".into())));
+	let init = || video_init(MoqVideoFormat::h264(), h264_init());
+	let refused = [
+		("raw", broadcast.publish_track("taken".into(), None).err()),
+		("datagrams", broadcast.create_datagrams("taken".into(), None).err()),
+		("media", MoqMediaTrackProducer::video(&broadcast, named(), init()).err()),
+		(
+			"media stream",
+			MoqMediaTrackStreamProducer::video(&broadcast, named(), init()).err(),
+		),
+		("audio", audio.err()),
+		("video", video.err()),
+	];
+	for (producer, err) in refused {
+		assert!(matches!(err, Some(MoqError::Duplicate)), "{producer}: {err:?}");
+	}
 }

@@ -357,7 +357,7 @@ impl Producer {
 	///
 	/// Its timestamp is converted into the parent track's timescale. On a scale-less track it
 	/// is [`Timestamp::unscaled`] at this group's start; a frame that doesn't match its track
-	/// is [`StreamError::TimestampMismatch`]. So is one below the previous frame's timestamp: a
+	/// is [`Error::Timestamp`]. So is one below the previous frame's timestamp: a
 	/// group's timestamps never decrease, so a stream with B-frames stamps decode time and
 	/// carries presentation time in its payload. So is one at or past the start of a group above
 	/// this one on its track, since a lower group's frames come before a higher group's. The
@@ -536,8 +536,10 @@ impl Producer {
 		for frame in frames {
 			let timestamp = self.handle.track.rescale_in(frame.timestamp, start)?;
 			self.stats.opened(&self.timing, start, timestamp);
-			if prev.is_some_and(|prev| timestamp.value() < prev.value()) {
-				return Err(Error::Stream(StreamError::TimestampMismatch));
+			if let Some(latest) = prev
+				&& timestamp.value() < latest.value()
+			{
+				return Err(TimestampError::Frame { timestamp, latest }.into());
 			}
 			prev = Some(timestamp);
 			if frame.payload.len() as u64 > MAX_CACHE_BYTES {
@@ -653,7 +655,7 @@ impl Producer {
 	/// build it with doesn't have to match the track. A frame the group cannot take
 	/// aborts the group with the error: [`StreamError::FrameTooLarge`] if the declared size
 	/// exceeds 32 MiB, what a copy holds (refused before allocating),
-	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted, falls below the
+	/// [`Error::Timestamp`] if the timestamp can't be converted, falls below the
 	/// previous frame's, or reaches the start of a group above this one, or [`Error::Closed`]
 	/// once the group finished.
 	///
@@ -675,7 +677,7 @@ impl Producer {
 		let (info, buf, admission) = match opened {
 			Ok(opened) => opened,
 			Err(err) => {
-				let _ = self.handle.abort(err.clone());
+				let _ = self.handle.abort(err.clone().wire_timestamp());
 				return Err(err);
 			}
 		};
@@ -941,7 +943,7 @@ impl Producer {
 	/// [`crate::track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
 	/// start, so no successor may start before `end`. An `end` below the group's start, below
 	/// any of its frames' timestamps, or past the start of a group above it on its track is
-	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
+	/// [`Error::Timestamp`], which aborts the group; one equal to either of the
 	/// first two is a group that presents no further. Fails with the abort error if the group
 	/// was already aborted, and with [`Error::InvalidRange`] on a copy bounded to the group's
 	/// first frames once it holds them all, since it can't say where the rest ends.
@@ -984,7 +986,7 @@ impl Producer {
 			Err(err) => {
 				// An abort may reach the track, which no spans guard may wait on.
 				drop(spans);
-				let _ = self.handle.abort(err.clone());
+				let _ = self.handle.abort(err.clone().wire_timestamp());
 				return Err(err);
 			}
 		};

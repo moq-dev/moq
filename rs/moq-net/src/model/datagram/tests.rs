@@ -61,7 +61,7 @@ fn datagrams_are_delivered_in_arrival_order_whatever_their_key() {
 fn a_legacy_key_rides_beside_the_datagram() {
 	let mut producer = Info::default().with_timescale(Timescale::MILLI).produce("dg");
 	let mut consumer = producer.consume();
-	producer.write_wire(Datagram::new(ms(5), "a"), 42).unwrap();
+	producer.write_received(Datagram::new(ms(5), "a"), Some(42)).unwrap();
 	producer.write(Datagram::new(ms(5), "b")).unwrap();
 	let waiter = kio::Waiter::noop();
 	let Poll::Ready(Ok(Some((first, wire)))) = consumer.poll_recv_wire(&waiter) else {
@@ -249,7 +249,7 @@ fn timestamps_must_match_the_track() {
 	let mut consumer = timed.consume();
 	assert!(matches!(
 		timed.write(Datagram::new(seq(0), "x")),
-		Err(Error::Stream(crate::StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	timed
 		.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x"))
@@ -262,7 +262,7 @@ fn timestamps_must_match_the_track() {
 	let mut untimed = Info::default().produce("dg");
 	assert!(matches!(
 		untimed.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x")),
-		Err(Error::Stream(crate::StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	untimed.write(Datagram::new(seq(4), "x")).unwrap();
 }
@@ -389,4 +389,17 @@ fn a_request_resolves_its_consumers() {
 		consumer.poll_info(&kio::Waiter::noop()),
 		Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))
 	));
+}
+
+/// A peer's datagram that does not fit the track keeps the wire code, unlike a local write.
+#[test]
+fn a_received_mismatch_keeps_its_wire_code() {
+	let mut untimed = Info::default().produce("dg");
+	for wire in [None, Some(7)] {
+		let datagram = Datagram::new(Timestamp::from_secs(1).unwrap(), "x");
+		assert!(matches!(
+			untimed.write_received(datagram, wire),
+			Err(Error::Stream(crate::StreamError::TimestampMismatch))
+		));
+	}
 }

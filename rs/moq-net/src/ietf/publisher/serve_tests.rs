@@ -58,7 +58,7 @@ async fn datagrams_beside_a_stream_track_stop_where_the_kinds_are_apart() {
 			if apart {
 				datagrams.write(dg).unwrap();
 			} else {
-				datagrams.write_wire(dg, key as u64).unwrap();
+				datagrams.write_received(dg, Some(key as u64)).unwrap();
 			}
 			// Retraction leaves this subscription in flight on its last source.
 			if key == 2 {

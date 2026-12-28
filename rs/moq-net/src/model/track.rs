@@ -13,7 +13,7 @@
 //!
 //! The track is closed with [Error] when all writers or readers are dropped.
 
-use crate::{Error, Result, StreamError, Timescale, Timestamp, coding, util::SendCell};
+use crate::{Error, Result, StreamError, Timescale, Timestamp, TimestampError, coding, util::SendCell};
 use crate::{broadcast, cache, frame, group, stats};
 use std::sync::Mutex;
 
@@ -203,7 +203,7 @@ pub struct Info {
 	///
 	/// A track is all timed or all untimed: every frame on a timed track
 	/// carries a timestamp, none on an untimed one does, and a write that doesn't match
-	/// is refused with [`StreamError::TimestampMismatch`]. Defaults to `None` (untimed). On
+	/// is refused with [`Error::Timestamp`]. Defaults to `None` (untimed). On
 	/// Lite05+ it is reported in TRACK_INFO and the publisher zigzag-delta encodes
 	/// per-frame timestamps at this scale on the wire; on moq-transport it is the
 	/// `ID_TIMESCALE` (`0x40B70`) Track Property. A track received without one (pre-Lite05
@@ -411,26 +411,31 @@ impl Info {
 	///
 	/// A track is all timed or all scale-less, so a frame must match it: a scaled timestamp
 	/// on a scale-less track, or an [unscaled](Timestamp::unscaled) one on a timed track, is
-	/// [`StreamError::TimestampMismatch`], as is a timestamp the track's scale can't hold. A writer
+	/// [`Error::Timestamp`], as is a timestamp the track's scale can't hold. A writer
 	/// that changes state before its frame reaches the track, such as signing or encrypting
 	/// it, rescales first so a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
 		match (timestamp.scale(), self.timescale) {
 			(Some(_), Some(timescale)) => timestamp
 				.convert(timescale)
-				.map_err(|_| Error::Stream(StreamError::TimestampMismatch)),
+				.map_err(|_| TimestampError::Overflow.into()),
 			(None, None) => Ok(timestamp),
-			_ => Err(Error::Stream(StreamError::TimestampMismatch)),
+			(Some(_), None) => Err(TimestampError::Untimed.into()),
+			(None, Some(_)) => Err(TimestampError::Unscaled.into()),
 		}
 	}
 
 	/// [`Self::rescale`] for a frame of group `key`: a scale-less track's frame carries its
-	/// group's key, so any other is [`StreamError::TimestampMismatch`]. A writer that changes state
+	/// group's key, so any other is [`Error::Timestamp`]. A writer that changes state
 	/// before its frame reaches the group checks this first, as with [`Self::rescale`].
 	pub fn rescale_in(&self, timestamp: Timestamp, key: u64) -> Result<Timestamp> {
 		let timestamp = self.rescale(timestamp)?;
 		match timestamp.scale() {
-			None if timestamp.value() != key => Err(Error::Stream(StreamError::TimestampMismatch)),
+			None if timestamp.value() != key => Err(TimestampError::Key {
+				timestamp,
+				key: Timestamp::unscaled(key),
+			}
+			.into()),
 			_ => Ok(timestamp),
 		}
 	}

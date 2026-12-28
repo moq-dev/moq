@@ -148,11 +148,11 @@ impl<E: CatalogExt> IntoRendition<E, JsonConfig> for Config {
 /// Fix `config`'s mode.
 ///
 /// Errors on a `broadcast` reference, which would point consumers away from the track this
-/// publishes, and with [`moq_net::StreamError::TimestampMismatch`] on a track without a timescale, which
+/// publishes, and with [`moq_net::TimestampError::Untimed`] on a track without a timescale, which
 /// would refuse every timestamped write.
 fn prepare(track: &moq_net::track::Producer, config: &mut impl AsMut<JsonConfig>, mode: Mode) -> crate::Result<()> {
 	if track.info().timescale.is_none() {
-		return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
+		return Err(moq_net::Error::from(moq_net::TimestampError::Untimed).into());
 	}
 	let json = config.as_mut();
 	if json.broadcast.is_some() {
@@ -281,7 +281,7 @@ impl<T: Serialize> Stream<T> {
 	///
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
-	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::StreamError::TimestampMismatch`], or
+	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::Error::Timestamp`], or
 	/// [`moq_json::Error::DuplicateKey`] leaves both intact, since nothing was written.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		match self.inner.append(value, timestamp) {
@@ -289,8 +289,7 @@ impl<T: Serialize> Stream<T> {
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
 				err @ (moq_json::Error::Net(
-					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
-					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge) | moq_net::Error::Timestamp(_),
 				)
 				| moq_json::Error::DuplicateKey),
 			) => Err(err.into()),
@@ -1060,14 +1059,14 @@ mod test {
 
 		assert!(matches!(
 			catalog.json_stream::<Value>(untimed(&mut broadcast, "chat"), Config::default()),
-			Err(crate::Error::Moq(moq_net::Error::Stream(
-				moq_net::StreamError::TimestampMismatch
+			Err(crate::Error::Moq(moq_net::Error::Timestamp(
+				moq_net::TimestampError::Untimed
 			)))
 		));
 		assert!(matches!(
 			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default()),
-			Err(crate::Error::Moq(moq_net::Error::Stream(
-				moq_net::StreamError::TimestampMismatch
+			Err(crate::Error::Moq(moq_net::Error::Timestamp(
+				moq_net::TimestampError::Untimed
 			)))
 		));
 		assert!(catalog.snapshot().json.tracks.is_empty());

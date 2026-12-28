@@ -21,7 +21,7 @@ Implementation guidance:
   - Do NOT refuse peer-supplied GOAWAY redirect URIs carrying `?jwt=` alongside configured `tokens`: keep the existing redirect credential path in `moq-net` (`tokens.rs`) so a GOAWAY redirect's `?jwt=` serves as that dial's connection credential while configured `tokens` continue riding in-band AUTH (and document this explicitly).
   - Decide explicitly how a lone empty `?jwt=` on a caller-configured URL is treated (refuse any `jwt` query param beside `tokens`, matching `js/net/src/connection/connect.ts:413`'s `url.searchParams.has("jwt")`, so Rust and JS share one unambiguous rule).
 - **`moq-ffi` and all retained bindings (`rs/moq-ffi/src/session.rs`, `py/`, `go/`, `swift/`, `kt/`, `cpp/`, `c/`)**:
-  - Surface the caller-config refusal as `MoqError::Config` (or `MoqError::Refused` per [moq-ffi MoqError variants for refused connects and invalid local writes](/quest/0.23/ffi-refused-error.md), with `MoqRetry::Never`), update docstrings on `MoqClientConfig::tokens` and every binding wrapper, and run `just test interop --all`.
+  - Surface the caller-config refusal as `MoqError::Config` (or `MoqError::Refused`, with `MoqRetry::Never`), update docstrings on `MoqClientConfig::tokens` and every binding wrapper, and run `just test interop --all`.
 - **JS (`js/net/src/connection/connect.ts`, `js/net/src/connection/reload.ts`, `js/net/src/connection/tokens.ts`)**:
   - Check caller-configured URLs at the public `connect()` and `Connection` (`Reload`) entry points (NOT unconditionally on redirect dials inside `establish()`): throw `TypeError` when caller-configured `url` or `websocket?.url` has `?jwt=` beside non-empty `tokens` or `dials`, matching `setupToken`.
   - Keep `Reload`'s GOAWAY redirect path (`reload.ts:746-750`) passing a redirect URI's `?jwt=` alongside configured `tokens` into `establish()` without throwing (using an internal flag or validating caller-configured URLs before the redirect loop), and keep the redirect `?jwt=` + AUTH branch in `tokens.ts` intact and tested.
@@ -34,6 +34,5 @@ Public API: breaking in `moq-tokio`, `moq-net`, `moq-ffi` (+ all retained bindin
 
 ## Related
 
-- [moq-ffi MoqError variants for refused connects and invalid local writes](/quest/0.23/ffi-refused-error.md) - `0.23` FFI non-retryable error mapping
 - [Redesign URL redaction and cross-language JWT renewal in 0.23](/quest/0.23.x/url-redaction-and-auth-renew.md) - `0.23` successor for reverted `#14496`
 - [Gapless credential switch on live connections](/quest/0.24/connection-credential-switch.md) - `0.24` credential handover work

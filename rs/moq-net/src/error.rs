@@ -1,4 +1,4 @@
-use crate::coding;
+use crate::{Timestamp, Usable, coding};
 
 /// A code sent when terminating the session.
 ///
@@ -296,6 +296,85 @@ impl StreamError {
 	}
 }
 
+/// Why a track refused the timestamp of a local write, wrapped by [`Error::Timestamp`].
+///
+/// The write changed nothing, except that a streamed frame
+/// ([`group::Producer::create_frame`](crate::group::Producer::create_frame)) or an end
+/// ([`group::Producer::finish_at`](crate::group::Producer::finish_at)) takes its group with it.
+/// Every timestamp is in the track's timescale, so one built at a finer scale reads as the
+/// tick it rounded down to.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TimestampError {
+	/// A group starts at or before the newest group, or inside the span of the group below it.
+	/// Two reads of a clock can land on one tick of a coarse timescale.
+	#[error(
+		"a group can't start at {start:?}{}: stamp it at or after {}",
+		.newest.map(|newest| format!(", with the newest group at {newest:?}")).unwrap_or_default(),
+		Usable(*.lowest)
+	)]
+	Start {
+		/// The refused start.
+		start: Timestamp,
+		/// The start of the newest group the write had to follow, or `None` when the track only
+		/// skipped starts.
+		newest: Option<Timestamp>,
+		/// The lowest start an append still takes. For a group created out of order, the lowest
+		/// one past the group below.
+		lowest: Timestamp,
+	},
+
+	/// A frame is below the frame before it. A group's timestamps never decrease, so a stream
+	/// with B-frames stamps decode time.
+	#[error("a frame can't go back to {timestamp:?}: stamp it at or after the previous frame's {}", Usable(*.latest))]
+	Frame {
+		/// The refused timestamp.
+		timestamp: Timestamp,
+		/// The previous frame's timestamp.
+		latest: Timestamp,
+	},
+
+	/// A group's end is below its start or its latest frame.
+	#[error("a group can't end at {end:?}: end it at or after {}", Usable(*.latest))]
+	End {
+		/// The refused end.
+		end: Timestamp,
+		/// The group's latest frame, or its start when it holds none.
+		latest: Timestamp,
+	},
+
+	/// A frame, start, or end runs into the group above it, whose start bounds the groups below.
+	#[error("{timestamp:?} runs into the next group: stay below its start at {next:?}")]
+	Next {
+		/// The refused timestamp.
+		timestamp: Timestamp,
+		/// The start of the group above.
+		next: Timestamp,
+	},
+
+	/// A frame is not at its group's key: the first frame of a group created by key, or any
+	/// frame of a group on an untimed track.
+	#[error("a frame at {timestamp:?} doesn't match its group's key: stamp it at {}", Usable(*.key))]
+	Key {
+		/// The refused timestamp.
+		timestamp: Timestamp,
+		/// The group's key.
+		key: Timestamp,
+	},
+
+	/// The timestamp has a scale, but the track has none.
+	#[error("the track is untimed: use an unscaled timestamp, or create the track with a timescale")]
+	Untimed,
+
+	/// The timestamp has no scale, but the track has one.
+	#[error("the track is timed: use a timestamp with a scale, or create the track without a timescale")]
+	Unscaled,
+
+	/// The track's timescale can't hold the timestamp.
+	#[error("the timestamp is out of range for the track's timescale: use a smaller timestamp or a coarser timescale")]
+	Overflow,
+}
+
 /// Failures in this crate, both local conditions and codes received off the wire.
 ///
 /// A condition a registry names is [`Self::Session`] or [`Self::Stream`], whichever side
@@ -306,6 +385,8 @@ impl StreamError {
 /// failing under it.
 /// The flat variants are conditions only this side can find, such as [`Self::Lagged`],
 /// which is distinct from a peer’s TOO_FAR_BEHIND reset. A routed reader can recover either.
+/// So is [`Self::Timestamp`], a local write its track refused: a peer's frame that doesn't fit
+/// its track is `Stream(StreamError::TimestampMismatch)`, as is what readers of the group see.
 /// [`Self::Remote`] is an unrecognized request-rejection code (the IETF request registry),
 /// not a session or stream unknown.
 ///
@@ -450,6 +531,11 @@ pub enum Error {
 	/// or our own, stopped returning because open subscriptions hold it. Other versions wait.
 	#[error("insufficient bidirectional stream credit")]
 	StreamCredit,
+
+	/// The track refused a local write's timestamp, which says how to fix it. Distinct from
+	/// [`StreamError::TimestampMismatch`], a peer's frame that doesn't fit its track.
+	#[error(transparent)]
+	Timestamp(#[from] TimestampError),
 }
 
 impl Error {
@@ -573,6 +659,15 @@ impl Error {
 		}
 	}
 
+	/// A refused timestamp as the code it has on the wire, for content a peer sent and for the
+	/// readers of a group it ends: they see the same error whichever side wrote it.
+	pub(crate) fn wire_timestamp(self) -> Self {
+		match self {
+			Self::Timestamp(_) => Self::Stream(StreamError::TimestampMismatch),
+			err => err,
+		}
+	}
+
 	/// Whether the same source may deliver a fresh copy.
 	pub(crate) fn transient(&self) -> bool {
 		self.retry() == Retry::Same
@@ -657,7 +752,9 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::StreamCredit | Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
+			Error::StreamCredit | Error::Lagged | Error::InvalidRange | Error::MalformedTrack | Error::Timestamp(_) => {
+				Self::Internal
+			}
 			// A local drop has no dedicated wire code.
 			Error::Dropped => Self::Internal,
 		}
@@ -686,6 +783,7 @@ impl From<&Error> for StreamError {
 			Error::Expired => Self::Unauthorized,
 			Error::Timeout => Self::DeliveryTimeout,
 			Error::WrongSize => Self::WrongSize,
+			Error::Timestamp(_) => Self::TimestampMismatch,
 			Error::GoingAway => Self::GoingAway,
 			// Our own parse failure is, from the peer's side, a malformed track.
 			Error::Decode(_) | Error::BoundsExceeded(_) | Error::Path(_) | Error::MalformedTrack => {

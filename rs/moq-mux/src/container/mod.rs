@@ -256,14 +256,10 @@ pub(crate) fn decode_time(
 	presentation: moq_net::Timestamp,
 	delay: moq_net::Timestamp,
 ) -> Result<moq_net::Timestamp, moq_net::Error> {
-	let scale = presentation
-		.scale()
-		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
-	let delay = delay
-		.convert(scale)
-		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let scale = presentation.scale().ok_or(moq_net::TimestampError::Unscaled)?;
+	let delay = delay.convert(scale).map_err(|_| moq_net::TimestampError::Overflow)?;
 	moq_net::Timestamp::new(presentation.value().saturating_sub(delay.value()), scale)
-		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		.map_err(|_| moq_net::TimestampError::Overflow.into())
 }
 
 /// Whether `left` is before `right` at full precision, a tie across scales included as not

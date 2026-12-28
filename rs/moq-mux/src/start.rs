@@ -4,7 +4,7 @@
 
 /// The start of a group whose first frame is at `timestamp`, its timescale, and the newest start
 /// on `track` when one is held: `timestamp` in the track's timescale. Refused with
-/// [`TimestampMismatch`](moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)) on a scale-less track or past the
+/// [`moq_net::Error::Timestamp`] on a scale-less track or past the
 /// timescale's range.
 fn of(
 	track: &moq_net::track::Producer,
@@ -13,7 +13,7 @@ fn of(
 	let start = track.info().rescale(timestamp)?;
 	let scale = start
 		.scale()
-		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+		.ok_or(moq_net::Error::from(moq_net::TimestampError::Untimed))?;
 	Ok((start, scale, track.largest().map(|largest| largest.group)))
 }
 
@@ -32,9 +32,9 @@ pub(crate) fn next(
 		(start, scale, Some(newest)) if start.value() <= newest => {
 			let bumped = newest
 				.checked_add(1)
-				.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				.ok_or(moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 			let at = moq_net::Timestamp::new(bumped, scale)
-				.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				.map_err(|_| moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 			Ok((bumped, at))
 		}
 		(start, _, _) => Ok((start.value(), timestamp)),
@@ -53,7 +53,7 @@ pub(crate) fn next_after(
 	let floor = floor(track, frame, ended)?;
 	if start.value() < floor {
 		let at = moq_net::Timestamp::new(floor, scale)
-			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+			.map_err(|_| moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 		return next(track, at);
 	}
 	next(track, timestamp)
@@ -87,7 +87,7 @@ fn floor(
 	let Some(frame) = frame else { return Ok(end) };
 	let next = key(track, frame)?
 		.checked_add(1)
-		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+		.ok_or(moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 	Ok(next.max(end))
 }
 
@@ -100,8 +100,7 @@ pub(crate) fn before(
 ) -> crate::Result<moq_net::Timestamp> {
 	let (start, scale, _) = of(track, edge)?;
 	let at = start.value().saturating_sub(1).max(floor(track, newest, ended)?);
-	let at = moq_net::Timestamp::new(at, scale)
-		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let at = moq_net::Timestamp::new(at, scale).map_err(|_| moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 	Ok(next(track, at)?.1)
 }
 

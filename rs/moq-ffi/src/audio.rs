@@ -588,7 +588,7 @@ impl MoqAudioProducer {
 		let frame = moq_audio::Frame::try_from(frame)?;
 		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
-		producer.write(&frame)?;
+		producer.write(&frame).map_err(MoqError::writing_audio)?;
 		Ok(())
 	}
 
@@ -615,7 +615,7 @@ impl MoqAudioProducer {
 		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
-		owner.keep(producer.finish()?);
+		owner.keep(producer.finish().map_err(MoqError::writing_audio)?);
 		Ok(())
 	}
 }

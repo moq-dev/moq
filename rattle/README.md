@@ -28,8 +28,9 @@ A `kixel_*` crate never depends on a `moq_*` one, and `moq_coding` knows no wire
 
 No Rust or JS uses them yet: the hand-written Rust is what ships, and Rattle proves only the port. A crate's `ported.txt`
 pins the Git hash of each file it ports. When one of those changes, `just rattle` fails until you carry the change into
-the crate and update the hash. `moq_coding` leaves out the decode errors for auth tokens and the encoder into a borrowed
-or fixed slice, though their files are pinned.
+the crate and update the hash. `moq_coding` leaves out the decode errors for auth tokens, the encoder into a borrowed or
+fixed slice, and the `Error` and `TimestampError` enums with the `Timestamp::tick` and
+`Usable` that only they use, though their files are pinned.
 
 `just rattle` checks them all: those hashes, that `https://mir.moq.dev` has the MIR each commits the hash of, and, on
 x86-64 and ARM64 Linux, that they prove. `just check` runs it when this folder, a ported file, `snek.toml`, or the

@@ -22,12 +22,7 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 	let largest =
 		|track: &mut moq_net::track::Consumer| track.largest().now_or_never().flatten().map(|position| position.group);
 	let refused = |result: crate::Result<()>| {
-		assert!(matches!(
-			result,
-			Err(crate::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::TimestampMismatch
-			)))
-		));
+		assert!(matches!(result, Err(crate::Error::Net(moq_net::Error::Timestamp(_)))));
 	};
 
 	refused(producer.push(&rec(1), huge));

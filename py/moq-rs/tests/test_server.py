@@ -203,6 +203,12 @@ async def test_failing_first_dial_fails_enter():
                 pass
         assert client.session is None
 
+    # No transport dials this scheme, so dialing again never works.
+    client = moq.Client("gopher://127.0.0.1:1")
+    with pytest.raises(moq.Error.Refused):
+        async with client:
+            pass
+
 
 async def test_viewers_watch_update_and_target():
     """Viewers are wired through the session; the moq-ffi tests cover how the estimate divides."""

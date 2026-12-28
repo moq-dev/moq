@@ -52,7 +52,8 @@ var (
 	ErrDropped = ffi.ErrMoqErrorDropped
 	// ErrBusy is returned when a call races an in-flight call on the same handle, such as a second video Write before the first returns.
 	ErrBusy = ffi.ErrMoqErrorBusy
-	// ErrConnect is returned when establishing a client session fails.
+	// ErrConnect is returned when establishing a client session fails for now. A dial that can
+	// never work matches no sentinel: RetryOf answers RetryNever.
 	ErrConnect = ffi.ErrMoqErrorConnect
 	// ErrBind is returned when the server fails to bind its listening address.
 	ErrBind = ffi.ErrMoqErrorBind

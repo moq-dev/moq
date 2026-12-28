@@ -42,7 +42,7 @@ async fn video_publish_named_track() {
 			},
 			init()
 		),
-		Err(MoqError::Codec { .. })
+		Err(MoqError::Duplicate)
 	));
 
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
@@ -1155,4 +1155,33 @@ async fn video_subscribe_configuration_boundary() {
 		}
 	}
 	broadcast.close().unwrap();
+}
+
+/// An encoded frame below the previous group is the caller's mistake, not a bitstream failure.
+#[tokio::test]
+async fn an_encoded_rewind_is_invalid() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = MoqMediaTrackProducer::video(
+		&broadcast,
+		MoqMediaTarget::Named { name: None },
+		video_init(MoqVideoFormat::h264(), h264_init()),
+	)
+	.unwrap();
+	let keyframe = |value| {
+		let mut payload = h264_init();
+		payload.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+		MoqFrame {
+			payload,
+			timestamp: MoqTimestamp {
+				value,
+				scale: Some(1_000_000),
+			},
+		}
+	};
+	track.write_frame(keyframe(2_000_000)).unwrap();
+	let err = track.write_frame(keyframe(1_000_000)).unwrap_err();
+	assert!(
+		matches!(&err, MoqError::Invalid { reason } if reason.contains("stamp it later")),
+		"{err:?}"
+	);
 }

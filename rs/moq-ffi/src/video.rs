@@ -820,7 +820,7 @@ impl MoqVideoProducer {
 			.call(|mut lease| async move {
 				let surface = format.surface(size, frame.data).await?;
 				let frame = moq_video::Frame::new(timestamp, surface);
-				Ok::<_, MoqError>(lease.producer().write(frame).await?)
+				lease.producer().write(frame).await.map_err(MoqError::writing_video)
 			})
 			.await
 	}
@@ -901,7 +901,7 @@ impl MoqVideoProducer {
 			.call(|mut lease| async move {
 				// A failed drain already ended the track, so readers see the failure rather than a
 				// truncated stream that looks complete.
-				let finished = lease.take().finish().await?;
+				let finished = lease.take().finish().await.map_err(MoqError::writing_video)?;
 				// `Closed` once a close stopped this call, which then releases the track.
 				lease.phase.hold.owner()?.keep(finished);
 				Ok::<_, MoqError>(())
@@ -992,7 +992,13 @@ impl MoqVideoProducer {
 		// long as the codec takes to start.
 		let (target, catalog) = owner.with_state(|state| Ok((state.broadcast.clone(), state.catalog.clone())))?;
 		let producer = match request {
-			None => opening(async move { moq_video::encode::Producer::new(&target, catalog, options).await }).await?,
+			None => {
+				opening(async move {
+					let producer = moq_video::encode::Producer::new(&target, catalog, options).await;
+					producer.map_err(MoqError::publishing)
+				})
+				.await?
+			}
 			Some(request) => {
 				let (request, answering) = request.take_in(owner)?;
 				answering.settle(opening(moq_video::encode::Producer::requested(request, catalog, options)).await)?

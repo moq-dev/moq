@@ -703,11 +703,11 @@ impl Derived {
 			Some(last) if at.value() <= last.value() => {
 				let scale = last
 					.scale()
-					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+					.ok_or(moq_net::Error::from(moq_net::TimestampError::Untimed))?;
 				let next = last
 					.value()
 					.checked_add(1)
-					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+					.ok_or(moq_net::Error::from(moq_net::TimestampError::Overflow))?;
 				Ok(moq_net::Timestamp::new(next, scale)?)
 			}
 			_ => Ok(at),

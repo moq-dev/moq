@@ -1260,11 +1260,7 @@ impl MoqMediaTrackProducer {
 				init.format.track_suffix(),
 				|request| {
 					let import =
-						moq_mux::import::Track::audio(request, state.catalog.reserve(), init).map_err(|err| {
-							MoqError::Codec {
-								reason: format!("init failed: {err}"),
-							}
-						})?;
+						moq_mux::import::Track::audio(request, state.catalog.reserve(), init).map_err(init_failed)?;
 					MoqMediaTrackProducer::from_import(import, None, &broadcast.owner)
 				},
 			)
@@ -1294,11 +1290,7 @@ impl MoqMediaTrackProducer {
 				init.format.track_suffix(),
 				|request| {
 					let import =
-						moq_mux::import::Track::video(request, state.catalog.reserve(), init).map_err(|err| {
-							MoqError::Codec {
-								reason: format!("init failed: {err}"),
-							}
-						})?;
+						moq_mux::import::Track::video(request, state.catalog.reserve(), init).map_err(init_failed)?;
 					MoqMediaTrackProducer::from_import(import, Some(priority), &broadcast.owner)
 				},
 			)
@@ -1369,12 +1361,8 @@ impl MoqMediaTrackStreamProducer {
 				&state.broadcast,
 				init.format.track_suffix(),
 				|request| {
-					let import =
-						moq_mux::import::TrackStream::video(request, state.catalog.reserve(), init).map_err(|err| {
-							MoqError::Codec {
-								reason: format!("init failed: {err}"),
-							}
-						})?;
+					let import = moq_mux::import::TrackStream::video(request, state.catalog.reserve(), init)
+						.map_err(init_failed)?;
 					broadcast.owner.adopt(Arc::new(MoqMediaTrackStreamProducer {
 						inner: std::sync::Mutex::new(Some(MediaStreamProducer {
 							import: Box::new(import),
@@ -1434,7 +1422,7 @@ impl MoqMediaTrackProducer {
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 
 		if frame.timestamp.scale.is_none() {
-			return Err(MoqError::Codec {
+			return Err(MoqError::Invalid {
 				reason: "whole media frames require a scaled timestamp".into(),
 			});
 		}
@@ -1442,9 +1430,7 @@ impl MoqMediaTrackProducer {
 		media
 			.import
 			.decode(&frame.payload, Some(timestamp))
-			.map_err(|err| MoqError::Codec {
-				reason: format!("decode failed: {err}"),
-			})?;
+			.map_err(|err| write_failed("decode", err))?;
 
 		Ok(())
 	}
@@ -1503,9 +1489,7 @@ impl MoqMediaTrackProducer {
 		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
-		let finished = media.import.finish().map_err(|err| MoqError::Codec {
-			reason: format!("finish failed: {err}"),
-		})?;
+		let finished = media.import.finish().map_err(|err| write_failed("finish", err))?;
 		owner.keep(finished);
 		Ok(())
 	}
@@ -1647,16 +1631,34 @@ impl MoqMediaTrackStreamProducer {
 	}
 }
 
-/// Reserve the named track, or a unique one ending in the format's `suffix`.
+/// Reserve the named track, or a unique one ending in the format's `suffix`. A taken name is
+/// `Duplicate`.
 fn reserve_track(
 	broadcast: &moq_net::broadcast::Producer,
 	track: Option<String>,
 	suffix: &str,
 ) -> Result<moq_net::track::Request, MoqError> {
 	let name = track.unwrap_or_else(|| broadcast.unique_name(suffix));
-	broadcast.reserve_track(name.clone()).ok_or_else(|| MoqError::Codec {
-		reason: format!("init failed: the track {name} already exists"),
-	})
+	broadcast.reserve_track(name).ok_or(MoqError::Duplicate)
+}
+
+/// A failed write's error, keeping a timestamp the track refuses as `Invalid`.
+fn write_failed(op: &str, err: moq_mux::Error) -> MoqError {
+	let reason = format!("{op} failed: {err}");
+	match MoqError::writing(err) {
+		invalid @ MoqError::Invalid { .. } => invalid,
+		_ => MoqError::Codec { reason },
+	}
+}
+
+/// A failed import's error, keeping a rendition name the catalog already holds as `Duplicate`.
+fn init_failed(err: moq_mux::Error) -> MoqError {
+	match err {
+		moq_mux::Error::Hang(hang::Error::Duplicate(_)) => MoqError::Duplicate,
+		err => MoqError::Codec {
+			reason: format!("init failed: {err}"),
+		},
+	}
 }
 
 /// A catalog rendition: its ID (its key in the catalog) and its config.

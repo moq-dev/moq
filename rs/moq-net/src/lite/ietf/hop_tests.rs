@@ -473,7 +473,7 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 		let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 		assert!(matches!(
 			rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
-			Err(crate::Error::Stream(crate::StreamError::TimestampMismatch))
+			Err(crate::Error::Timestamp(_))
 		));
 		drop(sessions);
 	}

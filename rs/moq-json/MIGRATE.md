@@ -2,6 +2,12 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### A refused timestamp is `Error::Net(moq_net::Error::Timestamp(_))` ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+Match it where you matched `Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` on a write. Its `moq_net::TimestampError` names the mistake, and `Start` the lowest start the track still takes.
+
 ## 0.5 -> 0.22
 
 ### Writes take a value and a timestamp ([#8938](https://github.com/moq-dev/moq/pull/8938))

@@ -1612,10 +1612,10 @@ impl GroupState {
 	///
 	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 	/// moq-transport Object ID as their offset from the group's start: a frame below its
-	/// predecessor is [`StreamError::TimestampMismatch`].
+	/// predecessor is [`Error::Timestamp`].
 	///
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
-	/// [`StreamError::TimestampMismatch`] too, since lite-07 could not carry it.
+	/// [`Error::Timestamp`] too, since lite-07 could not carry it.
 	///
 	/// Frame 0 checked under an open local track (`admit`) must start at or past the span
 	/// below and before the start above, and its start then bounds its neighbors'; every frame
@@ -1636,21 +1636,25 @@ impl GroupState {
 		if let Timeline::Timed { latest, .. } = self.timeline
 			&& timestamp.value() < latest.value()
 		{
-			return Err(Error::Stream(StreamError::TimestampMismatch));
+			return Err(TimestampError::Frame { timestamp, latest }.into());
 		}
 		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
 		if first && self.keyed && timestamp.timed().is_some_and(|start| start.value() != key) {
-			return Err(Error::Stream(StreamError::TimestampMismatch));
+			return Err(TimestampError::Key {
+				timestamp,
+				key: Timestamp::tick(key, timestamp.scale()),
+			}
+			.into());
 		}
 		let origin = match (first && admit, self.origin) {
 			(true, _) => {
 				let neighbors = spans.neighbors(key, self.rule);
-				let origin = neighbors.admit(timestamp.value())?;
-				neighbors.frame(latest.value())?;
+				let origin = neighbors.admit(timestamp)?;
+				neighbors.frame(latest)?;
 				origin
 			}
 			(false, Origin::Unchecked) => Origin::Unchecked,
-			(false, origin) => spans.frame(key, latest.value(), self.rule).map(|()| origin)?,
+			(false, origin) => spans.frame(key, latest, self.rule).map(|()| origin)?,
 		};
 		Ok(Checked {
 			origin,

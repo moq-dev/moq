@@ -327,3 +327,33 @@ async fn a_relay_forwards_a_released_end_marker() {
 		}
 	}
 }
+
+/// A timestamp the track refuses is the peer's on a received group, so it keeps the wire code
+/// on every path a frame arrives by.
+#[test]
+fn a_received_mismatch_keeps_its_wire_code() {
+	use crate::track;
+
+	let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
+	let header = |timestamp| frame::Header::from(frame::Info { size: 1, timestamp });
+	let mismatch = |err: Option<Error>| {
+		assert!(
+			matches!(err, Some(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{err:?}"
+		);
+	};
+	for timestamp in [at(5), crate::Timestamp::unscaled(10)] {
+		let copy = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::timed(),
+		);
+		copy.received();
+		let Ok(track::Received::Group(group)) = copy.create_group_at(group::Info { start: 10 }, 0, 0..0) else {
+			panic!("the group opens");
+		};
+		let mut group = Group::new(group);
+		group.write_frame(frame::Frame::new(at(10), &b"x"[..])).unwrap();
+		mismatch(group.create_object(header(timestamp)).err());
+	}
+}

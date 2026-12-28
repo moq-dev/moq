@@ -24,9 +24,7 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 		for at in [key(), huge] {
 			assert!(matches!(
 				producer.append(&json!({ "n": 2 }), at),
-				Err(crate::Error::Net(moq_net::Error::Stream(
-					moq_net::StreamError::TimestampMismatch
-				)))
+				Err(crate::Error::Net(moq_net::Error::Timestamp(_)))
 			));
 		}
 	};

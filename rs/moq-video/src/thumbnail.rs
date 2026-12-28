@@ -297,10 +297,12 @@ impl Producer {
 							if let Some(last) = track.largest()
 								&& last.group >= at.value()
 							{
-								let mismatch = moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch);
 								Timestamp::new(
-									last.group.checked_add(1).ok_or_else(|| mismatch.clone())?,
-									at.scale().ok_or(mismatch)?,
+									last.group
+										.checked_add(1)
+										.ok_or(moq_net::Error::from(moq_net::TimestampError::Overflow))?,
+									at.scale()
+										.ok_or(moq_net::Error::from(moq_net::TimestampError::Untimed))?,
 								)?
 							} else {
 								at

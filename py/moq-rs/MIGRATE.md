@@ -2,6 +2,23 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+- `Error.Invalid` replaces `Error.Protocol` (kind `TIMESTAMP_MISMATCH`) for a timestamp you wrote that does not fit its track, and for a scaled `Range` time. It also replaces `Error.Codec` (encoded) and `Error.Mux` (raw) when a media write goes back before the previous group, and `Error.Codec` for an unscaled encoded frame. Its message names the fix. `Error.Protocol` still reports a peer's mismatch.
+- `Error.Duplicate` replaces `Error.Internal`, `Error.Media`, and `Error.Codec` for a track name the broadcast already holds.
+- `Error.Refused` replaces `Error.Connect` when dialing again cannot work, such as a URL no transport dials or a 404. Fix the URL instead of retrying; `retry(err)` answers `NEVER` for it, and `SAME` for `Error.Connect`.
+
+```python
+# Before
+except moq.Error.Protocol:
+    timestamp = later(timestamp)
+# After
+except moq.Error.Invalid:
+    timestamp = later(timestamp)
+```
+
 ## 0.22.0 -> 0.22.1
 
 ### Python 3.11 is the minimum ([#11817](https://github.com/moq-dev/moq/pull/11817))

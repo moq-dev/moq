@@ -49,8 +49,11 @@ impl Writer<'_> {
 			.as_ref()
 			.ok_or(Error::Stream(StreamError::NotFound))?
 			.rescale(timestamp)?;
-		let start = timestamp.value();
-		state.cache.spans().neighbors(start, Rule::Strict).admit(start)?;
+		state
+			.cache
+			.spans()
+			.neighbors(timestamp.value(), Rule::Strict)
+			.admit(timestamp)?;
 		Ok(timestamp)
 	}
 
@@ -636,7 +639,7 @@ impl Producer {
 	///
 	/// A timed track converts that timestamp into its timescale, as [`Self::write_frame`] does; a
 	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A timestamp that
-	/// doesn't match the track, or that its scale can't hold, is [`StreamError::TimestampMismatch`].
+	/// doesn't match the track, or that its scale can't hold, is [`Error::Timestamp`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
 	/// group that it never produced or dropped, from just past its previous append (from 0
@@ -645,7 +648,7 @@ impl Producer {
 	/// a drop. The skipped starts are then final: creating one is refused. A start at or before
 	/// a group this track holds, below an earlier append, or at or below the latest frame of the
 	/// group before it or inside that group's finished span ([`group::Producer::finish_at`]) is
-	/// [`StreamError::TimestampMismatch`], like a rewound frame (a skipped start is
+	/// [`Error::Timestamp`], like a rewound frame (a skipped start is
 	/// [`Error::Skipped`]), refused before the append skips or records anything.
 	///
 	/// The same broadcast, track, and group start must always name the same content.
@@ -723,8 +726,20 @@ impl Producer {
 		if start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
 		}
+		// Names the lowest start an append still takes, so one retry at it is enough.
+		let refused = |state: &TrackState| {
+			let tick = |key| Timestamp::tick(key, self.info.timescale);
+			let lowest = (state.next_key())
+				.max(state.data.production.appended.unwrap_or(0))
+				.max(state.cache.spans().neighbors(u64::MAX, Rule::Strict).lowest());
+			Error::from(TimestampError::Start {
+				start: tick(start),
+				newest: state.data.max_key.map(tick),
+				lowest: tick(state.past_skips(lowest)),
+			})
+		};
 		if state.data.max_key.is_some_and(|max| start <= max) {
-			return Err(Error::Stream(StreamError::TimestampMismatch));
+			return Err(refused(&state));
 		}
 		if let Some(fin) = state.final_key()
 			&& start >= fin
@@ -736,13 +751,12 @@ impl Producer {
 		}
 		// Below the head an append settled: the producer said it will not go back.
 		if state.data.production.appended.is_some_and(|head| start < head) {
-			return Err(Error::Stream(StreamError::TimestampMismatch));
+			return Err(refused(&state));
 		}
 		// Inside a neighbor's span, refused before the append records anything; frame 0 checks
 		// it again as it lands.
-		if let Some(first) = first
-			&& let Err(err) = state.cache.spans().neighbors(start, Rule::Strict).admit(start)
-		{
+		let overlaps = |first| (state.cache.spans().neighbors(start, Rule::Strict).admit(first)).is_err();
+		if let Some(first) = first.filter(|&first| overlaps(first)) {
 			// Only payload frames feed the ingress meter.
 			if !state.meta {
 				state
@@ -751,7 +765,7 @@ impl Producer {
 					.meter()
 					.opened(state.data.ingest.timing(), start, first);
 			}
-			return Err(err);
+			return Err(refused(&state));
 		}
 
 		let group = state.new_group(group::Info { start }, self.info.clone(), true);
@@ -2011,11 +2025,11 @@ impl Requests {
 	/// create it: an ordered reader waits on it, locally or through a relay. Once the last
 	/// handle drops, every such start is skipped, except those a fill already taken still
 	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
-	/// doesn't match the track with [`StreamError::TimestampMismatch`] (as
+	/// doesn't match the track with [`Error::Timestamp`] (as
 	/// [`Producer::write_frame`] says), and a request not yet accepted with [`StreamError::NotFound`](StreamError::NotFound).
 	/// Spans never overlap, so a start at or below a lower group's latest frame or inside its
 	/// finished span, or at or past a higher group's start, is
-	/// [`StreamError::TimestampMismatch`] too, refused before any group exists.
+	/// [`Error::Timestamp`] too, refused before any group exists.
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and

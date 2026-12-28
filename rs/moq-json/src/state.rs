@@ -207,7 +207,7 @@ impl Rolling {
 		Ok(())
 	}
 
-	/// `timestamp` at the track's timescale, or [`moq_net::StreamError::TimestampMismatch`] when it
+	/// `timestamp` at the track's timescale, or [`moq_net::Error::Timestamp`] when it
 	/// is unscaled on a timed track, scaled on a scale-less one, or beyond what the scale can hold.
 	///
 	/// Checked before encoding: found by `write_frame` instead, the mismatch would come after a
@@ -236,7 +236,7 @@ impl Rolling {
 	/// Write a keyframe as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::StreamError::TimestampMismatch`], and
+	/// A start at or before the newest group's is [`moq_net::Error::Timestamp`], and
 	/// a frame too large [`moq_net::StreamError::FrameTooLarge`]: both are refused before the
 	/// previous group closes, leaving no group behind.
 	pub(crate) fn write_keyframe(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {

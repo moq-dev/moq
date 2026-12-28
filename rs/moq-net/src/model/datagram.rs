@@ -43,7 +43,7 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::{Error, Result, Timescale, Timestamp, broadcast, clock::Instant, stats};
+use crate::{Error, Result, Timescale, Timestamp, TimestampError, broadcast, clock::Instant, stats};
 
 mod front;
 pub(crate) use front::{Front, Reading, Source};
@@ -134,7 +134,7 @@ pub struct Info {
 	/// Units per second of each datagram's timestamp, or `None` for a track without one.
 	///
 	/// A track is all timed or all untimed: a write that doesn't match is refused with
-	/// [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch).
+	/// [`Error::Timestamp`].
 	pub timescale: Option<Timescale>,
 	/// The publisher's priority for this track, higher first, defaulting to 0. It breaks
 	/// ties between subscriptions of equal subscriber priority.
@@ -157,16 +157,17 @@ impl Info {
 	/// `timestamp` at this track's [`timescale`](Self::timescale).
 	///
 	/// A track is all timed or all scale-less: a timestamp that doesn't match it, or one the
-	/// track's scale can't hold, is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). A writer that changes
+	/// track's scale can't hold, is [`Error::Timestamp`]. A writer that changes
 	/// state before its datagram reaches the track, such as encrypting it, rescales first so
 	/// a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
 		match (timestamp.scale(), self.timescale) {
 			(Some(_), Some(timescale)) => timestamp
 				.convert(timescale)
-				.map_err(|_| Error::Stream(crate::StreamError::TimestampMismatch)),
+				.map_err(|_| TimestampError::Overflow.into()),
 			(None, None) => Ok(timestamp),
-			_ => Err(Error::Stream(crate::StreamError::TimestampMismatch)),
+			(Some(_), None) => Err(TimestampError::Untimed.into()),
+			(None, Some(_)) => Err(TimestampError::Unscaled.into()),
 		}
 	}
 
@@ -455,16 +456,16 @@ impl Producer {
 	/// The same timestamp must always carry the same payload, and new content takes a fresh
 	/// one, as a group's start does; the track doesn't check, and delivers a repeat or an older
 	/// key, since datagrams are unordered. A timestamp that doesn't match the track's
-	/// [`timescale`](Info::timescale) is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). Keep payloads well under
+	/// [`timescale`](Info::timescale) is [`Error::Timestamp`]. Keep payloads well under
 	/// the 1200-byte minimum path MTU: a hop drops a datagram that does not fit.
 	pub fn write(&mut self, datagram: Datagram) -> Result<()> {
 		self.push(datagram, None)
 	}
 
-	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
-	/// kind of peer can send that key again.
-	pub(crate) fn write_wire(&mut self, datagram: Datagram, wire: u64) -> Result<()> {
-		self.push(datagram, Some(wire))
+	/// [`Self::write`] a datagram a peer sent. A legacy hop delivers it under a `wire` key, so a
+	/// hop to the same kind of peer can send that key again.
+	pub(crate) fn write_received(&mut self, datagram: Datagram, wire: Option<u64>) -> Result<()> {
+		self.push(datagram, wire).map_err(Error::wire_timestamp)
 	}
 
 	fn push(&mut self, mut datagram: Datagram, wire: Option<u64>) -> Result<()> {

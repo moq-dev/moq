@@ -58,10 +58,7 @@ fn a_frame_below_its_predecessor_is_refused() {
 			let label = format!("mode {mode}, start {start}");
 			match refused {
 				None => res.unwrap(),
-				Some(_) => assert!(
-					matches!(res, Err(Error::Stream(StreamError::TimestampMismatch))),
-					"{label}: {res:?}"
-				),
+				Some(_) => assert!(matches!(res, Err(Error::Timestamp(_))), "{label}: {res:?}"),
 			}
 			// A refused batch writes none of it.
 			let written = match (mode, refused) {
@@ -649,10 +646,7 @@ fn a_mismatched_frame_is_refused() {
 		let mut frames = frame::Buffer::<2>::new();
 		frames.push(Frame::new(time(timed), Bytes::from_static(b"a"))).unwrap();
 		frames.push(Frame::new(time(!timed), Bytes::from_static(b"b"))).unwrap();
-		assert!(matches!(
-			group.write_frames(&mut frames),
-			Err(Error::Stream(StreamError::TimestampMismatch))
-		));
+		assert!(matches!(group.write_frames(&mut frames), Err(Error::Timestamp(_))));
 		assert_eq!(frames.len(), 2, "a refused tail leaves the whole batch intact");
 		assert_eq!(group.frame_count(), 0, "a refused tail publishes no prefix");
 		assert!(!group.handle().is_aborted(), "a bad timestamp does not fail the group");
@@ -662,7 +656,7 @@ fn a_mismatched_frame_is_refused() {
 	let mut untimed = Info { start: 0 }.produce_untimed();
 	assert!(matches!(
 		untimed.write_frame(Frame::new(untimed.key_time(), Bytes::from_static(b"x"))),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 
 	let mut timed = Info { start: 0 }.produce();
@@ -671,19 +665,19 @@ fn a_mismatched_frame_is_refused() {
 			crate::Timestamp::unscaled(timed.start),
 			Bytes::from_static(b"x")
 		)),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	// A scale-less frame carries its group's key, so another key is a mismatch.
 	assert!(matches!(
 		untimed.write_frame(Frame::new(Timestamp::unscaled(1), Bytes::from_static(b"x"))),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	assert!(matches!(
 		timed.create_frame(frame::Info {
 			size: 1,
 			timestamp: Timestamp::unscaled(0)
 		}),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 }
 
@@ -695,20 +689,17 @@ fn a_timed_frame_0_off_its_key_is_refused() {
 	let mut group = Info { start: 100 }.produce().keyed();
 	assert!(matches!(
 		group.write_frame(Frame::new(at(101), Bytes::from_static(b"x"))),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	let mut frames = frame::Buffer::<1>::new();
 	frames.push(Frame::new(at(99), Bytes::from_static(b"x"))).unwrap();
-	assert!(matches!(
-		group.write_frames(&mut frames),
-		Err(Error::Stream(StreamError::TimestampMismatch))
-	));
+	assert!(matches!(group.write_frames(&mut frames), Err(Error::Timestamp(_))));
 	assert!(matches!(
 		Info { start: 100 }.produce().keyed().create_frame(frame::Info {
 			size: 1,
 			timestamp: at(101)
 		}),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	assert_eq!(group.frame_count(), 0);
 	group
@@ -3755,10 +3746,7 @@ async fn batch_writes_validate_the_whole_slice_and_restamp_each_frame() {
 		let mut reader = group.consume();
 		let mut invalid = frames.clone();
 		invalid[35].timestamp = Timestamp::ZERO;
-		assert!(matches!(
-			group.write_batch(&invalid),
-			Err(Error::Stream(StreamError::TimestampMismatch))
-		));
+		assert!(matches!(group.write_batch(&invalid), Err(Error::Timestamp(_))));
 		assert_eq!(reader.frame_count(), 0);
 		assert!(!group.handle.is_started());
 		kio::clock::sleep(std::time::Duration::from_millis(10)).await;

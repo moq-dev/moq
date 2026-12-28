@@ -154,7 +154,9 @@ pub enum MoqOrder {
 fn range_time(timestamp: MoqTimestamp) -> Result<u64, MoqError> {
 	match timestamp.scale {
 		None => Ok(timestamp.value),
-		Some(_) => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
+		Some(_) => Err(MoqError::Invalid {
+			reason: "a range's time must be unscaled, in the track's timescale".into(),
+		}),
 	}
 }
 

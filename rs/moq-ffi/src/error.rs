@@ -287,7 +287,8 @@ pub enum MoqError {
 	#[error("busy")]
 	Busy,
 
-	/// A connection could not be established.
+	/// A connection could not be established this time; dialing again may succeed. A failure
+	/// every later dial repeats is [`Self::Refused`].
 	#[error("connect: {reason}")]
 	Connect {
 		/// A diagnostic message describing the failure.
@@ -402,6 +403,28 @@ pub enum MoqError {
 		/// A diagnostic message describing the refusal.
 		reason: String,
 	},
+	/// A connection could not be established, and dialing again repeats the failure: no enabled
+	/// transport dials the URL, a GOAWAY redirect was refused, or the server settled on an HTTP
+	/// status such as 404. Fix the URL or the configuration instead of redialing. Refused
+	/// credentials are [`Self::Unauthorized`] or [`Self::Forbidden`].
+	#[error("refused: {reason}")]
+	Refused {
+		/// A diagnostic message describing the failure.
+		reason: String,
+	},
+	/// A local call passed a timestamp that does not fit its track: a group start at or before
+	/// the newest group, a frame below the one before it or below the previous group, or one whose timedness or range the
+	/// track's timescale does not hold. The reason names the fix. A peer's frame that does not
+	/// fit its track is [`Self::Protocol`] of kind [`MoqProtocolKind::TimestampMismatch`].
+	#[error("{reason}")]
+	Invalid {
+		/// A diagnostic message describing the refusal and the fix.
+		reason: String,
+	},
+	/// The broadcast already has a track of this name. Pick another name, or close the track
+	/// holding it.
+	#[error("the broadcast already has a track of this name")]
+	Duplicate,
 }
 
 /// What to do after a request failed, as [`moq_error_retry`] answers it. Mirrors
@@ -427,8 +450,9 @@ impl MoqError {
 	/// What to do after a request failed with this error: moq-net's `Error::retry` verdict.
 	///
 	/// Rebuilds the moq-net error this one came from, so moq-net's table decides. Any other
-	/// local failure, [`Self::Internal`] included, repeats on every attempt, except a failed
-	/// dial, a transport failure before the session existed, and [`Self::Busy`], which asks
+	/// local failure, [`Self::Internal`], [`Self::Refused`], [`Self::Invalid`], and
+	/// [`Self::Duplicate`] included, repeats on every attempt, except a dial that failed for now
+	/// ([`Self::Connect`]), a transport failure before the session existed, and [`Self::Busy`], which asks
 	/// the caller to try again. A session close answers [`MoqRetry::Same`] whatever its code,
 	/// so a caller deciding whether to reconnect checks [`Self::is_auth`] first.
 	pub fn retry(&self) -> MoqRetry {
@@ -461,6 +485,48 @@ impl MoqError {
 				MoqProtocolKind::Unauthorized | MoqProtocolKind::Expired | MoqProtocolKind::MalformedAuthToken
 			),
 			_ => false,
+		}
+	}
+
+	/// Why a local publish failed: a track name the broadcast already holds is
+	/// [`Self::Duplicate`].
+	///
+	/// For the calls that create a track, since moq-net raises the same error for a fill stream
+	/// a peer repeats, which stays [`Self::Internal`].
+	pub(crate) fn publishing(err: moq_video::Error) -> Self {
+		match err {
+			moq_video::Error::Net(moq_net::Error::Duplicate) => Self::Duplicate,
+			err => err.into(),
+		}
+	}
+
+	/// Why a write of a frame the caller stamped failed: a timestamp its track refuses, or one
+	/// below the previous group's start, is [`Self::Invalid`].
+	///
+	/// For writes only, since a consumer raises the same rewind for a peer's frame, which stays
+	/// [`Self::Mux`].
+	pub(crate) fn writing(err: moq_mux::Error) -> Self {
+		match err {
+			moq_mux::Error::TimestampRewind(err) => Self::Invalid {
+				reason: format!("{err}: stamp it later, or start a new broadcast if the source restarted"),
+			},
+			err => err.into(),
+		}
+	}
+
+	/// [`writing`](Self::writing) for raw audio.
+	pub(crate) fn writing_audio(err: moq_audio::Error) -> Self {
+		match err {
+			moq_audio::Error::Mux(err) => Self::writing(err),
+			err => err.into(),
+		}
+	}
+
+	/// [`writing`](Self::writing) for raw video.
+	pub(crate) fn writing_video(err: moq_video::Error) -> Self {
+		match err {
+			moq_video::Error::Mux(err) => Self::writing(err),
+			err => err.into(),
 		}
 	}
 
@@ -513,6 +579,9 @@ impl From<moq_net::Error> for MoqError {
 			moq_net::Error::Session(moq_net::SessionError::GoawayTimeout) => Self::Protocol {
 				details: MoqProtocolError::from_session(&moq_net::SessionError::GoawayTimeout),
 			},
+			moq_net::Error::Timestamp(err) => Self::Invalid {
+				reason: err.to_string(),
+			},
 			moq_net::Error::Session(err) => Self::Protocol {
 				details: MoqProtocolError::from_session(&err),
 			},
@@ -545,6 +614,7 @@ impl From<hang::Error> for MoqError {
 		match err {
 			hang::Error::Moq(err) => err.into(),
 			hang::Error::UnsupportedVersion(version) => Self::UnsupportedCatalog { version },
+			hang::Error::Duplicate(_) => Self::Duplicate,
 			err => Self::Media {
 				reason: err.to_string(),
 			},
@@ -1004,6 +1074,7 @@ mod tests {
 			Error::Lagged,
 			Error::Remote(0x7),
 			Error::Dropped,
+			Error::Timestamp(moq_net::TimestampError::Untimed),
 		];
 		errors.extend((0..0x50).map(|code| Error::Session(SessionError::from_code(code))));
 		errors.extend((0..0x50).map(|code| Error::Stream(StreamError::from_code(code))));
@@ -1014,6 +1085,80 @@ mod tests {
 				_ => MoqRetry::Never,
 			};
 			assert_eq!(MoqError::from(err.clone()).retry(), expected, "{err:?}");
+		}
+	}
+
+	/// A timestamp this side got wrong is the caller's to fix, with moq-net's advice, while the
+	/// same mismatch from a peer keeps its code.
+	#[test]
+	fn a_local_timestamp_is_invalid_and_a_peers_is_a_protocol_error() {
+		use moq_net::{Error, StreamError, TimestampError};
+
+		let local = TimestampError::Unscaled;
+		for err in [
+			MoqError::from(Error::from(local.clone())),
+			MoqError::from(moq_json::Error::Net(local.clone().into())),
+			MoqError::from(moq_mux::Error::Moq(local.clone().into())),
+			MoqError::from(moq_audio::Error::Net(local.clone().into())),
+			MoqError::from(moq_video::Error::Net(local.clone().into())),
+		] {
+			assert!(
+				matches!(&err, MoqError::Invalid { reason } if *reason == local.to_string()),
+				"{err:?}"
+			);
+			assert_eq!(err.retry(), MoqRetry::Never);
+			assert!(!err.is_auth() && !err.is_shutdown());
+		}
+
+		let MoqError::Protocol { details } = MoqError::from(Error::Stream(StreamError::TimestampMismatch)) else {
+			panic!("a peer's mismatch lost its code");
+		};
+		assert_eq!(details.scope, MoqErrorScope::Stream);
+		assert_eq!(details.kind, MoqProtocolKind::TimestampMismatch);
+	}
+
+	/// A rewind is the caller's mistake on a write, while a read of a peer's stays `Mux`.
+	#[test]
+	fn a_rewind_is_invalid_only_on_a_write() {
+		let rewind = || {
+			let at = |millis| moq_net::Timestamp::from_millis(millis).unwrap();
+			moq_mux::Error::from(moq_mux::container::TimestampRewind {
+				timestamp: at(1),
+				floor: at(2),
+			})
+		};
+		for err in [
+			MoqError::writing(rewind()),
+			MoqError::writing_audio(moq_audio::Error::Mux(rewind())),
+			MoqError::writing_video(moq_video::Error::Mux(rewind())),
+		] {
+			assert!(matches!(err, MoqError::Invalid { .. }), "{err:?}");
+		}
+		assert!(matches!(MoqError::from(rewind()), MoqError::Mux { .. }));
+	}
+
+	/// Only a call that creates a track reads a duplicate as the name's: moq-net raises the same
+	/// error for a fill stream a peer repeats.
+	#[test]
+	fn a_duplicate_is_a_track_name_only_where_one_is_created() {
+		use moq_net::Error;
+
+		for err in [
+			MoqError::publishing(moq_video::Error::Net(Error::Duplicate)),
+			MoqError::from(hang::Error::Duplicate("video".into())),
+			MoqError::from(moq_mux::Error::Hang(hang::Error::Duplicate("video".into()))),
+			MoqError::from(moq_audio::Error::Hang(hang::Error::Duplicate("audio".into()))),
+		] {
+			assert!(matches!(err, MoqError::Duplicate), "{err:?}");
+			assert_eq!(err.retry(), MoqRetry::Never);
+			assert!(!err.is_auth() && !err.is_shutdown());
+		}
+		for err in [
+			MoqError::from(Error::Duplicate),
+			MoqError::from(moq_video::Error::Net(Error::Duplicate)),
+			MoqError::from(moq_mux::Error::Moq(Error::Duplicate)),
+		] {
+			assert!(matches!(err, MoqError::Internal { .. }), "{err:?}");
 		}
 	}
 
@@ -1035,6 +1180,9 @@ mod tests {
 		for err in [
 			MoqError::Closed,
 			MoqError::NotFound,
+			MoqError::Refused {
+				reason: "not found".into(),
+			},
 			Error::Session(SessionError::TooManyRequests).into(),
 			Error::Transport("reset".into()).into(),
 		] {

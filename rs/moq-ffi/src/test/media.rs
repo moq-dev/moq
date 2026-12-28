@@ -76,7 +76,7 @@ async fn whole_media_frames_require_the_callers_timestamp() {
 			payload: b"opus frame".to_vec(),
 			timestamp: MoqTimestamp::unscaled(0)
 		}),
-		Err(MoqError::Codec { .. })
+		Err(MoqError::Invalid { .. })
 	));
 	media
 		.write_frame(MoqFrame {

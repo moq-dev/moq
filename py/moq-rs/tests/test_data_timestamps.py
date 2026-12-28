@@ -26,7 +26,7 @@ async def test_raw_timestamps_are_exact():
     unscaled = broadcast.publish_track("events", moq.TrackInfo(timescale=None))
     unscaled_consumer = unscaled.consume()
     # A scale-less track's frame carries its group key, and refuses time.
-    with pytest.raises(moq.Error.Protocol):
+    with pytest.raises(moq.Error.Invalid):
         unscaled.write_frame(b"event", moq.Timestamp(0, 90_000))
     unscaled.write_frame(b"event", moq.Timestamp.unscaled(0))
     frame = await asyncio.wait_for(unscaled_consumer.read_frame(), timeout=5.0)
@@ -34,7 +34,7 @@ async def test_raw_timestamps_are_exact():
     assert frame.timestamp == moq.Timestamp.unscaled(0)
     assert frame.timestamp.scale is None
     # A timed track refuses a group key.
-    with pytest.raises(moq.Error.Protocol):
+    with pytest.raises(moq.Error.Invalid):
         track.write_frame(b"frame", moq.Timestamp.unscaled(2))
 
     for invalid in [moq.Timestamp(0, 0), moq.Timestamp(0, 1 << 62), moq.Timestamp(1 << 61, 90_000)]:
@@ -104,7 +104,7 @@ def test_whole_media_frames_require_the_callers_timestamp():
     producer = moq.media.TrackProducer.audio(
         broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=head)
     )
-    with pytest.raises(moq.Error.Codec, match="timestamp"):
+    with pytest.raises(moq.Error.Invalid, match="timestamp"):
         producer._inner.write_frame(
             moq_ffi.MoqFrame(payload=b"opus frame", timestamp=moq_ffi.MoqTimestamp(value=0, scale=None))
         )

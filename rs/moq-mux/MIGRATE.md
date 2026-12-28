@@ -2,6 +2,13 @@
 
 How to adopt new APIs and update for breaking changes, newest first.
 
+## 0.22 -> 0.23
+
+### A refused timestamp is `Error::Moq(moq_net::Error::Timestamp(_))` ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+Match it where you matched `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` on a write, or on `json_snapshot` and `json_stream` over an untimed track. A read of a peer's bad frame keeps the old error.
+A raw container refuses a frame whose `decode` differs from its `timestamp` with `Error::UnsupportedContainer`.
+
 ## 0.10 -> 0.22
 
 ### Container reads yield `container::Read` ([#5288](https://github.com/moq-dev/moq/pull/5288), [#10084](https://github.com/moq-dev/moq/pull/10084))

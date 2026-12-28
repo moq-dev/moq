@@ -578,7 +578,7 @@ impl MoqBroadcastProducer {
 			let track = state
 				.broadcast
 				.create_track(name, Some(info))
-				.ok_or(moq_net::Error::Duplicate)?;
+				.ok_or(MoqError::Duplicate)?;
 			MoqTrackProducer::child(track, &self.owner)
 		})
 	}
@@ -1191,7 +1191,7 @@ impl MoqTrackProducer {
 	/// [`write_frame`](Self::write_frame) does; a scale-less track takes the
 	/// [unscaled](crate::media::MoqTimestamp::unscaled) group key. A timestamp at or before a group the track
 	/// holds, or one that doesn't match the track, is refused with
-	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
+	/// `Invalid`, whose reason names the lowest start the track takes.
 	pub fn append_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
@@ -1207,7 +1207,7 @@ impl MoqTrackProducer {
 	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
 	/// match its track's timedness, otherwise it is refused with
-	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
+	/// `Invalid`.
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
@@ -1346,8 +1346,7 @@ impl MoqGroupProducer {
 	///
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
 	/// match its track's timedness and not fall below the group's previous frame, otherwise it is
-	/// refused with
-	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch). A
+	/// refused with `Invalid`. A
 	/// reordered (B-frame) stream publishes through a media container whose payload carries its
 	/// presentation time.
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
@@ -1415,7 +1414,7 @@ impl MoqGroupProducer {
 	/// Mark the group as complete with its exclusive `end` in its track's timescale.
 	///
 	/// No other group may start before `end`. An `end` below the group's start or below any of
-	/// its frames' timestamps aborts the group and fails with `TimestampMismatch`.
+	/// its frames' timestamps aborts the group and fails with `Invalid`.
 	/// The handle remains so a later [`abort`](Self::abort) can still run.
 	pub fn finish_at(&self, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();

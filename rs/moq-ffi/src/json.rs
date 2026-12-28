@@ -677,7 +677,9 @@ impl MoqJsonWindowProducer {
 		let config = config.try_into()?;
 		let this = track.adopt(|Adopted { raw, owner, .. }| {
 			if raw.info().timescale.is_none() {
-				return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
+				return Err(MoqError::Invalid {
+					reason: "every window edit is timed, so its track needs a timescale".into(),
+				});
 			}
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(moq_json::window::Producer::new(

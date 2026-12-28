@@ -192,6 +192,11 @@ def test_retry_helper_classifies_errors():
     assert moq.retry(moq.Error.Dropped()) == moq.Retry.SAME
     assert moq.retry(moq.Error.Busy()) == moq.Retry.SAME
     assert moq.retry(moq.Error.NotFound()) == moq.Retry.NEVER
+    assert moq.retry(moq.Error.Connect(reason="timed out")) == moq.Retry.SAME
+    local = [moq.Error.Refused(reason="404"), moq.Error.Invalid(reason="rewound"), moq.Error.Duplicate()]
+    for err in local:
+        assert moq.retry(err) == moq.Retry.NEVER
+        assert not moq.is_auth(err) and not moq.is_shutdown(err)
     details = moq.ProtocolError(scope=moq.ErrorScope.STREAM, code=0x3A, kind=moq.ProtocolKind.SKIP, message="x")
     assert moq.retry(moq.Error.Protocol(details)) in set(moq.Retry)
     assert moq.retry(RuntimeError("nope")) is None
@@ -203,6 +208,20 @@ def test_error_str_is_rust_display():
     assert str(error) == "transport: reset"
     details = moq.ProtocolError(scope=moq.ErrorScope.STREAM, code=468, kind=moq.ProtocolKind.APP, message="gone")
     assert str(moq.Error.Protocol(details)) == "gone"
+
+
+def test_local_publish_mistakes_have_their_own_errors():
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("data", moq.TrackInfo(timescale=1_000))
+    with pytest.raises(moq.Error.Duplicate):
+        broadcast.publish_track("data")
+
+    track.append_group(b"first", moq.Timestamp(5, 1_000)).finish_at(6)
+    # Two clock reads in one tick: the reason names a start the track still takes.
+    with pytest.raises(moq.Error.Invalid, match="at or after 6ms"):
+        track.append_group(b"second", moq.Timestamp(5, 1_000))
+    track.append_group(b"second", moq.Timestamp(6, 1_000)).finish_at(7)
+    broadcast.close()
 
 
 def test_publish_media_lifecycle():

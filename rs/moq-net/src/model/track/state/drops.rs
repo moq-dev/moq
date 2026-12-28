@@ -118,6 +118,15 @@ impl TrackState {
 		self.skipped(key) || c.production.retired_skips.contains(&key)
 	}
 
+	/// The lowest key at or past `key` that [`Self::refuse_skipped`] admits.
+	pub(in crate::model::track) fn past_skips(&self, mut key: u64) -> u64 {
+		let retired = &self.data.production.retired_skips;
+		while let Some(end) = (self.hole_end(key, false)).or_else(|| retired.get(&key).map(|run| run.end)) {
+			key = end;
+		}
+		key
+	}
+
 	/// Whether the publisher declared `key` skipped: never produced, which is final.
 	pub(in crate::model::track) fn skipped(&self, key: u64) -> bool {
 		self.data.drops.map.get(&key).is_some_and(|hole| *hole == Hole::Skip)

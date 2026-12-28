@@ -576,6 +576,10 @@ int main(int argc, char **argv)
 	info.timescale.value = 1000000;
 	moq_track_producer *track = NULL;
 	ok(moq_broadcast_producer_publish_track(broadcast, "data", &info, &track), "publish_track");
+	moq_track_producer *taken = NULL;
+	error = moq_broadcast_producer_publish_track(broadcast, "data", &info, &taken);
+	CHECK(error && error->tag == MOQ_ERROR_DUPLICATE && !taken);
+	moq_error_free(error);
 	ok(moq_route_announce(route), "announce");
 
 	const char *generate[] = {"localhost"};
@@ -751,6 +755,18 @@ int main(int argc, char **argv)
 	CHECK(dialing.error);
 	CHECK(dialing.error->tag == MOQ_ERROR_CONNECT);
 	moq_error_free(dialing.error);
+
+	/* No transport dials this scheme, so the error says not to dial again. */
+	result undialable = {0};
+	task = moq_client_connect(retrying, "gopher://127.0.0.1:1", on_session, &undialable);
+	if (!pump(&undialable.done, 5000)) {
+		fprintf(stderr, "undialable connect timed out\n");
+		abort();
+	}
+	moq_task_free(task);
+	CHECK(undialable.error);
+	CHECK(undialable.error->tag == MOQ_ERROR_REFUSED);
+	moq_error_free(undialable.error);
 	moq_client_free(retrying);
 
 	/* A read whose frame arrives just before shutdown has its callback in flight, so it may run

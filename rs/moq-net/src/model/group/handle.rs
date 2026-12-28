@@ -127,13 +127,19 @@ impl Handle {
 			Timeline::Timed { latest, .. } => latest.value(),
 			Timeline::Empty | Timeline::Untimed => 0,
 		};
-		if end < self.start.max(highest) {
-			return Err(Error::Stream(StreamError::TimestampMismatch));
+		let latest = self.start.max(highest);
+		let scale = self.track.timescale;
+		if end < latest {
+			return Err(TimestampError::End {
+				end: Timestamp::tick(end, scale),
+				latest: Timestamp::tick(latest, scale),
+			}
+			.into());
 		}
 		let neighbors = spans.neighbors(self.start, state.rule);
-		neighbors.end(end)?;
+		neighbors.end(Timestamp::tick(end, scale))?;
 		if state.next_index == 0 && state.range_end != Some(0) && state.wire().is_none_or(|wire| wire.first_object) {
-			return neighbors.admit(self.start);
+			return neighbors.admit(Timestamp::tick(self.start, scale));
 		}
 		Ok(Origin::Unchecked)
 	}

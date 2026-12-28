@@ -4,6 +4,20 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### A refused local timestamp is `Error::Timestamp` ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+A local write whose timestamp its track refuses fails with `Error::Timestamp(TimestampError)` instead of `Error::Stream(StreamError::TimestampMismatch)`, and `Error::stream()` returns `None` for it.
+`track::Info::rescale`, `datagram::Info::rescale`, and `group::Producer::finish_at` do too.
+`TimestampError::Start` carries the newest group's start and the lowest start an append still takes. `StreamError::TimestampMismatch` now only means a peer's frame, and is still what the readers of a group ended by the mistake see.
+
+```rust
+// Before
+Err(Error::Stream(StreamError::TimestampMismatch)) => restamp(),
+// After
+Err(Error::Timestamp(TimestampError::Start { lowest, .. })) => restamp_at(lowest),
+Err(Error::Timestamp(err)) => return Err(err.into()),
+```
+
 ### `transport::poll::Session::send_datagram` is gone ([#14733](https://github.com/moq-dev/moq/pull/14733))
 
 Send with `send_datagram_buf`, which takes any `bytes::Buf`: `session.send_datagram_buf(&mut payload, options)`.

@@ -1301,7 +1301,7 @@ fn an_undeclared_timescale_is_untimed() {
 	for track in [&mut created, &mut accepted] {
 		assert!(matches!(
 			track.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-			Err(Error::Stream(StreamError::TimestampMismatch))
+			Err(Error::Timestamp(_))
 		));
 		let mut group = track.append_empty(Timestamp::unscaled(0)).unwrap();
 		group.put_unscaled("x");
@@ -1371,7 +1371,7 @@ fn a_mismatched_frame_appends_no_group() {
 	let mut producer = untimed_producer();
 	assert!(matches!(
 		producer.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-		Err(Error::Stream(StreamError::TimestampMismatch))
+		Err(Error::Timestamp(_))
 	));
 	assert_eq!(producer.append_next().unwrap().start, 0);
 }

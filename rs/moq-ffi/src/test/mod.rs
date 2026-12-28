@@ -9,7 +9,7 @@ use crate::consumer::MoqMetaConsumer;
 use crate::consumer::MoqTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
-use crate::error::{MoqError, MoqProtocolError, MoqProtocolKind};
+use crate::error::{MoqError, MoqProtocolKind};
 use crate::identity::MoqIdentity;
 use crate::json::{
 	MoqJsonSnapshotConfig, MoqJsonSnapshotConsumer, MoqJsonSnapshotProducer, MoqJsonStreamConsumer,

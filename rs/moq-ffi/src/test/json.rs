@@ -409,11 +409,7 @@ fn json_window_refuses_an_untimed_track() {
 		checkpoint_records: None,
 	};
 	let refused = MoqJsonWindowProducer::new(&track, config);
-	assert!(
-		matches!(&refused, Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch),
-		"{:?}",
-		refused.err()
-	);
+	assert!(matches!(&refused, Err(MoqError::Invalid { .. })), "{:?}", refused.err());
 	assert!(track.demand().is_ok(), "a refused track stays open");
 }
 

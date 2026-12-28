@@ -173,7 +173,9 @@ plain one.
 
 All FFI errors come back as the `moq.Error` type. The error variants are
 re-exported as sentinels (`moq.ErrClosed`, `moq.ErrUnauthorized`, ...) so you can
-`errors.Is` against them without importing `moq.dev/moq-ffi`. Helpers cover the
+`errors.Is` against them without importing `moq.dev/moq-ffi`. Variants added since
+0.23 have none: a refused dial, a timestamp that does not fit its track, and a taken
+track name match no sentinel, and `moq.RetryOf` answers `RetryNever`. Helpers cover the
 common cases: `moq.IsShutdown(err)` (a stream ended because it was cancelled or
 the session closed, i.e. not a real failure), `moq.IsAuth(err)` (HTTP
 401/403, an expired or malformed token, or a protocol refusal), and

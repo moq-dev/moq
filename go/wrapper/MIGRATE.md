@@ -4,6 +4,25 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Settled dials and local mistakes match no sentinel ([#14799](https://github.com/moq-dev/moq/pull/14799))
+
+These errors changed kind, and the new kinds have no `Err*` sentinel. `moq.RetryOf(err)` returns `RetryNever` for each.
+
+- A dial that can never work, such as a URL no transport dials or a 404, no longer matches `ErrConnect`. `ErrConnect` now means a later dial may work.
+- A track name the broadcast already holds no longer matches `ErrInternal`, `ErrMedia`, or `ErrCodec`.
+- A timestamp that does not fit its track no longer matches `ErrProtocol`, and `ProtocolErrorOf` returns nil for it. Nor does a media write that goes back before the previous group match `ErrCodec` or `ErrMux`, or an unscaled encoded frame `ErrCodec`.
+
+```go
+// Before
+if errors.Is(err, moq.ErrConnect) {
+    return redial()
+}
+// After
+if retry, ok := moq.RetryOf(err); ok && retry == moq.RetrySame && !moq.IsAuth(err) {
+    return redial()
+}
+```
+
 ### `Session.Closed(ctx)` no longer closes the session
 
 When `ctx` ends, `Closed` returns `ctx.Err()` and leaves the session connected. It used to disconnect with `Cancel(0)`. Existing code still compiles, so check each caller that cancelled `ctx` to disconnect: without an explicit `Cancel` or `Shutdown`, the session stays connected until it is garbage collected.

@@ -167,6 +167,12 @@ void timestamp_roundtrip()
 		CHECK(std::holds_alternative<moq::Error::kTimeOverflow>(refused.error().get_variant()));
 	}
 
+	auto taken = broadcast->publish_track("timed", timed);
+	CHECK(!taken && std::holds_alternative<moq::Error::kDuplicate>(taken.error().get_variant()));
+	auto unscaled = track->write_frame({bytes("tick"), moq::Timestamp{2, std::nullopt}});
+	CHECK(!unscaled);
+	CHECK(std::holds_alternative<moq::Error::kInvalid>(unscaled.error().get_variant()));
+
 	auto untimed = ok(broadcast->publish_track("untimed", std::nullopt), "publish scale-less track");
 	auto untimed_consumer = ok(untimed->consume(std::nullopt), "consume scale-less track");
 	// An unscaled timestamp on a timed track is refused.

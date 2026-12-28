@@ -507,10 +507,18 @@ pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 		err => match err.connect_error() {
 			Some(moq_tokio::ConnectError::Unauthorized) => MoqError::Unauthorized,
 			Some(moq_tokio::ConnectError::Forbidden) => MoqError::Forbidden,
-			_ => MoqError::Connect {
-				reason: format!("{err}"),
-			},
+			_ => connect_failure(&err),
 		},
+	}
+}
+
+/// A connection attempt that failed: [`MoqError::Refused`] when moq-tokio says every later one
+/// repeats it, else [`MoqError::Connect`].
+pub(crate) fn connect_failure(err: &moq_tokio::Error) -> MoqError {
+	let reason = err.to_string();
+	match err.retry() {
+		moq_net::Retry::Never => MoqError::Refused { reason },
+		_ => MoqError::Connect { reason },
 	}
 }
 
@@ -528,6 +536,64 @@ mod tests {
 			map_closed_error(moq_tokio::ConnectError::Forbidden.into()),
 			MoqError::Forbidden
 		));
+	}
+
+	/// Every failure answers the same retry through the binding as moq-tokio gave it.
+	#[test]
+	fn a_connect_failure_keeps_its_retry_verdict() {
+		use crate::error::MoqRetry;
+		use moq_tokio::Error;
+
+		let unanswered = || Error::ConnectTimeout(std::time::Duration::from_secs(1));
+		let undialable = || Error::NoBackend("no transport dials this URL");
+		let race = |quic, websocket| Error::TransportRace {
+			quic: Arc::new(quic),
+			websocket: Arc::new(websocket),
+		};
+		let answered = |status| {
+			Error::from(moq_tokio::websocket::Error::Connect {
+				message: format!("HTTP {status}"),
+				status: Some(status),
+			})
+		};
+		let refused = [
+			Error::PinnedRedirect,
+			Error::RefusedRedirect("https://elsewhere".into()),
+			undialable(),
+			race(undialable(), undialable()),
+			answered(404),
+		];
+		let retryable = [
+			unanswered(),
+			Error::ConnectFailed,
+			Error::Io(Arc::new(std::io::ErrorKind::ConnectionRefused.into())),
+			race(undialable(), unanswered()),
+			answered(503),
+		];
+		for err in &refused {
+			assert!(matches!(connect_failure(err), MoqError::Refused { .. }), "{err:?}");
+		}
+		for err in &retryable {
+			assert!(matches!(connect_failure(err), MoqError::Connect { .. }), "{err:?}");
+		}
+
+		let others = [
+			Error::Panic,
+			Error::Stopped,
+			moq_tokio::ConnectError::Unauthorized.into(),
+			moq_tokio::ConnectError::Forbidden.into(),
+			moq_net::Error::Version.into(),
+			moq_net::Error::from(moq_net::SessionError::TooManyRequests).into(),
+		];
+		for err in refused.into_iter().chain(retryable).chain(others) {
+			let verdict = match err.retry() {
+				moq_net::Retry::Same => MoqRetry::Same,
+				moq_net::Retry::Reroute => MoqRetry::Reroute,
+				_ => MoqRetry::Never,
+			};
+			let message = format!("{err:?}");
+			assert_eq!(map_closed_error(err).retry(), verdict, "{message}");
+		}
 	}
 
 	/// A session that ended must report the close, not a dial failure. Auth
@@ -652,6 +718,19 @@ mod tests {
 			.err()
 			.expect("nothing listens on port 1");
 		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
+	}
+
+	/// A URL no transport dials fails for good, so a caller stops redialing it.
+	#[tokio::test]
+	async fn connect_refuses_a_url_no_transport_dials() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		let err = client
+			.connect("gopher://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing dials gopher");
+		assert!(matches!(err, MoqError::Refused { .. }), "{err:?}");
+		assert_eq!(err.retry(), crate::error::MoqRetry::Never);
 	}
 
 	#[test]

@@ -339,9 +339,7 @@ fn a_refresh_after_a_rejected_update_restates_the_last_written_value() {
 	// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 	assert!(matches!(
 		producer.update(&json!({ "n": 99 }), key()),
-		Err(crate::Error::Net(moq_net::Error::Stream(
-			moq_net::StreamError::TimestampMismatch
-		)))
+		Err(crate::Error::Net(moq_net::Error::Timestamp(_)))
 	));
 
 	let mut late = producer.consume();
@@ -658,9 +656,7 @@ fn a_rejected_edit_leaves_modify_at_the_last_written_value() {
 	// Unscaled on a timed track, so the frame is rejected before it reaches a group.
 	assert!(matches!(
 		producer.mutate(|value| value["scte35"] = json!(42), key()),
-		Err(crate::Error::Net(moq_net::Error::Stream(
-			moq_net::StreamError::TimestampMismatch
-		)))
+		Err(crate::Error::Net(moq_net::Error::Timestamp(_)))
 	));
 
 	let guard = producer.modify(ms(101)).unwrap();
@@ -802,9 +798,7 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 		producer.update(&json!({ "n": 1 }), good).unwrap();
 		assert!(matches!(
 			producer.update(&json!({ "n": 2 }), at),
-			Err(crate::Error::Net(moq_net::Error::Stream(
-				moq_net::StreamError::TimestampMismatch
-			)))
+			Err(crate::Error::Net(moq_net::Error::Timestamp(_)))
 		));
 		let _finished = producer.finish().unwrap();
 		assert_eq!(drain(track), vec![json!({ "n": 1 })], "deltas={deltas} at={at:?}");

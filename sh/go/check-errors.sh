@@ -5,7 +5,10 @@ GENERATED=$1
 WRAPPER=$2
 TEST=$3
 
-generated=$(sed -n 's/^var \(ErrMoqError[[:alnum:]]*\) =.*/\1/p' "$GENERATED" | sort)
+# The Go wrapper is frozen, so variants added since have no sentinel: callers use RetryOf.
+UNWRAPPED='ErrMoqError(Refused|Invalid|Duplicate)'
+
+generated=$(sed -n 's/^var \(ErrMoqError[[:alnum:]]*\) =.*/\1/p' "$GENERATED" | grep -vxE "$UNWRAPPED" | sort)
 wrapped=$(sed -n 's/^[[:space:]]*Err[[:alnum:]]* = ffi\.\(ErrMoqError[[:alnum:]]*\)$/\1/p' "$WRAPPER" | sort)
 tested=$(sed -n 's/.*ffi\.New\(MoqError[[:alnum:]]*\)(.*/Err\1/p' "$TEST" | sort -u)
 

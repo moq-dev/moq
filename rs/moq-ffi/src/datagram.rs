@@ -48,6 +48,8 @@ impl From<moq_net::datagram::Info> for MoqDatagramInfo {
 #[uniffi::export]
 impl MoqBroadcastProducer {
 	/// Create a live datagram track in its own namespace.
+	///
+	/// Errors with `Duplicate` while a live datagram track holds the name.
 	pub fn create_datagrams(
 		&self,
 		name: String,
@@ -59,7 +61,7 @@ impl MoqBroadcastProducer {
 			let producer = state
 				.broadcast
 				.create_datagrams(name, info)
-				.ok_or(moq_net::Error::Duplicate)?;
+				.ok_or(MoqError::Duplicate)?;
 			MoqDatagramProducer::child(producer, &self.owner)
 		})
 	}
