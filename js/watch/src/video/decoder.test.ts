@@ -1900,6 +1900,37 @@ it("a renamed video track keeps the delay, so audio neither skips nor goes silen
 	}
 });
 
+it("blames a stall on eviction only until a picture shows past the lost media", async () => {
+	using clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true);
+	const track = defined(playback.track);
+	const { cause, out } = playback.decoder;
+	const write = (group: Moq.Group.Producer, at: number) =>
+		group.writeFrame({
+			payload: Container.Legacy.encodeFrame(new Uint8Array([1]), Duration.millis(at)),
+			timestamp: Moq.Time.Timestamp.fromMillis(at),
+		});
+	try {
+		const lost = hooks.createEmpty(track, 0n);
+		write(lost, 0);
+		await waitFor(out.timestamp, (value) => value?.isZero() === true);
+		expect(cause.peek()).toBe("network");
+
+		hooks.abortGroup(lost, new Moq.Errors.Stream(Moq.StreamCode.Evicted));
+		await waitFor(cause, (value) => value === "evicted");
+		await clock.advance(1000);
+		expect(out.stalled.peek()).toBe(true);
+		expect(cause.peek()).toBe("evicted");
+
+		write(hooks.createEmpty(track, 1000n), 1000);
+		await waitFor(out.timestamp, (value) => value?.asMillis() === 1000);
+		await waitFor(cause, (value) => value === "network");
+		expect(out.stalled.peek()).toBe(false);
+	} finally {
+		playback.close();
+	}
+});
+
 it.each(["keyframe", "group"])("holds the picture when the cached %s arrives before the first paint", async (first) => {
 	using clock = manualAt(0);
 	const playback = await guardedPlayback("legacy", [], [], true, 0, {
@@ -3153,6 +3184,8 @@ describe("live decode-ahead backpressure", () => {
 			await yieldNow();
 			// Burst stopped at MAX_DECODED (4) while decodeQueueSize === 4.
 			expect(asyncSubmitted).toEqual([0, 16_000, 32_000, 48_000]);
+			// Two frames wait on a codec that has shown nothing for the four it holds.
+			await waitFor(playback.decoder.cause, (value) => value === "decoder");
 			// Dequeuing one chunk wakes the decode loop to submit the 5th chunk.
 			queued.shift()?.();
 			await waitFor(
@@ -3160,6 +3193,9 @@ describe("live decode-ahead backpressure", () => {
 				(count) => count === 5,
 			);
 			expect(asyncSubmitted).toEqual([0, 16_000, 32_000, 48_000, 64_000]);
+			// Once it takes everything that arrived, only the network can supply more.
+			for (let i = 0; i < 5; i++) queued.shift()?.();
+			await waitFor(playback.decoder.cause, (value) => value === "network");
 		} finally {
 			globals[Symbol.dispose]();
 			feeds.close();

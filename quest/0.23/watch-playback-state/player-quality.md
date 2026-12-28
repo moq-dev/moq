@@ -44,10 +44,6 @@ Implementation guidance:
 
 Public API: breaking (`PlayerQuality` type, `PlayerOutput.quality: Getter<PlayerQuality>`, and `<moq-watch>` `out.quality: Getter<PlayerQuality>` in `@moq/watch` / `@moq/watch/element`). Wire: none.
 
-## Required
-
-- [Expose combined player.out.state and drive @moq/watch/ui solely from it](/quest/0.23/watch-playback-state/player-state.md) - establishes `player.out.state` and the connection wiring on `Player`
-
 ## Closes
 
 - [#12923](https://github.com/moq-dev/moq/issues/12923)

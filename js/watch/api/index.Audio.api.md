@@ -24,6 +24,7 @@ export namespace Audio {
 		priority: Getter<number>;
 	};
 	export type DecoderOutput = {
+		blocked: Getter<boolean>;
 		buffered: Getter<BufferedRanges>;
 		context: Getter<AudioContext | undefined>;
 		ended: Getter<boolean>;

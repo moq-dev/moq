@@ -7,7 +7,7 @@ import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type 
 import { hosted } from "../assets.ts";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { audioStalled } from "../flow.ts";
+import { audioStalled, type Cause } from "../flow.ts";
 import {
 	type Exhausted,
 	type Failure,
@@ -89,6 +89,12 @@ export type DecoderOutput = {
 
 	/** The playback timestamp sounding at the speaker, as of the worklet's last report. */
 	timestamp: Getter<Duration | undefined>;
+
+	/**
+	 * Whether audio wants to play but the browser holds its AudioContext, as blocked autoplay does until
+	 * a user gesture. The ring reports `stalled` meanwhile, though nothing is buffering.
+	 */
+	blocked: Getter<boolean>;
 
 	/**
 	 * Whether the audio buffer is stalled (waiting to fill). A silence the publisher declared, such as
@@ -227,6 +233,7 @@ export class Decoder {
 		sampleRate: new Signal<number | undefined>(undefined),
 		stats: new Signal<Stats | undefined>(undefined),
 		timestamp: new Signal<Duration | undefined>(undefined),
+		blocked: new Signal(false),
 		stalled: new Signal<boolean>(true),
 		ended: new Signal<boolean>(false),
 		buffered: new Signal<Container.BufferedRanges>([]),
@@ -301,12 +308,14 @@ export class Decoder {
 	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
 	readonly #running: Computed<boolean>;
 
-	readonly #blocked = new Signal(false);
+	// Whether the media due next aged out, and whether a frame waits on the codec.
+	#evicted = new Signal(false);
+	#saturated = new Signal(false);
 	/**
-	 * Whether audio wants to play but the browser holds its AudioContext, as blocked autoplay does until
-	 * a user gesture. The ring reports a stall meanwhile, though nothing is buffering. @internal
+	 * What the next audio waits on, which explains a stall while there is one. Undefined while no audio
+	 * graph is there to play it. @internal
 	 */
-	readonly blocked: Getter<boolean> = this.#blocked;
+	readonly cause: Getter<Cause | undefined>;
 
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
@@ -322,6 +331,10 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
+		this.cause = new Derived([this.#ring, this.#evicted, this.#saturated], (ring, evicted, saturated) => {
+			if (!ring) return undefined;
+			return evicted ? "evicted" : saturated ? "decoder" : "network";
+		});
 		// The "auto" playout target this track needs, per doc/concept/audio-jitter/SPEC.md.
 		const playout = this.#signals.computed((effect) => {
 			const measured = effect.get(this.#out.jitter);
@@ -654,7 +667,7 @@ export class Decoder {
 		const running = Browser.Gesture.unlock(effect, context);
 		effect.run((inner) => {
 			// Audio that failed has nothing for a gesture to start.
-			inner.set(this.#blocked, !inner.get(running) && !inner.get(this.#out.error), false);
+			inner.set(this.#out.blocked, !inner.get(running) && !inner.get(this.#out.error), false);
 		});
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
@@ -1130,6 +1143,7 @@ export class Decoder {
 			await effect.race([Signal.race(this.#suspended, this.sync.playing)]);
 		}
 		while (!effect.abort.aborted && decoder.decodeQueueSize > 0) {
+			if (attempt.active.peek()) this.#saturated.set(true);
 			// Do not submit another packet while WebCodecs still has output queued. This applies
 			// to both startup backlog and a running stream.
 			await new Promise<void>((resolve) => {
@@ -1143,6 +1157,7 @@ export class Decoder {
 			});
 		}
 		if (effect.abort.aborted) return false;
+		if (attempt.active.peek()) this.#saturated.set(false);
 
 		// A fatal decode error closes the decoder, so decoding again throws InvalidStateError out
 		// of the loop. Stop instead: the error callback already reported the real failure.
@@ -1256,6 +1271,11 @@ export class Decoder {
 				this.#complete.set(inner.get(consumer.finished) || inner.get(consumer.drained));
 			});
 			effect.cleanup(() => this.#complete.set(false));
+			effect.run((inner) => this.#evicted.set(inner.get(consumer.evicted)));
+			effect.cleanup(() => {
+				this.#evicted.set(false);
+				this.#saturated.set(false);
+			});
 			effect.run((inner) => {
 				const ring = inner.get(this.#ring);
 				if (!ring || !inner.get(this.#complete)) return;

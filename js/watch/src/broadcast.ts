@@ -310,7 +310,7 @@ export type BroadcastProps = (
  *   playback has nothing of it left to play.
  * - `"loading"`: the broadcast is there and no catalog was accepted yet.
  * - `"live"`: a catalog was accepted.
- * - `"error"`: the broadcast or all its media were refused. See `error`.
+ * - `"error"`: the broadcast was refused, or its catalog could not be read. See `error`.
  * - `"unsupported"`: its catalog requires a newer player.
  */
 export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
@@ -323,8 +323,9 @@ export type BroadcastOutput = {
 	active: Getter<Moq.Broadcast.Consumer | undefined>;
 
 	/**
-	 * Why the broadcast or all its media were refused. A new catalog can restore media.
-	 * A broadcast refusal requires a fresh request.
+	 * Why the broadcast was refused or its catalog could not be read. A refusal requires a fresh
+	 * request. A failed catalog clears once the broadcast leaves, restarts, or is disabled, or a
+	 * `manual` one is replaced.
 	 */
 	error: Getter<Error | undefined>;
 
@@ -572,6 +573,10 @@ export class BroadcastReader {
 	// A failed catalog request ends the read.
 	readonly #requestError = new Signal<Error | undefined>(undefined);
 
+	readonly #catalogError = new Signal<Error | undefined>(undefined);
+	/** Why the catalog could not be read, which `out.error` also reports. @internal */
+	readonly catalogError: Getter<Error | undefined> = this.#catalogError;
+
 	// Requests are shared by callers; each owns its restart watch in the origin.
 	readonly #references = new Map<
 		Moq.Path.Valid,
@@ -651,7 +656,7 @@ export class BroadcastReader {
 	// A connection holds the origin's announcements unsynced while it is not established, and
 	// a bare origin has no session at all; either way nobody has answered yet.
 	#runStatus(effect: Effect): void {
-		const error = effect.get(this.#requestError);
+		const error = effect.get(this.#requestError) ?? effect.get(this.#catalogError);
 		this.#out.error.set(error);
 		if (error) {
 			this.#out.status.set("error");
@@ -791,7 +796,7 @@ export class BroadcastReader {
 		try {
 			return follow ? origin.follow(path) : origin.request(path);
 		} catch (error) {
-			refused(error instanceof Error ? error : new Error(String(error)));
+			refused(toError(error));
 			return undefined;
 		}
 	}
@@ -909,6 +914,10 @@ export class BroadcastReader {
 				}
 			} catch (err) {
 				if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
+				else {
+					status = "error";
+					effect.set(this.#catalogError, toError(err), undefined);
+				}
 				console.error("rejecting catalog", name, err);
 			}
 			this.#raw.set(accepted, true);
@@ -1008,10 +1017,23 @@ export class BroadcastReader {
 					warnSkipped(name, update);
 				}
 			} catch (err) {
-				if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
-				if (err instanceof NetError.Stream || err instanceof NetError.Dropped)
+				// The broadcast leaving, or the session carrying it, is no fault of the catalog.
+				if (err instanceof NetError.Stream || NetError.retry(err) !== NetError.Retry.Never) {
 					console.debug("catalog subscription ended", this.#in.name.peek(), err);
-				else console.error("error fetching catalog", this.#in.name.peek(), err);
+				} else {
+					console.error("error fetching catalog", this.#in.name.peek(), err);
+					if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
+					else if (!abort.aborted) {
+						status = "error";
+						this.#catalogError.set(toError(err));
+						// A seek or mode switch reads again, so go back to loading along with the error, unless
+						// the broadcast was reset first.
+						scope.cleanup(() => {
+							this.#catalogError.set(undefined);
+							if (this.#progress.peek() === "error") this.#progress.set("loading");
+						});
+					}
+				}
 			} finally {
 				if (!finished && !abort.aborted) {
 					this.#raw.set(undefined);
@@ -1173,6 +1195,10 @@ export class BroadcastReader {
 		for (const { owner } of this.#children.values()) owner.close();
 		this.#children.clear();
 	}
+}
+
+function toError(err: unknown): Error {
+	return err instanceof Error ? err : new Error(String(err));
 }
 
 // A setting nothing drives.

@@ -1,16 +1,19 @@
-import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
-import type { Indicators } from "../indicators.ts";
+import type { Effect, Getter } from "@moq/signals";
+import { isOn, type Watched } from "../status.ts";
 
 /** Prompts for the gesture that unlocks audio while the browser blocks it. */
-export function tapForSound(parent: Effect, watch: MoqWatch, indicators: Indicators): HTMLElement {
+export function tapForSound(
+	parent: Effect,
+	watch: Watched & { audio: { out: { context: Getter<AudioContext | undefined> } } },
+): HTMLElement {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.className = "tap-for-sound";
 	button.textContent = "Tap for sound";
 
 	parent.run((effect) => {
-		button.style.display = effect.get(indicators)?.audioBlocked ? "" : "none";
+		const state = effect.get(watch.out.state);
+		button.style.display = isOn(state) && state.audioBlocked ? "" : "none";
 	});
 
 	// The decoder resumes on any pointer or key press. Assistive technology may send only a click.

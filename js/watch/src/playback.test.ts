@@ -17,9 +17,8 @@ import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Echo } from "./echo.ts";
 import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
-import { Player } from "./player.ts";
+import { Player, type PlayerState } from "./player.ts";
 import { type Delay, STRETCH } from "./sync.ts";
-import { type Indicators, observeIndicators } from "./ui/indicators.ts";
 import type * as Video from "./video/index.ts";
 import * as playhead from "./video/playhead.ts";
 import { waitFor } from "./wait-for.test-util.ts";
@@ -444,7 +443,7 @@ test("switching from DVR to live retries untimed renditions", async () => {
 });
 
 type Arrival = { at: number; timestamp: number; sound: boolean; picture: boolean };
-type Display = { at: number; timestamp?: number; ui: NonNullable<ReturnType<Indicators["peek"]>>; stalled: boolean };
+type Display = { at: number; timestamp?: number; state: PlayerState; stalled: boolean };
 type Scenario = {
 	duration: number;
 	latency?: Duration;
@@ -554,12 +553,6 @@ async function replay({
 	scope.defer(() => player.close());
 	const signals = new Effect();
 	scope.defer(() => signals.close());
-	const indicators = observeIndicators(signals, {
-		video: player.video,
-		audio: player.audio,
-		out: { connection: new Signal(reload), broadcast: player.out.broadcast },
-		controls: player.controls,
-	});
 	const stamps: { connected?: number; catalog?: number; group?: number } = {};
 	signals.watch(reload.status, (status) => {
 		if (status === "connected") stamps.connected ??= elapsed();
@@ -606,7 +599,7 @@ async function replay({
 				audio: player.audio.out.timestamp.peek()?.asMillis(),
 			});
 		}
-		display.push({ at, timestamp, ui: defined(indicators.peek()), stalled: player.video.out.stalled.peek() });
+		display.push({ at, timestamp, state: player.out.state.peek(), stalled: player.video.out.stalled.peek() });
 		const grant = neighbor.peek();
 		if (grant !== undefined && grants.at(-1) !== grant) grants.push(grant);
 	};
@@ -814,21 +807,12 @@ function neverFrozenSilently(display: Display[]) {
 	for (const sample of display) {
 		if (sample.timestamp !== undefined && last?.timestamp !== sample.timestamp) last = sample;
 		if (!last || sample.at - last.at < BUFFERING) continue;
-		const { ui } = sample;
-		if (
-			ui.buffering ||
-			ui.offline ||
-			ui.refused ||
-			ui.unsupported ||
-			ui.badge?.variant === "connecting" ||
-			ui.badge?.variant === "error"
-		)
-			continue;
+		if (sample.state.kind !== "playing") continue;
 		throw new Error(`silent freeze at ${sample.at} ms since ${last.at} ms`);
 	}
 	expect(display.at(-1)).toMatchObject({
 		stalled: false,
-		ui: { badge: { variant: "live" }, buffering: false, offline: false },
+		state: { kind: "playing", live: true },
 	});
 }
 
@@ -973,9 +957,7 @@ test.each(["goaway", "drop", "restart"] as const)("%s recovers on the same playe
 	} else {
 		const during = row.display.filter(({ at }) => at >= FAULT + BUFFERING && at < RESTART);
 		expect(during.length).toBeGreaterThan(0);
-		expect(during.every(({ ui }) => (fault === "restart" ? ui.offline : ui.badge?.variant === "connecting"))).toBe(
-			true,
-		);
+		expect(during.every(({ state }) => state.kind === (fault === "restart" ? "offline" : "connecting"))).toBe(true);
 		// The outage itself, one GOP to get a keyframe, and a playout/paint.
 		expect(metrics.video_freeze_ms_max).toBeLessThanOrEqual(RESTART - FAULT + GOP + DELAY + REFRESH);
 		const resumed = row.frames.filter((frame) => frame.at >= RESTART);
@@ -1003,9 +985,14 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 		({ at }) => at > START + GOP + DELAY + BUFFERING + REFRESH && at < START + 2 * GOP,
 	);
 	expect(frozen.length).toBeGreaterThan(0);
-	expect(frozen.every(({ stalled, ui }) => stalled && ui.buffering && ui.badge?.variant === "live")).toBe(true);
+	expect(
+		frozen.every(({ stalled, state }) => stalled && state.kind === "buffering" && state.cause === "network"),
+	).toBe(true);
 	neverFrozenSilently(row.display);
-	const stuck = row.display.map((sample) => ({ ...sample, ui: { ...sample.ui, buffering: false } }));
+	const stuck = row.display.map((sample) => ({
+		...sample,
+		state: { kind: "playing", live: true, audioBlocked: false } as const,
+	}));
 	expect(() => neverFrozenSilently(stuck)).toThrow();
 });
 

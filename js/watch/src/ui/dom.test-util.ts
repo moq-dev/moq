@@ -9,7 +9,7 @@ class FakeNode extends EventTarget {
 	type = "";
 	title = "";
 	readonly tag: string;
-	readonly children: FakeNode[] = [];
+	children: FakeNode[] = [];
 
 	constructor(tag: string) {
 		super();
@@ -20,6 +20,10 @@ class FakeNode extends EventTarget {
 
 	append(...nodes: FakeNode[]): void {
 		this.children.push(...nodes);
+	}
+
+	replaceChildren(...nodes: FakeNode[]): void {
+		this.children = nodes;
 	}
 
 	appendChild(node: FakeNode): void {

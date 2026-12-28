@@ -182,7 +182,7 @@ describe("Source error signal", () => {
 		const error = console.error;
 		console.error = () => {};
 		try {
-			await waitFor(broadcast.out.status, (value) => value === "loading");
+			await waitFor(broadcast.out.status, (value) => value === "error");
 			expect(broadcast.out.catalog.peek()).toBeUndefined();
 			expect(Object.keys(source.out.available.peek())).toEqual([]);
 			expect(source.out.track.peek()).toBeUndefined();

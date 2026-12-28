@@ -39,6 +39,10 @@ export class MoqSync extends HTMLElement {
 	get timeline(): Timeline;
 }
 
+export { PlayerSecondaryError } from "@moq/watch";
+
+export { PlayerState } from "@moq/watch";
+
 export default class extends HTMLElement {
 	constructor();
 	get archive(): Path.Valid | undefined;
@@ -106,6 +110,7 @@ export default class extends HTMLElement {
 	readonly out: {
 		readonly broadcast: Getter<BroadcastReader>;
 		readonly connection: Getter<Connection>;
+		readonly state: Getter<import("@moq/watch").PlayerState>;
 	};
 	get paused(): boolean;
 	set paused(value: boolean);

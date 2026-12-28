@@ -15,10 +15,11 @@ import { createMockTransportPair } from "../../net/src/mock.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import type MoqWatch from "./element.ts";
+import { fakePlayer } from "./state.test-util.ts";
+import { observeState } from "./state.ts";
 import { offlineIndicator } from "./ui/components/offline-indicator.ts";
 import { refusedIndicator } from "./ui/components/refused-indicator.ts";
 import { fake, stubDocument } from "./ui/dom.test-util.ts";
-import { observeIndicators } from "./ui/indicators.ts";
 import type { Tab } from "./ui/state.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
@@ -87,31 +88,9 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 
 	// A connection that is redialing, or that stopped on a refused token: no session, so the
 	// broadcast reads connecting.
-	const connection = {
-		url: new Signal(url),
-		status: new Signal<string>("connecting"),
-		error: new Signal<Error | undefined>(undefined),
-	};
-	const broadcast = { out: { status: new Signal("connecting"), error: new Signal(undefined) } };
-	const watch = {
-		connection,
-		out: { connection: new Signal(connection), broadcast: new Signal(broadcast) },
-		controls: { paused: new Signal(false) },
-		video: {
-			out: { error: new Signal(undefined) },
-			source: {
-				out: { catalog: new Signal(undefined), config: new Signal(undefined), error: new Signal(undefined) },
-			},
-		},
-		audio: {
-			in: { enabled: new Signal(false) },
-			blocked: new Signal(false),
-			source: { out: { catalog: new Signal(undefined), error: new Signal(undefined) } },
-		},
-		broadcast,
-		sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
-	} as unknown as MoqWatch;
-
+	const player = fakePlayer();
+	player.broadcast.peek().out.status.set("connecting");
+	const connection = defined(player.connection.peek());
 	// `@moq/browser/ui` defines a custom element at import, so give it a base class first.
 	const element = globalThis.HTMLElement;
 	globalThis.HTMLElement ??= class {} as unknown as typeof HTMLElement;
@@ -119,19 +98,22 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 
 	const effect = new Effect();
 	try {
-		const indicators = observeIndicators(effect, watch);
+		const watch = {
+			out: { state: observeState(effect, player), connection: new Signal({}) },
+			sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
+		} as unknown as MoqWatch;
 		const badge = fake(
 			liveBadge(effect, watch, {
-				indicators,
 				tab: new Signal<Tab>("latency"),
 				panel: new Signal(false),
 				chrome: new Signal(true),
 			}),
 		);
-		const offline = fake(offlineIndicator(effect, indicators));
-		const refused = fake(refusedIndicator(effect, watch, indicators));
-		for (const status of ["connecting", "disconnected"]) {
+		const offline = fake(offlineIndicator(effect, watch));
+		const refused = fake(refusedIndicator(effect, watch));
+		for (const status of ["connecting", "disconnected"] as const) {
 			connection.status.set(status);
+			if (status === "disconnected") connection.failure.set(new Error("unreachable"));
 			await waitFor(
 				() =>
 					badge.dataset.variant === (status === "connecting" ? "connecting" : "error") &&
@@ -145,6 +127,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 
 		// Connected, with the relay's announcements still on their way.
 		connection.status.set("connected");
+		connection.failure.set(undefined);
 		await waitFor(
 			() => badge.dataset.variant === "connecting" && offline.style.display === "none",
 			(value) => value,

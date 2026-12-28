@@ -10,6 +10,7 @@ import type { Broadcast, BroadcastReader, CatalogFormat } from "./broadcast.ts";
 import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom, type Viewers } from "./from.ts";
+import { observeState, type PlayerState } from "./state.ts";
 import { type Delay, type Mode, STRETCH, Sync, validateDelay } from "./sync.ts";
 import * as Text from "./text/index.ts";
 import type { Timeline } from "./timeline.ts";
@@ -168,7 +169,14 @@ export type PlayerOutput = {
 	grant: Getter<number | undefined>;
 	/** The broadcast being played: {@link Player.broadcast}, or the archive once DVR playback reads it. */
 	broadcast: Getter<BroadcastReader>;
+	/**
+	 * What the player is doing, as one plain value that survives `JSON.stringify` and `postMessage`:
+	 * enough to draw a player's whole status from. The component signals carry the detail behind it.
+	 */
+	state: Getter<PlayerState>;
 };
+
+export type { PlayerSecondaryError, PlayerState } from "./state.ts";
 
 /**
  * Owns the broadcast, synchronized media pipelines, and their download policy.
@@ -385,7 +393,16 @@ export class Player {
 			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
 		});
 		const grant = holdViewer(this.#signals, source.viewers, max);
-		this.out = { grant, broadcast: playing };
+		const { video, audio, renderer } = this;
+		const state = observeState(this.#signals, {
+			video,
+			audio,
+			renderer,
+			controls,
+			connection: source.connection,
+			broadcast: playing,
+		});
+		this.out = { grant, broadcast: playing, state };
 
 		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
 		// while video isn't downloading, says nothing about it, so selection holds its last rate.

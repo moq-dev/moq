@@ -163,6 +163,7 @@ export type PlayerInput = {
 export type PlayerOutput = {
 	broadcast: Getter<BroadcastReader>;
 	grant: Getter<number | undefined>;
+	state: Getter<PlayerState>;
 };
 
 export type PlayerProps = FromBroadcast & {
@@ -176,8 +177,61 @@ export type PlayerProps = FromBroadcast & {
 	viewers?: GetterInit<Viewers | undefined>;
 } & PlayerSettings;
 
+export type PlayerSecondaryError = {
+	codecs?: string[];
+	kind: "failed" | "unsupported";
+	message: string;
+	source: "audio" | "video";
+};
+
 export type PlayerSettings = SignalInputs<Omit<PlayerControls, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: SignalInputs<PlayerControls[K]> } & {
 	timeline?: GetterInit<Timeline | undefined>;
+};
+
+export type PlayerState = {
+	audioBlocked: boolean;
+	cause?: "decoder" | "evicted" | "network";
+	kind: "buffering";
+	live: boolean;
+	secondaryError?: PlayerSecondaryError;
+	videoHidden?: "offscreen" | "tab";
+} | {
+	kind: "connecting";
+	paused: boolean;
+	retry?: {
+		message: string;
+	};
+} | {
+	kind: "failed";
+	message: string;
+	paused: boolean;
+	source: "audio" | "broadcast" | "catalog" | "connection" | "renderer" | "video";
+} | {
+	kind: "idle";
+	paused: boolean;
+	reason: "disabled" | "no-url";
+} | {
+	kind: "loading";
+	paused: boolean;
+} | {
+	kind: "offline";
+	paused: boolean;
+} | {
+	kind: "paused";
+	live: boolean;
+	secondaryError?: PlayerSecondaryError;
+} | {
+	audioBlocked: boolean;
+	kind: "playing";
+	live: boolean;
+	secondaryError?: PlayerSecondaryError;
+	videoHidden?: "offscreen" | "tab";
+} | {
+	codecs?: string[];
+	kind: "unsupported";
+	message: string;
+	paused: boolean;
+	reason: "audio" | "catalog" | "video";
 };
 
 export type PlayerText = {

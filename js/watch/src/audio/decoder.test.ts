@@ -9,9 +9,10 @@ import { Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
+import { fakePlayer } from "../state.test-util.ts";
+import { observeState } from "../state.ts";
 import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
 import { Timeline } from "../timeline.ts";
-import { observeIndicators } from "../ui/indicators.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -197,6 +198,9 @@ let configureThrows: Error | undefined;
 let deferAudioOutput = false;
 let pendingAudio: (() => void)[] = [];
 let audioInputs: number[] = [];
+// How many chunks every codec reads as holding, and where each `dequeue` is heard.
+let codecQueue = 0;
+let dequeues = new EventTarget();
 let audioConfigs: AudioDecoderConfig[] = [];
 let audioChunks: EncodedAudioChunkInit[] = [];
 // The stub decoder's answer to the source's support probe.
@@ -213,6 +217,8 @@ beforeEach(() => {
 	deferAudioOutput = false;
 	pendingAudio = [];
 	audioInputs = [];
+	codecQueue = 0;
+	dequeues = new EventTarget();
 	audioConfigs = [];
 	audioChunks = [];
 	contexts = [];
@@ -228,6 +234,11 @@ beforeEach(() => {
 		state = "configured";
 		needsKey = true;
 		readonly init: AudioDecoderInit;
+		addEventListener = dequeues.addEventListener.bind(dequeues);
+		removeEventListener = dequeues.removeEventListener.bind(dequeues);
+		get decodeQueueSize() {
+			return codecQueue;
+		}
 		constructor(init: AudioDecoderInit) {
 			this.init = init;
 			codecErrors.push(init.error);
@@ -458,7 +469,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		decoding,
 		context: decoder.out.context,
 		stalled: () => decoder.out.stalled.peek(),
-		blocked: () => decoder.blocked.peek(),
+		blocked: () => decoder.out.blocked.peek(),
 		ended: () => decoder.out.ended.peek(),
 		stats: () => decoder.out.stats.peek(),
 		timestamp: () => decoder.out.timestamp.peek(),
@@ -1194,6 +1205,30 @@ describe("Decoder across a rendition's absence", () => {
 			expect(contexts[0].state).toBe("running");
 			// Running dry from here is a real stall.
 			expect(playback.stalled()).toBe(true);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("blames the codec only while a frame waits on it, and nothing before there is a graph", async () => {
+		const module = Promise.withResolvers<void>();
+		moduleLoaded = module.promise;
+		const playback = await play(Duration.millis(100));
+		const { cause } = playback.decoder;
+		try {
+			expect(playback.stalled()).toBe(true);
+			expect(cause.peek()).toBeUndefined();
+			module.resolve();
+			await waitFor(cause, (value) => value === "network");
+
+			codecQueue = 1;
+			playback.push(frame());
+			await waitFor(cause, (value) => value === "decoder");
+			expect(audioInputs).toEqual([]);
+			codecQueue = 0;
+			dequeues.dispatchEvent(new Event("dequeue"));
+			await waitFor(cause, (value) => value === "network");
+			expect(audioInputs).toHaveLength(1);
 		} finally {
 			playback.close();
 		}
@@ -2185,36 +2220,19 @@ describe("an audio graph that fails to load", () => {
 			const signals = new Effect();
 			try {
 				const { decoder } = playback;
-				const indicators = observeIndicators(signals, {
-					video: {
-						source: {
-							out: {
-								catalog: new Signal(undefined),
-								config: new Signal(undefined),
-								error: new Signal(undefined),
-							},
-						},
-						out: { stalled: new Signal(false), error: new Signal(undefined) },
-					},
-					audio: decoder,
-					out: {
-						broadcast: new Signal({ out: { status: new Signal("live"), error: new Signal(undefined) } }),
-						connection: new Signal({
-							url: new Signal(new URL("https://relay.test")),
-							status: new Signal("connected"),
-							error: new Signal(undefined),
-						}),
-					},
-					controls: { paused: new Signal(false), delay: playback.delay },
-				} as unknown as Parameters<typeof observeIndicators>[1]);
-				await waitFor(indicators, (value) => value?.buffering === true);
+				const player = fakePlayer();
+				player.video.source.out.catalog.set(undefined);
+				player.video.source.out.config.set(undefined);
+				const state = observeState(signals, { ...player, audio: decoder });
+				await waitFor(state, ({ kind }) => kind === "buffering");
 				expect(playback.stalled()).toBe(true);
 				const closed = close.mock.calls.length;
 
 				fail();
 				await waitFor(playback.error, (value) => value === failure);
 				await waitFor(playback.stallSignal, (value) => !value);
-				await waitFor(indicators, (value) => value?.buffering === false);
+				await waitFor(state, ({ kind }) => kind === "failed");
+				expect(state.peek()).toMatchObject({ source: "audio", message: "worklet unavailable" });
 				await waitFor(
 					() => close.mock.calls.length,
 					(count) => count > closed,

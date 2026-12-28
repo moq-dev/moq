@@ -72,9 +72,6 @@ js/watch/src/offline.test.ts
 js/watch/src/playback.test-util.ts
 js/watch/src/player.test.ts
 js/watch/src/text/renderer.test.ts
-js/watch/src/ui/components/center-play.test.ts
-js/watch/src/ui/components/hidden-indicator.test.ts
-js/watch/src/ui/components/unsupported-indicator.test.ts
 js/watch/src/video/decoder.test.ts
 js/watch/src/video/renderer.test.ts
 js/watch/src/video/source.test.ts
@@ -83,8 +80,6 @@ test/audio-quality/clients/js/src/capture.test.ts
 test/audio-quality/clients/js/src/emitter.test.ts
 test/audio-quality/clients/js/src/probe.test.ts
 test/audio-quality/clients/js/src/probe.ts
-test/interop/clients/js/audio-unsupported/main.ts
-test/interop/clients/js/buffering/main.ts
 test/interop/clients/js/harness.test.ts
 test/interop/clients/js/harness.ts
 test/interop/clients/js/media.ts

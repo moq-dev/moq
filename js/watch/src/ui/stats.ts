@@ -126,7 +126,7 @@ export function statsTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 		// A non-zero count means the target is below what arrivals actually need.
 		const aUnder = aStats?.underruns ?? 0;
-		if (watch.audio.blocked.peek()) aUnderruns.textContent = `${aUnder} (blocked)`;
+		if (watch.audio.out.blocked.peek()) aUnderruns.textContent = `${aUnder} (blocked)`;
 		else aUnderruns.textContent = watch.audio.out.stalled.peek() ? `${aUnder} (buffering)` : `${aUnder}`;
 		// Each one dropped buffered audio, too far above the target to stretch back onto it.
 		aSkips.textContent = aStats ? `${aStats.skips}` : "-";

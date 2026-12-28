@@ -6,7 +6,7 @@ import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
 import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { videoBuffering } from "../flow.ts";
+import { type Cause, videoBuffering } from "../flow.ts";
 import {
 	type Exhausted,
 	type Failure,
@@ -247,6 +247,10 @@ export class Decoder {
 	 */
 	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
 
+	readonly #cause = new Signal<Cause>("network");
+	/** What the next picture waits on, which explains a stall while there is one. @internal */
+	readonly cause: Getter<Cause> = this.#cause;
+
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
 
@@ -327,6 +331,12 @@ export class Decoder {
 		this.#signals.run(this.#runActive.bind(this));
 		this.#signals.run(this.#runDisplay.bind(this));
 		this.#signals.run(this.#runBuffering.bind(this));
+		this.#signals.run((effect) => {
+			const active = effect.get(this.#active);
+			const evicted = active && effect.get(active.evicted);
+			const saturated = active && effect.get(active.saturated);
+			this.#cause.set(evicted ? "evicted" : saturated ? "decoder" : "network");
+		});
 		this.#signals.run(this.#runEnded.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
 		this.#signals.run(this.#runExhausted.bind(this));
@@ -855,6 +865,11 @@ class Rendition {
 	// the finish only past #waitForSpace, which parks once the max delay is buffered, short of the floor
 	// when holes cut its coverage.
 	readonly complete = new Signal(false);
+	// Whether the media due next aged out, until a picture shows past the loss: the frames read after it
+	// may still wait on a keyframe.
+	readonly evicted = new Signal(false);
+	// Whether frames wait on a codec holding all it may, with no picture ready.
+	readonly saturated = new Signal(false);
 
 	// The newest consumer reading this track, whose estimate a replacement continues. The predecessor
 	// is only held until the first one opens.
@@ -962,6 +977,9 @@ class Rendition {
 			this.complete.set(inner.get(consumer.finished) || inner.get(consumer.drained));
 		});
 		effect.cleanup(() => this.complete.set(false));
+		effect.run((inner) => {
+			if (inner.get(consumer.evicted)) this.evicted.set(true);
+		});
 		return consumer;
 	}
 
@@ -1041,6 +1059,7 @@ class Rendition {
 				// Deliver each paced picture before the renderer signal can coalesce a burst.
 				this.#onFrame(this, frame);
 				this.timestamp.set(timestamp);
+				this.evicted.set(this.consumer?.evicted.peek() ?? false);
 
 				// Trim the decode buffer as frames are rendered
 				this.#trimBuffered(timestamp);
@@ -1243,8 +1262,11 @@ class Rendition {
 				// Reordered codecs drop decodeQueueSize back to 0 once they ingest an input into their
 				// DPB, so they keep receiving input until they emit MAX_DECODED parked VideoFrames.
 				while (!effect.abort.aborted && this.#parked + (this.#codec?.decodeQueueSize ?? 0) >= MAX_DECODED) {
+					// A picture already decoded waits on the clock instead.
+					this.saturated.set(this.#queue.length > 0 && this.#parked === 0);
 					await this.#waitDecode(effect.abort);
 				}
+				this.saturated.set(false);
 				if (effect.abort.aborted) break;
 				this.#skipTrailing();
 				// #onBreak(), #restart(), and #skipTrailing() can discard the queued timeline while waiting for headroom.

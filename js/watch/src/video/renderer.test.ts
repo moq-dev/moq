@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { waitFor } from "../wait-for.test-util.ts";
+import { stubGlobals } from "../webcodecs.test-util.ts";
 import type { Decoder } from "./decoder.ts";
 import { Renderer } from "./renderer.ts";
 
@@ -112,17 +113,64 @@ describe("Renderer", () => {
 		try {
 			await waitFor(renderer.out.visible, (value) => value === true);
 			expect(renderer.out.visible.peek()).toBe(true);
+			expect(renderer.hidden.peek()).toBeUndefined();
 
 			page.hidden = true;
 			for (const fn of listeners) fn();
 			await waitFor(renderer.out.visible, (value) => value === false);
 			expect(renderer.out.visible.peek()).toBe(false);
+			expect(renderer.hidden.peek()).toBe("tab");
 		} finally {
 			renderer.close();
 			for (const [key, descriptor] of saved) {
 				if (descriptor) Object.defineProperty(globalThis, key, descriptor);
 				else Reflect.deleteProperty(globalThis, key);
 			}
+		}
+	});
+
+	it("names why video is held back, but not a canvas it has yet to measure or a caller's choice", async () => {
+		const page = Object.assign(new EventTarget(), { hidden: false });
+		let report: (intersecting: boolean) => void = () => {};
+		using _globals = stubGlobals({
+			document: page,
+			IntersectionObserver: class {
+				constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+					report = (isIntersecting) => callback([{ isIntersecting }]);
+				}
+				observe() {}
+				disconnect() {}
+			},
+		});
+		const decoder = {
+			in: { enabled: new Signal(false) },
+			lead: new Signal(Duration.ZERO),
+			out: {
+				display: new Signal(undefined),
+				frame: new Signal<VideoFrame | undefined>(undefined),
+				interlaced: new Signal(false),
+			},
+			source: { out: { catalog: new Signal(undefined) } },
+		} as unknown as Decoder;
+		const visible = new Signal("20%");
+		const canvas = { getContext: () => null } as unknown as HTMLCanvasElement;
+		const renderer = new Renderer({ decoder, canvas, visible, backend: "2d" });
+		const held = () => ({ visible: renderer.out.visible.peek(), hidden: renderer.hidden.peek() });
+		try {
+			await yieldNow();
+			expect(held()).toEqual({ visible: false, hidden: undefined });
+			report(false);
+			expect(held()).toEqual({ visible: false, hidden: "offscreen" });
+			report(true);
+			expect(held()).toEqual({ visible: true, hidden: undefined });
+			page.hidden = true;
+			page.dispatchEvent(new Event("visibilitychange"));
+			expect(held()).toEqual({ visible: false, hidden: "tab" });
+			visible.set("never");
+			await yieldNow();
+			expect(held()).toEqual({ visible: false, hidden: undefined });
+		} finally {
+			renderer.close();
 		}
 	});
 

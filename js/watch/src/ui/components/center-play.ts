@@ -1,10 +1,9 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
 import { icon, play } from "../icons.ts";
-import { primary, videoError } from "./primary.ts";
+import { isPaused, type Watched } from "../status.ts";
 
 /** A large centered play button shown while paused and playback can start. */
-export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {
+export function centerPlay(parent: Effect, watch: Watched & { paused: boolean }): HTMLElement {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.className = "center-play flex-center";
@@ -13,13 +12,9 @@ export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {
 	button.replaceChildren(icon(play));
 
 	parent.run((effect) => {
-		const paused = effect.get(watch.controls.paused);
-		const sourceError = effect.get(primary(effect, watch).source.out.error) ?? videoError(effect, watch);
-		const broadcast = watch.out.broadcast ? effect.get(watch.out.broadcast) : watch.broadcast;
-		const refused = effect.get(broadcast.out.error);
-		const unsupported = effect.get(broadcast.out.status) === "unsupported";
-		const disconnected = effect.get(effect.get(watch.out.connection).error);
-		button.style.display = paused && !sourceError && !refused && !unsupported && !disconnected ? "" : "none";
+		const state = effect.get(watch.out.state);
+		const stuck = state.kind === "failed" || state.kind === "unsupported";
+		button.style.display = isPaused(state) && !stuck ? "" : "none";
 	});
 
 	parent.event(button, "click", () => {

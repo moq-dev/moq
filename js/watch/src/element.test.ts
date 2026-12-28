@@ -8,7 +8,6 @@ import * as Lite from "../../net/src/lite/index.ts";
 import { createMockTransportPair } from "../../net/src/mock.ts";
 import { refusedIndicator } from "./ui/components/refused-indicator.ts";
 import { fake, stubDocument } from "./ui/dom.test-util.ts";
-import { observeIndicators } from "./ui/indicators.ts";
 
 // Stand-ins for the DOM globals the element touches: the base class, the registry it writes to,
 // and, once constructed, the observers it attaches and the nodes it creates.
@@ -410,7 +409,7 @@ test("the notice's Retry button redials the connection in use, the element's own
 	const lent = new Connection({ url: new URL("/lent", url), share: false });
 	const effect = new Effect();
 	try {
-		const notice = fake(refusedIndicator(effect, el, observeIndicators(effect, el)));
+		const notice = fake(refusedIndicator(effect, el));
 		el.url = new URL("/own", url).href;
 		el.connectedCallback();
 		for (const path of ["/own", "/lent"]) {

@@ -42,7 +42,20 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. Deprecated: 0.23.0 replaces it with `feedback`. |
 | `out-of-sync` | Read-only. Set when a player inside [`<moq-sync>`](#playing-in-step) plays independently. |
 
-Every setting mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens). Check `el.broadcast.out.status` (`connecting`, `offline`, `loading`, `live`, `error`, `unsupported`) and `el.video.out.error` / `el.audio.out.error` for state.
+Every setting mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens).
+
+### State
+
+`el.out.state` (and `player.out.state`) says what the player is doing as one plain value, enough to draw your own status overlay from; `<moq-watch-ui>` uses nothing else. Branch on its `kind`: `idle`, `connecting`, `offline`, `loading`, `paused`, `buffering` (with a `cause`), `playing`, `unsupported`, or `failed` (with a `source`). It survives `JSON.stringify` and `postMessage`.
+
+```ts
+el.out.state.subscribe((state) => {
+	if (state.kind === "buffering") console.log("waiting on", state.cause);
+	if (state.kind === "failed") console.log(state.source, "failed:", state.message);
+});
+```
+
+`live` is false while `mode="dvr"` plays history, `audioBlocked` is true until a gesture unlocks audio, and `videoHidden` says why hidden video is not downloading. The signals behind it stay available, such as `el.broadcast.out.status` and `el.video.out.error`.
 
 ## WebGPU or Canvas2D
 
@@ -50,7 +63,7 @@ Every setting mirrors a reactive JS property. Removing `<moq-watch>` suspends it
 
 ## Autoplay
 
-Browsers block audible autoplay until the viewer interacts with the page. Unmuted video plays silently meanwhile, and `<moq-watch-ui>` shows a "Tap for sound" button. The first tap or key press anywhere on the page starts the audio.
+Browsers block audible autoplay until the viewer interacts with the page. Unmuted video plays silently meanwhile, and `<moq-watch-ui>` shows a "Tap for sound" button; without it, check `el.audio.out.blocked`. The first tap or key press anywhere on the page starts the audio.
 
 ## Decoder errors
 

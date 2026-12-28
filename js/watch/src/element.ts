@@ -16,11 +16,13 @@ import type * as Audio from "./audio/index.ts";
 import { type Broadcast, type BroadcastReader, CATALOG_FORMATS, type CatalogFormat } from "./broadcast.ts";
 import { formatDuration, parseDuration } from "./duration.ts";
 import { checkName, Echo } from "./echo.ts";
-import { Player } from "./player.ts";
+import { Player, type PlayerState } from "./player.ts";
 import { DELAY_MAX, type Delay, isAutoDelay, type Mode, STRETCH, type Sync, validateDelay } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import { Timeline, type TimelineDelay } from "./timeline.ts";
 import type * as Video from "./video/index.ts";
+
+export type { PlayerSecondaryError, PlayerState } from "./player.ts";
 
 /** Importable without a DOM. Keep the native base in declarations. @internal */
 const HTMLElement = globalThis.HTMLElement ?? BrowserHTMLElement;
@@ -203,6 +205,8 @@ export default class MoqWatch extends HTMLElement {
 		readonly connection: Getter<Moq.Connection>;
 		/** The broadcast being played: `broadcast`, or the {@link archive} once `mode="dvr"` reads it. */
 		readonly broadcast: Getter<BroadcastReader>;
+		/** What the player is doing, as one plain value. `<moq-watch-ui>` draws its whole status from it. */
+		readonly state: Getter<PlayerState>;
 	};
 
 	readonly #player: Player;
@@ -378,7 +382,7 @@ export default class MoqWatch extends HTMLElement {
 			text: { ...this.controls.text, container: this.#captionsOverlay },
 		});
 		this.signals.cleanup(() => this.#player.close());
-		this.out = { connection: active, broadcast: this.#player.out.broadcast };
+		this.out = { connection: active, broadcast: this.#player.out.broadcast, state: this.#player.out.state };
 
 		// Owned here rather than by the player, which only reads its origin: feedback publishes into it.
 		const echo = new Echo({

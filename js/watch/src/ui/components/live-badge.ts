@@ -1,13 +1,18 @@
 import { formatMillis } from "@moq/browser/ui";
-import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
+import type { Duration } from "@moq/clock";
+import type { Effect, Getter } from "@moq/signals";
 import type { UiState } from "../state.ts";
+import { badge, type Watched } from "../status.ts";
 
 /**
- * Compact status pill. Shows a pulsing dot + LIVE when streaming, plus the
+ * Compact status pill. Shows a pulsing dot + LIVE while playing the live edge, plus the
  * player's buffer. Clicking jumps to the Latency tab.
  */
-export function liveBadge(parent: Effect, watch: MoqWatch, state: UiState): HTMLElement {
+export function liveBadge(
+	parent: Effect,
+	watch: Watched & { sync: { out: { delay: Getter<Duration> } } },
+	state: UiState,
+): HTMLElement {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.className = "badge flex-align-center";
@@ -23,11 +28,11 @@ export function liveBadge(parent: Effect, watch: MoqWatch, state: UiState): HTML
 	button.append(dot, text, latency);
 
 	parent.run((effect) => {
-		const badge = effect.get(state.indicators)?.badge;
-		button.style.display = badge ? "" : "none";
-		if (!badge) return;
-		button.dataset.variant = badge.variant;
-		text.textContent = badge.text.toUpperCase();
+		const status = badge(effect.get(watch.out.state));
+		button.style.display = status ? "" : "none";
+		if (!status) return;
+		button.dataset.variant = status.variant;
+		text.textContent = status.text.toUpperCase();
 	});
 
 	parent.run((effect) => {

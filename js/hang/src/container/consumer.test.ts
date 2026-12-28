@@ -2388,6 +2388,11 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 			hooks.abortGroup(group, new NetError.Stream(code));
 			await flush();
 			expect(frameOf(await nextFrame(consumer)).payload).toEqual(new Uint8Array([1]));
+			// A reader left waiting learns whether what it lost aged out.
+			expect(consumer.evicted.peek()).toBe(false);
+			const resumes = consumer.next();
+			await flush();
+			expect(consumer.evicted.peek()).toBe(code === StreamCode.Old || code === StreamCode.Evicted);
 			const next = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
 			next.writeFrame({
 				payload: encodeLegacyFrame(1, new Uint8Array([2])),
@@ -2395,11 +2400,12 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 			});
 			next.finish();
 			// The reset cut the group's tail.
-			expect(await consumer.next()).toEqual({
+			expect(await resumes).toEqual({
 				kind: "gap",
 				timestamp: Duration.ZERO,
 				duration: Duration.micros(1),
 			});
+			expect(consumer.evicted.peek()).toBe(false);
 			const resumed = frameOf(await consumer.next());
 			expect(resumed.payload).toEqual(new Uint8Array([2]));
 			expect(resumed.keyframe).toBe(true);

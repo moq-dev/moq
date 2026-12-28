@@ -1,6 +1,6 @@
 import { Duration, Instant, now, sleepUntil, yieldNow } from "@moq/clock";
 import type * as Moq from "@moq/net";
-import { Time } from "@moq/net";
+import { Errors, StreamCode, Time } from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Once, race, Signal } from "@moq/signals";
 import { Format as CtsFormat } from "./cts.ts";
 import type { Format } from "./format.ts";
@@ -237,6 +237,7 @@ interface Group {
 	consumer: Moq.Group.Consumer;
 	frames: ReceivedFrame[]; // decode order
 	gap?: boolean; // The ordered read gave up on groups just below this one.
+	aged?: boolean; // Those were too old or evicted, and nothing of this one was read since.
 	costs: number[]; // What each of frames holds against the max buffer
 	empty: boolean; // no wire frame was published; empty groups mean nothing
 	media: boolean; // a decodable (non-marker) frame was buffered
@@ -297,6 +298,11 @@ interface Cadence {
 	depth: number;
 }
 
+// Whether media ended because it aged out or a cache evicted it, rather than never arriving.
+function agedOut(err: unknown): boolean {
+	return err instanceof Errors.Stream && (err.code === StreamCode.Old || err.code === StreamCode.Evicted);
+}
+
 // The max delay in microseconds, infinite when unlimited.
 function maxMicros(delay: Delay): number {
 	return delay.max === null ? Number.POSITIVE_INFINITY : (delay.max?.asMicros() ?? 0);
@@ -333,6 +339,8 @@ export class Consumer {
 	#observation: "delivery" | "owned" | "external" | "paused";
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
+	// Whether those aged out, as {@link evicted} reports.
+	#aged = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
 	// the estimate once the boundary is known. Only gaps ahead of the first group are kept, the newest
 	// MAX_UNJOINED at most, with ends and landings both ascending.
@@ -364,6 +372,8 @@ export class Consumer {
 	#mediaGroup?: bigint;
 	// Media went missing since the last item read, so the next one is preceded by a gap.
 	#lost = false;
+	// That media aged out, as {@link evicted} reports.
+	#lostAged = false;
 	// The ordered reader gave up on keys since the last item read: a loss only if the next item does
 	// not continue the timeline, since a publisher keying groups by timestamp never produced most keys.
 	#gapped?: { from: bigint; to: bigint };
@@ -407,6 +417,14 @@ export class Consumer {
 	#drained = new Signal(false);
 	/** All media in a bounded window has arrived, even if shorter than the startup floor. @internal */
 	readonly drained: Getter<boolean> = this.#drained;
+
+	#evicted = new Signal(false);
+	/**
+	 * Whether the reader waits because the media due next aged out or was evicted, until it reads past
+	 * the loss. For reporting why playback stalled only: never recover on it.
+	 * @internal
+	 */
+	readonly evicted: Getter<boolean> = this.#evicted;
 
 	#jitter: Jitter;
 	// The publisher's largest group when the subscription began: one at or below it was produced
@@ -547,6 +565,12 @@ export class Consumer {
 					}
 					if (pulled.kind === "gap") {
 						this.#gap = true;
+						if (agedOut(pulled.error)) {
+							this.#aged = true;
+							// A read already waiting learns why.
+							this.#notify?.();
+							this.#notify = undefined;
+						}
 						if (pulled.landed) this.#backlog(pulled.end, pulled.landed);
 						continue;
 					}
@@ -561,8 +585,9 @@ export class Consumer {
 						});
 					}
 					if (opening) refill?.open(pulled.group.start);
-					this.#add(pulled, this.#gap);
+					this.#add(pulled, this.#gap, this.#aged);
 					this.#gap = false;
+					this.#aged = false;
 				}
 			}
 			if (!this.#signals.abort.aborted) {
@@ -651,7 +676,7 @@ export class Consumer {
 				kind: "gap",
 				start: group.start,
 				end: group.start + 1n,
-				error: new Error("late"),
+				error: new Errors.Stream(StreamCode.Old, { message: "late" }),
 				landed: group.created,
 			};
 			group.close();
@@ -702,13 +727,14 @@ export class Consumer {
 	}
 
 	// Buffer a group in start order and watch it for frames.
-	#add({ group: consumer, first }: Pulled, gap = false): void {
+	#add({ group: consumer, first }: Pulled, gap = false, aged = false): void {
 		const group: Group = {
 			consumer,
 			first,
 			frames: [],
 			costs: [],
 			gap,
+			aged,
 			empty: true,
 			media: false,
 			index: 0,
@@ -1336,6 +1362,7 @@ export class Consumer {
 			const ended = this.#closed.peek();
 			if (this.#groups.length === 0) {
 				if (ended !== undefined) {
+					if (agedOut(ended)) this.#evicted.set(true);
 					if (ended instanceof Error) throw ended;
 					return undefined;
 				}
@@ -1390,6 +1417,7 @@ export class Consumer {
 				const key = head.consumer.start;
 				const frame = head.frames.shift();
 				if (frame) {
+					head.aged = false;
 					this.#refund(head, head.costs.shift() ?? 0);
 					const end = this.#format.end?.(frame);
 					if (end !== undefined) {
@@ -1460,6 +1488,7 @@ export class Consumer {
 					this.#release(head);
 					const truncated = settled instanceof Error;
 					if (truncated) this.#lost = true;
+					if (agedOut(settled)) this.#lostAged = true;
 					this.#updateBuffered();
 					// A data track's marker carries no timestamp, so it ends where this reader got to.
 					// Before the first item there is nothing to end.
@@ -1490,6 +1519,10 @@ export class Consumer {
 			}
 			// The head or cursor may have moved, which can exempt a parked watcher from the max buffer.
 			this.#wake();
+
+			// Nothing is left to read ahead of whatever was lost. A join that read nothing lost nothing.
+			const aged = this.#lostAged || (this.#groups.length > 0 ? this.#groups[0].aged === true : this.#aged);
+			this.#evicted.set(aged && this.#edge !== undefined);
 
 			const abort = this.#signals.abort;
 			if (abort.aborted) return undefined;
@@ -1604,6 +1637,8 @@ export class Consumer {
 		this.#gapped = undefined;
 		let lost = this.#lost;
 		this.#lost = false;
+		this.#lostAged = false;
+		this.#evicted.set(false);
 		if (gapped && edge !== undefined && (!timed || !ptsContiguous(edge, resume))) {
 			lost = true;
 			console.warn(`skipping missing groups: track=${this.#track.name} ${gapped.from} -> ${gapped.to}`);

@@ -1,7 +1,8 @@
 import type { Effect } from "@moq/signals";
-import type { Indicators } from "../indicators.ts";
+import { isWaiting, type Watched } from "../status.ts";
 
-export function bufferingIndicator(parent: Effect, indicators: Indicators): HTMLElement {
+/** A spinner while playback waits on data. */
+export function bufferingIndicator(parent: Effect, watch: Watched): HTMLElement {
 	const container = document.createElement("div");
 	container.className = "buffering";
 	const spinner = document.createElement("div");
@@ -9,8 +10,7 @@ export function bufferingIndicator(parent: Effect, indicators: Indicators): HTML
 	container.appendChild(spinner);
 
 	parent.run((effect) => {
-		const value = effect.get(indicators)?.buffering;
-		container.style.display = value ? "" : "none";
+		container.style.display = isWaiting(effect.get(watch.out.state)) ? "" : "none";
 	});
 
 	return container;
