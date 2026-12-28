@@ -243,7 +243,7 @@ the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
 consumers do not compile wgpu. It compiles one wgpu backend: Metal on Apple
 platforms, DX12 on Windows, and Vulkan elsewhere. To draw through another, such
 as GL on a machine without a Vulkan driver, enable that feature on your own
-`wgpu` dependency (`cargo add wgpu@30 --no-default-features --features gles`).
+`wgpu` dependency (`cargo add wgpu@31 --no-default-features --features gles`).
 With its default features on, `wgpu` compiles every backend.
 
 ### External Vulkan producers

@@ -83,6 +83,7 @@ impl Compositor {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		Self {
@@ -151,7 +152,7 @@ impl Compositor {
 				pass.draw(0..3, 0..1);
 			}
 		}
-		self.queue.submit([encoder.finish()])
+		self.queue.submit([encoder.finish()]).expect("submit render")
 	}
 }
 

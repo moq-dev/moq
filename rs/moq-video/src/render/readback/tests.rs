@@ -55,6 +55,7 @@ async fn refuses_a_mismatched_texture() {
 		dimension: wgpu::TextureDimension::D2,
 		format: wgpu::TextureFormat::Rgba8Unorm,
 		usage: wgpu::TextureUsages::TEXTURE_BINDING,
+		texture_binding_view_dimension: None,
 		view_formats: &[],
 	});
 	assert!(readback.copy(&unreadable).is_err());

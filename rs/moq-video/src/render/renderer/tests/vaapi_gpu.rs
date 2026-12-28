@@ -117,10 +117,7 @@ async fn dmabuf_gpu() -> (wgpu::Device, wgpu::Queue) {
 		.expect("Vulkan adapter matching VAAPI_TEST_DEVICE via VK_EXT_physical_device_drm");
 
 	adapter
-		.request_device(&wgpu::DeviceDescriptor {
-			required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
-			..Default::default()
-		})
+		.request_device(&wgpu::DeviceDescriptor::default())
 		.await
 		.expect("a DMA-BUF-capable GPU device")
 }

@@ -111,8 +111,8 @@ impl Renderer {
 	/// The device and queue are the application's: the renderer draws into
 	/// textures that application already owns, so it never creates a device of
 	/// its own. Both handles are cheap to clone and are kept. On Linux, a device
-	/// that will be handed DMA-BUFs needs
-	/// [`wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF`].
+	/// that will be handed DMA-BUFs must be Vulkan on a driver with the DMA-BUF
+	/// import extensions. [`output`](super::output) reports whether it can import.
 	pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, config: Config) -> Result<Self, Error> {
 		if let Some(size) = config.size {
 			size.validate_nonzero("render output")?;
@@ -147,7 +147,7 @@ impl Renderer {
 	///
 	/// Errors on a GPU frame this renderer cannot import: a surface kind with no
 	/// importer on this platform, a pixel format its importer cannot alias, a
-	/// device opened without the feature the import needs, or an import the
+	/// device without the required Vulkan import extensions, or an import the
 	/// driver refuses. The message names the fix.
 	pub fn render(&mut self, frame: &Frame) -> Result<wgpu::Texture, Error> {
 		let imported = self.importer.import(frame, &mut self.upload)?;
@@ -226,7 +226,7 @@ impl Renderer {
 			pass.set_bind_group(0, &bind, &[]);
 			pass.draw(0..3, 0..1);
 		}
-		let submission = self.queue.submit([encoder.finish()]);
+		let submission = super::readback::submit(&self.queue, [encoder.finish()])?;
 		self.importer.retain(submission, source.keepalive);
 
 		Ok(output)
@@ -271,6 +271,7 @@ impl Renderer {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | self.config.usage,
+			texture_binding_view_dimension: None,
 			view_formats,
 		});
 
@@ -388,8 +389,8 @@ pub(super) mod tests {
 	use crate::Surface;
 
 	/// A GPU frame the renderer cannot import is an error that names the fix,
-	/// never a download. A DMA-BUF on a device opened without the import feature
-	/// is the case every Linux device can stage.
+	/// never a download. A DMA-BUF in a format no importer takes is the case
+	/// every Linux device can stage.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
@@ -397,27 +398,19 @@ pub(super) mod tests {
 		use crate::frame::{DmaBuf, DmaBufLayout, DmaBufPlane};
 
 		let (device, queue) = gpu().await;
-		assert!(
-			!device
-				.features()
-				.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-		);
 		let mut renderer = Renderer::new(&device, &queue, Config::new()).expect("a renderer");
 
+		let p010 = crate::DrmFormat::from_bytes(*b"P010");
 		let layout = DmaBufLayout::new(
-			crate::DrmFormat::NV12,
+			p010,
 			Size::new(8, 8),
-			vec![DmaBufPlane::new(0, 8), DmaBufPlane::new(64, 8)],
+			vec![DmaBufPlane::new(0, 16), DmaBufPlane::new(128, 16)],
 		);
 		let fd = std::fs::File::open("/dev/zero").expect("open /dev/zero").into();
 		let buffer = DmaBuf::new(fd, layout, ()).expect("a well-formed DMA-BUF");
 		let error = renderer
 			.render(&Frame::new(Timestamp::ZERO, Surface::DmaBuf(buffer)))
-			.expect_err("a DMA-BUF this device cannot import");
-		assert!(
-			error.to_string().contains("VULKAN_EXTERNAL_MEMORY_DMA_BUF"),
-			"the error names the missing feature: {error}"
-		);
+			.expect_err("a DMA-BUF format no importer takes");
 		assert!(
 			error.to_string().contains("render::output(&device)"),
 			"the error names the fix: {error}"
@@ -430,28 +423,22 @@ pub(super) mod tests {
 	}
 
 	/// [`output`](super::super::output) keeps GPU frames only for a device that
-	/// imports them, so a source feeding a device without the import feature
+	/// imports them, so a source feeding a device without the import extensions
 	/// decodes to the CPU instead of handing over DMA-BUFs it would refuse.
 	///
-	/// Mesa's software driver cannot import DMA-BUFs, so the supported half
-	/// asks for the device's answer with the feature present instead of
-	/// opening a second device that has it.
+	/// Mesa's software driver reports the extensions through Vulkan, so the
+	/// answer comes from the device's enabled extensions.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device; run by just rs render-sw"]
 	async fn the_output_follows_the_device() {
-		use super::super::import::output_with;
-
 		let (device, _queue) = gpu().await;
-		let import = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-		assert!(
-			!device.features().contains(import),
-			"the device was opened without import"
-		);
-		assert_eq!(super::super::output(&device), crate::Output::Cpu);
-
-		assert_eq!(output_with(&device, device.features()), crate::Output::Cpu);
-		assert_eq!(output_with(&device, device.features() | import), crate::Output::Render);
+		let expected = if super::super::dmabuf::supports(&device) {
+			crate::Output::Render
+		} else {
+			crate::Output::Cpu
+		};
+		assert_eq!(super::super::output(&device), expected);
 	}
 
 	/// Capture packed PipeWire DMA-BUFs, import them through Vulkan, and turn
@@ -474,16 +461,8 @@ pub(super) mod tests {
 			"DMA-BUF import needs Vulkan"
 		);
 
-		let external_memory = wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-		assert!(
-			adapter.features().contains(external_memory),
-			"Vulkan adapter does not support DMA-BUF external memory"
-		);
 		let (device, queue) = adapter
-			.request_device(&wgpu::DeviceDescriptor {
-				required_features: external_memory,
-				..Default::default()
-			})
+			.request_device(&wgpu::DeviceDescriptor::default())
 			.await
 			.expect("a DMA-BUF-capable GPU device");
 		let mut renderer = Renderer::new(&device, &queue, Config::new()).expect("a renderer");
@@ -595,7 +574,7 @@ pub(super) mod tests {
 				depth_or_array_layers: 1,
 			},
 		);
-		queue.submit([encoder.finish()]);
+		queue.submit([encoder.finish()]).expect("submit readback");
 
 		let (send, recv) = tokio::sync::oneshot::channel();
 		buffer.map_async(wgpu::MapMode::Read, .., |result| {
@@ -764,6 +743,7 @@ pub(super) mod tests {
 			dimension: wgpu::TextureDimension::D2,
 			format: wgpu::TextureFormat::Bgra8Unorm,
 			usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		});
 		queue.write_texture(

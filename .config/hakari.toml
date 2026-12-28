@@ -40,7 +40,8 @@ third-party = [
     { name = "naga" },
     { name = "wgpu" },
     { name = "wgpu-core" },
-    { name = "wgpu-core-deps-windows-linux-android" },
+    { name = "wgpu-core-deps-linux-android-bsd" },
+    { name = "wgpu-core-deps-windows" },
     { name = "wgpu-hal" },
     { name = "wgpu-types" },
     # Storage consumers declare the backends they need. The full workspace

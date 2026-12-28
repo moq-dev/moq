@@ -255,6 +255,7 @@ impl Import {
 			dimension: wgpu::TextureDimension::D2,
 			format,
 			usage: wgpu::TextureUsages::TEXTURE_BINDING,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 
@@ -279,7 +280,7 @@ impl Import {
 				},
 				Some(Box::new(move || drop(keepalive))),
 			);
-			device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &descriptor, wgpu::TextureUses::RESOURCE)
+			device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &descriptor, wgpu::TextureUses::RESOURCE, true)
 		};
 
 		Ok(texture.create_view(&Default::default()))

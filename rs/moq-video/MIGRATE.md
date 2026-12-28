@@ -4,6 +4,22 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Rendering uses wgpu 31 ([#14773](https://github.com/moq-dev/moq/pull/14773))
+
+Update applications that use `moq-video`'s `render` feature and expose wgpu
+types to use `wgpu = "31"` alongside `moq-video = "0.23"`. Add
+`texture_binding_view_dimension: None` to ordinary `TextureDescriptor` values,
+replace `TextureFormat::is_srgb()` with `has_srgb_suffix()`, and handle
+`Queue::submit` returning `Option<SubmissionIndex>` instead of an index directly.
+Only retain imported frame keepalives after a successful `Some(submission)`.
+
+On Linux, remove the removed `Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF` feature
+from device requests. wgpu enables the Vulkan DMA-BUF extensions automatically
+where the driver supports them. Use `render::output(&device)` to select
+`Output::Render` or `Output::Cpu` for decode and capture, and continue using
+`render::request_device` when a Vulkan export needs the external semaphore
+extension.
+
 ### Hardware codec features are opt-in ([#14740](https://github.com/moq-dev/moq/pull/14740))
 
 The `default` feature set is now empty. Add the backend features your build

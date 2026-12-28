@@ -112,7 +112,13 @@ impl Export {
 		let Some(slot) = self.reserve()? else {
 			return Ok(None);
 		};
-		let submission = self.blit.submit(&self.device, &self.queue, texture, &slot.view);
+		let submission = match self.blit.submit(&self.device, &self.queue, texture, &slot.view) {
+			Ok(submission) => submission,
+			Err(error) => {
+				self.pool.lock().unwrap().free.push(slot);
+				return Err(error);
+			}
+		};
 		Ok(Some(Copy {
 			slot: Some(slot),
 			submission,
@@ -204,6 +210,7 @@ impl Export {
 			dimension: wgpu::TextureDimension::D2,
 			format: FORMAT,
 			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			texture_binding_view_dimension: None,
 			view_formats: &[],
 		};
 		// SAFETY: the resource is a 2D, single-level, single-sample BGRA8 texture
@@ -217,11 +224,13 @@ impl Export {
 				extent(self.size),
 				1,
 				1,
+				None,
 			);
 			self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
 				hal,
 				&descriptor,
 				wgpu::TextureUses::UNINITIALIZED,
+				true,
 			)
 		};
 		Ok(Slot {

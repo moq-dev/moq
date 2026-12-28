@@ -216,7 +216,7 @@ mod tests {
 			},
 			extent(size),
 		);
-		queue.submit([encoder.finish()]);
+		queue.submit([encoder.finish()]).expect("submit readback");
 		buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
 		device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 		let mapped = buffer.slice(..).get_mapped_range().unwrap();
@@ -256,6 +256,7 @@ mod tests {
 				dimension: wgpu::TextureDimension::D2,
 				format,
 				usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+				texture_binding_view_dimension: None,
 				view_formats: &[],
 			})
 		};
@@ -267,7 +268,7 @@ mod tests {
 			let mut encoder = device.create_command_encoder(&Default::default());
 			let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
 			nv12.encode(&device, &mut encoder, &source, &view(&luma), &view(&chroma));
-			queue.submit([encoder.finish()]);
+			queue.submit([encoder.finish()]).expect("submit conversion");
 
 			let coefficients = color.coefficients();
 			let [red_y, red_u, red_v] = coefficients.apply([255, 0, 0]);

@@ -195,7 +195,7 @@ tracing = { workspace = true }
 # target table below adds only the backend its import and export paths use, so an
 # embedder that wants another one (GL as a fallback, say) enables it on its own
 # wgpu dependency.
-wgpu = { workspace = true, optional = true, features = ["parking_lot", "std", "wgsl"] }
+wgpu = { workspace = true, optional = true, features = ["std", "wgsl"] }
 # RGBA -> I420 color conversion (replaces ffmpeg swscale).
 yuv = "0.8.14"
 

@@ -108,7 +108,16 @@ impl Readback {
 			},
 			extent(self.size),
 		);
-		let submission = self.queue.submit([encoder.finish()]);
+		let submission = match submit(&self.queue, [encoder.finish()]) {
+			Ok(submission) => submission,
+			Err(error) => {
+				// The buffer was reserved before submission. Return it to the pool
+				// when wgpu rejects the submission so a transient failure does not
+				// permanently consume one of the bounded slots.
+				self.pool.lock().unwrap().free.push(buffer);
+				return Err(error);
+			}
+		};
 
 		Ok(Some(Pending {
 			device: self.device.clone(),
@@ -213,6 +222,14 @@ pub(super) fn check(texture: &wgpu::Texture, size: Size, usage: wgpu::TextureUsa
 		)));
 	}
 	Ok(())
+}
+
+/// Submit `commands`, reporting a queue that could not accept them.
+pub(super) fn submit(
+	queue: &wgpu::Queue,
+	commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+) -> Result<wgpu::SubmissionIndex, Error> {
+	queue.submit(commands).ok_or_else(|| err("the GPU submission failed"))
 }
 
 /// Block until `submission` has finished on the GPU.
