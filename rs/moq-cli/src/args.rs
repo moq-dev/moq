@@ -801,6 +801,7 @@ impl Command {
 				found.flag("subscribe", None, "export");
 				found
 			}
+			Self::Auth(auth) => auth.deprecated(),
 			_ => moq_tokio::cli::Deprecated::default(),
 		}
 	}

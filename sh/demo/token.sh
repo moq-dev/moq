@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
 # Sign the local development tokens (demo-web.jwt, demo-cli.jwt) with root.jwk
-# in the current directory, skipping any that already exist.
+# in the current directory, replacing any from an earlier run.
 #
-# They carry no `exp`, since they are kept across runs.
+# They last a day; run this again for fresh ones.
 #
 # Usage: sh/demo/token.sh, from demo/relay.
 set -euo pipefail
 umask 077
 
-if [ ! -f demo-web.jwt ]; then
-    cargo run --quiet --bin moq -- auth sign --key root.jwk --unbounded \
-        --root demo --subscribe '' --publish 'me' \
-        >demo-web.jwt
-fi
+cargo run --quiet --bin moq -- auth sign --key root.jwk --ttl 1d \
+    --root demo --subscribe '' --publish 'me' \
+    >demo-web.jwt
 
-if [ ! -f demo-cli.jwt ]; then
-    cargo run --quiet --bin moq -- auth sign --key root.jwk --unbounded \
-        --root demo --publish '' \
-        >demo-cli.jwt
-fi
+cargo run --quiet --bin moq -- auth sign --key root.jwk --ttl 1d \
+    --root demo --publish '' \
+    >demo-cli.jwt

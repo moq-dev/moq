@@ -18,6 +18,18 @@ pub struct Args {
 }
 
 impl Args {
+	/// The released spellings in use, each paired with what replaced it.
+	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if let Command::Sign {
+			legacy_unbounded: true, ..
+		} = &self.command
+		{
+			found.flag("--unbounded", None, "--ttl");
+		}
+		found
+	}
+
 	/// Whether this subcommand runs a multi-threaded HTTP server (`auth serve`) rather than
 	/// a single-request client call (`sessions` / `revalidate`).
 	pub fn needs_multi_thread(&self) -> bool {
@@ -106,19 +118,16 @@ impl Args {
 				listen,
 				expires,
 				ttl,
-				unbounded,
 				issued,
 				id,
+				legacy_unbounded: _,
 			} => {
 				let key = read_key(&key)?;
-				let expires = match (unbounded, expires) {
-					(true, _) => None,
-					(false, Some(expires)) => Some(expires.into()),
-					(false, None) => Some(
-						kio::clock::wall()
-							.checked_add(ttl.into())
-							.context("--ttl reaches past the system clock's range")?,
-					),
+				let expires = match expires {
+					Some(expires) => expires.into(),
+					None => kio::clock::wall()
+						.checked_add(ttl.into())
+						.context("--ttl reaches past the system clock's range")?,
 				};
 
 				let payload = moq_auth::Claims::default()
@@ -127,7 +136,7 @@ impl Args {
 					.with_subscribe(subscribe)
 					.with_push(push)
 					.with_listen(listen)
-					.with_expires(expires)
+					.with_expires(Some(expires))
 					.with_issued(issued.map(Into::into))
 					.with_id(id.as_deref().map(moq_auth::TokenId::decode).transpose()?);
 
@@ -282,16 +291,12 @@ enum Command {
 		listen: Vec<Prefix>,
 
 		/// Expiration time as a unix timestamp, instead of `--ttl` from now.
-		#[usage(long, conflicts("--ttl", "--unbounded"))]
+		#[usage(long, conflicts = "--ttl")]
 		expires: Option<UnixTimestamp>,
 
 		/// How long the token lasts from now, written as its `exp`.
-		#[usage(long, default = "1h", conflicts = "--unbounded")]
+		#[usage(long, default = "1h")]
 		ttl: moq_tokio::cli::Duration,
-
-		/// Write no `exp`, so the token never expires.
-		#[usage(long)]
-		unbounded: bool,
 
 		/// Issued-at time as a unix timestamp.
 		#[usage(long)]
@@ -300,6 +305,10 @@ enum Command {
 		/// The token ID, written as its `jti`, such as one you record to revoke it. None unless given.
 		#[usage(long)]
 		id: Option<String>,
+
+		/// The released flag that wrote no `exp`.
+		#[usage(name = "unbounded", long = "unbounded", hide = true)]
+		legacy_unbounded: bool,
 	},
 
 	/// Answer a relay's auth requests with keys, public rules, an mTLS grant, tiers, and session limits.
@@ -1129,24 +1138,18 @@ mod tests {
 
 	#[test]
 	fn sign_writes_an_hour_of_exp_by_default() {
-		let Command::Sign { ttl, unbounded, .. } = parse(&["moq", "auth", "sign", "--key", "k.jwk"]).unwrap().command
-		else {
+		let Command::Sign { ttl, .. } = parse(&["moq", "auth", "sign", "--key", "k.jwk"]).unwrap().command else {
 			panic!("expected sign");
 		};
 		assert_eq!(std::time::Duration::from(ttl), std::time::Duration::from_secs(3600));
-		assert!(!unbounded);
-		for args in [
-			&["--unbounded", "--ttl", "1d"][..],
-			&["--unbounded", "--expires", "1"],
-			&["--ttl", "1d", "--expires", "1"],
-		] {
-			let argv: Vec<&str> = ["moq", "auth", "sign", "--key", "k.jwk"]
-				.iter()
-				.chain(args)
-				.copied()
-				.collect();
-			assert!(parse(&argv).is_err(), "{args:?} must conflict");
-		}
+		let argv = ["moq", "auth", "sign", "--key", "k.jwk", "--ttl", "1d", "--expires", "1"];
+		assert!(parse(&argv).is_err(), "--ttl and --expires must conflict");
+	}
+
+	#[test]
+	fn sign_refuses_the_released_unbounded_flag() {
+		let err = parse(&["moq", "auth", "sign", "--key", "k.jwk", "--unbounded"]).unwrap_err();
+		assert!(err.to_string().contains("--unbounded -> --ttl"), "{err}");
 	}
 
 	#[test]
