@@ -8,10 +8,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a finished import stays up for a subscriber that asks for its media only after
-/// EOF: long enough to request it after reading the final catalog. The test kills the import
-/// once it has the media, rather than waiting the linger out.
-const LINGER: &str = "5s";
 const BBB: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 
 /// Await `step` while `moq` still holds stdin open, failing as soon as the process exits.
@@ -26,9 +22,9 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 	}
 }
 
-/// Start `moq import ts`, publishing `demo` from stdin to the relay at `url` and keeping the
-/// finished broadcast up for `linger` after EOF.
-fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
+/// Start `moq import ts`, publishing `demo` from stdin to the relay at `url`. With no linger, it
+/// exits at EOF.
+fn import(url: &str, fingerprint: &str) -> Child {
 	let mut command = super::moq();
 	command
 		.args([
@@ -40,7 +36,7 @@ fn import(url: &str, fingerprint: &str, linger: &str) -> Child {
 			"demo",
 			"import",
 			"--linger",
-			linger,
+			"0s",
 			"ts",
 		])
 		.stdin(Stdio::piped())
@@ -57,7 +53,7 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 	ready.wait().await.expect("relay ready");
 
 	// No linger: the process exits at EOF, with the finish still queued.
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, "0s");
+	let mut child = import(fixture.url.as_str(), &fixture.fingerprint);
 	let mut stdin = child.stdin.take().expect("stdin");
 	stdin.write_all(BBB).await.expect("write stdin");
 
@@ -114,86 +110,4 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 			Err(err) => panic!("the catalog ends with {err} instead of finishing"),
 		}
 	}
-}
-
-/// About one second of CBR HEVC and Opus: shorter than the two-second mux-rate window, so
-/// the import ends before it records a rate.
-const SHORT: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
-	.split_at(256 * 188)
-	.0;
-
-/// A subscriber already waiting when a short import ends still receives its media: the
-/// import keeps its tracks servable for the linger after EOF.
-#[tokio::test]
-async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
-	moq_tokio::crypto::install_default();
-	let fixture = moq_relay::test_relay().await.expect("test relay");
-	let ready = fixture.relay.ready();
-	tokio::spawn(fixture.relay.run());
-	ready.wait().await.expect("relay ready");
-
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, LINGER);
-	let mut stdin = child.stdin.take().expect("stdin");
-
-	let origin = moq_tokio::origin::spawn();
-	let consumer = origin.consume();
-	let mut announced = consumer.announced();
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().unwrap());
-	let _connection = config
-		.init(Default::default())
-		.expect("client")
-		.with_subscriber(origin)
-		.with_reconnect(false)
-		.connect(fixture.url.clone())
-		.await
-		.expect("subscriber connects");
-
-	stdin.write_all(SHORT).await.expect("write stdin");
-	drop(stdin);
-
-	running(&mut child, "the announce", announced.next())
-		.await
-		.expect("origin closed");
-	let broadcast = running(&mut child, "the broadcast", consumer.request("demo", None))
-		.await
-		.expect("announced broadcast resolves");
-	let mut catalogs = running(
-		&mut child,
-		"the catalog subscription",
-		hang::catalog::Catalog::<()>::subscribe(&broadcast),
-	)
-	.await
-	.expect("subscribe to the catalog");
-
-	let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
-		.await
-		.expect("no catalog")
-		.expect("catalog read")
-		.expect("the import released its catalog")
-		.value;
-	let name = catalog
-		.video
-		.renditions
-		.keys()
-		.next()
-		.expect("a video rendition")
-		.clone();
-	let mut track = kio::clock::timeout(TIMEOUT, broadcast.track(&name).expect("track").subscribe(None))
-		.await
-		.expect("the video subscription timed out")
-		.expect("subscribe to the video");
-	let mut frames = 0;
-	while let Some(mut group) = kio::clock::timeout(TIMEOUT, track.recv_group())
-		.await
-		.expect("the video never ended")
-		.expect("video group")
-	{
-		while group.read_frame().await.expect("video frame").is_some() {
-			frames += 1;
-		}
-	}
-	assert!(frames > 0, "the subscriber received no video");
-	child.kill().await.expect("kill moq");
 }

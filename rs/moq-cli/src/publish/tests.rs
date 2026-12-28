@@ -1229,45 +1229,88 @@ async fn stopping_before_any_track_is_clean_and_unannounced() {
 	}
 }
 
-/// At EOF the catalog ends cleanly, still listing its renditions, and the finished tracks stay
-/// servable for the linger, so a subscriber that reads the last catalog only then still gets the
-/// media. The import returns once the linger passes.
+/// Read `broadcast` as a player does, its final catalog and then the video it lists, returning
+/// how many video frames arrive before the track ends.
+async fn watch(broadcast: moq_net::broadcast::Consumer) -> usize {
+	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+	let mut last = None;
+	while let Some(catalog) = catalogs.next().await.expect("the catalog ends cleanly") {
+		last = Some(catalog.value);
+	}
+	let last = last.expect("a catalog");
+	assert_eq!((last.video.renditions.len(), last.audio.renditions.len()), (1, 1));
+	let name = last.video.renditions.into_keys().next().unwrap();
+	let mut track = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
+	let mut frames = 0;
+	while let Some(mut group) = track.recv_group().await.expect("the video ends cleanly") {
+		while group.read_frame().await.unwrap().is_some() {
+			frames += 1;
+		}
+	}
+	frames
+}
+
+/// A finished import serves its media for the linger, to subscribers that request it only after
+/// the final catalog: one attached before EOF, one arriving right after, and one arriving just
+/// before the deadline. The import then returns, and its path stops routing.
 #[tokio::test(start_paused = true)]
 async fn a_finished_import_serves_its_tracks_for_the_linger() {
+	use tokio::io::AsyncWriteExt;
+
 	const LINGER: Duration = Duration::from_secs(30);
-	let (publish, consumer) = ts_stdin();
-	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
+	/// About one second of HEVC and Opus.
+	const SHORT: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
+		.split_at(256 * 188)
+		.0;
+
+	let origin = moq_tokio::origin::spawn();
+	let consumer = origin.consume();
+	let mut announced = consumer.announced();
+	let publish = stdin(&origin, &PublishFormat::Ts { program: None });
 	let Source::Stream { decoder, catalog } = publish.source else {
 		panic!("expected a stream source");
 	};
-	let started = kio::clock::Instant::now();
 	let publication = Publication {
 		broadcast: publish.broadcast,
 		linger: LINGER,
 		..Default::default()
 	};
-	let mut import = std::pin::pin!(decode(decoder, catalog, BBB, publication));
-	let reading = async {
-		let mut last = None;
-		while let Some(catalog) = catalogs.next().await.expect("the catalog ends cleanly") {
-			last = Some(catalog.value);
-		}
-		let last = last.expect("a catalog");
-		assert_eq!((last.video.renditions.len(), last.audio.renditions.len()), (1, 1));
-		let name = last.video.renditions.into_keys().next().unwrap();
-		let mut track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
-		let mut group = track.recv_group().await.unwrap().expect("a video group");
-		group.read_frame().await.unwrap()
+	let (mut input, reader) = tokio::io::duplex(SHORT.len());
+	input.write_all(SHORT).await.unwrap();
+	let mut import = std::pin::pin!(decode(decoder, catalog, reader, publication));
+	assert!(futures_util::poll!(&mut import).is_pending(), "ended with stdin open");
+	let event = announced.next().await.expect("origin closed");
+	assert!(matches!(event, moq_net::announce::Event::Present(_)), "{event:?}");
+	let mut attached = std::pin::pin!(watch(consumer.request("demo", None).await.unwrap()));
+	assert!(
+		futures_util::poll!(&mut attached).is_pending(),
+		"the catalog ended before EOF"
+	);
+
+	drop(input);
+	let ended = kio::clock::now();
+	let watching = async {
+		let attached = attached.await;
+		assert!(attached > 0, "the attached subscriber received no video");
+		let prompt = watch(consumer.request("demo", None).await.unwrap()).await;
+		assert_eq!(prompt, attached, "a subscriber right after EOF");
+
+		kio::clock::sleep_until(ended.checked_add(LINGER - Duration::from_secs(1)).unwrap()).await;
+		let late = watch(consumer.request("demo", None).await.unwrap()).await;
+		assert_eq!(late, attached, "a subscriber just before the deadline");
 	};
-	let frame = tokio::select! {
+	tokio::select! {
 		res = &mut import => panic!("the import returned before its linger: {res:?}"),
-		frame = reading => frame,
-	};
-	assert!(frame.is_some(), "the finished track still serves its media");
+		() = watching => {}
+	}
 
 	import.await.unwrap();
-	assert!(started.elapsed() >= LINGER, "returned after {:?}", started.elapsed());
-	assert!(consumer.is_closed(), "the broadcast ends with the linger");
+	assert_eq!(kio::clock::now() - ended, LINGER);
+	let expired = consumer.request("demo", None).await;
+	assert!(
+		matches!(expired, Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
+		"still routed past the linger"
+	);
 }
 
 /// `export ts` succeeds once an import it reads ends at EOF or on the first signal, and fails
