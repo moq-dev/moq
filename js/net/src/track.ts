@@ -3100,7 +3100,7 @@ export class Producer {
 			// What sat here unfed may be long past at the publisher, whatever this feed brings.
 			producer.#markUnfedLapsed();
 			producer.#wire.served = served;
-			if (served.bounded !== undefined) {
+			if (producer.#wire.starts.fillsFromStart === true && served.bounded !== undefined) {
 				if (served.bounded) {
 					producer.#legacyFeed = "bounded";
 					producer.#boundedLatest = producer.#newestProduced;
@@ -3280,7 +3280,7 @@ export class Producer {
 					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
 			);
 		legacyBounded = (producer, current, key) => {
-			if (!receivedCopy(producer)) return false;
+			if (!receivedCopy(producer) || producer.#wire?.starts.fillsFromStart !== true) return false;
 			if (producer.#legacyFeed === "bounded") return true;
 			if (producer.#legacyFeed === "open") return false;
 			if (!hasBoundedSink(producer, current, key)) return false;
