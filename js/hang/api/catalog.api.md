@@ -39,6 +39,7 @@ export type Audio = infer<typeof AudioSchema>;
 export type AudioConfig = infer<typeof AudioConfigSchema>;
 
 export const AudioConfigSchema: ZodMiniObject<{
+	autoselect: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
 	codec: ZodMiniString<string>;
@@ -73,6 +74,7 @@ export const AudioConfigSchema: ZodMiniObject<{
 	lang: ZodMiniOptional<ZodMiniString<string>>;
 	layout: ZodMiniOptional<ZodMiniString<string>>;
 	numberOfChannels: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+	preference: ZodMiniOptional<ZodMiniInt32>;
 	sampleRate: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	track: ZodMiniOptional<ZodMiniString<string>>;
 	warmup: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
@@ -80,6 +82,7 @@ export const AudioConfigSchema: ZodMiniObject<{
 
 export const AudioSchema: ZodMiniObject<{
 	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+		autoselect?: boolean | undefined;
 		bitrate?: U53 | undefined;
 		broadcast?: RelativeBroadcast | undefined;
 		codec: string;
@@ -109,6 +112,7 @@ export const AudioSchema: ZodMiniObject<{
 		lang?: string | undefined;
 		layout?: string | undefined;
 		numberOfChannels: U53;
+		preference?: number | undefined;
 		sampleRate: U53;
 		track?: string | undefined;
 		warmup?: U53 | undefined;
@@ -335,6 +339,7 @@ export type Root = infer<typeof RootSchema>;
 export const RootSchema: ZodMiniObject<{
 	audio: ZodMiniOptional<ZodMiniObject<{
 		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+			autoselect?: boolean | undefined;
 			bitrate?: U53 | undefined;
 			broadcast?: RelativeBroadcast | undefined;
 			codec: string;
@@ -364,6 +369,7 @@ export const RootSchema: ZodMiniObject<{
 			lang?: string | undefined;
 			layout?: string | undefined;
 			numberOfChannels: U53;
+			preference?: number | undefined;
 			sampleRate: U53;
 			track?: string | undefined;
 			warmup?: U53 | undefined;

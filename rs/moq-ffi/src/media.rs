@@ -208,6 +208,12 @@ pub struct MoqAudio {
 	/// Whether this rendition may be selected; when false, no frames are coming.
 	#[uniffi(default = true)]
 	pub enabled: bool,
+	/// Whether this rendition may be selected automatically. Explicit viewers may still select it.
+	#[uniffi(default = true)]
+	pub autoselect: bool,
+	/// Higher values are preferred after explicit viewer track or language choices.
+	#[uniffi(default = 0)]
+	pub preference: i32,
 	/// The framing used to carry this rendition.
 	pub container: MoqContainer,
 	/// The publisher's worst-case delay between a frame being ready and its flush, which
@@ -727,6 +733,8 @@ pub(crate) fn convert_catalog(
 					channel_count: config.channel_count,
 					bitrate: config.bitrate,
 					enabled: config.enabled,
+					autoselect: config.autoselect,
+					preference: config.preference,
 					container: MoqContainer::from_catalog(&config.container)?,
 					jitter: config.jitter.map(crate::ffi::duration),
 					warmup: config.warmup.map(crate::ffi::duration),
@@ -1914,6 +1922,8 @@ mod read_tests {
 						channel_count: 2,
 						bitrate: None,
 						enabled: true,
+						autoselect: true,
+						preference: 0,
 						container: MoqContainer::Legacy,
 						jitter: None,
 						warmup: None,

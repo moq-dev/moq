@@ -2279,7 +2279,12 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	for (name, config) in catalog.audio.renditions.iter().filter(|(_, config)| config.enabled) {
+	for (name, config) in catalog
+		.audio
+		.renditions
+		.iter()
+		.filter(|(_, config)| config.enabled && config.autoselect)
+	{
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {

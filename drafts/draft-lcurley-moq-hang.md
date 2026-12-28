@@ -148,7 +148,7 @@ A track name always refers to the same content. The following fields determine a
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
 
-All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
+All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `autoselect`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
 ## Malformed Renditions {#malformed}
 A consumer MUST refuse a catalog if any `renditions`, `tracks`, or `include` value is not an object, or if any entry it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make an entry malformed).
@@ -318,6 +318,8 @@ type AudioDecoderConfigExtensions = {
   "lang": string | undefined,
   "layout": string | undefined,
   "warmup": number | undefined,
+  "autoselect": boolean | undefined,
+  "preference": number | undefined,
 }
 ~~~
 
@@ -325,6 +327,8 @@ Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `A
 `sampleRate` and `numberOfChannels` describe decoded output (for HE-AAC, the SBR rate and 2 channels under parametric stereo).
 
 - `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
+- `autoselect`: whether automatic rendition selection may choose this track (default `true`; write only `false`). Automatic selection MUST exclude `autoselect: false` regardless of language, preference, or quality. An explicit rendition ID or language choice MAY select it.
+- `preference`: signed 32-bit integer (default `0`; write only when non-zero). After an explicit viewer track or language choice, automatic audio selection ranks eligible renditions by descending `preference`, then by local quality criteria. Text selection does not use this field.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
 - An AAC frame's timestamp is the presentation time of its first decoded sample, encoder priming included: a publisher stamps frames earlier by its encoder's priming, so the priming lands before the first source sample, and consumers present decoded output at the frame timestamp without trimming.
@@ -659,6 +663,8 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Added audio `autoselect` and `preference` rendition fields.
+- Automatic audio selection excludes `autoselect: false` renditions while explicit selection may use them.
 - Defined the range of video `framerate` and the meaning of zero.
 - Limited a catalog to 1 MiB of JSON, 256 renditions, and 256 `include`s.
 - Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).

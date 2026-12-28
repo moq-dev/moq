@@ -19,7 +19,7 @@ fn formats() -> [ExportMode; 3] {
 	]
 }
 
-async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::Result<Catalog> {
+async fn snapshot(mode: ExportMode, mixed: bool, names: &[&str]) -> anyhow::Result<Catalog> {
 	let origin = moq_tokio::origin::spawn();
 	let publication = origin.route("demo", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut producer = catalog::Producer::<()>::new(&mut publication.broadcast().clone(), Default::default()).unwrap();
@@ -29,6 +29,9 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 		.renditions
 		.insert("dolby".into(), AudioConfig::new(AudioCodec::Ac3, 48_000, 2));
 	if mixed {
+		let mut dub = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		dub.autoselect = false;
+		catalog.audio.renditions.insert("dub".into(), dub);
 		catalog.audio.renditions.insert(
 			"aac".into(),
 			AudioConfig::new(AudioCodec::AAC(AAC { profile: 2 }), 48_000, 2),
@@ -57,7 +60,7 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 		mode,
 		catalog: None,
 		select: SelectArgs {
-			audio_name: name.map(str::to_owned),
+			audio_name: names.iter().map(|name| name.to_string()).collect(),
 			..Default::default()
 		},
 	};
@@ -69,23 +72,31 @@ async fn snapshot(mode: ExportMode, mixed: bool, name: Option<&str>) -> anyhow::
 #[tokio::test(start_paused = true)]
 async fn default_export_skips_dolby() {
 	for format in formats() {
-		let catalog = snapshot(format, true, None).await.unwrap();
+		let catalog = snapshot(format, true, &[]).await.unwrap();
 		assert_eq!(catalog.audio.renditions.keys().collect::<Vec<_>>(), ["aac"]);
 		assert!(catalog.video.renditions.contains_key("video"));
 	}
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_export_can_record_primary_and_opt_in_audio_together() {
+	for format in formats() {
+		let catalog = snapshot(format, true, &["aac", "dub"]).await.unwrap();
+		assert_eq!(catalog.audio.renditions.keys().collect::<Vec<_>>(), ["aac", "dub"]);
+	}
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_dolby_fails_even_with_video() {
 	for format in formats() {
-		assert!(snapshot(format, true, Some("dolby")).await.is_err());
+		assert!(snapshot(format, true, &["dolby"]).await.is_err());
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn dolby_alone_fails() {
 	for format in formats() {
-		assert!(snapshot(format, false, None).await.is_err());
+		assert!(snapshot(format, false, &[]).await.is_err());
 	}
 }
 

@@ -277,7 +277,7 @@ export class Player {
 			tail: this.#tail,
 			sync: this.sync,
 			starved: this.#starved,
-			media: { video: this.#videoEnabled, audio: this.#audioEnabled },
+			media: { video: this.#videoEnabled, audio: this.#audioEnabled, audioTarget: controls.audio.target },
 			ended: this.#ended,
 		});
 		this.#signals.cleanup(() => this.#rewind.close());

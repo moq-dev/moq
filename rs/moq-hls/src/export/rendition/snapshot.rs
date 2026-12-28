@@ -426,9 +426,16 @@ impl Rendition {
 
 	/// Poll until [`is_advertised`](Self::is_advertised), for the master route's long-poll.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
-		// Its playlist answers an error, so new players start on a sibling instead.
+		// A rendition whose media failed alone cannot make a usable master entry, whether it is
+		// automatic or explicitly selectable.
 		if self.failed_alone() {
 			return Poll::Pending;
+		}
+		if !self.autoselect() {
+			return match self.poll_resolved(waiter) {
+				Poll::Ready(true) => Poll::Ready(()),
+				Poll::Ready(false) | Poll::Pending => Poll::Pending,
+			};
 		}
 		// Only a predecessor's segments could play.
 		if self.live.unserved()

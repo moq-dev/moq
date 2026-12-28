@@ -1105,7 +1105,7 @@ fn reconcile(
 	let mut playable = catalog.clone();
 	moq_mux::select::Broadcast::default()
 		.video(Default::default())
-		.audio(Default::default())
+		.audio(moq_mux::select::Audio::default().include_opt_in(true))
 		.retain(&mut playable);
 
 	// Build the desired shape for each rendition. This is deliberately cheap: caps come from the

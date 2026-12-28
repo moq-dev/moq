@@ -118,6 +118,8 @@ pub struct AudioVariant {
 	pub bandwidth: u64,
 	/// RFC 6381 codec string (e.g. `mp4a.40.2`).
 	pub codec: String,
+	/// Whether this rendition may be selected automatically.
+	pub autoselect: bool,
 }
 
 // AudioVariant is publicly constructible. Keep its live metadata alongside it
@@ -133,6 +135,8 @@ type Audio<'a> = (&'a AudioVariant, Option<&'a str>);
 #[derive(Default)]
 struct AudioGroup {
 	bandwidth: u64,
+	has_autoselect: bool,
+	has_opt_in: bool,
 	labels: Labels,
 	languages: BTreeSet<Option<String>>,
 	/// The attributes of each rendition after its `GROUP-ID`.
@@ -140,14 +144,19 @@ struct AudioGroup {
 }
 
 impl AudioGroup {
-	/// Add a rendition if `room` holds its line. The first is default.
+	/// Add a rendition if `room` holds its line. The first automatic rendition is default.
 	fn add(&mut self, (variant, lang): Audio<'_>, room: &mut limit::Room) -> bool {
+		let opt_in = !variant.autoselect;
 		// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
 		// including the group of renditions with no declared language.
 		let language = lang.filter(|lang| !lang.trim().is_empty()).map(quoted_string);
 		let spoken = language.as_deref().map(str::to_ascii_lowercase);
-		let autoselect = if self.languages.contains(&spoken) { "NO" } else { "YES" };
-		let default = if self.lines.is_empty() { "YES" } else { "NO" };
+		let autoselect = if opt_in || self.languages.contains(&spoken) {
+			"NO"
+		} else {
+			"YES"
+		};
+		let default = if opt_in || self.has_autoselect { "NO" } else { "YES" };
 		let label = if variant.name.trim().is_empty() {
 			"Audio".to_owned()
 		} else {
@@ -162,7 +171,12 @@ impl AudioGroup {
 		if !room.take(TAG + line.len()) {
 			return false;
 		}
-		self.languages.insert(spoken);
+		if !opt_in {
+			self.languages.insert(spoken);
+			self.has_autoselect = true;
+		} else {
+			self.has_opt_in = true;
+		}
 		self.bandwidth = self.bandwidth.max(variant.bandwidth);
 		self.lines.push(line);
 		true
@@ -172,7 +186,7 @@ impl AudioGroup {
 /// More than an entry takes besides its name, language, codecs and URI.
 const TAG: usize = 128;
 
-/// Render the multivariant playlist. The first rendition in each audio codec group is default.
+/// Render the multivariant playlist. The first automatic rendition in each audio codec group is default.
 ///
 /// A `"` or control character in a name, codec, or URI is percent-encoded, as is a leading
 /// `#` on a variant's URI line, so none can break out of its attribute or line.
@@ -240,6 +254,7 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 	room.warn("master audio");
 	groups.retain(|_, group| !group.lines.is_empty());
 
+	let groups: Vec<_> = groups.into_iter().filter(|(_, group)| group.has_autoselect).collect();
 	let multiple = groups.len() > 1;
 	let groups: Vec<_> = (groups.into_iter().enumerate())
 		.map(|(index, (codec, group))| {
@@ -251,13 +266,13 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 			for line in &group.lines {
 				let _ = writeln!(out, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{id}\",{line}");
 			}
-			(id, group.bandwidth, quoted_string(codec))
+			(id, group.bandwidth, quoted_string(codec), group.has_opt_in)
 		})
 		.collect();
 
 	// Each video is listed with every audio group or not at all.
 	let mut room = limit::Room::new(limit::MASTER.saturating_sub(out.len()));
-	let codecs: usize = groups.iter().map(|(_, _, codec)| codec.len()).sum();
+	let codecs: usize = groups.iter().map(|(_, _, codec, _)| codec.len()).sum();
 	let mut unplayable = true;
 	for variant in video {
 		let (codec, uri) = (quoted_string(&variant.codec), uri_line(&variant.uri));
@@ -279,20 +294,30 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 		if groups.is_empty() {
 			entry(0, "", "");
 		}
-		for (id, bandwidth, codec) in &groups {
+		for (id, bandwidth, codec, _) in &groups {
 			entry(*bandwidth, &format!(",{codec}"), &format!(",AUDIO=\"{id}\""));
 		}
 	}
 
 	// Audio-only broadcast: still expose a playable variant per audio rendition.
 	if unplayable {
+		let has_autoselect = listed.iter().any(|variant| variant.autoselect);
 		for variant in listed {
+			if has_autoselect && !variant.autoselect {
+				continue;
+			}
 			let (codec, uri) = (quoted_string(&variant.codec), uri_line(&variant.uri));
 			if room.take(TAG + codec.len() + uri.len()) {
+				let group = groups
+					.iter()
+					.find(|(_, _, group_codec, has_opt_in)| *has_opt_in && group_codec == &codec)
+					.filter(|_| variant.autoselect)
+					.map(|(id, _, _, _)| format!(",AUDIO=\"{id}\""))
+					.unwrap_or_default();
 				let _ = writeln!(
 					out,
-					"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codec}\"\n{uri}",
-					variant.bandwidth
+					"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codec}\"{group}\n{uri}",
+					variant.bandwidth,
 				);
 			}
 		}
@@ -328,6 +353,7 @@ mod tests {
 			uri: rendition_uri("run", Kind::Audio, name, None),
 			bandwidth,
 			codec: codec.into(),
+			autoselect: true,
 		}
 	}
 
@@ -388,6 +414,37 @@ mod tests {
 		assert!(out.contains("BANDWIDTH=2628000,RESOLUTION=1280x720,CODECS=\"avc1.42c01f,mp4a.40.2\",AUDIO=\"aud-0\""));
 		assert!(out.contains("BANDWIDTH=2660000,RESOLUTION=1280x720,CODECS=\"avc1.42c01f,opus\",AUDIO=\"aud-1\""));
 		assert_eq!(out.matches("\n@run/video/video/media.m3u8\n").count(), 2);
+	}
+
+	#[test]
+	fn opt_in_audio_does_not_create_a_video_group() {
+		let mut commentary = audio("commentary", 96_000, "opus");
+		commentary.autoselect = false;
+		let out = render(&[video("video", None, None)], &[commentary]);
+		assert!(!out.contains("#EXT-X-MEDIA:"), "{out}");
+		assert!(out.contains("CODECS=\"avc1.42c01f\"\n"), "{out}");
+		assert!(!out.contains("AUDIO="), "{out}");
+	}
+
+	#[test]
+	fn first_automatic_audio_is_default_after_opt_in() {
+		let mut commentary = audio("commentary", 96_000, "opus");
+		commentary.autoselect = false;
+		let out = render(
+			&[video("video", None, None)],
+			&[commentary, audio("main", 128_000, "opus")],
+		);
+		assert!(out.contains("NAME=\"commentary\",DEFAULT=NO,AUTOSELECT=NO"), "{out}");
+		assert!(out.contains("NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES"), "{out}");
+	}
+
+	#[test]
+	fn audio_only_skips_opt_in_when_automatic_audio_exists() {
+		let mut commentary = audio("commentary", 96_000, "opus");
+		commentary.autoselect = false;
+		let out = render(&[], &[commentary, audio("main", 128_000, "opus")]);
+		assert!(!out.contains("commentary/media.m3u8\n"), "{out}");
+		assert!(out.contains("main/media.m3u8\n"), "{out}");
 	}
 
 	#[test]

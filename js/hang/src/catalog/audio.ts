@@ -73,6 +73,13 @@ const AudioConfigFields = z.object({
 	 */
 	enabled: z.optional(z.boolean()),
 
+	/** Whether this rendition may be selected automatically. Default: true, so publishers only
+	 * write it when false. Explicit viewer choices may still select it. */
+	autoselect: z.optional(z.boolean()),
+
+	/** Higher values are preferred after explicit viewer track or language choices. Default: 0. */
+	preference: z.optional(z.int32()),
+
 	/**
 	 * The largest media span the publisher hands to the transport behind a frame's presentation
 	 * timestamp, in whole milliseconds rounded up: the reorder delay of a frame presented after
@@ -144,11 +151,12 @@ export const AudioSchema = z.object({
 /** Decoder config for a single audio rendition. */
 export type AudioConfig = z.infer<typeof AudioConfigSchema>;
 
-/** Rank audio best first: enabled, then bitrate, sample rate, channels, and name. */
+/** Rank audio best first: enabled, preference, bitrate, sample rate, channels, and name. */
 export function ranked(renditions: Record<string, AudioConfig>): [string, AudioConfig][] {
 	return Object.entries(renditions).sort(
 		(left, right) =>
 			compareNumber(Number(left[1].enabled !== false), Number(right[1].enabled !== false)) ||
+			compareNumber(left[1].preference ?? 0, right[1].preference ?? 0) ||
 			compareNumber(left[1].bitrate, right[1].bitrate) ||
 			compareNumber(left[1].sampleRate, right[1].sampleRate) ||
 			compareNumber(left[1].numberOfChannels, right[1].numberOfChannels) ||

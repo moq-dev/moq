@@ -5,7 +5,7 @@ description: Write a broadcast to stdout, a file, or a gateway
 
 # moq export
 
-Filter renditions on `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` with `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`, and `--audio <on|off>`. Cap fragment/cluster duration on `fmp4`, `mp4`, and `mkv` with `--fragment-duration`. For MPEG-TS, use repeatable `--track` selectors (`video`, `audio`, `teletext`, `scte35`, `pid=...`, `lang=...`, `name=...`) and `--mux-rate` for CBR null-packet padding.
+Filter renditions on `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` with `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`, and `--audio <on|off>`. Audio exports include automatically selectable renditions by default. Repeat `--audio-name` to select named audio, including renditions marked opt-in. Cap fragment/cluster duration on `fmp4`, `mp4`, and `mkv` with `--fragment-duration`. For MPEG-TS, use repeatable `--track` selectors (`video`, `audio`, `teletext`, `scte35`, `pid=...`, `lang=...`, `name=...`) and `--mux-rate` for CBR null-packet padding.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4

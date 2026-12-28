@@ -828,6 +828,8 @@ fn audio_config(catalog_audio: crate::media::MoqAudio) -> Result<hang::catalog::
 	config.label = catalog_audio.label;
 	config.track = catalog_audio.track;
 	config.bitrate = catalog_audio.bitrate;
+	config.autoselect = catalog_audio.autoselect;
+	config.preference = catalog_audio.preference;
 	config.description = catalog_audio.description.map(Into::into);
 	config.container = catalog_audio.container.try_into()?;
 	config.jitter = catalog_audio.jitter;
@@ -932,6 +934,8 @@ mod tests {
 			channel_count: 2,
 			bitrate: None,
 			enabled: true,
+			autoselect: true,
+			preference: 0,
 			container: MoqContainer::Legacy,
 			jitter: None,
 			warmup: None,
@@ -969,6 +973,20 @@ mod tests {
 				"{:?}",
 				result.err()
 			);
+		}
+	}
+
+	#[test]
+	fn audio_selection_round_trips_through_the_catalog() {
+		let mut catalog = moq_mux::catalog::hang::Catalog::default();
+		for (autoselect, preference) in [(false, i32::MIN), (true, 0), (false, i32::MAX)] {
+			let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+			audio.autoselect = autoselect;
+			audio.preference = preference;
+			catalog.audio.renditions.insert("audio".into(), audio);
+			let mut converted = crate::media::convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+			let config = audio_config(converted.audio.remove("audio").unwrap()).unwrap();
+			assert_eq!((config.autoselect, config.preference), (autoselect, preference));
 		}
 	}
 

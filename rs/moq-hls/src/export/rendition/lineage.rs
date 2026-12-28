@@ -438,6 +438,9 @@ impl Rendition {
 	/// A cursor over this rendition's segments, with their media, in order.
 	/// For a recorder mirroring the broadcast; see [`segments::Consumer`].
 	pub fn segments(self: &Arc<Self>) -> segments::Consumer {
+		// Recorders consume every rendition, including audio the automatic player leaves opt-in.
+		// Starting the watcher here also covers a recorder attached after the catalog was listed.
+		self.watch();
 		self.live.subscribe(self.clone())
 	}
 

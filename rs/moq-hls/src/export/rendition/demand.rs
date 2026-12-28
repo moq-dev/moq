@@ -127,8 +127,11 @@ impl kio::Task for Idle {
 impl Rendition {
 	/// Start following this rendition's media track onto the grid.
 	pub(crate) fn watch(self: &Arc<Self>) {
-		let watcher = self.fanout.spawn(WatchMedia::new(self));
-		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
+		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
+		if watcher.stopped || watcher.media.is_some() {
+			return;
+		}
+		watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
 	}
 
 	/// How far behind the live edge the media watcher joins, so a track already holding the
@@ -155,6 +158,11 @@ impl Rendition {
 		self.media.lazy
 	}
 
+	#[cfg(test)]
+	pub(crate) fn is_watching(&self) -> bool {
+		self.watcher.lock().expect("watcher lock poisoned").media.is_some()
+	}
+
 	#[cfg(feature = "server")]
 	pub(crate) fn demand(self: &Arc<Self>) -> Demand {
 		self.request(false)
@@ -163,14 +171,14 @@ impl Rendition {
 	/// Playlist demand owns one part cursor per recent segment across all viewers.
 	#[cfg(feature = "server")]
 	pub(crate) fn request(self: &Arc<Self>, playlist: bool) -> Demand {
-		if !self.media.lazy && !playlist {
+		if !self.media.lazy && !playlist && self.autoselect() {
 			return Demand(None);
 		}
 		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
 		watcher.idle.take();
 		watcher.requests += 1;
 		if !watcher.stopped {
-			if self.media.lazy && watcher.media.is_none() {
+			if watcher.media.is_none() {
 				watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
 			}
 			if playlist && watcher.parts.is_none() && !self.live.finished() {

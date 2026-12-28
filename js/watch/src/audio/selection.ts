@@ -1,36 +1,40 @@
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import type { Target } from "./source.ts";
+
+const CONTAINER_ORDER = ["legacy", "loc", "cmaf", "raw", "cts"];
+
 /** Choose an enabled audio rendition by name, language and container. @internal */
 export function choose(
 	renditions: Record<string, Catalog.AudioConfig>,
 	target: Target | undefined,
 	languages: readonly string[],
 ): string | undefined {
-	// A disabled rendition has no frames coming, so it is never selected, even by name.
-	const available = Object.fromEntries(Object.entries(renditions).filter(([, config]) => config.enabled !== false));
+	// An enabled name wins even when the viewer opted into a secondary track.
+	if (
+		target?.name !== undefined &&
+		Object.hasOwn(renditions, target.name) &&
+		renditions[target.name].enabled !== false
+	)
+		return target.name;
 
-	return target?.name !== undefined && Object.hasOwn(available, target.name)
-		? target.name
-		: select(available, target?.lang, languages);
-}
-function select(
-	renditions: Record<string, Catalog.AudioConfig>,
-	lang: string | undefined,
-	languages: readonly string[],
-): string | undefined {
-	const entries = Object.entries(renditions);
+	// Within a container keep the catalog's preference and quality order.
+	const ranked = Catalog.Audio.ranked(renditions);
+	const requested = target?.lang?.toLowerCase();
+	let optIn: string | undefined;
 	const byLanguage = new Map<string | undefined, string>();
-	// Raw and CTS time frames by the transport alone, so they are picked only when nothing else fits.
-	for (const kind of ["legacy", "loc", "cmaf", "raw", "cts"]) {
-		for (const [name, config] of entries) {
-			if (config.container.kind !== kind) continue;
+	for (const kind of CONTAINER_ORDER) {
+		for (const [name, config] of ranked) {
+			if (config.enabled === false || config.container.kind !== kind) continue;
 			const language = config.lang?.toLowerCase();
+			if (config.autoselect === false) {
+				if (requested !== undefined && language === requested) optIn ??= name;
+				continue;
+			}
+			if (requested !== undefined && language === requested) return name;
 			if (!byLanguage.has(language)) byLanguage.set(language, name);
 		}
 	}
-
-	const requested = lang === undefined ? undefined : byLanguage.get(lang.toLowerCase());
-	if (requested !== undefined) return requested;
+	if (optIn !== undefined) return optIn;
 
 	for (const preferred of languages) {
 		// RFC 4647 lookup tries the exact tag, then strips trailing subtags including any

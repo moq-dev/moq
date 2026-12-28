@@ -142,9 +142,10 @@ pub struct SelectArgs {
 	#[usage(long, value_enum)]
 	pub video: Option<Mode>,
 
-	/// Pick the audio rendition with this exact name.
+	/// Pick audio by exact rendition name. Repeat to keep several, including opt-in audio.
+	/// By default only automatically selectable audio is included.
 	#[usage(long)]
-	pub audio_name: Option<String>,
+	pub audio_name: Vec<String>,
 
 	/// Keep only audio renditions whose codec family matches.
 	#[usage(long, value_enum)]
@@ -167,7 +168,7 @@ impl SelectArgs {
 			"--video off conflicts with --video-name and --video-codec"
 		);
 		anyhow::ensure!(
-			self.audio != Some(Mode::Off) || (self.audio_name.is_none() && self.audio_codec.is_none()),
+			self.audio != Some(Mode::Off) || (self.audio_name.is_empty() && self.audio_codec.is_none()),
 			"--audio off conflicts with --audio-name and --audio-codec"
 		);
 		Ok(())
@@ -193,7 +194,7 @@ impl SelectArgs {
 
 		if self.audio != Some(Mode::Off) {
 			let mut audio = select::Audio::default();
-			if let Some(name) = &self.audio_name {
+			for name in &self.audio_name {
 				audio = audio.name(name);
 			}
 			if let Some(codec) = self.audio_codec {
@@ -222,7 +223,7 @@ impl SelectArgs {
 	pub(crate) fn audio_flag(&self) -> Option<&'static str> {
 		[
 			(self.audio == Some(Mode::On), "--audio"),
-			(self.audio_name.is_some(), "--audio-name"),
+			(!self.audio_name.is_empty(), "--audio-name"),
 			(self.audio_codec.is_some(), "--audio-codec"),
 		]
 		.into_iter()
@@ -666,7 +667,7 @@ impl Subscribe {
 		Ok(ExportCatalog {
 			inner: consumer.select(args.selection()?),
 			codecs,
-			explicit_audio: select.audio_name.is_some() || select.audio_codec.is_some(),
+			explicit_audio: !select.audio_name.is_empty() || select.audio_codec.is_some(),
 			explicit_video: select.video_name.is_some() || select.video_codec.is_some(),
 			started: false,
 			rejected: None,

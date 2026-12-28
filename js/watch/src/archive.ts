@@ -3,6 +3,8 @@ import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path, Time } from "@moq/net";
 import { Derived, Effect, type Getter, type Readonlys, Signal } from "@moq/signals";
+import { choose as chooseAudio } from "./audio/selection.ts";
+import type { Target as AudioTarget } from "./audio/source.ts";
 import { Broadcast, type BroadcastControls, type BroadcastReader, openReader, type Playout } from "./broadcast.ts";
 import type { Mode, Sync } from "./sync.ts";
 
@@ -46,19 +48,36 @@ function read(effect: Effect, broadcast: BroadcastReader): Catalog.Root | null |
 	return status === "offline" || status === "error" || status === "unsupported" ? null : undefined;
 }
 
-// The first enabled rendition's track of each kind being played, or of every kind the catalog has while none is.
+// The first automatically selectable rendition's track of each kind being played, or of every kind the catalog has while none is.
 // Undefined while one's broadcast is resolving.
 function tracks(
 	effect: Effect,
 	broadcast: BroadcastReader,
 	catalog: Catalog.Root,
-	playing: { video: boolean; audio: boolean },
+	playing: { video: boolean; audio: boolean; audioTarget?: AudioTarget },
 ): Moq.Track.Consumer[] | undefined {
 	const kinds = [
 		{ played: playing.video, renditions: catalog.video?.renditions },
-		{ played: playing.audio, renditions: catalog.audio?.renditions },
-	].flatMap(({ played, renditions }) => {
-		const first = Object.entries(renditions ?? {}).find(([, { enabled }]) => enabled !== false);
+		{ played: playing.audio, renditions: catalog.audio?.renditions, target: playing.audioTarget },
+	].flatMap(({ played, renditions, target }) => {
+		const entries = Object.entries(renditions ?? {});
+		const named =
+			target?.name === undefined
+				? undefined
+				: entries.find(([name, config]) => name === target.name && config.enabled !== false);
+		const byTarget =
+			target === undefined
+				? undefined
+				: entries.find(
+						([name]) =>
+							name === chooseAudio(renditions ?? {}, target, globalThis.navigator?.languages ?? []),
+					);
+		const first =
+			named ??
+			byTarget ??
+			entries.find(
+				([, config]) => config.enabled !== false && !("autoselect" in config && config.autoselect === false),
+			);
 		return first ? [{ played, id: first[0], config: first[1] }] : [];
 	});
 	const some = kinds.some(({ played }) => played);
@@ -107,7 +126,7 @@ export type RewindProps = Readonlys<Omit<Playout, "sync">> & {
 	mode: Getter<Mode>;
 	sync: Sync;
 	/** Which media is being played, as opposed to hidden or muted. */
-	media: { video: Getter<boolean>; audio: Getter<boolean> };
+	media: { video: Getter<boolean>; audio: Getter<boolean>; audioTarget: Getter<AudioTarget | undefined> };
 	/** Whether all the media being played reached its end. */
 	ended: Getter<boolean>;
 };
@@ -297,8 +316,8 @@ export class Rewind {
 		}
 
 		const archived = effect.get(this.#props.archive) !== undefined;
-		const { video, audio } = this.#props.media;
-		const playing = { video: effect.get(video), audio: effect.get(audio) };
+		const { video, audio, audioTarget } = this.#props.media;
+		const playing = { video: effect.get(video), audio: effect.get(audio), audioTarget: effect.get(audioTarget) };
 		const reads = live && archived ? tracks(effect, this.#edge, live, playing) : [];
 		if (!reads) return;
 		const interval = Duration.millis(live?.sync?.interval ?? 0);

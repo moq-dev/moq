@@ -347,7 +347,9 @@ impl Producer {
 			return;
 		}
 		for rendition in live {
-			rendition.watch();
+			if rendition.autoselect() {
+				rendition.watch();
+			}
 		}
 
 		self.start_holds();
@@ -860,7 +862,9 @@ impl Producer {
 		drop(guard);
 		if !failed && watching && !self.fanout.lazy {
 			for rendition in &added {
-				rendition.watch();
+				if rendition.autoselect() {
+					rendition.watch();
+				}
 			}
 		}
 		added
@@ -874,10 +878,15 @@ impl Producer {
 			let reference = (config.broadcast.clone(), config.track(name).to_string());
 			((Kind::Video, name.clone()), reference)
 		});
-		let audio = catalog.audio.renditions.iter().map(|(name, config)| {
-			let reference = (config.broadcast.clone(), config.track(name).to_string());
-			((Kind::Audio, name.clone()), reference)
-		});
+		let audio = catalog
+			.audio
+			.renditions
+			.iter()
+			.filter(|(_, config)| config.autoselect)
+			.map(|(name, config)| {
+				let reference = (config.broadcast.clone(), config.track(name).to_string());
+				((Kind::Audio, name.clone()), reference)
+			});
 		let listed: BTreeMap<Key, Held> = video.chain(audio).collect();
 		// A rendition that now names another track drops the old hold for a new one.
 		waiting.retain(|key, (held, _)| listed.get(key) == Some(held));
@@ -1001,6 +1010,7 @@ impl Producer {
 		}
 
 		let mut added = Vec::new();
+		let mut started = Vec::new();
 		let video = catalog.video.renditions.iter().filter(|_| interval.is_some());
 		let audio = catalog.audio.renditions.iter().filter(|_| interval.is_some());
 		for (name, video) in video {
@@ -1035,7 +1045,11 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
+				let was_autoselect = rendition.autoselect();
 				rendition.refresh(audio.into());
+				if !was_autoselect && rendition.autoselect() && self.fanout.watching() && !self.fanout.lazy {
+					started.push(rendition.clone());
+				}
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -1050,6 +1064,9 @@ impl Producer {
 			current
 				.renditions
 				.insert((rendition.kind, rendition.name.clone()), rendition);
+		}
+		for rendition in started {
+			rendition.watch();
 		}
 		if current.renditions.is_empty()
 			&& (!catalog.video.renditions.is_empty() || !catalog.audio.renditions.is_empty())

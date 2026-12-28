@@ -1485,7 +1485,9 @@ pub struct Transport {
 	#[usage(long)]
 	pub stitch: bool,
 
-	/// Subscribe to matching streams. Repeat for a union. Omit to take all. Program SI stays.
+	/// Subscribe to matching streams. Repeat for a union. By default take all video and data
+	/// and automatically selectable audio. Only a name, language or PID selects opt-in audio.
+	/// Program SI stays.
 	/// Use video, audio, scte35, teletext, pid=501 (or pid=0x1f5), name=TRACK, lang=eng
 	/// or KIND:lang=eng. Match the source code ignoring case. TS descriptors use three
 	/// letters. An audio rendition can also carry a two-letter language code.

@@ -189,7 +189,7 @@ impl Broadcaster {
 			if availability_start.is_none() {
 				availability_start = rendition.wall_clock(moq_net::Timestamp::ZERO);
 			}
-			if !rendition.is_enabled() || rendition.is_minted() {
+			if !rendition.is_enabled() || !rendition.autoselect() || rendition.is_minted() {
 				continue;
 			}
 			// Without its init there is nothing to name in `initialization`, so it is left out
@@ -281,12 +281,15 @@ impl Broadcaster {
 	)]
 	pub(crate) async fn represented(&self) {
 		let renditions = self.renditions.snapshot();
-		kio::wait(
-			|waiter| match renditions.iter().find(|rendition| rendition.poll_servable(waiter)) {
+		kio::wait(|waiter| {
+			match renditions
+				.iter()
+				.find(|rendition| rendition.autoselect() && rendition.poll_servable(waiter))
+			{
 				Some(rendition) => rendition.poll_represented(waiter),
 				None => Poll::Ready(()),
-			},
-		)
+			}
+		})
 		.await;
 	}
 }

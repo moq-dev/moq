@@ -351,7 +351,7 @@ pub struct VideoConfig {
 	/// the renditions of its [orientation](Video::orientation), so preference ranks within
 	/// one: a publisher ranks its secondary orientation lower, and a consumer without a
 	/// viewport takes the main one. Only written when nonzero.
-	#[serde(default, skip_serializing_if = "is_zero")]
+	#[serde(default, skip_serializing_if = "crate::catalog::preference_skip")]
 	pub preference: i32,
 
 	/// The maximum frame rate in frames per second. Zero means unknown.
@@ -539,10 +539,6 @@ impl crate::catalog::Entry for VideoConfig {
 
 fn no_framerate(value: &Option<f64>) -> bool {
 	value.is_none_or(|fps| fps == 0.0)
-}
-
-fn is_zero(value: &i32) -> bool {
-	*value == 0
 }
 
 #[cfg(test)]

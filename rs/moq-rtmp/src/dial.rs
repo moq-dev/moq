@@ -361,7 +361,7 @@ impl<S: Stream> Client<S> {
 							return finish_publish(wire, remote).await;
 						};
 						let catalog = snapshot.value;
-						if catalog.video.enabled().next().is_some() || catalog.audio.enabled().next().is_some() {
+						if catalog.video.enabled().next().is_some() || catalog.audio.autoselected().next().is_some() {
 							break play_selection(&catalog, &capabilities).map_err(crate::Error::Unsupported)?;
 						}
 					}

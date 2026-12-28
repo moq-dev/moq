@@ -68,7 +68,16 @@ impl Audio {
 		self.ranked().filter(|(_, config)| config.enabled)
 	}
 
-	/// Iterate the renditions best first: enabled, then highest bitrate, then sample rate, then channel count.
+	/// Iterate renditions eligible for automatic selection in quality order.
+	///
+	/// Renditions with `autoselect: false` remain available for explicit selection,
+	/// but are excluded from automatic choices.
+	pub fn autoselected(&self) -> impl Iterator<Item = (&String, &AudioConfig)> {
+		self.enabled().filter(|(_, config)| config.autoselect)
+	}
+
+	/// Iterate the renditions best first: enabled, then highest preference, bitrate,
+	/// sample rate, and channel count.
 	///
 	/// A consumer that carries one rendition takes the first it supports, so the
 	/// choice doesn't depend on how the tracks are named. An unknown bitrate ranks
@@ -76,7 +85,13 @@ impl Audio {
 	pub fn ranked(&self) -> impl Iterator<Item = (&String, &AudioConfig)> {
 		let mut ranked: Vec<_> = self.renditions.iter().collect();
 		ranked.sort_by_key(|(_, config)| {
-			std::cmp::Reverse((config.enabled, config.bitrate, config.sample_rate, config.channel_count))
+			std::cmp::Reverse((
+				config.enabled,
+				config.preference,
+				config.bitrate,
+				config.sample_rate,
+				config.channel_count,
+			))
 		});
 		ranked.into_iter()
 	}
@@ -163,6 +178,19 @@ pub struct AudioConfig {
 	)]
 	pub enabled: bool,
 
+	/// Whether this rendition may be selected automatically. Explicit viewers may still select
+	/// a rendition with this set to false. Only written when false.
+	#[serde(
+		default = "crate::catalog::enabled_default",
+		skip_serializing_if = "crate::catalog::enabled_skip"
+	)]
+	pub autoselect: bool,
+
+	/// Higher values are preferred after an explicit viewer track or language choice.
+	/// The default is zero and is omitted from the wire.
+	#[serde(default, skip_serializing_if = "crate::catalog::preference_skip")]
+	pub preference: i32,
+
 	/// Some codecs include a description so the decoder can be initialized without extra data.
 	/// If not provided, there may be in-band metadata (marginally higher overhead).
 	#[serde(default)]
@@ -237,6 +265,8 @@ impl AudioConfig {
 			layout: None,
 			bitrate: None,
 			enabled: true,
+			autoselect: true,
+			preference: 0,
 			description: None,
 			container: Container::default(),
 			jitter: None,
@@ -320,7 +350,7 @@ mod test {
 	}
 
 	#[test]
-	fn ranked_orders_by_enabled_then_bitrate_then_rate_then_channels() {
+	fn ranked_orders_by_enabled_then_preference_then_bitrate_then_rate_then_channels() {
 		fn rendition(sample_rate: u32, channels: u32, bitrate: Option<u64>) -> AudioConfig {
 			let mut config = AudioConfig::new(AudioCodec::Opus, sample_rate, channels);
 			config.bitrate = bitrate;
@@ -371,5 +401,57 @@ mod test {
 		assert_eq!(encoded["enabled"], false);
 		let decoded: AudioConfig = serde_json::from_value(encoded).expect("failed to decode");
 		assert!(!decoded.enabled);
+	}
+
+	#[test]
+	fn autoselect_and_preference_round_trip_with_defaults() {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		let default = serde_json::to_value(&config).unwrap();
+		assert!(default.get("autoselect").is_none());
+		assert!(default.get("preference").is_none());
+
+		config.autoselect = false;
+		config.preference = -3;
+		let encoded = serde_json::to_value(&config).unwrap();
+		assert_eq!(encoded["autoselect"], false);
+		assert_eq!(encoded["preference"], -3);
+		let decoded: AudioConfig = serde_json::from_value(encoded).unwrap();
+		assert!(!decoded.autoselect);
+		assert_eq!(decoded.preference, -3);
+
+		let older: AudioConfig = serde_json::from_value(default).unwrap();
+		assert!(older.autoselect);
+		assert_eq!(older.preference, 0);
+	}
+
+	#[test]
+	fn autoselected_excludes_opt_in_and_disabled_renditions() {
+		let mut audio = Audio::default();
+		audio
+			.insert("primary", AudioConfig::new(AudioCodec::Opus, 48_000, 2))
+			.unwrap();
+		let mut opt_in = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		opt_in.autoselect = false;
+		audio.insert("commentary", opt_in).unwrap();
+		let mut disabled = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		disabled.enabled = false;
+		audio.insert("disabled", disabled).unwrap();
+
+		let names: Vec<_> = audio.autoselected().map(|(name, _)| name.as_str()).collect();
+		assert_eq!(names, ["primary"]);
+	}
+
+	#[test]
+	fn preference_outranks_audio_quality() {
+		let mut audio = Audio::default();
+		let mut primary = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		primary.bitrate = Some(64_000);
+		primary.preference = 1;
+		audio.insert("primary", primary).unwrap();
+		let mut larger = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		larger.bitrate = Some(128_000);
+		audio.insert("larger", larger).unwrap();
+
+		assert_eq!(audio.ranked().next().map(|(name, _)| name.as_str()), Some("primary"));
 	}
 }

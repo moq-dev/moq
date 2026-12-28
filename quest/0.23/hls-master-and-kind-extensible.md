@@ -27,4 +27,3 @@ Public API: breaking in `moq-hls` (`#[non_exhaustive]` on `master::{VideoVariant
 
 - [Restore HLS WebVTT text export](/quest/0.23.x/text-export/hls.md) - builds additively on `#[non_exhaustive]` `Kind` and `master::Playlist` in `0.23.x`
 - [Delete MPEG-DASH MPD export from moq-hls](/quest/0.23/delete-hls-dash.md) - sibling `0.23` `moq-hls` breaking cleanup
-- [Add AudioConfig autoselect and preference](/quest/0.23/audio-config-selection.md) - adds `autoselect` to `AudioVariant`

@@ -334,6 +334,8 @@ fn sibling_audio(reference: &str) -> crate::media::MoqAudio {
 		channel_count: 2,
 		bitrate: None,
 		enabled: true,
+		autoselect: true,
+		preference: 0,
 		container: MoqContainer::Legacy,
 		jitter: None,
 		warmup: None,

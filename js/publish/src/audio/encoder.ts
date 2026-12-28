@@ -145,6 +145,12 @@ export interface Config {
 	/** The BCP-47 language tag to advertise in the catalog, if known. */
 	lang?: string;
 
+	/** Whether viewers may select this rendition automatically. Defaults to true. */
+	autoselect?: boolean;
+
+	/** Higher values are preferred after explicit viewer track or language choices. Defaults to 0. */
+	preference?: number;
+
 	/**
 	 * The time between join points: the minimum audio each group carries. The frame that reaches it
 	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
@@ -164,11 +170,17 @@ class Settings extends Derived<[Signal<Config | undefined>], Config | undefined>
 
 	override subscribe(fn: (value: Config | undefined) => void): () => void {
 		let lang = this.peek()?.lang;
+		let autoselect = this.peek()?.autoselect;
+		let preference = this.peek()?.preference;
 		let previous = tuning(this.peek());
 		return super.subscribe((config) => {
 			const next = tuning(config);
-			const changed = lang === config?.lang || !sameTuning(previous, next);
+			const changed =
+				(lang === config?.lang && autoselect === config?.autoselect && preference === config?.preference) ||
+				!sameTuning(previous, next);
 			lang = config?.lang;
+			autoselect = config?.autoselect;
+			preference = config?.preference;
 			previous = next;
 			if (changed) fn(config);
 		});
@@ -935,7 +947,12 @@ export class Encoder {
 	// muted, which keeps subscribers attached for the next word; otherwise nothing is coming until the
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
 	#runCatalog(effect: Effect): void {
-		const lang = effect.get(this.config)?.lang;
+		const settings = effect.get(this.config);
+		const metadata = {
+			lang: settings?.lang,
+			autoselect: settings?.autoselect === false ? false : undefined,
+			preference: settings?.preference === 0 ? undefined : settings?.preference,
+		};
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#fatal);
 		const muted = effect.get(this.muted);
 		const slot = this.#current(effect);
@@ -944,7 +961,7 @@ export class Encoder {
 		if (!config) {
 			const last = this.#held ? slot.last : undefined;
 			const stillEnabled = enabled && muted;
-			effect.set(this.#out.catalog, last && { ...last, lang, ...(!stillEnabled && { enabled: false }) });
+			effect.set(this.#out.catalog, last && { ...last, ...metadata, ...(!stillEnabled && { enabled: false }) });
 			return;
 		}
 		this.#held = false;
@@ -953,7 +970,7 @@ export class Encoder {
 		// If demand goes away, publish immediately so a new subscriber can find it.
 		const prepared = effect.get(slot.prepared);
 		if (prepared && slot.last && effect.get(this.out.active) && !effect.get(prepared.ready)) {
-			effect.set(this.#out.catalog, slot.last);
+			effect.set(this.#out.catalog, { ...slot.last, ...metadata });
 			return;
 		}
 
@@ -961,7 +978,7 @@ export class Encoder {
 		// retunes the encoder without lowering what the catalog advertises.
 		slot.bitrate = Math.max(slot.bitrate, config.bitrate ?? 0);
 		const bitrate = slot.bitrate > 0 ? Catalog.u53(slot.bitrate) : undefined;
-		slot.last = { ...config, lang, bitrate };
+		slot.last = { ...config, ...metadata, bitrate };
 		effect.set(this.#out.catalog, slot.last);
 	}
 

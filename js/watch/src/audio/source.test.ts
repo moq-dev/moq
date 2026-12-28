@@ -180,6 +180,34 @@ test("an available name overrides the language target, which overrides automatic
 	}
 });
 
+test("opt-in audio stays available without winning automatic or same-language selection", async () => {
+	languages = ["es"];
+	const commentary = config("opus", { lang: "en", autoselect: false, preference: 10 });
+	const dub = config("opus", { lang: "es", autoselect: false });
+	const main = config("opus", { lang: "en", preference: 1, bitrate: 32_000 });
+	const state = broadcast({ commentary, dub, main, louder: config("opus", { lang: "en", bitrate: 128_000 }) });
+	const target = new Signal<Target | undefined>(undefined);
+	const source = new Source({ broadcast: state.broadcast, target });
+	try {
+		await waitFor(source.out.available, (value) => Object.keys(value).length === 4);
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("main");
+		target.set({ name: "commentary", lang: "es" });
+		await waitFor(source.out.track, (value) => value === "commentary");
+		target.set({ lang: "en" });
+		await waitFor(source.out.track, (value) => value === "main");
+		target.set({ lang: "es" });
+		await waitFor(source.out.track, (value) => value === "dub");
+		state.catalog.set({ audio: { renditions: { commentary, dub } } });
+		await waitFor(source.out.available, (value) => !value.main);
+		target.set(undefined);
+		await waitFor(source.out.track, (value) => value === undefined);
+		expect(source.out.available.peek()).toEqual({ commentary, dub });
+	} finally {
+		source.close();
+	}
+});
+
 test("skips a disabled rendition on the initial selection", async () => {
 	const state = broadcast({ mic: config("opus", { enabled: false }) });
 	const source = new Source({ broadcast: state.broadcast });

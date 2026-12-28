@@ -958,6 +958,10 @@ fn export_values() {
 		}
 	);
 
+	let names = export("export --audio-name main --audio-name commentary fmp4")
+		.select
+		.audio_name;
+	assert_eq!(names, ["main", "commentary"]);
 	for (flags, video, audio) in [
 		("", true, true),
 		("--video-name hd --audio-name stereo", true, true),

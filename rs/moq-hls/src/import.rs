@@ -462,6 +462,7 @@ struct TrackState {
 	// Keep the playlist metadata across init segment changes.
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
+	audio_preference: i32,
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
@@ -500,6 +501,7 @@ impl TrackState {
 			select,
 			audio_lang: None,
 			audio_label: None,
+			audio_preference: 0,
 			sink,
 			generation: None,
 			finished: None,
@@ -518,6 +520,7 @@ impl TrackState {
 			.filter(|lang| !lang.trim().is_empty())
 			.map(str::to_string);
 		self.audio_label = (!entry.name.trim().is_empty()).then(|| entry.name.to_string());
+		self.audio_preference = i32::from(entry.default);
 	}
 
 	/// Give up on this rendition's current importer generation after repeated failures.
@@ -732,6 +735,7 @@ impl TrackState {
 		if let Some(label) = &self.audio_label {
 			importer = importer.with_audio_label(label);
 		}
+		importer = importer.with_audio_preference(self.audio_preference);
 
 		// The importer buffers internally, so a fully-parsed init segment leaves it
 		// initialized; any trailing partial atom just waits for the next segment. A

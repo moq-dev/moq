@@ -75,6 +75,7 @@ struct Variant {
 	bandwidth: u64,
 	width: Option<u32>,
 	height: Option<u32>,
+	autoselect: bool,
 }
 
 impl Variant {
@@ -83,6 +84,7 @@ impl Variant {
 			bandwidth: rendition.bandwidth(),
 			width: rendition.width,
 			height: rendition.height,
+			autoselect: rendition.autoselect(),
 		}
 	}
 }
@@ -431,6 +433,7 @@ impl Recording {
 					uri: slot.uri.clone(),
 					bandwidth: variant.bandwidth,
 					codec,
+					autoselect: variant.autoselect,
 				}),
 			}
 		}

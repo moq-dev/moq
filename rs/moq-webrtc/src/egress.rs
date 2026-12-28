@@ -341,7 +341,7 @@ fn candidates(source: &moq_mux::Source, catalog: &Catalog, formats: &[Format]) -
 		})
 	};
 	if let Some(format) = format(Codec::Opus) {
-		let opus = (catalog.audio.enabled()).filter(|(_, config)| matches!(config.codec, AudioCodec::Opus));
+		let opus = (catalog.audio.autoselected()).filter(|(_, config)| matches!(config.codec, AudioCodec::Opus));
 		return opus
 			.filter_map(|(name, config)| candidate(Rendition::Audio(name.clone(), config.clone()), format))
 			.collect();

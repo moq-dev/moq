@@ -1653,6 +1653,27 @@ test("publishes live language metadata without reconfiguring the encoder", async
 	expect(FakeAudioEncoder.instances).toHaveLength(instances);
 });
 
+test("live audio selection settings do not restart the encoder and clear while disabled", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using env = await setup("opus");
+	const { encoder } = env;
+	const instances = FakeAudioEncoder.instances.length;
+	encoder.config.update((config) => ({ ...config, autoselect: false }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ autoselect: false });
+	encoder.config.update((config) => ({ ...config, preference: -2 }));
+	await settle();
+	expect(env.rendition.config.peek()).toMatchObject({ autoselect: false, preference: -2 });
+	env.enabled.set(false);
+	encoder.config.update((config) => ({ ...config, autoselect: true, preference: 0 }));
+	await settle();
+	const disabled = JSON.parse(JSON.stringify(env.rendition.config.peek()));
+	expect(disabled.enabled).toBe(false);
+	expect(disabled).not.toHaveProperty("autoselect");
+	expect(disabled).not.toHaveProperty("preference");
+	expect(FakeAudioEncoder.instances).toHaveLength(instances);
+});
+
 // The catalog bitrate is a maximum: lowering the knob retunes the encoder, raising it raises both.
 test("the catalog bitrate only rises", async () => {
 	using _webcodecs = installFakeWebCodecs();

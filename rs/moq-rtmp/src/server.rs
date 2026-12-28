@@ -1459,13 +1459,13 @@ pub(crate) fn play_selection(
 	let audio_refused = if capabilities.multitrack {
 		catalog
 			.audio
-			.enabled()
+			.autoselected()
 			.map(|(_, config)| config)
 			.find(|config| !audio_playable(config))
-	} else if catalog.audio.enabled().any(|(_, config)| audio_playable(config)) {
+	} else if catalog.audio.autoselected().any(|(_, config)| audio_playable(config)) {
 		None
 	} else {
-		catalog.audio.enabled().next().map(|(_, config)| config)
+		catalog.audio.autoselected().next().map(|(_, config)| config)
 	};
 	if let Some(config) = audio_refused {
 		return Err(match audio_fourcc(&config.codec) {

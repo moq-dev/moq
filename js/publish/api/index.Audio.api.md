@@ -44,9 +44,11 @@ export namespace Audio {
 	export type Codec = Audio.Aac | Audio.Opus;
 	export type CodecMime = "aac" | "opus";
 	export interface Config {
+		autoselect?: boolean;
 		codec?: Audio.Codec;
 		join?: Duration;
 		lang?: string;
+		preference?: number;
 	}
 	export type Constraints = Omit<MediaTrackConstraints, "aspectRatio" | "backgroundBlur" | "displaySurface" | "facingMode" | "frameRate" | "height" | "width">;
 	export class Encoder {

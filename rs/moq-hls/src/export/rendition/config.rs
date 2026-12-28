@@ -67,6 +67,8 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config.label = None;
 	config.lang = None;
 	config.enabled = true;
+	config.autoselect = true;
+	config.preference = 0;
 	config
 }
 
@@ -172,6 +174,7 @@ pub(in crate::export) struct Metadata {
 	enabled: bool,
 	lang: Option<String>,
 	label: Option<String>,
+	autoselect: bool,
 }
 
 impl From<&AudioConfig> for Metadata {
@@ -182,6 +185,7 @@ impl From<&AudioConfig> for Metadata {
 			enabled: config.enabled,
 			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+			autoselect: config.autoselect,
 		}
 	}
 }
@@ -200,6 +204,7 @@ impl From<&VideoConfig> for Metadata {
 			enabled: config.enabled,
 			lang: None,
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+			autoselect: true,
 		}
 	}
 }
@@ -363,6 +368,11 @@ impl Rendition {
 		self.metadata().label.clone()
 	}
 
+	/// Whether automatic selection may choose this rendition. Explicit selection may still use it.
+	pub fn autoselect(&self) -> bool {
+		self.metadata().autoselect
+	}
+
 	/// Take the language and label from the same catalog update.
 	pub(in crate::export) fn audio_variant(
 		&self,
@@ -381,6 +391,7 @@ impl Rendition {
 				uri,
 				bandwidth,
 				codec: self.codec.clone(),
+				autoselect: metadata.autoselect,
 			},
 			lang: metadata.lang.clone(),
 		}

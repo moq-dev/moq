@@ -490,6 +490,57 @@ async fn a_held_track_follows_its_rendition() {
 	assert!(second.demand().wanted(), "the new track is held");
 }
 
+#[tokio::test]
+async fn an_opt_in_rendition_starts_on_media_demand() {
+	let origin = produce_origin();
+	let broadcast = origin
+		.route("live", moq_net::origin::RouteOptions::hidden())
+		.expect("publish allowed");
+	broadcast.announce().expect("publish allowed");
+	let _track = broadcast.broadcast().create_track("audio", timed()).unwrap();
+	let upstream = crate::resolved(&origin, "live").await;
+	let renditions = renditions::Producer::spawned(Config::default().window);
+	let mut catalog = joined();
+	let mut config = opus();
+	config.autoselect = false;
+	catalog.audio.renditions.insert("audio".into(), config);
+	renditions.sync(&upstream, &catalog);
+	settle().await;
+	let rendition = renditions.get(Kind::Audio, "audio").expect("listed");
+	assert!(!rendition.is_watching(), "opt-in media is idle before a request");
+	let _demand = rendition.request(false);
+	settle().await;
+	assert!(rendition.is_watching(), "the media request starts its watcher");
+}
+
+#[tokio::test]
+async fn enabling_automatic_audio_starts_a_live_watcher() {
+	let origin = produce_origin();
+	let broadcast = origin
+		.route("live", moq_net::origin::RouteOptions::hidden())
+		.expect("publish allowed");
+	broadcast.announce().expect("publish allowed");
+	let _track = broadcast.broadcast().create_track("audio", timed()).unwrap();
+	let upstream = crate::resolved(&origin, "live").await;
+	let renditions = renditions::Producer::spawned(Config::default().window);
+	let mut catalog = joined();
+	let mut config = opus();
+	config.autoselect = false;
+	catalog.audio.renditions.insert("audio".into(), config.clone());
+	renditions.sync(&upstream, &catalog);
+	settle().await;
+	let rendition = renditions.get(Kind::Audio, "audio").expect("listed");
+	assert!(!rendition.is_watching(), "opt-in media is idle before the update");
+	config.autoselect = true;
+	catalog.audio.renditions.insert("audio".into(), config);
+	renditions.sync(&upstream, &catalog);
+	settle().await;
+	assert!(
+		rendition.is_watching(),
+		"enabling automatic selection starts its watcher"
+	);
+}
+
 /// A catalog edit rebuilds a rendition only when it changes how it decodes or which track it
 /// lists, so a cached init never describes media it no longer matches. Rebuilding for anything
 /// else would reset the playlist window and churn every recording cursor.

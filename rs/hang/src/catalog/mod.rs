@@ -63,6 +63,11 @@ pub(crate) fn enabled_skip(enabled: &bool) -> bool {
 	*enabled
 }
 
+/// Skip serializing a preference when it has the default value.
+pub(crate) fn preference_skip(preference: &i32) -> bool {
+	*preference == 0
+}
+
 pub(crate) fn deserialize_timescale_or_default<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
 	D: serde::Deserializer<'de>,

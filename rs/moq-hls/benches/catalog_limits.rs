@@ -47,6 +47,7 @@ fn variant(name: String) -> AudioVariant {
 		bandwidth: 128_000,
 		codec: "opus".into(),
 		name,
+		autoselect: true,
 	}
 }
 

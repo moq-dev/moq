@@ -3,7 +3,7 @@
 //! [`Broadcast`] picks which renditions of a broadcast to keep. It is purely
 //! additive: a default [`Broadcast`] selects *nothing*, and you opt a role in with
 //! [`video`](Broadcast::video) / [`audio`](Broadcast::audio). Within an opted-in
-//! role, an empty field matches everything; listing values keeps renditions matching
+//! role, an empty field matches everything eligible for automatic selection; listing values keeps renditions matching
 //! any one of them (a union within a field, intersected across fields). Per the hang spec, a
 //! disabled rendition (catalog `enabled: false`) and one whose container `kind` this build does
 //! not recognize are never selected. Selection runs on every snapshot, so a rendition that
@@ -34,7 +34,7 @@ impl Broadcast {
 		self
 	}
 
-	/// Select audio, narrowed by `audio`. A default [`Audio`] keeps every audio rendition.
+	/// Select audio, narrowed by `audio`. A default [`Audio`] keeps automatically selectable audio.
 	pub fn audio(mut self, audio: Audio) -> Self {
 		self.audio = Some(audio);
 		self
@@ -97,11 +97,12 @@ impl Video {
 	}
 }
 
-/// Audio rendition criteria. An empty field matches every rendition.
+/// Audio rendition criteria. Without names, only automatic renditions match by default.
 #[derive(Clone, Debug, Default)]
 pub struct Audio {
 	name: Vec<String>,
 	codec: Vec<AudioCodecKind>,
+	include_opt_in: bool,
 }
 
 impl Audio {
@@ -117,8 +118,18 @@ impl Audio {
 		self
 	}
 
+	/// Include renditions whose catalog sets `autoselect: false`.
+	///
+	/// Automatic selection omits opt-in renditions by default. Explicit names always
+	/// include their named rendition, even when this toggle is not set.
+	pub fn include_opt_in(mut self, include: bool) -> Self {
+		self.include_opt_in = include;
+		self
+	}
+
 	fn matches(&self, name: &str, config: &AudioConfig) -> bool {
 		config.enabled
+			&& (config.autoselect || self.include_opt_in || !self.name.is_empty())
 			&& supported(name, &config.container)
 			&& (self.name.is_empty() || self.name.iter().any(|n| n == name))
 			&& (self.codec.is_empty() || self.codec.contains(&config.codec.kind()))
@@ -255,6 +266,23 @@ mod tests {
 		selection.retain(&mut catalog);
 		assert_eq!(video_names(&catalog), vec!["lo"]);
 		assert!(catalog.audio.renditions.is_empty());
+	}
+
+	#[test]
+	fn automatic_audio_selection_skips_opt_in_but_names_can_select_it() {
+		let (name, mut opt_in) = opus("commentary");
+		opt_in.autoselect = false;
+		let original = catalog(vec![], vec![opus("primary"), (name, opt_in)]);
+		for (audio, names) in [
+			(Audio::default(), vec!["primary"]),
+			(Audio::default().codec(AudioCodecKind::Opus), vec!["primary"]),
+			(Audio::default().name("commentary"), vec!["commentary"]),
+			(Audio::default().include_opt_in(true), vec!["commentary", "primary"]),
+		] {
+			let mut snapshot = original.clone();
+			Broadcast::default().audio(audio).retain(&mut snapshot);
+			assert_eq!(audio_names(&snapshot), names);
+		}
 	}
 
 	#[test]

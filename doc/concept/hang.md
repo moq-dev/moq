@@ -38,7 +38,7 @@ Video and audio renditions mirror WebCodecs `VideoDecoderConfig` and `AudioDecod
 
 Key catalog features:
 
-- **Labels, language, and preference**: set `label` for track pickers, BCP-47 `lang` on audio/text tracks (matched automatically against browser preferences), and signed `preference` (default `0`; e.g., `-1` for a fallback codec rung).
+- **Labels, language, and preference**: set `label` for track pickers, BCP-47 `lang` on audio/text tracks (matched automatically against browser preferences), and signed `preference` (default `0`; e.g., `-1` for a fallback codec rung). Audio renditions with `autoselect: false` stay available for an explicit track or language choice while automatic selection skips them.
 - **Disabled renditions**: `enabled: false` signals a paused/unavailable rendition so players skip it without dropping its entry.
 - **Cross-broadcast references & `include`**: a rendition or root `include` map can point to a relative broadcast path (for example, a transcoder ladder referencing the source's original rendition without duplicating bytes). A player opens each included broadcast's catalog up front, but subscribes to its media only when a rendition is selected.
 - **Sync (`sync.interval` & `sync.clock`)**: `sync.interval` declares the broadcast's longest GOP so [HLS/DASH export](/bin/hls) can align segments across renditions. Pass your encoder's GOP as a hint and Rust publishers declare it in the first catalog instead of measuring it. `sync.clock` maps PTS zero to wall time so independent sibling broadcasts (such as multi-camera setups) can align on one clock.

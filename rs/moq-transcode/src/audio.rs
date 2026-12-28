@@ -177,7 +177,7 @@ impl Ladder {
 		let mut groups = BTreeMap::new();
 		for (id, entry) in audio.ranked().filter(|(_, entry)| entry.broadcast.is_none()) {
 			groups
-				.entry((&entry.lang, &entry.label))
+				.entry((&entry.lang, &entry.label, entry.autoselect))
 				.or_insert_with(Vec::new)
 				.push((id, entry));
 		}
@@ -277,6 +277,8 @@ impl Ladder {
 				published.entry.lang.clone_from(&entry.lang);
 				published.entry.label.clone_from(&entry.label);
 				published.entry.enabled = entry.enabled;
+				published.entry.autoselect = entry.autoselect;
+				published.entry.preference = entry.preference;
 				published.entry.jitter = entry.jitter;
 				published.entry.delay = Some(entry.delay.unwrap_or_default().saturating_add(published.delay));
 				next.insert(key, published);

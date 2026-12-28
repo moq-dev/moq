@@ -16,6 +16,7 @@ fn audio(uri: usize, codec: String) -> AudioVariant {
 		uri: "a".repeat(uri),
 		bandwidth: 1,
 		codec,
+		autoselect: true,
 	}
 }
 
