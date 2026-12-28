@@ -848,6 +848,11 @@ impl Fed {
 			Self::Groups(groups) => groups.get(&key).is_some_and(|run| run.end == u64::MAX),
 		}
 	}
+
+	/// Whether this feed ends at a finite group, rather than continuing with the live track.
+	fn is_bounded(&self) -> bool {
+		matches!(self, Self::Groups(groups) if !groups.is_empty() && groups.iter().all(|run| run.end != u64::MAX))
+	}
 }
 
 /// Whether a track is a copy received from a remote publisher, and what its readers' range

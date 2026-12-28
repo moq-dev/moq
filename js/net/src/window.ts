@@ -604,6 +604,8 @@ export interface Holdings {
 	 * here. Absent for none. Mirrors the Rust `Holdings::awaits_latest`.
 	 */
 	awaitsLatest?(end?: bigint): boolean;
+	/** Whether a latest live join must wait for a legacy bounded feed to widen before placing. */
+	awaitsBounded?(end?: bigint): boolean;
 	/**
 	 * Whether the producer declared every start in `[start, end)` skipped, so no group starts there
 	 * even in the history a handler serves. Absent for none.
@@ -1899,6 +1901,9 @@ type Placed = { group: bigint; floored: boolean } | "waiting" | "pending" | "rea
 function live(range: Range, latest: bigint | undefined, holdings: Holdings): Placed {
 	// A hop whose copies place the join waits on them, as one with no group yet does.
 	if (holdings.defers?.()) return "pending";
+	// A pre-lite-07 bounded feed may have left the retained latest group behind the live edge.
+	// Keep this join pending until the open feed widens, rather than resolving it to the oldest held group.
+	if (holdings.awaitsBounded?.(range.end)) return "pending";
 	// Placed already, where a copy resolved it: one left with no start reached back.
 	if (!holdings.resolves()) return { group: 0n, floored: false };
 	const budget = rangeBudget(range);

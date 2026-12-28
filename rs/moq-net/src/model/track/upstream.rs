@@ -95,8 +95,8 @@ pub(super) struct Upstream {
 	/// or once the feed's end is known, an unlimited one through a fill: see
 	/// [`TrackState::unasked`](super::TrackState::unasked).
 	pub(super) fills_from_start: bool,
-	/// A pre-lite-07 edge had a non-empty bounded feed. Keep live joins waiting through a later feed
-	/// widening until that copy is complete.
+	/// A pre-lite-07 edge had a non-empty bounded feed. Keep live joins waiting until an open feed
+	/// delivers its first group, or until the copy completes.
 	pub(super) bounded_feed_seen: bool,
 	/// Whether readers start a time at the group starting there, held or not: the wire's
 	/// publisher starts one at the first group at or after it, and a copy holding part of the

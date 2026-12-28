@@ -1132,6 +1132,9 @@ pub(super) struct Filter {
 	/// Whether a read parked on an ended copy's unknown final group, which [`Cursor::ask`] asks
 	/// for from then on; see [`Cursor::park_tail`].
 	awaits_tail: AtomicBool,
+	/// Whether this cursor's live join waited on a bounded pre-lite-07 feed, so its pending window
+	/// settles at the widened feed's edge rather than the first group it saw.
+	awaits_bounded: bool,
 }
 
 impl Cursor {
@@ -1151,13 +1154,14 @@ impl Cursor {
 			let preferences = subscription.read();
 			let ranges_revision = preferences.revision;
 			let state = state.read();
+			let awaits_bounded = state.bounded_legacy_feed();
 			// A reader may first read long after it subscribed: its joins start where they were made.
 			let latest = match preferences.session {
 				true => state.latest_live(),
 				false => preferences
 					.edge
 					.or_else(|| state.answered_edge())
-					.filter(|_| !state.awaits_latest(None)),
+					.filter(|_| !state.awaits_legacy_latest()),
 			};
 			let window = Window::keyed_placed(
 				preferences.ranges(),
@@ -1184,6 +1188,7 @@ impl Cursor {
 				arrived: Vec::new(),
 				lookups: Vec::new(),
 				awaits_tail: AtomicBool::new(false),
+				awaits_bounded,
 			};
 			(filter, state.cache.clone())
 		};
@@ -1247,13 +1252,14 @@ impl Cursor {
 			return;
 		}
 		let state = self.state.read();
+		self.filter.awaits_bounded |= state.bounded_legacy_feed();
 		// The newest group held as the reader subscribed, and the edge its joins reach back from.
 		let (held, edge) = match self.filter.joined {
 			Joined::Waiting(edge) => (edge, edge),
 			Joined::Tail(held) => (Some(held), state.latest_live()),
 			Joined::Never | Joined::At(_) => (state.known_edge(), state.known_edge()),
 		};
-		if held.is_none() && state.awaits_latest(None) {
+		if held.is_none() && state.awaits_legacy_latest() {
 			self.filter.joined = Joined::Waiting(None);
 			return;
 		}
@@ -1618,7 +1624,16 @@ impl Cursor {
 			// The live feed had no group when the ranges resolved, so the newest one then was
 			// the first to arrive, or the newest once it went live, however many have arrived
 			// or left since.
-			None if self.filter.window.is_pending() => self.filter.window.settle(state.first_live(), holdings),
+			None if self.filter.window.is_pending() && state.awaits_legacy_latest() => false,
+			None if self.filter.window.is_pending() && self.filter.awaits_bounded && state.declared().is_some() && !state.is_complete() => false,
+			None if self.filter.window.is_pending() => self.filter.window.settle(
+				if self.filter.awaits_bounded {
+					state.latest_live()
+				} else {
+					state.first_live()
+				},
+				holdings,
+			),
 			// A live join waiting on its upstream has not started either. A session answers its peer
 			// with where it starts, once it reads.
 			None if session => self.filter.window.settle(state.latest_live(), holdings),
