@@ -430,11 +430,6 @@ impl Presenting {
 		stop: impl Future<Output = anyhow::Result<()>>,
 	) -> anyhow::Result<()> {
 		let mut stop = std::pin::pin!(stop);
-		// The identity playing, and whether its catalog finished. Only that ends playback: a
-		// publisher that drops without finishing may come back, as the player waits for it to.
-		let mut identity: Option<moq_watch::Online> = None;
-		let mut finished = false;
-		let mut finishing: Option<tokio::task::JoinHandle<bool>> = None;
 		let Self {
 			player,
 			frames,
@@ -453,26 +448,9 @@ impl Presenting {
 					feedback.follow(&status);
 					playing.update(player);
 					listing.update(player);
-					if status.is_over() {
-						break ended(player);
-					}
-					match status {
-						moq_watch::Status::Online(online) if identity.as_ref() != Some(&online) => {
-							finished = false;
-							if let Some(task) = finishing.replace(tokio::spawn(finishes(online.clone(), feedback.format))) {
-								task.abort();
-							}
-							identity = Some(online);
-						}
-						// The identity that finished has played out what it sent.
-						moq_watch::Status::Offline if finished => break ended(player),
-						_ => {}
-					}
-				}
-				done = async { finishing.as_mut().expect("guarded").await }, if finishing.is_some() => {
-					finishing = None;
-					finished = done.unwrap_or(false);
-					if finished && matches!(player.status(), moq_watch::Status::Offline) {
+					// The whole broadcast can play between polls. Only a finished catalog
+					// ends the recording while the player is still following the path.
+					if status.is_over() || player.broadcast_finished() {
 						break ended(player);
 					}
 				}
@@ -498,7 +476,8 @@ impl Presenting {
 					None => break ended(player),
 				},
 				block = async { pcm.as_mut().expect("guarded").read().await }, if pcm.is_some() => {
-					if let Some(block) = block && writes.send(Queued::Block(block)).await.is_err() {
+					let Some(block) = block else { break ended(player) };
+					if writes.send(Queued::Block(block)).await.is_err() {
 						break Ok(());
 					}
 				}
@@ -513,9 +492,6 @@ impl Presenting {
 				result = &mut stop => break result,
 			}
 		};
-		if let Some(task) = finishing {
-			task.abort();
-		}
 		playing.update(player);
 		result
 	}
@@ -559,22 +535,6 @@ fn ended(player: &moq_watch::Player) -> anyhow::Result<()> {
 	match player.failure() {
 		Some(reason) => Err(anyhow::anyhow!(reason).context("playback was cut short")),
 		None => Ok(()),
-	}
-}
-
-/// `true` once `online`'s catalog finishes, which is how a publisher ends its broadcast, or
-/// `false` once it ends any other way.
-async fn finishes(online: moq_watch::Online, format: moq_mux::catalog::CatalogFormat) -> bool {
-	let broadcast = online.source().broadcast();
-	let Ok(mut catalog) = moq_mux::catalog::Consumer::<()>::new(&broadcast, format).await else {
-		return false;
-	};
-	loop {
-		match kio::wait(|waiter| moq_mux::catalog::Stream::poll_next(&mut catalog, waiter)).await {
-			Ok(Some(_)) => {}
-			Ok(None) => return true,
-			Err(_) => return false,
-		}
 	}
 }
 

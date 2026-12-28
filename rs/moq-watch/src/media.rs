@@ -146,18 +146,7 @@ impl<O: Output> Media<O> {
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
-					// Before going offline, so whoever sees that also sees why.
-					if let Err(err) = &result
-						&& !err.is::<Unplayable>()
-					{
-						self.output.send(Event::Failure(Some(format!("{err:#}"))));
-					}
-					self.output.send(Event::Offline);
-					match result {
-						Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
-						Err(err) if err.is::<Unplayable>() => return Err(crate::Error::Unplayable(format!("{err:#}"))),
-						Err(err) => tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended"),
-					}
+					result?;
 				}
 			}
 		}
@@ -168,14 +157,51 @@ impl<O: Output> Media<O> {
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
 		device: &kio::Shared<Option<O::Speaker>>,
+	) -> Result<(), crate::Error> {
+		let mut catalog = None;
+		match self.play_tracks(broadcast, device, &mut catalog).await {
+			Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
+			Err(err) if err.is::<Unplayable>() => {
+				self.output.send(Event::Offline { finished: false });
+				return Err(crate::Error::Unplayable(format!("{err:#}")));
+			}
+			Err(err) => {
+				tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended");
+				// Report the failure before going offline, so whoever sees that also sees why.
+				self.output.send(Event::Failure(Some(format!("{err:#}"))));
+				self.output.send(Event::Offline { finished: false });
+				// A track can fail before the catalog finishes. Keep reading the same subscription
+				// until it finishes, fails, or the follower replaces this identity.
+				let Some(mut catalog) = catalog else { return Ok(()) };
+				loop {
+					match catalog.next().await {
+						Ok(Some(_)) => {}
+						Ok(None) => break,
+						Err(_) => return Ok(()),
+					}
+				}
+			}
+		}
+		self.output.send(Event::Offline { finished: true });
+		Ok(())
+	}
+
+	/// Leave the catalog subscription with the caller if a track fails.
+	async fn play_tracks(
+		&self,
+		broadcast: moq_net::broadcast::Consumer,
+		device: &kio::Shared<Option<O::Speaker>>,
+		catalog: &mut Option<catalog::Consumer>,
 	) -> anyhow::Result<()> {
 		// The follower hands out each identity, so the source never moves off this one. The
 		// siblings its catalog names follow a cold claim onto its job.
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		self.output.send(Event::Online(Arc::new(source.clone())));
-		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.config.catalog_format(&self.path))
-			.await
-			.context("failed to subscribe to the catalog")?;
+		let catalogs = catalog.insert(
+			catalog::Consumer::new(&broadcast, self.config.catalog_format(&self.path))
+				.await
+				.context("failed to subscribe to the catalog")?,
+		);
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
 		// rendition stops now, while one that leaves the catalog plays out its tail.
 		let selection = &self.config.select;
@@ -590,7 +616,14 @@ impl<O: Output> Media<O> {
 					// replaces, so the snapshot that matters lands while both halves
 					// are still running.
 					snapshot = catalogs.next(), if playback.following() => {
-						match snapshot.context("failed to read the catalog")?.map(|timed| timed.value) {
+						let snapshot = match snapshot {
+							Ok(snapshot) => snapshot,
+							Err(err) => {
+								*catalog = None;
+								return Err(err).context("failed to read the catalog");
+							}
+						};
+						match snapshot.map(|timed| timed.value) {
 							Some(mut snapshot) => {
 								self.output.send(Event::Catalog(Box::new(snapshot.clone())));
 								// A disabled rendition stops now.

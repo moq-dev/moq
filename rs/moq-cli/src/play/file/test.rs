@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use hang::catalog::VideoCodec;
 use moq_mux::catalog::hang::Wire;
 use moq_net::bandwidth::{Rate, Viewers};
@@ -223,8 +224,7 @@ struct Published {
 }
 
 impl Published {
-	/// Publish at `room` on `origin`, and send every picture in real time.
-	async fn send(origin: moq_net::origin::Producer) -> Self {
+	fn new(origin: moq_net::origin::Producer) -> Self {
 		let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
 		let track = route
@@ -232,21 +232,27 @@ impl Published {
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let config = VideoConfig::new(VideoCodec::VP8);
-		let mut video = catalog
+		let video = catalog
 			.video(track, Wire::legacy(moq_mux::container::Kind::Video), config)
 			.unwrap();
-		for index in 0..PICTURES {
-			let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
-			let picture = moq_mux::container::Frame::new(timestamp, bytes::Bytes::from_static(b"picture"));
-			video.write(picture.with_keyframe(index == 0)).unwrap();
-			kio::clock::sleep(FRAME_DURATION).await;
-		}
 		Self {
 			origin,
 			route,
 			catalog,
 			video,
 		}
+	}
+
+	/// Publish at `room` on `origin`, and send every picture in real time.
+	async fn send(origin: moq_net::origin::Producer) -> Self {
+		let mut published = Self::new(origin);
+		for index in 0..PICTURES {
+			let timestamp = moq_net::Timestamp::from_micros(index * FRAME_DURATION.as_micros() as u64).unwrap();
+			let picture = moq_mux::container::Frame::new(timestamp, bytes::Bytes::from_static(b"picture"));
+			published.video.write(picture.with_keyframe(index == 0)).unwrap();
+			kio::clock::sleep(FRAME_DURATION).await;
+		}
+		published
 	}
 }
 
@@ -486,6 +492,105 @@ async fn a_finished_broadcast_exits_cleanly() {
 	})
 	.await
 	.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_broadcast_closes_before_a_second_subscription() {
+	finish_without_linger(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_broadcast_exits_even_when_online_was_coalesced() {
+	finish_without_linger(false).await;
+}
+
+/// Drive the player and file presenter separately. The origin stays open to reconnect,
+/// and no spawned task gets a turn between seeing Online and the publisher leaving.
+async fn finish_without_linger(present_online: bool) {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut published = Published::new(moq_tokio::origin::spawn());
+	let track = published
+		.route
+		.broadcast()
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut audio = published
+		.catalog
+		.audio(
+			track,
+			Wire::legacy(moq_mux::container::Kind::Audio),
+			hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, wav::SAMPLE_RATE, 1),
+		)
+		.unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	let metrics = directory.path().join("out.ndjson");
+	let wav = directory.path().join("out.wav");
+	let outputs = Outputs {
+		video: Some(directory.path().join("out.y4m")),
+		audio: Some(wav.clone()),
+		metrics: Some(metrics.clone()),
+		format: Default::default(),
+		start: Instant::now(),
+		audio_trace: None,
+		hold: None,
+	};
+	let mut config = moq_watch::Config::new(moq_watch::audio::Output::Pcm(outputs.format));
+	config.delay = moq_watch::Delay::Fixed(Duration::ZERO);
+	config.stretch = Duration::ZERO;
+	let select = config.select.clone();
+	let (player, mut driver) =
+		moq_watch::Player::test(published.origin.consume(), moq_net::Path::new("room").unwrap(), config).unwrap();
+	let mut feedback = Feedback::new(None, Default::default());
+	let play = record(
+		player,
+		select,
+		outputs,
+		None,
+		&mut feedback,
+		tokio::task::JoinSet::new(),
+		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
+	);
+	tokio::pin!(play);
+	// Attach both readers while still offline.
+	assert!(play.as_mut().now_or_never().is_none());
+	tokio::select! {
+		() = kio::wait(|waiter| driver.poll_run(waiter)) => panic!("player stopped before subscribing"),
+		() = async {
+			for mut demand in [audio.demand(), published.video.demand()] {
+				while !demand.wanted_changed().await.unwrap() {}
+			}
+		} => {}
+	}
+	// One mix block, due after the publisher has already left.
+	let samples = (u128::from(wav::SAMPLE_RATE) * MOMENT.as_millis() / 1000) as usize;
+	let packet = moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, 0.25f32.to_le_bytes().repeat(samples));
+	audio.write(packet.with_keyframe(true)).unwrap();
+	published.video.write(keyframe(0)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(driver.poll_run(&waiter).is_pending());
+	if present_online {
+		assert!(play.as_mut().now_or_never().is_none());
+	}
+	let _audio = audio.finish().unwrap();
+	let _video = published.video.finish().unwrap();
+	published.catalog.finish().unwrap();
+	published.route.broadcast().close();
+	assert!(published.route.broadcast().consume().is_closed());
+	assert!(driver.poll_run(&waiter).is_pending());
+	clock.advance(MOMENT).unwrap();
+	assert!(driver.poll_run(&waiter).is_pending());
+
+	// A single poll must reach the drain and drop the player, releasing the driver.
+	assert!(play.as_mut().now_or_never().is_none());
+	assert!(driver.poll_run(&waiter).is_ready(), "still waiting for the publisher");
+	play.await.unwrap();
+	let (frames, _) = lines(&metrics);
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0]["pts"], 0.0);
+	let playback = Playback::read(&wav, moq_audio::Layout::Stereo, "zero linger");
+	assert_eq!(playback.frames, samples as u64);
+	assert_eq!(playback.first_signal, Some(0));
 }
 
 #[tokio::test(start_paused = true)]

@@ -38,6 +38,11 @@ probe mode and seed `1759502628`. Nightly's replay gate from
 three seeds. The broader random sweep still has the separate
 [#14495](https://github.com/moq-dev/moq/issues/14495) follow-up.
 
+Completed 2026-12-28 in [#14850](https://github.com/moq-dev/moq/pull/14850).
+File playback drains queued audio and video when a publisher finishes and
+disconnects immediately. The broader [CLI test clock migration](/quest/0.24/strict-tests/cli.md)
+remains separate.
+
 Place a quest here when it fixes a bug or regression in shipped code, improves
 development velocity or test/CI confidence (including the prioritized core
 verification wave above), wraps up the `0.22.0` cut, or ports

@@ -441,6 +441,7 @@ async fn a_restarted_publisher_plays_again() {
 	writer.abort();
 	drop((route, catalog));
 	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert!(!player.broadcast_finished(), "disconnect without a catalog finish");
 	assert_eq!(player.stats().video, None);
 
 	let (route, catalog) = publish(&origin);
@@ -1053,7 +1054,7 @@ fn missing(catalog: &mut catalog::Producer, name: &str, height: u32) {
 async fn a_failure_lasts_until_another_publisher_plays() {
 	let origin = moq_tokio::origin::spawn();
 	let mut player = play(&origin, config(Duration::from_millis(100)));
-	let (route, catalog) = publish(&origin);
+	let (route, mut catalog) = publish(&origin);
 	let mut rendition = video(&route, &catalog, "video", 360, None);
 	rendition.write(picture(0)).unwrap();
 	until(&mut player, |player| player.stats().video.is_some()).await;
@@ -1062,11 +1063,16 @@ async fn a_failure_lasts_until_another_publisher_plays() {
 	drop(rendition);
 	until(&mut player, |player| player.status() == Status::Offline).await;
 	assert!(player.failure().is_some());
+	assert!(!player.broadcast_finished());
+	catalog.finish().unwrap();
+	until(&mut player, Player::broadcast_finished).await;
+	assert!(player.failure().is_some(), "finishing cannot repair a cut-short track");
 	drop((route, catalog));
 
 	let (route, catalog) = publish(&origin);
 	let mut rendition = video(&route, &catalog, "video", 360, None);
 	until(&mut player, |player| player.catalog().is_some()).await;
+	assert!(!player.broadcast_finished(), "a new identity has its own end");
 	assert!(player.failure().is_some(), "nothing played yet");
 	rendition.write(picture(0)).unwrap();
 	until(&mut player, |player| player.failure().is_none()).await;

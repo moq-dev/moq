@@ -260,6 +260,8 @@ pub struct Stats {
 #[derive(Default)]
 pub(crate) struct State {
 	pub(crate) status: Status,
+	/// The last publisher finished its catalog and playback has stopped for it.
+	finished: bool,
 	/// Why the identity that last played was cut short.
 	pub(crate) failure: Option<String>,
 	pub(crate) catalog: Option<Arc<moq_mux::catalog::hang::Catalog>>,
@@ -333,11 +335,13 @@ impl Shared {
 					state.broadcast_identity = identity;
 				}
 				state.status = Status::Online(Online { source });
+				state.finished = false;
 				state.forget();
 			}),
-			Event::Offline => self.update(|state| {
+			Event::Offline { finished } => self.update(|state| {
 				if !state.status.is_over() {
 					state.status = Status::Offline;
+					state.finished = finished;
 				}
 				state.forget();
 			}),
@@ -543,6 +547,14 @@ impl Player {
 		self.shared.state.read().status.clone()
 	}
 
+	/// Whether the last publisher finished its catalog and playback of its tracks has
+	/// stopped. Queued pictures and PCM may still be read. Check [`failure`](Self::failure)
+	/// for a track cut short. A disconnect alone leaves this false, and another publisher
+	/// coming online clears it.
+	pub fn broadcast_finished(&self) -> bool {
+		self.shared.state.read().finished
+	}
+
 	/// Why the publisher that last played was cut short, or `None` if it wasn't: a track failed
 	/// before its end, or one half's renditions all failed before their first frame. Another
 	/// publisher playing clears it. The [`status`](Self::status) stays [`Status::Offline`] after
@@ -561,7 +573,8 @@ impl Player {
 		self.shared.state.read().stats.clone()
 	}
 
-	/// Resolves once the [`status`](Self::status), [`failure`](Self::failure),
+	/// Resolves once the [`status`](Self::status), [`broadcast_finished`](Self::broadcast_finished),
+	/// [`failure`](Self::failure),
 	/// [`catalog`](Self::catalog), or
 	/// [`stats`](Self::stats) changed since the last time it did.
 	#[kio::wrapper]

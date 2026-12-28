@@ -24,8 +24,11 @@ pub(crate) enum Event {
 	Wake,
 	/// A publisher identity serves the path, read through this source.
 	Online(Arc<moq_mux::Source>),
-	/// The identity playing went away; the player waits for the next one.
-	Offline,
+	/// The player waits for the next identity. A cut-short track can take it offline
+	/// before the publisher finishes the catalog.
+	Offline {
+		finished: bool,
+	},
 	/// Why the identity that last played was cut short, or `None` while it wasn't.
 	Failure(Option<String>),
 	/// The newest catalog snapshot of the identity playing.
