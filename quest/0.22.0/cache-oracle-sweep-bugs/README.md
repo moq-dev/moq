@@ -108,7 +108,7 @@ link to their merged PRs.
     with `NotFound` when the fetch raced track `Finish` (`Rule::Owed`). The
     relay's copy judged its holes only up to the newest group it had heard of,
     even once its track ended above it, so it never asked for the group.
-16. [zero-capacity-oldest-range-hang](/quest/0.22.0/cache-oracle-sweep-bugs/zero-capacity-oldest-range-hang.md)
+16. [zero-capacity-oldest-range-hang](https://github.com/moq-dev/moq/pull/14698)
     (`[M]`, closes [#14661](https://github.com/moq-dev/moq/issues/14661)):
     bounded `Oldest..=end` reads still hang at warm relays with `capacity: 0`
     across single- and multi-hop chains (`Rule::Owed`).

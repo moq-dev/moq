@@ -924,7 +924,14 @@ impl TrackState {
 	/// Account `run`, which the upstream subscription dropped for itself alone: an ordered
 	/// read need not wait on those keys, and a reader still owed one asks for history.
 	pub(in crate::model::track) fn account_dropped(&mut self, run: ops::Range<u64>) {
-		self.account_given(run.clone(), &RangeSet::new());
+		// A later update can lower the floor on this same subscription. Even below today's
+		// floor, it will not repeat a group it dropped. Keep the exact run in a proven
+		// ledger, without moving the start or accounting for any gaps beside it.
+		let mut under = RangeSet::new();
+		if self.data.upstream.proven && run.start < self.tail_floor() {
+			under.insert(run.start..run.end.min(self.tail_floor()));
+		}
+		self.account_given(run.clone(), &under);
 		// Nothing at or past the end exists to ask for.
 		let run = run.start..run.end.min(self.final_key().unwrap_or(u64::MAX));
 		if run.is_empty() {
