@@ -7,7 +7,9 @@
 mod hop_limit;
 mod ietf_conformance;
 mod live_join;
+mod lossy;
 mod lost_snapshot;
+mod lost_window;
 mod refresh;
 mod restart;
 mod serve;

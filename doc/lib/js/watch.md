@@ -117,7 +117,7 @@ const dispose = el.signals.run((effect) => {
 
     const consumer = new Json.Snapshot.Consumer<unknown>({
         track: active.track(name),
-        priority: Hang.Catalog.PRIORITY.catalog,
+        subscription: { ranges: [{ start: { live: { min: null } }, priority: Hang.Catalog.PRIORITY.catalog }] },
     });
     effect.cleanup(() => consumer.close());
     effect.spawn(async () => {
@@ -130,7 +130,7 @@ const dispose = el.signals.run((effect) => {
 });
 ```
 
-This consumer joins at the live edge and `consumer.latest()` skips older buffered states. To keep every intermediate state, read with `consumer.next()`, pass the player's delay as `delay`, and call `consumer.setDelay({ min, max })` as it changes. Call `dispose()` on unmount.
+This consumer joins at the live edge and `consumer.latest()` skips older buffered states. To keep every intermediate state, read with `consumer.next()`, pass the player's delay as `delay`, and call `consumer.setDelay(delay)` as it changes. Call `dispose()` on unmount.
 
 ## Without the element
 

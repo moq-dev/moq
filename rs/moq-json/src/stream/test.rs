@@ -61,10 +61,10 @@ fn an_unwanted_log_drops_cleanly() {
 	assert!(matches!(closed, Some(Ok(()))), "{closed:?}");
 	assert!(!broadcast.asked_again());
 
-	let (mut producer, reader) = serve(&mut broadcast);
+	let (mut producer, _reader) = serve(&mut broadcast);
 	producer.append(&json!({ "n": 2 }), key()).unwrap();
 	let _finished = producer.finish().unwrap();
-	assert_eq!(drain(consume(reader)), vec![json!({ "n": 2 })]);
+	assert_eq!(drain(consume(broadcast.track())), vec![json!({ "n": 2 })]);
 }
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -72,12 +72,12 @@ fn timed() -> moq_net::track::Info {
 	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
 }
 
-fn producer_on(config: Config, info: moq_net::track::Info) -> (Producer<Value>, moq_net::track::Subscriber) {
+fn producer_on(config: Config, info: moq_net::track::Info) -> (Producer<Value>, moq_net::track::Consumer) {
 	let track = moq_net::broadcast::Info::new()
 		.produce()
 		.create_track("test", info)
 		.unwrap();
-	let consumer = track.subscribe(None);
+	let consumer = track.consume();
 	(Producer::new(track, config), consumer)
 }
 
@@ -86,8 +86,8 @@ fn compressed() -> moq_net::track::Info {
 	moq_net::track::Info::default().with_compression(moq_net::track::Compression::Deflate)
 }
 
-fn consume(track: moq_net::track::Subscriber) -> Consumer<Value> {
-	Consumer::new(track, Config::default())
+fn consume(track: moq_net::track::Consumer) -> Consumer<Value> {
+	Consumer::new(track, Default::default())
 }
 
 /// Drain every record currently available without blocking.
@@ -238,12 +238,12 @@ fn a_failed_write_fails_its_reader() {
 /// The append that follows fails on the closed track without turning it into a failure.
 #[test]
 fn appending_after_finish_fails_without_aborting() {
-	let (mut producer, _track) = producer_on(Config::default(), compressed());
+	let (mut producer, track) = producer_on(Config::default(), compressed());
 	producer.append(&json!({ "n": 0 }), key()).unwrap();
 	let _finished = producer.clone().finish().unwrap();
 
 	assert!(producer.append(&json!({ "n": 1 }), key()).is_err());
-	assert_eq!(drain(consume(producer.consume())), vec![json!({ "n": 0 })]);
+	assert_eq!(drain(consume(track)), vec![json!({ "n": 0 })]);
 }
 
 /// A stream is one group. A publisher that opens a second lost whatever would have completed the
@@ -259,8 +259,10 @@ fn a_second_group_is_reported_while_the_first_is_open() {
 
 	// Ask for history, so the first group is delivered rather than skipped by the default live
 	// join once a newer group exists. The track keeps it fresh with an unlimited max age.
-	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
-	let subscriber = track.subscribe(subscription);
+	let config = consumer::Config {
+		subscription: moq_net::track::Range::ALL.into(),
+	};
+	let mut consumer = Consumer::<Value>::new(track.consume(), config);
 
 	// Both groups stay open, the way a publisher writing to two at once leaves them.
 	let mut first = track
@@ -276,7 +278,6 @@ fn a_second_group_is_reported_while_the_first_is_open() {
 		))
 		.unwrap();
 
-	let mut consumer = consume(subscriber);
 	let waiter = kio::Waiter::noop();
 
 	assert!(matches!(

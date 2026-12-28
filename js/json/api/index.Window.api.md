@@ -6,13 +6,15 @@ import { Timed } from "@moq/net";
 import { Track } from "@moq/net";
 
 export namespace Window {
-	export interface Config {
+	export interface Config<T = unknown> {
 		checkpointRecords?: number;
 		ops?: boolean;
+		schema?: Schema<T>;
 	}
 	export namespace Consumer {
 		export type Config<T = unknown> = Window.Decoder.Config<T> & {
-			track: Track.Subscriber;
+			subscription?: Track.Subscription;
+			track: Pick<Track.Consumer, "subscribe">;
 		};
 	}
 	export class Consumer<T> {
@@ -20,9 +22,11 @@ export namespace Window {
 		[Symbol.asyncIterator](): AsyncIterator<Timed<Window.Event<T>>>;
 		close(): void;
 		get end(): number;
+		info(): Promise<Track.Info | undefined>;
 		next(): Promise<Timed<Window.Event<T>> | undefined>;
 		get offset(): number;
 		get range(): Window.Span;
+		update(subscription: Track.Subscription): void;
 	}
 	export namespace Decoder {
 		export interface Config<T> {
@@ -42,7 +46,7 @@ export namespace Window {
 		payload: Uint8Array;
 	}
 	export class Encoder<T> {
-		constructor(config?: Window.Config);
+		constructor(config?: Window.Config<T>);
 		get end(): number;
 		get offset(): number;
 		pop(count: number): Window.Pending | undefined;
@@ -74,12 +78,12 @@ export namespace Window {
 		commit(): void;
 	}
 	export namespace Producer {
-		export type Config = Window.Config & {
+		export type Config<T = unknown> = Window.Config<T> & {
 			track: Track.Producer;
 		};
 	}
 	export class Producer<T> {
-		constructor(config: Window.Producer.Config);
+		constructor(config: Window.Producer.Config<T>);
 		close(): void;
 		cut(): void;
 		get end(): number;

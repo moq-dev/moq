@@ -98,7 +98,7 @@ async function catalog(
 	const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 		track: bc.track("catalog.json"),
 		schema: Catalog.RootSchema,
-		priority: Catalog.PRIORITY.catalog,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 	});
 	for (;;) {
 		const root = (await catalog.latest())?.value;

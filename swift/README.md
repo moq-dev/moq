@@ -87,10 +87,10 @@ relayed broadcast asks its upstream for the datagram track only once the stream 
 not found. lite-07 uses independent requests.
 
 JSON tracks live under the `Json` namespace, mirroring the `moq-json` crate, and carry your own
-`Codable` types with the framing handled for you. Each type wraps a track: a producer takes over a
-`TrackProducer` and advertises it in the broadcast's catalog, and a consumer takes over a
-`TrackConsumer`, except `Json.SnapshotConsumer(broadcast:name:priority:delay:)`, which subscribes itself at its
-`delay` (zero by default). You opt into one of three distinct modes: `Json.SnapshotProducer`/`Json.SnapshotConsumer`
+`Codable` types with the framing handled for you. A producer takes over a
+`TrackProducer` and advertises it in the broadcast's catalog, and a consumer subscribes to a track by
+name on a `BroadcastConsumer`: `Json.SnapshotConsumer(broadcast:name:priority:delay:)`, or
+`Json.StreamConsumer` and `Json.WindowConsumer` with `init(broadcast:name:subscription:)`. You opt into one of three distinct modes: `Json.SnapshotProducer`/`Json.SnapshotConsumer`
 (lossy latest-value, a subscriber only sees the newest value), `Json.StreamProducer`/`Json.StreamConsumer`
 (lossless append-log, every record preserved in order), or `Json.WindowProducer`/`Json.WindowConsumer`
 (a sliding window of records a reader can join at any point, not advertised in the catalog). Values encode/decode at the boundary with

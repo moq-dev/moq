@@ -21,9 +21,14 @@ impl OnDemand {
 		}
 	}
 
+	/// The track by name, which a consumer looks up as it subscribes.
+	pub(crate) fn track(&self) -> moq_net::track::Consumer {
+		self.consumer.track(self.name).unwrap()
+	}
+
 	/// Look the track up, as a reader joining it does.
 	pub(crate) fn join(&self) -> kio::Pending<moq_net::track::Subscribing> {
-		self.consumer.track(self.name).unwrap().subscribe(None)
+		self.track().subscribe(None)
 	}
 
 	/// Look the track up and accept the request that queues, returning its producer and reader.

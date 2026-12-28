@@ -12,7 +12,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	let info = track::Info::default().with_timescale(Timescale::MILLI);
 	let start = Timestamp::from_secs(1)?;
 
-	// Snapshot takes a track::Consumer so it can resubscribe for the latest state.
+	// Every consumer takes a track::Consumer and subscribes itself, as its config's subscription asks.
 	let state = broadcast
 		.create_track("state", info.clone().with_compression(track::Compression::Deflate))
 		.ok_or("state exists")?;
@@ -22,9 +22,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	let _state = state.finish()?;
 	assert_eq!(states.next().await?.ok_or("missing state")?.value["online"], true);
 
-	// Stream and Window take a track::Subscriber. The reader chooses the subscription.
 	let log = broadcast.create_track("log", info.clone()).ok_or("log exists")?;
-	let mut records = stream::Consumer::<String>::new(log.subscribe(None), Default::default());
+	let mut records = stream::Consumer::<String>::new(log.consume(), Default::default());
 	let mut log = stream::Producer::new(log, Default::default());
 	log.append(&"hello", start)?;
 	log.append(&"world", Timestamp::from_secs(2)?)?;
@@ -34,7 +33,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	assert!(records.next().await?.is_none());
 
 	let chat = broadcast.create_track("chat", info).ok_or("chat exists")?;
-	let mut events = window::Consumer::<String>::new(chat.subscribe(None), Default::default());
+	let mut events = window::Consumer::<String>::new(chat.consume(), Default::default());
 	let mut chat = window::Producer::new(chat, Default::default());
 	chat.push(&"hello", start)?;
 	let _chat = chat.finish()?;

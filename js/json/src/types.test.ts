@@ -38,7 +38,8 @@ test("consumer options omit producer-only knobs", () => {
 
 	const track: Has<"track", SnapshotConsumerInit> = true;
 	const schema: Has<"schema", SnapshotConsumerInit> = true;
-	expect([track, schema]).toEqual([true, true]);
+	const record: Has<"schema", WindowProducerInit> = true;
+	expect([track, schema, record]).toEqual([true, true, true]);
 
 	const producerDelta: Has<"deltas", SnapshotProducerInit> = true;
 	const producerOp: Has<"ops", WindowProducerInit> = true;
@@ -64,12 +65,16 @@ test("object literals reject producer knobs and positional tracks", () => {
 		new Snapshot.Consumer(source);
 		// @ts-expect-error a snapshot consumer subscribes itself, so it takes the track, not a subscriber
 		new Snapshot.Consumer({ track });
+		// @ts-expect-error a stream consumer subscribes itself too
+		new Stream.Consumer({ track });
+		// @ts-expect-error a window consumer subscribes itself too
+		new Window.Consumer({ track });
 		// @ts-expect-error ops is producer-only
-		new Window.Consumer({ track, ops: true });
+		new Window.Consumer({ track: source, ops: true });
 		// @ts-expect-error checkpointRecords is producer-only
-		new Window.Consumer({ track, checkpointRecords: 4 });
+		new Window.Consumer({ track: source, checkpointRecords: 4 });
 		// @ts-expect-error a positional track is not an options object
-		new Stream.Consumer(track);
+		new Stream.Consumer(source);
 		// @ts-expect-error a positional track is not an options object
 		new Stream.Producer(new Track.Producer("test", {}));
 		// @ts-expect-error Encoder does not take a track

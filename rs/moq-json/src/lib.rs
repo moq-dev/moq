@@ -11,6 +11,9 @@
 //! document), [`stream`] when they care about every record of an unbounded log, and [`window`] when
 //! the publisher retires old records and a late reader should start from what is still retained.
 //!
+//! Every consumer takes a [`track::Consumer`](moq_net::track::Consumer) and subscribes itself, with
+//! the `subscription` in its config. `update` retunes it, and `info` waits for it to resolve.
+//!
 //! Each mode comes in two layers. `Producer`/`Consumer` own a [`moq_net`] track and manage its
 //! groups. `Encoder`/`Decoder` are the same logic without the track: values in, frame payloads out
 //! (and back), with the encoder saying where the group boundaries fall. Reach for the codec layer
@@ -43,6 +46,7 @@ mod state;
 pub mod stream;
 mod strict;
 mod timed;
+mod track;
 pub mod window;
 
 pub use timed::Timed;

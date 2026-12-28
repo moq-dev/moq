@@ -575,7 +575,7 @@ ui.run((effect) => {
 
 	const consumer = new Json.Snapshot.Consumer<unknown>({
 		track: broadcast.track(trackName),
-		priority: Hang.Catalog.PRIORITY.catalog,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: Hang.Catalog.PRIORITY.catalog }] },
 	});
 	effect.cleanup(() => consumer.close());
 

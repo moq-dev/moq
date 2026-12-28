@@ -25,7 +25,7 @@ export async function roundTrip(): Promise<void> {
 	if (!streamTrack) throw new Error("stream track already exists");
 	const stream = new Stream.Producer<Message>({ track: streamTrack });
 	// Stream and Window each take their own Track.Subscriber.
-	const streamReader = new Stream.Consumer<Message>({ track: streamTrack.subscribe() });
+	const streamReader = new Stream.Consumer<Message>({ track: streamTrack });
 	stream.append({ message: "hello" }, Moq.Time.Timestamp.now());
 	stream.append({ message: "world" }, Moq.Time.Timestamp.now());
 	if ((await streamReader.next())?.value.message !== "hello") throw new Error("stream round trip failed");
@@ -36,7 +36,7 @@ export async function roundTrip(): Promise<void> {
 	const windowTrack = route.broadcast.createTrack("chat", { timescale: Moq.Time.Timescale.MILLI });
 	if (!windowTrack) throw new Error("window track already exists");
 	const window = new Window.Producer<Message>({ track: windowTrack });
-	const windowReader = new Window.Consumer<Message>({ track: windowTrack.subscribe() });
+	const windowReader = new Window.Consumer<Message>({ track: windowTrack });
 	window.push({ message: "hello" }, Moq.Time.Timestamp.now());
 	const event = await windowReader.next();
 	if (!event || !("checkpoint" in event.value) || event.value.checkpoint.records[0]?.message !== "hello")

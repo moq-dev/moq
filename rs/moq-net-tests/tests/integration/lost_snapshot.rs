@@ -1,59 +1,28 @@
 //! A snapshot reader whose newest group keeps losing its stream reads it again, rather than
 //! waiting for a publisher that may not open another group for hundreds of updates.
 
-use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, spawn, subscribed};
+use crate::lossy::{ALWAYS, Relayed};
 use moq_json::snapshot;
 use moq_net::frame::Frame;
-use moq_net::{Timescale, Timestamp, origin, track};
+use moq_net::{Timescale, Timestamp, track};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc, task::Poll, time::Duration};
-
-/// More resets than any bounded reader reaches.
-const ALWAYS: usize = 1_000_000;
-
-fn origin(hop: u64) -> origin::Producer {
-	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
-	config.proxy = true;
-	let (origin, driver) = origin::Producer::new(config);
-	spawn(driver);
-	origin
-}
 
 /// A publisher whose snapshot track a reader follows through a relay.
 struct Chain {
 	producer: snapshot::Producer<Value>,
-	track: track::Producer,
-	/// The publisher's session to the relay, then the relay's to the reader. The server sends.
-	links: Vec<MockPair>,
+	relayed: Relayed,
 	/// Each state the reader yielded, by its `n`.
 	seen: Rc<RefCell<Vec<u64>>>,
-	_hold: (Vec<origin::Producer>, origin::Route, kio::clock::sim::JoinHandle<()>),
+	_reading: kio::clock::sim::JoinHandle<()>,
 }
 
 impl Chain {
 	/// The reader calls `latest` if told to `skip`, `next` otherwise, and reads `direct`ly off its
 	/// session or through its own origin.
 	async fn new(info: track::Info, config: snapshot::consumer::Config, skip: bool, direct: bool) -> Self {
-		let origins = [origin(1), origin(2), origin(3)];
-		let route = origins[0].route("room", origin::RouteOptions::hidden()).unwrap();
-		let info = info
-			.with_timescale(Timescale::SECOND)
-			.with_refresh(track::Refresh::default().with_ratio(8));
-		let track = route.broadcast().create_track("state", info).unwrap();
-		route.announce().unwrap();
-		let mut links = Vec::new();
-		for pair in origins.windows(2) {
-			let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
-			options.server_publish = Some(pair[0].consume());
-			options.client_subscribe = Some(pair[1].clone());
-			links.push(connect_mock(options).await);
-		}
-		let mut follow = origins[2].consume().follow("room", None).unwrap();
-		let mut remote = follow.available().await.unwrap().unwrap();
-		if direct {
-			remote = links[1].client.consume_broadcast("room").unwrap();
-		}
-		let mut reader = snapshot::Consumer::<Value>::new(remote.track("state").unwrap(), config);
+		let relayed = Relayed::new(info, direct).await;
+		let mut reader = snapshot::Consumer::<Value>::new(relayed.remote.clone(), config);
 		let seen = Rc::new(RefCell::new(Vec::new()));
 		let log = seen.clone();
 		let reading = kio::clock::sim::spawn(async move {
@@ -64,13 +33,12 @@ impl Chain {
 				log.borrow_mut().push(state.value["n"].as_u64().unwrap());
 			}
 		});
-		subscribed(&track).await;
+		relayed.subscribed().await;
 		Self {
-			producer: snapshot::Producer::new(track.clone(), Default::default()),
-			track,
-			links,
+			producer: snapshot::Producer::new(relayed.track.clone(), Default::default()),
+			relayed,
 			seen,
-			_hold: (origins.into(), route, reading),
+			_reading: reading,
 		}
 	}
 
@@ -101,13 +69,17 @@ async fn a_newest_group_lost_over_and_over_is_read_again() {
 				let mut chain = Chain::new(info, Default::default(), skip, false).await;
 				for n in 1..=8 {
 					if n > 2 {
-						chain.links[hop].server_transport.lose_groups();
+						chain.relayed.links[hop].server_transport.lose_groups();
 					}
 					chain.update(n).await;
 					assert_eq!(chain.seen(), (1..=n).collect::<Vec<_>>(), "{case}");
 				}
-				assert_eq!(chain.links[hop].server_transport.resets().len(), 6, "{case}: resets");
-				assert_eq!(chain.track.largest().unwrap().group, 1, "{case}: one group");
+				assert_eq!(
+					chain.relayed.links[hop].server_transport.resets().len(),
+					6,
+					"{case}: resets"
+				);
+				assert_eq!(chain.relayed.track.largest().unwrap().group, 1, "{case}: one group");
 			}
 		}
 	}
@@ -119,8 +91,8 @@ async fn a_newest_group_lost_over_and_over_is_read_again() {
 async fn a_newest_group_always_lost_is_given_up() {
 	for direct in [false, true] {
 		let mut chain = Chain::new(Default::default(), Default::default(), true, direct).await;
-		chain.links[1].server_transport.cut_group(1, ALWAYS);
-		let resets = |chain: &Chain| ALWAYS - chain.links[1].server_transport.cuts_left(1);
+		chain.relayed.links[1].server_transport.cut_group(1, ALWAYS);
+		let resets = |chain: &Chain| ALWAYS - chain.relayed.links[1].server_transport.cuts_left(1);
 		chain.update(1).await;
 		let given_up = resets(&chain);
 		assert!((9..=27).contains(&given_up), "direct {direct}: {given_up} resets");
@@ -140,14 +112,14 @@ async fn a_newest_group_always_lost_is_given_up() {
 #[kio::test]
 async fn a_delayed_reader_never_goes_back() {
 	let mut config = snapshot::consumer::Config::default();
-	config.delay = Duration::from_secs(5);
+	config.delay = Some(Duration::from_secs(5));
 	let info = track::Info::default().with_max_age(None);
 	let mut chain = Chain::new(info, config, false, false).await;
 	for n in 1..=12 {
 		if n <= 4 {
 			chain.producer.cut().unwrap();
 		} else {
-			chain.links[1].server_transport.lose_groups();
+			chain.relayed.links[1].server_transport.lose_groups();
 		}
 		chain.update(n).await;
 		assert_eq!(chain.seen(), (1..=n).collect::<Vec<_>>());
@@ -161,14 +133,14 @@ async fn a_long_lived_group_is_still_read_again() {
 		let mut chain = Chain::new(Default::default(), Default::default(), true, direct).await;
 		for n in 1..=150 {
 			if n % 3 != 0 {
-				chain.links[1].server_transport.lose_groups();
+				chain.relayed.links[1].server_transport.lose_groups();
 			}
 			chain.update(n).await;
 		}
 		assert_eq!(chain.seen(), (1..=150).collect::<Vec<_>>(), "direct {direct}");
-		let resets = chain.links[1].server_transport.resets().len();
+		let resets = chain.relayed.links[1].server_transport.resets().len();
 		assert!(resets > 90, "direct {direct}: {resets} resets");
-		assert_eq!(chain.track.largest().unwrap().group, 1, "direct {direct}");
+		assert_eq!(chain.relayed.track.largest().unwrap().group, 1, "direct {direct}");
 	}
 }
 
@@ -189,7 +161,7 @@ fn a_delayed_reader_keeps_what_is_still_owed() {
 		writer.create_group(Frame::new(at, payload)).unwrap()
 	};
 	let mut config = snapshot::consumer::Config::default();
-	config.delay = Duration::from_secs(5);
+	config.delay = Some(Duration::from_secs(5));
 	let mut reader = snapshot::Consumer::<Value>::new(track.consume(), config);
 	let waiter = kio::Waiter::noop();
 	let mut seen = Vec::new();

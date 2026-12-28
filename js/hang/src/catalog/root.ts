@@ -343,12 +343,12 @@ export class TooManyIncludes extends Error {
  */
 export const SNAPSHOT = {
 	schema: RootSchema,
-	priority: PRIORITY.catalog,
+	subscription: { ranges: [{ start: { live: { min: null } }, priority: PRIORITY.catalog }] },
 	snapshotOnly: true,
 	check: (frame: Uint8Array) => {
 		if (frame.byteLength > MAX_BYTES) throw new TooLarge(MAX_BYTES);
 	},
-} as const;
+} satisfies Omit<Json.Snapshot.Consumer.Config<Root>, "track">;
 
 /** Refuse more than 256 renditions or 256 includes, conflicting rendition IDs, or conflicting MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {

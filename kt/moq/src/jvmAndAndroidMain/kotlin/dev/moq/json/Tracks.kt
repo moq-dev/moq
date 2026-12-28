@@ -1,10 +1,10 @@
 package dev.moq.json
 
-// JSON tracks, mirroring the moq-json crate. Each type wraps a track: a
-// producer takes over a `dev.moq.TrackProducer` (the snapshot and stream
-// producers also advertise it in the broadcast's catalog, which has no window
-// mode), and a consumer takes over a `dev.moq.TrackConsumer` that has not read
-// a group yet. Compression is the track's, set through `TrackInfo(maxAge = Duration.ZERO,
+// JSON tracks, mirroring the moq-json crate. A producer takes over a
+// `dev.moq.TrackProducer` (the snapshot and stream producers also advertise it in
+// the broadcast's catalog, which has no window mode), and a consumer subscribes to
+// a track by name on a `dev.moq.BroadcastConsumer`. Compression is the track's, set through
+// `TrackInfo(maxAge = Duration.ZERO,
 // compression = Compression.deflate())`.
 // Every write (a snapshot update, a stream append, a window push or pop) takes a
 // timestamp on the broadcast clock, the epoch every track in the broadcast
@@ -37,14 +37,11 @@ typealias SnapshotConsumer = uniffi.moq.MoqJsonSnapshotConsumer
  */
 typealias StreamProducer = uniffi.moq.MoqJsonStreamProducer
 
-/** Consumes a lossless stream of JSON records from a track it takes over. */
+/** Consumes a lossless stream of JSON records from a track it subscribes to itself. */
 typealias StreamConsumer = uniffi.moq.MoqJsonStreamConsumer
 
 /** Configures a lossy latest-value JSON producer. */
 typealias SnapshotConfig = uniffi.moq.MoqJsonSnapshotConfig
-
-/** A snapshot consumer's subscription priority and playout delay. */
-typealias SnapshotConsumerConfig = uniffi.moq.MoqJsonSnapshotConsumerConfig
 
 /** A JSON string and the timestamp of the frame that carried it. */
 typealias Value = uniffi.moq.MoqJsonValue
@@ -57,7 +54,7 @@ typealias Value = uniffi.moq.MoqJsonValue
  */
 typealias WindowProducer = uniffi.moq.MoqJsonWindowProducer
 
-/** Consumes each push, pop, and skip of a JSON window from a track it takes over. */
+/** Consumes each push, pop, and skip of a JSON window from a track it subscribes to itself. */
 typealias WindowConsumer = uniffi.moq.MoqJsonWindowConsumer
 
 /** Configures a JSON window producer. */
@@ -124,8 +121,8 @@ inline fun <reified T> WindowEventPush.decode(): T =
 /**
  * Stream of each JSON state from a snapshot track, in order.
  *
- * Skips every group a newer one supersedes, at the zero `delay.max` the consumer subscribes with.
- * Call [SnapshotConsumer.latest] to skip to the newest state.
+ * Skips every group a newer one supersedes, once it falls past the subscription's `delay.max`. Call
+ * [SnapshotConsumer.latest] to skip to the newest state.
  */
 fun SnapshotConsumer.values(): Flow<Value> = pull({ cancel() }) { next() }
 

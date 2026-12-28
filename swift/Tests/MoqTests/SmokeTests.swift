@@ -839,7 +839,7 @@ final class SmokeTests: XCTestCase {
             broadcast: broadcast,
             track: try broadcast.publishTrack(name: "events", info: TrackInfo(maxAge: 0, timescale: 1_000_000)))
         let consumer = try Json.StreamConsumer<Event>(
-            track: try await broadcast.consume().subscribeTrack(name: "events"))
+            broadcast: try broadcast.consume(), name: "events")
 
         for n in 0..<3 {
             try producer.append(Event(n: n), timestamp: micros(UInt64(n) * 1000))
@@ -863,7 +863,7 @@ final class SmokeTests: XCTestCase {
                 name: "log", info: TrackInfo(maxAge: 0, timescale: 1_000_000, compression: Compression.deflate()))
         )
         let consumer = try Json.WindowConsumer<Event>(
-            track: try await broadcast.consume().subscribeTrack(name: "log"))
+            broadcast: try broadcast.consume(), name: "log")
 
         for n in 0..<3 {
             try producer.push(Event(n: n), timestamp: micros(UInt64(n) * 1000))
@@ -907,7 +907,7 @@ final class SmokeTests: XCTestCase {
         let snapshotConsumer = try Json.SnapshotConsumer<[String: Int]>(
             broadcast: consumer, name: "status")
         let streamConsumer = try Json.StreamConsumer<[String: Int]>(
-            track: try await consumer.subscribeTrack(name: "events"))
+            broadcast: consumer, name: "events")
         while try await !snapshotDemand.wantedChanged() {}
         while try await !streamDemand.wantedChanged() {}
         XCTAssertTrue(snapshotDemand.wanted)
@@ -1030,10 +1030,11 @@ final class SmokeTests: XCTestCase {
         let broadcast = try BroadcastProducer()
         let requests = try broadcast.requests()
         let info = TrackInfo(maxAge: nil, timescale: 1_000_000)
-        let (served, subscribe) = try await requested(broadcast, requests, "events")
+        let late = try Json.StreamConsumer<String>(broadcast: try broadcast.consume(), name: "events")
+        let asked = try await requests.requestedTrack()
+        let served = try XCTUnwrap(asked)
         var producer: Json.StreamProducer<String>? = try Json.StreamProducer<String>(
             broadcast: broadcast, track: try served.accept(info: info))
-        let late = try Json.StreamConsumer<String>(track: try await subscribe.value)
         producer = nil
 
         let nextRequest = try await requests.requestedTrack()

@@ -1,11 +1,14 @@
 //! Consuming a JSON value from a track: a [`Decoder`] plus the track it reads from.
 
 use std::task::Poll;
+use std::time::Duration;
 
+use moq_net::track::{Start, Subscription};
 use serde::de::DeserializeOwned;
 
 use super::Decoder;
 use crate::Result;
+use crate::track::Rejoining;
 
 /// Track-owning options for a [`Consumer`].
 ///
@@ -21,53 +24,42 @@ pub struct Config {
 	/// group that exceeds it, like any frame that fails to decode, logging a warning.
 	pub max_size: Option<usize>,
 
-	/// Delivery priority of the consumer's subscription, higher first, as
-	/// [`Range::priority`](moq_net::track::Range::priority).
-	pub priority: i8,
-
-	/// The reader's playout delay behind the live edge: the subscription's
-	/// [`Start::Live`](moq_net::track::Start::Live) join's `max`.
+	/// What the consumer asks of the track, each time it subscribes.
 	///
-	/// Zero (the default) skips a snapshot the moment a newer one arrives. A reader that holds each
-	/// snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
-	/// still need stays deliverable that long and [`Consumer::poll_next`] yields it.
-	pub delay: std::time::Duration,
+	/// Defaults to [`Start::LATEST`](moq_net::track::Start::LATEST), which skips a snapshot the
+	/// moment a newer one arrives.
+	pub subscription: moq_net::track::Subscription,
+
+	/// The reader's playout delay behind the live edge, which replaces the `max` of every
+	/// `Start::Live` join in [`Self::subscription`]. `None`, the
+	/// default, leaves each its own.
+	///
+	/// A reader that holds each snapshot until media reaches its timestamp sets its delay, so a
+	/// superseded snapshot it may still need stays deliverable that long and
+	/// [`Consumer::poll_next`] yields it.
+	pub delay: Option<Duration>,
 }
 
 impl Default for Config {
 	fn default() -> Self {
 		Self {
 			max_size: Some(crate::MAX_GROUP_BYTES as usize),
-			priority: 0,
-			delay: std::time::Duration::ZERO,
+			subscription: Subscription::default(),
+			delay: None,
 		}
 	}
 }
 
-/// A live join window for a snapshot reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Delay {
-	/// Deprecated and ignored: [`Self::max`] alone decides how far back the reader joins.
-	pub min: std::time::Duration,
-	/// How long superseded groups remain deliverable, and so how far behind the live edge to join.
-	pub max: std::time::Duration,
-}
-
-/// How many times in a row a reader joins the track again for one group without reading a new frame
-/// of it, so a group that is always reset is given up until the next one. Through an origin, which
-/// itself asks twice more, that survives 26 resets; a publisher short of stream credit was seen to
-/// reset one nine times within an update or two.
-const MAX_REJOINS: u32 = 8;
-
-impl Delay {
-	fn subscription(self, priority: i8) -> moq_net::track::Subscription {
-		let start = moq_net::track::Start::Live {
-			min: None,
-			max: Some(self.max),
-		};
-		moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range::from(start).with_priority(priority)])
+/// `subscription` with each live join reaching back `delay`, when one is set.
+fn delayed(mut subscription: Subscription, delay: Option<Duration>) -> Subscription {
+	if delay.is_some() {
+		for range in &mut subscription.ranges {
+			if let Start::Live { max, .. } = &mut range.start {
+				*max = delay;
+			}
+		}
 	}
+	subscription
 }
 
 /// Consumes a JSON value from a track, reconstructing it from snapshots and deltas.
@@ -77,9 +69,8 @@ impl Delay {
 /// When something else already owns the track, use the [`Decoder`]
 /// directly.
 ///
-/// A snapshot is superseded the moment a newer one exists, so by default the consumer subscribes
-/// itself at [`Start::LATEST`](moq_net::track::Start::LATEST) and keeps that subscription to
-/// itself: a group is skipped once a newer one arrives, and a lower group the subscription still
+/// The consumer subscribes itself. A snapshot is superseded the moment a newer one exists, so by
+/// default it asks for [`Start::LATEST`](moq_net::track::Start::LATEST): a group is skipped once a newer one arrives, and a lower group the subscription still
 /// owes never holds up a newer one. [`Config::delay`] keeps superseded groups for a reader that
 /// applies each snapshot at its timestamp.
 ///
@@ -88,64 +79,59 @@ impl Delay {
 /// [`refresh`](moq_net::track::Info::refresh) ratio the group is cheap to repeat, and past it a
 /// join may ask for a fresh one. No state is yielded twice.
 pub struct Consumer<T> {
-	source: moq_net::track::Consumer,
-	track: Track,
-	priority: i8,
-	delay: Delay,
-	name: String,
+	track: Rejoining,
+	subscription: Subscription,
+	delay: Option<Duration>,
 	group: Option<moq_net::group::Consumer>,
 	decoder: Decoder<T>,
 	frames_read: usize,
 	/// The last state yielded, by its group and the frames applied. A group read again passes it
 	/// first.
 	yielded: Option<(u64, usize)>,
-	/// The newest group lost, until a newer one is.
-	lost: Option<Lost>,
-}
-
-/// A group whose delivery failed, or that the track gave up on.
-struct Lost {
-	group: u64,
-	/// How many of its frames were read when it was lost. Reading more restarts [`Self::rejoins`].
-	frames: usize,
-	/// How many times the track was joined again for it since.
-	rejoins: u32,
-	/// No group past it was taken, nor the track joined again, since it was last lost.
-	waiting: bool,
 }
 
 impl<T: DeserializeOwned> Consumer<T> {
 	/// Create a consumer reading from the given track.
 	///
-	/// Takes the track where the stream and window consumers take a subscriber: a superseded value
-	/// is worthless unless the reader holds it, so the consumer owns its subscription and starts its
-	/// budget at [`Config::delay`]. Subscribes right away at [`Config::priority`] and [`Config::delay`],
-	/// with default preferences otherwise. The live budget can be retuned with [`Self::set_delay`]. A read waits until the subscription resolves,
-	/// and fails if it cannot. A [compressed](moq_net::track::Info::compression) track reads the
-	/// same: moq-net inflates it.
+	/// Subscribes right away with [`Config::subscription`], and again when its newest group is lost.
+	/// Retune it with [`Self::update`] or [`Self::set_delay`]. A read waits until the subscription
+	/// resolves, and fails if it cannot. A [compressed](moq_net::track::Info::compression) track
+	/// reads the same: moq-net inflates it.
 	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
-		let delay = Delay {
-			min: config.delay,
-			max: config.delay,
-		};
 		Self {
-			name: track.name().to_string(),
-			track: Track::join(&track, delay.subscription(config.priority)),
-			source: track,
-			priority: config.priority,
-			delay,
+			track: Rejoining::new(track, delayed(config.subscription.clone(), config.delay)),
+			subscription: config.subscription.clone(),
+			delay: config.delay,
 			group: None,
 			decoder: Decoder::new(config),
 			frames_read: 0,
 			yielded: None,
-			lost: None,
 		}
 	}
 
-	/// Update the live join window used to retain superseded snapshots.
-	pub fn set_delay(&mut self, delay: Delay) -> Result<()> {
+	/// Replace what the consumer asks of the track, now and each time it subscribes again. A
+	/// [delay](Self::set_delay) set still applies.
+	pub fn update(&mut self, subscription: Subscription) -> Result<()> {
+		self.track.update(delayed(subscription.clone(), self.delay))?;
+		self.subscription = subscription;
+		Ok(())
+	}
+
+	/// Replace [`Config::delay`]: how long a superseded snapshot stays deliverable, or `None` for
+	/// what the subscription asks.
+	pub fn set_delay(&mut self, delay: impl Into<Option<Duration>>) -> Result<()> {
+		let delay = delay.into();
+		self.track.update(delayed(self.subscription.clone(), delay))?;
 		self.delay = delay;
-		self.track.update(delay.subscription(self.priority))
+		Ok(())
+	}
+
+	/// Whether a newer group supersedes the rest at once, as when only the latest was asked for.
+	fn supersedes(&self) -> bool {
+		(self.subscription.ranges.iter()).all(|range| match range.start {
+			Start::Live { max, .. } => self.delay.or(max) == Some(Duration::ZERO),
+			_ => false,
+		})
 	}
 
 	/// Wait for the consumer's own subscription to resolve, returning the track's info.
@@ -154,7 +140,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// subscription a read would use: no second request, and no window between them.
 	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
-		Poll::Ready(Ok(std::task::ready!(self.track.poll_ordered(waiter))?.info().clone()))
+		self.track.poll_info(waiter)
 	}
 
 	/// Get the next state and its exact frame timestamp, or `None` once the track ends.
@@ -185,7 +171,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	fn poll_read(&mut self, waiter: &kio::Waiter, skip: bool) -> Poll<Result<Option<crate::Timed<T>>>> {
 		if skip {
 			// Jump to the newest group the reader already has; a newer one supersedes the rest.
-			while let Poll::Ready(Some(group)) = self.poll_next_group(waiter)? {
+			while let Poll::Ready(Some(group)) = self.track.poll_next_group(waiter)? {
 				self.group = Some(group);
 				self.frames_read = 0;
 			}
@@ -197,15 +183,15 @@ impl<T: DeserializeOwned> Consumer<T> {
 			let Some(group) = &mut self.group else {
 				// Joining again repeats older states, so one already held is yielded first.
 				let next = match advanced {
-					Some(_) => self.poll_next_group(waiter)?,
-					None => self.poll_newest_group(waiter)?,
+					Some(_) => self.track.poll_next_group(waiter)?,
+					None => self.track.poll_newest_group(waiter)?,
 				};
 				match next {
 					Poll::Ready(Some(mut group)) => {
 						// The track hands over every group it holds, however old. An error it ends with
 						// waits for the read after this group.
-						while self.delay.max.is_zero()
-							&& let Poll::Ready(Ok(Some(newer))) = self.poll_next_group(waiter)
+						while self.supersedes()
+							&& let Poll::Ready(Ok(Some(newer))) = self.track.poll_next_group(waiter)
 						{
 							group = newer;
 						}
@@ -228,7 +214,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 					// Unlike a lost group, the decoder has already discarded the state before it.
 					let start = group.start;
 					if let Err(err) = self.apply(&frame.payload) {
-						tracing::warn!(track = self.name, group = start, error = ?err,
+						tracing::warn!(track = self.track.name(), group = start, error = ?err,
 							"snapshot frame refused; waiting for a newer group");
 						self.group = None;
 						self.frames_read = 0;
@@ -241,6 +227,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 						continue;
 					}
 					self.yielded = Some(read);
+					self.track.advance(start);
+					self.track.progress();
 					if !skip {
 						return Poll::Ready(Ok(self.decoder.decode()?.map(|value| crate::Timed {
 							value,
@@ -255,9 +243,9 @@ impl<T: DeserializeOwned> Consumer<T> {
 				// from the next group read, ends the reader.
 				Poll::Ready(Err(err)) => {
 					let start = group.start;
-					tracing::warn!(track = self.name, group = start, error = ?err, "snapshot group lost");
+					tracing::warn!(track = self.track.name(), group = start, error = ?err, "snapshot group lost");
 					self.group = None;
-					self.lose(start);
+					self.track.lose(start);
 				}
 				Poll::Pending => break,
 			}
@@ -271,70 +259,6 @@ impl<T: DeserializeOwned> Consumer<T> {
 		}
 	}
 
-	/// The next group past any already taken, noting each one the track gave up on.
-	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>>> {
-		loop {
-			match std::task::ready!(self.track.poll_next_item(waiter)?) {
-				Some(moq_net::track::Item::Group(group)) => {
-					if let Some(lost) = &mut self.lost {
-						lost.waiting = false;
-					}
-					return Poll::Ready(Ok(Some(group)));
-				}
-				Some(moq_net::track::Item::Gap { range, .. }) => self.lose(range.end.saturating_sub(1)),
-				Some(_) => {}
-				None => return Poll::Ready(Ok(None)),
-			}
-		}
-	}
-
-	/// The next group, joining the track again when the newest was lost and nothing newer is here:
-	/// its publisher may not open another for a long time. A track that ended is not joined again.
-	fn poll_newest_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::group::Consumer>>> {
-		loop {
-			let next = self.poll_next_group(waiter)?;
-			if next.is_ready() {
-				return next.map(Ok);
-			}
-			let Some(lost) = self.lost.as_mut().filter(|lost| lost.waiting) else {
-				return next.map(Ok);
-			};
-			lost.waiting = false;
-			if lost.rejoins == MAX_REJOINS {
-				return next.map(Ok);
-			}
-			lost.rejoins += 1;
-			let mut track = Track::join(&self.source, self.delay.subscription(self.priority));
-			// An ended broadcast takes no subscription, but the track already open reads on.
-			if track.refused() {
-				return next.map(Ok);
-			}
-			// The old subscription drops only now, so the track stays wanted throughout.
-			self.track = track;
-		}
-	}
-
-	/// Note that group `start` was lost, or every group up to it.
-	fn lose(&mut self, start: u64) {
-		let frames = match self.yielded {
-			Some((group, frames)) if group == start => frames,
-			_ => 0,
-		};
-		match &mut self.lost {
-			Some(lost) if start < lost.group || (start == lost.group && frames <= lost.frames) => {
-				lost.waiting = true;
-			}
-			lost => {
-				*lost = Some(Lost {
-					group: start,
-					frames,
-					rejoins: 0,
-					waiting: true,
-				});
-			}
-		}
-	}
-
 	/// Apply one frame: frame 0 of a group is a snapshot, the rest are merge patches.
 	fn apply(&mut self, payload: &[u8]) -> Result<()> {
 		match self.frames_read {
@@ -343,59 +267,6 @@ impl<T: DeserializeOwned> Consumer<T> {
 		}
 		self.frames_read += 1;
 		Ok(())
-	}
-}
-
-/// The consumer's own subscription, resolved by the first read.
-enum Track {
-	Subscribing(moq_net::track::Subscribing),
-	// Boxed: the reader dwarfs the pending subscription.
-	Ordered(Box<moq_net::track::Ordered>),
-}
-
-impl Track {
-	/// Subscribe now when the track already resolves, as an in-process one does, so the publisher
-	/// sees the reader before its first read; otherwise the first read resolves it.
-	fn join(source: &moq_net::track::Consumer, subscription: moq_net::track::Subscription) -> Self {
-		let mut track = Self::Subscribing(source.subscribe(subscription).into_inner());
-		track.resolve(&kio::Waiter::noop());
-		track
-	}
-
-	/// Whether the subscription was already refused.
-	fn refused(&mut self) -> bool {
-		matches!(self.poll_ordered(&kio::Waiter::noop()), Poll::Ready(Err(_)))
-	}
-
-	fn update(&mut self, subscription: moq_net::track::Subscription) -> Result<()> {
-		match self {
-			Self::Subscribing(track) => Ok(track.update(subscription)?),
-			Self::Ordered(track) => Ok(track.update(subscription)?),
-		}
-	}
-
-	/// Resolve the subscription once it is ready; an error stays for the next read to report.
-	fn resolve(&mut self, waiter: &kio::Waiter) {
-		if let Self::Subscribing(pending) = self
-			&& let Poll::Ready(Ok(subscriber)) = pending.poll_ok(waiter)
-		{
-			*self = Self::Ordered(Box::new(subscriber.ordered()));
-		}
-	}
-
-	/// The resolved subscription, waiting for it first.
-	fn poll_ordered(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
-		if let Self::Subscribing(pending) = self {
-			*self = Self::Ordered(Box::new(std::task::ready!(pending.poll_ok(waiter))?.ordered()));
-		}
-		let Self::Ordered(track) = self else {
-			unreachable!("resolved above")
-		};
-		Poll::Ready(Ok(track))
-	}
-
-	fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::track::Item>>> {
-		std::task::ready!(self.poll_ordered(waiter))?.poll_next_item(waiter)
 	}
 }
 

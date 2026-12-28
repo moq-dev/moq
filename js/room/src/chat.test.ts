@@ -1,5 +1,5 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Broadcast, Errors as NetError, Time } from "@moq/net";
 import { Consumer, HISTORY, info, Producer, TRACK } from "./chat.ts";
@@ -37,6 +37,29 @@ test("chat expires ten-second history and late readers only see retained message
 		consumer.close();
 		broadcast.close();
 		installed.close();
+	}
+});
+
+test("closing chat ends the subscription it joined again", async () => {
+	onTestFinished(new Manual().install().close);
+	const broadcast = new Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, info()));
+	const consumer = Consumer.subscribe(broadcast.consume());
+	try {
+		const group = track.appendGroup({
+			payload: new TextEncoder().encode('{"offset":0,"records":["hi"]}'),
+			timestamp: Time.Timestamp.now(),
+		});
+		expect((await consumer.next())?.value).toEqual({ checkpoint: { index: 0, records: ["hi"] } });
+		const next = consumer.next();
+		group.abort();
+		for (let i = 0; i < 10; i++) await yieldNow();
+		consumer.close();
+		expect(await next).toBeUndefined();
+		expect(track.demand().wanted.peek()).toBe(false);
+	} finally {
+		consumer.close();
+		broadcast.close();
 	}
 });
 

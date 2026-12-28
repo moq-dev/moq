@@ -741,33 +741,6 @@ impl MoqTrackConsumer {
 		Self { reads, info, driver }
 	}
 
-	/// Hand the subscription to a typed reader (a JSON consumer, say), closing this handle. The
-	/// reader holds the [`Join`] beside it, which keeps the live joins and the demand.
-	///
-	/// Errors with [`MoqError::AlreadyCommitted`] once a group read has started, since the reader
-	/// would miss whatever that read consumed.
-	pub(crate) fn take(&self) -> Result<(moq_net::track::Subscriber, Join, Background), MoqError> {
-		let inner = self
-			.reads
-			.take(|inner| match inner.track {
-				Cursor::Uncommitted(_) => Ok(()),
-				_ => Err(MoqError::AlreadyCommitted),
-			})
-			.map_err(|err| match err {
-				MoqError::Cancelled => MoqError::Closed,
-				err => err,
-			})?;
-		let TrackInner {
-			track: Cursor::Uncommitted(track),
-			join,
-			..
-		} = inner
-		else {
-			unreachable!("just checked Uncommitted");
-		};
-		Ok((track, join, self.driver.clone()))
-	}
-
 	fn group(&self, group: Option<moq_net::group::Consumer>) -> Option<Arc<MoqGroupConsumer>> {
 		group.map(|group| Arc::new(MoqGroupConsumer::new(group, self.driver.clone())))
 	}

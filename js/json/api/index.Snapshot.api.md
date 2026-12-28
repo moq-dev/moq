@@ -17,12 +17,8 @@ export namespace Snapshot {
 		export type Config<T> = Pick<Snapshot.Config<T>, "schema"> & {
 			delay?: Duration;
 			maxSize?: number;
-			priority?: number;
+			subscription?: Track.Subscription;
 			track: Pick<Track.Consumer, "subscribe">;
-		};
-		export type Delay = {
-			max: Duration;
-			min: Duration;
 		};
 	}
 	export class Consumer<T> {
@@ -32,7 +28,8 @@ export namespace Snapshot {
 		info(): Promise<Track.Info | undefined>;
 		latest(): Promise<Timed<T> | undefined>;
 		next(): Promise<Timed<T> | undefined>;
-		setDelay(delay: Snapshot.Consumer.Delay): void;
+		setDelay(delay?: Duration): void;
+		update(subscription: Track.Subscription): void;
 	}
 	export class Decoder<T> {
 		constructor(config?: Pick<Snapshot.Config<T>, "schema"> & {

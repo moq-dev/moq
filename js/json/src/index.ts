@@ -21,6 +21,7 @@
  * @module
  */
 
+export type { Timed } from "@moq/net";
 export { deepEqual } from "./diff.ts";
 export { DuplicateKey, MissingSnapshot } from "./error.ts";
 export type { Schema } from "./schema.ts";

@@ -60,7 +60,7 @@ const producer = new Stream.Producer({ track });
 producer.append({ event: "started" }, Time.Timestamp.now());
 producer.append({ event: "stopped" }, Time.Timestamp.now());
 
-const consumer = new Stream.Consumer({ track: track.subscribe() });
+const consumer = new Stream.Consumer({ track });
 for await (const { value, at } of consumer) {
 	console.log(value, at);
 }
@@ -75,7 +75,7 @@ import { Window, next } from "@moq/json";
 import { Time } from "@moq/net";
 
 const producer = new Window.Producer<number>({ track });
-const consumer = new Window.Consumer<number>({ track: track.subscribe() });
+const consumer = new Window.Consumer<number>({ track });
 producer.push(42, next(track, Time.Timestamp.now()));
 console.log(await consumer.next());
 consumer.close();
@@ -84,6 +84,6 @@ producer.finish();
 
 ## Tracks and timestamps
 
-`Snapshot.Consumer` takes a `Track.Consumer` and subscribes internally. `Stream.Consumer` and `Window.Consumer` take a `Track.Subscriber`, usually `track.subscribe()`. Producers take positional `(value, at)`, where `at` is the capture time written as the frame timestamp. Nothing fills in now: a timed track needs `at` on every write, and an untimed track takes an unscaled timestamp.
+Every consumer takes a `Track.Consumer` and subscribes internally, asking for its `subscription` option (the track's default when omitted). Retune it with `update(subscription)`, and read the track's properties with `info()`. A snapshot or window reader whose newest group is lost subscribes again to read the rest of it. Producers take positional `(value, at)`, where `at` is the capture time written as the frame timestamp. Nothing fills in now: a timed track needs `at` on every write, and an untimed track takes an unscaled timestamp.
 
 Compression is the track's: create it with `compression: "deflate"` (`broadcast.createTrack(name, { compression: "deflate" })`) and `@moq/net` compresses each group on the wire, while every reader sees plain JSON. JSON is small and repetitive, so set it on JSON tracks. `Config` is the codec options; `Producer.Config` / `Consumer.Config` add the track.

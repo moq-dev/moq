@@ -81,7 +81,6 @@ function isMessage(value: unknown): value is string {
 
 /** Reads changes to a participant's retained chat window. */
 export class Consumer {
-	#track: Track.Subscriber;
 	#consumer: Json.Window.Consumer<unknown>;
 
 	/**
@@ -89,13 +88,12 @@ export class Consumer {
 	 * latest group, so older windows are never replayed.
 	 */
 	static subscribe(broadcast: Broadcast.Consumer): Consumer {
-		return new Consumer(broadcast.track(TRACK).subscribe());
+		return new Consumer(broadcast.track(TRACK));
 	}
 
-	/** Read window changes from an existing subscription, starting where its ranges place it. */
-	constructor(track: Track.Subscriber) {
-		this.#track = track;
-		this.#consumer = new Json.Window.Consumer({ track });
+	/** Read window changes from a track, starting where the ranges of `subscription` place it. */
+	constructor(track: Track.Consumer, subscription?: Track.Subscription) {
+		this.#consumer = new Json.Window.Consumer({ track, subscription });
 	}
 
 	/**
@@ -120,6 +118,6 @@ export class Consumer {
 
 	/** Cancel the subscription and release buffered records. */
 	close(): void {
-		this.#track.close();
+		this.#consumer.close();
 	}
 }

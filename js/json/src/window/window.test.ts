@@ -37,7 +37,7 @@ class Live {
 		const { compression, ...producer } = config;
 		const track = new Track.Producer("test", { compression });
 		this.producer = new Producer<Rec>({ track, ...producer });
-		this.consumer = new Consumer<Rec>({ track: track.subscribe() });
+		this.consumer = new Consumer<Rec>({ track });
 	}
 
 	async push(n: number): Promise<void> {
@@ -116,7 +116,7 @@ test("reset makes the next edit a header", () => {
 
 test("overlapping consumer reads take turns", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	const first = consumer.next();
 	const second = consumer.next();
@@ -291,7 +291,7 @@ test("a window refresh starts one tick after the newest edit", async () => {
 		[3, 10],
 		[1, 31],
 	]);
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const event = await consumer.next();
 	expect(event?.value).toEqual({ checkpoint: { index: 1, records: [{ n: 1 }] } });
 	expect(event?.at?.as(Time.Timescale.MILLI)).toBe(31);
@@ -424,8 +424,7 @@ test("a lagging consumer is told what it missed", async () => {
 	const producer = new Producer<Rec>({ track, ops: false });
 	const live = new Live();
 	live.producer = producer;
-	const subscriber = track.subscribe();
-	live.consumer = new Consumer<Rec>({ track: subscriber });
+	live.consumer = new Consumer<Rec>({ track });
 
 	await live.push(0);
 	await live.push(1);
@@ -439,7 +438,7 @@ test("a lagging consumer is told what it missed", async () => {
 		producer.push({ n }, key());
 		producer.pop(1, key());
 	}
-	subscriber.withRange({ start: { included: (await subscriber.largest())?.group ?? 0n } });
+	live.consumer.update({ ranges: [{ start: track.largest()?.group }] });
 	const events = await live.finish();
 
 	const skipped = events.flatMap((e) => ("skip" in e ? span(e.skip) : []));
@@ -460,7 +459,7 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 		new Error("cut"),
 	]) {
 		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
-		const consumer = new Consumer<Rec>({ track: track.subscribe() });
+		const consumer = new Consumer<Rec>({ track });
 		const encoder = new Encoder<Rec>({ ops: false });
 
 		let frame = encoder.push({ n: 0 });
@@ -498,7 +497,7 @@ test("consumer resumes at a checkpoint after a refused frame", async () => {
 			warn.mockClear();
 			const refused = new Promise<void>((resolve) => warn.mockImplementation(() => resolve()));
 			const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
-			const consumer = new Consumer<string>({ track: track.subscribe() });
+			const consumer = new Consumer<string>({ track });
 			let at = 0;
 			const write = (payloads: string[]) => {
 				const [first, ...rest] = payloads.map((payload) => ({
@@ -546,9 +545,7 @@ test("a fresh consumer adopts the current offset", async () => {
 	for (let n = 0; n < 5; n++) producer.push({ n }, key());
 	producer.pop(3, key());
 
-	const subscriber = track.subscribe();
-	subscriber.withRange({ start: { included: (await subscriber.largest())?.group ?? 0n } });
-	const consumer = new Consumer<Rec>({ track: subscriber });
+	const consumer = new Consumer<Rec>({ track });
 	producer.finish();
 	const events: Event<Rec>[] = [];
 	for await (const event of consumer) events.push(event.value);
@@ -692,8 +689,7 @@ test("events carry their frame's timestamp, and a header's restated records get 
 	const at = (ms: number) => Time.Timestamp.fromMillis(ms);
 	const millis = (event: Timed<Event<Rec>> | undefined) => event?.at?.as(Time.Timescale.MILLI);
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
-	const live = new Consumer<Rec>({ track: track.subscribe() });
-	const late = track.subscribe();
+	const live = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 
 	producer.push({ n: 1 }, at(100));
@@ -712,17 +708,17 @@ test("events carry their frame's timestamp, and a header's restated records get 
 	// A reader joining at a later group learns of the retained record from its header.
 	producer.cut();
 	producer.push({ n: 3 }, at(400));
+	const late = new Consumer<Rec>({ track });
 	producer.finish();
-	late.withRange({ start: { included: 1n } });
 	const events: Timed<Event<Rec>>[] = [];
-	for await (const event of new Consumer<Rec>({ track: late })) events.push(event);
+	for await (const event of late) events.push(event);
 	expect(events.map((event) => event.value)).toEqual([{ checkpoint: { index: 1, records: [{ n: 2 }, { n: 3 }] } }]);
 	expect(events.map(millis)).toEqual([400]);
 });
 
 test("events on a scale-less track carry their keys", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	producer.push({ n: 0 }, key());
 	producer.pop(1, key());
@@ -746,7 +742,7 @@ test("a finished window still reads but takes no edit", () => {
 
 test("range spans the oldest record to the next, on every layer", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 3; n++) producer.push({ n }, key());
 	producer.pop(1, key());
@@ -761,7 +757,7 @@ test("range spans the oldest record to the next, on every layer", async () => {
 
 test("a record failing the consumer's schema rejects its read and every later one", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer({ track: track.subscribe(), schema: z.object({ n: z.number() }) });
+	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });
 	const producer = new Producer<unknown>({ track });
 	producer.push({ n: 0 }, key());
 	producer.push({ n: "one" }, key());
@@ -770,6 +766,19 @@ test("a record failing the consumer's schema rejects its read and every later on
 	await expect(consumer.next()).rejects.toThrow();
 	// The rejected record is consumed, so delivering index 2 would leave a gap a later pop covers.
 	await expect(consumer.next()).rejects.toThrow();
+});
+
+test("a producer's schema validates and transforms each record before it joins the window", async () => {
+	const schema = z.object({ n: z.number() });
+	const track = new Track.Producer("test", {});
+	const consumer = new Consumer({ track, schema });
+	const producer = new Producer<unknown>({ track, schema });
+	producer.push({ n: 0, extra: true }, key());
+	expect(() => producer.push({ n: "one" }, key())).toThrow();
+	expect(producer.window).toEqual([{ n: 0 }]);
+	producer.push({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ checkpoint: { index: 0, records: [{ n: 0 }] } });
+	expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
 });
 
 test("a checkpoint validates and transforms only unseen records on delivery", () => {
@@ -803,7 +812,7 @@ test("a decoder takes no frame after a schema failure", () => {
 
 test("closing a consumer ends a pending read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const next = consumer.next();
 	consumer.close();
 	expect(await next).toBeUndefined();
@@ -813,7 +822,7 @@ test("closing a consumer ends a pending read", async () => {
 
 test("closing a consumer after the track fails still ends a pending read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const next = consumer.next();
 	track.close();
 	consumer.close();
@@ -822,7 +831,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 
 test("closing a consumer while a buffered record is in flight ends the read", async () => {
 	const track = new Track.Producer("test", {});
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const consumer = new Consumer<Rec>({ track });
 	const producer = new Producer<Rec>({ track });
 	producer.push({ n: 0 }, key());
 	producer.push({ n: 1 }, key());

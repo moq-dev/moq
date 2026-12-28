@@ -1,17 +1,20 @@
-import { Duration } from "@moq/clock";
-import type * as Moq from "@moq/net";
+import type { Duration } from "@moq/clock";
 import type { Timed } from "@moq/net";
+import * as Moq from "@moq/net";
 
+import { Rejoining } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import type { Config as CodecConfig } from "./encoder.ts";
 
-/**
- * How many times in a row a reader joins the track again for one group without reading a new frame
- * of it, so a group that is always reset is given up until the next one. Through an origin, which
- * itself asks twice more, that survives 26 resets; a publisher short of stream credit was seen to
- * reset one nine times within an update or two.
- */
-const MAX_REJOINS = 8;
+// `subscription` with each live join reaching back `delay`, when one is set.
+function delayed(subscription?: Moq.Track.Subscription, delay?: Duration): Moq.Track.Subscription | undefined {
+	if (delay === undefined) return subscription;
+	const asked = subscription?.ranges ? subscription : Moq.Track.Subscription.default();
+	const ranges = asked.ranges?.map((range) =>
+		typeof range.start === "object" ? { ...range, start: { live: { ...range.start.live, max: delay } } } : range,
+	);
+	return { ...asked, ranges };
+}
 
 /**
  * Consumes a JSON value from a track, reconstructing it from snapshots and deltas.
@@ -33,10 +36,9 @@ const MAX_REJOINS = 8;
  * When something else already owns the track, use the {@link Decoder} directly.
  *
  * A snapshot is superseded the moment a newer one exists, so by default the consumer subscribes
- * itself as a live join at a zero max, and keeps that subscription to itself: a group is skipped once a
- * newer one arrives, and a lower group the subscription still owes never holds up a newer one.
- * The `delay` option keeps superseded groups for a reader that applies each snapshot at
- * its timestamp.
+ * itself as a live join at a zero max: a group is skipped once a newer one arrives, and a lower group
+ * the subscription still owes never holds up a newer one. The `subscription` option asks for something
+ * else, and `delay` keeps superseded groups for a reader that applies each snapshot at its timestamp.
  * {@link close} ends the subscription.
  *
  * Pass a `Track.Consumer`. The consumer opens its own subscription.
@@ -55,13 +57,11 @@ const MAX_REJOINS = 8;
  * ```
  */
 export class Consumer<T> {
-	#source: Pick<Moq.Track.Consumer, "subscribe">;
-	#subscriber: Moq.Track.Subscriber;
-	#track: Moq.Track.Ordered;
+	#track: Rejoining;
 	#decoder: Decoder<T>;
-	#priority: number;
-	// How long superseded groups remain deliverable.
-	#delay: Duration;
+	#subscription?: Moq.Track.Subscription;
+	// What replaces the max of each live join asked for.
+	#delay?: Duration;
 	#snapshotOnly: boolean;
 	#check?: (frame: Uint8Array) => void;
 
@@ -69,48 +69,45 @@ export class Consumer<T> {
 	#framesRead = 0;
 	// The last state yielded, by its group and the frames applied. A group read again passes it first.
 	#yielded?: { group: bigint; frames: number };
-	// The newest group lost, how many times the track was joined again for it since `frames` of it
-	// were read, and whether no group past it was taken, nor the track joined again, since it was
-	// last lost.
-	#lost?: { group: bigint; frames: number; rejoins: number; waiting: boolean };
 	#closed = false;
 	// The read in flight: reads share the group and decoder, so each starts once the last settles.
 	#reading: Promise<unknown> = Promise.resolve();
 
 	constructor(config: Consumer.Config<T>) {
-		this.#priority = config.priority ?? 0;
 		this.#snapshotOnly = config.snapshotOnly ?? false;
 		this.#check = config.check;
-		const delay = config.delay ?? Duration.ZERO;
-		this.#delay = delay;
-		this.#source = config.track;
-		this.#subscriber = this.#subscribe();
-		this.#track = this.#subscriber.ordered();
+		this.#subscription = config.subscription;
+		this.#delay = config.delay;
+		this.#track = new Rejoining(config.track, delayed(config.subscription, config.delay));
 		this.#decoder = new Decoder(config);
-	}
-
-	#subscription(): Moq.Track.Subscription {
-		return { ranges: [{ start: { live: { min: null, max: this.#delay } }, priority: this.#priority }] };
 	}
 
 	// Whether a newer group supersedes the rest at once. A source holding one subscription, such as a
 	// window of history, may read every one.
 	#supersedes(): boolean {
-		return (this.#track.subscription.peek()?.ranges ?? []).every(
+		return this.#track.ranges.every(
 			({ start }) =>
 				typeof start === "object" && (start.live.max === undefined || start.live.max?.isZero() === true),
 		);
 	}
 
-	#subscribe(): Moq.Track.Subscriber {
-		return this.#source.subscribe(this.#subscription());
+	/**
+	 * Replace what the consumer asks of the track, now and each time it subscribes again. A delay set
+	 * with {@link setDelay} still applies.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	update(subscription: Moq.Track.Subscription): void {
+		this.#track.update(delayed(subscription, this.#delay) ?? subscription);
+		this.#subscription = subscription;
 	}
 
-	/** Update the live join window used to retain superseded snapshots. */
-	setDelay(delay: Consumer.Delay): void {
-		if (this.#closed) return;
-		this.#delay = delay.max;
-		this.#track.update(this.#subscription());
+	/**
+	 * Replace the `delay` option: how long a superseded snapshot stays deliverable, or `undefined` for
+	 * what the subscription asks.
+	 */
+	setDelay(delay?: Duration): void {
+		this.#track.update(delayed(this.#subscription, delay) ?? Moq.Track.Subscription.default());
+		this.#delay = delay;
 	}
 
 	/**
@@ -118,16 +115,8 @@ export class Consumer<T> {
 	 * its timescale, or `undefined` once {@link close} ends it first. Mirrors the Rust `poll_info`.
 	 */
 	// fallow-ignore-next-line unused-class-member
-	async info(): Promise<Moq.Track.Info | undefined> {
-		if (this.#closed) return undefined;
-		try {
-			const info = await this.#track.info();
-			return this.#closed ? undefined : info;
-		} catch (err) {
-			// Closing settles a pending read cleanly; any other failure is the subscription's own.
-			if (this.#closed) return undefined;
-			throw err;
-		}
+	info(): Promise<Moq.Track.Info | undefined> {
+		return this.#track.info();
 	}
 
 	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
@@ -180,7 +169,7 @@ export class Consumer<T> {
 				// the sequence space).
 				// Mirrors the Rust consumer. A newer group restarts from a full snapshot, so switching mid-group loses
 				// nothing but stale state.
-				for (let group = this.#tryNextGroup(); group; group = this.#tryNextGroup()) {
+				for (let group = this.#track.tryNextGroup(); group; group = this.#track.tryNextGroup()) {
 					this.#group?.close();
 					this.#group = group;
 					this.#framesRead = 0;
@@ -188,25 +177,18 @@ export class Consumer<T> {
 			}
 
 			if (!this.#group) {
-				// Advance to the next group with a higher sequence number (skipping late arrivals).
-				let next = this.#tryNextGroup();
-				if (!next) {
-					this.#rejoin();
-					const item = await this.#track.nextItem();
-					if (this.#closed) {
-						item?.group?.close();
-						return undefined;
-					}
-					if (!item) return undefined;
-					next = this.#take(item);
-					if (!next) continue;
+				let next = await this.#track.nextGroup();
+				if (this.#closed) {
+					next?.close();
+					return undefined;
 				}
+				if (!next) return undefined;
 				// The track hands over every group it holds, however old. An error it ends with waits for
 				// the read after this group.
 				while (this.#supersedes()) {
 					let newer: Moq.Group.Consumer | undefined;
 					try {
-						newer = this.#tryNextGroup();
+						newer = this.#track.tryNextGroup();
 					} catch {
 						break;
 					}
@@ -230,7 +212,7 @@ export class Consumer<T> {
 				// next group read, ends the consumer.
 				group.close();
 				this.#group = undefined;
-				this.#lose(group.start);
+				this.#track.lose(group.start);
 				continue;
 			}
 			if (this.#closed) return undefined;
@@ -256,7 +238,7 @@ export class Consumer<T> {
 					} catch {
 						group.close();
 						this.#group = undefined;
-						this.#lose(group.start);
+						this.#track.lose(group.start);
 						break;
 					}
 					if (!more) break;
@@ -274,6 +256,8 @@ export class Consumer<T> {
 			if (last && (group.start < last.group || (group.start === last.group && this.#framesRead <= last.frames)))
 				continue;
 			this.#yielded = { group: group.start, frames: this.#framesRead };
+			this.#track.advance(group.start);
+			this.#track.progress();
 
 			// Every group starts with a snapshot, so a frame has been applied to one by now.
 			return { value: this.#decoder.decode() as T, at: frame.timestamp };
@@ -287,54 +271,6 @@ export class Consumer<T> {
 			if (state === undefined) return;
 			yield state;
 		}
-	}
-
-	// The next group already here, noting each one the track gave up on.
-	#tryNextGroup(): Moq.Group.Consumer | undefined {
-		for (;;) {
-			const item = this.#track.tryNextItem();
-			if (!item) return undefined;
-			const group = this.#take(item);
-			if (group) return group;
-		}
-	}
-
-	// The group `item` holds, or `undefined` for a gap, which is lost.
-	#take(item: Moq.Track.Item): Moq.Group.Consumer | undefined {
-		if (item.kind === "gap") this.#lose(item.end - 1n);
-		else if (this.#lost) this.#lost.waiting = false;
-		return item.group;
-	}
-
-	// Note that group `start` was lost, or every group up to it.
-	#lose(start: bigint): void {
-		const lost = this.#lost;
-		const frames = this.#yielded?.group === start ? this.#yielded.frames : 0;
-		if (lost && (start < lost.group || (start === lost.group && frames <= lost.frames))) lost.waiting = true;
-		else this.#lost = { group: start, frames, rejoins: 0, waiting: true };
-	}
-
-	// Join the track again when the newest group was lost and nothing newer is here: its publisher
-	// may not open another for a long time. A track that ended is not joined again.
-	#rejoin(): void {
-		const lost = this.#lost;
-		if (!lost?.waiting || this.#track.closed.peek() !== undefined) return;
-		lost.waiting = false;
-		if (lost.rejoins === MAX_REJOINS) return;
-		lost.rejoins += 1;
-		let subscriber: Moq.Track.Subscriber;
-		try {
-			subscriber = this.#subscribe();
-		} catch {
-			// A closed broadcast takes no subscription, but the track already open reads on.
-			return;
-		}
-		// A source holding one subscription, such as a window of history, has no other to join.
-		if (subscriber === this.#subscriber) return;
-		// Closed only now, so the track stays wanted throughout.
-		this.#track.close();
-		this.#subscriber = subscriber;
-		this.#track = subscriber.ordered();
 	}
 
 	// Frame 0 of a group is a snapshot, the rest are merge patches. A frame that fails to decode
@@ -362,21 +298,12 @@ export class Consumer<T> {
 
 /** Types for {@link Consumer}. */
 export namespace Consumer {
-	/** The live join window for a snapshot reader. */
-	export type Delay = {
-		/** Deprecated and ignored: `max` alone decides how far back the reader joins. */
-		min: Duration;
-		/** How long superseded groups remain deliverable, and so how far behind the live edge to join. */
-		max: Duration;
-	};
-
 	/** Snapshot consumer options, including the source track. */
 	export type Config<T> = Pick<CodecConfig<T>, "schema"> & {
 		/**
 		 * The track to read: a {@link Moq.Track.Consumer}, or a {@link Moq.Track.Producer} to read
-		 * in-process. The consumer subscribes to it at `delay`, with default options
-		 * otherwise, and again when its newest group is lost, unless `subscribe` returns the same
-		 * subscription.
+		 * in-process. The consumer subscribes to it with `subscription`, and again when its newest group
+		 * is lost, unless `subscribe` returns the same subscription.
 		 */
 		track: Pick<Moq.Track.Consumer, "subscribe">;
 		/**
@@ -387,13 +314,16 @@ export namespace Consumer {
 		 * a group that exceeds it, like any frame that fails to decode, logging a warning.
 		 */
 		maxSize?: number;
-		/** Delivery priority of the consumer's subscription, higher first; defaults to 0. */
-		priority?: number;
 		/**
-		 * The reader's playout delay behind the live edge: the subscription's live join's `max`;
-		 * defaults to zero, which skips a snapshot the moment a newer one arrives. A reader that holds each
-		 * snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may still
-		 * need stays deliverable that long and `next()` yields it.
+		 * What the consumer asks of the track, each time it subscribes. Defaults to
+		 * `Track.Subscription.default()`, which skips a snapshot the moment a newer one arrives.
+		 */
+		subscription?: Moq.Track.Subscription;
+		/**
+		 * The reader's playout delay behind the live edge, which replaces the `max` of every live join in
+		 * `subscription`; omitted, each keeps its own. A reader that holds each snapshot until media
+		 * reaches its timestamp sets its delay, so a superseded snapshot it may still need stays
+		 * deliverable that long and `next()` yields it.
 		 */
 		delay?: Duration;
 		/** Read each group's snapshot and nothing after it. Defaults to `false`. @internal */

@@ -38,7 +38,7 @@ try {
 		const consumer = new Json.Snapshot.Consumer<Catalog.Root>({
 			track,
 			schema: Catalog.RootSchema,
-			priority: Catalog.PRIORITY.catalog,
+			subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 		});
 		try {
 			const { compression } = await track.info();

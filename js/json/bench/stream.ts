@@ -17,7 +17,7 @@ for (const records of [64, 1024]) {
 				for (let n = 0; n < records; n++) producer.append({ n, text }, at);
 				producer.finish();
 
-				const consumer = new Consumer<{ n: number; text: string }>({ track: track.subscribe() });
+				const consumer = new Consumer<{ n: number; text: string }>({ track });
 				const start = performance.now();
 				for (let n = 0; n < records; n++) {
 					const record = await consumer.next();

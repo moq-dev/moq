@@ -55,7 +55,7 @@ while (!broadcast) {
 const catalog = new Json.Snapshot.Consumer<Catalog.Root>({
 	track: broadcast.track("catalog.json"),
 	schema: Catalog.RootSchema,
-	priority: Catalog.PRIORITY.catalog,
+	subscription: { ranges: [{ start: { live: { min: null } }, priority: Catalog.PRIORITY.catalog }] },
 });
 let name: string | undefined;
 while (!name) {

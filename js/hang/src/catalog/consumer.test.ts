@@ -5,6 +5,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
 import { TRACK } from "./format";
+import { PRIORITY } from "./priority";
 import {
 	checkResolvable,
 	EscapingBroadcast,
@@ -76,6 +77,17 @@ test("watch yields a catalog of 256 renditions and refuses one more", async () =
 	producer.update(catalog(LIMITS.renditions + 1), Moq.Time.Timestamp.fromMillis(2));
 	await expect(consumer.next()).rejects.toBeInstanceOf(TooManyRenditions);
 	producer.finish();
+	broadcast.close();
+});
+
+test("watch asks for the catalog ahead of the media", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	const next = consumer.next();
+	expect(track.subscription.peek()?.ranges?.map(({ priority }) => priority)).toEqual([PRIORITY.catalog]);
+	track.finish();
+	expect((await next).done).toBe(true);
 	broadcast.close();
 });
 

@@ -542,6 +542,11 @@ fn published_catalog(
 
 /// In-memory sessions on `version` whose protocol and origin drivers use the paused test clock.
 async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
+	memory_pair_with(version, None).await
+}
+
+/// [`memory_pair`], each side granted `uni_streams` unidirectional streams at once.
+async fn memory_pair_with(version: &str, uni_streams: Option<usize>) -> (Arc<MoqSession>, Arc<MoqSession>) {
 	fn origin() -> crate::origin::Origin {
 		let mut config = moq_net::origin::Config::default();
 		config.pool = moq_net::cache::Pool::unbounded();
@@ -558,6 +563,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 	let mut transport = moq_net::transport::memory::Config::default();
 	transport.protocol = Some(version.alpn().into());
 	transport.stream_buffer = 1024;
+	transport.max_concurrent_uni_streams = uni_streams;
 	let (client, server) = moq_net::transport::memory::pair(transport);
 	let connect = async {
 		let (session, driver) = moq_net::Client::new()

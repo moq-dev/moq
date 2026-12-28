@@ -14,9 +14,9 @@ JSON over [`@moq/net`](/lib/js/net) tracks in three modes (see [hang data tracks
 - **Stream**: lossless ordered append log in one group (32 MiB retained tail).
 - **Window**: bounded sliding window of records that late joiners can enter mid-stream (raw tracks only).
 
-Pass a `Track.Consumer` to `Snapshot.Consumer`, which subscribes internally. For `Stream.Consumer` and `Window.Consumer`, pass a `Track.Subscriber` from `track.subscribe()`. Closing the consumer ends its subscription.
+Pass a `Track.Consumer` to any consumer, which subscribes internally with its `subscription` option (the track's default when omitted). Call `update(subscription)` to change it and `info()` for the track's properties. A snapshot or window reader whose newest group is lost subscribes again to read the rest of it. Closing the consumer ends its subscription.
 
-Producers take positional arguments `(value, at)`. Consumers yield `{ value, at }`. A window delivers the initial records in one nonempty `checkpoint` event. Live appends yield `push`. A catch-up header reports any `pop` and `skip` before batching unseen records in a checkpoint. Read `checkpoint.records[i]` at absolute index `checkpoint.index + i`. Enable `compression: "deflate"` on the underlying track for smaller payloads.
+Pass a `schema` to a producer or consumer to validate each value. Producers take positional arguments `(value, at)`. Consumers yield `{ value, at }`. A window delivers the initial records in one nonempty `checkpoint` event. Live appends yield `push`. A catch-up header reports any `pop` and `skip` before batching unseen records in a checkpoint. Read `checkpoint.records[i]` at absolute index `checkpoint.index + i`. Enable `compression: "deflate"` on the underlying track for smaller payloads.
 
 ## Read snapshots
 

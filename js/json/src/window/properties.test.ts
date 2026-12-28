@@ -51,7 +51,7 @@ function ranges(indices: number[]): Array<{ start: number; end: number }> {
 	return result;
 }
 
-function check(config: Config, steps: Step[], join: number): void {
+function check(config: Config<Json>, steps: Step[], join: number): void {
 	const encoder = new Encoder<Json>(config);
 	const groups: Array<{ frames: Frame[]; drop: boolean }> = [];
 	let offset = 0;
@@ -174,7 +174,7 @@ function setting(name: string, fallback: number, min: number): number {
 	return value;
 }
 
-type Regression = { name: string; config: Config; steps: Step[]; join: number };
+type Regression = { name: string; config: Config<Json>; steps: Step[]; join: number };
 const url = new URL("../../../../vectors/json/window-regressions.json", import.meta.url);
 const cases: Regression[] = await Bun.file(url).json();
 test("window codec property regressions", () => {

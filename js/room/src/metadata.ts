@@ -350,7 +350,7 @@ function subscribeJson<T>(
 	const consumer = new Json.Snapshot.Consumer<T>({
 		track: broadcast.track(name),
 		schema,
-		priority: PRIORITY,
+		subscription: { ranges: [{ start: { live: { min: null } }, priority: PRIORITY }] },
 		maxSize: MAX_SIZE,
 	});
 	effect.cleanup(() => consumer.close());

@@ -1041,9 +1041,9 @@ class SmokeTest {
         BroadcastProducer().use { broadcast ->
             broadcast.requests().use { requests ->
                 val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
-                val (served, subscribe) = requested(broadcast, requests, "events")
+                val late = StreamConsumer(broadcast.consume(), "events")
+                val served = assertNotNull(requests.requestedTrack())
                 val producer = StreamProducer(broadcast, served.accept(info))
-                val late = StreamConsumer(subscribe.await())
                 producer.close()
 
                 val request = assertNotNull(requests.requestedTrack())
@@ -1096,7 +1096,7 @@ class SmokeTest {
                     ),
                 )
             val producer = WindowProducer(track, config)
-            val consumer = WindowConsumer(broadcast.consume().subscribeTrack("log", null))
+            val consumer = WindowConsumer(broadcast.consume(), "log")
             for (n in 1..3) producer.push(
                 Status(state = "live$n"),
                 timestamp = Timestamp(n.toULong(), 1_000uL),

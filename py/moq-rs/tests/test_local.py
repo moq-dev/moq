@@ -848,7 +848,7 @@ async def test_json_snapshot_roundtrip():
 async def test_json_stream_roundtrip():
     broadcast = moq.BroadcastProducer()
     producer = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", moq.TrackInfo(timescale=1_000)))
-    consumer = moq.json.StreamConsumer(await broadcast.consume().subscribe_track("events"))
+    consumer = moq.json.StreamConsumer(broadcast.consume(), "events")
 
     for n in range(3):
         producer.append({"n": n}, moq.Timestamp(n, 1_000))
@@ -862,9 +862,10 @@ async def test_json_release_ends_an_on_demand_track():
     """A released JSON stream ends like a raw track: a reader of one a request served is served by the next request."""
     broadcast = moq.BroadcastProducer()
     dynamic = broadcast.requests()
-    request, subscribe = await requested(dynamic, broadcast.consume(), "events")
+    late = moq.json.StreamConsumer(broadcast.consume(), "events")
+    request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     producer = moq.json.StreamProducer(broadcast, request.accept(moq.TrackInfo(timescale=1_000)))
-    late = moq.json.StreamConsumer(await asyncio.wait_for(subscribe, timeout=5.0))
     del producer
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -881,7 +882,7 @@ async def test_json_window_roundtrip():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("log", moq.TrackInfo(timescale=1_000_000, compression=moq.Compression.deflate()))
     producer = moq.json.WindowProducer(track)
-    consumer = moq.json.WindowConsumer(await broadcast.consume().subscribe_track("log"))
+    consumer = moq.json.WindowConsumer(broadcast.consume(), "log")
     demand = producer.demand()
     await asyncio.wait_for(until_wanted(demand), timeout=5.0)
 
@@ -905,7 +906,7 @@ async def test_json_window_cut_restates_the_window():
     broadcast = moq.BroadcastProducer()
     producer = moq.json.WindowProducer(broadcast.publish_track("log", moq.TrackInfo(timescale=1_000)))
     raw = await broadcast.consume().subscribe_track("log")
-    consumer = moq.json.WindowConsumer(await broadcast.consume().subscribe_track("log"))
+    consumer = moq.json.WindowConsumer(broadcast.consume(), "log")
 
     for n in range(3):
         producer.push({"n": n}, moq.Timestamp(n, 1_000))
@@ -950,7 +951,7 @@ async def test_json_window_skips_records_outside_the_checkpoint():
         if group.start > 0:
             break
 
-    consumer = moq.json.WindowConsumer(await broadcast.consume().subscribe_track("log"))
+    consumer = moq.json.WindowConsumer(broadcast.consume(), "log")
     events = [(await asyncio.wait_for(anext(consumer), timeout=5.0)).value for _ in range(3)]
     assert events == [
         moq.json.WindowEventSkip(range(0, 3)),
@@ -961,6 +962,40 @@ async def test_json_window_skips_records_outside_the_checkpoint():
     producer.finish()
     with pytest.raises(moq.Error.JsonTrack):
         moq.json.WindowProducer(broadcast.publish_track("bad", moq.TrackInfo(timescale=1_000)), checkpoint_records=0)
+
+
+async def test_json_consumers_ask_for_their_subscription():
+    """Each consumer reads the history its subscription asks for, and refuses a delay it cannot carry."""
+    broadcast = moq.BroadcastProducer()
+    consumer = broadcast.consume()
+    info = moq.TrackInfo(timescale=1_000, max_age=None)
+    window = moq.json.WindowProducer(broadcast.publish_track("log", info))
+    snapshot = moq.json.SnapshotProducer(broadcast, broadcast.publish_track("status", info), deltas=False)
+    stream = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", info))
+    for n in range(3):
+        window.push(n, moq.Timestamp(n, 1_000))
+        window.cut()
+        snapshot.update(n, moq.Timestamp(n, 1_000))
+        stream.append(n, moq.Timestamp(n, 1_000))
+
+    history = moq.Subscription(ranges=[moq.Range(start=moq.Timestamp.unscaled(0), order=moq.Order.ASCENDING)])
+    windows = moq.json.WindowConsumer(consumer, "log", history)
+    snapshots = moq.json.SnapshotConsumer(consumer, "status", history)
+    streams = moq.json.StreamConsumer(consumer, "events", history)
+    for n in range(3):
+        event = await asyncio.wait_for(anext(windows), timeout=5.0)
+        assert event == moq.json.Timed(moq.json.WindowEventPush(n, n), moq.Timestamp(n, 1_000))
+        for reader in (snapshots, streams):
+            assert await asyncio.wait_for(anext(reader), timeout=5.0) == moq.json.Timed(n, moq.Timestamp(n, 1_000))
+
+    held = moq.Subscription(delay=moq.Delay(min=timedelta(0)))
+    for kind, name in (
+        (moq.json.WindowConsumer, "log"),
+        (moq.json.SnapshotConsumer, "status"),
+        (moq.json.StreamConsumer, "events"),
+    ):
+        with pytest.raises(moq.Error.Unsupported):
+            kind(consumer, name, held)
 
 
 async def test_json_producers_report_demand():
@@ -975,7 +1010,7 @@ async def test_json_producers_report_demand():
 
     consumer = broadcast.consume()
     snapshot_consumer = moq.json.SnapshotConsumer(consumer, "status")
-    stream_consumer = moq.json.StreamConsumer(await consumer.subscribe_track("events"))
+    stream_consumer = moq.json.StreamConsumer(consumer, "events")
     await asyncio.wait_for(until_wanted(snapshot_demand), timeout=5.0)
     await asyncio.wait_for(until_wanted(stream_demand), timeout=5.0)
     assert snapshot_demand.wanted()
@@ -2196,12 +2231,12 @@ async def test_dynamic_and_json_handles_are_async_context_managers():
     await assert_cancelled(anext(snapshot_consumer))
 
     stream = moq.json.StreamProducer(broadcast, broadcast.publish_track("log", moq.TrackInfo(timescale=1_000)))
-    async with moq.json.StreamConsumer(await broadcast.consume().subscribe_track("log")) as stream_consumer:
+    async with moq.json.StreamConsumer(broadcast.consume(), "log") as stream_consumer:
         pass
     await assert_cancelled(anext(stream_consumer))
 
     window = moq.json.WindowProducer(broadcast.publish_track("window", moq.TrackInfo(timescale=1_000)))
-    async with moq.json.WindowConsumer(await broadcast.consume().subscribe_track("window")) as window_consumer:
+    async with moq.json.WindowConsumer(broadcast.consume(), "window") as window_consumer:
         pass
     await assert_cancelled(anext(window_consumer))
 

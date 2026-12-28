@@ -335,14 +335,30 @@ enum Inner<T> {
 	Stream(Box<moq_json::stream::Consumer<T>>),
 }
 
+impl<T: DeserializeOwned> Inner<T> {
+	/// Subscribe to `track` as `kind` reads it.
+	fn new(track: moq_net::track::Consumer, kind: Kind) -> Self {
+		match kind {
+			Kind::Snapshot => Self::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
+			Kind::Stream => Self::Stream(Box::new(moq_json::stream::Consumer::new(track, Default::default()))),
+		}
+	}
+
+	fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<moq_json::Result<moq_net::track::Info>> {
+		match self {
+			Self::Snapshot(consumer) => consumer.poll_info(waiter),
+			Self::Stream(consumer) => consumer.poll_info(waiter),
+		}
+	}
+}
+
 impl<T: DeserializeOwned> Consumer<T> {
 	/// Subscribe to a track and read it as its catalog entry declares.
 	///
 	/// The escape hatch for a caller that resolved the track itself. Prefer
 	/// [`Entry::subscribe`](crate::catalog::Entry::subscribe), which resolves the track (including a
 	/// cross-broadcast [`broadcast`](JsonConfig::broadcast) reference) from the catalog for you.
-	/// A snapshot reader subscribes itself (see [`moq_json::snapshot::Consumer::new`]); a stream
-	/// waits for its subscription here.
+	/// A stream waits here for its subscription to resolve; a snapshot's first read does.
 	///
 	/// Errors if the entry declares a mode this build doesn't implement, which is a track a consumer
 	/// must skip rather than guess at.
@@ -405,11 +421,12 @@ pub struct Subscribing<T> {
 	state: State<T>,
 }
 
+#[expect(clippy::large_enum_variant, reason = "one per consumer")]
 enum State<T> {
-	/// A snapshot track read directly: it subscribes itself, so there is nothing to wait for.
+	/// A snapshot track read directly, whose first read waits for its subscription.
 	Ready(Inner<T>),
 	/// A stream track read directly, awaiting SUBSCRIBE_OK.
-	Track(moq_net::track::Subscribing),
+	Track(Opening<T>),
 	/// An entry's track, opened through its binding so a cold claim is followed onto its job.
 	Binding {
 		kind: Kind,
@@ -421,50 +438,17 @@ enum State<T> {
 	Done,
 }
 
-/// A track opened on a bound broadcast, answering once the publisher accepts it.
-enum Opening<T> {
-	/// Constructed inside the opener so SUBSCRIBE is pipelined with the broadcast's answer,
-	/// without an extra TRACK_INFO round trip.
-	Snapshot(Box<moq_json::snapshot::Consumer<T>>),
-	Stream(Box<moq_net::track::Subscribing>),
-	/// Resolved: the consumer was handed out.
-	Done,
-}
-
-impl<T: DeserializeOwned> Opening<T> {
-	fn new(broadcast: &moq_net::broadcast::Consumer, name: &str, kind: Kind) -> crate::Result<Self> {
-		let track = broadcast.track(name)?;
-		Ok(match kind {
-			Kind::Stream => Self::Stream(Box::new(track.subscribe(None).into_inner())),
-			Kind::Snapshot => Self::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
-		})
-	}
-}
+/// A reader subscribed to its track, answering once the publisher accepts it.
+struct Opening<T>(Option<Inner<T>>);
 
 impl<T: DeserializeOwned> kio::Task for Opening<T> {
 	type Output = crate::Result<Inner<T>>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		match self {
-			Self::Snapshot(consumer) => {
-				let info = ready!(consumer.poll_info(waiter));
-				let Self::Snapshot(consumer) = std::mem::replace(self, Self::Done) else {
-					unreachable!("matched the snapshot above");
-				};
-				info?;
-				Poll::Ready(Ok(Inner::Snapshot(consumer)))
-			}
-			Self::Stream(subscribing) => {
-				let track = ready!(subscribing.poll_ok(waiter));
-				*self = Self::Done;
-				Poll::Ready(Ok(Inner::Stream(Box::new(moq_json::stream::Consumer::new(
-					track?,
-					Default::default(),
-				)))))
-			}
-			#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
-			Self::Done => panic!("JSON track polled after it opened"),
-		}
+		let inner = self.0.as_mut().expect("the caller must stop polling after Ready");
+		let info = ready!(inner.poll_info(waiter));
+		let inner = self.0.take().expect("just polled");
+		Poll::Ready(info.map(|_| inner).map_err(Into::into))
 	}
 }
 
@@ -494,11 +478,8 @@ impl<T: DeserializeOwned> Subscribing<T> {
 	pub fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
 		let mode = config.mode.clone();
 		let state = match Kind::of(&mode)? {
-			Kind::Stream => State::Track(track.subscribe(None).into_inner()),
-			Kind::Snapshot => State::Ready(Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(
-				track,
-				Default::default(),
-			)))),
+			kind @ Kind::Stream => State::Track(Opening(Some(Inner::new(track, kind)))),
+			kind @ Kind::Snapshot => State::Ready(Inner::new(track, kind)),
 		};
 		Ok(Self { mode, state })
 	}
@@ -532,10 +513,10 @@ impl<T: DeserializeOwned> Subscribing<T> {
 				State::Ready(inner) => inner,
 				_ => unreachable!("matched ready above"),
 			},
-			State::Track(subscribing) => {
-				let track = ready!(subscribing.poll_ok(waiter));
+			State::Track(opening) => {
+				let inner = ready!(kio::Task::poll(opening, waiter));
 				self.state = State::Done;
-				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track?, Default::default())))
+				inner?
 			}
 			State::Binding {
 				kind,
@@ -546,7 +527,11 @@ impl<T: DeserializeOwned> Subscribing<T> {
 				let kind = *kind;
 				let opened = ready!(binding.poll_open(
 					lookup,
-					&mut |broadcast: &moq_net::broadcast::Consumer| Opening::new(broadcast, name, kind),
+					&mut |broadcast: &moq_net::broadcast::Consumer| {
+						// Subscribed in the opener, so SUBSCRIBE is pipelined with the broadcast's answer
+						// without an extra TRACK_INFO round trip.
+						Ok(Opening(Some(Inner::new(broadcast.track(name)?, kind))))
+					},
 					waiter
 				));
 				self.state = State::Done;

@@ -1,6 +1,7 @@
 import type { Timed } from "@moq/net";
 import * as Moq from "@moq/net";
 import { race } from "@moq/signals";
+import { readInfo } from "../track.ts";
 import { Decoder } from "./decoder.ts";
 import type { Config as CodecConfig } from "./encoder.ts";
 
@@ -20,6 +21,13 @@ export class Rolled extends Error {
 	}
 }
 
+// The log is read oldest first whatever order was asked, so a second group a broken publisher opens
+// is caught as Rolled rather than read ahead of the first. Mirrors the Rust `Consumer::new`.
+function ascending(subscription?: Moq.Track.Subscription): Moq.Track.Subscription {
+	const ranges = subscription?.ranges ?? Moq.Track.Subscription.default().ranges ?? [];
+	return { ...subscription, ranges: ranges.map((range) => ({ ...range, order: "ascending" })) };
+}
+
 /**
  * Consumes an ordered log of JSON records from a track, yielding every record in order with its
  * frame's timestamp.
@@ -35,14 +43,14 @@ export class Rolled extends Error {
  * yielded, and the read then throws rather than blocking on a group a broken publisher may never
  * finish.
  *
- * Pass a `Track.Subscriber`. Closing the consumer closes this subscription.
+ * Pass a `Track.Consumer`. The consumer opens its own subscription, which {@link close} ends.
  *
  * @example
  * ```ts
  * import { Stream } from "@moq/json";
  * import type { Track } from "@moq/net";
- * declare const track: Track.Producer;
- * const reader = new Stream.Consumer({ track: track.subscribe() });
+ * declare const track: Track.Consumer;
+ * const reader = new Stream.Consumer({ track });
  * try {
  *     console.log(await reader.next());
  * } finally {
@@ -68,15 +76,23 @@ export class Consumer<T> {
 	#pending?: Promise<{ group: Moq.Group.Consumer | undefined }>;
 
 	constructor(config: Consumer.Config<T>) {
-		this.#track = config.track;
-		// The log is read oldest first whatever order the subscription asked, so a second group a
-		// broken publisher opens is caught as Rolled rather than read ahead of the first. Mirrors
-		// the Rust `Consumer::new`.
-		const subscription = this.#track.subscription.peek();
-		const ranges = subscription?.ranges ?? Moq.Track.Subscription.default().ranges ?? [];
-		if (ranges.some((range) => range.order !== "ascending"))
-			this.#track.update({ ...subscription, ranges: ranges.map((range) => ({ ...range, order: "ascending" })) });
+		this.#track = config.track.subscribe(ascending(config.subscription));
 		this.#decoder = new Decoder({ schema: config.schema });
+	}
+
+	/** Replace what the consumer asks of the track. The log is still read oldest first. */
+	// fallow-ignore-next-line unused-class-member
+	update(subscription: Moq.Track.Subscription): void {
+		if (!this.#closed) this.#track.update(ascending(subscription));
+	}
+
+	/**
+	 * Resolve the track's immutable publisher properties on the consumer's own subscription, such as
+	 * its timescale, or `undefined` once {@link close} ends it first. Mirrors the Rust `poll_info`.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	info(): Promise<Moq.Track.Info | undefined> {
+		return readInfo(this.#track, () => this.#closed);
 	}
 
 	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
@@ -202,7 +218,15 @@ export class Consumer<T> {
 export namespace Consumer {
 	/** Stream consumer options, including the source track. */
 	export type Config<T> = CodecConfig<T> & {
-		/** The track to read from. */
-		track: Moq.Track.Subscriber;
+		/**
+		 * The track to read: a {@link Moq.Track.Consumer}, or a {@link Moq.Track.Producer} to read
+		 * in-process.
+		 */
+		track: Pick<Moq.Track.Consumer, "subscribe">;
+		/**
+		 * What the consumer asks of the track, always oldest first. Defaults to
+		 * `Track.Subscription.default()`, joining at the latest group: the log, which is one group.
+		 */
+		subscription?: Moq.Track.Subscription;
 	};
 }
