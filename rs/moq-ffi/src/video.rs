@@ -63,18 +63,47 @@ impl MoqVideoPixelFormat {
 	}
 }
 
-impl PixelFormat {
+/// How to interpret one caller-supplied picture, fixed at open.
+#[derive(Clone, Copy)]
+struct Layout {
+	format: PixelFormat,
+	size: moq_video::Size,
+	color: moq_video::Color,
+}
+
+impl Layout {
+	fn new(input: &MoqVideoEncoderInput, config: &moq_video::encode::Config) -> Self {
+		let size = config.size();
+		Self {
+			format: input.format.0,
+			size,
+			color: config.color.unwrap_or_else(|| moq_video::Color::infer(size)),
+		}
+	}
+
 	/// Wrap one picture of `size` in this layout, refusing a buffer of any other length.
 	///
 	/// I420 is wrapped in place; RGBA converts on the blocking pool, since a large frame takes
 	/// milliseconds that would stall an async worker.
-	async fn surface(self, size: moq_video::Size, data: Vec<u8>) -> Result<moq_video::Surface, MoqError> {
-		Ok(match self {
-			Self::I420 => moq_video::Surface::I420(moq_video::I420::new(size, data)?),
-			Self::Rgba => tokio::task::spawn_blocking(move || moq_video::Surface::rgba(&data, size))
-				.await
-				.map_err(|_| panic_error())??,
-		})
+	async fn surface(self, data: Vec<u8>) -> Result<moq_video::Surface, MoqError> {
+		let Self { format, size, color } = self;
+		let pixels = match format {
+			PixelFormat::I420 => moq_video::I420::new(size, data)?.with_color(color),
+			PixelFormat::Rgba => {
+				// from_rgba accepts padding and trailing bytes. The binding takes exactly one picture.
+				let stride = size
+					.width
+					.checked_mul(4)
+					.filter(|&stride| u64::from(stride) * u64::from(size.height) == data.len() as u64)
+					.ok_or_else(|| MoqError::Video {
+						reason: format!("expected one packed RGBA picture of {size}, got {} bytes", data.len()),
+					})?;
+				tokio::task::spawn_blocking(move || moq_video::I420::from_rgba(&data, stride, size, color))
+					.await
+					.map_err(|_| panic_error())??
+			}
+		};
+		Ok(moq_video::Surface::I420(pixels))
 	}
 }
 
@@ -187,6 +216,167 @@ impl TryFrom<MoqVideoFrameRate> for moq_video::FrameRate {
 	}
 }
 
+/// How the encoder trades latency for compression at a given bitrate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqVideoPreset {
+	/// Minimize encode time and buffering.
+	LowLatency,
+	/// Spend more effort per frame for better compression.
+	Balanced,
+	/// Spend the most effort the backend allows without queueing frames.
+	Quality,
+	/// A reported preset this binding cannot name. Rejected as input.
+	Unknown,
+}
+
+impl TryFrom<MoqVideoPreset> for moq_video::encode::Preset {
+	type Error = MoqError;
+
+	fn try_from(preset: MoqVideoPreset) -> Result<Self, MoqError> {
+		Ok(match preset {
+			MoqVideoPreset::LowLatency => Self::LowLatency,
+			MoqVideoPreset::Balanced => Self::Balanced,
+			MoqVideoPreset::Quality => Self::Quality,
+			MoqVideoPreset::Unknown => {
+				return Err(MoqError::UnsupportedConfig {
+					reason: "unknown video encoder preset".into(),
+				});
+			}
+		})
+	}
+}
+
+/// Whether rate control can drop a frame to stay under the bitrate cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqVideoFrameDrops {
+	/// Rate control may skip frames.
+	Allowed,
+	/// Rate control encodes every frame.
+	Never,
+	/// A policy this binding cannot name.
+	Unknown,
+}
+
+/// The settings the backend actually applied when it opened.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqVideoApplied {
+	/// The effective preset, or `None` if the backend could not confirm one.
+	pub preset: Option<MoqVideoPreset>,
+	/// Backend controls for display. Their wording can change.
+	pub controls: String,
+	/// Whether a cut can force a keyframe.
+	pub cut: bool,
+	/// Whether rate control can skip frames.
+	pub frame_drops: MoqVideoFrameDrops,
+}
+
+impl From<moq_video::encode::Applied> for MoqVideoApplied {
+	fn from(applied: moq_video::encode::Applied) -> Self {
+		use moq_video::encode::{FrameDrops, Preset};
+		Self {
+			preset: applied.preset.map(|preset| match preset {
+				Preset::LowLatency => MoqVideoPreset::LowLatency,
+				Preset::Balanced => MoqVideoPreset::Balanced,
+				Preset::Quality => MoqVideoPreset::Quality,
+				_ => MoqVideoPreset::Unknown,
+			}),
+			controls: applied.controls,
+			cut: applied.cut,
+			frame_drops: match applied.frame_drops {
+				FrameDrops::Allowed => MoqVideoFrameDrops::Allowed,
+				FrameDrops::Never => MoqVideoFrameDrops::Never,
+				_ => MoqVideoFrameDrops::Unknown,
+			},
+		}
+	}
+}
+
+/// Matrix between RGB and Y'CbCr.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MoqVideoMatrix {
+	/// BT.601.
+	Bt601,
+	/// BT.709.
+	Bt709,
+	/// BT.2020 non-constant luminance.
+	Bt2020,
+}
+
+/// Numeric range of the Y'CbCr samples.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MoqVideoRange {
+	/// Studio swing, luma 16 to 235.
+	Limited,
+	/// Full swing, luma 0 to 255.
+	Full,
+}
+
+/// Chromaticities of the RGB primaries.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MoqVideoPrimaries {
+	/// SMPTE 170M (525-line BT.601).
+	Smpte170m,
+	/// BT.470 System B/G (625-line BT.601).
+	Bt470bg,
+	/// BT.709 and sRGB.
+	Bt709,
+	/// BT.2020.
+	Bt2020,
+}
+
+/// Transfer curve between linear light and RGB values.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MoqVideoTransfer {
+	/// SDR curve shared by BT.601, BT.709 and BT.2020.
+	Bt709,
+	/// SMPTE ST 2084 perceptual quantizer.
+	Pq,
+	/// ARIB STD-B67 hybrid log-gamma.
+	Hlg,
+}
+
+/// The color space to signal in the bitstream. I420 samples already use this
+/// space. RGBA uses its primaries and transfer and is converted with its matrix and range.
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct MoqVideoColor {
+	/// RGB to Y'CbCr matrix.
+	pub matrix: MoqVideoMatrix,
+	/// Y'CbCr sample range.
+	pub range: MoqVideoRange,
+	/// RGB primaries.
+	pub primaries: MoqVideoPrimaries,
+	/// RGB transfer curve.
+	pub transfer: MoqVideoTransfer,
+}
+
+impl From<MoqVideoColor> for moq_video::Color {
+	fn from(color: MoqVideoColor) -> Self {
+		use moq_video::color::{Matrix, Primaries, Range, Transfer};
+		Self {
+			matrix: match color.matrix {
+				MoqVideoMatrix::Bt601 => Matrix::Bt601,
+				MoqVideoMatrix::Bt709 => Matrix::Bt709,
+				MoqVideoMatrix::Bt2020 => Matrix::Bt2020,
+			},
+			range: match color.range {
+				MoqVideoRange::Limited => Range::Limited,
+				MoqVideoRange::Full => Range::Full,
+			},
+			primaries: match color.primaries {
+				MoqVideoPrimaries::Smpte170m => Primaries::Smpte170m,
+				MoqVideoPrimaries::Bt470bg => Primaries::Bt470bg,
+				MoqVideoPrimaries::Bt709 => Primaries::Bt709,
+				MoqVideoPrimaries::Bt2020 => Primaries::Bt2020,
+			},
+			transfer: match color.transfer {
+				MoqVideoTransfer::Bt709 => Transfer::Bt709,
+				MoqVideoTransfer::Pq => Transfer::Pq,
+				MoqVideoTransfer::Hlg => Transfer::Hlg,
+			},
+		}
+	}
+}
+
 /// Raw frame layout the caller will pass to [`MoqVideoProducer::write`], plus
 /// the resolution and rate the encoder is opened at. Every written frame must
 /// match `width` x `height`; scale before writing if your source moves.
@@ -201,6 +391,9 @@ pub struct MoqVideoEncoderInput {
 	/// Nominal frames per second, used for the codec time base, the default
 	/// bitrate, and rounding the join to whole frames. Must be non-zero.
 	pub framerate: MoqVideoFrameRate,
+	/// `None` infers limited-range BT.601 up to 576 lines and BT.709 above.
+	#[uniffi(default = None)]
+	pub color: Option<MoqVideoColor>,
 }
 
 /// Codec-side configuration.
@@ -222,6 +415,9 @@ pub struct MoqVideoEncoderOutput {
 	/// skipped.
 	#[uniffi(default = None)]
 	pub backend: Option<MoqVideoBackend>,
+	/// Requested compression policy. `None` uses the encoder default (low latency).
+	#[uniffi(default = None)]
+	pub preset: Option<MoqVideoPreset>,
 }
 
 /// Input, codec settings, and publication ownership for a video producer.
@@ -291,6 +487,10 @@ fn video_encoder_config(
 	let framerate = input.framerate.try_into()?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = output.codec.inner;
+	config.color = input.color.map(Into::into);
+	if let Some(preset) = output.preset {
+		config.preset = preset.try_into()?;
+	}
 	config.backend = output.backend.clone().map(Into::into).unwrap_or_default();
 	config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 	if let Some(join) = output.join {
@@ -313,8 +513,7 @@ pub struct MoqVideoEncoder {
 	/// Shared with the call holding the sink, which runs on the runtime and hands it back
 	/// however its caller left.
 	inner: Arc<std::sync::Mutex<SinkPhase>>,
-	format: PixelFormat,
-	size: moq_video::Size,
+	layout: Layout,
 }
 
 /// Where a [`MoqVideoEncoder`]'s sink stands.
@@ -392,13 +591,22 @@ impl MoqVideoEncoder {
 	#[uniffi::constructor]
 	pub async fn open(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
 		let config = video_encoder_config(&input, &output)?;
-		let size = config.size();
+		let layout = Layout::new(&input, &config);
 		let encoder = opening(async move { moq_video::encode::Sink::open(&config).await }).await?;
 		Ok(Arc::new(Self {
 			inner: Arc::new(std::sync::Mutex::new(SinkPhase::Idle(encoder))),
-			format: input.format.0,
-			size,
+			layout,
 		}))
+	}
+
+	/// The open encoder's backend name, such as `openh264`.
+	pub fn name(&self) -> Result<String, MoqError> {
+		Ok(self.lease()?.name().to_owned())
+	}
+
+	/// The controls the open encoder applied, which can differ from the request.
+	pub fn applied(&self) -> Result<MoqVideoApplied, MoqError> {
+		Ok(self.lease()?.applied().into())
 	}
 
 	/// Submit one raw picture, whose access units `receive` returns.
@@ -406,9 +614,9 @@ impl MoqVideoEncoder {
 		// Lease before converting, so a frame that arrives while busy is dropped unconverted.
 		let mut sink = self.lease()?;
 		let timestamp = frame.timestamp.try_into()?;
-		let (format, size) = (self.format, self.size);
+		let layout = self.layout;
 		codec(async move {
-			let surface = format.surface(size, frame.data).await?;
+			let surface = layout.surface(frame.data).await?;
 			let frame = moq_video::Frame::new(timestamp, surface);
 			Ok::<_, MoqError>(sink.encode(frame).await?)
 		})
@@ -558,10 +766,7 @@ pub struct MoqVideoProducer {
 	/// Shared with the call holding the producer, which runs on the runtime (see [`codec`]), and
 	/// registered with the broadcast, so its close reaches a call this handle no longer waits on.
 	phase: Arc<VideoState>,
-	format: PixelFormat,
-	/// The encoded resolution, from the publish config. Frames carry only pixels, so this is
-	/// what says how to read them.
-	size: moq_video::Size,
+	layout: Layout,
 	/// The allocator the producer reserves against, `None` when published without one. Held
 	/// so the reservation's registry outlives extra bandwidth handles.
 	bandwidth: Option<Arc<MoqAllocator>>,
@@ -777,6 +982,17 @@ impl Drop for MoqVideoProducer {
 
 #[uniffi::export]
 impl MoqVideoProducer {
+	/// The current encoder's backend name, or `None` while unwatched or disabled
+	/// writes have left the encoder closed. A write can reopen it.
+	pub fn name(&self) -> Result<Option<String>, MoqError> {
+		Ok(self.lease()?.producer().name().map(str::to_owned))
+	}
+
+	/// The current encoder's effective settings, or `None` while no encoder is open.
+	pub fn applied(&self) -> Result<Option<MoqVideoApplied>, MoqError> {
+		Ok(self.lease()?.producer().applied().map(Into::into))
+	}
+
 	/// A watch-only handle to whether this video track has subscribers.
 	/// Wait for demand before writing a finite clip, since unwatched writes are dropped.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
@@ -815,10 +1031,10 @@ impl MoqVideoProducer {
 		// Lease before converting, so a frame that arrives while busy is dropped unconverted.
 		let lease = self.lease()?;
 		let timestamp = frame.timestamp.try_into()?;
-		let (format, size) = (self.format, self.size);
+		let layout = self.layout;
 		lease
 			.call(|mut lease| async move {
-				let surface = format.surface(size, frame.data).await?;
+				let surface = layout.surface(frame.data).await?;
 				let frame = moq_video::Frame::new(timestamp, surface);
 				lease.producer().write(frame).await.map_err(MoqError::writing_video)
 			})
@@ -973,7 +1189,7 @@ impl MoqVideoProducer {
 			lower,
 		} = options;
 		let config = video_encoder_config(&input, &output)?;
-		let size = config.size();
+		let layout = Layout::new(&input, &config);
 		let mut options = moq_video::encode::Options::new(config);
 		options.track = track;
 		if let Some(bandwidth) = &bandwidth {
@@ -1008,8 +1224,7 @@ impl MoqVideoProducer {
 		let phase = owner.adopt(Arc::new(VideoState::new(producer, owner)))?;
 		Ok(Arc::new(MoqVideoProducer {
 			phase,
-			format: input.format.0,
-			size,
+			layout,
 			bandwidth,
 		}))
 	}
@@ -1576,6 +1791,7 @@ mod finish_tests {
 			bitrate: None,
 			join: None,
 			backend: Some(MoqVideoBackend::Software),
+			preset: None,
 		};
 		for (numerator, denominator) in [(30_000, 1001), (60_000, 2002), (24_000, 1001)] {
 			let config = video_encoder_config(
@@ -1584,6 +1800,7 @@ mod finish_tests {
 					width: 64,
 					height: 48,
 					framerate: MoqVideoFrameRate { numerator, denominator },
+					color: None,
 				},
 				&output,
 			)
@@ -1601,6 +1818,7 @@ mod finish_tests {
 					width: 64,
 					height: 48,
 					framerate: MoqVideoFrameRate { numerator, denominator },
+					color: None,
 				},
 				&output,
 			)
@@ -1624,12 +1842,14 @@ mod finish_tests {
 					numerator: 30_000,
 					denominator: 1001,
 				},
+				color: None,
 			},
 			MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(500_000),
 				join: None,
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 		)
 		.await
@@ -1683,6 +1903,7 @@ mod rung_tests {
 				numerator: 30,
 				denominator: 1,
 			},
+			color: None,
 		}
 	}
 
@@ -1692,6 +1913,7 @@ mod rung_tests {
 			bitrate: Some(bitrate),
 			join: None,
 			backend: Some(MoqVideoBackend::Software),
+			preset: None,
 		}
 	}
 
@@ -1826,6 +2048,8 @@ mod rung_tests {
 	async fn one_call_at_a_time() {
 		let ladder = ladder().await;
 		let held = ladder.low.lease().unwrap();
+		assert!(matches!(ladder.low.name(), Err(MoqError::Busy)));
+		assert!(matches!(ladder.low.applied(), Err(MoqError::Busy)));
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Busy)));
 		assert!(matches!(ladder.low.cut().await, Err(MoqError::Busy)));
 		assert!(ladder.low.demand().is_ok(), "demand reads through a call");
@@ -1907,6 +2131,8 @@ mod rung_tests {
 		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
 		encoder.close();
 		encoder.close();
+		assert!(matches!(encoder.name(), Err(MoqError::Closed)));
+		assert!(matches!(encoder.applied(), Err(MoqError::Closed)));
 		assert!(matches!(*encoder.inner.lock().unwrap(), SinkPhase::Closed));
 		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Closed)));
 	}
@@ -1961,6 +2187,8 @@ mod rung_tests {
 	async fn encoder_takes_one_call_at_a_time() {
 		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
 		let held = encoder.lease().unwrap();
+		assert!(matches!(encoder.name(), Err(MoqError::Busy)));
+		assert!(matches!(encoder.applied(), Err(MoqError::Busy)));
 		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Busy)));
 		assert!(matches!(encoder.receive(), Err(MoqError::Busy)));
 		drop(held);

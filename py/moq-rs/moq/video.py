@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from moq_ffi import MoqVideoApplied as Applied
 from moq_ffi import MoqVideoBackend as Backend
 from moq_ffi import MoqVideoCodec as Codec
+from moq_ffi import MoqVideoColor as Color
 from moq_ffi import (
     MoqVideoConsumer,
     MoqVideoDecodedFrame,
@@ -21,9 +23,15 @@ from moq_ffi import (
 )
 from moq_ffi import MoqVideoEncoderInput as EncoderInput
 from moq_ffi import MoqVideoEncoderOutput as EncoderOutput
+from moq_ffi import MoqVideoFrameDrops as FrameDrops
 from moq_ffi import MoqVideoFrameRate as FrameRate
+from moq_ffi import MoqVideoMatrix as Matrix
 from moq_ffi import MoqVideoPixelFormat as PixelFormat
+from moq_ffi import MoqVideoPreset as Preset
+from moq_ffi import MoqVideoPrimaries as Primaries
+from moq_ffi import MoqVideoRange as Range
 from moq_ffi import MoqVideoSurface as Surface
+from moq_ffi import MoqVideoTransfer as Transfer
 
 from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Delay, Timestamp
@@ -217,6 +225,14 @@ class Producer:
         )
         return cls(inner)
 
+    def name(self) -> str | None:
+        """Current encoder backend, or ``None`` while the encoder is idle or disabled."""
+        return self._inner.name()
+
+    def applied(self) -> Applied | None:
+        """Current encoder settings, or ``None`` until a write reopens the encoder."""
+        return self._inner.applied()
+
     def demand(self) -> TrackDemand:
         """A watch-only handle to whether this video track has subscribers."""
         return TrackDemand(self._inner.demand())
@@ -325,6 +341,14 @@ class Encoder:
         """Open an encoder for pictures in ``input``'s layout, encoded per ``output``."""
         return cls(await MoqVideoEncoder.open(input, output))
 
+    def name(self) -> str:
+        """The encoder backend in use, such as ``openh264``."""
+        return self._inner.name()
+
+    def applied(self) -> Applied:
+        """The settings the backend applied, which can differ from the requested preset."""
+        return self._inner.applied()
+
     async def encode(self, frame: Frame) -> None:
         """Submit one picture, whose access units ``receive`` returns."""
         await self._inner.encode(frame._ffi())
@@ -356,8 +380,10 @@ class Encoder:
 
 
 __all__ = [
+    "Applied",
     "Backend",
     "Codec",
+    "Color",
     "Consumer",
     "DecodedFrame",
     "DecoderOutput",
@@ -366,12 +392,18 @@ __all__ = [
     "EncoderOutput",
     "End",
     "Frame",
+    "FrameDrops",
+    "FrameRate",
     "Gap",
+    "Matrix",
     "Packet",
     "PixelFormat",
+    "Preset",
+    "Primaries",
     "Producer",
+    "Range",
     "Read",
-    "FrameRate",
     "Surface",
+    "Transfer",
     "Unknown",
 ]

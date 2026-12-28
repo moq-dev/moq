@@ -2,6 +2,18 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Video encoder settings
+
+Rebuild against matching headers and libraries. Start with
+`moq_video_encoder_input_default()` and `moq_video_encoder_output_default()`
+or zero-initialize both records. This leaves `input.color` null for automatic
+color selection and `output.preset.has_value` false for low latency.
+Free the results of the encoder and producer `_name` and `_applied` calls
+with `moq_string_free` and `moq_video_applied_free`, respectively. Both
+producer calls can succeed with a null result while no encoder is open.
+
 ## 0.22
 
 ### First release

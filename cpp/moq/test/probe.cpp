@@ -115,6 +115,29 @@ bool same_time(const moq::Timestamp &a, const moq::Timestamp &b)
 	return a.scale && b.scale && a.value * *b.scale == b.value * *a.scale;
 }
 
+// A producer reports its current encoder, then no encoder after an unwatched write.
+void video_settings()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "video broadcast");
+	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "video catalog");
+	moq::VideoEncoderInput input{moq::VideoPixelFormat::rgba(), 64, 48, {30, 1}};
+	input.color = moq::VideoColor{moq::VideoMatrix::kBt709, moq::VideoRange::kFull, moq::VideoPrimaries::kBt709,
+				      moq::VideoTransfer::kBt709};
+	moq::VideoEncoderOutput output{moq::VideoCodec::h264()};
+	output.backend = moq::VideoBackend::kSoftware{};
+	output.preset = moq::VideoPreset::kQuality;
+	auto producer = ok(moq::VideoProducer::open(catalog, {input, output}).get(), "open video producer");
+	CHECK(ok(producer->name(), "video backend") == "openh264");
+	auto applied = ok(producer->applied(), "applied video settings");
+	CHECK(applied && applied->preset == moq::VideoPreset::kBalanced);
+	CHECK(!applied->controls.empty() && applied->cut && applied->frame_drops == moq::VideoFrameDrops::kAllowed);
+	ok(producer->write({{0, 30}, std::vector<uint8_t>(64 * 48 * 4)}).get(), "unwatched write");
+	CHECK(!ok(producer->name(), "idle backend"));
+	CHECK(!ok(producer->applied(), "idle settings"));
+	ok(producer->finish().get(), "finish video");
+	ok(broadcast->close(), "close video broadcast");
+}
+
 // A datagram-only request reaches its own handler and demand.
 void datagram_tracks()
 {
@@ -474,6 +497,7 @@ int main(int argc, char **argv)
 	datagram_tracks();
 	subscription_defaults();
 	audio_roundtrip();
+	video_settings();
 	minted_identity();
 	auto timebase_owner = ok(moq::BroadcastProducer::init(), "timebase owner");
 	auto timebase_other = ok(moq::BroadcastProducer::init(), "timebase other");

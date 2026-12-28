@@ -1,5 +1,16 @@
 # Migrating the C++ MoQ package
 
+## 0.22 -> 0.23
+
+### Video encoder settings
+
+Rebuild the package and its consumers together. The new trailing fields
+`VideoEncoderInput::color` and `VideoEncoderOutput::preset` default to
+`std::nullopt`, preserving inferred color and low latency. Call `name()` and
+`applied()` on the encoder or producer to see which backend and controls
+took effect. On a producer, check the optional inside each successful result
+because an idle or disabled rendition can release its encoder.
+
 ## 0.22
 
 ### First release

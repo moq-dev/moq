@@ -25,12 +25,14 @@ async fn video_encoder_follows_a_shrinking_grant() {
 					numerator: 30,
 					denominator: 1,
 				},
+				color: None,
 			},
 			output: MoqVideoEncoderOutput {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
 				backend: Some(MoqVideoBackend::Software),
+				preset: None,
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -86,12 +88,14 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 				numerator: 30,
 				denominator: 1,
 			},
+			color: None,
 		},
 		MoqVideoEncoderOutput {
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
 			backend: Some(MoqVideoBackend::Software),
+			preset: None,
 		},
 	)
 }

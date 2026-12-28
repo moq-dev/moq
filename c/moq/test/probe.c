@@ -215,6 +215,11 @@ static void on_audio(void *user_data, moq_error *error, moq_audio_consumer *valu
 	on_value(user_data, error, value);
 }
 
+static void on_encoder(void *user_data, moq_error *error, moq_video_encoder *value)
+{
+	on_value(user_data, error, value);
+}
+
 static void on_catalog_consumer(void *user_data, moq_error *error, moq_media_catalog_consumer *value)
 {
 	on_value(user_data, error, value);
@@ -263,6 +268,43 @@ static void on_announce(void *user_data, moq_error *error, moq_announce_event *v
 static void on_token_status(void *user_data, moq_error *error, moq_token_status *value)
 {
 	on_value(user_data, error, value);
+}
+
+/* Pass a borrowed color and an optional preset, then free both owned reports. */
+static void video_settings(void)
+{
+	moq_video_color color = {MOQ_VIDEO_MATRIX_BT709, MOQ_VIDEO_RANGE_FULL, MOQ_VIDEO_PRIMARIES_BT709,
+				 MOQ_VIDEO_TRANSFER_BT709};
+	moq_video_encoder_input input = moq_video_encoder_input_default();
+	CHECK(!input.color);
+	input.format = moq_video_pixel_format_i420();
+	input.width = 64;
+	input.height = 48;
+	input.framerate = (moq_video_frame_rate){30, 1};
+	input.color = &color;
+	moq_video_backend backend = {.tag = MOQ_VIDEO_BACKEND_SOFTWARE};
+	moq_video_encoder_output output = moq_video_encoder_output_default();
+	CHECK(!output.preset.has_value);
+	output.codec = moq_video_codec_h264();
+	output.backend = &backend;
+	output.preset = (moq_optional_video_preset){true, MOQ_VIDEO_PRESET_QUALITY};
+	result opened = {0};
+	moq_task *task = moq_video_encoder_open(&input, &output, on_encoder, &opened);
+	moq_video_encoder *encoder = await(&opened, "open video encoder");
+	moq_task_free(task);
+	moq_video_pixel_format_free(input.format);
+	moq_video_codec_free(output.codec);
+
+	char *name = NULL;
+	ok(moq_video_encoder_name(encoder, &name), "encoder backend");
+	CHECK(strcmp(name, "openh264") == 0);
+	moq_string_free(name);
+	moq_video_applied *applied = NULL;
+	ok(moq_video_encoder_applied(encoder, &applied), "applied video settings");
+	moq_video_encoder_free(encoder);
+	CHECK(applied->preset.has_value && applied->preset.value == MOQ_VIDEO_PRESET_BALANCED);
+	CHECK(applied->controls[0] && applied->cut && applied->frame_drops == MOQ_VIDEO_FRAME_DROPS_ALLOWED);
+	moq_video_applied_free(applied);
 }
 
 /* The default acceptor grants SETUP but refuses extra credentials. */
@@ -541,6 +583,7 @@ int main(int argc, char **argv)
 	moq_subscription bare = moq_subscription_default();
 	CHECK(!bare.delay.max.has_value);
 
+	video_settings();
 	minted_identity();
 
 	/* A synchronous error is a returned value with Rust's Display message. */

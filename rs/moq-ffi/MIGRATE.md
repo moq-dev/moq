@@ -5,6 +5,21 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+### Video encoder input and output records ([#14813](https://github.com/moq-dev/moq/pull/14813))
+
+Regenerate the bindings and rebuild them with the matching native library. Both
+UniFFI record layouts changed. In record literals add `color: None` to
+`MoqVideoEncoderInput` and `preset: None` to `MoqVideoEncoderOutput` to keep
+limited-range BT.601 through 576 lines, BT.709 above, and low-latency encoding.
+Callers with default arguments can omit both fields.
+
+Set `MoqVideoColor` to describe I420 samples or choose the matrix and range
+for RGBA conversion. Use `name()` and `applied()` on `MoqVideoEncoder` or
+`MoqVideoProducer` to inspect the backend and its effective settings.
+For example, OpenH264 applies `Balanced` when asked for `Quality`. An absent
+report means the producer has no encoder open. An absent preset in a report
+means the backend could not confirm a preset.
+
 ### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
 
 `MoqError` gains three cases, so add them to an exhaustive match. `MoqError::retry` answers `Never` for each.

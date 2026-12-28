@@ -776,7 +776,8 @@ impl Surface {
 		match self {
 			Surface::PixelBuffer(pixels) => Ok(pixels),
 			Surface::I420(i420) => {
-				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420)?, i420.width, i420.height);
+				let range = i420.color.map_or(crate::color::Range::Limited, |color| color.range);
+				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420, range)?, i420.width, i420.height);
 				pixels.color = i420.color;
 				Ok(pixels)
 			}
@@ -1776,6 +1777,7 @@ pub mod apple {
 		kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
 		kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 		kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8Planar,
+		kCVPixelFormatType_420YpCbCr8PlanarFullRange,
 	};
 	use objc2_video_toolbox::VTPixelTransferSession;
 
@@ -1902,9 +1904,13 @@ pub mod apple {
 		/// `None` for a format that names no range.
 		pub(crate) fn color(&self) -> Option<Color> {
 			let format = CVPixelBufferGetPixelFormatType(&self.buffer);
-			let range = if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+			let range = if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+				|| format == kCVPixelFormatType_420YpCbCr8Planar
+			{
 				crate::color::Range::Limited
-			} else if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+			} else if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+				|| format == kCVPixelFormatType_420YpCbCr8PlanarFullRange
+			{
 				crate::color::Range::Full
 			} else {
 				return None;
@@ -2209,21 +2215,17 @@ pub mod apple {
 	/// CPU but a CoreVideo consumer (the VideoToolbox encoder, a renderer) needs a
 	/// buffer. Note the format is planar I420, not the NV12 a hardware decode
 	/// hands back, so callers query `CVPixelBufferGetPixelFormatType`.
-	pub(crate) fn upload_i420(frame: &I420) -> Result<CFRetained<CVPixelBuffer>, Error> {
+	pub(crate) fn upload_i420(frame: &I420, range: crate::color::Range) -> Result<CFRetained<CVPixelBuffer>, Error> {
 		let (w, h) = (frame.width as usize, frame.height as usize);
 		let (cw, ch) = (w / 2, h / 2);
 
-		let mut ptr: *mut CVPixelBuffer = std::ptr::null_mut();
-		let status = unsafe {
-			CVPixelBufferCreate(
-				None,
-				w,
-				h,
-				kCVPixelFormatType_420YpCbCr8Planar,
-				None,
-				NonNull::new(&mut ptr).unwrap(),
-			)
+		// VideoToolbox takes the VUI range from the input pixel format.
+		let format = match range {
+			crate::color::Range::Limited => kCVPixelFormatType_420YpCbCr8Planar,
+			crate::color::Range::Full => kCVPixelFormatType_420YpCbCr8PlanarFullRange,
 		};
+		let mut ptr: *mut CVPixelBuffer = std::ptr::null_mut();
+		let status = unsafe { CVPixelBufferCreate(None, w, h, format, None, NonNull::new(&mut ptr).unwrap()) };
 		let buffer = NonNull::new(ptr)
 			.filter(|_| status == 0)
 			.map(|p| unsafe { CFRetained::from_raw(p) })

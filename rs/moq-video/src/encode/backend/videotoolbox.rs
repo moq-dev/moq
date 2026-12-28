@@ -361,7 +361,7 @@ impl VideoToolbox {
 		// Zero-copy when the capture handed us a surface; otherwise upload I420.
 		let pixel_buffer = match &frame.surface {
 			Surface::PixelBuffer(surface) => surface.buffer.clone(),
-			Surface::I420(i420) => crate::frame::apple::upload_i420(i420)?,
+			Surface::I420(i420) => crate::frame::apple::upload_i420(i420, self.config.resolved_color().range)?,
 		};
 		let image: &CVImageBuffer = &pixel_buffer;
 

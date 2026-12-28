@@ -1874,12 +1874,25 @@ async def test_video_encoder_submits_and_receives():
             width=64,
             height=48,
             framerate=moq.video.FrameRate(numerator=30, denominator=1),
+            color=moq.video.Color(
+                matrix=moq.video.Matrix.BT709,
+                range=moq.video.Range.FULL,
+                primaries=moq.video.Primaries.BT709,
+                transfer=moq.video.Transfer.BT709,
+            ),
         ),
         moq.video.EncoderOutput(
             codec=moq.video.Codec.h264(),
             backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE()),
+            preset=moq.video.Preset.QUALITY,
         ),
     )
+    assert encoder.name() == "openh264"
+    applied = encoder.applied()
+    assert isinstance(applied, moq.video.Applied)
+    assert applied.preset == moq.video.Preset.BALANCED
+    assert applied.controls and applied.cut
+    assert applied.frame_drops == moq.video.FrameDrops.ALLOWED
     packets: list[moq.video.Packet] = []
     picture = bytes([0x80]) * (64 * 48 * 3 // 2)
     for i in range(3):
@@ -1920,6 +1933,7 @@ def test_video_namespace_names_its_configuration_types():
     output = moq.video.EncoderOutput(codec=codec)
     assert output.codec is codec
     assert output.backend is None
+    assert output.preset is None
     assert isinstance(codec, moq.video.Codec)
     assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
     assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")
@@ -2025,10 +2039,15 @@ async def test_decode_video_frame():
     )
 
     # Exercise an encoder that rested before the decoder subscribed.
+    assert video.name() == "openh264"
+    applied = video.applied()
+    assert applied is not None and applied.preset == moq.video.Preset.LOW_LATENCY
     rgba = bytes([0x80]) * (320 * 240 * 4)
     await video.cut()
     for i in range(10):
         await video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
+    assert video.name() is None
+    assert video.applied() is None
 
     consumer = origin.consume()
     broadcast_consumer = await asyncio.wait_for(consumer.request("video-decode-frame"), timeout=5.0)

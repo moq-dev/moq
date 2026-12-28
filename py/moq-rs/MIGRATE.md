@@ -4,6 +4,15 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Video encoder settings
+
+Upgrade `moq-rs` with its matching `moq-ffi` package. Omit the new
+`video.EncoderInput(color=...)` and `video.EncoderOutput(preset=...)` arguments
+to keep inferred color and low latency. Use `video.Color` and `video.Preset`
+to override them. Both `video.Encoder` and `video.Producer` now report the
+backend and effective settings via `name()` and `applied()`. Both methods
+return `None` on a producer while no encoder is open.
+
 ### Local mistakes and refused dials have their own errors ([#14799](https://github.com/moq-dev/moq/pull/14799))
 
 - `Error.Invalid` replaces `Error.Protocol` (kind `TIMESTAMP_MISMATCH`) for a timestamp you wrote that does not fit its track, and for a scaled `Range` time. It also replaces `Error.Codec` (encoded) and `Error.Mux` (raw) when a media write goes back before the previous group, and `Error.Codec` for an unscaled encoded frame. Its message names the fix. `Error.Protocol` still reports a peer's mismatch.
