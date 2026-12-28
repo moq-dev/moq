@@ -109,6 +109,7 @@ tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "local-time"] }
 tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
@@ -201,6 +202,7 @@ tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "local-time"] }
 tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }

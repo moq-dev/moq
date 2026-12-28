@@ -12,11 +12,11 @@ fn session_failure_finality() {
 }
 
 #[test]
-fn redaction_drops_queries_and_keeps_the_rest() {
+fn redaction_keeps_only_camera_endpoints_and_error_context() {
 	for (text, redacted) in [
 		(
 			"DESCRIBE response at rtsp://cam/live?token=s3cret has unexpected content type text/html",
-			"DESCRIBE response at rtsp://cam/live has unexpected content type text/html",
+			"DESCRIBE response at rtsp://cam has unexpected content type text/html",
 		),
 		// The camera's own spelling, quoted and without a scheme.
 		(
@@ -25,9 +25,9 @@ fn redaction_drops_queries_and_keeps_the_rest() {
 		),
 		(
 			"unable to join base url rtsp://cam/?token=s3cret with control url \"t?token=s3cret?x\": bad\n\nconn: a",
-			"unable to join base url rtsp://cam/ with control url \"t\": bad\n\nconn: a",
+			"unable to join base url rtsp://cam with control url \"t\": bad\n\nconn: a",
 		),
-		("ends in rtsp://cam/?s3cret", "ends in rtsp://cam/"),
+		("ends in rtsp://cam/?s3cret", "ends in rtsp://cam"),
 		(
 			"buffered:\nLength: 20 (0x14) bytes\n0000:   3f 73 33 63   ?s3c\n0010:   72 65 74 0a   ret.\n\nconn: a",
 			"buffered:\nLength: 20 (0x14) bytes\n\nconn: a",
@@ -37,20 +37,23 @@ fn redaction_drops_queries_and_keeps_the_rest() {
 			"Unable to parse SDP: Invalid version at line 1\n\nconn: a\nmsg: b",
 		),
 		("Timeout", "Timeout"),
-		("url=rtsp://u:pw@[::1]:8554/live#private", "url=rtsp://[::1]:8554/live"),
+		("url=rtsp://u:pw@[::1]:8554/live#private", "url=rtsp://[::1]:8554"),
 		("invalid rtsp://u:pw@host:bad/live?x", "invalid [invalid URL]"),
 		(
 			"α　rtsp://u:pw@cam/live rtsp://cam/b?secret",
-			"α　rtsp://cam/live rtsp://cam/b",
+			"α　rtsp://cam rtsp://cam",
 		),
-		("rtsp://cam/a,rtsp://u:pw@cam/b", "rtsp://cam/a,rtsp://cam/b"),
-		("rtsp://cam/live?token=abc,s3cret", "rtsp://cam/live"),
-		("rtsp://u:pw@cam/live", "rtsp://cam/live"),
-		("rtsp://cam/live?token=a,https://secret.example/k", "rtsp://cam/live"),
-		("rtsp://cam/live#a;rtsp://secret.example/k", "rtsp://cam/live"),
-		("rtsp://cam/a,foo,rtsp://u:pw@cam/b", "rtsp://cam/a,foo,rtsp://cam/b"),
-		("rtsp://cam/a;rtsp://u:pw@cam/b", "rtsp://cam/a;rtsp://cam/b"),
-		("rtsp://cam/proxy/rtsp://u:pw@cam/b", "rtsp://cam/proxy/rtsp://cam/b"),
+		("rtsp://cam/a,rtsp://u:pw@cam/b", "rtsp://cam"),
+		("rtsp://cam/live?token=abc,s3cret", "rtsp://cam"),
+		("rtsp://u:pw@cam/live", "rtsp://cam"),
+		("rtsp://cam/live?token=a,https://secret.example/k", "rtsp://cam"),
+		("rtsp://cam/live#a;rtsp://secret.example/k", "rtsp://cam"),
+		("rtsp://cam/a,foo,rtsp://u:pw@cam/b", "rtsp://cam"),
+		("rtsp://cam/a;rtsp://u:pw@cam/b", "rtsp://cam"),
+		("rtsp://cam/proxy/rtsp://u:pw@cam/b", "rtsp://cam"),
+		("rtsp://proxy/user:pass@cam/stream", "rtsp://proxy"),
+		("rtsp://cam/user=admin&password=secret&channel=1", "rtsp://cam"),
+		("rtsp://cam/proxy/rtsp%3A%2F%2Fuser%3Apass%40cam%2Fb", "rtsp://cam"),
 		(
 			"(rtsp://u:pw@cam:554,'rtsp://u:pw@cam:554': bad)",
 			"(rtsp://cam:554,'rtsp://cam:554': bad)",

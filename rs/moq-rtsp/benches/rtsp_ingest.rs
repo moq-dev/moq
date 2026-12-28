@@ -276,7 +276,8 @@ fn rtsp_ingest(fixture: &Fixture) {
 					read::<()>(origin.consume(), path),
 				)
 				.await;
-				assert_eq!(pulled.expect("pull"), End::Closed);
+				let (end, _) = pulled.expect("pull");
+				assert_eq!(end, End::Closed);
 				(camera.expected(&received), received)
 			}
 		});

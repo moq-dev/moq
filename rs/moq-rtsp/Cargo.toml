@@ -28,8 +28,6 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-# Only for `RedactedUrl`, so the session URL logs without its query.
-moq-tokio = { workspace = true }
 percent-encoding = { workspace = true }
 # Pure-Rust RTSP client and RTP depacketizer (H.264, H.265, AAC).
 retina = "0.4.21"

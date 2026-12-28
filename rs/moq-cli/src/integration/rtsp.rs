@@ -160,7 +160,10 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 
 	let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
 	let log = Log(tempfile::NamedTempFile::new().expect("create the importer's stderr"));
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, server.url().as_str(), &log);
+	let mut url = server.url();
+	url.set_path("/live,foo,rtsp://user:camera-password@cam/b");
+	url.set_query(Some("token=camera-token,https://secret.example/k"));
+	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, url.as_str(), &log);
 
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
@@ -202,6 +205,9 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 
 	child.kill().await.expect("kill moq");
 	let log = log.read();
+	for secret in ["camera-password", "camera-token", "secret.example"] {
+		assert!(!log.contains(secret), "RTSP credentials leaked into the importer log");
+	}
 	let mut identities: Vec<&str> = log
 		.lines()
 		.filter(|line| line.contains("publishing RTSP broadcast"))

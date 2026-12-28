@@ -6,7 +6,6 @@ use std::task::Poll;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use moq_mux::codec::{aac, h264, h265};
-use moq_tokio::RedactedUrl;
 use retina::client::{
 	Credentials, Demuxed, Described, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions, TeardownPolicy,
 	Transport,
@@ -202,6 +201,11 @@ impl Client {
 		})
 	}
 
+	/// `new` removed userinfo. Even the path may hold credentials or an encoded camera URL.
+	fn log_url(&self) -> &str {
+		&self.url[..url::Position::AfterPort]
+	}
+
 	/// Ingest the camera into `broadcast`, publishing its renditions on `catalog`.
 	///
 	/// Publishes the session's H.264 and H.265 video and AAC audio, starting on a keyframe.
@@ -227,21 +231,11 @@ impl Client {
 	///
 	/// Never retries a failure or server close. The caller owns the broadcast and decides
 	/// whether to retry, using a fresh broadcast and catalog after [`End::Jumped`].
-	/// Dropping the future stops the session and finishes its tracks; a failure aborts them.
-	pub async fn pull(
-		&self,
-		broadcast: &moq_net::broadcast::Producer,
-		catalog: &moq_mux::catalog::Producer,
-	) -> Result<End> {
-		self.pull_finished(broadcast, catalog).await.map(|(end, _)| end)
-	}
-
-	/// Pull from `url`, returning finished rendition handles with the session end.
+	/// Dropping the future stops the session and finishes its tracks. A failure aborts them.
 	///
-	/// Keep the returned [`Finished`] alive until after `catalog.finish()` so the finished
-	/// renditions remain listed for late subscribers. Dropping this future still finishes its
-	/// tracks when the stop is clean, and aborts them on a failure.
-	pub async fn pull_finished(
+	/// Returns the reason the pull ended and a [`Finished`] handle. Keep the handle alive
+	/// through `catalog.finish()` so the renditions remain listed for late subscribers.
+	pub async fn pull(
 		&self,
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
@@ -296,7 +290,7 @@ impl Client {
 				ingest.timing = Timing::waiting(catalog, self.report_wait);
 			};
 			if end == End::Jumped {
-				tracing::warn!(url = %RedactedUrl::new(&self.url), "RTSP timeline or stream configuration changed");
+				tracing::warn!(url = self.log_url(), "RTSP timeline or stream configuration changed");
 			}
 			Ok(end)
 		};
@@ -352,7 +346,7 @@ impl Client {
 			return Err(Error::NoSupportedStream(skipped.join(", ")));
 		}
 		if !skipped.is_empty() {
-			tracing::warn!(url = %RedactedUrl::new(&self.url), skipped = %skipped.join(", "), "skipping unsupported RTSP streams");
+			tracing::warn!(url = self.log_url(), skipped = %skipped.join(", "), "skipping unsupported RTSP streams");
 		}
 		Ok((session, tracks))
 	}
@@ -368,7 +362,7 @@ impl Client {
 		// the frames a server replays from before PLAY.
 		let play = PlayOptions::default().initial_timestamp(retina::client::InitialTimestampPolicy::Ignore);
 		let session = self.within(session.play(play)).await??.demuxed()?;
-		tracing::info!(url = %RedactedUrl::new(&self.url), streams = tracks.len(), "RTSP session playing");
+		tracing::info!(url = self.log_url(), streams = tracks.len(), "RTSP session playing");
 		Ok(session)
 	}
 
@@ -449,7 +443,7 @@ impl std::fmt::Debug for Client {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		// Never the credentials.
 		f.debug_struct("Client")
-			.field("url", &RedactedUrl::new(&self.url))
+			.field("url", &self.log_url())
 			.finish_non_exhaustive()
 	}
 }

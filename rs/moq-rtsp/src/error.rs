@@ -1,6 +1,7 @@
 //! Errors for the RTSP ingest.
 
 use std::borrow::Cow;
+use url::Position;
 
 /// Errors produced while pulling an RTSP session into a broadcast.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -56,9 +57,8 @@ impl From<retina::Error> for Error {
 	}
 }
 
-/// Drop what may hold a camera's credentials from retina's error text: every URL's userinfo, query,
-/// and fragment, whether of the URL dialed or of one the camera sent back, and the dumps of raw
-/// messages, hex or SDP.
+/// Keep only the scheme, host and port of absolute URLs in retina's errors.
+/// Also drop queries and fragments on relative targets, and dumps of raw messages, hex or SDP.
 fn redact(text: &str) -> String {
 	let text = &drop_sdp(text);
 	let mut redacted = String::with_capacity(text.len());
@@ -89,11 +89,14 @@ fn redact_word(word: &str, redacted: &mut String) {
 		// Punctuation around the URL would otherwise read as part of its port.
 		let url = piece.trim_end_matches([',', ';', ':', ')', '\'']);
 		match url::Url::parse(url) {
-			Ok(mut url) => {
-				// Fails only for a URL that cannot carry userinfo at all.
-				let _ = url.set_username("");
-				let _ = url.set_password(None);
-				redacted.push_str(url.as_str());
+			Ok(url) => {
+				redacted.push_str(&url[..Position::BeforeUsername]);
+				redacted.push_str(&url[Position::BeforeHost..Position::AfterPort]);
+				// The rest of a path may itself be a credential-bearing URL, even across
+				// punctuation that looks like a separator between URLs.
+				if !url.path().is_empty() {
+					break;
+				}
 			}
 			Err(_) => redacted.push_str("[invalid URL]"),
 		}

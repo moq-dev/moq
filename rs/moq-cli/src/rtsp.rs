@@ -4,7 +4,6 @@ use moq_mux::catalog::Stream as _;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_tokio::RedactedUrl;
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -28,9 +27,8 @@ pub struct ImportArgs {
 /// Each run is its own broadcast under a fresh identity, with a fresh catalog starting on a
 /// keyframe: a new session's RTP time restarts, so it never splices onto the old one.
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
-	let client = moq_rtsp::Client::new(url.clone(), Default::default())?;
-	let url = RedactedUrl::new(&url);
-	tracing::info!(%url, name = %target.name, "RTSP client pulling");
+	let client = moq_rtsp::Client::new(url, Default::default())?;
+	tracing::info!(?client, name = %target.name, "RTSP client pulling");
 	notify_ready();
 
 	let mut backoff = BACKOFF_INITIAL;
@@ -45,9 +43,9 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 		match result {
 			// A restarted timeline: restart the broadcast at once.
 			Ok(moq_rtsp::End::Jumped) if published => continue,
-			Ok(moq_rtsp::End::Jumped) => tracing::warn!(%url, "RTSP timeline jumped before publishing"),
-			Ok(_) => tracing::info!(%url, "RTSP session ended"),
-			Err(Failure::Session(err)) if !err.is_final() => tracing::warn!(%url, "RTSP session failed: {err}"),
+			Ok(moq_rtsp::End::Jumped) => tracing::warn!(?client, "RTSP timeline jumped before publishing"),
+			Ok(_) => tracing::info!(?client, "RTSP session ended"),
+			Err(Failure::Session(err)) if !err.is_final() => tracing::warn!(?client, "RTSP session failed: {err}"),
 			Err(Failure::Session(err)) => return Err(err.into()),
 			Err(Failure::Local(err)) => return Err(err),
 		}
@@ -56,7 +54,7 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 		if target.ingest.stop.is_stopped() {
 			return Ok(());
 		}
-		tracing::info!(%url, ?backoff, "RTSP reconnecting");
+		tracing::info!(?client, ?backoff, "RTSP reconnecting");
 		if crate::moq::until_stopped(&target.ingest.stop, kio::clock::sleep(backoff))
 			.await
 			.is_none()
@@ -121,7 +119,7 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	// still pinned. Dropping that pull then finishes its tracks against the finished catalog.
 	let pull_catalog = catalog.clone();
 	let selected = {
-		let mut pull = std::pin::pin!(client.pull_finished(route.broadcast(), &pull_catalog));
+		let mut pull = std::pin::pin!(client.pull(route.broadcast(), &pull_catalog));
 		tokio::select! {
 			end = &mut pull => Selected::Pull(end.map_err(Failure::Session)),
 			err = announce => Selected::Announce(err.map_err(Failure::Local)),
