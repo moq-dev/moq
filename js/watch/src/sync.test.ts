@@ -11,7 +11,7 @@ const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 import { Signal } from "@moq/signals";
 import { playoutDelay, target } from "./audio/latency.ts";
 import { CAP } from "./audio/stretch.ts";
-import { type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
+import { DELAY_MAX, type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 describe("delay and lookahead", () => {
@@ -166,6 +166,60 @@ describe("auto delay", () => {
 		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
 		sync.close();
+	});
+
+	it("holds a bounded automatic delay at its minimum and still rises with jitter", async () => {
+		onTestFinished(new Manual().install().close);
+		const target = new Signal<Duration | undefined>(Duration.millis(20));
+		const sync = new Sync({ delay: { min: Duration.millis(100) } });
+		const track = sync.track({ target });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
+		target.set(Duration.millis(250));
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(250)));
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(250));
+		track.close();
+		sync.close();
+	});
+
+	for (const lookahead of [Duration.ZERO, Duration.millis(500)]) {
+		it(`caps the shared target below measured and advertised jitter with ${lookahead.asMillis()}ms lookahead`, async () => {
+			onTestFinished(new Manual().install().close);
+			const sync = new Sync({ delay: { max: Duration.millis(250) }, lookahead });
+			const track = sync.track({
+				target: new Signal<TrackDelay | undefined>({
+					network: Duration.millis(600),
+					extra: Duration.millis(300),
+				}),
+			});
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(250)));
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(250));
+			expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(250).add(lookahead));
+			track.close();
+			sync.close();
+		});
+	}
+
+	it("clamps both sides of a bounded automatic delay", async () => {
+		onTestFinished(new Manual().install().close);
+		const target = new Signal<Duration | undefined>(Duration.millis(50));
+		const sync = new Sync({ delay: { min: Duration.millis(100), max: Duration.millis(200) } });
+		const track = sync.track({ target });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		target.set(Duration.millis(400));
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(200)));
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(200));
+		track.close();
+		sync.close();
+	});
+
+	it("rejects invalid automatic delay bounds", () => {
+		onTestFinished(new Manual().install().close);
+		expect(() => new Sync({ delay: { min: Duration.millis(501), max: Duration.millis(500) } })).toThrow(
+			"minimum must not exceed maximum",
+		);
+		expect(() => new Sync({ delay: { min: DELAY_MAX.add(Duration.millis(1)) } })).toThrow("at most");
+		expect(() => new Sync({ delay: { max: DELAY_MAX.add(Duration.millis(1)) } })).toThrow("at most");
 	});
 });
 

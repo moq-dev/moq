@@ -16,7 +16,7 @@ import { type Broadcast, type BroadcastReader, CATALOG_FORMATS, type CatalogForm
 import { formatDuration, parseDuration } from "./duration.ts";
 import { checkName, Echo } from "./echo.ts";
 import { Player } from "./player.ts";
-import { type Delay, type Mode, STRETCH, type Sync } from "./sync.ts";
+import { type Delay, isAutoDelay, type Mode, STRETCH, type Sync, validateDelay } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import type * as Video from "./video/index.ts";
 
@@ -69,6 +69,8 @@ const OBSERVED = [
 	"audio-priority",
 	"follow",
 	"delay",
+	"delay-min",
+	"delay-max",
 	"lookahead",
 	"stretch",
 	"catalog-format",
@@ -114,6 +116,13 @@ function parseDelay(value: string | null): Delay {
 	const parsed = parseDuration(trimmed);
 	if (parsed !== undefined) return parsed;
 	throw invalidAttribute("delay", value, '"auto", "instant", or a duration like "300ms"');
+}
+
+function parseDelayBound(name: "delay-min" | "delay-max", value: string | null): Duration | undefined {
+	if (value === null) return undefined;
+	const parsed = parseDuration(value);
+	if (parsed !== undefined) return parsed;
+	throw invalidAttribute(name, value, 'a duration like "300ms"');
 }
 
 // Parse the `lookahead` attribute: a duration, or zero when absent.
@@ -404,7 +413,16 @@ export default class MoqWatch extends HTMLElement {
 		this.#mirror("catalog-format", this.#catalogFormat, (value) => value);
 		this.#mirror("captions", this.controls.text.target, (value) => value);
 		this.#mirror("echo", this.#echo, (value) => value);
-		this.#mirror("delay", this.controls.delay, (value) => (Duration.is(value) ? formatDuration(value) : value));
+		this.#mirror("delay", this.controls.delay, (value) => {
+			if (Duration.is(value)) return formatDuration(value);
+			return isAutoDelay(value) ? "auto" : value;
+		});
+		this.#mirror("delay-min", this.controls.delay, (value) =>
+			isAutoDelay(value) && value !== "auto" && value.min !== undefined ? formatDuration(value.min) : undefined,
+		);
+		this.#mirror("delay-max", this.controls.delay, (value) =>
+			isAutoDelay(value) && value !== "auto" && value.max !== undefined ? formatDuration(value.max) : undefined,
+		);
 		this.#mirror("lookahead", this.controls.lookahead, (value) => formatDuration(value));
 		this.#mirror("stretch", this.controls.stretch, (value) => formatDuration(value));
 	}
@@ -505,7 +523,10 @@ export default class MoqWatch extends HTMLElement {
 		// queued callbacks (such as other attributes during upgrade), so this compares values rather
 		// than skipping every callback while a reflection runs.
 		const current = this.#mirrors.get(name);
-		if (current && (current() ?? null) === newValue) {
+		const delayAttribute = name === "delay" || name === "delay-min" || name === "delay-max";
+		const delayInvalid =
+			delayAttribute && ["delay", "delay-min", "delay-max"].some((name) => this.#invalid.peek().has(name));
+		if (current && (current() ?? null) === newValue && !delayInvalid) {
 			this.#accept(name);
 			return;
 		}
@@ -523,7 +544,7 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
 			else if (name === "mode") this.mode = parseMode(newValue);
 			else if (name === "archive") this.archive = newValue || undefined;
-			else if (name === "delay") this.delay = parseDelay(newValue);
+			else if (name === "delay" || name === "delay-min" || name === "delay-max") this.#setDelayAttributes(name);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
 			else if (name === "catalog-format") this.catalogFormat = parseCatalogFormat(newValue);
@@ -742,18 +763,81 @@ export default class MoqWatch extends HTMLElement {
 	/**
 	 * How far playback trails the live edge. See {@link Delay}.
 	 *
-	 * `"auto"` (the default) sizes the jitter buffer from how late frames arrive. `"instant"` drops the
-	 * clock instead: video paints the moment it decodes and audio is disabled.
+	 * `"auto"` (the default) sizes the jitter buffer from how late frames arrive. An object with
+	 * optional `min` and `max` bounds keeps that automatic delay within those bounds. `"instant"` drops
+	 * the clock instead: video paints the moment it decodes and audio is disabled. The object form is
+	 * reflected as `delay="auto"` with optional `delay-min` and `delay-max` attributes.
 	 */
 	get delay(): Delay {
 		return this.controls.delay.peek();
 	}
 
 	set delay(value: Delay) {
-		if (!Duration.is(value) && value !== "auto" && value !== "instant")
-			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
+		try {
+			validateDelay(value);
+			// Plain automatic mode keeps any bounds already assigned through the object form or attributes.
+			if (value === "auto") {
+				const min = parseDelayBound("delay-min", this.getAttribute("delay-min"));
+				const max = parseDelayBound("delay-max", this.getAttribute("delay-max"));
+				if (min !== undefined || max !== undefined) {
+					value = { ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
+				} else {
+					const current = this.controls.delay.peek();
+					value = isAutoDelay(current) && current !== "auto" ? current : value;
+				}
+			}
+			validateDelay(value);
+		} catch (error) {
+			throw invalidAttribute("delay", value, error instanceof Error ? error.message : "a valid delay");
+		}
 		this.controls.delay.set(value);
-		this.#accept("delay");
+		this.#acceptDelay();
+	}
+
+	#setDelayAttributes(name: "delay" | "delay-min" | "delay-max"): void {
+		try {
+			const delay = parseDelay(this.getAttribute("delay"));
+			const min = parseDelayBound("delay-min", this.getAttribute("delay-min"));
+			const max = parseDelayBound("delay-max", this.getAttribute("delay-max"));
+			if (
+				(name === "delay-min" || name === "delay-max") &&
+				this.getAttribute(name) !== null &&
+				!isAutoDelay(delay)
+			) {
+				throw new Error('only when delay is "auto"');
+			}
+			const next =
+				isAutoDelay(delay) && (min !== undefined || max !== undefined)
+					? { ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) }
+					: delay;
+			validateDelay(next);
+			this.controls.delay.set(next);
+			this.#acceptDelay();
+		} catch (error) {
+			throw invalidAttribute(
+				name,
+				this.getAttribute(name),
+				error instanceof Error ? error.message : "a valid delay",
+			);
+		}
+	}
+
+	#acceptDelay() {
+		const invalid = this.#invalid.peek();
+		if (invalid.has("delay") || invalid.has("delay-min") || invalid.has("delay-max")) {
+			this.#invalid.update((previous) => {
+				const next = new Set(previous);
+				next.delete("delay");
+				next.delete("delay-min");
+				next.delete("delay-max");
+				return next;
+			});
+			this.#update();
+		}
+		for (const name of ["delay", "delay-min", "delay-max"] as const) {
+			this.#reconcile(name);
+			queueMicrotask(() => this.#reconcile(name));
+		}
 	}
 
 	/**

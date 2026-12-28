@@ -10,7 +10,7 @@ import type { Broadcast, BroadcastReader, CatalogFormat } from "./broadcast.ts";
 import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom, type Viewers } from "./from.ts";
-import { type Delay, type Mode, STRETCH, Sync } from "./sync.ts";
+import { type Delay, type Mode, STRETCH, Sync, validateDelay } from "./sync.ts";
 import * as Text from "./text/index.ts";
 import * as Video from "./video/index.ts";
 import { holdViewer } from "./viewer.ts";
@@ -222,6 +222,8 @@ export class Player {
 	constructor(props: PlayerProps) {
 		const { held, ...source } = resolveFrom(props);
 		this.in = source;
+		const delay = Signal.from(props.delay ?? "auto");
+		validateDelay(delay.peek());
 		const controls: PlayerControls = {
 			name: Signal.from(props.name ?? Path.empty()),
 			enabled: Signal.from(props.enabled ?? true),
@@ -231,7 +233,7 @@ export class Player {
 			paused: Signal.from(props.paused ?? false),
 			mode: Signal.from(props.mode ?? "live"),
 			archive: Signal.from(props.archive),
-			delay: Signal.from(props.delay ?? "auto"),
+			delay,
 			lookahead: Signal.from(props.lookahead ?? Duration.ZERO),
 			stretch: Signal.from(props.stretch ?? STRETCH),
 			video: {

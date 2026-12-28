@@ -55,7 +55,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14621](https://github.com/moq-dev/moq/issues/14621)
-
-## Related
-
-- [Bounded automatic playback delay in @moq/watch](/quest/0.23/js-watch-bounded-auto-delay.md) - `0.23` bounded auto-delay object form on `@moq/watch` `Sync`

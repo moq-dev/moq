@@ -3,6 +3,7 @@ import * as DOM from "@moq/browser/ui/dom";
 import { Duration } from "@moq/clock";
 import type { Effect } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
+import { isAutoDelay } from "../../sync.ts";
 import { bufferControl } from "./buffer-control.ts";
 
 type Preset = { label: string; value: "auto" | number };
@@ -35,7 +36,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		const mode = effect.get(watch.controls.delay);
 		for (const { preset, chip } of buttons) {
 			const active =
-				preset.value === "auto" ? mode === "auto" : Duration.is(mode) && mode.asMillis() === preset.value;
+				preset.value === "auto" ? isAutoDelay(mode) : Duration.is(mode) && mode.asMillis() === preset.value;
 			chip.classList.toggle("chip--active", active);
 		}
 	});
@@ -53,7 +54,7 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
 		const delay = effect.get(watch.sync.out.delay);
-		delayVal.textContent = `${formatMillis(delay.asMillis())}${mode === "auto" ? " (auto)" : ""}`;
+		delayVal.textContent = `${formatMillis(delay.asMillis())}${isAutoDelay(mode) ? " (auto)" : ""}`;
 	});
 
 	const hint = DOM.create(

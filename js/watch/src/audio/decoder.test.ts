@@ -2328,7 +2328,7 @@ function legacyFrame(media: Duration): Moq.Group.Frame {
 // One 20ms Opus frame per group, flushed in runs of `burst`, so each run's first frame lands that
 // much late. Each tick renders 20ms from the decoder's ring the way the worklet does. `priority` is
 // what the decoder subscribes with.
-async function livePlayback(burst: number, priority?: Signal<number>) {
+async function livePlayback(burst: number, priority?: Signal<number>, initial: Delay = "auto") {
 	const FRAME = 20;
 	const clock = manualAt(0);
 	const insert = spyOn(AudioRingBuffer.prototype, "write");
@@ -2353,7 +2353,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
-	const delay = new Signal<Delay>("auto");
+	const delay = new Signal<Delay>(initial);
 	const sync = new Sync({ delay });
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
@@ -2522,6 +2522,17 @@ it("exposes the measured arrival jitter while decoding", async () => {
 	}
 	// Closing mid-playback stops decoding, so no estimate remains.
 	expect(bursty.jitter.peek()).toBeUndefined();
+});
+
+it("keeps measuring late audio in bounded automatic mode", async () => {
+	const playback = await livePlayback(12, undefined, { max: Duration.millis(100) });
+	try {
+		await playback.run(20_000);
+		expect(playback.jitter.peek()?.asMillis()).toBeGreaterThan(200);
+		expect(playback.sync.out.delay.peek().asMillis()).toBeLessThanOrEqual(100);
+	} finally {
+		await playback.close();
+	}
 });
 
 // The arrival estimate and the ordered read are two subscriptions to one track, and the publisher
@@ -3054,6 +3065,27 @@ for (const [buffered, latency] of [
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();
+			playback.close();
+		}
+	});
+}
+
+for (const initial of ["auto", {}, { min: Duration.millis(100), max: Duration.millis(500) }] as const) {
+	it(`opens the late-arrival observer for ${initial === "auto" ? "auto" : "bounded auto"} delay`, async () => {
+		const subscribe = Moq.Track.Consumer.prototype.subscribe;
+		const subscribes = spyOn(Moq.Track.Consumer.prototype, "subscribe").mockImplementation(function (
+			this: Moq.Track.Consumer,
+			...args: Parameters<typeof subscribe>
+		) {
+			return subscribe.apply(this, args);
+		});
+		const playback = await play(initial);
+		try {
+			await playback.play(12);
+			// The ordered reader and the wider observer are both live in automatic modes.
+			expect(subscribes).toHaveBeenCalledTimes(2);
+		} finally {
+			subscribes.mockRestore();
 			playback.close();
 		}
 	});

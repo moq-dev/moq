@@ -18,7 +18,7 @@ import {
 	subscribeDvr,
 	subscribeMedia,
 } from "../media.ts";
-import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
+import { DELAY_MAX, isAutoDelay, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
 	type DecoderConfig,
@@ -486,7 +486,7 @@ export class Decoder {
 		const readMax = holeWait(held, effect.get(this.#starved) ? Duration.ZERO : bound(budget)).max(floor);
 		// Keep the wider observer subscription separate from the playback deadline. The consumer
 		// must not retain an open group for the estimator's two-second observation window.
-		const observeMax = effect.get(this.sync.in.delay) === "auto" ? maxDelay(budget) : readMax;
+		const observeMax = isAutoDelay(effect.get(this.sync.in.delay)) ? maxDelay(budget) : readMax;
 		this.#delay.set({ min: join, max: readMax });
 		this.#observeMaxDelay.set(observeMax);
 		this.#readMaxDelay.set(readMax);
@@ -830,7 +830,7 @@ export class Decoder {
 					if (!maxAge || run.abort.aborted) return;
 					run.run((check) => {
 						const delay = check.get(this.sync.in.delay);
-						if (Duration.is(delay) && delay.gt(maxAge)) {
+						if (!isAutoDelay(delay) && Duration.is(delay) && delay.gt(maxAge)) {
 							fail(
 								new RangeError(`playout delay ${delay.asMillis()}ms exceeds the track's max age`),
 								maxAge,
@@ -845,7 +845,7 @@ export class Decoder {
 			const observer = new Signal<Moq.Track.Subscriber | undefined>(undefined);
 			if (!history)
 				run.run((obs) => {
-					if (obs.get(this.sync.in.delay) !== "auto") return;
+					if (!isAutoDelay(obs.get(this.sync.in.delay))) return;
 					// One opened after the read caught up observes from what is being read, since its wider
 					// max would otherwise reach back for audio already played.
 					const caught = place.peek()?.settled ? attempt.reached : undefined;

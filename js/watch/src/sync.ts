@@ -9,15 +9,45 @@ import { CAP } from "./audio/stretch.ts";
  * How far playback trails the live edge.
  *
  * `"auto"` (the default) holds the largest playout target the registered decoders measure from how
- * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. A `Duration` fixes the
- * delay at exactly that value and disables adaptation.
+ * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. An object with
+ * optional `min` and `max` bounds adapts the same way while keeping the final shared delay within
+ * those bounds. An empty object is equivalent to `"auto"`. A `Duration` fixes the delay at exactly
+ * that value and disables adaptation.
  *
  * `"instant"` drops the buffer and the pacing together: nothing is held, and the wait before
  * presenting a frame never sleeps, so it presents as soon as it exists. It also overrides
  * {@link SyncInput.lookahead}, since holding a lookahead would contradict holding nothing. Audio is
  * off: a ring with no depth underruns, so the audio decoder unsubscribes and flushes its ring.
  */
-export type Delay = "instant" | "auto" | Duration;
+export type Delay =
+	| "instant"
+	| "auto"
+	| Duration
+	| {
+			/** The final shared automatic delay never falls below this value. */
+			min?: Duration;
+			/** The final shared automatic delay never exceeds this value. */
+			max?: Duration;
+	  };
+
+type BoundedDelay = Exclude<Delay, "instant" | "auto" | Duration>;
+
+/** Whether a delay selects automatic adaptation, including optional final shared bounds. @internal */
+export function isAutoDelay(delay: Delay): delay is "auto" | BoundedDelay {
+	return delay === "auto" || (typeof delay === "object" && delay !== null && !Duration.is(delay));
+}
+
+/** Validate a delay before it reaches the clock or a custom element. @internal */
+export function validateDelay(delay: Delay): void {
+	if (Duration.is(delay) || delay === "instant" || delay === "auto") return;
+	if (typeof delay !== "object" || delay === null) throw new TypeError("invalid playback delay");
+	const { min, max } = delay;
+	if ((min !== undefined && !Duration.is(min)) || (max !== undefined && !Duration.is(max)))
+		throw new TypeError("automatic delay bounds must be Durations");
+	if (min?.gt(DELAY_MAX) || max?.gt(DELAY_MAX))
+		throw new RangeError(`automatic delay bounds must be at most ${DELAY_MAX.asMillis()}ms`);
+	if (min && max && min.gt(max)) throw new RangeError("automatic delay minimum must not exceed maximum");
+}
 
 /** A track's automatic target split into network and presentation latency. */
 export type TrackDelay = {
@@ -108,7 +138,7 @@ export type SyncProps = Inputs<SyncInput>;
 /** Signals the sync derives. */
 export type SyncOutput = {
 	/**
-	 * Derived: whether the delay is "instant". Numeric and "auto" delays share `false`, so readers
+	 * Derived: whether the delay is "instant". Numeric and automatic delays share `false`, so readers
 	 * that only care about the mode don't rerun when the number changes.
 	 */
 	instant: Getter<boolean>;
@@ -125,8 +155,9 @@ export type SyncOutput = {
 	reference: Getter<number | undefined>;
 
 	/**
-	 * The resolved delay from the live edge to the playhead: the configured number, or in "auto" the
-	 * largest registered playout target, at most DELAY_MAX. Zero for "instant".
+	 * The resolved delay from the live edge to the playhead: the configured number, or in automatic
+	 * mode the largest registered playout target within the configured bounds, at most DELAY_MAX. Zero
+	 * for "instant".
 	 */
 	delay: Getter<Duration>;
 
@@ -240,9 +271,11 @@ export class Clock {
 	owner?: Part;
 
 	constructor(props?: SyncProps) {
+		const delay = getter(props?.delay ?? ("auto" as Delay));
+		validateDelay(delay.peek());
 		this.in = {
 			mode: getter<Mode>(props?.mode ?? "live"),
-			delay: getter(props?.delay ?? ("auto" as Delay)),
+			delay,
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
 			stretch: getter(props?.stretch ?? STRETCH),
 		};
@@ -667,10 +700,11 @@ export class Sync {
 	 */
 	readonly anchored: Getter<boolean>;
 
-	#signals = new Effect();
+	#signals: Effect;
 
 	constructor(props?: SyncProps) {
 		this.#clock = new Clock(props);
+		this.#signals = new Effect();
 		this.in = this.#clock.in;
 		this.mode = this.#clock.in.mode;
 		this.paused = this.#clock.paused;
@@ -774,6 +808,7 @@ export class Sync {
 	// plays from one clock. See doc/concept/audio-jitter/SPEC.md for how a target is measured.
 	#runDelay(effect: Effect): void {
 		const mode = effect.get(this.in.delay);
+		validateDelay(mode);
 		const dvr = effect.get(this.mode) === "dvr";
 		// Once anchored, a burst from storage must not change playback speed or position.
 		if (dvr && effect.get(this.#clock.phase) === "playing") return;
@@ -783,7 +818,7 @@ export class Sync {
 		let output = Duration.ZERO;
 		if (Duration.is(mode)) {
 			delay = mode;
-		} else if (mode === "auto") {
+		} else if (isAutoDelay(mode)) {
 			const reference = effect.get(this.out.reference);
 			for (const part of effect.get(this.#clock.parts)) {
 				const { props } = part;
@@ -801,16 +836,20 @@ export class Sync {
 				// A track released early has that much less time to arrive.
 				const lead = props.lead ? effect.get(props.lead) : Duration.ZERO;
 				delay = delay.max(parts.network.add(parts.extra.max(Duration.millis(offset))).add(lead));
-				network = network.max(parts.network).min(DELAY_MAX);
+				network = network.max(parts.network);
 				if (parts.output) output = output.max(parts.output);
 			}
-			// Capped once, on the resolved delay, so audio and video stay on one clock. The
-			// subscription's live join max follows it.
-			delay = delay.min(DELAY_MAX);
+			// Apply bounds once, on the resolved shared delay, so audio and video stay on one clock. The
+			// subscription's live join max follows it. Network follows the same cap for anchor tracking,
+			// while the minimum only applies to the final shared playout target.
+			const cap = typeof mode === "object" ? (mode.max ?? DELAY_MAX) : DELAY_MAX;
+			delay = delay.min(cap).max(typeof mode === "object" ? (mode.min ?? Duration.ZERO) : Duration.ZERO);
+			network = network.min(cap);
 		}
 
-		if (mode !== "auto") network = delay;
-		this.#clock.setDelay(delay, network, output, !dvr && mode === "auto");
+		const auto = isAutoDelay(mode);
+		if (!auto) network = delay;
+		this.#clock.setDelay(delay, network, output, !dvr && auto);
 	}
 
 	/** Wait for the playhead to need more history, even before startup. @internal */

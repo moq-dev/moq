@@ -101,6 +101,98 @@ test("mode and archive are attributes like any other, shared with the controls",
 	}
 });
 
+test("bounded delay properties and attributes use separate duration attributes", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	const attributes = new Map<string, string>();
+	const reflected: [string, string | null][] = [];
+	el.getAttribute = (name) => attributes.get(name) ?? null;
+	el.setAttribute = (name, value) => {
+		attributes.set(name, value);
+		reflected.push([name, value]);
+	};
+	el.removeAttribute = (name) => {
+		attributes.delete(name);
+		reflected.push([name, null]);
+	};
+	try {
+		const min = Duration.millis(100);
+		const max = Duration.millis(500);
+		el.delay = { min, max };
+		expect(el.delay).toEqual({ min, max });
+		await yieldNow();
+		expect(reflected).toContainEqual(["delay", "auto"]);
+		expect(reflected).toContainEqual(["delay-min", "100ms"]);
+		expect(reflected).toContainEqual(["delay-max", "500ms"]);
+
+		attributes.set("delay-min", "250ms");
+		el.attributeChangedCallback("delay-min", "100ms", "250ms");
+		expect(el.delay).toEqual({ min: Duration.millis(250), max });
+		attributes.set("delay", "instant");
+		el.attributeChangedCallback("delay", "auto", "instant");
+		expect(el.delay as unknown).toBe("instant");
+		await yieldNow();
+		expect(reflected).toContainEqual(["delay-min", null]);
+		expect(reflected).toContainEqual(["delay-max", null]);
+
+		// A framework may update the two bounds in separate tasks. The valid final combination clears
+		// the earlier invalid mark and resumes playback.
+		attributes.set("delay", "auto");
+		attributes.set("delay-min", "300ms");
+		attributes.set("delay-max", "200ms");
+		expect(() => el.attributeChangedCallback("delay-min", null, "300ms")).toThrow(
+			"minimum must not exceed maximum",
+		);
+		attributes.set("delay-max", "500ms");
+		el.attributeChangedCallback("delay-max", "200ms", "500ms");
+		expect(el.delay).toEqual({ min: Duration.millis(300), max: Duration.millis(500) });
+
+		// Plain automatic assignments and removing delay preserve separately reflected bounds.
+		el.delay = "auto";
+		const assigned = el.delay as unknown;
+		expect(assigned).toEqual({ min: Duration.millis(300), max: Duration.millis(500) });
+		attributes.delete("delay");
+		el.attributeChangedCallback("delay", "auto", null);
+		const removed = el.delay as unknown;
+		expect(removed).toEqual({ min: Duration.millis(300), max: Duration.millis(500) });
+
+		attributes.set("delay", "instant");
+		el.attributeChangedCallback("delay", null, "instant");
+
+		// Bounds written before a fixed delay switches to auto stay pending instead of being erased.
+		attributes.set("delay", "300ms");
+		el.attributeChangedCallback("delay", "instant", "300ms");
+		attributes.set("delay-max", "250ms");
+		expect(() => el.attributeChangedCallback("delay-max", null, "250ms")).toThrow('only when delay is "auto"');
+		attributes.set("delay", "auto");
+		el.attributeChangedCallback("delay", "300ms", "auto");
+		expect(el.delay as unknown).toEqual({ max: Duration.millis(250) });
+
+		// The property setter composes the same pending bound attributes.
+		attributes.set("delay", "300ms");
+		el.attributeChangedCallback("delay", "auto", "300ms");
+		attributes.set("delay-max", "250ms");
+		expect(() => el.attributeChangedCallback("delay-max", null, "250ms")).toThrow('only when delay is "auto"');
+		el.delay = "auto";
+		expect(el.delay as unknown).toEqual({ max: Duration.millis(250) });
+
+		// Correcting an invalid delay must also re-evaluate a bound whose callback was marked invalid.
+		attributes.set("delay", "bogus");
+		expect(() => el.attributeChangedCallback("delay", "300ms", "bogus")).toThrow("invalid delay");
+		attributes.set("delay-max", "250ms");
+		expect(() => el.attributeChangedCallback("delay-max", null, "250ms")).toThrow("invalid delay");
+		attributes.set("delay", "auto");
+		el.attributeChangedCallback("delay", "bogus", "auto");
+		expect(el.delay as unknown).toEqual({ max: Duration.millis(250) });
+		expect(() => {
+			el.delay = { min: Duration.millis(501), max: Duration.millis(500) };
+		}).toThrow("minimum must not exceed maximum");
+	} finally {
+		el.close();
+	}
+});
+
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");

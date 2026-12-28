@@ -72,7 +72,10 @@ export type CatalogFormat = typeof CATALOG_FORMATS[number];
 
 export * as Clock from "@moq/clock";
 
-export type Delay = Duration | "auto" | "instant";
+export type Delay = Duration | "auto" | "instant" | {
+	max?: Duration;
+	min?: Duration;
+};
 
 export interface Fanout<T> {
 	subscribe(effect: Effect, queue?: number): ReadableStream<T>;

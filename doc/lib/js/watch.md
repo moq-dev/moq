@@ -30,7 +30,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
 | `paused`, `muted`, `volume` | Playback controls. |
 | `mode`, `archive` | `"live"` (default) or `"dvr"` to pause and seek, and the name of an archive for older history; see [Rewinding](#rewinding). |
-| `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). |
+| `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). Bound automatic delay with `delay-min` and `delay-max`. |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
 | `captions` | Active caption/transcript track ID; see [Captions](#captions). |
