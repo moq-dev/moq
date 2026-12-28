@@ -6,18 +6,47 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
+/// Whether this process logs its own target at `level`.
+macro_rules! enabled {
+	($level:ident) => {
+		tracing::enabled!(target: "moq_net", tracing::Level::$level)
+	};
+}
+
+/// Through the whole subscriber, so it covers whichever filter this build has.
 #[test]
-fn targets_fall_back_to_the_level() {
-	for rust_log in [None, Some(""), Some(" , ")] {
-		let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
-		assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
+fn an_empty_rust_log_falls_back_to_the_level() {
+	for rust_log in [None, Some(""), Some(",")] {
+		let (subscriber, handle) = Log::new(tracing::Level::DEBUG)
+			.subscriber_with(rust_log, Recorder::default())
+			.unwrap();
+		let _guard = subscriber.set_default();
+		assert!(enabled!(DEBUG) && !enabled!(TRACE), "{rust_log:?}");
+		handle.set_level(tracing::Level::WARN).unwrap();
+		assert!(enabled!(WARN) && !enabled!(INFO), "{rust_log:?}");
 	}
 }
 
+/// `EnvFilter` ignores a directive it cannot parse, and one with no other keeps the level.
+#[cfg(feature = "env-filter")]
 #[test]
-fn targets_take_rust_log_over_the_level() {
+fn an_ignored_rust_log_keeps_the_level() {
+	let (subscriber, handle) = Log::default()
+		.subscriber_with(Some("moq_net=loud"), Recorder::default())
+		.unwrap();
+	let _guard = subscriber.set_default();
+	assert!(enabled!(INFO) && !enabled!(DEBUG));
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	assert!(enabled!(DEBUG));
+}
+
+#[test]
+fn targets_skip_empty_directives() {
+	for rust_log in ["", " , "] {
+		assert!(targets(rust_log).unwrap().is_none(), "{rust_log:?}");
+	}
 	// The trailing comma must not add a global `error` that hides `info`.
-	let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
+	let filter = targets("info,moq_net=trace,").unwrap().unwrap();
 	assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
 	assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
 	assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
@@ -30,7 +59,11 @@ fn a_cap_never_turns_a_target_up() {
 		let written = Output::default();
 		let writer = written.clone();
 		let layer = output(move || writer.clone()).with_ansi(false);
-		let _guard = Log::new(level).subscriber(rust_log, layer).unwrap().set_default();
+		let _guard = Log::new(level)
+			.subscriber_with(rust_log, layer)
+			.unwrap()
+			.0
+			.set_default();
 		tracing::error!(target: "rustls", "at error");
 		tracing::warn!(target: "rustls", "at warn");
 		tracing::info!(target: "rustls", "at info");
@@ -61,7 +94,11 @@ fn only_a_named_quic_target_logs_past_its_cap() {
 		let written = Output::default();
 		let writer = written.clone();
 		let layer = output(move || writer.clone()).with_ansi(false);
-		let _guard = Log::new(level).subscriber(rust_log, layer).unwrap().set_default();
+		let _guard = Log::new(level)
+			.subscriber_with(rust_log, layer)
+			.unwrap()
+			.0
+			.set_default();
 		tracing::debug!(target: "kuic::connection", "QUIC");
 		tracing::debug!(target: "moq_tokio::quic::driver::connection", "DRIVER");
 		tracing::debug!(target: "tungstenite::handshake::client", "JWT");
@@ -111,8 +148,9 @@ fn the_default_level_keeps_the_driver_span() {
 	let written = Output::default();
 	let writer = written.clone();
 	let _guard = Log::default()
-		.subscriber(None, output(move || writer.clone()).with_ansi(false))
+		.subscriber_with(None, output(move || writer.clone()).with_ansi(false))
 		.unwrap()
+		.0
 		.set_default();
 	tracing::info_span!(target: "moq_tokio::quic::driver::connection", "drive", cid = 7)
 		.in_scope(|| tracing::warn!(target: "kuic::connection", "refused"));
@@ -146,8 +184,9 @@ fn quic_needs_an_explicit_target_above_info() {
 		let writer = written.clone();
 		let layer = output(move || writer.clone()).with_ansi(false);
 		let _guard = Log::new(tracing::Level::TRACE)
-			.subscriber(rust_log, layer)
+			.subscriber_with(rust_log, layer)
 			.unwrap()
+			.0
 			.set_default();
 		tracing::debug!(target: "kuic", "capped");
 		tracing::debug!(target: "kuic::connection", "capped");
@@ -187,30 +226,144 @@ fn explicit_quic_directives_override_only_the_named_targets() {
 }
 
 #[test]
-fn reloading_the_filter_keeps_caps() {
+fn setting_the_level_keeps_caps() {
 	let written = Output::default();
 	let writer = written.clone();
 	let layer = output(move || writer.clone()).with_ansi(false);
-	let log = Log::default();
-	let (filter, handle) = tracing_subscriber::reload::Layer::new(log.filter(None).unwrap());
-	let subscriber = super::subscriber(filter, layer);
+	let (subscriber, handle) = Log::default().subscriber_with(None, layer).unwrap();
 	assert_eq!(
 		tracing::Subscriber::max_level_hint(&subscriber),
 		Some(LevelFilter::INFO)
 	);
 	let _guard = subscriber.set_default();
-	let rust_log = "info,tungstenite::handshake=trace,kuic::=trace,moq_net=trace";
-	handle.reload(log.filter(Some(rust_log)).unwrap()).unwrap();
+	handle.set_level(tracing::Level::TRACE).unwrap();
 	tracing::debug!(target: "tungstenite::handshake::client", "Request: GET /?jwt=s3cret");
+	tracing::trace!(target: "kuic::connection", "packet");
 	assert_eq!(written.take(), "");
-	tracing::trace!(target: "moq_net", "reloaded trace");
+	let reloaded = || tracing::trace!(target: "moq_net", "reloaded trace");
+	reloaded();
 	assert!(written.take().contains("reloaded trace"));
-	let packet = || tracing::trace!(target: "kuic::connection", "packet");
-	packet();
-	assert!(written.take().contains("packet"));
-	handle.reload(log.filter(Some("trace")).unwrap()).unwrap();
-	packet();
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	reloaded();
 	assert_eq!(written.take(), "");
+}
+
+/// A process of the test's own, for what installs a process-wide subscriber or logger.
+fn isolated(rust_log: Option<&str>) -> bool {
+	let env = test_env::Env::without(&["RUST_LOG"]).set("MOQ_TOKIO_LOG_TEST", "1");
+	match rust_log {
+		Some(rust_log) => env.set("RUST_LOG", rust_log),
+		None => env,
+	}
+	.isolate()
+}
+
+#[test]
+fn init_returns_a_handle_that_sets_the_level() {
+	if !isolated(None) {
+		return;
+	}
+	let handle = Log::new(tracing::Level::ERROR).init().unwrap();
+	assert!(enabled!(ERROR) && !enabled!(WARN));
+
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	assert!(enabled!(DEBUG) && !enabled!(TRACE));
+	// `log` records follow the level too.
+	assert!(log::log_enabled!(target: "moq_net", log::Level::Debug));
+
+	handle.set_level(tracing::Level::WARN).unwrap();
+	assert!(enabled!(WARN) && !enabled!(INFO));
+
+	// The process already has a subscriber, and keeps it.
+	let err = Log::new(tracing::Level::TRACE).init().unwrap_err();
+	assert!(matches!(err, crate::Error::SetSubscriber(_)), "{err}");
+	drop(handle);
+	assert!(enabled!(WARN) && !enabled!(INFO));
+}
+
+#[test]
+fn rust_log_overrides_the_handle() {
+	if !isolated(Some("warn")) {
+		return;
+	}
+	let handle = Log::new(tracing::Level::TRACE).init().unwrap();
+	assert!(enabled!(WARN) && !enabled!(INFO));
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	assert!(enabled!(WARN) && !enabled!(INFO));
+}
+
+struct NoLogger;
+
+impl log::Log for NoLogger {
+	fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+		false
+	}
+
+	fn log(&self, _: &log::Record<'_>) {}
+
+	fn flush(&self) {}
+}
+
+#[test]
+fn init_refuses_a_process_with_a_logger() {
+	if !isolated(None) {
+		return;
+	}
+	log::set_logger(&NoLogger).unwrap();
+	let err = Log::default().init().unwrap_err();
+	assert!(matches!(err, crate::Error::SetSubscriber(_)), "{err}");
+}
+
+#[test]
+fn a_subscriber_leaves_the_logger_to_the_process() {
+	if !isolated(None) {
+		return;
+	}
+	let log = Log::default();
+	let (subscriber, handle) = log.subscriber(log.output().unwrap()).unwrap();
+	tracing::subscriber::set_global_default(subscriber).unwrap();
+	assert!(enabled!(INFO) && !enabled!(DEBUG));
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	assert!(enabled!(DEBUG));
+	log::set_logger(&NoLogger).unwrap();
+}
+
+/// A layer of an embedder's own, recording each event's target and level.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
+	fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+		let metadata = event.metadata();
+		let event = format!("{} {}", metadata.target(), metadata.level());
+		self.0.lock().unwrap().push(event);
+	}
+}
+
+#[test]
+fn a_custom_layer_sees_only_what_the_filter_passes() {
+	let recorder = Recorder::default();
+	let written = Output::default();
+	let writer = written.clone();
+	let both = tracing_subscriber::Layer::and_then(recorder.clone(), output(move || writer.clone()).with_ansi(false));
+	let (subscriber, handle) = Log::default().subscriber_with(None, both).unwrap();
+	let _guard = subscriber.set_default();
+	let log = || {
+		tracing::debug!(target: "moq_net", "one");
+		tracing::info!(target: "moq_net", "two");
+		tracing::debug!(target: "rustls", "capped");
+		tracing::warn!(target: "retina::client", "rtsp://cam/?token=s3cret");
+		(
+			std::mem::take(&mut *recorder.0.lock().unwrap()),
+			written.take().lines().count(),
+		)
+	};
+	assert_eq!(log(), (vec!["moq_net INFO".to_string()], 1));
+	handle.set_level(tracing::Level::DEBUG).unwrap();
+	assert_eq!(
+		log(),
+		(vec!["moq_net DEBUG".to_string(), "moq_net INFO".to_string()], 2)
+	);
 }
 
 #[test]
@@ -237,7 +390,7 @@ fn targets_refuse_what_they_cannot_apply() {
 		"moq_net::client[{version}]",
 		"moq_net=loud",
 	] {
-		assert!(targets(Some(rust_log), LevelFilter::INFO).is_err(), "{rust_log}");
+		assert!(targets(rust_log).is_err(), "{rust_log}");
 	}
 }
 
@@ -333,8 +486,9 @@ fn subscribe_with(written: &Output, ansi: bool, rust_log: Option<&str>) -> traci
 	let writer = written.clone();
 	let layer = output(move || writer.clone()).with_ansi(ansi);
 	Log::new(tracing::Level::DEBUG)
-		.subscriber(rust_log, layer)
+		.subscriber_with(rust_log, layer)
 		.unwrap()
+		.0
 		.set_default()
 }
 
@@ -345,8 +499,9 @@ fn subscribe_plain(written: &Output, ansi: bool) -> tracing::subscriber::Default
 		.with_writer(move || writer.clone())
 		.with_ansi(ansi);
 	Log::new(tracing::Level::DEBUG)
-		.subscriber(None, layer)
+		.subscriber_with(None, layer)
 		.unwrap()
+		.0
 		.set_default()
 }
 
@@ -559,7 +714,7 @@ fn subscribe_json(written: &Output, rust_log: Option<&str>) -> tracing::subscrib
 	let layer = super::json_output(move || writer.clone());
 	let mut log = Log::new(tracing::Level::DEBUG);
 	log.format = LogFormat::Json;
-	log.subscriber(rust_log, layer).unwrap().set_default()
+	log.subscriber_with(rust_log, layer).unwrap().0.set_default()
 }
 
 #[cfg(feature = "json")]
@@ -620,10 +775,7 @@ fn json_format_requires_the_feature() {
 		format: LogFormat::Json,
 		..Log::default()
 	};
-	assert!(matches!(
-		super::process_output::<super::Filter>(&log),
-		Err(crate::Error::LogFormatUnavailable(_))
-	));
+	assert!(matches!(log.output(), Err(crate::Error::LogFormatUnavailable(_))));
 }
 
 #[cfg(target_os = "android")]
@@ -634,7 +786,7 @@ fn json_format_is_rejected_on_android() {
 		..Log::default()
 	};
 	assert!(matches!(
-		super::process_output::<super::Filter>(&log),
+		log.output(),
 		Err(crate::Error::LogFormatUnavailable(
 			"JSON logging is not supported on Android"
 		))

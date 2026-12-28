@@ -2,6 +2,32 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `Log::init` returns the level handle ([#14723](https://github.com/moq-dev/moq/pull/14723))
+
+`Log::init` returns `Result<LogHandle>` instead of `Result<()>`, and `Log::init_handle` is removed:
+
+```rust
+// 0.22
+let handle = log.init_handle()?;
+// 0.23
+let handle = log.init()?;
+```
+
+If you only start logging, keep `log.init()?;`: dropping the handle leaves the level as it is.
+Where the `()` was the value, such as a closure or match arm returning `log.init()`, add `.map(drop)`.
+
+To log through a `tracing_subscriber::Layer` of your own, or from a plugin that must leave the
+`log` crate's logger to its host, install `Log::subscriber(layer)` yourself. `Log::output()` is the
+layer `init` logs through. They replace the private `_plugin` feature and its `Log::init_tracing`,
+which are removed:
+
+```rust
+let (subscriber, handle) = log.subscriber(log.output()?)?;
+tracing::subscriber::set_global_default(subscriber)?;
+```
+
 ## 0.19 -> 0.22
 
 0.19.38 ran QUIC on noq and kept its QUIC stack private. `quic::driver` and `quic::web` are

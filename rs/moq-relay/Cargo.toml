@@ -162,6 +162,11 @@ harness = false
 name = "http_auth"
 harness = false
 
+# What logging costs each poll and line, and what a level that changes at runtime adds.
+[[bench]]
+name = "log"
+harness = false
+
 [[bench]]
 name = "session"
 harness = false

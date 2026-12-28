@@ -7,6 +7,8 @@ use tracing_subscriber::filter::{FilterFn, Targets};
 #[cfg(any(not(target_os = "android"), test))]
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
@@ -51,32 +53,60 @@ pub struct Log {
 	pub format: LogFormat,
 }
 
-/// The directives from `RUST_LOG`, or the configured level.
+/// The directives from `RUST_LOG`.
 #[cfg(feature = "env-filter")]
 type Directives = tracing_subscriber::EnvFilter;
 #[cfg(not(feature = "env-filter"))]
 type Directives = Targets;
 
-/// All subscribers enforce the hard caps, regardless of the reloadable filter.
-type Capped = Layered<FilterFn, Registry>;
+/// Where events go. Boxed so that [`LogHandle`] doesn't name it.
+type Output = Box<dyn Layer<Registry> + Send + Sync>;
 
-/// Reload explicit QUIC overrides together with the directives they came from.
-type Filter = Layered<QuicCaps, Directives, Capped>;
-type Filtered<F = Filter> = Layered<F, Capped>;
+/// All subscribers enforce the hard caps, regardless of the level or `RUST_LOG`.
+type Capped = Layered<FilterFn, Layered<Output, Registry>>;
 
-/// Changes the level of the subscriber [`Log::init_handle`] installed.
+/// Changes the level of the subscriber from [`Log::init`] or [`Log::subscriber`].
 ///
 /// Dropping it leaves the subscriber logging at its last level.
-#[derive(Debug)]
-pub struct LogHandle(tracing_subscriber::reload::Handle<Filter, Capped>);
+// `None` when `RUST_LOG` overrides the level.
+pub struct LogHandle(Option<reload::Handle<LevelFilter, Capped>>);
+
+impl std::fmt::Debug for LogHandle {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("LogHandle").finish_non_exhaustive()
+	}
+}
 
 impl LogHandle {
 	/// Log at `level` and below from now on. `RUST_LOG` still overrides it, as for [`Log::init`].
+	///
+	/// This also sets the `log` crate's process-wide maximum level.
 	pub fn set_level(&self, level: Level) -> crate::Result<()> {
-		let filter = Log::new(level).filter(std::env::var("RUST_LOG").ok().as_deref())?;
-		self.0
-			.reload(filter)
+		let Some(handle) = &self.0 else { return Ok(()) };
+		handle
+			.reload(LevelFilter::from_level(level))
 			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))
+	}
+}
+
+/// The level a [`LogHandle`] changes.
+///
+/// It asks the lock [`reload::Layer`] holds only whether to log, which `tracing` caches for each
+/// callsite. That layer alone would take the lock again for each line, and each time a task polls
+/// inside a span, so every worker would contend for it (moq-relay's `log` benchmark).
+struct Threshold<S>(reload::Layer<LevelFilter, S>);
+
+impl<S: tracing::Subscriber> Layer<S> for Threshold<S> {
+	fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+		self.0.register_callsite(metadata)
+	}
+
+	fn enabled(&self, metadata: &tracing::Metadata<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) -> bool {
+		self.0.enabled(metadata, ctx)
+	}
+
+	fn max_level_hint(&self) -> Option<LevelFilter> {
+		self.0.max_level_hint()
 	}
 }
 
@@ -103,7 +133,8 @@ impl Log {
 		LevelFilter::from_level(self.level)
 	}
 
-	/// Install this as the process-wide tracing subscriber.
+	/// Install this as the process-wide tracing subscriber, returning a handle that changes the
+	/// level while the process runs. Drop the handle if the level is fixed.
 	///
 	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
 	/// takes only levels and `target=level` directives, and errors on anything else.
@@ -119,67 +150,108 @@ impl Log {
 	/// so a peer's string can't forge a log line or drive the terminal. In JSON mode, the event is
 	/// one JSON line and terminal controls are escaped as JSON `\u` sequences. Selecting JSON
 	/// without the `json` feature, or on Android, returns [`crate::Error::LogFormatUnavailable`].
-	/// Logcat records aren't escaped, since logcat frames each record itself, and a subscriber you
-	/// install yourself needs its own escaping.
-	pub fn init(&self) -> crate::Result<()> {
-		self.process()?
+	/// Logcat records aren't escaped, since logcat frames each record itself, and a layer of your
+	/// own needs its own escaping.
+	///
+	/// This also forwards `log` crate records, and errors if the process already has a `log`
+	/// logger. To log elsewhere, or to leave that logger alone, see [`subscriber`](Self::subscriber).
+	pub fn init(&self) -> crate::Result<LogHandle> {
+		let (subscriber, handle) = self.subscriber(self.output()?)?;
+		subscriber
 			.try_init()
 			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
 
-		Ok(())
+		Ok(handle)
 	}
 
-	/// [`init`](Self::init) without forwarding `log` crate records, for a plugin: the process has
-	/// one `log` logger, and it is the host's to set, even after loading us.
-	#[cfg(feature = "_plugin")]
-	pub fn init_tracing(&self) -> crate::Result<()> {
-		tracing::subscriber::set_global_default(self.process()?).map_err(|e| crate::Error::SetSubscriber(e.to_string()))
-	}
-
-	/// [`init`](Self::init), returning a handle that changes the level while the process runs.
+	/// The subscriber [`init`](Self::init) installs, for you to install, logging through `output`.
 	///
-	/// Events the filter can't rule out up front take a read lock, so prefer `init` when the level is fixed.
+	/// `output` is any [`Layer`]. It sees only what the level, `RUST_LOG`, and the caps on noisy
+	/// dependencies let through, but escapes nothing by itself. To log to more than one place, join
+	/// layers with [`Layer::and_then`], including [`Log::output`] to keep the usual one.
 	///
-	/// 0.23 removes this: [`init`](Self::init) returns the handle instead.
-	pub fn init_handle(&self) -> crate::Result<LogHandle> {
-		let filter = self.filter(std::env::var("RUST_LOG").ok().as_deref())?;
-		let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
-		subscriber(filter, process_output(self)?)
-			.try_init()
-			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
-
-		Ok(LogHandle(handle))
+	/// A plugin installs it with [`tracing::subscriber::set_global_default`], which fails if the
+	/// host already has a subscriber and never touches the process's one `log` logger, which is the
+	/// host's to set:
+	///
+	/// ```
+	/// let log = moq_tokio::Log::default();
+	/// let (subscriber, _handle) = log.subscriber(log.output()?)?;
+	/// // Keep the host's subscriber if it has one.
+	/// let _ = tracing::subscriber::set_global_default(subscriber);
+	/// # Ok::<_, moq_tokio::Error>(())
+	/// ```
+	pub fn subscriber<L>(
+		&self,
+		output: L,
+	) -> crate::Result<(
+		impl tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync + use<L>,
+		LogHandle,
+	)>
+	where
+		L: Layer<Registry> + Send + Sync,
+	{
+		self.subscriber_with(std::env::var("RUST_LOG").ok().as_deref(), output)
 	}
 
-	/// The subscriber for this process: its `RUST_LOG`, logging to stderr or logcat.
-	fn process(&self) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<>> {
-		self.subscriber(std::env::var("RUST_LOG").ok().as_deref(), process_output(self)?)
+	/// Where [`init`](Self::init) logs, in the configured format: logcat on Android, so ADB and
+	/// Android Studio show it, else stderr.
+	pub fn output(&self) -> crate::Result<impl Layer<Registry> + Send + Sync + use<>> {
+		#[cfg(target_os = "android")]
+		{
+			if self.format == LogFormat::Json {
+				return Err(crate::Error::LogFormatUnavailable(
+					"JSON logging is not supported on Android",
+				));
+			}
+			tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))
+		}
+
+		#[cfg(not(target_os = "android"))]
+		match self.format {
+			LogFormat::Text => Ok(Box::new(output(std::io::stderr)) as Output),
+			LogFormat::Json => {
+				#[cfg(feature = "json")]
+				{
+					Ok(Box::new(json_output(std::io::stderr)) as Output)
+				}
+				#[cfg(not(feature = "json"))]
+				{
+					Err(crate::Error::LogFormatUnavailable(
+						"JSON logging requires the moq-tokio `json` feature",
+					))
+				}
+			}
+		}
 	}
 
-	/// What [`init`](Self::init) installs for a `RUST_LOG` value, logging through `output`.
-	fn subscriber<L>(
+	/// [`subscriber`](Self::subscriber) for a `RUST_LOG` value.
+	///
+	/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
+	/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
+	fn subscriber_with<L>(
 		&self,
 		rust_log: Option<&str>,
 		output: L,
-	) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
+	) -> crate::Result<(
+		impl tracing::Subscriber + for<'span> LookupSpan<'span> + Send + Sync + use<L>,
+		LogHandle,
+	)>
 	where
-		L: tracing_subscriber::Layer<Filtered> + Send + Sync,
+		L: Layer<Registry> + Send + Sync,
 	{
-		Ok(subscriber(self.filter(rust_log)?, output))
-	}
-
-	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
-		#[cfg(feature = "env-filter")]
-		let directives = Directives::builder()
-			.with_default_directive(self.level().into())
-			.parse_lossy(rust_log.unwrap_or_default());
-		#[cfg(not(feature = "env-filter"))]
-		let directives = targets(rust_log, self.level())?;
+		let rust_log = rust_log.unwrap_or_default();
+		let (filter, handle): (Box<dyn Layer<Capped> + Send + Sync>, _) = match directives(rust_log)? {
+			Some(directives) => (Box::new(directives), LogHandle(None)),
+			None => {
+				let (level, handle) = reload::Layer::new(self.level());
+				(Box::new(Threshold(level)), LogHandle(Some(handle)))
+			}
+		};
 
 		// Only plain directives that name QUIC raise the ceiling. The full filter still
 		// decides whether to log, including any span and field directives.
 		let overrides = rust_log
-			.unwrap_or_default()
 			.split(',')
 			.map(str::trim)
 			.filter(|directive| !directive.contains(['[', '{']))
@@ -187,56 +259,12 @@ impl Log {
 			.flatten()
 			.filter(|(target, _)| names_quic(target))
 			.collect();
-		Ok(directives.and_then(QuicCaps(overrides)))
-	}
-}
 
-/// The registry under `filter`, a [`Filter`] or a layer holding one, logging through `output`.
-///
-/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
-/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
-fn subscriber<F, L>(filter: F, output: L) -> impl tracing::Subscriber + Send + Sync + use<F, L>
-where
-	F: tracing_subscriber::Layer<Capped> + Send + Sync,
-	L: tracing_subscriber::Layer<Filtered<F>> + Send + Sync,
-{
-	tracing_subscriber::registry()
-		.with(FilterFn::new(within_caps as fn(&tracing::Metadata<'_>) -> bool))
-		.with(filter)
-		.with(output)
-}
-
-/// Where this process logs: logcat on Android, so ADB and Android Studio show it, else stderr.
-fn process_output<F>(log: &Log) -> crate::Result<Box<dyn Layer<Filtered<F>> + Send + Sync + 'static>>
-where
-	F: tracing_subscriber::Layer<Capped> + Send + Sync,
-{
-	#[cfg(target_os = "android")]
-	{
-		if log.format == LogFormat::Json {
-			return Err(crate::Error::LogFormatUnavailable(
-				"JSON logging is not supported on Android",
-			));
-		}
-		let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
-		Ok(Box::new(output))
-	}
-
-	#[cfg(not(target_os = "android"))]
-	match log.format {
-		LogFormat::Text => Ok(Box::new(output(std::io::stderr))),
-		LogFormat::Json => {
-			#[cfg(feature = "json")]
-			{
-				Ok(Box::new(json_output(std::io::stderr)))
-			}
-			#[cfg(not(feature = "json"))]
-			{
-				Err(crate::Error::LogFormatUnavailable(
-					"JSON logging requires the moq-tokio `json` feature",
-				))
-			}
-		}
+		let subscriber = tracing_subscriber::registry()
+			.with(Box::new(output) as Output)
+			.with(FilterFn::new(within_caps as fn(&tracing::Metadata<'_>) -> bool))
+			.with(filter.and_then(QuicCaps(overrides)));
+		Ok((subscriber, handle))
 	}
 }
 
@@ -425,7 +453,26 @@ where
 	}
 }
 
-/// The `Targets` filter for a `RUST_LOG` value, else `level`.
+/// The filter for a `RUST_LOG` value, or `None` when it holds no directive to override the level.
+#[cfg(feature = "env-filter")]
+fn directives(rust_log: &str) -> crate::Result<Option<Directives>> {
+	use tracing_subscriber::filter::Directive;
+
+	// Prints each directive it ignores, so parse even a value with nothing else.
+	let filter = Directives::builder().parse_lossy(rust_log);
+	let any = rust_log
+		.split(',')
+		.any(|directive| !directive.is_empty() && directive.parse::<Directive>().is_ok());
+	Ok(any.then_some(filter))
+}
+
+/// The filter for a `RUST_LOG` value, or `None` when it holds no directive to override the level.
+#[cfg(not(feature = "env-filter"))]
+fn directives(rust_log: &str) -> crate::Result<Option<Directives>> {
+	targets(rust_log)
+}
+
+/// The `Targets` filter for a `RUST_LOG` value, or `None` when it holds no directive.
 ///
 /// Empty directives, such as a trailing comma leaves, are skipped: `Targets` would read
 /// one as a global `error`. A span or field filter is an error: `Targets` would read
@@ -434,9 +481,8 @@ where
 	all(feature = "env-filter", not(test)),
 	expect(dead_code, reason = "only the build without env-filter logs through it")
 )]
-fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<Targets> {
+fn targets(rust_log: &str) -> crate::Result<Option<Targets>> {
 	let directives: Vec<&str> = rust_log
-		.unwrap_or_default()
 		.split(',')
 		.map(str::trim)
 		.filter(|directive| !directive.is_empty())
@@ -447,8 +493,8 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<Targets>
 		)));
 	}
 	Ok(match directives.is_empty() {
-		true => Targets::new().with_default(level),
-		false => directives.join(",").parse()?,
+		true => None,
+		false => Some(directives.join(",").parse()?),
 	})
 }
 
@@ -470,11 +516,10 @@ fn names_quic(target: &str) -> bool {
 
 /// Broad levels stop at info for QUIC, even under a parent directive like `kuic=trace` or
 /// `moq_tokio=trace`.
-#[derive(Debug)]
 struct QuicCaps(Targets);
 
-impl Layer<Capped> for QuicCaps {
-	fn enabled(&self, metadata: &tracing::Metadata<'_>, _: tracing_subscriber::layer::Context<'_, Capped>) -> bool {
+impl<S: tracing::Subscriber> Layer<S> for QuicCaps {
+	fn enabled(&self, metadata: &tracing::Metadata<'_>, _: tracing_subscriber::layer::Context<'_, S>) -> bool {
 		*metadata.level() <= Level::INFO
 			|| !is_quic(metadata.target())
 			|| self.0.would_enable(metadata.target(), metadata.level())
@@ -493,7 +538,7 @@ const CAPS: [(&str, LevelFilter); 7] = [
 	("runtime", LevelFilter::INFO),
 ];
 
-/// Keep caps outside the reloadable filter, where a more specific directive could override them.
+/// Keep caps outside the `RUST_LOG` filter, where a more specific directive could override them.
 fn within_caps(metadata: &tracing::Metadata<'_>) -> bool {
 	hides_camera_urls(metadata)
 		&& CAPS
