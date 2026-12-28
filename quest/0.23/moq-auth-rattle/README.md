@@ -16,9 +16,8 @@ Decided 2026-12-26 (maintainer), moved to `0.23.x` on 2026-12-28 (`0.23` audit &
 Decided 2026-12-27 (afk-unsure, /quest-afk, per [#14480](https://github.com/moq-dev/moq/issues/14480)):
 - ✅ Drop the sequential [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539) gate so these prerequisites run on `x86_64-linux` and `aarch64-linux` (`azure-arm`) in parallel with `moq-dev/kodecs#642` as soon as bwrap-free `snek-v0.2.0` publishes (rejected: waiting sequentially for `moq-dev/kodecs#539`).
 
-Sequential order:
-1. [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.23/moq-auth-rattle/toolchain-and-ci.md)
-2. [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md)
+Remaining:
+- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md)
 
 ## Related
 

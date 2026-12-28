@@ -32,6 +32,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Language bindings | [`rs/moq-ffi`](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi), [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq), then `py/`, `swift/`, `kt/`, `go/`, or `cpp/moq/` | [Binding layers](/lib/layers) |
 | Rooms, chat, and application data | [`js/room`](https://github.com/moq-dev/moq/tree/main/js/room), `rs/moq-json`, `js/json` | [Rooms](/lib/js/room), [JSON tracks](/lib/js/json) |
 | Paths, transport traits, relay route selection (sans-IO), and the Kixel link with its tunnels and datagram flows | [`rs/kixel-net`](https://github.com/moq-dev/moq/tree/main/rs/kixel-net), [`rs/moq-net/src/link.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-net/src/link.rs) (MoQ over it, and tracks pushed to a listener) | [Route proof](https://github.com/moq-dev/moq/tree/main/rs/kixel-net/verify), [Kixel draft](/draft/kixel) |
+| Proven [Rattle](https://github.com/anthropics/rattle) crates and their `snek` toolchain | [`rattle`](https://github.com/moq-dev/moq/tree/main/rattle), [`snek.toml`](https://github.com/moq-dev/moq/blob/main/snek.toml) | [Rattle crates](https://github.com/moq-dev/moq/blob/main/rattle/README.md) |
 | Async primitives and deterministic time | [`rs/kio`](https://github.com/moq-dev/moq/tree/main/rs/kio), [`js/clock`](https://github.com/moq-dev/moq/tree/main/js/clock) | [Rust conventions](/lib/rs/#conventions), [clock](/lib/js/clock) |
 
 ## Find the surrounding work

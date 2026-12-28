@@ -48,6 +48,10 @@
       # inputs its own CI tested.
       inputs.flake-utils.follows = "flake-utils";
     };
+    # `snek`, which fetches, proves, and translates the Rattle crates under rattle/. No
+    # follows: like swole, it builds from the inputs its own CI tested. Bump it with
+    # snek.toml, which names the same release (sh/rattle.sh).
+    rattle2.url = "github:kixel-ai/rattle2/snek-v0.2.0";
   };
 
   outputs =
@@ -58,6 +62,7 @@
       rust-overlay,
       quest,
       swole,
+      rattle2,
       ...
     }:
     let
@@ -451,6 +456,9 @@
         overlayPkgs = pkgs.extend self.overlays.default;
 
         quest-cli = quest.packages.${system}.default;
+
+        # In the shells whose workflows build and publish moq-auth.
+        snek = rattle2.packages.${system}.snek;
 
         ffiDeps = cppDeps ++ ktDeps ++ goDeps;
 
@@ -858,12 +866,12 @@
           base = mkDevShell { };
           rs = mkDevShell {
             rust = true;
-            packages = rustDeps ++ gstreamerDeps;
+            packages = rustDeps ++ gstreamerDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "rs";
           };
           js = mkDevShell {
             browser = true;
-            packages = jsDeps;
+            packages = jsDeps ++ [ snek ];
             env.IN_MOQ_NARROW_SHELL = "js";
           };
           ffi = mkDevShell {
@@ -885,6 +893,7 @@
               ++ infraDeps
               ++ packagingDeps
               ++ lintDeps
+              ++ [ snek ]
               # Installer tests use dash.
               ++ [ pkgs.dash ]
               # bench/run.sh uses setsid and taskset for builds, perf and jeprof for profiling.

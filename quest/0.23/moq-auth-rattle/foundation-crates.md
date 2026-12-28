@@ -26,10 +26,6 @@ Non-goals: replacing hand-written `rs/kio` or `rs/kixel-net` with Rattle codegen
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.23/moq-auth-rattle/toolchain-and-ci.md) - provides root `snek.toml`, `snek` in `flake.nix`, and `sh/dispatch.sh` `rattle` verification
-
 ## Related
 
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue

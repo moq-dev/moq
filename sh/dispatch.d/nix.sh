@@ -5,7 +5,7 @@
 # Rust source is compiled below. Nix reads Cargo metadata, packaging inputs,
 # and its own modules and test helpers; those still gate the full flake.
 module flake '(^\.cargo/|^rs/.*\.(toml|txt|ptx|spv|in)$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^flake\.lock$|^nix/|\.nix$)' \
-    tools='nix' flake=swole
+    tools='nix' flake='swole rattle2'
 module nix '\.nix$' \
     tools='nixfmt' fix full='^flake\.lock$'
 

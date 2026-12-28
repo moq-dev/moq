@@ -25,3 +25,20 @@ jobs:
       - uses: ./.github/actions/just
       - shell: bash
         run: just gh action-smoke
+
+  # Each platform's release archive, on the images that build moq-auth without Nix.
+  snek:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - uses: ./.github/actions/snek
+      - shell: bash
+        run: just rattle
