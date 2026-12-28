@@ -17,6 +17,7 @@ use super::{
 use crate::{
 	Duration, Instant, TransportError, VarInt,
 	crypto::Keys,
+	endpoint::Arrival,
 	frame::{self, NewConnectionId},
 	packet::{InitialPacket, SpaceId},
 	path::Id as PathId,
@@ -52,7 +53,7 @@ pub(super) enum Step {
 #[must_use]
 pub(crate) struct Promote {
 	pub(super) now: Instant,
-	pub(super) arrival: Option<Instant>,
+	pub(super) arrival: Option<Arrival>,
 	pub(super) remote: SocketAddr,
 	pub(super) local_ip: Option<IpAddr>,
 	pub(super) ecn: Option<EcnCodepoint>,

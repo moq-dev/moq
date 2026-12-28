@@ -1829,9 +1829,21 @@ pub struct Received {
 	pub ecn: Option<EcnCodepoint>,
 	/// The datagram's payload, which may hold several coalesced QUIC packets
 	pub data: BytesMut,
-	/// When the datagram arrived, as precisely as the socket knows, or `None` to report no
-	/// receive timestamp for it to a peer that asks for them
-	pub arrival: Option<Instant>,
+	/// When the datagram arrived, or `None` if the socket doesn't know, which measures its ACK
+	/// Delay from the `now` it is handled at and reports no receive timestamp for it
+	pub arrival: Option<Arrival>,
+}
+
+/// When a [`Received`] datagram arrived
+///
+/// A GRO batch has one stamp for all its datagrams, so each carries the same `at`, and only the
+/// first is one to `report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+	/// When it arrived, as precisely as the socket knows, which its ACK Delay counts from
+	pub at: Instant,
+	/// Whether to report `at` as its receive timestamp, to a peer that asks for them
+	pub report: bool,
 }
 
 /// An outgoing connection for [`Endpoint::connect`]

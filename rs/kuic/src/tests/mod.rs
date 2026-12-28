@@ -27,7 +27,7 @@ use crate::{
 	cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
 	congestion::{self, Controller, Factory, Metrics},
 	connection::{Connection, Error as ConnectionError, waits::Counter},
-	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
+	endpoint::{Accepting, Arrival, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::FrameType,
 	packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PartialDecode, SpaceId},
 	range_set::ArrayRangeSet,

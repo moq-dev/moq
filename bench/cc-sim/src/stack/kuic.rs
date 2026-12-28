@@ -11,7 +11,7 @@ use kio::Waiter;
 use kuic::{
 	EcnCodepoint, Limits, client,
 	connection::Connection,
-	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
+	endpoint::{self, Arrival, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	send, server,
 	stream::{Dir, Id as StreamId},
 	transport,
@@ -160,7 +160,7 @@ impl super::Pair for Pair {
 			local_ip: None,
 			ecn: Some(if ce { EcnCodepoint::Ce } else { EcnCodepoint::Ect0 }),
 			data: BytesMut::from(data),
-			arrival: Some(now),
+			arrival: Some(Arrival { at: now, report: true }),
 		};
 		let mut buf = Vec::new();
 		match peer.endpoint.handle(now, received, &mut buf) {

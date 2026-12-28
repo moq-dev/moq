@@ -21,6 +21,7 @@ mod datagram_tracks;
 mod dialer;
 mod failover;
 mod fresh_port;
+mod gro_arrival;
 mod keylog;
 mod local_reader;
 mod max_age;

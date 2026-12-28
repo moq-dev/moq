@@ -628,7 +628,10 @@ impl TestEndpoint {
 					local_ip: self.local_ip,
 					ecn,
 					data: packet,
-					arrival: Some(recv_time),
+					arrival: Some(Arrival {
+						at: recv_time,
+						report: true,
+					}),
 				},
 				&mut buf,
 			) {

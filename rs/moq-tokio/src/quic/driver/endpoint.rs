@@ -18,7 +18,7 @@ use bytes::BytesMut;
 use kuic::{
 	ConfigError, EndpointEvent, client,
 	connection::Error as ConnectionError,
-	endpoint::{ConnectionHandle, DatagramEvent, Received},
+	endpoint::{Arrival, ConnectionHandle, DatagramEvent, Received},
 };
 use kuic_sock::udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1130,12 +1130,14 @@ impl RecvState {
 					for meta in metas.iter().take(msgs) {
 						let mut data = self.datagrams.split_to(meta.len);
 						// The kernel's stamp, or the receive's own instant without one. One stamp
-						// covers a GRO batch, so only its first datagram reports an arrival.
-						let mut arrival = Some(
-							meta.timestamp
+						// covers a GRO batch, so only its first datagram reports it.
+						let mut arrival = Arrival {
+							at: meta
+								.timestamp
 								.and_then(|ts| self.wall.map(kio::clock::Wall::UNIX_EPOCH.checked_add(ts)?))
 								.unwrap_or(received),
-						);
+							report: true,
+						};
 						while !data.is_empty() {
 							let buf = data.split_to(meta.stride.min(data.len()));
 							if !data.is_empty() {
@@ -1153,8 +1155,9 @@ impl RecvState {
 								local_ip: meta.dst_ip,
 								ecn: meta.ecn.map(proto_ecn),
 								data: buf,
-								arrival: arrival.take(),
+								arrival: Some(arrival),
 							};
+							arrival.report = false;
 							received_connection_packet |= Self::handle(
 								&mut self.incoming,
 								&mut self.connections,
@@ -1266,7 +1269,7 @@ impl RecvState {
 							data: self.datagrams.split(),
 							// When the forward reached this server: the hop between servers is
 							// part of the client's path now, and their clocks are not shared.
-							arrival: Some(now),
+							arrival: Some(Arrival { at: now, report: true }),
 						};
 						Self::handle(&mut self.incoming, &mut self.connections, endpoint, now, received, slot);
 					}

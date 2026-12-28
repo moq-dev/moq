@@ -12,6 +12,7 @@ use crate::{
 	Dir, Duration, Instant, Limits, LimitsError, Rate, StreamId, Transmit, TransportError, VarInt, Version,
 	cid_queue::CidQueue,
 	crypto::{self, KeyPair, PacketKey},
+	endpoint::Arrival,
 	frame::{self, Close},
 	packet::{InitialPacket, SpaceId},
 	shared::{ConnectionEvent, ConnectionId, EcnCodepoint, EndpointEvent, EndpointEventInner},
@@ -285,7 +286,7 @@ pub(crate) struct Conn<R: Route> {
 	/// When received 1-RTT packets arrived, kept while the peer asks for receive timestamps
 	receive_timestamps: Option<receive_timestamps::Log>,
 	/// When the datagram being handled arrived, if the socket knows
-	arrival: Option<Instant>,
+	arrival: Option<Arrival>,
 	/// Resends in-flight data to probe for bandwidth while `app_limited`
 	bandwidth_probe: BandwidthProbe,
 	/// Holds sending to a cap below whatever the congestion controller allows

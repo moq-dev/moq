@@ -36,7 +36,7 @@ use crate::{
 	Dir, Duration, EcnCodepoint, Instant, Limits, Side, StreamId, Transmit,
 	cid_generator::ConnectionIdGenerator,
 	connection::{Connection, send},
-	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
+	endpoint::{self, Arrival, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
 	recv,
@@ -620,7 +620,7 @@ impl Pair {
 					local_ip: None,
 					ecn,
 					data,
-					arrival: Some(now),
+					arrival: Some(Arrival { at: now, report: true }),
 				},
 				&mut buf,
 			);
