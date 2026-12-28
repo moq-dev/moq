@@ -153,6 +153,90 @@ async fn audio_groups_close_at_one_hundred_milliseconds() {
 }
 
 #[tokio::test]
+async fn catalog_separates_standard_sections_from_application_json() {
+	use hang::catalog::{BinaryConfig, Echo, Include, Mode, Stats, TextConfig, TextFormat, ThumbnailConfig};
+	use moq_net::path::Relative;
+
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
+	let _status = MoqJsonSnapshotProducer::new(&broadcast, &track, MoqJsonSnapshotConfig { deltas: false }).unwrap();
+	let track = broadcast.publish_track("events".into(), Some(timed_info())).unwrap();
+	let _events = MoqJsonStreamProducer::new(&broadcast, &track).unwrap();
+	let producer = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	producer.set_section("app".into(), r#"{"id":42}"#.into()).unwrap();
+	broadcast
+		.with_state(|state| {
+			let mut catalog = state.catalog.modify(None)?;
+			catalog.text.insert("cc", TextConfig::new(TextFormat::Vtt))?;
+			catalog
+				.thumbnail
+				.insert("poster", ThumbnailConfig::new("image/png", 320, 180))?;
+			catalog.binary.insert("data", BinaryConfig::new(Mode::Stream))?;
+			catalog.stats = Some(Stats::new("metrics"));
+			catalog.echo = Some(Echo::new(Relative::new("feedback").unwrap()));
+			catalog
+				.include
+				.insert("alt".into(), Include::new(Relative::new("alternate").unwrap()));
+			catalog.commit()?;
+			Ok(())
+		})
+		.unwrap();
+
+	let reader = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = reader.next().await.unwrap().unwrap();
+	assert_eq!(catalog.sections, [("app".into(), r#"{"id":42}"#.into())].into());
+	let standard = catalog.standard_sections;
+	let wire = serde_json::to_value(published_catalog(&broadcast)).unwrap();
+	let keys = [
+		"text",
+		"thumbnail",
+		"sync",
+		"json",
+		"binary",
+		"stats",
+		"echo",
+		"include",
+	];
+	assert_eq!(standard.len(), keys.len());
+	for key in keys {
+		assert_eq!(standard[key], wire[key].to_string(), "{key}");
+	}
+	let json: serde_json::Value = serde_json::from_str(&standard["json"]).unwrap();
+	assert_eq!(json["tracks"]["status"]["mode"], "snapshot");
+	assert_eq!(json["tracks"]["events"]["mode"], "stream");
+}
+
+#[tokio::test]
+async fn republishing_audio_catalog_sections_leaves_the_clock_to_the_muxer() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let _audio = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named { name: None },
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let producer = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	producer.set_section("app".into(), "42".into()).unwrap();
+	let reader = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = reader.next().await.unwrap().unwrap();
+	assert_eq!(catalog.audio.len(), 1);
+	let sync: hang::catalog::Timeline = serde_json::from_str(&catalog.standard_sections["sync"]).unwrap();
+	assert!(sync.clock.is_some());
+	assert_eq!(catalog.standard_sections.len(), 1);
+
+	let copy = MoqBroadcastProducer::new().unwrap();
+	let writer = MoqMediaCatalogProducer::new(copy.clone()).unwrap();
+	for (key, value) in catalog.sections {
+		writer.set_section(key, value).unwrap();
+	}
+	assert_eq!(published_catalog(&copy).ext.get("app"), Some(&serde_json::json!(42)));
+}
+
+#[tokio::test]
 async fn catalog_now_fixes_the_clock_for_later_media() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();

@@ -215,6 +215,16 @@ static void on_audio(void *user_data, moq_error *error, moq_audio_consumer *valu
 	on_value(user_data, error, value);
 }
 
+static void on_catalog_consumer(void *user_data, moq_error *error, moq_media_catalog_consumer *value)
+{
+	on_value(user_data, error, value);
+}
+
+static void on_catalog(void *user_data, moq_error *error, moq_catalog *value)
+{
+	on_value(user_data, error, value);
+}
+
 static void on_track(void *user_data, moq_error *error, moq_track_consumer *value)
 {
 	on_value(user_data, error, value);
@@ -425,6 +435,59 @@ static void minted_identity(void)
 	moq_origin_producer_free(origin);
 }
 
+/* A catalog carries the media clock and JSON tracks separately from writable extensions. */
+static void catalog_sections(moq_broadcast_producer *broadcast, moq_broadcast_consumer *remote)
+{
+	const uint8_t aac_lc_stereo[] = {0x12, 0x10};
+	moq_audio_init init = {.format = moq_audio_format_aac(), .data = {aac_lc_stereo, sizeof(aac_lc_stereo)}};
+	moq_media_target target = {.tag = MOQ_MEDIA_TARGET_NAMED};
+	moq_media_track_producer *audio = NULL;
+	ok(moq_media_track_producer_audio(broadcast, &target, &init, &audio), "AAC producer");
+	moq_audio_format_free(init.format);
+	moq_track_info info = moq_track_info_default();
+	info.timescale.has_value = true;
+	info.timescale.value = 1000;
+	moq_track_producer *track = NULL;
+	ok(moq_broadcast_producer_publish_track(broadcast, "events", &info, &track), "events track");
+	moq_json_stream_producer *events = NULL;
+	ok(moq_json_stream_producer_new(broadcast, track, &events), "events producer");
+	moq_track_producer_free(track);
+	moq_media_catalog_producer *writer = NULL;
+	ok(moq_media_catalog_producer_new(broadcast, &writer), "catalog producer");
+	ok(moq_media_catalog_producer_set_section(writer, "app", "42"), "application section");
+
+	result subscribed = {0};
+	moq_task *task = moq_media_catalog_consumer_subscribe(remote, 0, on_catalog_consumer, &subscribed);
+	moq_media_catalog_consumer *reader = await(&subscribed, "subscribe catalog");
+	moq_task_free(task);
+	result next = {0};
+	task = moq_media_catalog_consumer_next(reader, on_catalog, &next);
+	moq_catalog *catalog = await(&next, "read catalog");
+	moq_task_free(task);
+	CHECK(catalog && catalog->audio.len == 1);
+	moq_string_string_map standard = catalog->standard_sections;
+	const char *json = NULL, *sync = NULL;
+	for (size_t i = 0; i < standard.len; i++) {
+		if (strcmp(standard.keys[i], "json") == 0) {
+			json = standard.values[i];
+		} else if (strcmp(standard.keys[i], "sync") == 0) {
+			sync = standard.values[i];
+		}
+	}
+	CHECK(standard.len == 2 && json && sync);
+	CHECK(strcmp(json, "{\"tracks\":{\"events\":{\"mode\":\"stream\"}}}") == 0);
+	CHECK(strstr(sync, "\"clock\""));
+	moq_string_string_map app = catalog->sections;
+	CHECK(app.len == 1 && strcmp(app.keys[0], "app") == 0 && strcmp(app.values[0], "42") == 0);
+	ok(moq_media_catalog_producer_set_section(writer, app.keys[0], app.values[0]), "republish application section");
+
+	moq_catalog_free(catalog);
+	moq_media_catalog_consumer_free(reader);
+	moq_media_catalog_producer_free(writer);
+	moq_json_stream_producer_free(events);
+	moq_media_track_producer_free(audio);
+}
+
 /* Negative controls for `just c sanitize`: each mode commits one fault that one sanitizer reports,
  * and exits 0 if none does, so a lane that stopped instrumenting fails instead of passing. */
 static int fault(int argc, const char *mode)
@@ -571,6 +634,7 @@ int main(int argc, char **argv)
 	task = moq_following_available(following, on_broadcast, &available);
 	moq_broadcast_consumer *remote = await(&available, "available");
 	moq_task_free(task);
+	catalog_sections(broadcast, remote);
 	/* An Opus decoder opens at 48 kHz even when the catalog lists another rate. */
 	moq_track_producer *mic = NULL;
 	ok(moq_broadcast_producer_publish_track(broadcast, "mic", &info, &mic), "publish mic");

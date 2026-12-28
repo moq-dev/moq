@@ -284,7 +284,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Types
 
-- **`media.Catalog`**. `.audio: dict[str, Audio]`, `.video: dict[str, Video]`, `.display`, `.rotation`, `.flip`, `.sections: dict[str, str]` (JSON strings), and `.timestamp: Timestamp`, where on the media timeline it takes effect.
+- **`media.Catalog`**. `.audio: dict[str, Audio]`, `.video: dict[str, Video]`, `.display`, `.rotation`, `.flip`, and `.timestamp: Timestamp`, where on the media timeline it takes effect. Both section maps hold JSON strings. Read standard sections such as `json.loads(catalog.standard_sections["json"])["tracks"]` when present. Only `.sections` contains application extensions you can republish with `producer.set_section(name, json.loads(value))`.
 - **`Timestamp`**. `.value: int` units at `.scale: int | None` units per second, exact at any scale such as 90 kHz. `Timestamp.unscaled(key)` has no scale: on a scale-less track it is a frame's group key or a datagram's key. `Timestamp.from_timedelta(duration)` is exact at microsecond scale; `.to_timedelta()` rounds down to a whole microsecond, and raises `ValueError` when unscaled. A write with a scale of 0 or past `2**62 - 1`, or a value past `2**61 - 1`, raises `Error.TimeOverflow`.
 - **`Frame`**. `.payload: bytes`, `.timestamp: Timestamp`. The unit of every write and every raw read; on a scale-less track the timestamp is `Timestamp.unscaled` at the group key.
 - **`media.MediaFrame`**. `.payload: bytes`, `.timestamp: Timestamp`, `.keyframe: bool`. The frame variant of a media read. `keyframe` marks a group start or video keyframe; for audio it is true only at a group start.

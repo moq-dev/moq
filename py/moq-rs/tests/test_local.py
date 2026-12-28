@@ -380,6 +380,37 @@ async def test_multiple_frames_ordering():
         break
 
 
+async def test_catalog_sections_republish_only_application_extensions():
+    broadcast = moq.BroadcastProducer()
+    audio = moq.media.TrackProducer.audio(
+        broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
+    )
+    timed = moq.TrackInfo(timescale=1_000)
+    status = moq.json.SnapshotProducer(broadcast, broadcast.publish_track("status", timed))
+    events = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", timed))
+    moq.media.CatalogProducer(broadcast).set_section("app", {"id": 42})
+
+    catalog = await moq.media.catalog(broadcast.consume())
+    assert len(catalog.audio) == 1
+    assert catalog.standard_sections.keys() == {"sync", "json"}
+    assert "clock" in json.loads(catalog.standard_sections["sync"])
+    tracks = json.loads(catalog.standard_sections["json"])["tracks"]
+    assert tracks["status"]["mode"] == "snapshot"
+    assert tracks["events"]["mode"] == "stream"
+    assert catalog.sections == {"app": '{"id":42}'}
+
+    copy = moq.BroadcastProducer()
+    producer = moq.media.CatalogProducer(copy)
+    for name, value in catalog.sections.items():
+        producer.set_section(name, json.loads(value))
+    assert (await moq.media.catalog(copy.consume())).sections == catalog.sections
+    copy.close()
+    events.close()
+    status.close()
+    audio.close()
+    broadcast.close()
+
+
 async def test_catalog_update_on_new_track():
     origin = moq.OriginProducer()
     route = origin.route("catalog-update")

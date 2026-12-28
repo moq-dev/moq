@@ -156,10 +156,10 @@ class Catalog:
 
     ``video`` and ``audio`` map catalog IDs to renditions. ``display``, ``rotation`` (clockwise
     degrees), and ``flip`` (horizontal, after rotation) are ``None`` when unspecified.
-    ``sections`` holds the application's top-level catalog keys beyond ``video`` and ``audio``,
-    each value a JSON string to parse yourself. ``timestamp`` is when the catalog takes effect on
-    the media timeline: it describes media at and after it. On a scale-less catalog track it is
-    the :meth:`Timestamp.unscaled` group key, and the catalog applies on arrival.
+    ``sections`` holds application extensions as JSON strings. ``standard_sections`` holds
+    non-empty standard sections such as ``sync`` and ``json`` as read-only JSON strings.
+    ``timestamp`` is when the catalog takes effect on the media timeline. On a scale-less catalog
+    track it is the :meth:`Timestamp.unscaled` group key, and the catalog applies on arrival.
     """
 
     video: dict[str, Video]
@@ -168,6 +168,7 @@ class Catalog:
     rotation: float | None
     flip: bool | None
     sections: dict[str, str]
+    standard_sections: dict[str, str]
     timestamp: Timestamp
 
     @staticmethod
@@ -179,6 +180,7 @@ class Catalog:
             rotation=catalog.rotation,
             flip=catalog.flip,
             sections=catalog.sections,
+            standard_sections=catalog.standard_sections,
             timestamp=Timestamp._from_ffi(catalog.timestamp),
         )
 
@@ -198,7 +200,11 @@ class CatalogProducer:
         self._inner.set_video_properties(properties)
 
     def set_section(self, name: str, value: Any) -> None:
-        """Set an application catalog section from a JSON-serializable value."""
+        """Set an application extension from a JSON-serializable value.
+
+        Republish entries from ``catalog.sections`` with ``set_section(name, json.loads(value))``.
+        Names in ``catalog.standard_sections`` are reserved for their dedicated producers.
+        """
         self._inner.set_section(name, json.dumps(value))
 
     def remove_section(self, name: str) -> None:

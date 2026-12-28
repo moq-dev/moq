@@ -270,15 +270,27 @@ void audio_roundtrip()
 {
 	auto broadcast = ok(moq::BroadcastProducer::init(), "audio broadcast");
 	auto receiver = ok(broadcast->consume(), "audio receiver");
-	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
 	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "audio catalog producer");
 	moq::AudioEncoderInput input{moq::AudioSampleFormat::f32(), 48000, 2};
 	moq::AudioEncoderOutput output{};
 	output.codec = moq::AudioCodec::opus();
 	output.frame_duration = std::chrono::milliseconds(20);
 	auto audio = ok(moq::AudioProducer::init(catalog, {input, output, "tone", nullptr}), "audio producer");
+	moq::TrackInfo info;
+	info.timescale = 1000;
+	auto track = ok(broadcast->publish_track("status", info), "status track");
+	auto status = ok(moq::JsonSnapshotProducer::init(broadcast, track, {}), "status producer");
+	ok(catalog->set_section("app", "42"), "application section");
+	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
 	auto snapshot = ok(catalogs->next().get(), "audio catalog");
 	CHECK(snapshot.has_value());
+	CHECK(snapshot->standard_sections.size() == 2);
+	CHECK(snapshot->standard_sections.at("sync").find("\"clock\"") != std::string::npos);
+	CHECK(snapshot->standard_sections.at("json") == R"({"tracks":{"status":{"mode":"snapshot"}}})");
+	CHECK(snapshot->sections.size() == 1 && snapshot->sections.at("app") == "42");
+	for (const auto &[name, value] : snapshot->sections) {
+		ok(catalog->set_section(name, value), "republish application section");
+	}
 	moq::AudioDecoderOutput decoded{};
 	decoded.format = moq::AudioSampleFormat::f32();
 	CHECK(decoded.format->name() == "f32");

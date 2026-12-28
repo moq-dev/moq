@@ -134,11 +134,15 @@ pub struct MoqCatalog {
 	pub rotation: Option<f64>,
 	/// Whether to flip horizontally after rotation, when specified.
 	pub flip: Option<bool>,
-	/// Untyped application catalog sections, keyed by section name, each value a JSON string.
-	/// These are the top-level catalog keys beyond `video`/`audio`, carried through verbatim
-	/// (parse the JSON yourself). Set them on the publish side with
+	/// Application extensions only, keyed by section name, each value a JSON string.
+	/// Republish these with
 	/// [`set_section`](MoqMediaCatalogProducer::set_section).
 	pub sections: HashMap<String, String>,
+	/// Read-only standard sections as JSON strings, present only when non-empty:
+	/// `text`, `thumbnail`, `sync`, `json`, `binary`, `stats`, `echo`, and `include`.
+	/// Dedicated producers such as [`MoqJsonSnapshotProducer`](crate::json::MoqJsonSnapshotProducer)
+	/// and [`MoqJsonStreamProducer`](crate::json::MoqJsonStreamProducer) publish these.
+	pub standard_sections: HashMap<String, String>,
 	/// When this catalog takes effect on the broadcast's media timeline: it describes media at
 	/// and after this timestamp. On a scale-less catalog track this is the
 	/// [unscaled](MoqTimestamp::unscaled) group key, and the catalog applies on arrival.
@@ -682,20 +686,32 @@ impl MoqVideoInit {
 }
 
 pub(crate) fn convert_catalog(
-	catalog: &moq_mux::catalog::hang::Catalog<moq_mux::catalog::hang::Extra>,
+	mut catalog: hang::Catalog<Extra>,
 	at: moq_net::Timestamp,
-) -> MoqCatalog {
-	let video = catalog
-		.video
+) -> Result<MoqCatalog, MoqError> {
+	// Leave only the other standard sections for Hang's serializer. It owns both
+	// the omission of empty sections and the version tags on individual entries.
+	let video_section = std::mem::take(&mut catalog.video);
+	let audio_section = std::mem::take(&mut catalog.audio);
+	let ext = std::mem::take(&mut catalog.ext);
+	let serde_json::Value::Object(standard) = serde_json::to_value(catalog)? else {
+		unreachable!("a Hang catalog serializes as an object");
+	};
+	let standard_sections = standard
+		.into_iter()
+		.map(|(name, value)| (name, value.to_string()))
+		.collect();
+
+	let video = video_section
 		.renditions
-		.iter()
+		.into_iter()
 		.filter_map(|(name, config)| {
 			Some((
-				name.clone(),
+				name,
 				MoqVideo {
-					label: config.label.clone(),
+					label: config.label,
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
-					track: config.track.clone(),
+					track: config.track,
 					codec: config.codec.to_string(),
 					description: config.description.as_ref().map(|d| d.to_vec()),
 					coded: match (config.coded_width, config.coded_height) {
@@ -716,17 +732,16 @@ pub(crate) fn convert_catalog(
 		})
 		.collect();
 
-	let audio = catalog
-		.audio
+	let audio = audio_section
 		.renditions
-		.iter()
+		.into_iter()
 		.filter_map(|(name, config)| {
 			Some((
-				name.clone(),
+				name,
 				MoqAudio {
-					label: config.label.clone(),
+					label: config.label,
 					broadcast: config.broadcast.as_ref().map(|path| path.as_str().to_string()),
-					track: config.track.clone(),
+					track: config.track,
 					codec: config.codec.to_string(),
 					description: config.description.as_ref().map(|d| d.to_vec()),
 					sample_rate: config.sample_rate,
@@ -743,26 +758,26 @@ pub(crate) fn convert_catalog(
 		})
 		.collect();
 
-	let display = catalog.video.display.as_ref().map(|d| MoqDimensions {
+	let display = video_section.display.map(|d| MoqDimensions {
 		width: d.width,
 		height: d.height,
 	});
 
-	let sections = catalog
-		.ext
+	let sections = ext
 		.iter()
 		.map(|(name, value)| (name.clone(), value.to_string()))
 		.collect();
 
-	MoqCatalog {
+	Ok(MoqCatalog {
 		video,
 		audio,
 		display,
-		rotation: catalog.video.rotation,
-		flip: catalog.video.flip,
+		rotation: video_section.rotation,
+		flip: video_section.flip,
 		sections,
+		standard_sections,
 		timestamp: at.into(),
-	}
+	})
 }
 
 #[cfg(test)]
@@ -907,7 +922,7 @@ mod test {
 			video.preference = preference;
 			catalog.video.renditions.insert(preference.to_string(), video);
 		}
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog.clone(), moq_net::Timestamp::ZERO).unwrap();
 		for (id, video) in &catalog.video.renditions {
 			assert_eq!(converted.video[id].preference, video.preference);
 		}
@@ -925,7 +940,8 @@ mod test {
 		audio.enabled = false;
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
+		assert!(converted.standard_sections.is_empty());
 		assert!(converted.video["active"].enabled);
 		assert!(!converted.video["video"].enabled);
 		assert!(!converted.audio["audio"].enabled);
@@ -948,7 +964,7 @@ mod test {
 		audio.broadcast = Some(moq_net::path::Relative::new("../elsewhere").unwrap());
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		// `path::Relative` strips redundant `.` segments on creation, so the reference crosses as
 		// the normalized form the catalog itself holds. It round-trips: rebuilding a
 		// `path::Relative` from it is a no-op.
@@ -968,7 +984,7 @@ mod test {
 		audio.label = Some("English".to_string());
 		catalog.audio.renditions.insert("audio".to_string(), audio);
 
-		let converted = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let converted = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		assert_eq!(converted.video["video"].label.as_deref(), Some("Main camera"));
 		assert_eq!(converted.audio["audio"].label.as_deref(), Some("English"));
 	}
@@ -1058,6 +1074,9 @@ impl MoqMediaCatalogProducer {
 	}
 
 	/// Set an application catalog section from JSON, refusing reserved section names.
+	///
+	/// Accepts entries from [`MoqCatalog::sections`]. Names in [`MoqCatalog::standard_sections`]
+	/// are reserved for their dedicated producers.
 	///
 	/// `json` is any JSON document. Errors with [`MoqError::Json`] if it doesn't parse, or with
 	/// the reserved-section error if `name` is a reserved Hang or MSF root name,
@@ -1829,7 +1848,7 @@ mod read_tests {
 		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		audio.warmup = Some(WARMUP);
 		catalog.audio.renditions.insert("media".into(), audio);
-		let catalog = convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+		let catalog = convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 		let rendition = MoqRendition::Audio {
 			id: "media".into(),
 			config: catalog.audio["media"].clone(),
@@ -2027,7 +2046,7 @@ impl MoqMediaCatalogConsumer {
 			.reads
 			.wait(|catalog, waiter| Poll::Ready(Ok(ready!(catalog.poll_next(waiter))?)))
 			.await?;
-		Ok(catalog.map(|timed| convert_catalog(&timed.value, timed.at)))
+		catalog.map(|timed| convert_catalog(timed.value, timed.at)).transpose()
 	}
 
 	/// Cancel all current and future `next()` calls.

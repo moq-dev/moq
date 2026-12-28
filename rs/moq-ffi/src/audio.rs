@@ -978,13 +978,13 @@ mod tests {
 
 	#[test]
 	fn audio_selection_round_trips_through_the_catalog() {
-		let mut catalog = moq_mux::catalog::hang::Catalog::default();
 		for (autoselect, preference) in [(false, i32::MIN), (true, 0), (false, i32::MAX)] {
+			let mut catalog = moq_mux::catalog::hang::Catalog::default();
 			let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 			audio.autoselect = autoselect;
 			audio.preference = preference;
 			catalog.audio.renditions.insert("audio".into(), audio);
-			let mut converted = crate::media::convert_catalog(&catalog, moq_net::Timestamp::ZERO);
+			let mut converted = crate::media::convert_catalog(catalog, moq_net::Timestamp::ZERO).unwrap();
 			let config = audio_config(converted.audio.remove("audio").unwrap()).unwrap();
 			assert_eq!((config.autoselect, config.preference), (autoselect, preference));
 		}
