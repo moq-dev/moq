@@ -450,12 +450,36 @@ async fn recorded_ladders() {
 	archives.play("ladders").await;
 }
 
+/// At the 6 s grid line both video segments start with the same GOP, and audio starts
+/// with the group containing the line. FFmpeg can pack a different number of AAC frames
+/// into each PES, so read those first samples from the publisher before asking HLS.
+async fn long_gop_offset(ladder: &Ladder, seconds: u64) -> Duration {
+	let source = ladder.publication.broadcast().consume();
+	let catalog = ladder.catalog.snapshot();
+	let at = moq_net::Timestamp::from_secs(seconds).unwrap();
+	let first = async |name: &str| {
+		let track = source.track(name).unwrap();
+		let key = track.info().await.unwrap().rescale(at).unwrap().value();
+		let start = moq_net::track::Start::Time(key);
+		let mut groups = track.subscribe(start).await.unwrap().ordered();
+		let sample = groups.read_frame().await.unwrap().expect("seeded media");
+		assert!(sample.group <= key, "{name} has no group covering {seconds} s");
+		Duration::try_from(sample.frame.timestamp).unwrap()
+	};
+	let mut videos = catalog.video.renditions.keys();
+	let video = first(videos.next().unwrap()).await;
+	assert_eq!(video, first(videos.next().unwrap()).await);
+	let audio = first(catalog.audio.renditions.keys().next().unwrap()).await;
+	audio - video
+}
+
 /// Live broadcasts, one of 3 s GOPs on the 2 s grid, one declaring its 3 s interval, and one with
 /// 2 s GOPs, followed live and by a range that grows until they end.
 #[tokio::test]
 #[ignore = "runs ffmpeg and Chrome; just test hls-player runs it nightly"]
 async fn long_gops() {
 	const SECONDS: usize = 24;
+	const START: u64 = 6;
 	/// Enough for players to start three target durations behind the live edge.
 	const SEED: usize = 14;
 
@@ -503,13 +527,23 @@ async fn long_gops() {
 	let second_server = ladders.source.server();
 	let second = raised_playlist(&second_server.router()).await;
 	let server = ladders.source.server();
-	let range_master = get(&server.router(), "/long/master.m3u8?start=6").await;
+	let long = ladders
+		.broadcasts
+		.iter()
+		.find(|ladder| ladder.publication.broadcast().info().path.as_str() == "long")
+		.unwrap();
+	let offset = long_gop_offset(long, START).await;
+	let range_master = get(&server.router(), &format!("/long/master.m3u8?start={START}")).await;
 	let range_master = String::from_utf8_lossy(range_master.body());
 	let offsets: Vec<_> = range_master
 		.lines()
 		.filter_map(|line| line.strip_prefix("#EXT-X-START:TIME-OFFSET="))
 		.collect();
-	assert_eq!(offsets, ["1.39467,PRECISE=YES"], "{range_master}");
+	assert_eq!(
+		offsets,
+		[format!("{:.5},PRECISE=YES", offset.as_secs_f64())],
+		"{range_master}"
+	);
 	let shared = first.segments.last().unwrap();
 	let index = second.segments.iter().position(|s| s.uri == shared.uri).unwrap();
 	assert_eq!(

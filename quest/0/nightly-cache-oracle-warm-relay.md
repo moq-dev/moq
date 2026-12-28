@@ -15,7 +15,7 @@ Decided 2026-12-28 (maintainer, `/quest-import` triage of `#14825`): ✅ fix the
 Of the 4 failed jobs in Nightly run [52346473162](https://github.com/moq-dev/moq/actions/runs/52346473162):
 
 - `Features (crates)` and `Features (doc)` are already fixed on `main` by `#14826` (`de39434293`).
-- `Tests (js)` failed ONLY on `player::long_gops`, tracked separately in [hls-long-gops-start-offset.md](/quest/0/hls-long-gops-start-offset.md) (`just js worklet-matrix` passed; its stderr lines were expected negative tests).
+- `Tests (js)` failed only on `player::long_gops`, fixed separately in [#14853](https://github.com/moq-dev/moq/pull/14853).
 - `Tests (seeds)` failed on three deterministic warm-relay breaches at `rs/moq-net/tests/integration/cache_oracle/mod.rs:167` under `KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1 MOQ_CACHE_SEED=651725875 MOQ_CACHE_CASES=3000`:
   1. `a_cache_serves_nothing_past_its_max_age`: `Breach { rule: Ended, how: "read 1 at 16.001s through 1 relays ([Range { start: Oldest, end: Some(2000), ... }]): a warm relay ended None, but a cold one Some(Ok(()))" }`
   2. `a_racing_cache_stays_lawful`: `Breach { rule: Old, how: "read 2 Warm hop 0: gave up 0 past 200ms, which it never was" }` (overlaps `#14495`; keep `#14495` in `## Related` rather than hijacking its broader random-sweep tracking unless this fix proves `#14495` is fully resolved)
@@ -44,7 +44,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix moq-hls long_gops EXT-X-START offset on Linux arm64](/quest/0/hls-long-gops-start-offset.md) - sibling release-blocker from Nightly run 52346473162 `Tests (js)`
 - [Shard slow cache_oracle and kixel-net fuzz tests](/quest/0.22.0/split-slow-cache-oracle-and-kixel-fuzz.md) - keeps `found_bugs_stay_fixed` well under nextest's 60 s kill limit as corpus vectors grow
 - [#14495](https://github.com/moq-dev/moq/issues/14495) - overlaps the `a_racing_cache_stays_lawful` `Rule::Old` breach
 - [#14710](https://github.com/moq-dev/moq/issues/14710) - resembles the `a_cache_changes_no_answer` `Rule::Cached` `Fetch 0` breach (owned by `/quest/0.23/moq-net-redesign/cutover-rs.md`)
