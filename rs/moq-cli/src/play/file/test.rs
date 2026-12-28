@@ -170,6 +170,7 @@ async fn pictures_are_scaled_to_the_file() {
 	let mut writers = Writers {
 		video: Some(Video::Pending(video.clone())),
 		audio: None,
+		progress: None,
 		metrics: Some(crate::metrics::Writer::create(&metrics, "play").unwrap()),
 	};
 	let header = y4m::Header {

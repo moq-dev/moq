@@ -109,6 +109,8 @@ struct Writers {
 	video: Option<Video>,
 	audio: Option<AudioFile>,
 	metrics: Option<metrics::Writer>,
+	#[cfg(test)]
+	progress: Option<kio::Shared<crate::integration::Progress>>,
 }
 
 enum Video {
@@ -231,6 +233,8 @@ async fn record(
 	let writers = Writers {
 		video: video.map(Video::Pending),
 		audio,
+		#[cfg(test)]
+		progress: crate::integration::PROGRESS.try_with(Clone::clone).ok(),
 		metrics: metrics
 			.as_deref()
 			.map(|path| {
@@ -549,6 +553,16 @@ impl Writers {
 			};
 			if written.is_err() {
 				return (self, written);
+			}
+			#[cfg(test)]
+			if let Some(progress) = &self.progress {
+				let mut state = progress.lock();
+				if let Some(Video::Writing(video)) = &self.video {
+					state.presented = video.frames();
+				}
+				if let Some(audio) = &self.audio {
+					state.mixed = audio.writer.frames();
+				}
 			}
 		}
 		(self, Ok(()))

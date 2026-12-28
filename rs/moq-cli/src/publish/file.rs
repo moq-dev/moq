@@ -242,6 +242,12 @@ impl Files {
 	pub(crate) fn testsrc(args: &TestsrcArgs, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<Self> {
 		let source = Pictures::Test(testsrc::Pictures::new(args)?);
 		let mut config = config(&source);
+		#[cfg(test)]
+		if crate::integration::PROGRESS.try_with(|_| ()).is_ok() {
+			// Each picture advances the test clock. Use a synchronous, non-dropping encoder.
+			config.backend = moq_video::encode::Backend::Software;
+			config.frame_drops = moq_video::encode::FrameDrops::Never;
+		}
 		config.bitrate = args.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		let video = Video::new(source, config, args.demand.unwrap_or_default(), bandwidth.clone());
 		let audio = (args.audio != Mode::Off).then(|| {
@@ -333,6 +339,8 @@ impl Files {
 			if let Some(audio) = speaker {
 				finished.audio = Some(audio.producer.finish()?);
 			}
+			#[cfg(test)]
+			crate::integration::progress(|state| state.flushed = true);
 			Ok(finished)
 		}
 		.await;
@@ -503,6 +511,8 @@ impl Ladder {
 				producer.write(frame.clone()).await?;
 			}
 			index += 1;
+			#[cfg(test)]
+			crate::integration::progress(|state| state.encoded = index);
 			// A generated picture is skipped once a newer one is due, as a camera's would be, so an
 			// encoder too slow for the rate lowers it instead of falling ever further behind.
 			if live {
@@ -605,6 +615,8 @@ impl Speaker {
 				// Declares the pause, and stamps the next block written afresh.
 				self.producer.discontinuity()?;
 			}
+			#[cfg(test)]
+			crate::integration::progress(|state| state.captured = index);
 		}
 	}
 }

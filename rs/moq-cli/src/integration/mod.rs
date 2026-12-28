@@ -1,4 +1,4 @@
-//! Tests that run `moq` as a process.
+//! Integration tests of the `moq` commands.
 //!
 //! They live in the binary's own test target rather than `tests/`: an integration test
 //! makes Cargo compile the whole binary a second time without `cfg(test)`. Instead the
@@ -16,6 +16,25 @@ mod report;
 mod rtsp;
 mod stack;
 mod testsrc;
+
+/// Media that has crossed each worker thread, in pictures and sample frames.
+#[derive(Default)]
+pub(crate) struct Progress {
+	pub encoded: u64,
+	pub captured: u64,
+	pub flushed: bool,
+	pub presented: u64,
+	pub mixed: u64,
+}
+
+tokio::task_local! {
+	/// Only the in-process test with a manual clock observes these steps.
+	pub(crate) static PROGRESS: kio::Shared<Progress>;
+}
+
+pub(crate) fn progress(update: impl FnOnce(&mut Progress)) {
+	let _ = PROGRESS.try_with(|state| update(&mut state.lock()));
+}
 
 /// The arguments for dialing a running test relay from a subprocess.
 struct Relay {

@@ -23,6 +23,10 @@ The [JS history-after-live fix](https://github.com/moq-dev/moq/pull/14854)
 drives the manual clock once per drain and uses `fixture()` to release readers
 and relay sessions even when Bun times out a suspended test.
 
+The [CLI testsrc relay test](https://github.com/moq-dev/moq/pull/14860)
+advances a manual clock only after the encoders and file writer have processed
+the media due at each step. A paused clock alone can outrun the codec threads.
+
 Rules every child keeps:
 
 - Prefer a paused clock over wall time, or assert on an event instead of a
