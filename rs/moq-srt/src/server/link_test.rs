@@ -6,6 +6,7 @@ use kuic::sim::Bottleneck;
 use super::pull_test::{GROUP, host, publish};
 use super::test::produce_origin;
 use super::*;
+use crate::Program;
 
 /// The one-way delay of the path, each way.
 const DELAY: Duration = Duration::from_millis(20);

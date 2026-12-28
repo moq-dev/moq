@@ -41,7 +41,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `hls-include-hash`, `hls-server-no-tokio-spawn`, `mux-container-features`,
   `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,
   `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
-  `srt-drop-deprecated-program`, `rtmp-export-source-delay`,
+  `rtmp-export-source-delay`,
   `media-capture-symmetry`, `empty-media-default-features`,
   `video-remove-openh264-decode`, `wgpu-31`,
   `capture-list`, `transcode-warm-pool`,

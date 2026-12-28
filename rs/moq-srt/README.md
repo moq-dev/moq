@@ -32,10 +32,10 @@ the direction and resource come from the SRT stream ID:
 A request waits for its broadcast to be announced, so a player may connect
 before the publisher does. Set `Import::mode` and `Export::passthrough`
 to carry a complete multiplex verbatim, paced by PCR at the negotiated delay.
-In the default mode, a multi-program feed is refused unless
-`Import::program` picks one program (`Program::One(n)`) or every program
-(`Program::All`), which publishes each on its own broadcast under the path:
-`live/cam0/1`, `live/cam0/2`, and so on.
+By default, a multi-program feed is refused. Set `Import::mode` to
+`ImportMode::Semantic(Some(Program::One(n)))` to publish one program or
+`ImportMode::Semantic(Some(Program::All))` to publish each on its own
+broadcast under the path, such as `live/cam0/1` and `live/cam0/2`.
 
 ```rust
 let mut server = moq_srt::Server::bind("0.0.0.0:9000".parse()?, moq_srt::Config::default()).await?;
@@ -111,11 +111,13 @@ Prefer the environment variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
 log only sessions whose handshake succeeded, complete the handshake before
-choosing how to serve the connection.
+choosing how to serve the connection. Leave `encryption` unset on the
+`Import` or `Export` passed to `serve`. Setting it after the handshake aborts
+the connection with `Error::EncryptionOnServe`.
 
 ```rust
 let encryption = passphrase.map(moq_srt::Encryption::new);
-match request.handshake_encryption(encryption.as_ref()).await? {
+match request.handshake(encryption.as_ref()).await? {
     moq_srt::Connected::Publish(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
     moq_srt::Connected::Play(played) => played.serve(moq_srt::Export::new(&consumer, path)).await?,
     _ => {} // Drop unsupported directions.

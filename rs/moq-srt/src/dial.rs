@@ -75,8 +75,7 @@ impl Client {
 	/// Unlike [`Played::serve`](crate::Played::serve), this also pushes a broadcast that already
 	/// finished, while its publisher still serves it.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let encryption = export.encryption()?;
-		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
+		let socket = self.call(Mode::Publish, export.encryption.as_ref()).await?;
 		serve_subscribe(socket, self.addr, export, Join::Any).await
 	}
 
@@ -86,12 +85,10 @@ impl Client {
 	/// The finished broadcast then stays up for the ingest's [linger](moq_mux::Ingest::linger),
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
-		import.selection()?;
-		let encryption = import.encryption()?;
 		let socket = tokio::select! {
 			biased;
 			() = import.ingest.stop.stopped() => return Ok(()),
-			result = self.call(Mode::Request, encryption.as_ref()) => result?,
+			result = self.call(Mode::Request, import.encryption.as_ref()) => result?,
 		};
 		serve_publish(socket, self.addr, import).await
 	}
