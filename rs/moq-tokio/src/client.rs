@@ -347,6 +347,7 @@ impl Config {
 		Ok(Client {
 			moq,
 			peer_node: None,
+			allocator: None,
 			versions,
 			link: None,
 			credentials: Credentials::default(),
@@ -381,6 +382,9 @@ pub struct Client {
 	pub(crate) moq: moq_net::Client,
 	/// The node from [`Client::with_peer_node`], or `None` for a fresh one per [`Connection`](crate::Connection).
 	pub(crate) peer_node: Option<moq_net::NodeId>,
+	/// From [`Client::with_allocator`], or `None` for one per [`Connection`](crate::Connection)
+	/// over its own estimate.
+	pub(crate) allocator: Option<moq_net::bandwidth::Allocator>,
 	/// The single resolved set of protocol versions, used for credentials and moq ALPNs across
 	/// every transport (passed into the QUIC backend's `connect` and used directly for
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Config::init`] so the ALPN list
@@ -472,9 +476,14 @@ impl Client {
 		self
 	}
 
-	/// Share `allocator`'s reservations with every session this client dials.
-	pub(crate) fn with_allocator(mut self, allocator: moq_net::bandwidth::Allocator) -> Self {
-		self.moq = self.moq.with_allocator(allocator);
+	/// Share `allocator`'s reservations with every session this client dials, across every
+	/// [`Connection`](crate::Connection): see [`moq_net::Client::with_allocator`].
+	///
+	/// [`Connection::allocator`](crate::Connection::allocator) is then this one, so a publisher
+	/// that also listens can reserve on one allocator for both. Without it, each connection
+	/// divides its own estimate.
+	pub fn with_allocator(mut self, allocator: moq_net::bandwidth::Allocator) -> Self {
+		self.allocator = Some(allocator);
 		self
 	}
 

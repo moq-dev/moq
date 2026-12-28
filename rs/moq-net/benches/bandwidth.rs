@@ -14,6 +14,9 @@
 //!   track's reader on one connection leaves or returns, then every sender drains its parked
 //!   [`Consumer`]; or every sender reads its slice once. Swept over connections and tracks,
 //!   every track read on every connection, so a cost per connection or per track shows as a slope.
+//! - shared/estimate, shared/audience: one listener's tracks read by several sessions sharing
+//!   its [`Allocator::unlimited`]. The best session's estimate moves, or it pauses or resumes,
+//!   then every sender drains its parked [`Consumer`]. Swept over sessions and tracks.
 //!
 //! Each shape is connections x reservations, priority tiers, idle reservations and
 //! observers per reservation. Every grant, read and polled, is checked against a
@@ -834,6 +837,156 @@ fn lowest_counts(iterations: usize) {
 			}
 		}
 	}
+}
+
+// ── shared ─────────────────────────────────────────────────────────────────
+
+/// Sessions reading one listener's tracks.
+const SHARED_SESSIONS: [usize; 4] = [1, 16, 256, 1_024];
+/// Tracks the listener's encoders reserve.
+const SHARED_TRACKS: [usize; 2] = [1, 16];
+
+/// A listener's encoders following the best of the sessions sharing their allocator.
+struct Shared {
+	/// Each session, ascending by estimate, its estimate, and its reader of the last track.
+	sessions: Vec<(fuzz::Sharer, u64, Option<track::Subscriber>)>,
+	_broadcast: broadcast::Producer,
+	tracks: Vec<track::Producer>,
+	reservations: Vec<Reservation>,
+	observers: Vec<Observer>,
+	park: kio::Park,
+	waker: Waker,
+}
+
+impl Shared {
+	fn new(sessions: usize, tracks: usize) -> Self {
+		let allocator = Allocator::unlimited();
+		let broadcast = broadcast::Info::new().produce();
+		let mut producers = Vec::with_capacity(tracks);
+		let mut reservations = Vec::with_capacity(tracks);
+		let mut observers = Vec::with_capacity(tracks);
+		for index in 0..tracks {
+			let info = track::Info::default().with_max_age(None);
+			let track = broadcast.create_track(format!("t{index}"), info).unwrap();
+			let reservation = allocator.reserve(&track.demand(), Rate::from_kbps(10_000_000));
+			observers.push(Observer {
+				consumer: reservation.consume(),
+				park: kio::Park::default(),
+				last: None,
+			});
+			reservations.push(reservation);
+			producers.push(track);
+		}
+		let last = &producers[tracks - 1];
+		let sessions = (0..sessions)
+			.map(|index| {
+				let sharer = fuzz::Sharer::new(&allocator);
+				let reader = fuzz::watch(last, &sharer.allocator);
+				(sharer, 1_000 + index as u64, Some(reader))
+			})
+			.collect();
+		let mut fixture = Self {
+			sessions,
+			_broadcast: broadcast,
+			tracks: producers,
+			reservations,
+			observers,
+			park: kio::Park::default(),
+			waker: counting_waker(),
+		};
+		for index in 0..fixture.sessions.len() {
+			fixture.turn(index);
+		}
+		fixture.drain();
+		fixture
+	}
+
+	fn turn(&mut self, index: usize) {
+		let (sharer, kbps, _) = &mut self.sessions[index];
+		let cx = Context::from_waker(&self.waker);
+		let _ = self.park.poll(&cx, |waiter| {
+			sharer.turn(Rate::from_kbps(*kbps), waiter);
+			Poll::<()>::Pending
+		});
+	}
+
+	fn drain(&mut self) {
+		for observer in &mut self.observers {
+			observer.drain(&self.waker);
+		}
+	}
+
+	/// The last track alone is read, so it gets the best reading session's whole estimate.
+	fn check(&self) {
+		let reading = self.sessions.iter().filter(|(.., reader)| reader.is_some());
+		let best = reading.map(|(_, kbps, _)| Rate::from_kbps(*kbps)).max();
+		let last = self.reservations.len() - 1;
+		assert_eq!(self.reservations[last].rate(), best);
+		assert_eq!(self.observers[last].last, Some(best));
+	}
+
+	fn run(&mut self, op: SharedOp) {
+		let best = self.sessions.len() - 1;
+		let (sharer, kbps, reader) = &mut self.sessions[best];
+		match op {
+			SharedOp::Estimate => *kbps ^= 1 << 20,
+			SharedOp::Audience => {
+				*reader = match reader.take() {
+					Some(_) => None,
+					None => Some(fuzz::watch(&self.tracks[self.tracks.len() - 1], &sharer.allocator)),
+				}
+			}
+		}
+		self.turn(best);
+		self.drain();
+	}
+}
+
+#[derive(Copy, Clone)]
+enum SharedOp {
+	Estimate,
+	Audience,
+}
+
+fn shared_spreads() -> Vec<Spread> {
+	SHARED_SESSIONS
+		.into_iter()
+		.flat_map(|connections| SHARED_TRACKS.map(|tracks| Spread { connections, tracks }))
+		.collect()
+}
+
+/// A checked fixture for `op`, both directions of its toggle.
+fn shared_checked(spread: Spread, op: SharedOp) -> Shared {
+	let mut fixture = Shared::new(spread.connections, spread.tracks);
+	fixture.check();
+	for _ in 0..2 {
+		fixture.run(op);
+		fixture.check();
+	}
+	fixture
+}
+
+/// One change to the best session, then every sender drains its parked consumer.
+mod shared {
+	use swole::bench;
+
+	use super::{Shared, SharedOp, Spread, shared_checked, shared_spreads};
+
+	macro_rules! shared {
+		($name:ident, $setup:ident, $op:expr) => {
+			fn $setup(spread: Spread) -> Shared {
+				shared_checked(spread, $op)
+			}
+
+			#[bench(args = shared_spreads(), setup = $setup)]
+			fn $name(fixture: &mut Shared) {
+				fixture.run($op);
+			}
+		};
+	}
+
+	shared!(estimate, estimate_fixture, SharedOp::Estimate);
+	shared!(audience, audience_fixture, SharedOp::Audience);
 }
 
 fn main() {

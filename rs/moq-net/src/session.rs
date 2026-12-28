@@ -403,7 +403,9 @@ impl Session {
 	/// Returns `None` if the QUIC backend doesn't support bandwidth estimation.
 	/// Otherwise it holds an estimate from the start, the session's first sample. Holding one
 	/// keeps the session sampling; once none is held the estimate clears, so a consumer taken
-	/// later reads `None` until the next sample.
+	/// later reads `None` until the next sample. So does the first on a session sharing an
+	/// [`unlimited`](bandwidth::Allocator::unlimited) allocator, which samples for it only while
+	/// it counts there.
 	pub fn send_bandwidth(&self) -> Option<bandwidth::Consumer> {
 		self.send_bandwidth.as_ref().map(bandwidth::Weak::consume)
 	}
@@ -670,17 +672,6 @@ impl Session {
 	#[kio::wrapper]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.work.poll_idle(waiter)
-	}
-
-	/// Ready with whether the session is [idle](Self::poll_idle) once that differs from `idle`.
-	///
-	/// For a sender that counts a session only while it carries something, such as a
-	/// listener following the estimates of the sessions that read its tracks.
-	// TODO(#12781): delete once a dynamic `Allocator::lowest` lets a listener drop it.
-	#[cfg(feature = "_relay")]
-	#[kio::wrapper]
-	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
-		self.work.poll_idle_changed(waiter, idle)
 	}
 
 	/// Ready once the session has delivered the initial announcements of every prefix it
@@ -988,10 +979,14 @@ impl Session {
 
 		// Send bandwidth is version-agnostic: it depends on QUIC backend support.
 		// Seeded with the first sample, so a consumer taken before the sampler
-		// first runs reads the estimate instead of `None`.
+		// first runs reads the estimate instead of `None`. One fed to a shared
+		// allocator is sampled as it starts to count, and reads `None` until then.
+		let adoption = bandwidth.adoption().map(Box::new);
 		let (send_bandwidth, send_producer) = if sample.estimated_send_rate.is_some() {
 			let producer = bandwidth::Producer::new();
-			let _ = producer.set(sample.estimated_send_rate);
+			if adoption.is_none() {
+				let _ = producer.set(sample.estimated_send_rate);
+			}
 			(Some(producer.weak()), Some(producer))
 		} else {
 			(None, None)
@@ -1029,6 +1024,7 @@ impl Session {
 			stats: stats.clone(),
 			wire,
 			send_bandwidth: send_producer,
+			adoption,
 			estimate,
 			probe,
 			sampled: None,
@@ -1107,6 +1103,8 @@ pub(crate) struct Supervisor {
 	/// The send-rate estimate channel, when the backend reports one. `None`
 	/// also once every consumer is gone for good.
 	send_bandwidth: Option<bandwidth::Producer>,
+	/// Feeds that estimate to the allocator the session shares, when it follows its sessions'.
+	adoption: Option<Box<bandwidth::Adoption>>,
 	/// Published on change while a consumer exists; see [`Self::poll_sampler`].
 	estimate: Option<kio::Producer<Estimate>>,
 	/// The transport's sender and the targets it probes up to, when it has one.
@@ -1295,6 +1293,7 @@ impl Supervisor {
 		// one that reads `Session::stats()` would deadlock on this cell.
 		let sample = snapshot(&self.session, self.runtime.now());
 		self.stats.lock().sample = sample;
+		self.adoption = None;
 		self.wire.take();
 		let drain = match std::mem::replace(&mut self.drain, Drain::Idle) {
 			Drain::Done(res) => Some(res),
@@ -1373,7 +1372,14 @@ impl Supervisor {
 			}
 		}
 
+		// Before sampling, so a session starting to count is sampled this turn.
+		if let Some(adoption) = &mut self.adoption {
+			adoption.poll(self.send_bandwidth.as_ref(), waiter);
+		}
 		self.poll_sampler(task, waiter);
+		if let Some(adoption) = &mut self.adoption {
+			adoption.publish();
+		}
 
 		if let Some(probe) = &mut self.probe {
 			probe.poll(waiter);

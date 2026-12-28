@@ -243,7 +243,7 @@ struct Serving {
 	shutdown: moq_relay::shutdown::Observer,
 	lan: bool,
 	public_quic: bool,
-	/// The estimate the local publishers follow, from the sessions they publish to.
+	/// The sessions the local publishers follow, when they follow this listener's.
 	inbound: Option<inbound::Inbound>,
 }
 
@@ -306,8 +306,8 @@ impl Serving {
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", lease.granted().root);
 		}
 
-		// Only a session this endpoint publishes to carries the encoders' media, so only its
-		// estimate bounds them and only it probes for their reservations.
+		// Only a session this endpoint publishes to carries the encoders' media, so only it
+		// feeds them its estimate and probes for their reservations.
 		let inbound = self.inbound.as_ref().filter(|_| publish.is_some());
 		if let Some(publish) = publish {
 			request = request.with_publisher(publish);
@@ -325,14 +325,8 @@ impl Serving {
 			.await
 			.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??;
 
-		let supervised = moq_relay::supervise(session.clone(), lease, serving, None);
-		match inbound {
-			Some(inbound) => tokio::select! {
-				result = supervised => result,
-				() = inbound.follow(session) => unreachable!("follows until dropped"),
-			},
-			None => supervised.await,
-		}
+		let _joined = inbound.map(|inbound| inbound.join(session.clone()));
+		moq_relay::supervise(session, lease, serving, None).await
 	}
 }
 
@@ -713,9 +707,11 @@ impl Directions {
 /// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
 /// their peak-hold bitrate so the encoder sees what is left. A `--listen`
-/// publisher follows the lowest send estimate among the inbound sessions it
-/// publishes to (see [`inbound`]), and one that also dials follows the lower of
-/// that and the uplink's. With neither, the allocator is
+/// publisher follows the highest send estimate among the inbound sessions
+/// reading its media (see [`inbound`]). One that also dials follows its uplink
+/// instead while the relay reads that media, so no direct viewer changes what
+/// the relay's audience gets.
+/// With neither, the allocator is
 /// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) and those sources encode
 /// at their configured rate.
 ///
@@ -744,8 +740,8 @@ async fn spawn_moq(
 		None => None,
 	};
 
-	// Only a listener that publishes has encoders to follow its subscribers.
-	let inbound = (moq.serves() && directions.publish).then(inbound::Inbound::new);
+	// Only a listener that publishes has encoders to follow its viewers.
+	let mut inbound = (moq.serves() && directions.publish).then(inbound::Inbound::default);
 	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
@@ -764,17 +760,17 @@ async fn spawn_moq(
 		if directions.consume {
 			dialer = dialer.with_subscriber(origin.clone());
 		}
+		// A report describes the uplink whenever there is one.
+		if let Some(inbound) = inbound.take() {
+			dialer = dialer.with_allocator(inbound.allocator());
+		}
 
 		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
-		// anything connects, and every session probes for its reservations. Publishing both ways,
-		// the encoders follow the lower of the uplink and the listener's subscribers.
-		bandwidth = match &inbound {
-			Some(inbound) => moq_net::bandwidth::Allocator::lowest([reconnect.allocator(), inbound.allocator()]),
-			None => reconnect.allocator(),
-		};
+		// anything connects, and every session probes for its reservations.
+		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
 		tasks.spawn(boxed(|| async move { Ok(closed.await?.closed().await?) }));
 		connection = Some(reconnect);
@@ -793,7 +789,7 @@ async fn spawn_moq(
 /// What [`spawn_moq`] attached to the MoQ network.
 struct Attached {
 	bandwidth: moq_net::bandwidth::Allocator,
-	/// The listener's inbound sessions, when it publishes to them.
+	/// The listener's inbound sessions, for its reports when nothing is dialed.
 	inbound: Option<inbound::Inbound>,
 	origin: moq_net::origin::Producer,
 	/// The client that dialed `--connect`, to close its endpoint on exit.
@@ -939,7 +935,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 struct Attachment<'a> {
 	/// The relay connection, when `--connect` dialed one.
 	connection: Option<&'a moq_tokio::Connecting>,
-	/// The listener's inbound sessions, when it publishes to them.
+	/// The listener's inbound sessions, for its reports when nothing is dialed.
 	inbound: Option<inbound::Inbound>,
 }
 

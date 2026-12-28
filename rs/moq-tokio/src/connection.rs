@@ -1406,9 +1406,11 @@ impl Connection {
 		let send_bandwidth = send_bw.weak();
 		let recv_bandwidth = recv_bw.weak();
 		// Holds the estimate passively: only its reservations request it.
-		let bandwidth = moq_net::bandwidth::Allocator::new(send_bandwidth.consume());
+		let bandwidth =
+			(client.allocator.take()).unwrap_or_else(|| moq_net::bandwidth::Allocator::new(send_bandwidth.consume()));
 		let viewers = moq_net::bandwidth::Viewers::new(recv_bandwidth.clone());
-		let client = client.with_allocator(bandwidth.clone()).with_viewers(viewers.clone());
+		client.moq = client.moq.with_allocator(bandwidth.clone());
+		let client = client.with_viewers(viewers.clone());
 		// Every session of one connection reaches the same peer, so they share one hop: a
 		// route one learned is then never another's to announce, such as a successor's
 		// grant check judging what its draining predecessor learned.
@@ -2020,7 +2022,8 @@ impl Connection {
 	///
 	/// Persistent like the estimate: every session the loop dials probes for these
 	/// reservations, so they survive reconnects. Reservations report `None` while
-	/// disconnected, telling a sender to hold its rate.
+	/// disconnected, telling a sender to hold its rate. It is
+	/// [`Client::with_allocator`](crate::Client::with_allocator)'s when the client was given one.
 	pub fn allocator(&self) -> moq_net::bandwidth::Allocator {
 		self.bandwidth.clone()
 	}

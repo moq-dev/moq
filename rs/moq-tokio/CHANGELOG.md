@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Client::with_allocator` hands every connection a client dials the allocator its publishers reserve on, as `server::Request::with_allocator` does for an accepted session.
+
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.6...moq-tokio-v0.22.7) - 2026-12-26
 
 ### Added

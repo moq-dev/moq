@@ -352,3 +352,83 @@ over_a_link!(
 	probe_samples_leave_the_idle_send_estimate_cleared,
 	send_estimate_resumes_with_a_fresh_sample,
 );
+
+/// Sessions sharing one allocator feed it their estimates only while subscribed to a track
+/// reserved there, and the best of them sets the rate, at once and with nothing polled: a
+/// viewer that pauses stops counting, though it still reads the catalog.
+#[kio::test]
+async fn a_shared_allocator_follows_its_best_reader() {
+	const RATES: [u64; 2] = [1_000_000, 5_000_000];
+	let soon = Duration::from_millis(1);
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
+		let origin = origin();
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let video = broadcast.broadcast().create_track("video", info.clone()).unwrap();
+		let _catalog = broadcast.broadcast().create_track("catalog", info).unwrap();
+		broadcast.announce().unwrap();
+		let allocator = moq_net::bandwidth::Allocator::unlimited();
+		let reservation = allocator.reserve(&video.demand(), Rate::from_bps(10_000_000));
+
+		let mut viewers = Vec::new();
+		for (hop, rate) in (2..).zip(RATES) {
+			let config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+			let (subscribe, driver) = origin::Producer::new(config);
+			support::harness::spawn(driver);
+			let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+			options.server_publish = Some(origin.consume());
+			options.client_subscribe = Some(subscribe.clone());
+			options.stats = MockStats {
+				estimated_send_rate: Some(rate),
+				..STATS
+			};
+			options.server_allocator = Some(allocator.clone());
+			let pair = connect_mock(options).await;
+			let remote = subscribe.consume().request("live", None).await.expect("resolves");
+			let catalog = remote.track("catalog").unwrap().subscribe(None).await.unwrap();
+			viewers.push((pair, remote, catalog));
+		}
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(reservation.rate(), None, "{version}: only catalogs are read");
+		for (pair, ..) in &viewers {
+			let estimate = pair.server.send_bandwidth().expect("transport estimate");
+			assert_eq!(estimate.peek(), None, "{version}: sampled for nothing");
+		}
+
+		let slow = viewers[0].1.track("video").unwrap().subscribe(None).await.unwrap();
+		kio::clock::sleep(soon).await;
+		assert_eq!(reservation.rate(), Some(Rate::from_bps(RATES[0])), "{version}: alone");
+		let fast = viewers[1].1.track("video").unwrap().subscribe(None).await.unwrap();
+		kio::clock::sleep(soon).await;
+		assert_eq!(
+			reservation.rate(),
+			Some(Rate::from_bps(RATES[1])),
+			"{version}: the best"
+		);
+
+		drop(fast);
+		kio::clock::sleep(soon).await;
+		assert_eq!(
+			reservation.rate(),
+			Some(Rate::from_bps(RATES[0])),
+			"{version}: it paused"
+		);
+		drop(slow);
+		kio::clock::sleep(soon).await;
+		assert_eq!(reservation.rate(), None, "{version}: all paused");
+
+		let _fast = viewers[1].1.track("video").unwrap().subscribe(None).await.unwrap();
+		kio::clock::sleep(soon).await;
+		assert_eq!(
+			reservation.rate(),
+			Some(Rate::from_bps(RATES[1])),
+			"{version}: it resumed"
+		);
+		viewers[1]
+			.0
+			.client
+			.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(reservation.rate(), None, "{version}: it left");
+	}
+}

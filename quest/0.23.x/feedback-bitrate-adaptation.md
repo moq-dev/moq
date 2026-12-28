@@ -45,7 +45,3 @@ Public API: additive `Allocator::capped`, `Bandwidth.Allocator.capped`, `Connect
 ## Required
 
 - [Replace .echo broadcasts with feedback over LISTEN/PUBLISH](/quest/0.23/feedback-publish.md) - provides `hang::feedback`, `Hang.Feedback`, and `LISTEN`/`PUBLISH` feedback plumbing
-
-## Related
-
-- [Event-driven listener rate adaptation without bandwidth::Lowest](/quest/0.23/dynamic-allocator-lowest.md) - complementary listener-side event-driven rate adaptation in `moq-cli`

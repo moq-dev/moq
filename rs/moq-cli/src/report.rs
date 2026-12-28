@@ -79,18 +79,19 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 pub struct Uplink {
 	/// The dialed connection, which every transport measurement but the rate comes from.
 	pub connection: Option<Monitor>,
-	/// The listener's inbound sessions, when its encoders follow them.
+	/// The listener's inbound sessions, when nothing is dialed.
 	pub(crate) inbound: Option<Inbound>,
 }
 
 impl Uplink {
-	/// The transport measurements now. The rate is the lowest estimate of any connection the
-	/// media crosses, as the encoders follow: a viewer's, when dialing and listening, can be
-	/// lower than the dialed connection's, which the rest describe.
+	/// The transport measurements now. The rate is the dialed connection's, which the rest
+	/// describe, even while the encoders follow the direct viewers. With nothing dialed, it is
+	/// the best viewer's.
 	pub(crate) fn transport(&self) -> hang::stats::Transport {
 		let mut transport = transport(self.connection.as_ref(), Direction::Send);
-		let inbound = self.inbound.as_ref().and_then(Inbound::lowest).map(Rate::as_bps);
-		transport.rate = transport.rate.into_iter().chain(inbound).min();
+		if let Some(inbound) = &self.inbound {
+			transport.rate = inbound.highest().map(Rate::as_bps);
+		}
 		transport
 	}
 }

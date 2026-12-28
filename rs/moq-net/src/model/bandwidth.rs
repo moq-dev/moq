@@ -20,7 +20,7 @@
 //! which a gateway enforces however its protocol allows.
 
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, BTreeSet},
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
@@ -183,7 +183,8 @@ impl Weak {
 /// the allocator alone is not demand, as holding [`Viewers`] is not.
 ///
 /// A track published over several connections at once follows them all through
-/// [`lowest`](Self::lowest).
+/// [`lowest`](Self::lowest). A listener's encoders follow the best of the sessions reading
+/// them through an [`unlimited`](Self::unlimited) one its sessions share.
 ///
 /// Clones share one registry, so hand a clone to each sender.
 #[derive(Clone)]
@@ -203,6 +204,18 @@ enum Kind {
 struct Divider {
 	estimate: Source,
 	registry: kio::Producer<Registry>,
+	/// The one session this handle is for, when the allocator tells its sessions apart: see
+	/// [`Allocator::adopt`].
+	session: Option<(Side, track::Audience)>,
+}
+
+/// Which end opened a session. The greater side sets the rate of an allocator both share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Side {
+	/// The peer dialed: one viewer.
+	Accepted,
+	/// This end dialed: a relay, with an audience of its own.
+	Dialed,
 }
 
 /// What a [`Divider`] divides, held without requesting it: each reservation mints its own
@@ -213,6 +226,123 @@ enum Source {
 	Whole(kio::ConsumerPassive<State>),
 	/// A reservation's slice, or nothing. A slice's demand is its reservation's.
 	Held(Consumer),
+	/// The highest estimate among the sessions that adopted the allocator.
+	Adopted(Arc<Adopters>),
+}
+
+/// The sessions feeding one allocator their estimates, of which it divides the highest from the
+/// greatest [`Side`] that has a session counting.
+#[derive(Default)]
+struct Adopters {
+	/// The last of `rates`, or `None` while no session counts.
+	estimate: Producer,
+	/// Each counted session's estimate, ordered so the one to divide is last. A dialed session
+	/// without one still outranks the accepted ones, so the senders hold.
+	rates: kio::Lock<BTreeSet<(Side, Option<Rate>, track::Audience)>>,
+}
+
+impl Adopters {
+	/// Move `session`'s estimate from `last` to `rate`, either `None` while it does not count.
+	fn set(&self, (side, audience): (Side, track::Audience), last: Option<Option<Rate>>, rate: Option<Option<Rate>>) {
+		let mut rates = self.rates.lock();
+		if let Some(last) = last {
+			rates.remove(&(side, last, audience));
+		}
+		if let Some(rate) = rate {
+			rates.insert((side, rate, audience));
+		}
+		// Under the lock, so concurrent updates publish in the order they land. Nothing closes
+		// the producer while `self` holds it.
+		let _ = self.estimate.set(rates.last().and_then(|(_, rate, _)| *rate));
+	}
+}
+
+/// One session's estimate in an allocator that follows the sessions sharing it, withdrawn on drop.
+///
+/// It counts only while the session serves a subscription to one of the reserved tracks. A
+/// transport measures its path with the data it sends, so any other session's estimate would
+/// describe the path as it was when media last crossed it.
+pub(crate) struct Adoption {
+	adopters: Arc<Adopters>,
+	session: (Side, track::Audience),
+	/// Whether a reservation wants the estimate.
+	demand: Demand,
+	wanted: bool,
+	registry: kio::Consumer<Registry>,
+	/// The reserved tracks, as of this [`Registry::generation`].
+	tracks: Vec<track::Demand>,
+	generation: Option<u64>,
+	/// Whether the session counts.
+	counts: bool,
+	/// The session's estimate, if its transport has one, held only while it counts: holding it
+	/// is what keeps the session sampling its transport.
+	source: Option<Consumer>,
+	/// What `adopters` counts for this session, if it does.
+	rate: Option<Option<Rate>>,
+}
+
+impl Adoption {
+	/// Start or stop reading `estimate`, the session's own if its transport has one, as it
+	/// starts or stops counting. Call before the session samples, and
+	/// [`publish`](Self::publish) after.
+	pub(crate) fn poll(&mut self, estimate: Option<&Producer>, waiter: &kio::Waiter) {
+		// The producer lives as long as the adopters do, so this drains to pending.
+		while let Poll::Ready(Ok(wanted)) = self.demand.poll_wanted_changed(waiter) {
+			self.wanted = wanted;
+		}
+		self.counts = self.wanted && self.poll_serving(waiter);
+		if !self.counts {
+			self.source = None;
+			self.set(None);
+		} else if self.source.is_none() {
+			self.source = estimate.map(Producer::consume);
+		}
+	}
+
+	/// Count what the session last sampled.
+	pub(crate) fn publish(&mut self) {
+		if self.counts {
+			self.set(Some(self.source.as_ref().and_then(Consumer::peek)));
+		}
+	}
+
+	/// Whether the session serves a subscription to any reserved track, arming `waiter` for
+	/// that to change.
+	fn poll_serving(&mut self, waiter: &kio::Waiter) -> bool {
+		// Never completes, so it is ready only once every allocator is gone.
+		if self.registry.poll(waiter, |_| Poll::<()>::Pending).is_ready() {
+			return false;
+		}
+		let registry = self.registry.read();
+		if self.generation != Some(registry.generation) {
+			self.generation = Some(registry.generation);
+			self.tracks = registry
+				.entries
+				.values()
+				.filter_map(|entry| entry.demand.clone())
+				.collect();
+		}
+		// The tracks are read without the registry's lock.
+		drop(registry);
+		// The first one served decides, and its reader leaving asks the others again.
+		self.tracks
+			.iter()
+			.any(|track| track.poll_state_in(Some(self.session.1), waiter) == track::DemandState::Active)
+	}
+
+	fn set(&mut self, rate: Option<Option<Rate>>) {
+		let last = std::mem::replace(&mut self.rate, rate);
+		if last != rate {
+			tracing::trace!(session = ?self.session, rate = ?rate.flatten(), "adopted send estimate");
+			self.adopters.set(self.session, last, rate);
+		}
+	}
+}
+
+impl Drop for Adoption {
+	fn drop(&mut self) {
+		self.set(None);
+	}
 }
 
 impl Source {
@@ -224,6 +354,7 @@ impl Source {
 				probed: false,
 			},
 			Self::Held(consumer) => consumer.clone(),
+			Self::Adopted(adopters) => adopters.estimate.consume(),
 		}
 	}
 }
@@ -242,6 +373,7 @@ impl Divider {
 		Self {
 			estimate: estimate.into(),
 			registry: kio::Producer::default(),
+			session: None,
 		}
 	}
 
@@ -278,8 +410,13 @@ impl Divider {
 		}
 	}
 
-	/// The connection whose subscriptions gate these reservations, assigned on first ask.
+	/// The audience a session serving these reservations tags its subscriptions with.
 	fn audience(&self) -> track::Audience {
+		self.session.map_or_else(|| self.readers(), |(_, audience)| audience)
+	}
+
+	/// Everyone whose subscriptions gate these reservations, assigned on first ask.
+	fn readers(&self) -> track::Audience {
 		let Ok(mut registry) = self.registry.write() else {
 			unreachable!("the divider holds its own registry producer")
 		};
@@ -414,10 +551,50 @@ impl Allocator {
 					})
 					.into(),
 				registry: divider.registry.clone(),
+				session: divider.session,
 			})),
 			// Its connections bring their own estimates.
 			Kind::Lowest(_) => self.clone(),
 		}
+	}
+
+	/// The registry of a session handed no allocator, whose own estimate
+	/// [`with_estimate`](Self::with_estimate) divides.
+	pub(crate) fn detached() -> Self {
+		Self(Kind::One(Divider::unlimited()))
+	}
+
+	/// This allocator for one more session, opened by `side`, to share. One with no estimate of
+	/// its own takes the session's, through its [`adoption`](Self::adoption).
+	pub(crate) fn adopt(&self, side: Side) -> Self {
+		let mut adopted = self.clone();
+		if let Kind::One(divider) = &mut adopted.0
+			&& matches!(divider.estimate, Source::Adopted(_))
+		{
+			divider.session = Some((side, divider.readers().within()));
+		}
+		adopted
+	}
+
+	/// The session's place among those feeding the allocator it [adopted](Self::adopt), or `None`
+	/// when that divides an estimate of its own.
+	pub(crate) fn adoption(&self) -> Option<Adoption> {
+		let Kind::One(divider) = &self.0 else { return None };
+		let (Source::Adopted(adopters), Some(session)) = (&divider.estimate, divider.session) else {
+			return None;
+		};
+		Some(Adoption {
+			adopters: adopters.clone(),
+			session,
+			demand: adopters.estimate.demand(),
+			wanted: false,
+			registry: divider.registry.consume(),
+			tracks: Vec::new(),
+			generation: None,
+			counts: false,
+			source: None,
+			rate: None,
+		})
 	}
 
 	/// Probe up to `target` instead of the sum of the reservations, or `None` to follow them again.
@@ -452,7 +629,7 @@ impl Allocator {
 		}
 	}
 
-	/// The connection whose subscriptions gate these reservations, for the session serving
+	/// The audience whose subscriptions gate these reservations, for the session serving
 	/// them to tag its own. `None` for an allocator from [`lowest`](Self::lowest), whose
 	/// connections each have their own.
 	// A session tags the subscriptions it serves; the tag is no use to anything else.
@@ -463,14 +640,27 @@ impl Allocator {
 		}
 	}
 
-	/// An allocator with nothing to divide, so every reservation reports `None`.
+	/// An allocator with no estimate of its own, so every reservation reports `None` until a
+	/// session shares it.
 	///
 	/// `None` already means "no opinion, hold your rate" to a sender, so this is what
 	/// a transport with no congestion estimate, a local file, or a test harness wants,
 	/// and it saves every config struct on the way down from being an `Option`. It is
 	/// also [`Default`], so a config that never sets one encodes at its configured rate.
+	///
+	/// Shared with sessions, as by [`Server::with_allocator`](crate::Server::with_allocator), it
+	/// divides the highest send estimate among those subscribed to a track reserved here, so a
+	/// slow reader affects only itself and the senders back off once every reader is slow. A
+	/// session subscribed to none of them does not count, and while none does the reservations
+	/// report `None`. Sessions a [`Client`](crate::Client) dialed set the rate over any a
+	/// [`Server`](crate::Server) accepted, since what a relay receives goes on to its whole
+	/// audience.
 	pub fn unlimited() -> Self {
-		Self(Kind::One(Divider::unlimited()))
+		Self(Kind::One(Divider {
+			estimate: Source::Adopted(Default::default()),
+			registry: kio::Producer::default(),
+			session: None,
+		}))
 	}
 
 	/// Reserve up to `max` for `track`, returning the reservation.
@@ -900,7 +1090,7 @@ struct Registry {
 	limit: Option<Rate>,
 	/// How many sessions probe for these reservations, each through its [`Target`].
 	probes: usize,
-	/// The connection whose subscriptions gate the claims, once a session serves them, or
+	/// The audience whose subscriptions gate the claims, once a session serves them, or
 	/// `None` while every consumer does.
 	audience: Option<track::Audience>,
 	/// Bumped whenever an entry is added, moved or removed, so a [`Plan`] knows the

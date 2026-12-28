@@ -32,7 +32,7 @@ The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadca
 
 `--listen` serves QUIC on UDP and WebSocket fallback on TCP. With `--listen-tls-cert` and `--listen-tls-key`, clients use HTTPS and `wss://`. With `--listen-tls-generate`, clients can fetch `/certificate.sha256` over HTTP to pin the QUIC certificate or connect over `ws://`. Port 0 allocates each port independently. Look for the MoQ address in the first `listening` line and the web address under `kind="http"` or `kind="https"`.
 
-`--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled HTTP connections. `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain. Encoders follow the lowest send estimate among the sessions they publish to so they back off for the most congested subscriber.
+`--listen-timeout` (default `30s`, `none` disables) bounds handshakes, admission, and stalled HTTP connections. `--drain-timeout` (default `10s`, `0s` closes immediately) controls GOAWAY shutdown drain. Encoders follow the best connection among the viewers reading their media, so a slow viewer affects only itself and the bitrate drops once every viewer is slow. With `--connect` too, they follow the relay connection instead while anyone watches through the relay.
 
 ```bash
 # Publish a file via FFmpeg (no re-encoding)

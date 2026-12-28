@@ -134,7 +134,7 @@ pub use messages::{
 	encode_varints,
 };
 pub use origin::{
-	Feeds, Interests, Meter, ProbeTarget, bump_publisher_bytes, feeds, interests, path_meter, session_meter,
+	Feeds, Interests, Meter, ProbeTarget, Sharer, bump_publisher_bytes, feeds, interests, path_meter, session_meter,
 	track_meter, watch,
 };
 pub use receive::{FrameRecv, GroupRecv};

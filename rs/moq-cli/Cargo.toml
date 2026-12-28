@@ -104,8 +104,7 @@ moq-hls = { workspace = true, features = ["server"] }
 # Writes and reads the stats and feedback snapshots.
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
-# `_relay` for `Session::poll_idle_changed`, which `--listen` adaptation follows.
-moq-net = { workspace = true, features = ["_relay"] }
+moq-net = { workspace = true }
 # Cluster, LAN mesh, and inbound `/.cluster` auth.
 moq-relay = { workspace = true }
 moq-rtmp = { workspace = true }

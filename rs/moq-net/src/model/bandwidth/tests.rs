@@ -313,6 +313,11 @@ impl Woken {
 	fn woken(&self) -> bool {
 		self.0.load(std::sync::atomic::Ordering::SeqCst)
 	}
+
+	/// Whether it was woken since the last take.
+	fn take(&self) -> bool {
+		self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+	}
 }
 
 /// Regression: a share whose slice didn't move still has to leave the estimate's
@@ -1128,5 +1133,279 @@ proptest::proptest! {
 		let expected = selected.clone().map(|(rate, _)| bps(rate)).min();
 		proptest::prop_assert_eq!(reservation.rate(), expected);
 		proptest::prop_assert_eq!(reservation.consume().probed(), expected.is_some() && selected.all(|(_, probes)| probes));
+	}
+}
+
+/// One session sharing an allocator that follows its sessions, polled by hand.
+struct Sharing {
+	estimate: Producer,
+	audience: track::Audience,
+	adoption: Adoption,
+}
+
+impl Sharing {
+	fn new(allocator: &Allocator, estimate: Option<Rate>) -> Self {
+		Self::opened_by(Side::Accepted, allocator, estimate)
+	}
+
+	fn opened_by(side: Side, allocator: &Allocator, estimate: Option<Rate>) -> Self {
+		let allocator = allocator.adopt(side);
+		let producer = Producer::new();
+		producer.set(estimate).unwrap();
+		Self {
+			estimate: producer,
+			audience: allocator.audience().expect("one registry"),
+			adoption: allocator.adoption().expect("no estimate of its own"),
+		}
+	}
+
+	/// What the session's driver does each turn, with an estimate that is always sampled.
+	fn turn(&mut self, waiter: &kio::Waiter) {
+		self.adoption.poll(Some(&self.estimate), waiter);
+		self.adoption.publish();
+	}
+}
+
+/// The best session reading a reserved track sets the rate, whichever it reads: a slow viewer
+/// affects only itself, and an idle one, however fast, says nothing of the path now.
+#[test]
+fn sharing_sessions_follow_the_best_reader() {
+	let allocator = Allocator::unlimited();
+	let (_video_broadcast, video) = track(VIDEO);
+	let (_catalog_broadcast, catalog) = track(VIDEO);
+	let reservation = allocator.reserve(&video.demand(), bps(10_000_000));
+	let mut sessions: Vec<_> = [Some(1_000_000), Some(4_000_000), Some(9_000_000), None]
+		.map(|estimate| Sharing::new(&allocator, estimate.map(bps)))
+		.into();
+	let turn = |sessions: &mut Vec<Sharing>| {
+		sessions
+			.iter_mut()
+			.for_each(|session| session.turn(&kio::Waiter::noop()))
+	};
+
+	// A subscription to a track nothing reserved is no reason to count.
+	let _catalogs: Vec<_> = sessions
+		.iter()
+		.map(|session| watched_by(&catalog, session.audience))
+		.collect();
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), None, "nobody reads the video");
+	assert!(
+		sessions.iter().all(|session| !session.estimate.demand().wanted()),
+		"sampled for nothing"
+	);
+
+	let slow = watched_by(&video, sessions[0].audience);
+	turn(&mut sessions);
+	assert_eq!(
+		reservation.rate(),
+		Some(bps(1_000_000)),
+		"alone, the slow one is the best"
+	);
+	let fast = watched_by(&video, sessions[1].audience);
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), Some(bps(4_000_000)));
+	let _unmeasured = watched_by(&video, sessions[3].audience);
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), Some(bps(4_000_000)));
+
+	// The fast one pauses, then the slow one, and the senders hold.
+	drop(fast);
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	drop(slow);
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), None);
+	assert!(!sessions[0].estimate.demand().wanted());
+
+	// One that closes while reading is withdrawn.
+	let _reading = watched_by(&video, sessions[2].audience);
+	turn(&mut sessions);
+	assert_eq!(reservation.rate(), Some(bps(9_000_000)));
+	sessions.remove(2);
+	assert_eq!(reservation.rate(), None);
+}
+
+/// A dialed session sets the rate over any accepted one, faster or slower, but only while it
+/// reads: its relay's audience is why, and an idle relay has none.
+#[test]
+fn a_dialed_session_outranks_the_accepted_while_it_reads() {
+	let allocator = Allocator::unlimited();
+	let (_broadcast, video) = track(VIDEO);
+	let reservation = allocator.reserve(&video.demand(), bps(10_000_000));
+	let mut uplink = Sharing::opened_by(Side::Dialed, &allocator, Some(bps(2_000_000)));
+	let mut viewer = Sharing::new(&allocator, Some(bps(5_000_000)));
+	let _watching = watched_by(&video, viewer.audience);
+	let mut rate = |uplink: &mut Sharing, estimate| {
+		viewer.estimate.set(Some(bps(estimate))).unwrap();
+		uplink.turn(&kio::Waiter::noop());
+		viewer.turn(&kio::Waiter::noop());
+		reservation.rate()
+	};
+	assert_eq!(rate(&mut uplink, 5_000_000), Some(bps(5_000_000)), "nobody relayed");
+
+	let relayed = watched_by(&video, uplink.audience);
+	for estimate in [5_000_000, 1_000_000] {
+		assert_eq!(rate(&mut uplink, estimate), Some(bps(2_000_000)));
+	}
+	// Without an estimate, the relay's audience still keeps the viewer's from applying.
+	uplink.estimate.set(None).unwrap();
+	assert_eq!(rate(&mut uplink, 1_000_000), None);
+
+	drop(relayed);
+	assert_eq!(rate(&mut uplink, 1_000_000), Some(bps(1_000_000)), "it went idle");
+}
+
+/// The sessions share one division: a track any of them reads claims its slice from the others'.
+#[test]
+fn sharing_sessions_divide_one_estimate() {
+	let allocator = Allocator::unlimited();
+	let (_low_broadcast, low) = track(VIDEO);
+	let (_high_broadcast, high) = track(VIDEO);
+	let low_reservation = allocator.reserve(&low.demand(), bps(1_000_000));
+	let high_reservation = allocator.reserve(&high.demand(), bps(4_000_000));
+	let mut sessions = [2_000_000, 3_000_000].map(|estimate| Sharing::new(&allocator, Some(bps(estimate))));
+	let _low = watched_by(&low, sessions[0].audience);
+	let _high = watched_by(&high, sessions[1].audience);
+	// A local reader is no viewer, so its track claims nothing.
+	let (_local_broadcast, local) = track(VIDEO);
+	let _local = local.subscribe(None);
+	let _local_reservation = allocator.reserve(&local.demand(), bps(4_000_000));
+	sessions
+		.iter_mut()
+		.for_each(|session| session.turn(&kio::Waiter::noop()));
+	assert_eq!(low_reservation.rate(), Some(bps(1_000_000)));
+	assert_eq!(high_reservation.rate(), Some(bps(2_000_000)));
+}
+
+/// Nothing but events: a session parked on its turn wakes as a reservation, its reader or the
+/// reader's leaving makes it count or stop, and not for another session's reader.
+#[test]
+fn a_sharing_session_wakes_as_it_starts_and_stops_counting() {
+	let allocator = Allocator::unlimited();
+	let (_broadcast, video) = track(VIDEO);
+	let mut session = Sharing::new(&allocator, Some(bps(1_000_000)));
+	let other = Sharing::new(&allocator, Some(bps(2_000_000)));
+	let reader = watched_by(&video, session.audience);
+	let (woken, waiter) = Woken::new();
+	session.turn(&waiter);
+	woken.take();
+
+	let reservation = allocator.reserve(&video.demand(), bps(10_000_000));
+	assert!(woken.take(), "a reservation");
+	session.turn(&waiter);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	// Taking the estimate may wake its own session once more.
+	session.turn(&waiter);
+	woken.take();
+
+	let elsewhere = watched_by(&video, other.audience);
+	drop(elsewhere);
+	assert!(!woken.take(), "another session's reader");
+
+	drop(reader);
+	assert!(woken.take(), "its reader left");
+	session.turn(&waiter);
+	assert_eq!(reservation.rate(), None);
+	session.turn(&waiter);
+	woken.take();
+	let _reader = watched_by(&video, session.audience);
+	assert!(woken.take(), "its reader came back");
+	session.turn(&waiter);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	session.turn(&waiter);
+	woken.take();
+
+	drop(reservation);
+	assert!(woken.take(), "nothing reserves");
+	session.turn(&waiter);
+	assert!(!session.estimate.demand().wanted());
+}
+
+/// An allocator that brings its own estimate keeps it, whatever sessions share it.
+#[test]
+fn an_estimate_of_its_own_is_kept() {
+	let estimate = Producer::new();
+	for allocator in [
+		Allocator::new(estimate.consume()),
+		Allocator::detached(),
+		Allocator::lowest([]),
+	] {
+		assert!(allocator.adopt(Side::Dialed).adoption().is_none());
+	}
+}
+
+// Random joins, leaves, reads, reservations and estimates, each turned only when woken as a
+// driver is, against the rule computed from scratch.
+proptest::proptest! {
+	#[test]
+	fn sharing_matches_the_best_reader_from_scratch(
+		steps in proptest::collection::vec((0usize..6, 0usize..4, 0usize..3, proptest::option::of(1u64..=1_000)), 1..60),
+	) {
+		const CEILING: u64 = 1_000;
+		let side = |at| if at == 0 { Side::Dialed } else { Side::Accepted };
+		let allocator = Allocator::unlimited();
+		let tracks: Vec<_> = (0..3).map(|_| track(VIDEO)).collect();
+		let mut reservations: [Option<Reservation>; 3] = Default::default();
+		// Each session, its wakeups, its estimate and its reader of each track.
+		type Slot = (Sharing, std::sync::Arc<Woken>, kio::Waiter, Option<u64>, [Option<track::Subscriber>; 3]);
+		let mut sessions: [Option<Slot>; 4] = Default::default();
+		for (op, at, which, rate) in steps {
+			match op {
+				0 => {
+					let sharing = Sharing::opened_by(side(at), &allocator, rate.map(bps));
+					let (woken, waiter) = Woken::new();
+					let mut slot = (sharing, woken, waiter, rate, Default::default());
+					slot.0.turn(&slot.2);
+					sessions[at] = Some(slot);
+				}
+				1 => sessions[at] = None,
+				2 => reservations[which] = Some(allocator.reserve(&tracks[which].1.demand(), bps(CEILING))),
+				3 => reservations[which] = None,
+				4 => if let Some((sharing, _, _, _, readers)) = &mut sessions[at] {
+					readers[which] = match readers[which].take() {
+						Some(_) => None,
+						None => Some(watched_by(&tracks[which].1, sharing.audience)),
+					};
+				},
+				_ => if let Some((sharing, _, waiter, estimate, _)) = &mut sessions[at] {
+					// The sampler moves it within the session's own turn.
+					*estimate = rate;
+					sharing.estimate.set(rate.map(bps)).unwrap();
+					sharing.turn(waiter);
+				},
+			}
+			for (sharing, woken, waiter, _, _) in sessions.iter_mut().flatten() {
+				// A turn may wake its own session as it takes or lets go of the estimate, but settles.
+				let turns = (0..4).take_while(|_| woken.take()).map(|_| sharing.turn(waiter)).count();
+				proptest::prop_assert!(turns < 4, "a session keeps waking itself");
+			}
+
+			let reserved = |index: usize| reservations[index].is_some();
+			let counting: Vec<_> = sessions.iter().enumerate()
+				.filter_map(|(at, slot)| Some((side(at), slot.as_ref()?)))
+				.filter(|(_, (.., readers))| (0..3).any(|index| reserved(index) && readers[index].is_some()))
+				.collect();
+			let dialed = counting.iter().any(|(side, _)| *side == Side::Dialed);
+			let best = counting.iter()
+				.filter(|(side, _)| !dialed || *side == Side::Dialed)
+				.filter_map(|(_, (_, _, _, estimate, _))| *estimate)
+				.max();
+			let read = |index: usize| sessions.iter().flatten().any(|(.., readers)| readers[index].is_some());
+			// Every ceiling is alike, so the division is an even one, odd bits to the last served.
+			let claims = (0..3).filter(|&index| reserved(index) && read(index)).count() as u64;
+			for (index, reservation) in reservations.iter().enumerate() {
+				let Some(reservation) = reservation else { continue };
+				let sharers = claims + u64::from(!read(index));
+				match (reservation.rate(), best) {
+					(rate, None) => proptest::prop_assert_eq!(rate, None),
+					(Some(rate), Some(best)) => {
+						let even = best.min(sharers * CEILING) / sharers;
+						proptest::prop_assert!((even..=even + 1).contains(&rate.as_bps()), "{:?} of {}/{}", rate, best, sharers);
+					}
+					(None, best) => proptest::prop_assert!(false, "no rate with {best:?} read"),
+				}
+			}
+		}
 	}
 }
