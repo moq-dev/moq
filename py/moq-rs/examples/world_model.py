@@ -1,6 +1,6 @@
-"""Stream an interactive world model, steered by the browsers in `demo/world`.
+"""Stream an interactive world model, steered by the browser player in moq-dev/demos (`world/`).
 
-Replace `step` with your model. `demo/world/README.md` documents the tracks.
+Replace `step` with your model. https://github.com/moq-dev/demos/blob/main/world/web/README.md documents the tracks.
 
     python py/moq-rs/examples/world_model.py --url http://localhost:4443
 """

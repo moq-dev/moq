@@ -31,12 +31,12 @@ That is Big Buck Bunny, live from a public relay. Remove `muted` for sound, whic
 
 ### Try It Live
 
-The hosted demos at **[moq.dev/demo](https://moq.dev/demo)** run on the code in this repository:
+The hosted demos at **[moq.dev/demo](https://moq.dev/demo)** run on MoQ (the app demos live in [`moq-dev/demos`](https://github.com/moq-dev/demos)):
 
 - **[Watch](https://moq.dev/watch?project=demo&name=bbb.hang)** & **[Publish](https://moq.dev/publish)**: browser playback (`<moq-watch>`) and webcam publishing (`<moq-publish>`).
 - **[hang.live](https://hang.live)**: multi-party video conferencing with spatial audio and chat, built without WebRTC.
-- **[MoQ Boy](https://moq.dev/boy)**: crowd-controlled Game Boy (video down, button inputs up, sleeps when nobody is watching).
-- **[CARLA Teleoperation](https://moq.dev/carla)**: steer simulated trucks in real time with on-demand cameras, vehicle controls, and telemetry on one connection.
+- **[MoQ Boy](https://moq.dev/boy)** ([source](https://github.com/moq-dev/demos/tree/main/boy)): crowd-controlled Game Boy (video down, button inputs up, sleeps when nobody is watching).
+- **[CARLA Teleoperation](https://moq.dev/carla)** ([source](https://github.com/moq-dev/demos/tree/main/carla)): steer simulated trucks in real time with on-demand cameras, vehicle controls, and telemetry on one connection.
 
 Want a real-world story? See how [autonomous boats run MoQ over cellular and Starlink](https://moq.dev/robotics), or read the [blog](https://moq.dev/blog) ([Replacing WebRTC](https://moq.dev/blog/replacing-webrtc), [Replacing HLS/DASH](https://moq.dev/blog/replacing-hls-dash), [On a Boat](https://moq.dev/blog/on-a-boat)).
 

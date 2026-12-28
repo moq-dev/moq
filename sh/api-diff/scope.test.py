@@ -136,7 +136,7 @@ class ScopeTest(unittest.TestCase):
             "js/net/package.json",
         ):
             self.assertTrue(pick(path, lock=lambda: [])["floors"], path)
-        for path in ("demo/carla/sim/pyproject.toml", "package.json", "Cargo.lock", "rs/net/src/lib.rs"):
+        for path in ("test/other/pyproject.toml", "package.json", "Cargo.lock", "rs/net/src/lib.rs"):
             self.assertFalse(pick(path, lock=lambda: [])["floors"], path)
 
     def test_flake_lock_selects_everything_unless_only_toolless_inputs_moved(self):

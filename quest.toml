@@ -32,7 +32,6 @@ prune_empty_epics = true
 paths = [
     "bench/cc-sim/Cargo.lock",
     "bench/fanout/session/Cargo.lock",
-    "demo/carla/bridge/Cargo.lock",
     "rs/kio/verify/Cargo.lock",
     "rs/kongest/verify/Cargo.lock",
     "rs/moq-net/verify-verus/Cargo.lock",
@@ -182,10 +181,7 @@ paths = [
     "skills/",
     "py/",
     "bench/browser/",
-    "demo/boy/",
     "demo/web/",
-    "demo/carla/web/",
-    "demo/world/",
     "test/",
     "rs/**/*.json",
     "vectors/",

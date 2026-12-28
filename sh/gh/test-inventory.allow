@@ -3,7 +3,6 @@
 # orphan missing here, and fails on an entry that has a caller.
 
 # Need a GPU, a desktop, or a device that no CI runner has.
-ignore demo/carla/bridge/tests/gpu.rs::gpu_video_reaches_the_worker /quest/parked/carla-bridge.md
 ignore rs/moq-transcode/src/tests/vaapi_gpu.rs::an_hevc_source_feeds_h264_fallback_rungs /quest/0.24/gpu-ci.md
 ignore rs/moq-transcode/src/tests/vaapi_gpu.rs::vaapi_fetch_keeps_the_buffered_tail /quest/0.24/gpu-ci.md
 ignore rs/moq-transcode/src/tests/vaapi_gpu.rs::vaapi_live_keeps_the_buffered_tail_in_its_group /quest/0.24/gpu-ci.md

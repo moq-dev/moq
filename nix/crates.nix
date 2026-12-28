@@ -457,14 +457,6 @@ let
       binary = "moq";
       features = [ "jemalloc" ];
     };
-    moq-boy = mkCargo {
-      root = "moq-boy";
-      binary = "moq-boy";
-      features = [
-        "jemalloc"
-        "openh264"
-      ];
-    };
     moq-shaper = mkCargo {
       root = "moq-shaper";
       binary = "moq-shaper";

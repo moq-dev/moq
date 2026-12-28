@@ -172,7 +172,7 @@ module() {
 # Each domain file registers its modules and defines their runners (see step). A
 # change to one selects just the modules it registers, so what is not here
 # never widens a run to everything.
-for domain in rust js ffi demo nix gh docs lint; do
+for domain in rust js ffi nix gh docs lint; do
     # shellcheck source=/dev/null
     source "$domains/$domain.sh"
 done

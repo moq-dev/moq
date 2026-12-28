@@ -4,8 +4,6 @@
 	// and wrangler run, and the pages HTML files load.
 	"entry": [
 		"sh/**/*.{ts,mjs}",
-		"demo/boy/src/worker.ts",
-		"demo/world/smoke.ts",
 		"js/*/bench/**/*.ts",
 		"js/*/examples/*.ts",
 		"js/*/test-dts/*.ts",

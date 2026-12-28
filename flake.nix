@@ -2,7 +2,7 @@
   description = "MoQ - Media over QUIC";
 
   # nix.moq.dev caches the default branch's dev shells, along with moq-relay,
-  # moq, moq-boy and moq-shaper on x86_64 and aarch64 Linux, with a 14-day expiry:
+  # moq and moq-shaper on x86_64 and aarch64 Linux, with a 14-day expiry:
   #   nix run github:moq-dev/moq#moq-relay --accept-flake-config
   # Release Nix retains tagged packages permanently once a release cut
   # carries that workflow from main; earlier tags still build from source.
@@ -681,7 +681,6 @@
             moq-relay
             moq-bench
             moq-shaper
-            moq-boy
             libmoq
             moq-gst
             ;
@@ -910,8 +909,8 @@
         checks = {
           # The per-crate source filter keeps what moq-video embeds.
           package-source-assets = pkgs.runCommand "package-source-assets" { } ''
-            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/frame/nv12_resize.ptx"
-            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/encode/backend/vulkan/nv12.spv"
+            test -f "${overlayPkgs.moq-cli.src}/rs/moq-video/src/frame/nv12_resize.ptx"
+            test -f "${overlayPkgs.moq-cli.src}/rs/moq-video/src/encode/backend/vulkan/nv12.spv"
             touch "$out"
           '';
           # Evaluate every feature override without realizing a Rust derivation.

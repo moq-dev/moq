@@ -17,7 +17,6 @@ default-members = [
     # "rs/libmoq",     # requires C toolchain
     "rs/moq-archive",
     "rs/moq-auth",
-    "rs/moq-boy",
     "rs/moq-audio",
     "rs/moq-bench",
     "rs/moq-cli",
@@ -42,7 +41,6 @@ default-members = [
     "rs/moq-video",
     "rs/moq-watch",
     "rs/moq-webrtc",
-    "rs/moq-world",
     "rs/qmux",
     "rs/test-env",
     # Maturin runs the workspace's `uniffi-bindgen` binary from the root to

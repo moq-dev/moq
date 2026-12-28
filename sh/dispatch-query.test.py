@@ -759,9 +759,8 @@ esac
     def rust_ci(self, just="", extra="rs_cross rs_send_depth", **env):
         """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
-        self.change("demo/justfile")
         (self.repo / "version.json").write_text('{"phase":"additive"}')
-        self.env.update(env, CHECK_MODULES=f"rs {extra} api_diff carla_bridge")
+        self.env.update(env, CHECK_MODULES=f"rs {extra} api_diff")
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
@@ -774,7 +773,6 @@ esac
                 "rs cross-lint-changed",
                 "rs send-depth-changed",
                 "api-diff --deny",
-                "carla bridge-check",
             ],
         )
 
@@ -803,15 +801,15 @@ case "$*" in
         : >"{started}/$1-${{2%% *}}"
         for _ in $(seq 600); do
             set -- "{started}"/*
-            [ "$#" -lt 5 ] || break
+            [ "$#" -lt 4 ] || break
             sleep 0.05
         done
-        [ "$#" -eq 5 ] ;;
+        [ "$#" -eq 4 ] ;;
 esac
 """,
             **env,
         )
-        self.assertEqual(len(calls), 6, calls)
+        self.assertEqual(len(calls), 5, calls)
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
 
     def commit_base(self, *paths):
@@ -938,8 +936,6 @@ esac
         watched = {
             "biome": "biome",
             "bans": "rs bans",
-            "bridge": "carla bridge-check",
-            "carla": "carla check",
             "cpp": "cpp check",
             "cross": "rs cross-lint-changed",
             "depth": "rs send-depth-changed",
@@ -956,20 +952,18 @@ esac
         }
         for path, expected in (
             (".cargo/config", "cross depth flake rust snippets tooling"),
-            (".cargo/config.toml", "bridge cpp cross depth flake go kt rust snippets swift tooling"),
+            (".cargo/config.toml", "cpp cross depth flake go kt rust snippets swift tooling"),
             (".config/hakari.toml", "cross depth rust tooling"),
             (".github/workflows/queue.yml", "biome"),
             (".release-plz.toml", "tooling"),
             ("Cargo.lock", "cross depth flake locks rust tooling"),
-            ("Cargo.toml", "bridge cross depth flake locks rust snippets tooling"),
+            ("Cargo.toml", "cross depth flake locks rust snippets tooling"),
             ("README.md", "js_snippets snippets"),
             ("bench/compare.py", "tooling"),
             ("bun.lock", "biome tooling"),
-            ("clippy.toml", "bridge cross depth rust"),
+            ("clippy.toml", "cross depth rust"),
             ("cpp/moq/FFI_SHA256.json", "biome cpp"),
-            ("demo/carla/bridge/src/main.rs", "bridge"),
-            ("demo/justfile", "bridge carla tooling"),
-            ("demo/python/python.sh", "carla"),
+            ("demo/justfile", "tooling"),
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/snippets/rust.txt", "snippets"),
@@ -987,7 +981,7 @@ esac
             ("package.json", "biome tooling"),
             ("packaging/moq-cli/nfpm.yaml", "biome tooling"),
             ("py/moq-ffi/README.md", "py"),
-            ("py/moq-rs/moq/__init__.py", "carla py"),
+            ("py/moq-rs/moq/__init__.py", "py"),
             ("quest/m1/example.md", ""),
             ("rs/dep/Cargo.toml", "cross depth flake locks rust tooling"),
             ("rs/dep/src/lib.rs", "cross depth rust"),
@@ -997,7 +991,7 @@ esac
             ("rs/moq-net/README.md", "cross depth rust snippets"),
             ("rs/moq-net/src/session.rs", "cross depth rust"),
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
-            ("rust-toolchain.toml", "bridge cross depth flake rust snippets"),
+            ("rust-toolchain.toml", "cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),
@@ -1032,7 +1026,7 @@ esac
         files = sorted((ROOT / "sh/dispatch.d").glob("*.sh"))
         self.assertEqual(
             {file.name for file in files},
-            {"rust.sh", "ffi.sh", "js.sh", "demo.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
+            {"rust.sh", "ffi.sh", "js.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
         )
         for file in files:
             with self.subTest(file=file.name):

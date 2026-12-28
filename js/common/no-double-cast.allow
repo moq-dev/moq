@@ -2,9 +2,6 @@
 # line once it is clean, and never add one.
 bench/browser/page/media.ts
 bench/browser/page/stats.ts
-demo/boy/src/element.test.ts
-demo/carla/web/src/interaction.test.ts
-demo/carla/web/src/truck.test.ts
 infra/go/src/worker.test.ts
 js/auth/src/key.test.ts
 js/browser/src/gesture.test.ts

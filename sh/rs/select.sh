@@ -404,7 +404,7 @@ case "$action" in
             for name in $names; do features+=("workspace-features/$name"); done
         fi
         # Only selected packages can be named directly. Binary-only packages
-        # like moq-boy need their own flags to make Cargo build their tests.
+        # with required features need their own flags to make Cargo build their tests.
         read -ra extra <sh/rs/test-features.txt
         required=$(required_features "$names" tests)
         for feature in "${extra[@]}" $required; do
@@ -495,10 +495,10 @@ case "$action" in
         # moq-cli anyway.
         features=()
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
-        # Cargo skips a target whose required features are off, such as moq-boy's
-        # binary without `openh264`, so turn those on for the selected crates,
-        # as the test build does. cross-lint.sh builds no test or bench, so it
-        # leaves off the features only those need. moq-gst is never built here.
+        # Cargo skips a target whose required features are off, so turn those
+        # on for the selected crates, as the test build does. cross-lint.sh
+        # builds no test or bench, so it leaves off the features only those
+        # need. moq-gst is never built here.
         if [[ "$action" == cross ]]; then built=bins-examples; else built=all; fi
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(

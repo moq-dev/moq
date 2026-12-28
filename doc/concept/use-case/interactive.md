@@ -52,5 +52,5 @@ each viewer a different deadline.
 
 - **Ingest & fan-out**: publish from [OBS](/bin/obs), [SRT](/bin/srt), or [`<moq-publish>`](/lib/js/publish) into [moq-relay](/bin/relay/).
 - **Browser viewer**: embed [`<moq-watch delay="300ms">`](/lib/js/watch) and subscribe to your state track with [`@moq/json`](/lib/js/json).
-- **Auth & reference demo**: grant viewers subscribe-only (or per-bidder publish prefixes) with [Authentication](/guide/auth); see [MoQ Boy](/bin/demo#moq-boy) for a working example.
-- **Input-to-picture latency**: when viewers steer the picture itself, play it at `delay="instant"` and echo each input beside the frame it changed; the [world model demo](/bin/demo#world-model) measures every stage this way.
+- **Auth & reference demo**: grant viewers subscribe-only (or per-bidder publish prefixes) with [Authentication](/guide/auth); see [MoQ Boy](/bin/demo#moq-boy) ([`moq-dev/demos/boy`](https://github.com/moq-dev/demos/tree/main/boy)) for a working example.
+- **Input-to-picture latency**: when viewers steer the picture itself, play it at `delay="instant"` and echo each input beside the frame it changed; the [world model demo](/bin/demo#world-model) ([`moq-dev/demos/world`](https://github.com/moq-dev/demos/tree/main/world)) measures every stage this way.

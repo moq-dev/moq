@@ -20,7 +20,7 @@ Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/
 | `just rs fast <crate> [filter]` | Run one Rust crate's package-scoped nextest loop. |
 | `just js fast <package> [filter]` | Run one JS package's tests, TypeScript check, and changed-file Biome check. |
 | `just pub bbb <url>` | Publish Big Buck Bunny (`tos`, `clock`, `gst`, `hls` also available). |
-| `just relay` / `just boy` | Run a standalone local relay or the [MoQ Boy](/bin/demo) demo. |
+| `just relay` | Run a standalone local relay. |
 
 See [Repository map](/setup/repository) to locate crates, packages, and tests, and [Examples](/setup/examples) for runnable consumers.
 

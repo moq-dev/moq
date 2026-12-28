@@ -506,7 +506,7 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-audio/src/lib.rs", {"moq-audio", "moq-cli"}),
             ("rs/moq-transcode/src/lib.rs", {"moq-transcode", "moq-cli"}),
             ("rs/moq-relay/tests/integration/cluster_drain.rs", {"moq-relay"}),
-            ("rs/moq-boy/src/main.rs", {"moq-boy"}),
+            ("rs/moq-bench/src/main.rs", {"moq-bench"}),
         ):
             with self.subTest(path=path):
                 (call,) = test_calls(self.selected(path, action="test"))
@@ -518,8 +518,8 @@ class SelectTest(unittest.TestCase):
                     self.assertIn(f"workspace-features/{name}", build.split())
                 self.assertTrue(crates <= tested(call), call)
                 self.assertNotIn("moq-net", tested(call))
-        (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
-        self.assertIn("workspace-features/moq-boy", call)
+        (call,) = test_calls(self.selected("rs/moq-bench/src/main.rs", action="test"))
+        self.assertIn("workspace-features/moq-bench", call)
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
         self.assertIn("moq-gst", call.split(" -E ", 1)[0])
 
@@ -1094,13 +1094,6 @@ class SelectTest(unittest.TestCase):
             text=True,
         )
 
-    def test_a_binary_alone_enables_its_required_features(self):
-        # moq-boy's only target is its binary, so without openh264 the build
-        # holds nothing and its tests never run.
-        calls = self.selected("rs/moq-boy/src/main.rs", action="test")
-        (call,) = [call for call in calls if call.startswith("rs test ")]
-        self.assertIn("moq-boy/openh264", call.split(" --features ", 1)[1].split())
-
 
 class MetadataTest(unittest.TestCase):
     def setUp(self):
@@ -1170,6 +1163,34 @@ class MetadataTest(unittest.TestCase):
         (call,) = self.calls.read_text().splitlines()
         self.assertTrue(call.startswith("rs test --package ") and "workspace-features/" in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
+
+    def test_a_binary_alone_enables_its_required_features(self):
+        # A binary-only package with required-features needs those flags enabled
+        # or Cargo builds no targets and its tests never run.
+        metadata = {
+            "workspace_root": "/",
+            "packages": [
+                {
+                    "name": "seed",
+                    "id": "path+file:///rs/seed#1.0.0",
+                    "manifest_path": "/rs/seed/Cargo.toml",
+                    "targets": [
+                        {
+                            "src_path": "/rs/seed/src/main.rs",
+                            "kind": ["bin"],
+                            "test": True,
+                            "required-features": ["openh264"],
+                        }
+                    ],
+                    "dependencies": [],
+                }
+            ],
+        }
+        self.changed.write_text("rs/seed/src/main.rs\n")
+        result = self.run_selection(fixture=metadata)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (call,) = self.calls.read_text().splitlines()
+        self.assertIn("seed/openh264", call.split(" --features ", 1)[1].split())
 
     def test_malformed_metadata_stops_before_running_tests(self):
         for field in ("json", "manifest_path", "workspace_root", "targets", "dependencies"):

@@ -15,7 +15,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` merge-conflict audit): ✅ drop th
 Steps:
 
 1. **Fix concrete stale/broken docs and delete duplicated tables**:
-   - `doc/setup/repository.md`: add the missing non-internal Rust crates (`rs/kuic`, `rs/kuic-sock`, `rs/moq-uring`, `rs/moq-stats`, `rs/moq-gst`, `rs/moq-msf`, `rs/moq-shaper`, `rs/qmux`, `rs/moq-bench`, `rs/moq-boy`, `rs/xtask`) and JS packages (`js/qmux`, `js/msf`, `js/libav`, `js/stats`).
+   - `doc/setup/repository.md`: add the missing non-internal Rust crates (`rs/kuic`, `rs/kuic-sock`, `rs/moq-uring`, `rs/moq-stats`, `rs/moq-gst`, `rs/moq-msf`, `rs/moq-shaper`, `rs/qmux`, `rs/moq-bench`, `rs/xtask`) and JS packages (`js/qmux`, `js/msf`, `js/libav`, `js/stats`).
    - Delete duplicated flag/directory tables and link to `--help` / source: `rs/moq-ffi/README.md:36-46` (stale 7-of-25 file tree), `rs/moq-shaper/README.md:26-44` (hand-written flag table), and `rs/moq-bench/README.md:103-127` (`### Key flags` list).
    - Fix dead/contradictory refs: `doc/lib/js/net.md:48` (`./clock` -> `/lib/js/clock`), `doc/lib/js/watch.md:60` (note `echo` deprecation / `feedback` replacement in 0.23), `js/net/README.md:41-55` (replace `@fails-components/webtransport` with `@moq/web-transport`, matching `doc/lib/js/index.md:64`), `py/moq-rs/README.md:135` + `js/qmux/README.md:52-53` + `js/watch/README.md:68` (bump example version strings to `moq-lite-07`), and `rs/hang/README.md:19` (`We most of the implement` typo).
 2. **Drop `rs/kuic/README.md` carried-changes ledger and extract `rs/kuic/UPSTREAM.md`**:

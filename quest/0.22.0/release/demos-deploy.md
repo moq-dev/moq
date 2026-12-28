@@ -6,7 +6,8 @@ moq.dev's hosted MoQ Boy and CARLA demos work with the versions the cut
 publishes. Neither uses socket endpoints: viewers and drivers publish their
 input as broadcasts under the anonymous viewer prefix, so the auth server
 and the tokens keep the grants that format needs, and the site builds
-`<moq-boy>` from `demo/boy`.
+`<moq-boy>` and `<moq-carla>` from its [`moq-dev/demos`](https://github.com/moq-dev/demos)
+submodule (`boy/web` and `carla/web`).
 
 ## Plan
 
@@ -31,16 +32,16 @@ deploying, since each re-decides its grant rather than restoring it blindly.
 
 The cut publishes no MoQ Boy package
 ([moq-dev/moq#8446](https://github.com/moq-dev/moq/pull/8446), 2026-11-10):
-the `moq-boy` crate is `publish = false` and the element lives in the private
-`demo/boy` (`@moq/demo-boy`), which exports `./element`. The site builds the
-element from its `moq` submodule, and on 2026-11-12 it still lists the
-`moq/js/moq-boy` workspace and imports `@moq/boy/element`, both gone at the
-cut. The demo hosts keep building the emulator from the flake's `moq-boy`
-package.
+`moq-boy`, `@moq/demo-boy`, and CARLA now live in
+[`moq-dev/demos`](https://github.com/moq-dev/demos) against published `moq`
+crates and npm packages, and [moq-dev/moq.dev#425](https://github.com/moq-dev/moq.dev/pull/425)
+switched `moq.dev` to mount them from its `demos` submodule (with `nixos`'s
+CARLA services running from `moq-dev/demos`).
 
 ## Waiting
 
-- Maintainer (action): after the cut publishes, deploy moq.dev:
+- Maintainer (action): after the cut publishes, verify the hosted demos from
+  [`moq-dev/demos`](https://github.com/moq-dev/demos) and `moq.dev`:
   - The auth server's anonymous rules match `demo/relay/prod.toml` as the two
     demo quests leave it: publish under the viewer prefix (`demo/viewer/**`
     unless a demo quest narrowed it), and no `.client/*` or `.server/**`
@@ -48,9 +49,10 @@ package.
   - The emulator's token publishes its game under `demo/boy/` and subscribes
     the viewer prefix; the CARLA worker's token publishes `carla/**` and
     subscribes `viewer/carla/**`, each under the relay's `demo` root.
-  - The site's `moq` submodule moves to the cut, its `moq/js/moq-boy`
-    workspace becomes `moq/demo/boy`, and `src/components/boy.tsx` imports
-    `@moq/demo-boy/element`, keeping `prefix-viewer`.
+  - Deploy `moq.dev` (`release` branch, already mounting `@moq/demo-boy` and
+    `@moq/demo-carla` from its `demos` submodule per
+    [moq-dev/moq.dev#425](https://github.com/moq-dev/moq.dev/pull/425)) and run
+    `moq-boy` / CARLA from `moq-dev/demos`.
 
   Then open both demos in a browser and drive a truck and a game; an agent can
   drive Chrome for that check.

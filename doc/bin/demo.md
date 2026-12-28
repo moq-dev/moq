@@ -5,7 +5,7 @@ description: "Runnable MoQ demos: web player/publisher, rooms, MoQ Boy, a world 
 
 # Demos
 
-Every demo here except [hang.live](#hang-live) runs locally from a checkout (inside `nix develop`), and most are hosted live at [moq.dev](https://moq.dev).
+The web demo runs locally from a `moq-dev/moq` checkout (inside `nix develop`). The standalone application demos (MoQ Boy, World model, and CARLA) live in [`moq-dev/demos`](https://github.com/moq-dev/demos), and most are hosted live at [moq.dev](https://moq.dev).
 
 ## Web demo
 
@@ -17,31 +17,21 @@ A Vite app in [`demo/web/`](https://github.com/moq-dev/moq/tree/main/demo/web) d
 
 ## MoQ Boy
 
-A crowd-controlled Game Boy Color ([moq.dev/boy](https://moq.dev/boy), [`demo/boy`](https://github.com/moq-dev/moq/tree/main/demo/boy)):
-
-```bash
-just boy                        # relay + emulator + browser viewer
-just boy start path/to/game.gb  # run your own ROM
-```
+A crowd-controlled Game Boy Color ([moq.dev/boy](https://moq.dev/boy), [`moq-dev/demos/boy`](https://github.com/moq-dev/demos/tree/main/boy)).
 
 Demonstrates on-demand emulation/encoding (pauses when nobody watches), prefix discovery, and bidirectional JSON command/status tracks alongside live video and audio on one connection.
 
 ## World model
 
-An interactive 3D world that every viewer steers together ([`demo/world`](https://github.com/moq-dev/moq/tree/main/demo/world)):
-
-```bash
-just world                                   # relay + CPU-rendered world + browser viewer
-just world producer http://localhost:4443    # only the world, against any relay
-```
+An interactive 3D world that every viewer steers together ([`moq-dev/demos/world`](https://github.com/moq-dev/demos/tree/main/world)).
 
 The viewer breaks its input-to-canvas latency into render, encode, network, and decode stages. The reference world renders on the CPU, so it needs no GPU.
 
-To plug in your own world model, publish the same tracks through a relay. [`world_model.py`](https://github.com/moq-dev/moq/blob/main/py/moq-rs/examples/world_model.py) does it from Python: replace its `step` function with your PyTorch model. The [README](https://github.com/moq-dev/moq/blob/main/demo/world/README.md) documents each track.
+To plug in your own world model, publish the same tracks through a relay. [`world_model.py`](https://github.com/moq-dev/moq/blob/main/py/moq-rs/examples/world_model.py) does it from Python: replace its `step` function with your PyTorch model. The [README](https://github.com/moq-dev/demos/blob/main/world/web/README.md) documents each track.
 
 ## CARLA
 
-Teleoperation of simulated trucks ([`demo/carla`](https://github.com/moq-dev/moq/tree/main/demo/carla), Linux + NVIDIA GPU for the simulator; browser viewer runs anywhere). Demonstrates GPU-resident encoding on demand, shared multi-driver steering controls, and live telemetry.
+Teleoperation of simulated trucks ([moq.dev/carla](https://moq.dev/carla), [`moq-dev/demos/carla`](https://github.com/moq-dev/demos/tree/main/carla), Linux + NVIDIA GPU for the simulator; browser viewer runs anywhere). Demonstrates GPU-resident encoding on demand, shared multi-driver steering controls, and live telemetry.
 
 ## hang.live
 

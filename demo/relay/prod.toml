@@ -6,7 +6,7 @@
 # This is the default port for WebTransport
 bind = "[::]:443"
 
-# Every default version, including the moq-lite-07 that CARLA's sockets need.
+# Every default version.
 version = [
     "moq-lite-07",
     "moq-lite-06",
@@ -44,14 +44,10 @@ listen = "[::]:443"
 #     --public-publish 'anon' --public-publish 'demo/viewer' \
 #     --mtls-publish '' --mtls-subscribe '' --mtls-link peer
 #
-# Anonymous MoQ Boy viewers publish their commands under `demo/viewer/`, while only the
-# emulator, which signs in with a token, publishes games under `demo/boy/`. Anyone may
-# publish under another viewer's id; the emulator trusts nothing in a command beyond a
-# button state.
-#
-# Anonymous CARLA drivers share the same `demo/viewer`, under which each one publishes
-# its controls: a truck's broadcasts stay under `demo/carla/`, its worker's, which signs in
-# with a token.
+# Anonymous viewers publish their inputs under `demo/viewer/`, while publishers that
+# sign in with a token publish their broadcasts under their own prefix under `demo/`.
+# Anyone may publish under another viewer's id, so interactive producers should treat
+# viewer tracks as untrusted input.
 #
 # For multiple keys with rotation, give it `--key-dir /path/to/keys/` instead:
 # keys are named {kid}.jwk and resolved by the kid in the JWT header.

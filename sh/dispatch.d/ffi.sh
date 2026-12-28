@@ -12,7 +12,7 @@
 # target directory and leaves a fresh output untouched, so the first of those
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py takes target/ffi-testing for its testing,openh264
-# build, and carla runs its tools outside py's venv.
+# build.
 module py '^(sdk/|py/|test/interop/clients/python/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check
 # The C package links libmoq's native-libs lists, and the C++ package's FFI

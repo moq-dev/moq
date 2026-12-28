@@ -47,16 +47,6 @@ let
         meta.mainProgram = "moq";
       }
     );
-    moq-boy = crates.outputs.moq-boy.overrideAttrs (
-      finalAttrs: prevAttrs: {
-        RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
-        postInstall = ''
-          install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
-          install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
-          install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
-        '';
-      }
-    );
     moq-shaper = crates.outputs.moq-shaper.overrideAttrs (
       finalAttrs: prevAttrs: {
         RUSTFLAGS = final.lib.concatStringsSep " " framePointers;
@@ -104,7 +94,6 @@ in
   inherit (runtime)
     moq-relay
     moq-cli
-    moq-boy
     # The impairment relay, for harnesses outside this repository (moq-dev/bench).
     moq-shaper
     ;

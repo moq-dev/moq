@@ -1,3 +1,0 @@
-[test]
-# The clock preload fails a test on a host-clock read or timer unless it installs Manual or calls hostTime().
-preload = ["../../js/clock/src/preload.ts", "./test/worklet.ts"]

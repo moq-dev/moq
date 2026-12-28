@@ -35,7 +35,7 @@ ignore = [
     # chrono is unmaintained, with no patched release; no vulnerability is known.
     # Every crate that reaches it is already at its newest release: object_store
     # (moq-archive, moq-cli), m3u8-rs (moq-hls), procfs (moq-bench), and
-    # boytacean and gst-plugin-version-helper (build-time). No workspace crate
+    # gst-plugin-version-helper (build-time). No workspace crate
     # depends on it directly. Drop when those migrate to jiff or time.
     "RUSTSEC-2026-0543",
 

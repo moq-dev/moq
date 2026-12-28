@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the four runtime packages that Smoke and deploys pin.
+# Build the three runtime packages that Smoke and deploys pin.
 # The caller decides whether the resulting store paths are published.
 set -euo pipefail
 
@@ -28,7 +28,6 @@ if [[ "$mbx_enabled" == true ]]; then
     runtime_packages=(
         "moq-relay|moq-relay|jemalloc"
         "moq|moq-cli|jemalloc"
-        "moq-boy|moq-boy|jemalloc,openh264"
         "moq-shaper|moq-shaper|"
     )
     mbx_sources="$(cd "${RUNNER_TEMP:-.tmp}" && pwd)/moq-mbx-sources"
@@ -94,9 +93,9 @@ if [[ "$mbx_enabled" == true ]]; then
     chmod -R a+rwX "$MBX_CACHE_DIR"
 fi
 
-nix build "${nix_options[@]}" .#moq-relay .#moq .#moq-boy .#moq-shaper \
+nix build "${nix_options[@]}" .#moq-relay .#moq .#moq-shaper \
     --print-build-logs --out-link "$output/result"
 
 find "$output" -maxdepth 1 -type l -name 'result*' -print0 |
     xargs -0 -r readlink -f | sort -u >"$output/roots"
-test "$(wc -l <"$output/roots")" -eq 4
+test "$(wc -l <"$output/roots")" -eq 3

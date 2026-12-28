@@ -34,7 +34,7 @@ block-buffer = { version = "0.12", default-features = false, features = ["zeroiz
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
@@ -78,7 +78,6 @@ pkcs8 = { version = "0.11", default-features = false, features = ["pem"] }
 proc-macro2 = { version = "1" }
 proptest = { version = "1", default-features = false, features = ["handle-panics"] }
 quote = { version = "1" }
-regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls-no-provider", "stream"] }
 rind = { version = "0.5", default-features = false, features = ["ml-dsa"] }
@@ -114,8 +113,7 @@ url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
 uuid = { version = "1", features = ["v4", "v7"] }
-winnow-ca01ad9e24f5d932 = { package = "winnow", version = "0.7" }
-winnow-dff4ba8e3ae991db = { package = "winnow", version = "1", features = ["simd"] }
+winnow = { version = "1", features = ["simd"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
@@ -126,7 +124,7 @@ block-buffer = { version = "0.12", default-features = false, features = ["zeroiz
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 bytes = { version = "1", features = ["serde"] }
 camino = { version = "1", default-features = false, features = ["serde1"] }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
@@ -171,7 +169,6 @@ pkcs8 = { version = "0.11", default-features = false, features = ["pem"] }
 proc-macro2 = { version = "1" }
 proptest = { version = "1", default-features = false, features = ["handle-panics"] }
 quote = { version = "1" }
-regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls-no-provider", "stream"] }
 rind = { version = "0.5", default-features = false, features = ["ml-dsa"] }
@@ -208,8 +205,7 @@ url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
 uuid = { version = "1", features = ["v4", "v7"] }
-winnow-ca01ad9e24f5d932 = { package = "winnow", version = "0.7" }
-winnow-dff4ba8e3ae991db = { package = "winnow", version = "1", features = ["simd"] }
+winnow = { version = "1", features = ["simd"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [target.aarch64-apple-darwin.dependencies]
@@ -288,6 +284,7 @@ nix = { version = "0.32", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std", "unicode-perl", "unicode-word-boundary"] }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -314,7 +311,7 @@ nix = { version = "0.32", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
-regex = { version = "1" }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std", "unicode-perl", "unicode-word-boundary"] }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -377,6 +374,7 @@ nix = { version = "0.32", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std", "unicode-perl", "unicode-word-boundary"] }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -403,7 +401,7 @@ nix = { version = "0.32", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 nom-181b0d20215bb231 = { package = "nom", version = "8" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
-regex = { version = "1" }
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "meta", "std", "unicode-perl", "unicode-word-boundary"] }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
