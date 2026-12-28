@@ -152,29 +152,7 @@ pub struct Config {
 	/// Provenance from the last load, skipped in TOML.
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Origins,
-}
-
-/// The merge's resolved values and provenance.
-///
-/// `Resolved` holds every setting's value verbatim, secrets included, and its derived
-/// `Debug` prints them all, so [`Config`]'s `Debug` (and `Config::load`'s trace) would
-/// bypass the redaction on `cluster::Peer` and `auth::Config`. Only provenance is read.
-///
-/// Two configs with the same settings are equal wherever each setting came from.
-#[derive(Clone, Default)]
-struct Origins(Option<usage_rs::config::Resolved>);
-
-impl PartialEq for Origins {
-	fn eq(&self, _: &Self) -> bool {
-		true
-	}
-}
-
-impl std::fmt::Debug for Origins {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Origins(..)")
-	}
+	origins: moq_tokio::cli::Origins,
 }
 
 /// Top-level relay configuration, loadable from CLI arguments, environment
@@ -434,18 +412,14 @@ impl Config {
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
-		self.origins = Origins(Some(resolved));
+		self.origins = resolved;
 		Ok(())
 	}
 
 	/// Where a dotted setting key got its value, when this config was loaded
 	/// from the command line, environment, and an optional TOML file.
 	pub fn source(&self, key: &str) -> Option<&str> {
-		self.origins
-			.0
-			.as_ref()
-			.and_then(|resolved| resolved.origin_key(key))
-			.map(usage_rs::config::Origin::describe)
+		self.origins.origin_key(key).map(usage_rs::config::Origin::describe)
 	}
 }
 

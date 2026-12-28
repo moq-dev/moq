@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 pub use bound::Bound;
 pub use duration::Duration;
 #[cfg(feature = "toml")]
-pub use merge::{FileSource, Merge};
+pub use merge::{FileSource, Merge, Origins};
 pub use moq_crypto::cli::Deprecated;
 
 /// What a Usage parse result asks the process to do.
