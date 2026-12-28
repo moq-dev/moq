@@ -105,8 +105,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
       when `!runtime.io_uring` and `runtime.workers` is `Workers::Shared` or
       `Workers::Auto` (settling `Workers::Auto` to `Workers::Shared`, just as
       `auto` already does for stream-only and QUIC-LB relays so Linux embedders
-      do not have to set `runtime.workers = "shared"` once
-      [default workers auto](/quest/0.23/relay-default-workers-auto.md) lands)
+      do not have to set `runtime.workers = "shared"`)
       and `config.listen.serves_quic()` is true. Passing a single QUIC socket
       when worker mode is explicitly enabled (`Workers::Count(_)` or
       `runtime.io_uring`), or when the relay is stream-only
@@ -141,7 +140,3 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   per-worker `CidGenerator`, and a socket supplied for a disabled listener
   (single QUIC socket on a stream-only relay without QUIC workers, and unset
   `cluster.listen.bind`).
-
-## Related
-
-- [Default moq-relay runtime.workers to auto on Linux](/quest/0.23/relay-default-workers-auto.md) - sibling `0.23` quest; unset/`auto` workers settle to `Shared` for a single external QUIC socket

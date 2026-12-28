@@ -303,7 +303,9 @@ impl Builder {
 	/// The callback receives the zero-based worker index and the socket group's shard when the
 	/// listener uses relay-bound reuseport workers. Build it with [`moq_tokio::quic::Cids::new`]
 	/// so a sharded listener can encode the supplied shard. A shared
-	/// `Arc<dyn CidGenerator>` converts for a single-socket listener.
+	/// `Arc<dyn CidGenerator>` converts for a single-socket listener. On Linux,
+	/// use `runtime.workers = "shared"` for that conversion because the default
+	/// is one worker per core.
 	pub fn with_listen_cids(mut self, cids: impl Into<moq_tokio::quic::Cids>) -> Self {
 		self.hooks.listen_cids = Some(cids.into());
 		self

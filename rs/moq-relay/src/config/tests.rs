@@ -686,15 +686,20 @@ fn session_limits_merge_without_crossing_peer_policy() {
 /// Settings that span sections are refused together at resolve, naming what is missing.
 #[test]
 fn cross_section_settings_are_refused() {
-	refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
 	refuse(
 		"[runtime]\nworkers = \"shared\"\npin = true\n",
 		"runtime.pin requires QUIC workers",
 	);
-	resolve("[runtime]\nworkers = \"auto\"\npin = true\n");
+	#[cfg(target_os = "linux")]
+	resolve("[runtime]\npin = true\n");
+	#[cfg(not(target_os = "linux"))]
+	refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
+	#[cfg(uring)]
+	resolve("[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n");
+	#[cfg(not(uring))]
 	refuse(
-		"[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n",
-		"runtime.io_uring requires QUIC workers",
+		"[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nworkers = 1\nio_uring = true\n",
+		"runtime.io_uring",
 	);
 
 	for mode in ["off", "aggregate"] {
@@ -809,8 +814,7 @@ fn cross_section_settings_are_refused() {
 			&format!("{quic}{shared}{handoff}"),
 			"handoff.socket requires QUIC workers",
 		);
-		refuse(&format!("{quic}{handoff}"), "handoff.socket requires QUIC workers");
-		resolve(&format!("{quic}[runtime]\nworkers = \"auto\"\n{handoff}"));
+		resolve(&format!("{quic}{handoff}"));
 		resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 		// With no QUIC listener there is no group to hand on.
 		resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
@@ -853,7 +857,7 @@ fn cross_section_settings_are_refused() {
 	);
 }
 
-/// Unset workers stay shared, `auto` settles on what this relay can serve, and a
+/// Unset workers settle on what this relay can serve, `auto` does the same, and a
 /// count is never replaced.
 #[test]
 fn auto_workers_settle_on_what_the_relay_serves() {
@@ -862,8 +866,12 @@ fn auto_workers_settle_on_what_the_relay_serves() {
 	let workers = |body: &str| resolve(body).runtime.workers;
 	let auto = "[runtime]\nworkers = \"auto\"\n";
 	let one = Workers::Count(std::num::NonZeroU16::MIN);
+	let default = match cfg!(target_os = "linux") {
+		true => Workers::Auto,
+		false => Workers::Shared,
+	};
 	for quic in ["", "[listen]\nbind = \"127.0.0.1:0\"\n"] {
-		assert_eq!(workers(quic), Workers::Shared);
+		assert_eq!(workers(quic), default, "{quic}");
 		assert_eq!(workers(&format!("{quic}{auto}")), Workers::Auto);
 	}
 	for unserved in [

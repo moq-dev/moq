@@ -91,8 +91,8 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
-	/// `runtime.workers` is set.
+	/// How QUIC work is laid out over threads: one worker per core on Linux, one receive
+	/// thread and a shared pool elsewhere.
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub runtime: crate::runtime::Config,

@@ -65,7 +65,7 @@ for map in /sys/class/net/eth0/queues/tx-*/xps_cpus; do echo 0 | sudo tee "$map"
 
 On Linux, enable zero-downtime restarts ([`[handoff]`](/bin/relay/config#handoff)) so the new relay inherits the listening sockets and serves new sessions while the old process drains existing ones:
 
-1. Set `[runtime] workers` to `"auto"` or a count in `relay.toml`, since handoff refuses the default `"shared"`.
+1. Leave `[runtime] workers` unset, or set a count. On Linux it defaults to `"auto"`; handoff refuses `"shared"`.
 2. Install the packaged systemd drop-in (`/usr/share/moq-relay/handoff.conf`):
 
 ```bash
