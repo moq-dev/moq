@@ -19,9 +19,13 @@ its own `snek.toml`; the root [`snek.toml`](../snek.toml) pins what they share.
 | `live_datagrams` | Nothing yet: the newest datagrams of a track, for one writer and many readers |
 | `group_cache` | Nothing yet: the past groups of many tracks, within a budget of bytes that can change |
 | `fetch_coalesce` | Nothing yet: who waits for which fetch of a track, so that viewers share them |
+| `scope_view` | Nothing yet: what whoever holds a scope may see or publish, and permits that end when it narrows |
+| `route_node` | Nothing yet: the one table of an origin's routes, which says where each request goes and what each peer is told |
+| `health_monitor` | Nothing yet: moves a track away from a peer that sends no payload while another has some |
 | `parity` | Nothing: it runs the ports through scripts, for the tests [below](#tests) |
 | `live_cases` | Nothing: it runs the live rings through scripts, and gives safe Rust calls to them |
 | `cache_cases` | Nothing: it runs the cache and the coalescer through scripts, and gives safe Rust calls to them |
+| `route_cases` | Nothing: it runs three relays and their clients, and a monitored track, through scripts |
 
 A `kixel_*` crate never depends on a `moq_*` one, and `moq_coding` knows no wire version and nothing of
 `moq-transport`.
@@ -38,9 +42,9 @@ flake's `rattle2` input changes. No login is needed. The first proof downloads a
 
 After an edit, `snek prove CRATE` proves a crate. One that Rust, C, or JS is made of, by an `[rs]`, `[c]`, or `[js]` in
 its `snek.toml`, also commits hashes in its `mir/`: `snek prove --write` updates those, and `snek upload` publishes the
-MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity`, `live_cases`, and `cache_cases` have one. The rest are
-libraries that they use, so an edit to one of them takes a `snek prove --write` and a `snek upload` of each that `just rattle`
-names too.
+MIR, which takes the store's `SNEK_R2_*` credentials. Only `parity`, `live_cases`, `cache_cases`, and `route_cases` have
+one. The rest are libraries that they use, so an edit to one of them takes a `snek prove --write` and a `snek upload` of
+each that `just rattle` names too.
 
 ## What is proven
 
@@ -89,9 +93,41 @@ Of the live rings it proves this, for any calls in any order:
 
 An owner can still lose a whole ring without `close`, which leaks its slices, and can ignore what `settle` tells it to wake.
 
+Of the scopes, routes, and monitor it proves this, for each call on its own:
+
+- **Scopes:** a path is allowed only if the scope and each that it lies within is live and covers it, and a derived scope
+  lies within its parent and all of that one's. A revoked scope is gone for good: no later call brings it back or gives its
+  number to another, and it can't be set. A permit is active only while its scope allows its path, right after a change
+  too.
+- **Decisions:** a request never goes back over the session that it came from. A `Ticket` and a `Permit` can't be dropped,
+  so a path that forgets one doesn't compile. Each ticket that is given out pends, and waking its broadcast moves all that
+  pend for it, and no other, to those that the caller is told of.
+- **Wakes:** `settle`, which each change of routes, sessions and scopes ends with, leaves nobody waiting on a broadcast
+  that a touched claim covers, and gives the caller an event for each of them. It wakes whoever waits for a route alone
+  once any route may have moved. A new penalty gives an event for each who waits on its broadcast.
+- **Loops:** a path of relays never has more than 32, and none takes a request on that already crossed it.
+- **Numbers:** the counter behind the numbers of broadcasts and tracks gives one out only while nobody refers to it, and
+  counts each reference and release. That each of the origin's own routes keeps the number of its broadcast until it ends is
+  only tested.
+- **Monitor:** payload settles what a peer owes only once it gets as far as the timestamp that is owed. Timing neither
+  settles nor delays a debt, and begins none at a timestamp that the active peer already sent. A wait is never more than 64
+  times what it began at.
+
+The route node doesn't limit how many claims a peer gives or is told of. `RouteNode::held` counts them, also those that the
+peer's grant doesn't cover, and its session has to close a peer past the limit of the link, which spans more than one
+service: `Usage` in `rs/kixel-net/src/link/heard.rs` does so in the Rust that ships.
+
+An owner can still ignore whom `event` tells it to wake or cut off. It is only tested that the pieces add up: that the
+router reports each change that a decision can see, so that a claim is touched whenever its answer changes, that what a
+client is told of has a way, that relays agree, and that the monitor's moves help.
+
+Currently a relay can still be told of a claim whose way is `Unroutable` (matching shipping `rs/kixel-net` when a newer
+dead run outranks it or a way was just refused). Follow-up [#14811](https://github.com/moq-dev/moq/issues/14811) tracks
+unifying client and relay advertisement symmetry alongside the router change-reporting proof.
+
 | Not proven | Tested by |
 | --- | --- |
-| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, and `rattle/cache_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
+| `mir2rs`, which makes Rust of the MIR, and `rustc` after it | `rattle/parity/tests`, `rattle/live_cases/tests`, `rattle/cache_cases/tests`, and `rattle/route_cases/tests`, in debug, in release, under AddressSanitizer, and (some cases) under Miri |
 | That a port does what the Rust it ports does | `route/node/parity.rs` in `rs/kixel-net` and `coding/parity.rs` in `rs/moq-net` |
 | That `rangemap` does what crates.io's does | `rattle/parity/tests/ranges.rs` |
 | That the specs of the live rings say what we want of them | `model.rs` and `feed.rs` in `rattle/live_cases/tests`, against naive copies, and `tail.rs` there |
@@ -99,6 +135,10 @@ An owner can still lose a whole ring without `close`, which leaks its slices, an
 | That the cache hits when it could, evicts what was used longest ago, ages groups, and answers `LiveBack` | `rattle/cache_cases/tests/cache.rs` |
 | What the coalescer asks of upstream, step by step | `rattle/cache_cases/tests/fetch.rs` |
 | That each viewer gets all that it asked for, and upstream sends no group twice while viewers share it | `rattle/cache_cases/tests/model.rs`, in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
+| That whatever a client is told of has a way or a ticket, and no change of an answer leaves a waiter behind | `rattle/route_cases/tests/random.rs`: `near_holds` lets a script play all neighbours of one relay, and asks for each broadcast on behalf of each peer after every step |
+| That a request goes only to who may serve its path, a narrowed scope takes back all that it allowed and a widened one nothing, a hostile client harms no other, what was lost isn't said to have ended, and relays reach all that any serves once they settle | `rattle/route_cases/tests/random.rs`, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
+| That a track leaves an encoder that hangs, also for one that joins late, and only for one that has more. That a peer which refuses probes isn't asked again at once, and that a stall counts once, however many tracks of a broadcast it holds up | The same |
+| That a request waits for one of the origin's own routes only if that would serve it once announced, and that such a route keeps the number of its broadcast | `own_holds` in `random.rs` and `own_routes_keep_to_their_scopes` in `model.rs` there, against a naive copy |
 
 ## Tests
 
@@ -106,8 +146,9 @@ Each script in `parity/src` reads a case's bytes as a list of steps, takes them,
 interpreter ran every case, and `parity/mir/cases.txt` has a hash of each answer. `just rattle-rust` checks that the
 translated Rust answers the same, and so does the Rust that ships, which the scripts also compile against: `api.rt` and
 `codec.rt` name what they call, and the `api.rs` and `codec.rs` of the Rust tests give the same names to the Rust. So a
-script uses only what is both Rattle and Rust. `live_cases` and `cache_cases` work the same way, but nothing ships that they
-could compare with.
+script uses only what is both Rattle and Rust. `live_cases`, `cache_cases` and `route_cases` work the same way, but nothing
+ships that they could compare with. The `_faults` functions of `route_cases` check what has to hold after each step instead,
+and `ROUTE_CASES=1000000` runs that many random scripts of them rather than a few thousand.
 
 `just check` runs `just rattle-rust` beside `just rattle`. The weekly tests run `just rattle-rust asan` and
 `just rattle-rust miri`, which need a nightly Rust with `miri` and `rust-src`.

@@ -1,0 +1,38 @@
+-- What a list of counts says once one of them changes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Some, ◌≢◌
+from native.List use get_elem?, length, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- How many refer to a number: none to one that was never given out.
+abbrev pub referred : List ℕ → ℕ → ℕ
+referred refs id = elim (get_elem? refs id) [ None ↦ 0 | Some count ↦ count ]
+
+pub referred-out : (refs : List ℕ) (id : ℕ) → length refs ≤ id → referred refs id ≡ 0
+referred-out [] id out = refl
+referred-out (_ ∷ refs) zero out = absurd (grind only out)
+referred-out (_ ∷ refs) (suc id) out = referred-out refs id (grind only out)
+
+pub referred-set : (refs : List ℕ) (id count : ℕ) → id < length refs → referred (set refs id count) id ≡ count
+referred-set [] id count in-it = absurd (grind only in-it)
+referred-set (_ ∷ refs) zero count in-it = refl
+referred-set (_ ∷ refs) (suc id) count in-it = referred-set refs id count (grind only in-it)
+
+pub referred-kept : (refs : List ℕ) (id other count : ℕ) → other ≢ id → referred (set refs id count) other ≡ referred refs other
+referred-kept [] id other count apart = refl
+referred-kept (_ ∷ refs) zero zero count apart = absurd (apart refl)
+referred-kept (_ ∷ refs) zero (suc other) count apart = refl
+referred-kept (_ ∷ refs) (suc id) zero count apart = refl
+referred-kept (_ ∷ refs) (suc id) (suc other) count apart = referred-kept refs id other count (λ is. apart (ap suc is))
+
+pub referred-new : (refs : List ℕ) (count : ℕ) → referred (refs ++ [ count ]) (length refs) ≡ count
+referred-new [] count = refl
+referred-new (_ ∷ refs) count = referred-new refs count
+
+pub referred-old : (refs : List ℕ) (other count : ℕ) → other ≢ length refs → referred (refs ++ [ count ]) other ≡ referred refs other
+referred-old [] zero count apart = absurd (apart refl)
+referred-old [] (suc other) count apart = refl
+referred-old (_ ∷ refs) zero count apart = refl
+referred-old (_ ∷ refs) (suc other) count apart = referred-old refs other count (λ is. apart (ap suc is))

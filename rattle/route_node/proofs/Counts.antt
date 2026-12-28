@@ -1,0 +1,84 @@
+-- What a number's count is after each change.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Counts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.route_node.crate.needs as needs
+from Rattle.route_node.specs.Lists use referred, referred-kept, referred-new, referred-old, referred-out, referred-set
+from RattleGenerated.Prelude use None, Some, inl, inr, ◌≢◌
+from native.List use get_elem?, length, set
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub intern-impl-Counts-open-returns-then-deref-eq0-clause-used {𝓁} : needs.intern-impl-Counts-open-returns-then-deref-eq0-clause-used-goal {𝓁}
+intern-impl-Counts-open-returns-then-deref-eq0-clause-used known id is =
+    let its : known.at.result ≡ id = grind only (is, known.at.is) in
+    let all : known.args.self.new.refs ≡ set known.args.self.old.refs known.at.result 1 =
+      grind only (known.end-self, known.end-value, known.deref_mut.ensures) in
+    grind only (its, all, referred-set known.args.self.old.refs known.at.result 1 (grind only (known.if-at-len.is, known.len.ensures.value)))
+
+pub intern-impl-Counts-open-returns-then-deref-eq0-clause-others {𝓁} : needs.intern-impl-Counts-open-returns-then-deref-eq0-clause-others-goal {𝓁}
+intern-impl-Counts-open-returns-then-deref-eq0-clause-others known id other is apart =
+    let its : known.at.result ≡ id = grind only (is, known.at.is) in
+    let all : known.args.self.new.refs ≡ set known.args.self.old.refs known.at.result 1 =
+      grind only (known.end-self, known.end-value, known.deref_mut.ensures) in
+    grind only (all, referred-kept known.args.self.old.refs known.at.result other 1 (λ same. apart (same ∙ its)))
+
+pub intern-impl-Counts-open-returns-clause-unused {𝓁} : needs.intern-impl-Counts-open-returns-clause-unused-goal {𝓁}
+intern-impl-Counts-open-returns-clause-unused known id is =
+    let its : id ≡ length known.args.self.old.refs = grind in
+    referred-out known.args.self.old.refs id (grind only its)
+
+pub intern-impl-Counts-open-returns-clause-used {𝓁} : needs.intern-impl-Counts-open-returns-clause-used-goal {𝓁}
+intern-impl-Counts-open-returns-clause-used known id is =
+    let its : id ≡ length known.args.self.old.refs = grind in
+    grind only (its, known.end-self, known.push.ensures.value, referred-new known.args.self.old.refs 1)
+
+pub intern-impl-Counts-open-returns-clause-others {𝓁} : needs.intern-impl-Counts-open-returns-clause-others-goal {𝓁}
+intern-impl-Counts-open-returns-clause-others known id other is apart =
+    let its : id ≡ length known.args.self.old.refs = grind in
+    grind only (known.end-self, known.push.ensures.value,
+      referred-old known.args.self.old.refs other 1 (λ same. apart (same ∙ sym its)))
+
+pub intern-impl-Counts-retain-returns-clause-counted {𝓁} : needs.intern-impl-Counts-retain-returns-clause-counted-goal {𝓁}
+intern-impl-Counts-retain-returns-clause-counted known _ =
+    let all : known.args.self.new.refs ≡ set known.args.self.old.refs known.args.id (known.element-value.value + 1) =
+      grind only (known.at.is, known.end-self, known.end-value, known.deref_mut.ensures) in
+    let was : referred known.args.self.old.refs known.args.id ≡ known.element-value.value =
+      grind only (known.at.is, known.element-value.is, known.deref-refs.ensures.value) in
+    let now = referred-set known.args.self.old.refs known.args.id (known.element-value.value + 1)
+      (grind only (known.at.is, known.if-at-len.is, known.len.ensures.value)) in
+    (grind only (was, known.if-refs-eq0.is), grind only (all, was, now))
+
+pub intern-impl-Counts-release-returns-then-at-len-clause-counted {𝓁} : needs.intern-impl-Counts-release-returns-then-at-len-clause-counted-goal {𝓁}
+intern-impl-Counts-release-returns-then-at-len-clause-counted known =
+    let none = referred-out known.args.self.old.refs known.args.id (grind only (known.at.is, known.if-at-len.is, known.len.ensures.value)) in
+    grind only (known.end-self, none)
+
+pub intern-impl-Counts-release-returns-then-refs-gt1-clause-counted {𝓁} : needs.intern-impl-Counts-release-returns-then-refs-gt1-clause-counted-goal {𝓁}
+intern-impl-Counts-release-returns-then-refs-gt1-clause-counted known =
+    let all : known.args.self.new.refs ≡ set known.args.self.old.refs known.args.id (known.element-value.value - 1) =
+      grind only (known.at.is, known.end-self, known.end-value, known.deref_mut.ensures) in
+    let was : referred known.args.self.old.refs known.args.id ≡ known.element-value.value =
+      grind only (known.at.is, known.element-value.is, known.deref-refs.ensures.value) in
+    let now = referred-set known.args.self.old.refs known.args.id (known.element-value.value - 1)
+      (grind only (known.at.is, known.if-at-len.is, known.len.ensures.value)) in
+    grind only (all, was, now)
+
+pub intern-impl-Counts-release-returns-clause-counted {𝓁} : needs.intern-impl-Counts-release-returns-clause-counted-goal {𝓁}
+intern-impl-Counts-release-returns-clause-counted known =
+    let all : known.args.self.new.refs ≡ set known.args.self.old.refs known.args.id (known.element-value.value - 1) =
+      grind only (known.at.is, known.end-self, known.end-value, known.deref_mut.ensures) in
+    let was : referred known.args.self.old.refs known.args.id ≡ known.element-value.value =
+      grind only (known.at.is, known.element-value.is, known.deref-refs.ensures.value) in
+    let now = referred-set known.args.self.old.refs known.args.id (known.element-value.value - 1)
+      (grind only (known.at.is, known.if-at-len.is, known.len.ensures.value)) in
+    grind only (all, was, now)
+
+pub intern-impl-Counts-referred-returns {𝓁} : needs.intern-impl-Counts-referred-returns-goal {𝓁}
+intern-impl-Counts-referred-returns known = elim known.if-at-len.branch [
+    | inl way ↦ grind only (way.value-is, known.at.is, way.element-value.is, way.deref.ensures.value)
+    | inr way ↦
+        way.value-is ∙ sym (referred-out known.args.self.now.refs known.args.id
+          (grind only (known.at.is, way.if-at-len.is, known.len.ensures.value)))
+  ]

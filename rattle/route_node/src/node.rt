@@ -1,0 +1,375 @@
+//! The one owner of an origin's routes, and what it tells its caller.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path, Prefixes};
+use kixel_node::Node;
+use kixel_route::{Broadcast, NodeName};
+use scope_view::{Mount, Permit, Permits, Rules, ScopeId, ScopeView};
+
+use crate::decide::Departure;
+use crate::listing::Listing;
+use crate::locals::{Locals, RouteId};
+use crate::names::{BroadcastId, BroadcastRef, Names, TrackId, TrackRef};
+use crate::peers::{Peer, PeerId, doubt};
+use crate::penalties::Penalties;
+use crate::waits::Waits;
+
+/// What happened that a caller has to act on.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// What was decided for this [`Ticket`](crate::Ticket) may have changed: decide again.
+    Woken(u64),
+    /// This [`Permit`] ended: stop what it was for at once.
+    Revoked(u64),
+    /// The scope that this route was published under was revoked.
+    RouteEnded(RouteId),
+    /// This peer exchanges routes and lost its grant of the whole tree, so its session closes. The node forgot it.
+    Close(PeerId),
+}
+
+/// How much the node holds for others: each of these lasts until its owner lets go of it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub broadcasts: usize,
+    pub tracks: usize,
+    pub tickets: usize,
+    pub permits: usize,
+    pub penalties: usize,
+    pub routes: usize,
+    pub peers: usize,
+}
+
+impl Usage {
+    pub fn total(&self) -> usize {
+        self.broadcasts
+            .saturating_add(self.tracks)
+            .saturating_add(self.tickets)
+            .saturating_add(self.permits)
+            .saturating_add(self.penalties)
+            .saturating_add(self.routes)
+            .saturating_add(self.peers)
+    }
+}
+
+/// The routes of one origin.
+#[derive(Clone, Drop)]
+pub struct RouteNode {
+    pub(crate) node: Node,
+    pub(crate) now: Instant,
+    pub(crate) names: Names,
+    pub(crate) waits: Waits,
+    pub(crate) permits: Permits,
+    pub(crate) penalties: Penalties,
+    pub(crate) locals: Locals,
+    pub(crate) next_peer: u64,
+    pub(crate) peers: BTreeMap<u64, Peer>,
+    /// The peers that ever gave a claim or a route, the only ones that the node serves anything through.
+    pub(crate) givers: BTreeSet<u64>,
+    /// Each scope beside each peer that has it.
+    pub(crate) granted: BTreeSet<(u64, u64)>,
+    /// The broadcasts whose ways may have changed since the last [`RouteNode::settle`].
+    pub(crate) touched: BTreeSet<Broadcast>,
+    /// The broadcasts that someone waits on for a route alone, which the router says nothing of when it comes or goes.
+    pub(crate) routed: BTreeSet<u32>,
+    /// A peer said something of a route since the last [`RouteNode::settle`].
+    pub(crate) is_rerouted: bool,
+    pub(crate) events: VecDeque<Event>,
+    /// [`Node::moved`] as of the last [`RouteNode::settle`].
+    moved: u64,
+    listing: Option<Arc<Listing>>,
+}
+
+impl RouteNode {
+    /// A node that names itself `me`, and carries claims between its peers when it `forwards`, as a relay does.
+    pub fn new(me: NodeName, forwards: bool, now: Instant) -> RouteNode {
+        let mut node = Node::new(me, forwards, now);
+        node.watch();
+        RouteNode {
+            node,
+            now,
+            names: Names::new(),
+            waits: Waits::new(),
+            permits: Permits::new(),
+            penalties: Penalties::new(),
+            locals: Locals::new(),
+            next_peer: 1,
+            peers: BTreeMap::new(),
+            givers: BTreeSet::new(),
+            granted: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            routed: BTreeSet::new(),
+            is_rerouted: false,
+            events: VecDeque::new(),
+            moved: 0,
+            listing: None,
+        }
+    }
+
+    /// The router's node, for what only looks.
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// The next thing that happened, in order. Take each after every call.
+    pub fn event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    // ---- Names
+
+    /// A number for `identity` at `path`, as the node names it, for as long as the reference is out. `None` once there are
+    /// 2³² in use.
+    pub fn open(&mut self, path: Path, identity: Identity) -> Option<BroadcastRef> {
+        self.names.open(path, identity)
+    }
+
+    /// Another reference to the same broadcast.
+    pub fn share(&mut self, broadcast: &BroadcastRef) -> Option<BroadcastRef> {
+        self.names.share(broadcast)
+    }
+
+    pub fn release(&mut self, broadcast: BroadcastRef) {
+        let gone = self.names.release(broadcast);
+        self.forget(gone);
+    }
+
+    /// A number for the track `name` of `broadcast`.
+    pub fn open_track(&mut self, broadcast: &BroadcastRef, name: &str) -> Option<TrackRef> {
+        self.names.open_track(broadcast, name)
+    }
+
+    pub fn release_track(&mut self, track: TrackRef) {
+        let gone = self.names.release_track(track);
+        self.forget(gone);
+    }
+
+    /// Nobody refers to the broadcast any more, so its number may be given to another: nothing kept by it may stay.
+    pub(crate) fn forget(&mut self, broadcast: Option<u32>) {
+        if let Some(broadcast) = broadcast {
+            self.penalties.forget(Some(broadcast), None);
+            self.routed.remove(&broadcast);
+            self.waits.wake(broadcast);
+            self.report();
+        }
+    }
+
+    pub fn broadcast(&self, id: BroadcastId) -> Option<Broadcast> {
+        self.names.broadcast(id.0)
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<Arc<str>> {
+        self.names.track(id)
+    }
+
+    // ---- Scopes and permits
+
+    /// Derive a scope of `above`, or one of the whole tree. See [`scope_view::Scopes::derive`].
+    pub fn derive(&mut self, above: Option<ScopeId>, rules: Rules) -> Option<ScopeId> {
+        self.permits.derive(above, rules)
+    }
+
+    /// Let `scope` allow `prefixes` from now on. What it doesn't allow any more ends at once: permits, routes, and what its
+    /// peers gave or were told. `false` once it was revoked.
+    pub fn set_scope(&mut self, scope: ScopeId, prefixes: Prefixes) -> bool {
+        let changed = self.permits.set(scope, prefixes);
+        self.rescope(&changed);
+        !changed.is_empty()
+    }
+
+    /// End `scope` and all that lie within it. Nothing brings them back.
+    pub fn revoke_scope(&mut self, scope: ScopeId) {
+        let ended = self.permits.revoke(scope);
+        self.rescope(&ended);
+    }
+
+    fn rescope(&mut self, scopes: &[ScopeId]) {
+        for scope in scopes {
+            self.rescope_locals(*scope);
+        }
+        self.rescope_peers(scopes);
+        self.settle();
+    }
+
+    /// `scope` as it is now, for readers to share.
+    pub fn view(&self, scope: ScopeId) -> Option<ScopeView> {
+        self.permits.scopes().view(scope)
+    }
+
+    /// How whoever holds `scope` names the paths that it shows. `None` once it was revoked.
+    pub fn mount(&self, scope: ScopeId) -> Option<Mount> {
+        self.permits.scopes().mount(scope)
+    }
+
+    /// A permit for one use of `broadcast` under `scope`. `None` if `scope` doesn't allow it.
+    pub fn permit(&mut self, scope: ScopeId, broadcast: BroadcastId) -> Option<Permit> {
+        let (path, _) = self.names.broadcast(broadcast.0)?;
+        self.permits.permit(scope, &path)
+    }
+
+    /// Whether what `permit` was given for may go on.
+    pub fn is_active(&self, permit: &Permit) -> bool {
+        self.permits.is_active(permit)
+    }
+
+    pub fn end_permit(&mut self, permit: Permit) {
+        self.permits.release(permit);
+    }
+
+    // ---- What others see
+
+    /// Everything that is announced now, for many readers to share. It is made again only once something changed.
+    pub fn snapshot(&mut self) -> Arc<Listing> {
+        if let Some(listing) = &self.listing {
+            return listing.clone();
+        }
+        let listing = Arc::new(Listing::of(&self.node));
+        self.listing = Some(listing.clone());
+        listing
+    }
+
+    /// What the node holds for others now.
+    pub fn usage(&self) -> Usage {
+        let (broadcasts, tracks) = self.names.len();
+        Usage {
+            broadcasts,
+            tracks,
+            tickets: self.waits.len(),
+            permits: self.permits.len(),
+            penalties: self.penalties.len(),
+            routes: self.locals.len(),
+            peers: self.peers.len(),
+        }
+    }
+
+    // ---- Time
+
+    /// It is `now`: do what was due.
+    pub fn timeout(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+        self.node.timeout(self.now);
+        for broadcast in self.penalties.expire(self.now) {
+            self.waits.wake(broadcast);
+        }
+        self.settle();
+    }
+
+    /// When [`RouteNode::timeout`] next has something to do.
+    pub fn deadline(&self) -> Option<Instant> {
+        match (self.node.deadline(), self.penalties.deadline()) {
+            (Some(node), Some(penalty)) => Some(if node < penalty { node } else { penalty }),
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (None, None) => None,
+        }
+    }
+
+    // ---- After every change
+
+    /// The ways to what `claim` covers may have changed.
+    pub(crate) fn touch(&mut self, claim: Broadcast)
+        ensures { specs.Keeps self.old self.new }
+    {
+        self.touched.insert(claim);
+    }
+
+    /// Say why the broadcasts that `claim` covers were let go of, or that something serves them.
+    pub(crate) fn depart(&mut self, claim: &Broadcast, departure: Option<Departure>)
+        ensures { specs.Keeps self.old self.new }
+    {
+        'names: for id in self.names.under(claim) {
+            let departure = if self.is_served(id) { None } else { departure };
+            self.names.depart(id, departure);
+        }
+        self.touch(claim.clone());
+    }
+
+    /// The broadcasts that `claim` covers lost their last way for this reason, unless they had none before.
+    pub(crate) fn lose(&mut self, claim: &Broadcast, departure: Departure)
+        ensures { specs.Keeps self.old self.new }
+    {
+        'names: for id in self.names.under(claim) {
+            if self.names.departed(id).is_none() && !self.is_served(id) {
+                self.names.depart(id, Some(departure));
+            }
+        }
+        self.touch(claim.clone());
+    }
+
+    /// Whether some claim still serves the broadcast.
+    fn is_served(&mut self, id: u32) -> bool
+        ensures { specs.Keeps self.old self.new }
+    {
+        let Some((path, identity)) = self.names.broadcast(id) else { return false };
+        match self.node.toward(None, &path, None, Some(&identity)) {
+            Some(found) => !found.is_empty(),
+            None => false,
+        }
+    }
+
+    /// Bring everything in line with what the router says now: confirm what it serves through each peer, and wake whoever
+    /// waits on a broadcast whose ways may have changed.
+    pub(crate) fn settle(&mut self)
+        ensures {
+            (claim : _) (id : ℕ) → specs.In claim self.old.touched → specs.Covers self.old.names claim id
+            → specs.Told self.old.waits self.new.waits self.new.events id
+        }
+    {
+        // Confirming one way may release another, which confirms nothing.
+        'moved: for _ in 0..u64::MAX {
+            if self.node.moved() == self.moved {
+                break;
+            }
+            self.moved = self.node.moved();
+            self.listing = None;
+            self.is_rerouted = true;
+            self.confirm();
+        }
+        'news: for broadcast in self.node.changed() {
+            self.listing = None;
+            self.touch(broadcast);
+        }
+        self.tell();
+        self.report();
+    }
+
+    /// Wake whoever waits on a broadcast that a touched claim covers, or for a route once any may have changed.
+    fn tell(&mut self)
+        ensures touched {
+            (claim : _) (id : ℕ) → specs.In claim self.old.touched → specs.Covers self.old.names claim id
+            → specs.Woke self.old.waits self.new.waits id
+        }
+        ensures routed {
+            (id : ℕ) → self.old.is_rerouted ≡ true → specs.In id self.old.routed → specs.Woke self.old.waits self.new.waits id
+        }
+        ensures others { specs.Wakes self.old.waits self.new.waits }
+    {
+        if std::mem::replace(&mut self.is_rerouted, false) {
+            'routed: for id in std::mem::take(&mut self.routed) {
+                self.waits.wake(id);
+            }
+        }
+        'touched: for broadcast in std::mem::take(&mut self.touched) {
+            doubt(&mut self.peers, &broadcast);
+            self.waits.wake_each(self.names.under(&broadcast));
+        }
+    }
+
+    /// Hand on the tickets that were woken and the permits that were revoked.
+    pub(crate) fn report(&mut self)
+        ensures pending { self.new.waits.pending ≡ self.old.waits.pending }
+        ensures woken {
+            (ticket : ℕ) → specs.Has ticket self.old.waits.woken → specs.Has (specs.Woken ticket) self.new.events
+        }
+    {
+        'ends: for id in self.permits.revoked() {
+            self.events.push_back(Event::Revoked(id));
+        }
+        'wakes: for id in self.waits.woken() {
+            self.events.push_back(Event::Woken(id));
+        }
+    }
+}

@@ -1,0 +1,612 @@
+//! The sessions of the origin, and what each may give and be told.
+//!
+//! A peer that exchanges routes has the whole tree or no session. Any other is filtered here, both ways: the node keeps what
+//! it gave and what it was told, and which of that its grants cover, so a grant that changes takes effect at once and leaves
+//! no trace of what it hid.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+
+use kixel_net::Path;
+use kixel_node::{Gone, Output};
+use kixel_route::{Broadcast, Change, Claim, Edit, Error, Key, Msg, NodeName, Port, Role};
+use scope_view::{Mount, ScopeId};
+
+use crate::asks::Asks;
+use crate::decide::Departure;
+use crate::node::{Event, RouteNode};
+
+/// Names a session for as long as the node lives. None is ever used again, so what is kept of a session that closed never
+/// refers to a later one.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PeerId(pub u64);
+
+/// What a peer may do.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Grants {
+    /// What it may announce and serve.
+    pub publish: ScopeId,
+    /// What it may see and ask for.
+    pub subscribe: ScopeId,
+}
+
+/// Which of its grants something that a peer does needs.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Access {
+    Publish,
+    Subscribe,
+}
+
+/// The claims that crossed a session one way, each with whether the far side of the grant has it.
+#[derive(Clone, Drop)]
+struct Crossed {
+    claims: BTreeMap<Path, BTreeMap<Broadcast, (Claim, bool)>>,
+    len: usize,
+}
+
+impl Crossed {
+    fn new() -> Crossed {
+        Crossed { claims: BTreeMap::new(), len: 0 }
+    }
+
+    /// A claim changed. What to pass on of it, where the grant does so if `is_allowed`.
+    fn pass(&mut self, broadcast: Broadcast, change: Change, is_allowed: bool) -> Option<(Broadcast, Change)> {
+        let had = self.remove(&broadcast);
+        match change {
+            Change::Live(claim) => {
+                let kept = (claim.clone(), is_allowed);
+                self.claims.entry(broadcast.0.clone()).or_default().insert(broadcast.clone(), kept);
+                self.len = self.len.saturating_add(1);
+                if is_allowed {
+                    Some((broadcast, Change::Live(claim)))
+                } else if had {
+                    Some((broadcast, Change::Lost))
+                } else {
+                    None
+                }
+            }
+            gone => if had { Some((broadcast, gone)) } else { None },
+        }
+    }
+
+    /// Whether the far side had it.
+    fn remove(&mut self, broadcast: &Broadcast) -> bool {
+        let Some(at) = self.claims.get_mut(&broadcast.0) else { return false };
+        let gone = at.remove(broadcast);
+        if at.is_empty() {
+            self.claims.remove(&broadcast.0);
+        }
+        let Some((_, had)) = gone else { return false };
+        self.len = self.len.saturating_sub(1);
+        had
+    }
+
+    fn all(&self) -> BTreeSet<Broadcast> {
+        let mut all = BTreeSet::new();
+        for claims in self.claims.values() {
+            for broadcast in claims.keys() {
+                all.insert(broadcast.clone());
+            }
+        }
+        all
+    }
+
+    /// The claims that `claim` covers.
+    fn under(&self, claim: &Broadcast) -> Vec<Broadcast> {
+        let mut under = Vec::new();
+        for path in self.within(&claim.0) {
+            let broadcast = (path, claim.1.clone());
+            if let Some(claims) = self.claims.get(&broadcast.0) {
+                if claims.contains_key(&broadcast) {
+                    under.push(broadcast);
+                }
+            }
+        }
+        under
+    }
+
+    /// The far side may have those of `named` that are `allowed` now. Each that it didn't have before, and the reverse, as its
+    /// change.
+    fn recheck(&mut self, named: &BTreeSet<Broadcast>, allowed: &BTreeSet<Broadcast>) -> Vec<(Broadcast, Change)> {
+        let mut changes = Vec::new();
+        for broadcast in named {
+            let Some(claims) = self.claims.get_mut(&broadcast.0) else { continue };
+            let Some((claim, had)) = claims.get_mut(broadcast) else { continue };
+            let is_allowed = allowed.contains(broadcast);
+            if *had == is_allowed {
+                continue;
+            }
+            *had = is_allowed;
+            let change = if is_allowed { Change::Live(claim.clone()) } else { Change::Lost };
+            changes.push((broadcast.clone(), change));
+        }
+        changes
+    }
+
+    /// The paths of claims at or below `region`.
+    fn within(&self, region: &Path) -> Vec<Path> {
+        let mut paths = Vec::new();
+        if self.claims.contains_key(region) {
+            paths.push(region.clone());
+        }
+        let floor = region.floor();
+        for (path, _) in self.claims.range((Bound::Included(&floor), Bound::Unbounded)) {
+            if !path.has_prefix(region) {
+                break;
+            }
+            paths.push(path.clone());
+        }
+        paths
+    }
+
+    /// Both sides dropped what `region` covers.
+    fn drop_region(&mut self, region: &Path) {
+        for path in self.within(region) {
+            if let Some(gone) = self.claims.remove(&path) {
+                self.len = self.len.saturating_sub(gone.len());
+            }
+        }
+    }
+}
+
+/// One session.
+#[derive(Clone, Drop)]
+pub struct Peer {
+    pub(crate) key: Key,
+    pub(crate) grants: Grants,
+    /// The node at the other end, if it exchanges routes.
+    pub(crate) routing: Option<NodeName>,
+    /// How it names what it publishes, and what it asks for.
+    publishes: Mount,
+    subscribes: Mount,
+    gave: Crossed,
+    told: Crossed,
+    /// Whether it answered what this node asks it for. Only then may it claim anything.
+    is_answered: bool,
+    asks: Asks,
+    /// Its grant changed since [`RouteNode::wire`] last brought `told` in line.
+    is_stale: bool,
+    /// What it was told of whose ways may have changed since then.
+    doubted: BTreeSet<Broadcast>,
+    ready: VecDeque<Msg>,
+    /// The claims that the router serves through it.
+    serves: BTreeSet<(Broadcast, NodeName)>,
+}
+
+impl RouteNode {
+    /// A session opened. Its messages come from [`RouteNode::wire`], and [`RouteNode::recv`] takes those of its peer.
+    ///
+    /// A `port` that isn't [`Role::Routing`] is asked once for all that the mount of `grants.publish` shows, whatever regions
+    /// the role names. What the grant doesn't cover is kept back here until it does, so no change of it asks again: that
+    /// would make both sides drop what the peer gave.
+    pub fn connect(&mut self, mut port: Port, grants: Grants) -> Result<PeerId, Error> {
+        let routing = port.routing();
+        let scopes = self.permits.scopes();
+        if routing.is_some() && !(scopes.allows_all(grants.publish) && scopes.allows_all(grants.subscribe)) {
+            return Err(Error::Role);
+        }
+        let Some(publishes) = scopes.mount(grants.publish) else { return Err(Error::Role) };
+        let Some(subscribes) = scopes.mount(grants.subscribe) else { return Err(Error::Role) };
+        if let Role::Scoped(asks) = &mut port.role {
+            *asks = Vec::with_capacity(1);
+            asks.push(Path::empty());
+        }
+        let id = self.next_peer;
+        let key = self.node.connect(id, port)?;
+        self.next_peer = self.next_peer.saturating_add(1);
+        self.granted.insert((grants.publish.0, id));
+        self.granted.insert((grants.subscribe.0, id));
+        self.peers.insert(
+            id,
+            Peer {
+                key,
+                grants,
+                routing,
+                publishes,
+                subscribes,
+                gave: Crossed::new(),
+                told: Crossed::new(),
+                is_answered: false,
+                asks: Asks::new(),
+                is_stale: false,
+                doubted: BTreeSet::new(),
+                ready: VecDeque::new(),
+                serves: BTreeSet::new(),
+            },
+        );
+        self.settle();
+        Ok(PeerId(id))
+    }
+
+    /// The session closed. Nothing of the peer is left.
+    pub fn disconnect(&mut self, peer: PeerId) {
+        let Some(gone) = self.peers.remove(&peer.0) else { return };
+        self.givers.remove(&peer.0);
+        self.granted.remove(&(gone.grants.publish.0, peer.0));
+        self.granted.remove(&(gone.grants.subscribe.0, peer.0));
+        self.node.disconnect(gone.key);
+        for (broadcast, _) in gone.serves {
+            // This node let go of it, unless it is served another way.
+            if self.node.router().ways(&broadcast).is_empty() {
+                self.lose(&broadcast, Departure::Offline);
+            } else {
+                self.touched.insert(broadcast);
+            }
+        }
+        self.penalties.forget(None, Some(peer.0));
+        self.waits.wake_asker(peer.0);
+        self.settle();
+    }
+
+    /// Take in what the peer sent, in order. An error closes the session: call [`RouteNode::disconnect`]. What the messages
+    /// change is told to others once, however many they are.
+    pub fn recv(&mut self, peer: PeerId, msgs: Vec<Msg>) -> Result<(), Error> {
+        let mut result = Ok(());
+        for msg in msgs {
+            result = self.take(peer.0, msg);
+            if result.is_err() {
+                break;
+            }
+        }
+        self.node.flush();
+        self.settle();
+        result
+    }
+
+    fn take(&mut self, id: u64, msg: Msg) -> Result<(), Error> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Err(Error::UnknownNeighbor) };
+        let key = peer.key;
+        if peer.routing.is_some() {
+            self.givers.insert(id);
+            // The router says nothing of a route that only leads through other relays than before, at the same rank.
+            self.is_rerouted = self.is_rerouted || match &msg {
+                Msg::Route { .. } | Msg::Dead { .. } => true,
+                _ => false,
+            };
+            return self.node.recv(key, msg);
+        }
+        let scopes = self.permits.scopes();
+        let Grants { publish, subscribe } = peer.grants;
+        match msg {
+            Msg::Announce { changes } => {
+                if !peer.is_answered {
+                    return Err(Error::Unasked);
+                }
+                let mut named = Vec::with_capacity(changes.len());
+                for ((path, identity), change) in changes {
+                    let Some(path) = peer.publishes.absolute(&path) else { return Err(Error::Unasked) };
+                    named.push(((path, identity), change));
+                }
+                let mut passed = Vec::new();
+                for (broadcast, change) in named {
+                    let is_allowed = scopes.allows(publish, &broadcast.0);
+                    if let Some(change) = peer.gave.pass(broadcast, change, is_allowed) {
+                        passed.push(change);
+                    }
+                }
+                if passed.is_empty() {
+                    return Ok(());
+                }
+                self.givers.insert(id);
+                self.node.recv(key, Msg::Announce { changes: passed })
+            }
+            Msg::Ask(edit) => {
+                peer.asks.check(&edit)?;
+                let mut regions = Vec::new();
+                for prefix in edit.add.iter() {
+                    regions.push(match peer.subscribes.absolute(prefix) {
+                        Some(prefix) => scopes.regions(subscribe, &prefix),
+                        None => BTreeSet::new(),
+                    });
+                }
+                let edit = peer.asks.edit(edit, regions);
+                self.node.recv(key, Msg::Ask(edit))
+            }
+            Msg::Edited => {
+                self.node.recv(key, Msg::Edited)?;
+                peer.is_answered = true;
+                Ok(())
+            }
+            Msg::Synced(prefix) => {
+                let whole = Path::empty();
+                if !peer.is_answered || peer.publishes.shown(&whole).as_ref() != Some(&prefix) {
+                    return Err(Error::Unasked);
+                }
+                self.node.recv(key, Msg::Synced(whole))
+            }
+            // The router refuses a route from a peer that exchanges none.
+            msg => self.node.recv(key, msg),
+        }
+    }
+
+    /// The next message for the peer: what changed since it was last sent one, as it stands now.
+    pub fn wire(&mut self, peer: PeerId) -> Option<Msg> {
+        let id = peer.0;
+        for _ in 0..u64::MAX {
+            let peer = self.peers.get_mut(&id)?;
+            if peer.routing.is_some() {
+                return self.node.wire(peer.key);
+            }
+            // The router says when a claim goes, and nothing of one that stays while a request for it goes elsewhere: to a
+            // newer run of a broader claim, which may be the peer's own, or to whoever may not serve that part of theirs.
+            if peer.is_stale || !peer.doubted.is_empty() {
+                let doubted = std::mem::take(&mut peer.doubted);
+                let doubted = if std::mem::replace(&mut peer.is_stale, false) { peer.told.all() } else { doubted };
+                let changes = self.recheck_told(id, doubted);
+                if !changes.is_empty() {
+                    return Some(Msg::Announce { changes });
+                }
+            }
+            let peer = self.peers.get_mut(&id)?;
+            if let Some(msg) = peer.ready.pop_front() {
+                return Some(msg);
+            }
+            match self.node.wire(peer.key)? {
+                Msg::Announce { changes } => {
+                    let mut passed = Vec::new();
+                    for (broadcast, change) in changes {
+                        let is_allowed = self.may_tell(id, &broadcast);
+                        let peer = self.peers.get_mut(&id)?;
+                        if let Some(change) = peer.told.pass(broadcast, change, is_allowed) {
+                            passed.push(change);
+                        }
+                    }
+                    let changes = shown_all(&self.peers.get(&id)?.subscribes, passed);
+                    if !changes.is_empty() {
+                        return Some(Msg::Announce { changes });
+                    }
+                }
+                Msg::Edited => {
+                    if let Some((dropped, whole)) = peer.asks.edited() {
+                        for region in dropped {
+                            peer.told.drop_region(&region);
+                        }
+                        for prefix in whole {
+                            peer.ready.push_back(Msg::Synced(prefix));
+                        }
+                        return Some(Msg::Edited);
+                    }
+                }
+                Msg::Synced(region) => {
+                    if let Some(prefix) = peer.asks.synced(&region) {
+                        return Some(Msg::Synced(prefix));
+                    }
+                }
+                Msg::Ask(edit) => {
+                    let Edit { remove, add } = edit;
+                    let remove = named(&peer.publishes, remove);
+                    return Some(Msg::Ask(Edit { remove, add: named(&peer.publishes, add) }));
+                }
+                msg => return Some(msg),
+            }
+        }
+        None
+    }
+
+    /// Whether a peer may see `broadcast`, and a request for it has somewhere to go.
+    fn may_tell(&mut self, id: u64, broadcast: &Broadcast) -> bool {
+        self.allows(PeerId(id), Access::Subscribe, &broadcast.0) && self.is_open(PeerId(id), broadcast)
+    }
+
+    /// Bring what a peer was told of `doubted` in line with what it may be told now. What to tell it of that.
+    fn recheck_told(&mut self, id: u64, doubted: BTreeSet<Broadcast>) -> Vec<(Broadcast, Change)> {
+        let mut allowed = BTreeSet::new();
+        for broadcast in doubted.iter() {
+            if self.may_tell(id, broadcast) {
+                allowed.insert(broadcast.clone());
+            }
+        }
+        match self.peers.get_mut(&id) {
+            Some(peer) => shown_all(&peer.subscribes, peer.told.recheck(&doubted, &allowed)),
+            None => Vec::new(),
+        }
+    }
+
+    /// Bring the peers that have one of `scopes` in line with what it allows now.
+    pub(crate) fn rescope_peers(&mut self, scopes: &[ScopeId]) {
+        let mut peers = BTreeSet::new();
+        for scope in scopes {
+            for (at, peer) in self.granted.range((Bound::Included(&(scope.0, 0)), Bound::Unbounded)) {
+                if *at != scope.0 {
+                    break;
+                }
+                peers.insert(*peer);
+            }
+        }
+        for id in peers {
+            self.rescope_peer(id);
+        }
+    }
+
+    fn rescope_peer(&mut self, id: u64) {
+        let Some(peer) = self.peers.get_mut(&id) else { return };
+        let scopes = self.permits.scopes();
+        let Grants { publish, subscribe } = peer.grants;
+        self.waits.wake_asker(id);
+        if peer.routing.is_some() {
+            if !(scopes.allows_all(publish) && scopes.allows_all(subscribe)) {
+                self.events.push_back(Event::Close(PeerId(id)));
+                self.disconnect(PeerId(id));
+            }
+            return;
+        }
+        // What it gave comes and goes at once, one claim a message, since the router refuses a message whole.
+        let mut hidden = Vec::new();
+        let mut allowed = BTreeSet::new();
+        let gave = peer.gave.all();
+        for broadcast in gave.iter() {
+            if scopes.allows(publish, &broadcast.0) {
+                // It may serve another part of what this covers than before.
+                self.touched.insert(broadcast.clone());
+                allowed.insert(broadcast.clone());
+            }
+        }
+        if !allowed.is_empty() {
+            self.givers.insert(id);
+        }
+        for change in peer.gave.recheck(&gave, &allowed) {
+            if change.1.is_lost() {
+                hidden.push(change.0.clone());
+            }
+            let mut changes = Vec::with_capacity(1);
+            changes.push(change);
+            let _ = self.node.recv(peer.key, Msg::Announce { changes });
+        }
+        peer.is_stale = true;
+        let mut regions = Vec::new();
+        for prefix in peer.asks.prefixes() {
+            regions.push(match peer.subscribes.absolute(&prefix) {
+                Some(prefix) => scopes.regions(subscribe, &prefix),
+                None => BTreeSet::new(),
+            });
+        }
+        if let Some(edit) = peer.asks.rescope(regions) {
+            let _ = self.node.reshape(peer.key, edit);
+        }
+        self.node.flush();
+        for broadcast in hidden {
+            if self.node.router().ways(&broadcast).is_empty() {
+                self.lose(&broadcast, Departure::Offline);
+            }
+        }
+    }
+
+    /// Whether the peer's grant for `access` covers `path`, as the node names it.
+    pub fn allows(&self, peer: PeerId, access: Access, path: &Path) -> bool {
+        match self.scope_of(peer, access) {
+            Some(scope) => self.permits.scopes().allows(scope, path),
+            None => false,
+        }
+    }
+
+    /// The scope that a peer's grant for `access` is, for a [`RouteNode::permit`] of what it does. `None` once it closed.
+    pub fn scope_of(&self, peer: PeerId, access: Access) -> Option<ScopeId> {
+        let grants = self.peers.get(&peer.0)?.grants;
+        Some(match access {
+            Access::Publish => grants.publish,
+            Access::Subscribe => grants.subscribe,
+        })
+    }
+
+    /// How many claims the node holds because of the peer: those that it gave, those that it was told, and those that stand
+    /// for a broader one at a prefix that it asks for. A session closes a peer that makes it hold too many.
+    pub fn held(&self, peer: PeerId) -> usize {
+        match self.peers.get(&peer.0) {
+            Some(peer) => {
+                peer.gave.len.saturating_add(peer.told.len).saturating_add(self.node.presented(peer.key))
+            }
+            None => 0,
+        }
+    }
+
+    /// Whether the peer was told of a claim of `broadcast` that a request has a way for, as [`RouteNode::wire`] said last.
+    pub fn is_told(&self, peer: PeerId, broadcast: &Broadcast) -> bool {
+        let Some(peer) = self.peers.get(&peer.0) else { return false };
+        let Some(at) = peer.told.claims.get(&broadcast.0) else { return false };
+        match at.get(broadcast) {
+            Some((claim, had)) => *had && !claim.unavailable,
+            None => false,
+        }
+    }
+
+    /// The peer sent GOAWAY: what it gave ranks below everything else.
+    pub fn goaway(&mut self, peer: PeerId) {
+        if let Some(peer) = self.peers.get(&peer.0) {
+            self.node.goaway(peer.key);
+            self.settle();
+        }
+    }
+
+    /// This side is leaving the session.
+    pub fn leave(&mut self, peer: PeerId) {
+        if let Some(peer) = self.peers.get(&peer.0) {
+            self.node.leave(peer.key);
+            self.settle();
+        }
+    }
+
+    /// The peer turned stale, or live again: while stale, what it gave ranks below everything else.
+    pub fn stale(&mut self, peer: PeerId, stale: bool) {
+        if let Some(peer) = self.peers.get(&peer.0) {
+            self.node.stale(peer.key, stale);
+            self.settle();
+        }
+    }
+
+    /// Take what the router now serves through each peer. The node filtered what they gave, so any of it may be served.
+    pub(crate) fn confirm(&mut self)
+        ensures { specs.Keeps self.old self.new }
+    {
+        let mut givers = Vec::new();
+        'all: for id in self.givers.iter() {
+            givers.push(*id);
+        }
+        'givers: for id in givers {
+            let key = match self.peers.get(&id) {
+                Some(peer) => peer.key,
+                None => continue,
+            };
+            'served: for _ in 0..u64::MAX {
+                let Some(output) = self.node.serve(key) else { break };
+                match output {
+                    Output::Serve { origin, path, identity, served } => {
+                        let broadcast = (path, identity);
+                        self.node.serving(key, origin, &broadcast, true);
+                        if let Some(peer) = self.peers.get_mut(&id) {
+                            peer.serves.insert((broadcast.clone(), origin));
+                        }
+                        if served.available {
+                            self.depart(&broadcast, None);
+                        } else {
+                            self.lose(&broadcast, Departure::Lost);
+                        }
+                    }
+                    Output::Unserve { origin, path, identity, gone } => {
+                        let broadcast = (path, identity);
+                        if let Some(peer) = self.peers.get_mut(&id) {
+                            peer.serves.remove(&(broadcast.clone(), origin));
+                        }
+                        match gone {
+                            Gone::Ended => self.depart(&broadcast, Some(Departure::Ended)),
+                            Gone::Lost => self.lose(&broadcast, Departure::Lost),
+                            Gone::Moved | Gone::Withdrawn => {
+                                self.touch(broadcast);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The ways to what `claim` covers may have changed, and so what each of `peers` may be told of that.
+pub(crate) fn doubt(peers: &mut BTreeMap<u64, Peer>, claim: &Broadcast) {
+    for peer in peers.values_mut() {
+        for broadcast in peer.told.under(claim) {
+            peer.doubted.insert(broadcast);
+        }
+    }
+}
+
+/// `regions`, each as whoever sees the tree through `mount` calls it.
+fn named(mount: &Mount, regions: Vec<Path>) -> Vec<Path> {
+    let mut names = Vec::with_capacity(regions.len());
+    for region in regions {
+        if let Some(name) = mount.shown(&region) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// `changes`, each by the path that whoever sees the tree through `mount` calls it.
+fn shown_all(mount: &Mount, changes: Vec<(Broadcast, Change)>) -> Vec<(Broadcast, Change)> {
+    let mut shown = Vec::with_capacity(changes.len());
+    for ((path, identity), change) in changes {
+        if let Some(path) = mount.shown(&path) {
+            shown.push(((path, identity), change));
+        }
+    }
+    shown
+}

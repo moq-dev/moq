@@ -4,7 +4,7 @@
 
 Replace `0.22`'s `rs/moq-net` (`~218k` non-test LOC) and `js/net` (`~90k` non-test LOC) with a clean-slate, native-Rattle core built around **`moq-lite-08` as king** (`~17–19k` LOC across small, isolated, single-owner `#![never_panics]` `#![total]` sans-IO Rattle crates proven in 64-bit MIR), while keeping the public relative/absolute timestamp subscription API, automatic path migration, permanent `0.22` (`moq-lite-07`) rollout compatibility, and `moq-transport` support for both clients and relay edges.
 
-Once all 11 child quests merge, verify the combined proof, MIR-upload, interop, mixed `0.22 <-> 0.23` cluster rollout, and 64-worker relay performance bar, file an issue in `kixel-ai/rattle2` to retire its superseded `0.22` `moq_*` shadow ports, and delete this epic `README.md` to close [#14627](https://github.com/moq-dev/moq/issues/14627).
+Once all child quests merge, verify the combined proof, MIR-upload, interop, mixed `0.22 <-> 0.23` cluster rollout, and 64-worker relay performance bar, file an issue in `kixel-ai/rattle2` to retire its superseded `0.22` `moq_*` shadow ports, and delete this epic `README.md` to close [#14627](https://github.com/moq-dev/moq/issues/14627).
 
 Non-goals:
 - Porting `0.22`'s `moq-lite-07` multi-range `SUBSCRIBE` / `Misses` / `Hole::Old` / `resume::Reader` / `Flight` / `Head`-lending state machine into Rattle (retiring `quest/0.24/rattle-sansio-sessions/` in favor of this redesign).
@@ -34,6 +34,11 @@ Settled maintainer decisions (2026-12-28, `/quest-plan` redesign spike):
    - ✅ Target `snek js` WasmGC (Chrome 119+, Firefox 120+, Safari 18.2+, Node 22+, Bun, `workerd`) + ESM top-level `await load()` as the primary `0.23` `@moq/net` backend, matching `@moq/auth`'s already-settled runtime floor, with a thin pure-TS client as contingency only if `snek js` lags `0.23.0`; both paths unconditionally preserve published `moq-lite-01..07`, `moq-lite-08-wip`, and `moq-transport` (rejected: defaulting to a hand-written pure-TS client; maintaining dual JS entry points; dropping `moq-lite-01..07` in JS).
 9. **Incomplete / dropped group retention in `GroupCache` (`bare FIN`, `end == None`):**
    - ✅ Retain `first_frame == 0` dropped/aborted incomplete groups in `GroupCache` under normal shard budget and `max_age` eviction while reserving `Incomplete::Declared` (served as a direct hit) strictly for authoritative local writers (`Drop`/`abort()`) and local `FetchHandler`s, and storing EVERY incomplete group received over an upstream session (bare `FIN` / `FETCH_GROUP` End Tag 0) or locally cut short as `Incomplete::Truncated` (so every relay hop asks upstream when reachable and falls back to held `0..k` frames only if upstream fails; neither counts as a proven `GROUP_END` boundary), preserving `group-finish-end.md` and `moq-archive` replay tests and removing the contradictory "serves only complete groups" clause from `AGENTS.md` (rejected: refusing to cache dropped incomplete groups; treating upstream bare `FIN` as an authoritative multi-hop hit).
+10. **`route_node` proofs left to a follow-up (2026-12-28, on [#14768](https://github.com/moq-dev/moq/pull/14768)):**
+   - ✅ Land `route_node` with the proof that `kixel_relay` and `kixel_node` report every state change deferred to [#14811](https://github.com/moq-dev/moq/issues/14811), so that [track-bridge-and-reader](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) proceeds now. That covers both `advertise == forward` and the contracts that each transition puts its claims in `touched` or sets `is_rerouted`. Until then, random scripts and `klaw` models test both (rejected: restructuring the state of `kixel_relay` and `kixel_node` in #14768).
+   - ✅ Keep `advertise == forward` a rule for relays and clients alike, since the two should operate the same way ([#14837](https://github.com/moq-dev/moq/pull/14837) adds that to `VISION.md`). #14811 tracks the relay side, where a claim can still answer `Unroutable` (rejected: narrowing it to clients only).
+
+Settled by agents, not by the maintainer: `Names` gives small numbers to the broadcasts and `(broadcast, track)` pairs in use, while `kixel_node` keys its own maps by path, identity, and node name as before. #14811 also tracks whether to number those too, once a profile shows that it pays.
 
 Standing rules across all child quests:
 - **Implementer routing (maintainer, 2026-12-28):** Every quest in `quest/0.23/moq-net-redesign/` sets `## Role: advice` so `quest next` excludes it from the `astra-opus` A/B split and never puts Codex/Astra on its `models` list; when dispatching from `/quest-run` or `/quest-yolo`, run on **Claude Opus (`claude-opus-5-6`)** (never Codex/Astra; prefer Opus over Neon from the `advice` ladder).
@@ -50,7 +55,7 @@ Execution waves:
 - **Wave 2 (Isolated core Rattle engine crates):**
   3. Done: [`rattle/`](/rattle/README.md) has `live_track` (with timing tracks) and `live_datagrams`
   4. Done: [`rattle/`](/rattle/README.md) has `group_cache` and `fetch_coalesce`, tested through `cache_cases`
-  5. [Implement unified interned RouteNode, ScopeView, and HealthMonitor sidecar in Rattle](/quest/0.23/moq-net-redesign/route-node.md) (`[M]`, parallel)
+  5. Done: [`rattle/`](/rattle/README.md) has `route_node`, `scope_view`, and `health_monitor`, tested through `route_cases`. Follow-up [#14811](https://github.com/moq-dev/moq/issues/14811) tracks what decision 10 defers, and blocks nothing
   6. [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) (`[M]`, after 3–5)
 - **Wave 3 (Isolated wire protocol adapters, parallel):**
   7. [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) (`[M]`)
@@ -60,7 +65,7 @@ Execution waves:
   10. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
   11. [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) (`[L]`)
 
-### Closing task (this epic `README.md`, after all 11 children merge)
+### Closing task (this epic `README.md`, after all children merge)
 
 1. Run full verification on Linux (`x86_64` or `aarch64`): `snek prove --check`, `snek upload --check`, `just ci`, `just test interop --all`, `just test wire-compat`, and mixed `0.22` (`moq-lite-07`) <-> `0.23` (`kixel-00-wip` / `moq-lite-08-wip` / `moq-lite-07`) relay cluster tests.
 2. Run 64-worker (or host-max) relay `chat`, `fanout`, `video`, and `fetch_span` benchmarks AND a single-reader front before/after check against the pre-redesign baseline (`just bench-relay`, `just bench-profile instructions`) plus the `backing` and `evicted` retained-heap benchmarks (`StreamSlab` vs pre-redesign `frame/segment.rs`, explicitly checking lone-live-small-frame slab pinning to close [#13170](https://github.com/moq-dev/moq/issues/13170)) and confirm `GroupCache` sharding + SPMC `LiveTrack` eliminate the multi-worker track-lock contention wall without regressing 1-reader fronts.

@@ -1,0 +1,86 @@
+//! The ways that a request avoids for a while.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kio::clock::Instant;
+
+/// How much a request avoids a way.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    /// It takes any other way first, and this one if there is none.
+    Avoided,
+    /// It never takes this one: the peer said that it has no way itself.
+    Refused,
+}
+
+/// A broadcast by its number, and a peer.
+type Way = (u32, u64);
+
+#[derive(Clone, Drop)]
+pub struct Penalties {
+    until: BTreeMap<(Way, Severity), Instant>,
+    expiry: BTreeSet<(Instant, Way, Severity)>,
+}
+
+impl Penalties {
+    pub fn new() -> Penalties {
+        Penalties { until: BTreeMap::new(), expiry: BTreeSet::new() }
+    }
+
+    /// Avoid `way` until `until`, whatever was said before.
+    pub fn set(&mut self, way: Way, severity: Severity, until: Instant) {
+        self.clear(way, severity);
+        self.until.insert((way, severity), until);
+        self.expiry.insert((until, way, severity));
+    }
+
+    /// Whether it was avoided.
+    pub fn clear(&mut self, way: Way, severity: Severity) -> bool {
+        let Some(until) = self.until.remove(&(way, severity)) else { return false };
+        self.expiry.remove(&(until, way, severity));
+        true
+    }
+
+    pub fn has(&self, way: Way, severity: Severity) -> bool {
+        self.until.contains_key(&(way, severity))
+    }
+
+    /// Forget each that `broadcast` or `peer` is part of.
+    pub fn forget(&mut self, broadcast: Option<u32>, peer: Option<u64>) {
+        let mut gone = Vec::new();
+        for ((way, severity), _) in self.until.iter() {
+            if Some(way.0) == broadcast || Some(way.1) == peer {
+                gone.push((*way, *severity));
+            }
+        }
+        for (way, severity) in gone {
+            self.clear(way, severity);
+        }
+    }
+
+    /// Forget each that ended by `now`. The broadcasts it was for.
+    pub fn expire(&mut self, now: Instant) -> Vec<u32> {
+        let mut due = Vec::new();
+        for (until, way, severity) in self.expiry.iter() {
+            if *until > now {
+                break;
+            }
+            due.push((*way, *severity));
+        }
+        let mut broadcasts = Vec::new();
+        for (way, severity) in due {
+            self.clear(way, severity);
+            broadcasts.push(way.0);
+        }
+        broadcasts
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        let (until, _, _) = self.expiry.first()?;
+        Some(*until)
+    }
+
+    pub fn len(&self) -> usize {
+        self.until.len()
+    }
+}

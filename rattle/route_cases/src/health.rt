@@ -1,0 +1,417 @@
+//! One track that two publishers send, whose encoders stall, and the monitor that moves it between them. Then several tracks
+//! of one broadcast, which stall at once.
+
+use std::cmp::max;
+use std::time::Duration;
+
+use health_monitor::{Monitor, Probe, ProbeId};
+use kio::clock::Instant;
+use kixel_net::{NodeId, Path, Prefixes};
+use kixel_route::{Broadcast, Change, Edit, Msg, Port, Role};
+use route_node::{Answer, BroadcastRef, Grants, PeerId, RouteNode, Rules, TrackId, TrackRef};
+
+use super::script::{Script, claim, identity, name, path};
+
+/// A publisher was avoided though the other one had nothing that it didn't send.
+const HASTY: u64 = 1;
+/// A track stayed for a minute with a publisher that sends nothing, beside one that does.
+const STUCK: u64 = 2;
+/// A track has more than one probe, one of the publisher that it reads, or one so soon after the last.
+const PROBES: u64 = 4;
+/// The world of the script didn't open.
+const BROKEN: u64 = 8;
+/// Something is left of a track that nobody reads.
+const LEFT: u64 = 16;
+/// A publisher was avoided for longer or shorter than its stalls so far account for, or for none of them.
+const MULTIPLIED: u64 = 32;
+
+/// A publisher of the track.
+#[derive(Clone, Copy, Drop)]
+struct Encoder {
+    peer: PeerId,
+    /// How many milliseconds a frame lasts.
+    every: u64,
+    next: u64,
+    /// It says when its frames are, and sends none of them.
+    is_hung: bool,
+    /// How many milliseconds its frames are older than the other one's.
+    lag: u64,
+    /// It refuses to say when its frames are.
+    is_shy: bool,
+}
+
+struct Track {
+    node: RouteNode,
+    monitor: Monitor,
+    now: u64,
+    encoders: Vec<Encoder>,
+    active: PeerId,
+    probe: Option<(ProbeId, PeerId)>,
+    /// When the last one was opened.
+    probed: Option<u64>,
+    /// The latest timestamp of what the active publisher sent, and what a probe saw.
+    head: Option<u64>,
+    seen: Option<u64>,
+    standby: u64,
+    faults: u64,
+    log: Vec<u64>,
+}
+
+fn latest(was: Option<u64>, timestamp: u64) -> Option<u64> {
+    match was {
+        Some(was) if was > timestamp => Some(was),
+        _ => Some(timestamp),
+    }
+}
+
+fn at(millis: u64) -> Instant {
+    Instant::from_nanos(millis.saturating_mul(1_000_000))
+}
+
+fn join(node: &mut RouteNode, grants: Grants, id: u64) -> Option<PeerId> {
+    let port =
+        Port { cost: id, priority: 0, upstream: false, local: true, view_local: false, role: Role::Scoped(Vec::new()) };
+    let peer = node.connect(port, grants).ok()?;
+    let mut claim = claim(0);
+    claim.chain.push(NodeId::new(id.wrapping_add(100))?);
+    let mut changes = Vec::new();
+    let broadcast: Broadcast = (path(0), identity()?);
+    changes.push((broadcast, Change::Live(claim)));
+    let mut msgs = Vec::new();
+    msgs.push(Msg::Edited);
+    msgs.push(Msg::Announce { changes });
+    msgs.push(Msg::Synced(Path::empty()));
+    node.recv(peer, msgs).ok()?;
+    Some(peer)
+}
+
+impl Track {
+    /// A tenth of a second passes.
+    fn step(&mut self, name: &BroadcastRef, track: &TrackRef) {
+        self.now = self.now.saturating_add(100);
+        let now = at(self.now);
+        for encoder in self.encoders.iter_mut() {
+            for _ in 0..100 {
+                if encoder.next > self.now {
+                    break;
+                }
+                let timestamp = encoder.next.saturating_sub(encoder.lag);
+                encoder.next = encoder.next.saturating_add(encoder.every);
+                if encoder.peer == self.active && !encoder.is_hung {
+                    self.head = latest(self.head, timestamp);
+                    self.monitor.payload(now, track.id(), encoder.peer, timestamp);
+                }
+                if let Some((probe, peer)) = self.probe {
+                    if peer == encoder.peer && !encoder.is_shy {
+                        self.seen = latest(self.seen, timestamp);
+                        self.monitor.timing(now, probe, timestamp);
+                    }
+                }
+            }
+        }
+        self.node.timeout(now);
+        let was_avoided = self.node.is_penalized(self.active, name.id());
+        self.monitor.timeout(now, &mut self.node);
+        let owes = match (self.head, self.seen) {
+            (Some(head), Some(seen)) => head < seen,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if !owes && !was_avoided && self.node.is_penalized(self.active, name.id()) {
+            self.faults |= HASTY;
+        }
+        for probe in self.monitor.probes() {
+            match probe {
+                Probe::Open { probe, peer, .. } => {
+                    if self.probe.is_some() || peer == self.active {
+                        self.faults |= PROBES;
+                    }
+                    if let Some(probed) = self.probed {
+                        if self.now.saturating_sub(probed) < self.standby {
+                            self.faults |= PROBES;
+                        }
+                    }
+                    self.probed = Some(self.now);
+                    self.probe = Some((probe, peer));
+                    self.seen = None;
+                    for encoder in self.encoders.iter() {
+                        if encoder.peer == peer && encoder.is_shy {
+                            self.monitor.probe_failed(now, probe);
+                            self.probe = None;
+                            // What it still had on its way counts for nothing.
+                            self.monitor.timing(now, probe, u64::MAX);
+                        }
+                    }
+                }
+                Probe::Close { .. } => self.probe = None,
+            }
+        }
+        if let Answer::Upstream(peer, _) = self.node.answer(name.id(), None) {
+            if peer != self.active {
+                self.log.push(self.now.wrapping_mul(4).wrapping_add(peer.0));
+                self.active = peer;
+                self.monitor.follow(now, track.id(), name.id(), peer);
+                for probe in self.monitor.probes() {
+                    if let Probe::Close { .. } = probe {
+                        self.probe = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The only publisher hangs, and another one comes long after. The track moves to that one as soon as it would have.
+    fn join(&mut self, grants: Grants, name: &BroadcastRef, track: &TrackRef) {
+        for encoder in self.encoders.iter_mut() {
+            encoder.is_hung = true;
+        }
+        for _ in 0..1200 {
+            self.step(name, track);
+        }
+        let Some(peer) = join(&mut self.node, grants, 2) else { return };
+        self.encoders.push(Encoder { peer, every: 16, next: self.now, is_hung: false, lag: 0, is_shy: false });
+        let mut has_moved = false;
+        for _ in 0..150 {
+            self.step(name, track);
+            has_moved = has_moved || self.active == peer;
+        }
+        if !has_moved {
+            self.faults |= STUCK;
+        }
+    }
+
+    /// One encoder hangs for good, and the other one doesn't: most of the time is spent with that one.
+    fn outlive(&mut self, hung: u8, name: &BroadcastRef, track: &TrackRef) {
+        let mut healthy = 0;
+        for encoder in self.encoders.iter_mut() {
+            encoder.is_hung = encoder.peer.0 % 2 == hung as u64;
+            if !encoder.is_hung {
+                healthy = encoder.peer.0;
+            }
+            encoder.next = self.now;
+            encoder.is_shy = false;
+        }
+        for _ in 0..3000 {
+            self.step(name, track);
+        }
+        // It keeps trying the other one, for ever less of the time.
+        let mut moved: u64 = 0;
+        for _ in 0..600 {
+            self.step(name, track);
+            if self.active.0 == healthy {
+                moved = moved.wrapping_add(1);
+            }
+        }
+        self.log.push(moved);
+        if moved < 300 {
+            self.faults |= STUCK;
+        }
+    }
+}
+
+/// Runs a script. What didn't hold, and each time that the track moved. Then one encoder hangs for good if `settles`, which
+/// takes more steps than Rattle's interpreter allows.
+pub fn run(bytes: &[u8], settles: bool) -> (u64, Vec<u64>) {
+    match watch(bytes, settles) {
+        Some(result) => result,
+        None => (BROKEN, Vec::new()),
+    }
+}
+
+fn watch(bytes: &[u8], settles: bool) -> Option<(u64, Vec<u64>)> {
+    let mut script = Script::new(bytes);
+    let mut node = RouteNode::new(name(1)?, true, at(0));
+    let whole = node.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+    let grants = Grants { publish: whole, subscribe: whole };
+    let mut encoders = Vec::new();
+    // One sends 30 frames a second, and the other 60.
+    let first = script.byte();
+    let is_alone = first / 64 % 2 == 1;
+    for (id, every) in [(1, 33), (2, 16)] {
+        if id == 2 && is_alone {
+            continue;
+        }
+        encoders.push(Encoder { peer: join(&mut node, grants, id)?, every, next: 0, is_hung: false, lag: 0, is_shy: false });
+    }
+    let standby = (first as u64 % 30 + 1) * 100;
+    let monitor = Monitor::new(Duration::from_millis(standby)).ok()?;
+    let name = node.open(path(0), identity()?);
+    let name = name?;
+    let Some(track) = node.open_track(&name, "video") else {
+        node.release(name);
+        return None;
+    };
+    let active = match node.answer(name.id(), None) {
+        Answer::Upstream(peer, _) => peer,
+        _ => PeerId(0),
+    };
+    let mut it = Track {
+        node,
+        monitor,
+        now: 0,
+        encoders,
+        active,
+        probe: None,
+        probed: None,
+        head: None,
+        seen: None,
+        standby,
+        faults: 0,
+        log: Vec::new(),
+    };
+    it.monitor.follow(at(0), track.id(), name.id(), active);
+    for _ in 0..bytes.len() {
+        let op = script.byte();
+        if let Some(encoder) = it.encoders.get_mut((op % 2) as usize) {
+            match op / 2 % 4 {
+                0 => encoder.is_hung = true,
+                1 => encoder.is_hung = false,
+                // It has nothing to send, until then.
+                2 => encoder.next = it.now.saturating_add((op / 8) as u64 * 200),
+                _ => if op / 8 == 0 {
+                    encoder.is_shy = !encoder.is_shy;
+                } else {
+                    encoder.lag = if encoder.lag == 0 { 1500 } else { 0 };
+                },
+            }
+        }
+        for _ in 0..op / 8 {
+            it.step(&name, &track);
+        }
+    }
+    if settles && is_alone {
+        it.join(grants, &name, &track);
+    }
+    if settles {
+        it.outlive(first / 128, &name, &track);
+    }
+    let Track { mut node, mut monitor, mut faults, log, .. } = it;
+    monitor.unfollow(track.id());
+    if monitor.len() != (0, 0) || monitor.deadline().is_some() {
+        faults |= LEFT;
+    }
+    node.release_track(track);
+    node.release(name);
+    if node.usage().broadcasts != 0 || node.usage().tracks != 0 {
+        faults |= LEFT;
+    }
+    Some((faults, log))
+}
+
+/// Several tracks of one broadcast that all stall whenever its first publisher has them. Each time counts once, however many
+/// tracks there are, so that publisher is avoided for exactly twice as long as the last time.
+pub fn share(bytes: &[u8]) -> u64 {
+    match stall(bytes) {
+        Some(faults) => faults,
+        None => BROKEN,
+    }
+}
+
+fn stall(bytes: &[u8]) -> Option<u64> {
+    let mut script = Script::new(bytes);
+    let mut node = RouteNode::new(name(1)?, true, at(0));
+    let whole = node.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+    let grants = Grants { publish: whole, subscribe: whole };
+    let hung = join(&mut node, grants, 1)?;
+    join(&mut node, grants, 2)?;
+    let first = script.byte();
+    let standby = (first as u64 / 4 % 15 + 1) * 100;
+    let mut monitor = Monitor::new(Duration::from_millis(standby)).ok()?;
+    let name = node.open(path(0), identity()?);
+    let name = name?;
+    let mut tracks = Vec::new();
+    for label in ["video", "audio", "captions", "timing"].iter().take((first % 4) as usize + 1) {
+        if let Some(track) = node.open_track(&name, label) {
+            tracks.push(track);
+        }
+    }
+    let mut ids = Vec::new();
+    for track in tracks.iter() {
+        ids.push(track.id());
+    }
+    let faults = stall_all(&mut node, &mut monitor, &name, &ids, hung, standby);
+    release_tracks(&mut node, tracks);
+    node.release(name);
+    Some(faults)
+}
+
+fn stall_all(
+    node: &mut RouteNode,
+    monitor: &mut Monitor,
+    name: &BroadcastRef,
+    tracks: &[TrackId],
+    hung: PeerId,
+    standby: u64,
+) -> u64 {
+    let mut faults = 0;
+    let mut active = hung;
+    for track in tracks {
+        monitor.follow(at(0), *track, name.id(), active);
+        monitor.payload(at(0), *track, active, 0);
+    }
+    let mut probes = Vec::new();
+    // How long the publisher should be avoided next, and since when it is.
+    let mut expected = max(standby.saturating_mul(2), 2000);
+    let mut since = None;
+    let mut count: u64 = 0;
+    for tick in 1..400 {
+        let now = tick * 100;
+        node.timeout(at(now));
+        if let Some(began) = since {
+            if !node.is_penalized(hung, name.id()) {
+                if now.saturating_sub(began) != expected {
+                    faults |= MULTIPLIED;
+                }
+                expected = expected.saturating_mul(2);
+                since = None;
+                count = count.saturating_add(1);
+            }
+        }
+        if let Answer::Upstream(peer, _) = node.answer(name.id(), None) {
+            if peer != active {
+                active = peer;
+                for track in tracks {
+                    monitor.follow(at(now), *track, name.id(), active);
+                }
+            }
+        }
+        for track in tracks {
+            if active != hung {
+                monitor.payload(at(now), *track, active, now);
+            }
+        }
+        for (probe, peer) in std::mem::take(&mut probes) {
+            if peer != hung {
+                monitor.timing(at(now), probe, now);
+                probes.push((probe, peer));
+            }
+        }
+        monitor.timeout(at(now), node);
+        for probe in monitor.probes() {
+            // One that was closed says no more, whatever still comes of it.
+            if let Probe::Open { probe, peer, .. } = probe {
+                probes.push((probe, peer));
+            }
+        }
+        if since.is_none() && node.is_penalized(hung, name.id()) {
+            since = Some(now);
+        }
+    }
+    if count < 3 {
+        faults |= MULTIPLIED;
+    }
+    for track in tracks {
+        monitor.unfollow(*track);
+    }
+    if monitor.len() != (0, 0) || monitor.deadline().is_some() {
+        faults |= LEFT;
+    }
+    faults
+}
+
+fn release_tracks(node: &mut RouteNode, mut tracks: Vec<TrackRef>) {
+    'tracks: while let Some(track) = tracks.pop() {
+        node.release_track(track);
+    }
+    tracks.destroy_empty();
+}

@@ -1,0 +1,344 @@
+//! What whoever holds a handle may see or publish, which may change while they hold it.
+//!
+//! A scope lies within the one it was derived from, and allows only what every scope above it allows as well. It can be
+//! narrowed, widened again within those, and revoked. A revoked scope is forgotten, and its number is never given out again,
+//! so nothing brings it back.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use kixel_net::{Path, Prefix, Prefixes};
+
+/// The most scopes one lies within, itself included: well above the root, mount, session, and selection that a relay
+/// stacks.
+pub const MAX_DEPTH: usize = 16;
+
+/// Names a scope for as long as the node lives.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScopeId(pub u64);
+
+/// What a scope allows of the one above it.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Rules {
+    /// Where the paths below `root` appear to whoever holds the scope: the empty path unless it is mounted.
+    pub at: Path,
+    /// The path of the scope above that it begins at.
+    pub root: Path,
+    /// The prefixes that it allows below `root`, which [`Scopes::set`] can change.
+    pub prefixes: Prefixes,
+    /// Paths below `root` that it allows without what is below them.
+    pub exact: BTreeSet<Path>,
+    /// Prefixes below `root` that it never allows.
+    pub excluded: Prefixes,
+    /// Whether it allows paths with a segment below `root` that starts with `.`.
+    pub hidden: bool,
+}
+
+impl Rules {
+    /// Everything below `root` that `prefixes` cover.
+    pub fn new(root: Path, prefixes: Prefixes) -> Rules {
+        Rules { at: Path::empty(), root, prefixes, exact: BTreeSet::new(), excluded: Prefixes::new(), hidden: true }
+    }
+}
+
+/// One scope, without those it lies within. Each path is as the node names it.
+#[derive(Clone, Drop)]
+pub struct Layer {
+    /// Where the scope begins.
+    base: Path,
+    prefixes: Prefixes,
+    exact: BTreeSet<Path>,
+    excluded: Prefixes,
+    hidden: bool,
+}
+
+impl Layer {
+    /// Whether it allows `path`.
+    pub fn allows(&self, path: &Path) -> bool
+        ensures { result ≡ true → specs.AllowedBy self.now path.now }
+    {
+        let Some(below) = path.strip_prefix(&self.base) else { return false };
+        if !path.has_prefix(&self.base) || (!self.hidden && below.is_hidden()) {
+            return false;
+        }
+        !self.excluded.matches(path.as_str()) && (self.prefixes.matches(path.as_str()) || self.exact.contains(path))
+    }
+}
+
+/// `prefixes`, each below `base`. One that would be too long covers no path, so it is left out.
+fn rooted(prefixes: &Prefixes, base: &Path) -> Prefixes {
+    let mut all = Vec::new();
+    for prefix in prefixes.as_slice() {
+        if let Ok(prefix) = prefix.rooted(base.as_str()) {
+            all.push(prefix);
+        }
+    }
+    Prefixes::from_vec(all)
+}
+
+/// Where whoever holds a scope sees the part of the tree that it begins at. It never changes.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// That part, as the node names it.
+    base: Path,
+    /// What the holder calls it.
+    at: Path,
+}
+
+impl Mount {
+    /// What the holder calls `path`, as the node names it, whether it is allowed or not. A prefix that covers all the
+    /// scope shows gives where it begins. `None` for what lies outside.
+    pub fn absolute(&self, path: &Path) -> Option<Path> {
+        match path.strip_prefix(&self.at) {
+            Some(rest) => self.base.join(&rest).ok(),
+            None if self.at.has_prefix(path) => Some(self.base.clone()),
+            None => None,
+        }
+    }
+
+    /// What the node calls `path`, as the holder names it: the reverse of [`Mount::absolute`].
+    pub fn shown(&self, path: &Path) -> Option<Path> {
+        match path.strip_prefix(&self.base) {
+            Some(rest) => self.at.join(&rest).ok(),
+            None if self.base.has_prefix(path) => Some(self.at.clone()),
+            None => None,
+        }
+    }
+}
+
+/// One scope and those above it.
+#[derive(Clone, Drop)]
+struct Scope {
+    layer: Layer,
+    /// Itself, and each it lies within, the first derived first.
+    chain: Vec<u64>,
+    mount: Mount,
+    /// From the root that its rules named to where it begins, if the scope above begins below that root.
+    skip: Path,
+}
+
+/// The scopes that weren't revoked.
+#[derive(Clone, Drop)]
+pub struct Scopes {
+    next: u64,
+    live: BTreeMap<u64, Scope>,
+    /// Each scope beside each that lies within it, itself included.
+    within: BTreeSet<(u64, u64)>,
+    ghost numbered: { specs.Numbered next live },
+}
+
+impl Scopes {
+    pub fn new() -> Scopes {
+        Scopes { next: 1, live: BTreeMap::new(), within: BTreeSet::new() }
+    }
+
+    /// Derive a scope of `above`, or one of everything without it. `None` if that one is gone or too deep, if the root
+    /// lies outside it, or if its paths would be too long.
+    pub fn derive(&mut self, above: Option<ScopeId>, rules: Rules) -> Option<ScopeId>
+        ensures fresh { (id : _) → result ≡ Some id → specs.Unused self.old id.field-0 }
+        ensures gone { (id : ℕ) → specs.Gone self.old id → specs.Gone self.new id }
+        ensures within {
+            (id over : _) → result ≡ Some id → above ≡ Some over
+            → specs.chain_of self.new.live id.field-0 ≡ specs.chain_of self.old.live over.field-0 ++ [ id.field-0 ]
+        }
+    {
+        let Rules { at, root, prefixes, exact, excluded, hidden } = rules;
+        let mut chain = Vec::new();
+        let mut base = root;
+        let mut at = at;
+        let mut skip = Path::empty();
+        if let Some(above) = above {
+            let above = self.live.get(&above.0)?;
+            if above.chain.len() >= MAX_DEPTH {
+                return None;
+            }
+            chain = above.chain.clone();
+            let start = &above.mount.base;
+            if let Some(rest) = base.strip_prefix(&above.mount.at) {
+                base = start.join(&rest).ok()?;
+            } else {
+                skip = above.mount.at.strip_prefix(&base)?;
+                at = at.join(&skip).ok()?;
+                base = start.clone();
+            }
+        }
+        if !hidden && skip.is_hidden() {
+            return None;
+        }
+        let mut whole = BTreeSet::new();
+        for path in exact {
+            if let Some(below) = path.strip_prefix(&skip) {
+                if let Ok(path) = base.join(&below) {
+                    whole.insert(path);
+                }
+            }
+        }
+        let prefixes = rooted(&prefixes.rebase(skip.as_str()), &base);
+        let excluded = rooted(&excluded.rebase(skip.as_str()), &base);
+        let mount = Mount { base: base.clone(), at };
+        let layer = Layer { base, prefixes, exact: whole, excluded, hidden };
+        let id = self.next;
+        self.next = id.checked_add(1)?;
+        chain.push(id);
+        for above in chain.iter() {
+            self.within.insert((*above, id));
+        }
+        self.live.insert(id, Scope { layer, chain, mount, skip });
+        Some(ScopeId(id))
+    }
+
+    /// Let `scope` allow `prefixes`, below its root, from now on. `false` once it was revoked.
+    pub fn set(&mut self, scope: ScopeId, prefixes: Prefixes) -> bool
+        ensures gone { (id : ℕ) → specs.Gone self.old id → specs.Gone self.new id }
+        ensures refused { specs.Gone self.old scope.field-0 → result ≡ false }
+    {
+        let Some(scope) = self.live.get_mut(&scope.0) else { return false };
+        scope.layer.prefixes = rooted(&prefixes.rebase(scope.skip.as_str()), &scope.layer.base);
+        true
+    }
+
+    /// End `scope` and all that lie within it, for good. Returns each.
+    pub fn revoke(&mut self, scope: ScopeId) -> Vec<ScopeId>
+        ensures { specs.live_at self.new.live scope.field-0 ≡ None }
+        ensures gone { (id : ℕ) → specs.Gone self.old id → specs.Gone self.new id }
+    {
+        let ended = self.within(scope);
+        for id in ended.iter() {
+            self.end(*id);
+        }
+        self.end(scope);
+        ended
+    }
+
+    fn end(&mut self, scope: ScopeId)
+        ensures { specs.live_at self.new.live scope.field-0 ≡ None }
+        ensures gone { (id : ℕ) → specs.Gone self.old id → specs.Gone self.new id }
+    {
+        let Some(gone) = self.live.remove(&scope.0) else { return };
+        for above in gone.chain {
+            self.within.remove(&(above, scope.0));
+        }
+    }
+
+    /// Whether `scope` was not revoked, and neither was any that it lies within.
+    pub fn is_live(&self, scope: ScopeId) -> bool {
+        self.live.contains_key(&scope.0)
+    }
+
+    /// Whether `scope` allows `path`, as the node names it: it does, and so does every scope that it lies within.
+    pub fn allows(&self, scope: ScopeId, path: &Path) -> bool
+        ensures { result ≡ true → specs.Allows self.now.live scope.field-0 path.now }
+    {
+        let Some(scope) = self.live.get(&scope.0) else { return false };
+        'chain: for id in scope.chain.iter() {
+            let Some(above) = self.live.get(id) else { return false };
+            if !above.layer.allows(path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `scope` allows every path there is.
+    pub fn allows_all(&self, scope: ScopeId) -> bool {
+        let Some(scope) = self.live.get(&scope.0) else { return false };
+        for id in scope.chain.iter() {
+            let Some(above) = self.live.get(id) else { return false };
+            let layer = &above.layer;
+            let is_whole = layer.base.is_empty() && layer.excluded.is_empty() && layer.hidden;
+            if !is_whole || !layer.prefixes.matches("") {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where whoever holds `scope` sees what it begins at. `None` once it was revoked.
+    pub fn mount(&self, scope: ScopeId) -> Option<Mount> {
+        Some(self.live.get(&scope.0)?.mount.clone())
+    }
+
+    /// Prefixes that cover all that `scope` allows within `region`, as the node names them, none inside another. They may
+    /// cover paths that it doesn't allow, as an exact path does what is below it.
+    pub fn regions(&self, scope: ScopeId, region: &Path) -> BTreeSet<Path> {
+        let mut found = BTreeSet::new();
+        let Some(scope) = self.live.get(&scope.0) else { return found };
+        let mut all = Prefixes::all();
+        for id in scope.chain.iter() {
+            let Some(above) = self.live.get(id) else { return found };
+            let mut allowed = above.layer.prefixes.clone();
+            for path in above.layer.exact.iter() {
+                if let Ok(prefix) = Prefix::parse(path.as_str()) {
+                    allowed.insert(prefix);
+                }
+            }
+            all = all.intersect(&allowed);
+        }
+        for prefix in all.as_slice() {
+            let Ok(path) = Path::new(prefix.as_str()) else { continue };
+            if path.has_prefix(region) {
+                found.insert(path);
+            } else if region.has_prefix(&path) {
+                found.insert(region.clone());
+            }
+        }
+        found
+    }
+
+    /// `scope` and all that lie within it.
+    pub fn within(&self, scope: ScopeId) -> Vec<ScopeId> {
+        let mut found = Vec::new();
+        for (above, id) in self.within.range((Bound::Included(&(scope.0, 0)), Bound::Unbounded)) {
+            if *above != scope.0 {
+                break;
+            }
+            found.push(ScopeId(*id));
+        }
+        found
+    }
+
+    /// `scope` as it is now, for a reader that has no part in the node.
+    pub fn view(&self, scope: ScopeId) -> Option<ScopeView> {
+        let scope = self.live.get(&scope.0)?;
+        let mut layers = Vec::with_capacity(scope.chain.len());
+        for id in scope.chain.iter() {
+            layers.push(self.live.get(id)?.layer.clone());
+        }
+        Some(ScopeView { layers, mount: scope.mount.clone() })
+    }
+
+    /// How many weren't revoked.
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+}
+
+/// What a scope allowed when this was taken.
+///
+/// It never changes, so many readers can share one with no lock. Whoever serves content still needs a
+/// [`Permit`](crate::Permit), which ends when the scope narrows.
+#[derive(Clone, Drop)]
+pub struct ScopeView {
+    layers: Vec<Layer>,
+    mount: Mount,
+}
+
+impl ScopeView {
+    /// Whether it allows `path`, as the node names it.
+    pub fn allows(&self, path: &Path) -> bool {
+        for layer in self.layers.iter() {
+            if !layer.allows(path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// What whoever holds the scope calls `path`, as the node names it: `None` if it allows no such path.
+    pub fn shown(&self, path: &Path) -> Option<Path> {
+        if !self.allows(path) {
+            return None;
+        }
+        self.mount.shown(path)
+    }
+}

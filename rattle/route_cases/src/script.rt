@@ -1,0 +1,74 @@
+//! What a case's bytes say to do.
+
+use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
+use kixel_route::{Attr, Claim, NodeName};
+
+/// Bytes that say what to do: each step is an operation and what it is about.
+#[derive(Clone, Copy, Drop)]
+pub struct Script<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Script<'a> {
+    pub fn new(rest: &'a [u8]) -> Script<'a> {
+        Script { rest }
+    }
+
+    /// No script has more steps than bytes.
+    pub fn len(&self) -> usize {
+        self.rest.len()
+    }
+
+    /// 0 at the end.
+    pub fn byte(&mut self) -> u8 {
+        let Some((first, rest)) = self.rest.split_first() else { return 0 };
+        self.rest = rest;
+        *first
+    }
+}
+
+pub fn path(at: u8) -> Path {
+    let text = match at % 4 {
+        0 => "a",
+        1 => "a/b",
+        2 => "a/b/.c",
+        _ => "d",
+    };
+    Path::new(text).unwrap_or(Path::empty())
+}
+
+/// What a scope may be set to.
+pub fn prefixes(at: u8) -> Prefixes {
+    let text = match at % 6 {
+        0 | 1 => return Prefixes::all(),
+        2 => "a",
+        3 => "a/b",
+        4 => "d",
+        _ => return Prefixes::new(),
+    };
+    let mut prefixes = Prefixes::new();
+    if let Ok(prefix) = text.parse::<Prefix>() {
+        prefixes.insert(prefix);
+    }
+    prefixes
+}
+
+pub fn identity() -> Option<Identity> {
+    "cam".parse::<Identity>().ok()
+}
+
+pub fn name(at: u64) -> Option<NodeName> {
+    Some(NodeName::new(NodeId::new(at)?))
+}
+
+pub fn claim(cost: u64) -> Claim {
+    Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost,
+        priority: i8::MAX,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    }
+}

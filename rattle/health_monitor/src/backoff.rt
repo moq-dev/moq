@@ -1,0 +1,44 @@
+//! A time that doubles, up to a limit.
+
+use std::time::Duration;
+
+/// How long to wait, twice as long after each failure, up to 64 times what it began at.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Backoff {
+    base: Duration,
+    times: u32,
+    ghost capped: { (1 ≤ times) × (times ≤ 64) },
+}
+
+impl Backoff {
+    pub fn new(base: Duration) -> Backoff
+        ensures { (result.base ≡ base) × (result.times ≡ 1) }
+    {
+        Backoff { base, times: 1 }
+    }
+
+    /// Wait twice as long from now on, unless that is the longest.
+    pub fn fail(&mut self)
+        ensures { (self.new.base ≡ self.old.base) × (self.old.times ≤ self.new.times) }
+    {
+        if self.times <= 32 {
+            self.times += self.times;
+        }
+    }
+
+    /// Wait as long as at first again.
+    pub fn reset(&mut self)
+        ensures { (self.new.base ≡ self.old.base) × (self.new.times ≡ 1) }
+    {
+        self.times = 1;
+    }
+
+    /// How long to wait now: never less than at first, nor more than 64 times that. The longest time that a `Duration`
+    /// holds is a limit too.
+    pub fn wait(&self) -> Duration
+        ensures least { min (specs.nanos self.now.base) (2 ^ 64 * 10 ^ 9 - 1) ≤ specs.nanos result }
+        ensures most { specs.nanos result ≤ 64 * specs.nanos self.now.base }
+    {
+        self.base.saturating_mul(self.times)
+    }
+}

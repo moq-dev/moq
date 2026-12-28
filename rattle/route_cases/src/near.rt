@@ -1,0 +1,469 @@
+//! One relay among neighbours that the script plays, so their routes can lead through each other in ways that the three relays
+//! of `world.rt` can't. Everybody waits for everything all the time.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, NodeId, Path, Prefixes};
+use kixel_route::{Broadcast, Change, Claim, Edit, Hop, Msg, NodeName, Offer, Port, Role};
+use route_node::{Answer, BroadcastRef, Event, Grants, PeerId, RouteId, RouteNode, Rules, ScopeId};
+
+use super::script::{Script, claim, identity, name, path, prefixes};
+use super::world::{Waiter, cancel_all, pick, release_all};
+
+/// What was decided for the relay itself changed, and its ticket wasn't woken.
+const SELF: u64 = 1;
+/// The same for a client, and for a neighbour that exchanges routes.
+const CLIENT: u64 = 2;
+const NEIGHBOUR: u64 = 4;
+/// A client that took in all that there was for it holds a claim that has neither a way nor a ticket.
+const DEAD_END: u64 = 8;
+
+/// The node that all of this is about. Its neighbours are 2 to 4, and the nodes behind them 5 and 6.
+const ME: u64 = 1;
+/// How many bytes a step takes.
+pub const STEP: usize = 3;
+const SIDES: usize = 5;
+/// What the relay has to say at most, in messages and events: far more than a script makes.
+const PATIENCE: usize = 1 << 12;
+
+/// What a node claims from one revision on: the claim, or that it is gone and whether its publisher ended it.
+type Said = (u8, Option<Claim>, bool);
+
+/// A session of the relay.
+#[derive(Drop)]
+struct Side {
+    peer: PeerId,
+    /// The neighbour, or `None` for a client.
+    far: Option<u64>,
+    /// The nodes that it offers a route to, each with the path and the revision that its copy of the claims is at.
+    offers: BTreeMap<u64, (Vec<Hop>, u64)>,
+}
+
+struct Near {
+    node: RouteNode,
+    now: u64,
+    whole: ScopeId,
+    /// Two that the script changes.
+    scopes: Vec<ScopeId>,
+    identity: Identity,
+    names: Vec<BroadcastRef>,
+    sides: Vec<Side>,
+    routes: Vec<RouteId>,
+    /// All that each node said, one change a revision.
+    said: BTreeMap<u64, Vec<Said>>,
+    waiters: Vec<Waiter>,
+}
+
+fn hop(node: u64, session: u8) -> Option<Hop> {
+    Some(Hop { node: name(node)?, session: session as u64 })
+}
+
+fn live(bits: u8) -> Claim {
+    let mut claim = claim((bits / 2 % 2) as u64);
+    claim.item.epoch = (bits % 2) as u64;
+    // One of them stands for a broader route, and one lost its way.
+    claim.item.above = (bits / 4 % 8 / 7) as u64;
+    claim.unavailable = bits / 32 % 4 == 3;
+    claim
+}
+
+impl Near {
+    /// The peer sent this. One that broke the protocol is gone.
+    fn say(&mut self, peer: PeerId, msg: Msg) {
+        let mut msgs = Vec::new();
+        msgs.push(msg);
+        if self.node.recv(peer, msgs).is_err() {
+            self.part(peer);
+        }
+    }
+
+    fn part(&mut self, peer: PeerId) {
+        self.node.disconnect(peer);
+        let mut kept = Vec::new();
+        for side in std::mem::take(&mut self.sides) {
+            if side.peer != peer {
+                kept.push(side);
+            }
+        }
+        self.sides = kept;
+        for at in (0..self.waiters.len()).rev() {
+            let is_its = match self.waiters.get(at) {
+                Some(waiter) => waiter.asker == Some(peer),
+                None => false,
+            };
+            if is_its {
+                self.cancel(at);
+            }
+        }
+    }
+
+    fn cancel(&mut self, at: usize) {
+        if at < self.waiters.len() {
+            let Waiter { ticket, .. } = self.waiters.swap_remove(at);
+            self.node.cancel(ticket);
+        }
+    }
+
+    fn join(&mut self, arg: u8) {
+        if self.sides.len() >= SIDES {
+            return;
+        }
+        let far = match arg % 5 {
+            0 => Some(2),
+            1 => Some(3),
+            2 => Some(4),
+            _ => None,
+        };
+        let mut role = if arg / 10 % 2 == 0 { Role::Endpoint } else { Role::Scoped(Vec::new()) };
+        let mut grants = Grants { publish: self.whole, subscribe: self.whole };
+        if let Some(far) = far {
+            let Some(far) = name(far) else { return };
+            role = Role::Routing(far);
+        } else if let (Some(one), Some(other)) =
+            (self.scopes.get((arg / 20 % 2) as usize), self.scopes.get((arg / 40 % 2) as usize))
+        {
+            grants = Grants { publish: *one, subscribe: *other };
+        }
+        let port = Port {
+            cost: (arg / 5 % 2) as u64 + 1,
+            priority: 0,
+            upstream: false,
+            local: far.is_none(),
+            view_local: false,
+            role,
+        };
+        let Ok(peer) = self.node.connect(port, grants) else { return };
+        self.sides.push(Side { peer, far, offers: BTreeMap::new() });
+        self.say(peer, Msg::Edited);
+        self.say(peer, Msg::Synced(Path::empty()));
+        let mut add = Vec::new();
+        add.push(Path::empty());
+        self.say(peer, Msg::Ask(Edit { remove: Vec::new(), add }));
+    }
+
+    fn side(&mut self, arg: u8) -> Option<&mut Side> {
+        let at = pick(arg, self.sides.len())?;
+        self.sides.get_mut(at)
+    }
+
+    /// A neighbour offers a route, or another one than before, which may lead through any other node.
+    fn offer(&mut self, arg: u8, more: u8) -> Option<()> {
+        let side = self.side(arg / 64 + more / 128 * 4)?;
+        let (peer, far) = (side.peer, side.far?);
+        let to = match arg % 4 {
+            0 => far,
+            1 => (arg / 4 % 3) as u64 + 2,
+            2 => 5,
+            _ => 6,
+        };
+        let mut path = Vec::new();
+        path.push(hop(to, 0)?);
+        if to != far {
+            let between = (more % 6) as u64 + 2;
+            if between < 7 && between != to && between != far {
+                path.push(hop(between, more / 6 % 2 + 1)?);
+            }
+            path.push(hop(far, more / 12 % 3 + 1)?);
+        }
+        let cost = if to == far { 0 } else { (path.len() as u64).saturating_sub(1).saturating_add((more / 36 % 2) as u64) };
+        let revision = match side.offers.get(&to) {
+            Some((_, revision)) => *revision,
+            None => 0,
+        };
+        side.offers.insert(to, (path.clone(), revision));
+        let offer = Offer { path, draining: more / 72 % 4 == 3, priority: 0, cost, marked: false };
+        self.say(peer, Msg::Route { origin: name(to)?, offer: Some(offer) });
+        self.copy(peer, to)
+    }
+
+    /// Bring what a neighbour has of the claims of `of` up to date.
+    fn copy(&mut self, peer: PeerId, of: u64) -> Option<()> {
+        let said = self.said.get(&of)?;
+        let mut news: BTreeMap<u8, (Option<Claim>, bool)> = BTreeMap::new();
+        let mut is_new = false;
+        for side in self.sides.iter_mut() {
+            if side.peer != peer {
+                continue;
+            }
+            let (_, revision) = side.offers.get_mut(&of)?;
+            is_new = *revision == 0;
+            let mut at: u64 = 0;
+            for (about, claim, is_end) in said {
+                at = at.saturating_add(1);
+                if at > *revision {
+                    news.insert(*about, (claim.clone(), *is_end));
+                }
+            }
+            *revision = at;
+        }
+        if news.is_empty() {
+            return None;
+        }
+        let mut changes = Vec::new();
+        for (about, (claim, is_end)) in news {
+            let change = match claim {
+                Some(claim) => Change::Live(claim),
+                None if is_new => continue,
+                None => if is_end { Change::Ended } else { Change::Lost },
+            };
+            changes.push(((path(about), self.identity.clone()), change));
+        }
+        let floor = said.len() as u64;
+        self.say(peer, Msg::Claims { origin: name(of)?, changes, floor });
+        Some(())
+    }
+
+    /// A neighbour ends a route.
+    fn end(&mut self, arg: u8, more: u8) -> Option<()> {
+        let side = self.side(arg)?;
+        let mut gone = None;
+        for to in side.offers.keys() {
+            if *to % 2 == (more % 2) as u64 {
+                gone = Some(*to);
+            }
+        }
+        let (peer, to) = (side.peer, gone?);
+        side.offers.remove(&to);
+        self.say(peer, Msg::Route { origin: name(to)?, offer: None });
+        Some(())
+    }
+
+    /// A session that a neighbour's route crosses closed.
+    fn cut(&mut self, arg: u8, more: u8) -> Option<()> {
+        let side = self.side(arg)?;
+        let mut dead = None;
+        for (path, _) in side.offers.values() {
+            let mut before: Option<NodeName> = None;
+            for (at, hop) in path.iter().enumerate() {
+                if let (Some(far), None) = (before, dead) {
+                    if at % 2 == (more % 2) as usize {
+                        dead = Some((*hop, far));
+                    }
+                }
+                before = Some(hop.node);
+            }
+        }
+        let (peer, (hop, far)) = (side.peer, dead?);
+        self.say(peer, Msg::Dead { hop, far });
+        Some(())
+    }
+
+    /// A client publishes something, or lets go of it.
+    fn tell(&mut self, arg: u8, more: u8) -> Option<()> {
+        let side = self.side(arg)?;
+        if side.far.is_some() {
+            return None;
+        }
+        let peer = side.peer;
+        let change = match arg / 8 % 4 {
+            0 => Change::Ended,
+            1 => Change::Lost,
+            _ => Change::Live(live(more / 4)),
+        };
+        let mut changes = Vec::new();
+        changes.push(((path(more), self.identity.clone()), change));
+        self.say(peer, Msg::Announce { changes });
+        Some(())
+    }
+
+    /// The relay's own routes come and go.
+    fn publish(&mut self, arg: u8, more: u8) -> Option<()> {
+        if arg % 3 == 2 {
+            let at = pick(arg / 3, self.routes.len())?;
+            let route = *self.routes.get(at)?;
+            match more % 3 {
+                0 => self.node.withdraw(route),
+                1 => self.node.announce(route),
+                _ => {
+                    self.node.end(route);
+                    self.routes.swap_remove(at);
+                    return None;
+                }
+            };
+            return None;
+        }
+        if self.routes.len() >= 4 {
+            return None;
+        }
+        let scope = *self.scopes.get((more % 2) as usize)?;
+        let filing = kixel_node::Filing::default();
+        let route = self.node.publish(scope, &path(arg / 3), self.identity.clone(), live(more / 2 % 8), filing)?;
+        if more / 16 % 4 != 0 {
+            self.node.announce(route);
+        }
+        self.routes.push(route);
+        None
+    }
+
+    fn step(&mut self, op: u8, arg: u8, more: u8) -> Option<()> {
+        match op % 24 {
+            0 | 1 => self.join(arg),
+            2 => {
+                let peer = self.side(arg)?.peer;
+                self.part(peer);
+            }
+            3 | 4 | 5 | 6 | 7 => return self.offer(arg, more),
+            8 => return self.end(arg, more),
+            9 | 10 | 11 => {
+                // A node says something, which each neighbour hears of later.
+                let said = self.said.entry((arg % 5) as u64 + 2).or_default();
+                let claim = if more % 4 == 0 { None } else { Some(live(more / 2)) };
+                said.push((arg / 5 % 4, claim, more / 4 % 2 == 0));
+            }
+            12 | 13 | 14 => {
+                let peer = self.side(arg)?.peer;
+                return self.copy(peer, (more % 5) as u64 + 2);
+            }
+            15 => return self.cut(arg, more),
+            16 => {
+                let peer = self.side(arg)?.peer;
+                match more % 4 {
+                    0 => self.node.goaway(peer),
+                    1 => self.node.leave(peer),
+                    2 => self.node.stale(peer, true),
+                    _ => self.node.stale(peer, false),
+                }
+            }
+            17 | 18 => return self.tell(arg, more),
+            19 => return self.publish(arg, more),
+            20 => {
+                let scope = *self.scopes.get((arg % 2) as usize)?;
+                self.node.set_scope(scope, prefixes(more));
+            }
+            21 => {
+                self.now = self.now.saturating_add((more as u64 + 1) * 10);
+                self.node.timeout(Instant::from_nanos(self.now.saturating_mul(1_000_000)));
+            }
+            _ => {
+                let peer = self.side(arg)?.peer;
+                let id = self.names.get((more % 4) as usize)?.id();
+                match more / 4 % 3 {
+                    0 => self.node.penalize(peer, id, Duration::from_millis(100)),
+                    1 => self.node.refused(peer, id),
+                    _ => self.node.forgive(peer, id),
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// What doesn't hold after a step.
+    fn audit(&mut self) -> u64 {
+        for _ in 0..PATIENCE {
+            let Some(event) = self.node.event() else { break };
+            let Event::Woken(id) = event else { continue };
+            for waiter in self.waiters.iter_mut() {
+                if waiter.ticket.id() == id {
+                    waiter.is_woken = true;
+                }
+            }
+        }
+        let mut faults = 0;
+        for at in (0..self.waiters.len()).rev() {
+            let Some(waiter) = self.waiters.get(at) else { continue };
+            if waiter.is_woken {
+                self.cancel(at);
+                continue;
+            }
+            let Some(name) = self.names.get(waiter.about as usize) else { continue };
+            if self.node.answer(name.id(), waiter.asker) != waiter.answer {
+                faults |= match waiter.asker {
+                    Some(peer) => if self.exchanges(peer) { NEIGHBOUR } else { CLIENT },
+                    None => SELF,
+                };
+            }
+        }
+        let mut askers = Vec::new();
+        askers.push(None);
+        for side in self.sides.iter() {
+            askers.push(Some(side.peer));
+            for _ in 0..PATIENCE {
+                if self.node.wire(side.peer).is_none() {
+                    break;
+                }
+            }
+            if side.far.is_some() {
+                continue;
+            }
+            for (name, about) in self.names.iter().zip(0..4) {
+                let broadcast: Broadcast = (path(about), self.identity.clone());
+                if self.node.is_told(side.peer, &broadcast) {
+                    match self.node.answer(name.id(), Some(side.peer)) {
+                        Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting => {}
+                        _ => faults |= DEAD_END,
+                    }
+                }
+            }
+        }
+        for (name, about) in self.names.iter().zip(0..4) {
+            for asker in askers.iter() {
+                let mut is_waiting = false;
+                for waiter in self.waiters.iter() {
+                    is_waiting = is_waiting || (waiter.about == about && waiter.asker == *asker);
+                }
+                if !is_waiting {
+                    let answer = self.node.answer(name.id(), *asker);
+                    let ticket = self.node.watch(name.id(), *asker);
+                    self.waiters.push(Waiter { ticket, about, asker: *asker, answer, is_woken: false });
+                }
+            }
+        }
+        faults
+    }
+
+    fn exchanges(&self, peer: PeerId) -> bool {
+        for side in self.sides.iter() {
+            if side.peer == peer {
+                return side.far.is_some();
+            }
+        }
+        false
+    }
+}
+
+/// Runs a script up to the first step after which something doesn't hold, and says what: a bit each.
+pub fn run(bytes: &[u8]) -> u64 {
+    let (Some(identity), Some(me)) = (identity(), name(ME)) else { return u64::MAX };
+    let mut node = RouteNode::new(me, true, Instant::from_nanos(0));
+    let Some(whole) = node.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return u64::MAX };
+    let mut scopes = Vec::new();
+    for _ in 0..2 {
+        if let Some(scope) = node.derive(Some(whole), Rules::new(Path::empty(), Prefixes::all())) {
+            scopes.push(scope);
+        }
+    }
+    let mut names = Vec::new();
+    for about in 0..4 {
+        if let Some(name) = node.open(path(about), identity.clone()) {
+            names.push(name);
+        }
+    }
+    let mut near = Near {
+        node,
+        now: 0,
+        whole,
+        scopes,
+        identity,
+        names,
+        sides: Vec::new(),
+        routes: Vec::new(),
+        said: BTreeMap::new(),
+        waiters: Vec::new(),
+    };
+    let mut script = Script::new(bytes);
+    let mut faults = near.audit();
+    for _ in 0..bytes.len() / STEP {
+        if faults != 0 {
+            break;
+        }
+        let (op, arg, more) = (script.byte(), script.byte(), script.byte());
+        near.step(op, arg, more);
+        faults = near.audit();
+    }
+    let Near { mut node, names, waiters, .. } = near;
+    cancel_all(&mut node, waiters);
+    release_all(&mut node, names);
+    faults
+}

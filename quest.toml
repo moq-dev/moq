@@ -35,6 +35,7 @@ paths = [
     "rattle/cache_cases/Cargo.lock",
     "rattle/live_cases/Cargo.lock",
     "rattle/parity/Cargo.lock",
+    "rattle/route_cases/Cargo.lock",
     "rs/kio/verify/Cargo.lock",
     "rs/kongest/verify/Cargo.lock",
     "rs/moq-net/verify-verus/Cargo.lock",

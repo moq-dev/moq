@@ -1,0 +1,93 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.route_node.crate.given use decide-impl-RouteNode-detour-given, names-impl-Names-under-given,
+    node-impl-RouteNode-depart-given, node-impl-RouteNode-lose-given, node-impl-RouteNode-report-given,
+    node-impl-RouteNode-settle-given, node-impl-RouteNode-tell-given, peers-impl-RouteNode-confirm-given, relays-names-given, waits-impl-Waits-wake-given,
+    waits-impl-Waits-wake_each-given
+from Rattle.route_node.specs use Covers, Has, Is, Keeps, Onward, Wakes, Waking, on_chain, waiting
+from Rattle.core.specs.Traits.Cmp use Greater
+from Rattle.route_node.specs.Order use Covered, name_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, entries, keys
+from Rattle.core.specs.Traits.Iterator.Counted use IsExact
+from Rattle.route_node.types use Woken
+from RattleGenerated.Prelude use None, Some
+from std.List use ◌++◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub relays-names {𝓁} : relays-names-given {𝓁, _}
+relays-names = record {
+  relays = λ now. on_chain now.relay.id now.relays-iterator ≡ on_chain now.relay.id now.args.relays.now;
+}
+
+-- What is left is in order, and has each covered name that isn't found yet.
+abbrev pub names-impl-Names-under {𝓁} : names-impl-Names-under-given {𝓁, _}
+names-impl-Names-under = record {
+  names = λ now.
+      Ascends name_cmp now.names-iterator
+      × Each (λ it. name_cmp now.from it.0 ≢ Greater) now.names-iterator
+      × ((id : ℕ) → Covers now.args.self.now now.args.claim.now id
+         → Has id now.found ⊎ Covered now.args.claim.now now.names-iterator id);
+}
+
+abbrev pub waits-impl-Waits-wake {𝓁} : waits-impl-Waits-wake-given {𝓁, _}
+waits-impl-Waits-wake = record {
+  waiting = λ now.
+      IsExact now.waiting-iterator
+      × (now.self.old.woken ++ now.waiting-iterator.left ≡ now.args.self.old.woken ++ waiting now.args.self.old.pending now.broadcast);
+}
+
+abbrev pub waits-impl-Waits-wake_each {𝓁} : waits-impl-Waits-wake_each-given {𝓁, _}
+waits-impl-Waits-wake_each = record {
+  broadcasts = λ now. Waking Is now.args.broadcasts now.broadcasts-iterator now.args.self.old now.self.old;
+}
+
+abbrev pub node-impl-RouteNode-tell {𝓁} : node-impl-RouteNode-tell-given {𝓁, _}
+node-impl-RouteNode-tell = record {
+  routed = λ now.
+      let first = now.args.self.old in
+      IsExact now.routed-iterator
+      × Waking Is (keys (entries first.routed)) now.routed-iterator.left first.waits now.self.old.waits;
+  touched = λ now.
+      let first = now.args.self.old in
+      IsExact now.touched-iterator
+      × Waking (Covers first.names) (keys (entries first.touched)) now.touched-iterator.left first.waits now.self.old.waits
+      × Wakes now.self-initial.old.waits now.self.old.waits;
+}
+
+abbrev pub node-impl-RouteNode-depart {𝓁} : node-impl-RouteNode-depart-given {𝓁, _}
+node-impl-RouteNode-depart = record { names = λ now. Keeps now.args.self.old now.self.old; }
+
+abbrev pub node-impl-RouteNode-lose {𝓁} : node-impl-RouteNode-lose-given {𝓁, _}
+node-impl-RouteNode-lose = record { names = λ now. Keeps now.args.self.old now.self.old; }
+
+abbrev pub peers-impl-RouteNode-confirm {𝓁} : peers-impl-RouteNode-confirm-given {𝓁, _}
+peers-impl-RouteNode-confirm = record {
+  all = λ now. now.self.old ≡ now.args.self.old;
+  givers = λ now. Keeps now.args.self.old now.self.old;
+  served = λ now. Keeps now.args.self.old now.self.old;
+}
+
+abbrev pub node-impl-RouteNode-settle {𝓁} : node-impl-RouteNode-settle-given {𝓁, _}
+node-impl-RouteNode-settle = record {
+  moved = λ now. Keeps now.args.self.old now.self.old;
+  news = λ now. Keeps now.args.self.old now.self.old;
+}
+
+abbrev pub node-impl-RouteNode-report {𝓁} : node-impl-RouteNode-report-given {𝓁, _}
+node-impl-RouteNode-report = record {
+  ends = λ now. now.self.old.waits ≡ now.args.self.old.waits;
+  wakes = λ now.
+      (now.self.old.waits.pending ≡ now.args.self.old.waits.pending)
+      × ((ticket : ℕ) → Has ticket now.args.self.old.waits.woken
+         → Has ticket now.wakes-iterator ⊎ Has (Woken ticket) now.self.old.events);
+}
+
+abbrev pub decide-impl-RouteNode-detour {𝓁} : decide-impl-RouteNode-detour-given {𝓁, _}
+decide-impl-RouteNode-detour = record {
+  others = λ now. elim now.best [ None ↦ Unit {0} | Some it ↦ Onward now.asker it.2 ];
+}

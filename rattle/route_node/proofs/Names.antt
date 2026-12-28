@@ -1,0 +1,309 @@
+-- What a claim covers is found: one name by itself, and the others together, after it in order.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Names ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use
+    all_tied, bool_total, equals_itself, flipped, less_of_at_most, text_total, then_total, total_on
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp, same_if_list_eq
+from Rattle.core.specs.Traits.Clone use same
+from Rattle.core.specs.Traits.Cmp use
+    Equal, Greater, IsTotalOrder, Less, Ordering, bool_cmp, is_eq, list_eq, nat_cmp, text_eq
+from Rattle.kixel_net.specs.Path use floor, starts, text_cmp, within
+from Rattle.kixel_net.types use identity-Identity as Identity, path-Path as Path
+use Rattle.route_node.crate.needs as needs
+from Rattle.route_node.crate.proofs.Wakes use has-back, has-front
+from Rattle.route_node.specs use Has
+from Rattle.route_node.specs.Order use Covered, Name, identity_cmp, name_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, lookup, seen
+from Rattle.std.specs.Collections.KeyRanges use below, tie_as
+from RattleGenerated.Prelude use Some
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- The order
+
+identity_total : IsTotalOrder identity_cmp
+identity_total =
+    then_total (total_on (λ (it : Identity). it.text) text_total)
+      (then_total (total_on (λ (it : Identity). it.minted) bool_total) all_tied)
+
+name_total : IsTotalOrder name_cmp
+name_total =
+    then_total (total_on (λ (it : Name). it.0) identity_total)
+      (then_total (then_total (total_on (λ (it : Name). it.1.text) text_total) all_tied) all_tied)
+
+abbrev identity_eq : Identity → Identity → Bool
+identity_eq x y = text_eq x.text y.text && (is_eq (bool_cmp x.minted y.minted) && true)
+
+eq-itself : (it : Identity) → identity_eq it it ≡ true
+eq-itself it = grind only (equals_itself text_total it.text, equals_itself bool_total it.minted)
+
+same-text : (one other : List ℕ) → text_cmp one other ≡ Equal → one ≡ other
+same-text one other is = same_if_list_cmp nat_cmp one other is (λ x y same. grind only same)
+
+same-identity : (one other : Identity) → identity_cmp one other ≡ Equal → one ≡ other
+same-identity one other is =
+    let text = same-text one.text other.text (grind only is) in
+    let minted : one.minted ≡ other.minted = by one.minted other.minted (grind only is) in
+    λ i. record { text = text i; minted = minted i }
+  where
+    by : (x y : Bool) → bool_cmp x y ≡ Equal → x ≡ y
+    by true true is = refl
+    by false false is = refl
+    by true false is = grind only is
+    by false true is = grind only is
+
+-- ---- Texts
+
+starts-between : (start text later : List ℕ)
+    → text_cmp start text ≢ Greater → text_cmp text later ≡ Less → starts start later ≡ true
+    → starts start text ≡ true
+starts-between [] text later from up is = refl
+starts-between (x ∷ start) [] later from up is = absurd (from refl)
+starts-between (x ∷ start) (y ∷ text) [] from up is = grind
+starts-between (x ∷ start) (y ∷ text) (z ∷ later) from up is = grind (starts-between start text later)
+
+starts-late : (start text : List ℕ) → text_cmp start text ≡ Greater → starts start text ≡ false
+starts-late [] [] late = grind
+starts-late [] (y ∷ text) late = grind
+starts-late (x ∷ start) [] late = refl
+starts-late (x ∷ start) (y ∷ text) late = grind (starts-late start text)
+
+after-itself : (text : List ℕ) → text_cmp (text ++ [ 47 ]) text ≡ Greater
+after-itself [] = refl
+after-itself (x ∷ text) = grind (after-itself text)
+
+-- What sorts between a path's floor and one within that path is within it too.
+within-between : (above text later : List ℕ)
+    → text_cmp (floor above) text ≢ Greater → text_cmp text later ≡ Less → within above later ≡ true
+    → within above text ≡ true
+within-between [] [] later from up is = refl
+within-between [] (_ ∷ _) later from up is = refl
+within-between (x ∷ above) text later from up is = by (list_eq eqb (x ∷ above) later) refl
+  where
+    by : (it : Bool) → list_eq eqb (x ∷ above) later ≡ it → within (x ∷ above) text ≡ true
+    by true same =
+        let itself = same_if_list_eq eqb (x ∷ above) later same (λ x y same. grind only same) in
+        let late : text_cmp (floor (x ∷ above)) (x ∷ above) ≡ Less =
+          less_of_at_most text_total (floor (x ∷ above)) text (x ∷ above) from
+            (subst (λ it. text_cmp text it ≡ Less) (sym itself) up) in
+        absurd (grind only (late, after-itself (x ∷ above)))
+    by false apart =
+        let starting = starts-between (floor (x ∷ above)) text later from up (grind only (is, apart)) in
+        grind only (is, apart, starting)
+
+-- A path within another is that one, or is after its floor.
+within-after : (above text : List ℕ) → within above text ≡ true
+    → (text_cmp (floor above) text ≢ Greater) ⊎ ((above ≡ text) × (eqb (length above) 0 ≡ false))
+within-after [] [] is = inl (λ late. grind only late)
+within-after [] (_ ∷ _) is = inl (λ late. grind only late)
+within-after (x ∷ above) text is = by (list_eq eqb (x ∷ above) text) refl
+  where
+    by : (it : Bool) → list_eq eqb (x ∷ above) text ≡ it
+        → (text_cmp (floor (x ∷ above)) text ≢ Greater) ⊎ ((x ∷ above ≡ text) × (eqb (length (x ∷ above)) 0 ≡ false))
+    by true same = inr (same_if_list_eq eqb (x ∷ above) text same (λ x y same. grind only same), grind)
+    by false apart = inl (λ late. grind only (is, apart, starts-late (floor (x ∷ above)) text late))
+
+-- ---- The entries, in order
+
+abbrev Entries : Type 0
+Entries = List (Name × ℕ)
+
+each-has : {P : Name × ℕ → Type 0} {it : Name × ℕ} (list : Entries) → Each P list → Has it list → P it
+each-has [] _ has = absurd has
+each-has {P} (first ∷ rest) each (inl is) = subst P (sym is) each.0
+each-has {P} (first ∷ rest) each (inr has) = each-has {P = P} rest each.1 has
+
+-- What a list in order has is what a lookup finds.
+found : (name : Name) (id : ℕ) (list : Entries) → Ascends name_cmp list → Has (name, id) list
+    → lookup (name_cmp name) list ≡ Some id
+found name id [] up has = absurd has
+found name id (first ∷ rest) up (inl is) =
+    let same : name_cmp name first.0 ≡ Equal = ap (λ it. name_cmp name it.0) (sym is) ∙ equals_itself name_total name in
+    grind only (same, ap (λ it. it.1) is)
+found name id (first ∷ rest) up (inr has) =
+    let late : name_cmp name first.0 ≡ Greater =
+      flipped name_total {x = first.0} {y = name} (each-has {P = λ it. name_cmp first.0 it.0 ≡ Less} rest up.0 has) in
+    grind only (late, found name id rest up.1 has)
+
+abbrev From : Name → Entries → Type 0
+From from list = Each (λ it. name_cmp from it.0 ≢ Greater) list
+
+abbrev later : Name → Entries → Entries
+later from list = drop (length (below (tie_as Less (name_cmp from)) list)) list
+
+whole-list : (list : Entries) → take (length list) list ≡ list
+whole-list [] = refl
+whole-list (first ∷ rest) = ap (λ more. first ∷ more) (whole-list rest)
+
+-- The range has every entry that doesn't come before its start, in order, and no other.
+from-first : (from : Name) (first : Name × ℕ) (rest : Entries) → name_cmp from first.0 ≢ Greater
+    → Each (λ it. name_cmp first.0 it.0 ≡ Less) rest → From from rest
+from-first from first [] at up = tt
+from-first from first (it ∷ rest) at up =
+    ((λ late. grind only (late, less_of_at_most name_total from first.0 it.0 at up.0)), from-first from first rest at up.1)
+
+abbrev Ranged : Name → (list part : Entries) → Type 0
+Ranged from list part =
+    Ascends name_cmp part × From from part
+    × ((it : Name × ℕ) → name_cmp from it.0 ≢ Greater → Has it list → Has it part)
+
+ranged : (from : Name) (list : Entries) → Ascends name_cmp list → Ranged from list (later from list)
+ranged from [] up = (tt, tt, λ it at has. has)
+ranged from (first ∷ rest) up = by (name_cmp from first.0) refl (ranged from rest up.1)
+  where
+    whole : name_cmp from first.0 ≢ Greater → later from (first ∷ rest) ≡ first ∷ rest
+        → Ranged from (first ∷ rest) (later from (first ∷ rest))
+    whole at is =
+        subst⁻¹ (Ranged from (first ∷ rest)) is (up, (at, from-first from first rest at up.0), λ it at has. has)
+    by : (it : Ordering) → name_cmp from first.0 ≡ it → Ranged from rest (later from rest)
+        → Ranged from (first ∷ rest) (later from (first ∷ rest))
+    by Less is _ = whole (grind only is) (grind is)
+    by Equal is _ = whole (grind only is) (grind is)
+    by Greater is more =
+        let same : later from (first ∷ rest) ≡ later from rest = grind is in
+        subst⁻¹ (Ranged from (first ∷ rest)) same
+          (more.0, more.1, λ it at has. elim has [
+            | inl this ↦ absurd (at (ap (λ (it : Name × ℕ). name_cmp from it.0) this ∙ is))
+            | inr has ↦ more.2 it at has
+          ])
+
+-- ---- What is covered
+
+-- Where the names strictly below a claim's begin.
+abbrev Starts : Path × Identity → Name → Type 0
+Starts claim from = (from.0 ≡ claim.1) × (from.1.text ≡ floor claim.0.text)
+
+-- A name between that and one that the claim covers is covered too.
+covered-between : (claim : Path × Identity) (from name : Name) (path : Path) → Starts claim from
+    → name_cmp from name ≢ Greater → name_cmp name (claim.1, path) ≡ Less → within claim.0.text path.text ≡ true
+    → (name.0 ≡ claim.1) × (within claim.0.text name.1.text ≡ true)
+covered-between claim from name path starts at up is =
+    let front : identity_cmp claim.1 name.0 ≢ Greater =
+      λ late. at (subst⁻¹ (λ it. name_cmp (it, from.1) name ≡ Greater) starts.0 (grind only late)) in
+    let back : identity_cmp name.0 claim.1 ≢ Greater = λ late. grind only (late, up) in
+    let turned = identity_total.antisymm claim.1 name.0 in
+    let tie : identity_cmp claim.1 name.0 ≡ Equal = grind only (front, back, turned) in
+    let other : identity_cmp name.0 claim.1 ≡ Equal = grind only (tie, turned) in
+    let same = same-identity claim.1 name.0 tie in
+    let after : text_cmp (floor claim.0.text) name.1.text ≢ Greater =
+      λ late. at (subst⁻¹ (λ it. name_cmp (it, from.1) name ≡ Greater) starts.0
+        (grind only (tie, starts.1, late))) in
+    let before : text_cmp name.1.text path.text ≡ Less = grind only (up, other) in
+    (sym same, within-between claim.0.text name.1.text path.text after before is)
+
+-- What a claim covers is itself, or in the range.
+covered-later : (claim : Path × Identity) (from : Name) (list : Entries) (id : ℕ) → Ascends name_cmp list
+    → Starts claim from → Covered claim list id
+    → ((lookup (name_cmp (claim.1, claim.0)) list ≡ Some id) × (eqb (length claim.0.text) 0 ≡ false))
+      ⊎ Covered claim (later from list) id
+covered-later claim from list id up starts (path, is, has) = elim (within-after claim.0.text path.text is) [
+    | inl after ↦
+        let tie : identity_cmp claim.1 claim.1 ≡ Equal = equals_itself identity_total claim.1 in
+        let at : name_cmp from (claim.1, path) ≢ Greater =
+          subst⁻¹ (λ it. name_cmp (it, from.1) (claim.1, path) ≢ Greater) starts.0
+            (λ late. after (grind only (tie, starts.1, late))) in
+        inr (path, is, (ranged from list up).2 ((claim.1, path), id) at has)
+    | inr (same, whole) ↦
+        let itself : path ≡ claim.0 = λ i. record { text = sym same i } in
+        inl (found (claim.1, claim.0) id list up (subst (λ it. Has ((claim.1, it), id) list) itself has), whole)
+  ]
+
+-- ---- The goals
+
+pub names-impl-Names-under-names-init {𝓁} : needs.names-impl-Names-under-names-init-goal {𝓁}
+names-impl-Names-under-names-init known =
+    let claim = known.args.claim.now in
+    let list = known.ids-ids.result.now in
+    let from : Name = (known.clone-2.result, known.floor.result) in
+    let up : Ascends name_cmp list = known.range.ensures.valid.ascends in
+    let ranges : known.range.result ≡ later from list =
+      known.range.ensures.all ∙ ap (drop (length (below (tie_as Less (name_cmp from)) list))) (whole-list list) in
+    let starts : Starts claim from = (known.clone-2.ensures.value.1 same, known.floor.ensures.value) in
+    let all = subst⁻¹ (Ranged from list) ranges (ranged from list up) in
+    (all.0, all.1,
+     λ id covers.
+       elim (covered-later claim from list id up starts
+           (subst (λ list. Covered claim list id) (sym known.ids-ids.ensures.value) covers)) [
+         | inl (is, whole) ↦ inl (elim known.if-not-is_empty.branch [
+             | inr way ↦ absurd (grind only (whole, known.is_empty.ensures.value, way.if-not-is_empty.is))
+             | inl held ↦
+                 let name = held.clone.ensures.value.1 same in
+                 let path = held.clone-then-not-is_empty.ensures.value.1 same in
+                 let got : seen held.get.result ≡ Some id =
+                   held.get.ensures.value ∙ ap (λ (it : Name). lookup (name_cmp it) list) (λ i. (name i, path i)) ∙ is in
+                 elim held.after-match-get.branch [
+                   | inl way ↦
+                       let its : way.in-Some.field-0.now ≡ id = grind only (got, way.in-Some.is) in
+                       let all : known.if-not-is_empty.found ≡ [ way.in-Some.field-0.now ] =
+                         held.found-is ∙ way.found-is ∙ way.push.ensures.value
+                           ∙ ap (λ found. found ++ [ way.in-Some.field-0.now ]) known.new-found.ensures.value in
+                       subst⁻¹ (Has id) all (inl (sym its))
+                   | inr way ↦ absurd (grind only (got, way.in-None.is))
+                 ]
+           ])
+         | inr covers ↦ inr (subst⁻¹ (λ list. Covered claim list id) ranges covers)
+       ])
+
+pub names-impl-Names-under-names-preserved {𝓁} : needs.names-impl-Names-under-names-preserved-goal {𝓁}
+names-impl-Names-under-names-preserved known =
+    let it = known.in-Some-next.field-0 in
+    let claim = known.args.claim.now in
+    let split : known.names.names-iterator ≡ (it.0.now, it.1.now) ∷ known.borrow-next.new =
+      grind_qf only (known.next.ensures.value, known.in-Some-next.is) in
+    let was = known.names.invariant in
+    let up = subst (Ascends name_cmp) split was.0 in
+    let from = subst (From (known.clone-2.result, known.floor.result)) split was.1 in
+    (up.1, from.1, λ id covers.
+      elim (subst (λ list. Has id known.names.found ⊎ Covered claim list id) split (was.2 id covers)) [
+        | inl has ↦ inl (subst⁻¹ (Has id) known.push-2.ensures.value (has-front known.names.found _ has))
+        | inr (path, is, inl this) ↦
+            inl (subst⁻¹ (Has id) known.push-2.ensures.value
+              (has-back known.names.found [ it.1.now ] (inl (ap (λ (it : Name × ℕ). it.1) this))))
+        | inr (path, is, inr has) ↦ inr (path, is, has)
+      ])
+
+pub names-impl-Names-under-returns {𝓁} : needs.names-impl-Names-under-returns-goal {𝓁}
+names-impl-Names-under-returns known id covers =
+    let claim = known.args.claim.now in
+    let was = known.names.invariant in
+    elim known.after-names.branch [
+      | inl way ↦
+          let it = way.in-Some-next.field-0 in
+          let split : known.names.names-iterator ≡ (it.0.now, it.1.now) ∷ known.borrow-next.new =
+            grind_qf only (known.next.ensures.value, way.in-Some-next.is) in
+          let from : Name = (known.clone-2.result, known.floor.result) in
+          let starts : Starts claim from = (known.clone-2.ensures.value.1 same, known.floor.ensures.value) in
+          let up = subst (Ascends name_cmp) split was.0 in
+          let at = subst (From from) split was.1 in
+          let misses : (it.0.now.0 ≡ claim.1) × (within claim.0.text it.0.now.1.text ≡ true) → ⊥ =
+            λ is. elim way.after-if-not-eq-2.branch [
+              | inl off ↦
+                  let value = subst (λ (other : Identity). way.eq.result ≡ identity_eq it.0.now.0 other) (sym is.0)
+                    way.eq.ensures.value in
+                  grind only (off.if-not-eq.is, value, eq-itself it.0.now.0)
+              | inr off ↦ grind only (is.1, off.has_prefix.ensures.value, off.if-not-has_prefix.is)
+            ] in
+          elim (subst (λ list. Has id known.names.found ⊎ Covered claim list id) split (was.2 id covers)) [
+            | inl has ↦ has
+            | inr (path, is, inl this) ↦
+                let name : (claim.1, path) ≡ it.0.now = ap (λ (it : Name × ℕ). it.0) this in
+                absurd (misses (ap (λ (it : Name). it.0) (sym name),
+                  subst (λ (it : Name). within claim.0.text it.1.text ≡ true) name is))
+            | inr (path, is, inr has) ↦
+                absurd (misses (covered-between claim from it.0.now path starts at.0
+                  (each-has {P = λ later. name_cmp it.0.now later.0 ≡ Less} known.borrow-next.new up.0 has) is))
+          ]
+      | inr way ↦
+          let none : known.names.names-iterator ≡ [] = grind_qf only (known.next.ensures.value, way.in-None-next.is) in
+          elim (subst (λ list. Has id known.names.found ⊎ Covered claim list id) none (was.2 id covers)) [
+            | inl has ↦ has
+            | inr (path, is, has) ↦ absurd has
+          ]
+    ]

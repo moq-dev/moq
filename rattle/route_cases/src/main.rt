@@ -1,0 +1,61 @@
+//! Runs [`route_node`] and [`health_monitor`] from scripts, and checks what has to hold after every step.
+//!
+//! Each `_cases` function folds everything that a script of some bytes sees into a hash. `mir/cases.txt` has the bytes and the
+//! answers of Rattle's interpreter. Each `_faults` function runs the same steps, or steps of its own, and says what didn't
+//! hold: 0 if all did.
+
+#![total]
+#![never_panics]
+
+mod health;
+mod near;
+mod own;
+mod script;
+mod world;
+
+/// Folds numbers into a hash.
+fn mix(numbers: &[u64]) -> u64 {
+    let mut hash: u64 = 1;
+    for it in numbers {
+        hash = (hash ^ *it).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    }
+    hash
+}
+
+/// `world.rt`: three relays, their clients, and what each may see.
+pub fn route_cases(bytes: &[u8]) -> u64 {
+    mix(&world::run(bytes, false).1)
+}
+
+/// What didn't hold of [`route_cases`], a bit each: see the constants in `world.rt`.
+pub fn route_faults(bytes: &[u8]) -> u64 {
+    world::run(bytes, false).0 | world::run(bytes, true).0
+}
+
+/// What didn't hold of a relay among neighbours that the script plays, a bit each: see the constants in `near.rt`.
+pub fn near_faults(bytes: &[u8]) -> u64 {
+    near::run(bytes)
+}
+
+/// What didn't hold of the routes that a relay serves itself, a bit each: see the constants in `own.rt`.
+pub fn own_faults(bytes: &[u8]) -> u64 {
+    own::run(bytes)
+}
+
+/// `health.rt`: a track with two ways to it, whose publishers stall.
+pub fn health_cases(bytes: &[u8]) -> u64 {
+    mix(&health::run(bytes, false).1)
+}
+
+/// What didn't hold of [`health_cases`], and of several tracks that stall at once, a bit each: see the constants in
+/// `health.rt`.
+pub fn health_faults(bytes: &[u8]) -> u64 {
+    health::run(bytes, false).0 | health::run(bytes, true).0 | health::share(bytes)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [6, 13, 3, 1, 2, 0];
+    if route_faults(&bytes) | near_faults(&bytes) | own_faults(&bytes) | health_faults(&bytes) == 0 && route_cases(&bytes) != health_cases(&bytes) { 0 } else { 1 }
+}

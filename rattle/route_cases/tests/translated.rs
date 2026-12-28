@@ -1,0 +1,23 @@
+//! Compares the translation of every script with what Rattle's interpreter answered.
+
+mod cases;
+
+#[test]
+fn route_cases() {
+	cases::agree("route_cases", route_cases::route_cases);
+}
+
+#[test]
+fn health_cases() {
+	cases::agree("health_cases", route_cases::health_cases);
+}
+
+#[test]
+fn near_faults() {
+	cases::agree("near_faults", route_cases::near_faults);
+}
+
+#[test]
+fn own_faults() {
+	cases::agree("own_faults", route_cases::own_faults);
+}

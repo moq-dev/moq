@@ -1,0 +1,18 @@
+//! Notices a peer that stopped sending a track while others still get it, and has the origin ask another one.
+//!
+//! It is a sidecar. A track bridge tells it of the payload that arrives, and it tells [`RouteNode::penalize`] of a peer that
+//! fell behind. It has no part in the track, its groups, or its readers, and an origin that never fails over has none.
+//!
+//! Silence alone says nothing, since a publisher may have nothing to send. So once the active peer is silent for the standby
+//! time, the monitor asks for a [`Probe`]: the timing of the same track through another peer. Only a timestamp there that the
+//! active peer never sent payload for is owed, and only what is owed for the standby time moves the track. Frames are compared by
+//! timestamp and never by number, so renditions with different frame rates compare.
+
+#![total]
+#![never_panics]
+
+mod backoff;
+mod monitor;
+
+pub use backoff::Backoff;
+pub use monitor::{MAX_WATCHES, Monitor, Probe, ProbeId, ZeroStandby};

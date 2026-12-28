@@ -1,0 +1,24 @@
+-- The order that broadcasts have as keys, the identity first, and which of them a claim covers.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, bool_cmp
+from Rattle.kixel_net.specs.Lemmas.Paths use Has
+from Rattle.kixel_net.specs.Path use text_cmp, within
+from Rattle.kixel_net.types use identity-Identity as Identity, path-Path as Path
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub Name : Type 0
+Name = Identity × Path
+
+abbrev pub identity_cmp : Identity → Identity → Ordering
+identity_cmp x y = and_then (text_cmp x.text y.text) (and_then (bool_cmp x.minted y.minted) Equal)
+
+abbrev pub name_cmp : Name → Name → Ordering
+name_cmp x y = and_then (identity_cmp x.0 y.0) (and_then (and_then (text_cmp x.1.text y.1.text) Equal) Equal)
+
+-- One of these names has this number, and is of the identity that the claim names, at its path or below it.
+abbrev pub Covered : Path × Identity → List (Name × ℕ) → ℕ → Type 0
+Covered claim list id =
+    (path : Path) × (within claim.0.text path.text ≡ true) × Has ((claim.1, path), id) list

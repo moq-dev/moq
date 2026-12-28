@@ -1,0 +1,1 @@
+deps = ["kio", "kixel_net", "kixel_route", "kixel_relay", "kixel_node", "scope_view"]

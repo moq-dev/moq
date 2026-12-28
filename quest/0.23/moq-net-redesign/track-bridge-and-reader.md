@@ -47,10 +47,6 @@ Public API: none. Wire: none.
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Implement unified interned RouteNode, ScopeView, and HealthMonitor sidecar in Rattle](/quest/0.23/moq-net-redesign/route-node.md) - provides `rattle/route_node` and `rattle/health_monitor`
-
 ## Related
 
 - [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) - Wave 3 wire adapter driving `TrackBridge` and `TrackReader`

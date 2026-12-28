@@ -1,0 +1,59 @@
+-- What a scope allows, and what is left of one that was revoked.
+
+pub mod Allows
+pub mod Maps
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.kixel_net.specs.Path use text_cmp, within
+from Rattle.kixel_net.specs.Prefix use grants
+from Rattle.kixel_net.types use path-Path as Path
+from Rattle.paths.specs use names
+from Rattle.scope_view.types use permits-Held, permits-Permits, scope-Layer, scope-Scope, scope-Scopes
+from Rattle.std.specs.Collections.BTree use BTreeMap, Each, entries, has, lookup
+from RattleGenerated.Prelude use None, Option, Some
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub live_at : BTreeMap ℕ scope-Scope → ℕ → Option scope-Scope
+live_at live id = lookup (nat_cmp id) (entries live)
+
+abbrev pub held_at : BTreeMap ℕ permits-Held → ℕ → Option permits-Held
+held_at held id = lookup (nat_cmp id) (entries held)
+
+-- A scope and all that it lies within, the first derived first.
+abbrev pub chain_of : BTreeMap ℕ scope-Scope → ℕ → List ℕ
+chain_of live id = elim (live_at live id) [ None ↦ [] | Some scope ↦ scope.chain ]
+
+abbrev pub Numbered : ℕ → BTreeMap ℕ scope-Scope → Type 0
+Numbered next live = Each (λ (it : ℕ × scope-Scope). it.0 < next) (entries live)
+
+-- No scope was ever given this number.
+abbrev pub Unused : scope-Scopes → ℕ → Type 0
+Unused scopes id = scopes.next ≤ id
+
+-- One was, and it was revoked.
+abbrev pub Gone : scope-Scopes → ℕ → Type 0
+Gone scopes id = (id < scopes.next) × (live_at scopes.live id ≡ None)
+
+-- What a layer asks of a path that it allows. It may refuse one all the same, as a hidden one.
+abbrev pub AllowedBy : scope-Layer → Path → Type 0
+AllowedBy layer path =
+    (within layer.base.text path.text ≡ true)
+    × (grants layer.excluded.members (names path.text) ≡ false)
+    × ((grants layer.prefixes.members (names path.text) ≡ true)
+      ⊎ (has (λ (it : Path). text_cmp path.text it.text) layer.exact ≡ true))
+
+-- Its number is a scope's that wasn't revoked, whose layer allows the path.
+abbrev pub Stands : BTreeMap ℕ scope-Scope → Path → ℕ → Type 0
+Stands live path id = elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ AllowedBy scope.layer path ]
+
+-- So is each that the scope lies within.
+abbrev pub Allows : BTreeMap ℕ scope-Scope → ℕ → Path → Type 0
+Allows live id path =
+    elim (live_at live id) [ None ↦ ⊥ | Some scope ↦ Each (Stands live path) scope.chain ]
+
+abbrev pub Active : permits-Permits → ℕ → Type 0
+Active permits id =
+    elim (held_at permits.held id) [ None ↦ ⊥ | Some held ↦ Allows permits.scopes.live held.scope.field-0 held.path ]

@@ -1,0 +1,26 @@
+-- A ticket that is out is one that news wakes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Waits ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+use Rattle.route_node.crate.needs as needs
+from Rattle.route_node.specs use BTreeSet, Pends
+from Rattle.scope_view.specs.Maps use found-put
+from Rattle.std.specs.Collections.BTree use entries, has, lookup
+from RattleGenerated.Prelude use None, Option, Some
+from std.Bool use true
+from std.Path use ap, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub waits-impl-Waits-wait-returns-clause-pends {𝓁} : needs.waits-impl-Waits-wait-returns-clause-pends-goal {𝓁}
+waits-impl-Waits-wait-returns-clause-pends known =
+    let id = known.args.self.old.next in
+    let set : lookup (nat_cmp known.args.broadcast) (entries known.args.self.new.pending) ≡ Some known.borrow-insert.new =
+      ap (λ (it : _). lookup (nat_cmp known.args.broadcast) (entries it.pending)) known.end-self
+        ∙ ap (lookup (nat_cmp known.args.broadcast)) known.insert-3.ensures.value.1.1
+        ∙ found-put known.args.broadcast _ (entries known.borrow-remove.new) in
+    let member : lookup (nat_cmp id) (entries known.borrow-insert.new) ≡ Some tt =
+      ap (lookup (nat_cmp id)) known.insert-2.ensures.value.1.1 ∙ found-put id _ (entries known.match-remove.waiting) in
+    subst⁻¹ (λ (it : Option (BTreeSet ℕ)). elim it [ None ↦ ⊥ | Some set ↦ has (nat_cmp id) set ≡ true ]) set
+      (grind only member)

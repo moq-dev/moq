@@ -1,0 +1,152 @@
+-- Waking some leaves nobody behind: each change is one that `Wakes` says, and those compose.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Wakes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+use Rattle.route_node.crate.needs as needs
+from Rattle.route_node.specs use Has, Is, Wakes, Waking, Woke, waiting
+from Rattle.route_node.types use waits-Waits as Waits
+from Rattle.std.specs.Lemmas.Ordered use lookup-removed
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub has-front : {A : Type 0} {ticket : A} (front back : List A) → Has ticket front → Has ticket (front ++ back)
+has-front [] back has = absurd has
+has-front (_ ∷ front) back (inl is) = inl is
+has-front (_ ∷ front) back (inr has) = inr (has-front front back has)
+
+pub has-back : {A : Type 0} {ticket : A} (front back : List A) → Has ticket back → Has ticket (front ++ back)
+has-back [] back has = has
+has-back (_ ∷ front) back has = inr (has-back front back has)
+
+pub wakes-none : (all : Waits) → Wakes all all
+wakes-none all = (λ _. inl refl, λ _ has. has)
+
+-- Whoever was told before the last change still is, and whoever that found waiting is told by it.
+pub woke-before : {old mid new : Waits} {id : ℕ} → Woke old mid id → Wakes mid new → Woke old new id
+woke-before {old} {mid} {new} {id} was then =
+    (none (then.0 id), λ ticket has. then.1 ticket (was.1 ticket has))
+  where
+    none : (waiting new.pending id ≡ waiting mid.pending id) ⊎ Woke mid new id → waiting new.pending id ≡ []
+    none (inl same) = same ∙ was.0
+    none (inr woke) = woke.0
+
+pub woke-after : {old mid new : Waits} {id : ℕ} → Wakes old mid → Woke mid new id → Wakes mid new → Woke old new id
+woke-after {old} {mid} {new} {id} was woke then = by (was.0 id)
+  where
+    by : (waiting mid.pending id ≡ waiting old.pending id) ⊎ Woke old mid id → Woke old new id
+    by (inl same) = (woke.0, λ ticket has. woke.1 ticket (subst (Has ticket) (sym same) has))
+    by (inr before) = woke-before {old = old} {mid = mid} {new = new} before then
+
+pub wakes-then : {old mid new : Waits} → Wakes old mid → Wakes mid new → Wakes old new
+wakes-then {old} {mid} {new} was then = (λ id. by id (then.0 id), λ ticket has. then.1 ticket (was.1 ticket has))
+  where
+    by : (id : ℕ) → (waiting new.pending id ≡ waiting mid.pending id) ⊎ Woke mid new id
+        → (waiting new.pending id ≡ waiting old.pending id) ⊎ Woke old new id
+    by id (inr woke) = inr (woke-after {old = old} {mid = mid} {new = new} was woke then)
+    by id (inl same) = or (was.0 id)
+      where
+        or : (waiting mid.pending id ≡ waiting old.pending id) ⊎ Woke old mid id
+            → (waiting new.pending id ≡ waiting old.pending id) ⊎ Woke old new id
+        or (inl before) = inl (same ∙ before)
+        or (inr woke) = inr (woke-before {old = old} {mid = mid} {new = new} woke then)
+
+-- What `wake` says of the one that it wakes and of the others.
+pub woke-one : {old new : Waits} (broadcast : ℕ)
+    → waiting new.pending broadcast ≡ [] → new.woken ≡ old.woken ++ waiting old.pending broadcast → Woke old new broadcast
+woke-one {old} {new} broadcast none told =
+    (none, λ ticket has. subst (Has ticket) (sym told) (has-back old.woken (waiting old.pending broadcast) has))
+
+pub wakes-one : {old new : Waits} (broadcast : ℕ)
+    → waiting new.pending broadcast ≡ [] → new.woken ≡ old.woken ++ waiting old.pending broadcast
+    → ((other : ℕ) → other ≢ broadcast → waiting new.pending other ≡ waiting old.pending other)
+    → Wakes old new
+wakes-one {old} {new} broadcast none told others =
+    (λ other. by other (eqb other broadcast) refl,
+     λ ticket has. subst (Has ticket) (sym told) (has-front old.woken (waiting old.pending broadcast) has))
+  where
+    by : (other : ℕ) (it : Bool) → eqb other broadcast ≡ it
+        → (waiting new.pending other ≡ waiting old.pending other) ⊎ Woke old new other
+    by other true is =
+        inr (subst (Woke old new) (sym (grind only is)) (woke-one {old = old} {new = new} broadcast none told))
+    by other false is = inl (others other (grind only is))
+
+-- ---- Loops that wake
+
+mod _ {A : Type 0} (Reaches : A → ℕ → Type 0) where
+  pub waking-none : (all : List A) {first now : Waits} → Wakes first now → Waking Reaches all all first now
+  waking-none all so-far = (so-far, λ it id has reaches. inl has)
+
+  -- One more of them wakes whoever it reaches.
+  pub waking-more : {all left : List A} {first old new : Waits} (one : A)
+      → Waking Reaches all (one ∷ left) first old → Wakes old new → ((id : ℕ) → Reaches one id → Woke old new id)
+      → Waking Reaches all left first new
+  waking-more {all} {left} {first} {old} {new} one was then woke =
+      (wakes-then {old = first} {mid = old} {new = new} was.0 then,
+       λ it id has reaches. elim (was.1 it id has reaches) [
+         | inl (inl same) ↦
+             inr (woke-after {old = first} {mid = old} {new = new} was.0
+               (woke id (subst (λ it. Reaches it id) same reaches)) then)
+         | inl (inr later) ↦ inl later
+         | inr before ↦ inr (woke-before {old = first} {mid = old} {new = new} before then)
+       ])
+
+  pub waking-all : {all : List A} {first now : Waits} → Waking Reaches all [] first now
+      → (it : A) (id : ℕ) → Has it all → Reaches it id → Woke first now id
+  waking-all was it id has reaches = elim (was.1 it id has reaches) [ inl none ↦ absurd none | inr woke ↦ woke ]
+
+-- ---- The goals
+
+apart : (key other : ℕ) → other ≢ key → is_eq (nat_cmp other key) ≡ false
+apart key other differs = grind only differs
+
+pub waits-impl-Waits-wake-returns-else-remove-clause-others {𝓁} : needs.waits-impl-Waits-wake-returns-else-remove-clause-others-goal {𝓁}
+waits-impl-Waits-wake-returns-else-remove-clause-others known other differs =
+    let removed = known.remove-waiting.ensures.removes.1 in
+    let same = lookup-removed nat_total known.args.broadcast other _ removed.0.0.ascends in
+    let off = apart known.args.broadcast other differs in
+    grind only (known.end-self, removed.1, same, off)
+
+pub waits-impl-Waits-wake-returns-clause-others {𝓁} : needs.waits-impl-Waits-wake-returns-clause-others-goal {𝓁}
+waits-impl-Waits-wake-returns-clause-others known other differs =
+    let removed = known.remove-waiting.ensures.removes.1 in
+    let same = lookup-removed nat_total known.args.broadcast other _ removed.0.0.ascends in
+    let off = apart known.args.broadcast other differs in
+    grind only (known.end-self, removed.1, same, off)
+
+-- `wake` is one step of such a loop.
+pub wake-more : {all left : List ℕ} {first old new : Waits} (broadcast : ℕ)
+    → Waking Is all (broadcast ∷ left) first old
+    → waiting new.pending broadcast ≡ [] → new.woken ≡ old.woken ++ waiting old.pending broadcast
+    → ((other : ℕ) → other ≢ broadcast → waiting new.pending other ≡ waiting old.pending other)
+    → Waking Is all left first new
+wake-more {first = first} {old} {new} broadcast was none told others =
+    waking-more Is {first = first} {old = old} {new = new} broadcast was
+      (wakes-one {old = old} {new = new} broadcast none told others)
+      (λ id same. subst (Woke old new) same (woke-one {old = old} {new = new} broadcast none told))
+
+pub waits-impl-Waits-wake_each-broadcasts-preserved {𝓁} : needs.waits-impl-Waits-wake_each-broadcasts-preserved-goal {𝓁}
+waits-impl-Waits-wake_each-broadcasts-preserved known =
+    let broadcast = known.in-Some.field-0 in
+    let split : known.broadcasts.broadcasts-iterator ≡ broadcast ∷ known.borrow-next.new =
+      grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let first = known.args.self.old in
+    let old = known.broadcasts.self in
+    let told = known.wake.ensures in
+    wake-more {first = first} {old = old} {new = known.borrow-wake.new} broadcast
+      (subst (λ left. Waking Is known.args.broadcasts left first old) split known.broadcasts.invariant)
+      told.none told.told told.others
+
+pub waits-impl-Waits-wake_each-returns-clause-each {𝓁} : needs.waits-impl-Waits-wake_each-returns-clause-each-goal {𝓁}
+waits-impl-Waits-wake_each-returns-clause-each known id has =
+    let over : known.broadcasts.broadcasts-iterator ≡ [] = grind_qf only (known.next.ensures.value, known.in-None.is) in
+    let first = known.args.self.old in
+    let now = known.broadcasts.self in
+    let all = subst (λ left. Waking Is known.args.broadcasts left first now) over known.broadcasts.invariant in
+    subst (λ now. Woke first now id) (sym known.end-self) (waking-all Is {first = first} {now = now} all id id has refl)

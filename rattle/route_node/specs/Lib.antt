@@ -1,0 +1,84 @@
+-- The names that the crate's clauses use.
+
+pub mod Lists
+pub mod Order
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+pub from Rattle.kixel_net.specs.Lemmas.Paths use Has
+from Rattle.kixel_net.types use identity-Identity as Identity, path-Path as Path
+pub from Rattle.kixel_route.specs.Rule use on_chain
+pub from Rattle.route_node.specs.Lists use referred
+from Rattle.route_node.specs.Order use Covered
+from Rattle.route_node.types use
+    Upstream, decide-Answer as Answer, decide-RouteDecision as RouteDecision, names-Names as Names, node-Event as Event,
+    node-RouteNode as RouteNode, peers-PeerId as PeerId, waits-Waits as Waits
+pub from Rattle.route_node.types use Woken
+from Rattle.std.specs.Collections.BTree use BTreeMap, entries, has, keys, lookup
+from RattleGenerated.Prelude use None, Option, Some, ◌≢◌, ◌⊎◌
+from std.Bool use true
+from std.List use List, []
+from std.Path use ◌≡◌
+
+-- A `BTreeSet`, as a map of nothing.
+abbrev pub BTreeSet : Type 0 → Type 0
+BTreeSet K = BTreeMap K (Unit {0})
+
+-- This is in the set.
+abbrev pub In : {K : Type 0} → K → BTreeSet K → Type 0
+In key set = Has key (keys (entries set))
+
+-- The tickets that wait for news of a broadcast.
+abbrev pub waiting : BTreeMap ℕ (BTreeSet ℕ) → ℕ → List ℕ
+waiting pending broadcast = elim (lookup (nat_cmp broadcast) (entries pending)) [ None ↦ [] | Some set ↦ keys (entries set) ]
+
+abbrev pub Pends : BTreeMap ℕ (BTreeSet ℕ) → ℕ → ℕ → Type 0
+Pends pending broadcast id =
+    elim (lookup (nat_cmp broadcast) (entries pending)) [ None ↦ ⊥ | Some set ↦ has (nat_cmp id) set ≡ true ]
+
+-- This number is of a broadcast in use that the claim covers.
+abbrev pub Covers : Names → Path × Identity → ℕ → Type 0
+Covers names claim = Covered claim (entries names.broadcasts.ids)
+
+-- Nobody waits for news of a broadcast any more, and whoever did is told.
+abbrev pub Woke : (old new : Waits) → ℕ → Type 0
+Woke old new broadcast =
+    (waiting new.pending broadcast ≡ [])
+    × ((ticket : ℕ) → Has ticket (waiting old.pending broadcast) → Has ticket new.woken)
+
+-- Every ticket either still waits or is told, and none is forgotten that was to be told.
+abbrev pub Wakes : (old new : Waits) → Type 0
+Wakes old new =
+    ((broadcast : ℕ) → (waiting new.pending broadcast ≡ waiting old.pending broadcast) ⊎ Woke old new broadcast)
+    × ((ticket : ℕ) → Has ticket old.woken → Has ticket new.woken)
+
+-- Nobody waits for news of a broadcast any more, and the caller has an event for whoever did.
+abbrev pub Told : (old new : Waits) → List Event → ℕ → Type 0
+Told old new events broadcast =
+    (waiting new.pending broadcast ≡ [])
+    × ((ticket : ℕ) → Has ticket (waiting old.pending broadcast) → Has (Woken ticket) events)
+
+-- What was touched still is, and no broadcast in use nor who waits for one has changed.
+abbrev pub Keeps : (old new : RouteNode) → Type 0
+Keeps old new =
+    (new.names.broadcasts ≡ old.names.broadcasts) × (new.waits ≡ old.waits)
+    × ((claim : Path × Identity) → In claim old.touched → In claim new.touched)
+
+-- Between two wakes of a loop: each of `all` is still to come, or whoever it reaches was woken.
+abbrev pub Waking : {A : Type 0} → (A → ℕ → Type 0) → (all left : List A) → (first now : Waits) → Type 0
+Waking {A} Reaches all left first now =
+    Wakes first now
+    × ((it : A) (id : ℕ) → Has it all → Reaches it id → Has it left ⊎ Woke first now id)
+
+-- What a number reaches: itself.
+abbrev pub Is : ℕ → ℕ → Type 0
+Is it id = it ≡ id
+
+-- A request isn't sent back to the peer that sent it.
+abbrev pub Onward : Option PeerId → Answer → Type 0
+Onward asker (Upstream to _) = asker ≢ Some to
+Onward _ _ = Unit {0}
+
+abbrev pub Decided : Option PeerId → RouteDecision → Type 0
+Decided asker (Upstream to _) = asker ≢ Some to
+Decided _ _ = Unit {0}

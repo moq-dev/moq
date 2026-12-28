@@ -1,0 +1,11 @@
+-- What a contract says of the time and of a track's progress.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+from RattleGenerated.Prelude use None, Option, Some
+
+-- Payload with this timestamp moves the head up to it, and never back.
+abbrev pub Reaches : ℕ → Option ℕ → Option ℕ → Type 0
+Reaches timestamp _ None = ⊥
+Reaches timestamp None (Some new) = timestamp ≤ new
+Reaches timestamp (Some old) (Some new) = (timestamp ≤ new) × (old ≤ new)

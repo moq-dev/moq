@@ -1,0 +1,131 @@
+//! What a peer that exchanges no routes asks for, cut down to what it may see, and how it is told so.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kixel_net::Path;
+use kixel_route::{Edit, Error};
+
+/// An edit of what the router is asked for on the peer's behalf, whose marker it has yet to send.
+#[derive(Clone, Drop)]
+enum Asked {
+    /// The peer asked for it: the regions that both sides drop at the marker, and the prefixes that it added, each with its
+    /// regions.
+    Peer { dropped: Vec<Path>, added: Vec<(Path, BTreeSet<Path>)> },
+    /// Its scope changed, which it is told nothing of but the claims that come and go.
+    Scope,
+}
+
+/// The prefixes that a peer asks for.
+#[derive(Clone, Drop)]
+pub struct Asks {
+    /// Each as the peer names it, with the regions within it that the router is asked for, as the node names them.
+    prefixes: BTreeMap<Path, BTreeSet<Path>>,
+    pending: VecDeque<Asked>,
+    /// The prefixes whose edit took effect, each with the regions that the router has yet to send whole.
+    syncing: BTreeMap<Path, BTreeSet<Path>>,
+}
+
+impl Asks {
+    pub fn new() -> Asks {
+        Asks { prefixes: BTreeMap::new(), pending: VecDeque::new(), syncing: BTreeMap::new() }
+    }
+
+    /// Check `edit` of the peer's prefixes. Nothing changes.
+    pub fn check(&self, edit: &Edit) -> Result<(), Error> {
+        let mut asks = BTreeSet::new();
+        for prefix in self.prefixes.keys() {
+            asks.insert(prefix.clone());
+        }
+        edit.apply(&mut asks, false)
+    }
+
+    /// The peer made `edit`, which was checked. `regions` says what it may see of each prefix that it added. Returns the
+    /// edit for the router.
+    pub fn edit(&mut self, edit: Edit, regions: Vec<BTreeSet<Path>>) -> Edit {
+        let Edit { remove, add } = edit;
+        let mut dropped = Vec::new();
+        for prefix in remove {
+            if let Some(regions) = self.prefixes.remove(&prefix) {
+                for region in regions {
+                    dropped.push(region);
+                }
+            }
+        }
+        let mut wanted = Vec::new();
+        let mut added = Vec::new();
+        for (prefix, regions) in add.into_iter().zip(regions) {
+            for region in regions.iter() {
+                wanted.push(region.clone());
+            }
+            self.prefixes.insert(prefix.clone(), regions.clone());
+            added.push((prefix, regions));
+        }
+        self.pending.push_back(Asked::Peer { dropped: dropped.clone(), added });
+        Edit { remove: dropped, add: wanted }
+    }
+
+    /// The prefixes that the peer asks for, as it names them.
+    pub fn prefixes(&self) -> Vec<Path> {
+        let mut prefixes = Vec::new();
+        for prefix in self.prefixes.keys() {
+            prefixes.push(prefix.clone());
+        }
+        prefixes
+    }
+
+    /// What the peer may see of each of its prefixes is now `regions`, in the order of [`Asks::prefixes`]. Returns the edit
+    /// for the router, if anything changed.
+    pub fn rescope(&mut self, regions: Vec<BTreeSet<Path>>) -> Option<Edit> {
+        let mut remove = Vec::new();
+        let mut add = Vec::new();
+        for (was, now) in self.prefixes.values_mut().zip(regions) {
+            for region in was.iter() {
+                if !now.contains(region) {
+                    remove.push(region.clone());
+                }
+            }
+            for region in now.iter() {
+                if !was.contains(region) {
+                    add.push(region.clone());
+                }
+            }
+            *was = now;
+        }
+        if remove.is_empty() && add.is_empty() {
+            return None;
+        }
+        self.pending.push_back(Asked::Scope);
+        Some(Edit { remove, add })
+    }
+
+    /// The router sent the marker of the oldest edit. The regions that both sides drop there, and the prefixes that are
+    /// whole at once, if the peer made that edit.
+    pub fn edited(&mut self) -> Option<(Vec<Path>, Vec<Path>)> {
+        let Asked::Peer { dropped, added } = self.pending.pop_front()? else { return None };
+        let mut whole = Vec::new();
+        for (prefix, regions) in added {
+            if regions.is_empty() {
+                whole.push(prefix);
+            } else {
+                self.syncing.insert(prefix, regions);
+            }
+        }
+        Some((dropped, whole))
+    }
+
+    /// The router sent `region` whole. The prefix that is whole with it.
+    pub fn synced(&mut self, region: &Path) -> Option<Path> {
+        let mut whole = None;
+        for (prefix, regions) in self.syncing.iter_mut() {
+            if regions.remove(region) {
+                if regions.is_empty() {
+                    whole = Some(prefix.clone());
+                }
+                break;
+            }
+        }
+        let prefix = whole?;
+        self.syncing.remove(&prefix);
+        Some(prefix)
+    }
+}
