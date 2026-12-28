@@ -1,0 +1,5 @@
+//! A stand-in for the part of `kio` that `kongest` uses.
+
+#![total]
+
+pub mod clock;

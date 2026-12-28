@@ -1,0 +1,265 @@
+-- The goals of paths.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Path ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, test_in
+use Rattle.kixel_net.crate.needs as needs
+from Rattle.kixel_net.specs.Path use ended, floor, heads, heads_on, scan, starts, texts, within
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.kixel_net.specs.Lemmas.Paths use Has, ends_after, ends_append, ends_past, heads_step, heads_whole, path_whole, texts_push
+from Rattle.paths.specs use bare, ends, escapes
+from native.Bool use eqb
+from native.List use drop, drop_of_length-le, get_elem?, length, lengths, take, take_of_length-le
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub path-scan-loop-byte-preserved {𝓁} : needs.path-scan-loop-byte-preserved-goal {𝓁}
+unfolding scan
+path-scan-loop-byte-preserved known = grind auto
+
+pub path-scan-returns {𝓁} : needs.path-scan-returns-goal {𝓁}
+unfolding scan
+path-scan-returns known = grind auto
+
+pub path-impl-Path-cut-index-then-left-eq0-requires {𝓁} : needs.path-impl-Path-cut-index-then-left-eq0-requires-goal {𝓁}
+path-impl-Path-cut-index-then-left-eq0-requires known =
+    let same = known.as_bytes-bytes.ensures.same in
+    let slash : get_elem? known.as_str-text.result.now known.loop-at.at ≡ some 47 = grind auto in
+    let cut = after_ascii known.as_str-text.result.now known.loop-at.at 47 (test_in known.as_bytes-bytes.ensures.is_utf8) slash omega in
+    let next : suc known.loop-at.at ≡ known.loop-at.at + 1 = omega in
+    rw next at cut
+
+-- ---- Heads
+
+pub path-impl-Path-heads-bytes-init {𝓁} : needs.path-impl-Path-heads-bytes-init-goal {𝓁}
+path-impl-Path-heads-bytes-init known = (omega, ap (λ it. texts it ++ heads_on false [] known.as_str-text.result.now)
+    (known.push.ensures.value ∙ ap (λ it. it ++ [ record { now = [] } ]) known.new-heads.ensures.value))
+
+pub path-impl-Path-heads-bytes-preserved {𝓁} : needs.path-impl-Path-heads-bytes-preserved-goal {𝓁}
+path-impl-Path-heads-bytes-preserved known =
+    let text = known.as_str-text.result.now in
+    let at = known.bytes.at in
+    let byte = known.element-bytes.value in
+    let escaping = known.bytes.escaping in
+    let found : get_elem? text at ≡ some byte = grind_qf only (known.element-bytes.is, known.as_bytes-bytes.ensures.same) in
+    let next : known.after-if-byte-eq92.value ≡ escapes escaping byte = grind_qf only (known.after-if-byte-eq92.branch) in
+    let walked : ((bare escaping byte ≡ true) × (texts known.after-if-byte-eq47.heads ≡ texts known.bytes.heads ++ [ take at text ]))
+          ⊎ ((bare escaping byte ≡ false) × (texts known.after-if-byte-eq47.heads ≡ texts known.bytes.heads)) =
+      elim known.after-if-byte-eq47.branch [
+        | inl way ↦ inl (grind_qf only (way.if-byte-eq47.is, way.if-not-escaping.is),
+            ap texts (way.heads-is ∙ way.push-then-not-escaping.ensures.value)
+              ∙ texts_push known.bytes.heads way.index.result
+              ∙ ap (λ it. texts known.bytes.heads ++ [ it ]) (grind only (way.index.ensures.value)))
+        | inr way ↦ inr (grind_qf only (way.not-then-byte-eq47.branch), ap texts way.heads-is)
+      ] in
+    let step = heads_step (texts known.bytes.heads) (texts known.after-if-byte-eq47.heads) escaping (take at text) byte
+        (drop (at + 1) text) walked in
+    let now : (known.at.result ≤ length text)
+        × (texts known.after-if-byte-eq47.heads ++ heads_on (escapes escaping byte) (take (at + 1) text) (drop (at + 1) text)
+          ≡ heads text) =
+      (grind only (known.at.is, known.bytes-test.is, known.len.ensures.value, known.as_bytes-bytes.ensures.same),
+       ap (λ it. texts known.after-if-byte-eq47.heads ++ heads_on (escapes escaping byte) it (drop (at + 1) text)) (take_next text at found)
+         ∙ step
+         ∙ ap (λ it. texts known.bytes.heads ++ heads_on escaping (take at text) it) (sym (drop_next text at found))
+         ∙ known.bytes.invariant.1) in
+    (now.0,
+     (λ i. texts known.after-if-byte-eq47.heads ++ heads_on (next i) (take (known.at.is i) text) (drop (known.at.is i) text)) ∙ now.1)
+
+pub path-impl-Path-heads-returns {𝓁} : needs.path-impl-Path-heads-returns-goal {𝓁}
+path-impl-Path-heads-returns known =
+    let text = known.as_str-text.result.now in
+    let ended_at : known.bytes.at ≡ length text =
+      grind only (known.bytes.invariant.0, known.bytes-test.is, known.len.ensures.value, known.as_bytes-bytes.ensures.same) in
+    let walked : texts known.bytes.heads ++ ended text ≡ heads text =
+      by text known.bytes.at ended_at known.bytes.escaping ∙ known.bytes.invariant.1 in
+    let all : texts known.if-not-is_empty.heads ≡ texts known.bytes.heads ++ ended text = elim known.if-not-is_empty.branch [
+      | inl way ↦ ap texts (way.heads-is ∙ way.push-then-not-is_empty.ensures.value)
+          ∙ texts_push known.bytes.heads known.as_str-text.result
+          ∙ ap (λ it. texts known.bytes.heads ++ it) (sym (some text (grind only (way.if-not-is_empty.is, known.is_empty.ensures.value))))
+      | inr way ↦ ap texts way.heads-is ∙ sym (append-nil (texts known.bytes.heads))
+          ∙ ap (λ it. texts known.bytes.heads ++ it) (sym (none text (grind only (way.if-not-is_empty.is, known.is_empty.ensures.value))))
+    ] in
+    all ∙ walked ∙ ap heads known.as_str-text.ensures.value
+  where
+    some : (text : List ℕ) → eqb (length text) 0 ≡ false → ended text ≡ [ text ]
+    some [] is = absurd (grind only is)
+    some (x ∷ text) is = refl
+    none : (text : List ℕ) → eqb (length text) 0 ≡ true → ended text ≡ []
+    none [] is = refl
+    none (x ∷ text) is = absurd (grind only (is, lengths))
+    by : {T : List (List ℕ)} (text : List ℕ) (at : ℕ) → at ≡ length text → (escaping : Bool)
+        → T ++ ended text ≡ T ++ heads_on escaping (take at text) (drop at text)
+    by {T} text at is escaping =
+        let whole : take at text ≡ text = take_of_length-le text (omega is) in
+        let over : drop at text ≡ [] = drop_of_length-le text (omega is) in
+        ap (λ it. T ++ it) (sym ((λ i. heads_on escaping (whole i) (over i))))
+
+-- ---- Prefixes
+
+-- What follows a prefix: nothing, or a `/`.
+abbrev stops : List ℕ → Bool
+stops [] = true
+stops (y ∷ _) = eqb 47 y
+
+abbrev after : (above text : List ℕ) → Bool
+after above text = list_eq eqb above text || starts (above ++ [ 47 ]) text
+
+after-missing : (above text : List ℕ) → take (length above) text ≢ above → after above text ≡ false
+after-missing [] text missing = absurd (missing refl)
+after-missing (x ∷ above) [] missing = refl
+after-missing (x ∷ above) (y ∷ text) missing = grind (after-missing above text)
+
+after-found : (above text : List ℕ) → take (length above) text ≡ above → after above text ≡ stops (drop (length above) text)
+after-found [] [] found = refl
+after-found [] (y ∷ text) found = grind
+after-found (x ∷ above) [] found = grind
+after-found (x ∷ above) (y ∷ text) found = grind (after-found above text)
+
+within-after : (above text : List ℕ) → ends false above ≡ false → length above ≢ 0 → within above text ≡ after above text
+within-after [] text whole some_left = absurd (some_left refl)
+within-after (x ∷ above) text whole some_left =
+    ap (λ it. list_eq eqb (x ∷ above) text || (not it && starts (floor (x ∷ above)) text)) whole
+
+within-root : (above text : List ℕ) → length above ≡ 0 → within above text ≡ true
+within-root [] [] none = refl
+within-root [] (y ∷ text) none = refl
+within-root (x ∷ above) text none = grind
+
+ends-nothing : (rest : List ℕ) → length rest ≡ 0 → stops rest ≡ true
+ends-nothing [] none = refl
+ends-nothing (y ∷ rest) none = grind
+
+ends-slash : (rest : List ℕ) → take 1 rest ≡ [ 47 ] → stops rest ≡ true
+ends-slash [] found = grind
+ends-slash (y ∷ rest) found = grind
+
+ends-other : (rest : List ℕ) → length rest ≢ 0 → take 1 rest ≢ [ 47 ] → stops rest ≡ false
+ends-other [] some_left missing = absurd (some_left refl)
+ends-other (y ∷ rest) some_left missing = grind
+
+pub floor-is : (above : List ℕ) → length above ≢ 0 → floor above ≡ above ++ [ 47 ]
+floor-is [] some_left = absurd (some_left refl)
+floor-is (x ∷ above) some_left = refl
+
+pub path-impl-Path-strip-returns-in_err-rest {𝓁} : needs.path-impl-Path-strip-returns-in_err-rest-goal {𝓁}
+path-impl-Path-strip-returns-in_err-rest known =
+    let above = known.args.prefix.now.text in
+    let text = known.args.self.now.text in
+    grind (within-after above text known.ranges.prefix-invariant.whole, after-missing above text)
+
+pub path-impl-Path-strip-returns {𝓁} : needs.path-impl-Path-strip-returns-goal {𝓁}
+path-impl-Path-strip-returns known =
+    let above = known.args.prefix.now.text in
+    let text = known.args.self.now.text in
+    let rest = drop (length above) text in
+    grind (within-after above text known.ranges.prefix-invariant.whole, after-found above text, ends-nothing rest, ends-slash rest, ends-other rest)
+
+-- ---- No path ends in a `\` that escapes
+
+pub path-impl-Path-new-copy-requires {𝓁} : needs.path-impl-Path-new-copy-requires-goal {𝓁}
+path-impl-Path-new-copy-requires known =
+    path_whole known.args.text.now (known.validate-found.ensures.valid known.in_ok-found.field-0 known.in_ok-found.is).0
+
+pub path-impl-Path-empty-copy-requires {𝓁} : needs.path-impl-Path-empty-copy-requires-goal {𝓁}
+unfolding ends
+path-impl-Path-empty-copy-requires known = refl
+
+pub path-impl-Path-floor-copy-requires {𝓁} : needs.path-impl-Path-floor-copy-requires-goal {𝓁}
+unfolding ends
+path-impl-Path-floor-copy-requires known =
+    let is : known.deref.result.now ≡ known.args.self.now.text ++ [ 47 ] = grind auto in
+    ap (ends false) is ∙ ends_append false known.args.self.now.text [ 47 ]
+
+pub path-impl-Path-ceiling-copy-requires {𝓁} : needs.path-impl-Path-ceiling-copy-requires-goal {𝓁}
+unfolding ends
+path-impl-Path-ceiling-copy-requires known =
+    let is : known.deref.result.now ≡ known.args.self.now.text ++ [ 48 ] = grind auto in
+    ap (ends false) is ∙ ends_append false known.args.self.now.text [ 48 ]
+
+pub path-impl-Path-join-copy-requires {𝓁} : needs.path-impl-Path-join-copy-requires-goal {𝓁}
+path-impl-Path-join-copy-requires known =
+    let front = known.args.self.now.text in
+    let back = known.args.other.now.text in
+    let is : known.deref.result.now ≡ (front ++ [ 47 ]) ++ back = grind auto in
+    ap (ends false) (is ∙ append_assoc front [ 47 ] back) ∙ ends_after front back ∙ known.ranges.other-invariant.whole
+
+pub path-impl-Path-ancestors-loop-head-init {𝓁} : needs.path-impl-Path-ancestors-loop-head-init-goal {𝓁}
+path-impl-Path-ancestors-loop-head-init known at has =
+    let is : texts known.into_iter.result ≡ heads known.args.self.now.text = ap texts known.into_iter.ensures.value ∙ known.heads.ensures.value in
+    heads_whole known.args.self.now.text known.ranges.self-invariant.whole at (subst (Has at) is has)
+
+pub path-impl-Path-cut-returns-then-n-eq0-clause-whole {𝓁} : needs.path-impl-Path-cut-returns-then-n-eq0-clause-whole-goal {𝓁}
+unfolding ends
+path-impl-Path-cut-returns-then-n-eq0-clause-whole known both is =
+    let all : ends false known.as_str-text.result.now ≡ false = ap (ends false) known.as_str-text.ensures.value ∙ known.ranges.self-invariant.whole in
+    grind only (is, all)
+
+pub path-impl-Path-cut-loop-at-init {𝓁} : needs.path-impl-Path-cut-loop-at-init-goal {𝓁}
+unfolding ends
+path-impl-Path-cut-loop-at-init known = (omega, omega, refl)
+
+pub path-impl-Path-cut-loop-at-preserved {𝓁} : needs.path-impl-Path-cut-loop-at-preserved-goal {𝓁}
+unfolding ends
+path-impl-Path-cut-loop-at-preserved known =
+    let text = known.as_str-text.result.now in
+    let at = known.loop-at.at in
+    let byte = known.element-bytes.value in
+    let found : get_elem? text at ≡ some byte = grind_qf only (known.element-bytes.is, known.as_bytes-bytes.ensures.same) in
+    let next : known.after-if-byte-eq92.value ≡ escapes known.loop-at.escaping byte = grind_qf only (known.after-if-byte-eq92.branch) in
+    let walked : ends false (take (at + 1) text) ≡ escapes known.loop-at.escaping byte =
+      ap (ends false) (take_next text at found) ∙ ends_append false (take at text) [ byte ]
+        ∙ ap (λ it. escapes it byte) (sym known.loop-at.invariant.2) in
+    (grind auto, grind auto, next ∙ sym walked ∙ ap (λ it. ends false (take it text)) (sym known.at.is))
+
+pub path-impl-Path-cut-returns-then-left-eq0-clause-whole {𝓁} : needs.path-impl-Path-cut-returns-then-left-eq0-clause-whole-goal {𝓁}
+path-impl-Path-cut-returns-then-left-eq0-clause-whole known both is =
+    let text = known.as_str-text.result.now in
+    let at = known.loop-at.at in
+    let whole : ends false text ≡ false = ap (ends false) known.as_str-text.ensures.value ∙ known.ranges.self-invariant.whole in
+    let slash : get_elem? text at ≡ some 47 =
+      grind_qf only (known.element-bytes.is, known.if-byte-eq47.is, known.as_bytes-bytes.ensures.same) in
+    let front : known.index.result.now ≡ take at text = grind auto in
+    let back : known.index-then-left-eq0.result.now ≡ drop (at + 1) text = grind auto in
+    let front_whole : ends false known.index.result.now ≡ false =
+      ap (ends false) front ∙ sym known.loop-at.invariant.2 ∙ known.if-not-escaping.is in
+    let back_whole : ends false known.index-then-left-eq0.result.now ≡ false =
+      ap (ends false) back ∙ ends_past at text (drop (at + 1) text) (drop_next text at slash) ∙ whole in
+    grind only (is, front_whole, back_whole)
+
+pub path-impl-Path-cut-returns-clause-whole {𝓁} : needs.path-impl-Path-cut-returns-clause-whole-goal {𝓁}
+unfolding ends
+path-impl-Path-cut-returns-clause-whole known both is =
+    let whole : ends false known.as_str-text.result.now ≡ false =
+      ap (ends false) known.as_str-text.ensures.value ∙ known.ranges.self-invariant.whole in
+    elim known.after-if-left-eq1.branch [
+      | inl way ↦ grind only (is, way.value-is, whole)
+      | inr way ↦ absurd (grind only (is, way.value-is))
+    ]
+
+strip-whole : (text rest : List ℕ) (len : ℕ) → ends false text ≡ false → rest ≡ drop len text → take 1 rest ≡ [ 47 ]
+    → ends false (drop 1 rest) ≡ false
+strip-whole text [] len whole is slash = absurd (grind only slash)
+strip-whole text (byte ∷ rest) len whole is slash =
+    let first : byte ≡ 47 = grind only slash in
+    ends_past len text rest (sym is ∙ ap (λ it. it ∷ rest) first) ∙ whole
+
+none-whole : (rest : List ℕ) → length rest ≡ 0 → ends false rest ≡ false
+unfolding ends
+none-whole [] none = refl
+none-whole (x ∷ rest) none = absurd (grind only (none, lengths))
+
+pub path-impl-Path-strip-returns-clause-whole {𝓁} : needs.path-impl-Path-strip-returns-clause-whole-goal {𝓁}
+path-impl-Path-strip-returns-clause-whole known rest is =
+    let text = known.args.self.now.text in
+    let left = known.in_ok-rest.field-0.now in
+    let whole = known.ranges.self-invariant.whole in
+    let found : left ≡ drop (length known.args.prefix.now.text) text = grind auto in
+    grind (none-whole left, strip-whole text left (length known.args.prefix.now.text) whole found)

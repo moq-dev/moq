@@ -23,8 +23,8 @@ This quest absorbs the deleted `quest/0.24/rattle-kixel-push/graduate-kixel-rout
   - Preserve strict acyclic layering: `rattle/kixel_{route,relay,node}` MUST have zero dependency on `rattle/moq_*`.
 - **Reconcile upstream drift against `moq` `main` before graduating:**
   - Compare `rattle2`'s `[oracle.files."moq.net"]` pins (`rs/kixel-net/src/route/{mod.rs,prefix.rs,reader.rs,relay.rs,node.rs,node/outbox.rs}`, `rs/kixel-net/src/goaway.rs`, and `rs/kixel-net/verify/route-algebra/*.agda`) against `moq` `main` via `git log`, and update `.rt` sources and proofs for any intervening commits (such as `route::Node` / `Attr` updates).
-  - Replace `rattle2`-only `[oracle]` / `parity/` external-checkout pins with in-tree `sh/dispatch.sh` `rattle` scope triggers for `rs/kixel-net/src/route/**`, `rs/kixel-net/src/goaway.rs`, and `rs/kixel-net/verify/route-algebra/**`.
-  - Keep committed `mir/` metadata text-only (`program.sha256`, `interface.txt`, `sources.sha256`); never commit `.mir.zst` blobs.
+  - Replace `rattle2`-only `[oracle]` / `parity/` external-checkout pins with a `ported.txt` in each crate (`rattle/README.md`), which also selects `just rattle`, over `rs/kixel-net/src/route/**`, `rs/kixel-net/src/goaway.rs`, and `rs/kixel-net/verify/route-algebra/**`.
+  - `snek` keeps and uploads MIR only for a crate with an `[rs]`, `[c]`, or `[js]` in its `snek.toml`, so a plain library has no `mir/`. Keep any there text-only; never commit `.mir.zst` blobs.
 - **Permanent parity tests, trust boundary, and MIR upload:**
   - Migrate unique regression vectors from `rattle2` (`slab_store`, `rangemap`, `kixel_route`, `kixel_relay`, `kixel_node` cases and Agda vector checks) into permanent Rust parity tests under `moq` (comparing `rattle/kixel_{route,relay,node}` against `rs/kixel-net/src/route/*` and `rs/kixel-net/src/goaway.rs`, and testing `slab_store` under debug, release, ASan, and Miri).
   - Document the explicit trust boundary (Rattle proves 64-bit MIR `core`/`alloc` only; `mir2rs`, `rustc`, ASan/Miri, and Rust parity tests remain tested only).
@@ -35,10 +35,6 @@ Public API: none. Wire: none.
 ## Role
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
-
-## Required
-
-- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md) - provides `snek.toml` and `rattle/{kio,paths,kixel_net}` that `kixel_{route,relay,node}` and `moq_coding` depend on
 
 ## Related
 

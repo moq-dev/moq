@@ -1,0 +1,132 @@
+//! Stream identities that remain stable across routes.
+
+use std::fmt;
+use std::hash::Hash;
+use std::str::FromStr;
+use std::sync::Arc;
+
+/// Names one continuous stream at a path.
+///
+/// Within an identity, group keys never restart and never name two different groups, so a reader continues across every
+/// route that shares it. Two identities are equal only when both their text and whether they were
+/// [minted](Identity::is_minted) match, so a named identity never matches a minted one.
+#[derive(Clone, Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Identity {
+    text: Arc<str>,
+    minted: bool,
+    ghost fits: { (1 ≤ length text) × (length text ≤ 256) },
+}
+
+/// Why a string is not an [`Identity`].
+#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+pub enum InvalidIdentity {
+    /// It has no bytes.
+    Empty,
+
+    /// It is longer than [`MAX_LEN`].
+    TooLong,
+}
+
+impl fmt::Display for InvalidIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            InvalidIdentity::Empty => "invalid identity: empty",
+            InvalidIdentity::TooLong => "invalid identity: longer than 256 bytes",
+        })
+    }
+}
+
+/// The most UTF-8 bytes an identity holds: room for a public key in any common text encoding while bounding what a
+/// claim makes a relay hold.
+pub const MAX_LEN: usize = 256;
+
+impl Identity {
+    /// The identity for 128 random bits, for a new stream. The caller has the random generator.
+    pub fn random(bits: u128) -> Identity {
+        Identity::hex(bits, false)
+    }
+
+    /// 32 hex digits.
+    fn hex(bits: u128, minted: bool) -> Identity {
+        let mut text = String::with_capacity(32);
+        let mut left = bits;
+        let mut written: usize = 0;
+        while written < 32 {
+            let digit = (left / 0x1000_0000_0000_0000_0000_0000_0000_0000) as u8;
+            text.push((if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }) as char);
+            left = left % 0x1000_0000_0000_0000_0000_0000_0000_0000 * 16;
+            written += 1;
+        }
+        Identity { text: text.into(), minted }
+    }
+
+    /// The identity's text, which alone does not tell a minted identity from a named one.
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now.text }
+    {
+        &self.text
+    }
+
+    /// Whether a session minted this identity, for a route whose wire carries none.
+    ///
+    /// It names the announcement rather than the publisher's stream, so it can neither match nor contradict an identity
+    /// the publisher named. Hops that forward it keep the flag, and only a session sets it.
+    pub fn is_minted(&self) -> bool
+        ensures { result ≡ self.now.minted }
+    {
+        self.minted
+    }
+}
+
+/// Constructors for wire protocols, which carry whether a session minted an identity.
+///
+/// Applications name identities via [`Identity::random`] or parsing instead.
+pub mod wire {
+    use super::{Identity, InvalidIdentity, MAX_LEN};
+
+    /// The identity a wire session mints from 128 random bits, for a route whose wire delivered none.
+    pub fn minted(bits: u128) -> Identity {
+        Identity::hex(bits, true)
+    }
+
+    /// An identity decoded off a wire, preserving whether a session minted it.
+    pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity>
+        ensures inverse {
+            1 ≤ length text.now → length text.now ≤ 256
+            → (it : _) × (result ≡ Ok it) × (it.text ≡ text.now) × (it.minted ≡ minted)
+        }
+    {
+        if text.is_empty() {
+            return Err(InvalidIdentity::Empty);
+        }
+        if text.len() > MAX_LEN {
+            return Err(InvalidIdentity::TooLong);
+        }
+        Ok(Identity { text: text.into(), minted })
+    }
+}
+
+impl FromStr for Identity {
+    type Err = InvalidIdentity;
+
+    fn from_str(text: &str) -> Result<Identity, InvalidIdentity> {
+        wire::decoded(text, false)
+    }
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_tuple("Identity");
+        debug.field(&self.as_str());
+        if self.minted {
+            debug.field(&"minted");
+        }
+        debug.finish()
+    }
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

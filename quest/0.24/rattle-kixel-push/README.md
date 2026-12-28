@@ -50,7 +50,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.23/moq-auth-rattle/README.md) - `snek` toolchain and foundation crate (`kio`, `paths`, `kixel_net`) prerequisites ([#14480](https://github.com/moq-dev/moq/issues/14480))
 - [Split mesh routing into kixel-net with MoQ as its multicast service](/quest/0.23/kixel-net/README.md) - `0.23` `kixel-00-wip` link and `@kixel/net` stabilization track
 - [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - `0.23` `kixel-00-wip` timing-only metadata framing and `route::Node` / `Attr` evolution
 - [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and IETF moq-transport](/quest/0.23/moq-publish.md) - `0.23` N:1 anycast push specification and cross-wire semantics

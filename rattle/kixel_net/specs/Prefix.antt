@@ -1,0 +1,87 @@
+-- What a set of prefixes grants. A path here is the list of its segments, so nothing depends on how it is spelled.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Less, Ordering, list_cmp, list_eq, nat_cmp
+from Rattle.kixel_net.types use prefix-Prefix as Prefix
+from Rattle.paths.specs use bare, cuts, escapes, is_named, names, segment
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Segments : Type 0
+Segments = List (List ℕ)
+
+-- Whether two texts are the same.
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq eqb
+
+-- Whether the second path is the first one, or above it.
+unfoldable pub starts_with : Segments → Segments → Bool
+starts_with _ [] = true
+starts_with [] (_ ∷ _) = false
+starts_with (p ∷ path) (m ∷ prefix) = same p m && starts_with path prefix
+
+-- What lies beneath the second path, if the first one does.
+unfoldable pub beneath : Segments → Segments → Option Segments
+beneath path [] = some path
+beneath [] (_ ∷ _) = none
+beneath (p ∷ path) (r ∷ root) = cond (same p r) (beneath path root) none
+
+-- A prefix as seen from a path: what is left of it, or all if it ends at or above that path.
+unfoldable pub seen_from : Segments → Segments → Option Segments
+seen_from [] _ = some []
+seen_from (m ∷ prefix) [] = some (m ∷ prefix)
+seen_from (m ∷ prefix) (r ∷ root) = cond (same m r) (seen_from prefix root) none
+
+-- Whether some member covers this path.
+unfoldable pub grants : List Prefix → Segments → Bool
+grants [] _ = false
+grants (member ∷ members) path = starts_with path (names member.text) || grants members path
+
+-- Whether some member is this path.
+unfoldable pub has_member : List Prefix → Segments → Bool
+has_member [] _ = false
+has_member (member ∷ members) path = list_eq same (names member.text) path || has_member members path
+
+-- The same, of members that are relative to a root. Nothing outside it is granted.
+unfoldable pub reaches : Segments → List Prefix → Segments → Bool
+reaches root members path = elim (beneath path root) [ none ↦ false | some rest ↦ grants members rest ]
+
+-- ---- How a prefix is spelled
+
+abbrev pub all_segments : Segments → Bool
+all_segments [] = true
+all_segments (part ∷ parts) = is_named part && segment false part && all_segments parts
+
+-- Each `/` separates two segments that aren't empty, and each `\` escapes.
+unfoldable pub is_prefix : List ℕ → Bool
+is_prefix [] = true
+is_prefix (b ∷ text) = all_segments (cuts false (b ∷ text)) && leb (length (cuts false (b ∷ text))) 32
+
+-- ---- How the members are ordered
+
+-- The bytes of a path, so that comparing them compares it segment by segment: a separator is before any other byte.
+unfoldable pub key : Bool → List ℕ → List ℕ
+key _ [] = []
+key escaping (b ∷ text) = cond (bare escaping b) 0 (suc b) ∷ key (escapes escaping b) text
+
+unfoldable pub order : List ℕ → List ℕ → Ordering
+order one other = list_cmp nat_cmp (key false one) (key false other)
+
+abbrev pub by_order : Prefix → Prefix → Ordering
+by_order one other = order one.text other.text
+
+-- A member is before all of these, and none of them is beneath it.
+unfoldable pub Apart : Prefix → List Prefix → Type 0
+Apart _ [] = ⊤
+Apart one (other ∷ others) =
+    (by_order one other ≡ Less) × (starts_with (names other.text) (names one.text) ≡ false) × Apart one others
+
+-- Each is a prefix, they are sorted, and no member is another or beneath it.
+unfoldable pub Reduced : List Prefix → Type 0
+Reduced [] = ⊤
+Reduced (member ∷ members) = (is_prefix member.text ≡ true) × Apart member members × Reduced members

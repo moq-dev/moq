@@ -1,0 +1,546 @@
+//! Grants as sets of path prefixes.
+
+ghost { use Rattle.paths.specs as paths };
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::str::FromStr;
+
+use paths::{Parts, is_segment, normalize, parts};
+
+use crate::path::{MAX_BYTES, MAX_PARTS};
+
+/// Why a string is not a valid [`Prefix`].
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum InvalidPrefix {
+    /// The text holds a `*`. A grant is a set of prefixes, each covering its whole subtree, so it takes no wildcard:
+    /// `foo` already covers what `foo/**` meant.
+    Wildcard(String),
+    /// A segment is empty: a leading, trailing, or doubled `/`.
+    EmptySegment,
+    /// A segment holds a bare `/` or a `\` that escapes neither `\` nor `/`.
+    InvalidSegment(String),
+    /// More than [`MAX_PARTS`] segments.
+    TooManySegments,
+    /// Longer than [`MAX_BYTES`].
+    TooLong,
+}
+
+impl fmt::Display for InvalidPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidPrefix::Wildcard(text) => {
+                if text.as_str() == "**" {
+                    return f.write_str("`**` is a wildcard: grants are prefixes, and the empty prefix covers every path");
+                }
+                match text.strip_suffix("/**") {
+                    Some(head) if !head.is_empty() && !head.contains('*') => write!(
+                        f,
+                        "`{text}` is a wildcard: grants are prefixes, and `{head}` covers `{head}` and every path beneath it"
+                    ),
+                    _ => write!(
+                        f,
+                        "`{text}` holds a wildcard: grants are prefixes, each covering one path and every path beneath it"
+                    ),
+                }
+            }
+            InvalidPrefix::EmptySegment => f.write_str("invalid prefix: empty path segment"),
+            InvalidPrefix::InvalidSegment(segment) => write!(f, "invalid prefix: invalid segment {segment:?}"),
+            InvalidPrefix::TooManySegments => f.write_str("invalid prefix: more than 32 segments"),
+            InvalidPrefix::TooLong => f.write_str("invalid prefix: more than 4096 bytes"),
+        }
+    }
+}
+
+/// One member of a grant: a path, covering itself and every path beneath it.
+///
+/// The empty prefix covers every path. A prefix is spelled like a path, of at most
+/// [`MAX_PARTS`] segments and [`MAX_BYTES`] bytes, and never holds a `*`: parsing one fails loudly with
+/// [`InvalidPrefix::Wildcard`].
+#[derive(Default, Drop, PartialEq, Eq, Hash)]
+pub struct Prefix {
+    text: String,
+    ghost canonical: { specs.is_prefix text ≡ true },
+    ghost bounded: { length text ≤ 4096 },
+}
+
+impl Clone for Prefix {
+    ghost is_clone = { specs.Same };
+    ghost exact = { Some specs.the_same };
+
+    fn clone(&self) -> Prefix {
+        Prefix { text: self.text.clone() }
+    }
+}
+
+impl Prefix {
+    /// The empty prefix, covering every path.
+    pub fn all() -> Prefix
+        ensures { result.text ≡ [] }
+    {
+        Prefix { text: String::new() }
+    }
+
+    /// The canonical text.
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now.text }
+    {
+        &self.text
+    }
+
+    /// Whether this is the empty prefix, covering every path.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.text) 0 }
+    {
+        self.text.is_empty()
+    }
+
+    /// Whether `path` is this prefix or beneath it. The path is normalized like a broadcast path (slashes trimmed and
+    /// collapsed).
+    pub fn matches(&self, path: &str) -> bool
+        ensures { result ≡ specs.starts_with (paths.names path.now) (paths.names self.now.text) }
+    {
+        beneath(path, &self.text)
+    }
+
+    /// Whether this prefix covers some path at or beneath `path`: one lies beneath the other. The path is normalized
+    /// like a broadcast path.
+    pub fn overlaps(&self, path: &str) -> bool
+        ensures {
+            result
+            ≡ (specs.starts_with (paths.names path.now) (paths.names self.now.text)
+              || specs.starts_with (paths.names self.now.text) (paths.names path.now))
+        }
+    {
+        beneath(path, &self.text) || beneath(&self.text, path)
+    }
+
+    /// This prefix placed beneath the path `root`, normalized like a broadcast path (slashes trimmed and collapsed).
+    ///
+    /// Fails when `root` holds a wildcard or a malformed escape, or the result has too many segments or bytes.
+    pub fn rooted(&self, root: &str) -> Result<Prefix, InvalidPrefix>
+        ensures {
+            (placed : _) → result ≡ Ok placed
+            → paths.names placed.text ≡ paths.names root.now ++ paths.names self.now.text
+        }
+    {
+        let root = Prefix::parse(&normalize(root))?;
+        if root.is_empty() {
+            return Ok(self.clone());
+        }
+        if self.is_empty() {
+            return Ok(root);
+        }
+        if depth(&root.text).saturating_add(depth(&self.text)) > MAX_PARTS {
+            return Err(InvalidPrefix::TooManySegments);
+        }
+        if root.text.len().saturating_add(1).saturating_add(self.text.len()) > MAX_BYTES {
+            return Err(InvalidPrefix::TooLong);
+        }
+        let Prefix { mut text } = root;
+        text.push('/');
+        text.push_str(&self.text);
+        Ok(Prefix { text })
+    }
+
+    /// This prefix as seen from the path `root`, normalized like a broadcast path: the rest beneath it, or the empty
+    /// prefix when this one covers `root` already. `None` when they share no path.
+    pub fn rebase(&self, root: &str) -> Option<Prefix>
+        ensures {
+            elim result [ Some seen ↦ Some (paths.names seen.text) | None ↦ None ]
+            ≡ specs.seen_from (paths.names self.now.text) (paths.names root.now)
+        }
+    {
+        // Segment by segment, so a root ending inside an escape matches no segment.
+        let mut mine = parts(&self.text);
+        for theirs in parts(root) {
+            if theirs.is_empty() {
+                continue;
+            }
+            match mine.next() {
+                // This prefix ends at or above the root, so it covers all of it.
+                None => return Some(Prefix::all()),
+                Some(ours) if ours == theirs => {}
+                Some(_) => return None,
+            }
+        }
+        // The root ends above this prefix: the rest of it is what lies beneath.
+        match mine.rest() {
+            Some(rest) => Some(Prefix { text: rest.to_owned() }),
+            None => Some(Prefix::all()),
+        }
+    }
+
+    /// Whether `other` is this prefix or beneath it. Both are canonical and never end inside an escape, so the byte
+    /// after this one is a separator exactly when it is a `/`.
+    fn contains(&self, other: &Prefix) -> bool
+        ensures { result ≡ specs.starts_with (paths.names other.now.text) (paths.names self.now.text) }
+    {
+        match other.text.strip_prefix(self.text.as_str()) {
+            Some(rest) => self.is_empty() || rest.is_empty() || rest.starts_with('/'),
+            None => false,
+        }
+    }
+}
+
+/// How many segments `path` has.
+fn depth(path: &str) -> usize
+    ensures { length (paths.names path.now) ≤ result }
+{
+    let mut depth: usize = 0;
+    for _ in parts(path) {
+        depth = depth.saturating_add(1);
+    }
+    depth
+}
+
+/// Whether `path` is `prefix` or beneath it, segment by segment with both normalized like a broadcast path, so neither
+/// has to be canonical.
+fn beneath(path: &str, prefix: &str) -> bool
+    ensures { result ≡ specs.starts_with (paths.names path.now) (paths.names prefix.now) }
+{
+    let mut path = parts(path);
+    for segment in parts(prefix) {
+        if !segment.is_empty() && next_named(&mut path) != Some(segment) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Goes from a normalized path to the one a segment beneath it.
+fn descend(path: &mut String, segment: &str)
+    ensures { path.new ≡ cond (eqb (length path.old) 0) segment.now (path.old ++ 47 ∷ segment.now) }
+{
+    if !path.is_empty() {
+        path.push('/');
+    }
+    path.push_str(segment);
+}
+
+/// The next segment that isn't empty.
+fn next_named<'a>(parts: &mut Parts<'a>) -> Option<&'a str>
+    ensures finite { paths.left parts.old.rest < paths.endless → paths.left parts.new.rest < paths.endless }
+    ensures next {
+        paths.names_left parts.old.rest
+        ≡ elim result [ Some part ↦ part.now ∷ paths.names_left parts.new.rest | None ↦ [] ]
+    }
+{
+    while let Some(part) = parts.next() {
+        if !part.is_empty() {
+            return Some(part);
+        }
+    }
+    None
+}
+
+/// Segment-by-segment order of two paths, by one walk over their bytes: an end is before a bare `/`, which is before
+/// any other byte. Two texts that agree so far also agree on which `/` is escaped.
+fn order(one: &str, other: &str) -> Ordering
+    ensures { result ≡ specs.order one.now other.now }
+{
+    let mut escaping = false;
+    let mut others = other.as_bytes().iter();
+    for &a in one.as_bytes() {
+        let Some(&b) = others.next() else { return Ordering::Greater };
+        if a != b {
+            let first = !escaping && a == b'/' || a < b && (escaping || b != b'/');
+            return if first { Ordering::Less } else { Ordering::Greater };
+        }
+        escaping = a == b'\\' && !escaping;
+    }
+    if others.next().is_none() { Ordering::Equal } else { Ordering::Less }
+}
+
+impl FromStr for Prefix {
+    type Err = InvalidPrefix;
+
+    /// Parse a prefix's text. A `*` anywhere is refused before anything else, so a wildcard written where a prefix
+    /// belongs always says so. Slashes are not normalized: a leading, trailing, or doubled `/` is an error, so a typo
+    /// cannot silently widen a grant.
+    fn from_str(text: &str) -> Result<Prefix, InvalidPrefix> {
+        Prefix::parse(text)
+    }
+}
+
+impl Prefix {
+    /// What [`from_str`](Prefix::from_str) does, with a contract.
+    pub fn parse(text: &str) -> Result<Prefix, InvalidPrefix>
+        ensures { (prefix : _) → result ≡ Ok prefix → prefix.text ≡ text.now }
+    {
+        if text.contains('*') {
+            return Err(InvalidPrefix::Wildcard(text.to_string()));
+        }
+        if text.len() > MAX_BYTES {
+            return Err(InvalidPrefix::TooLong);
+        }
+        let mut left = MAX_PARTS;
+        for part in parts(text) {
+            if part.is_empty() {
+                return Err(InvalidPrefix::EmptySegment);
+            }
+            if !is_segment(part) {
+                return Err(InvalidPrefix::InvalidSegment(part.to_string()));
+            }
+            // One past the limit is enough to refuse, without splitting a peer's megabytes of `a/a/...` first.
+            if left == 0 {
+                return Err(InvalidPrefix::TooManySegments);
+            }
+            left -= 1;
+        }
+        Ok(Prefix { text: text.to_string() })
+    }
+}
+
+impl fmt::Display for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl fmt::Debug for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.text, f)
+    }
+}
+
+/// A grant: a set of prefixes, reduced so no member lies beneath another.
+///
+/// The members are ordered segment by segment, so two sets covering the same paths compare equal. The empty set grants
+/// nothing; [`all`](Prefixes::all) grants everything.
+///
+/// Collecting sorts once and sweeps, and a query binary-searches each prefix above the path it asks about, of which there
+/// are at most [`MAX_PARTS`] + 1. So a peer's grant costs O(n log n) to read, whatever its shape.
+#[derive(Debug, Default, Drop, PartialEq, Eq, Hash)]
+pub struct Prefixes {
+    members: Vec<Prefix>,
+    ghost reduced: { specs.Reduced members },
+}
+
+impl Clone for Prefixes {
+    ghost is_clone = { specs.Same };
+    ghost exact = { Some specs.the_same };
+
+    fn clone(&self) -> Prefixes {
+        Prefixes { members: self.members.clone() }
+    }
+}
+
+impl Prefixes {
+    /// The empty set, which grants nothing.
+    pub fn new() -> Prefixes
+        ensures { result.members ≡ [] }
+    {
+        Prefixes { members: Vec::new() }
+    }
+
+    /// The set of the empty prefix, which grants every path.
+    pub fn all() -> Prefixes
+        ensures { (path : _) → specs.grants result.members path ≡ true }
+    {
+        Prefixes { members: vec![Prefix::all()] }
+    }
+
+    /// The set of these prefixes, in one sort and one sweep: a member's subtree sorts right after it, so each prefix is
+    /// beneath a member kept already only if it is beneath the last one kept.
+    pub fn from_vec(prefixes: Vec<Prefix>) -> Prefixes
+        ensures { (path : _) → specs.grants result.members path ≡ specs.grants prefixes path }
+    {
+        let mut sorted = prefixes;
+        sorted.sort_unstable_by(|one, other| order(&one.text, &other.text));
+        let mut kept: Vec<Prefix> = Vec::with_capacity(sorted.len());
+        for prefix in sorted {
+            let covered = match kept.last() {
+                Some(last) => last.contains(&prefix),
+                None => false,
+            };
+            if !covered {
+                kept.push(prefix);
+            }
+        }
+        Prefixes { members: kept }
+    }
+
+    /// Add a prefix, dropping the members beneath it. Returns `false` when a member already covers it, leaving the set
+    /// unchanged.
+    pub fn insert(&mut self, prefix: Prefix) -> bool
+        ensures { result ≡ not (specs.grants self.old.members (paths.names prefix.text)) }
+        ensures adds {
+            (path : _) → specs.grants self.new.members path
+            ≡ (specs.starts_with path (paths.names prefix.text) || specs.grants self.old.members path)
+        }
+    {
+        if self.holds(&prefix) {
+            return false;
+        }
+        // Everything beneath the new member sorts right after where it goes.
+        let mut members = std::mem::take(&mut self.members);
+        members.push(prefix);
+        *self = Prefixes::from_vec(members);
+        true
+    }
+
+    /// Whether some member covers `path`, normalized like a broadcast path.
+    pub fn matches(&self, path: &str) -> bool
+        ensures { result ≡ specs.grants self.now.members (paths.names path.now) }
+    {
+        !self.members.is_empty() && self.covers_path(&normalize(path))
+    }
+
+    /// Whether some member covers `prefix`, which is canonical already.
+    fn holds(&self, prefix: &Prefix) -> bool
+        ensures { result ≡ specs.grants self.now.members (paths.names prefix.now.text) }
+    {
+        self.covers_path(&prefix.text)
+    }
+
+    /// Whether some member covers the normalized `path`.
+    fn covers_path(&self, path: &str) -> bool
+        requires { paths.joined (paths.names path.now) ≡ path.now }
+        ensures { result ≡ specs.grants self.now.members (paths.names path.now) }
+    {
+        // Each prefix of the path at a segment boundary, the empty one first. No member is deeper than a prefix may be,
+        // so the ancestors past that depth are never searched.
+        let mut ancestor = String::new();
+        if self.has(&ancestor) {
+            return true;
+        }
+        let mut left = MAX_PARTS;
+        for part in parts(path) {
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
+            descend(&mut ancestor, part);
+            if self.has(&ancestor) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `path` itself is a member.
+    fn has(&self, path: &str) -> bool
+        requires { paths.joined (paths.names path.now) ≡ path.now }
+        ensures { result ≡ specs.has_member self.now.members (paths.names path.now) }
+    {
+        self.members.binary_search_by(|member| order(&member.text, path)).is_ok()
+    }
+
+    /// Whether every member of `other` is covered here: `other` grants nothing this set does not. The empty set is
+    /// covered by anything.
+    pub fn covers(&self, other: &Prefixes) -> bool
+        ensures sound {
+            result ≡ true → (path : _) → specs.grants other.now.members path ≡ true
+            → specs.grants self.now.members path ≡ true
+        }
+        ensures complete {
+            result ≡ false → (path : _) × (specs.grants other.now.members path ≡ true)
+            × (specs.grants self.now.members path ≡ false)
+        }
+    {
+        for prefix in other.members.iter() {
+            if !self.holds(prefix) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether some member covers a path at or beneath `path`, normalized like a broadcast path.
+    pub fn overlaps(&self, path: &str) -> bool {
+        if self.members.is_empty() {
+            return false;
+        }
+        let path = normalize(path);
+        if self.covers_path(&path) {
+            return true;
+        }
+        // Members beneath it sort right after it.
+        let at = self.members.partition_point(|member| order(&member.text, &path).is_lt());
+        match self.members.get(at) {
+            Some(member) => beneath(&member.text, &path),
+            None => false,
+        }
+    }
+
+    /// The paths both sets grant. Each member of the result is a member of one side lying within the other, so it never
+    /// grows past both sets together.
+    pub fn intersect(&self, other: &Prefixes) -> Prefixes
+        ensures {
+            (path : _) → specs.grants result.members path
+            ≡ (specs.grants self.now.members path && specs.grants other.now.members path)
+        }
+    {
+        let mut both = Vec::new();
+        for prefix in self.members.iter() {
+            if other.holds(prefix) {
+                both.push(prefix.clone());
+            }
+        }
+        for prefix in other.members.iter() {
+            if self.holds(prefix) {
+                both.push(prefix.clone());
+            }
+        }
+        Prefixes::from_vec(both)
+    }
+
+    /// Every member as seen from the path `root`; see [`Prefix::rebase`].
+    pub fn rebase(&self, root: &str) -> Prefixes
+        ensures {
+            (path : _) → specs.grants result.members path
+            ≡ specs.grants self.now.members (paths.names root.now ++ path)
+        }
+    {
+        let mut seen = Vec::new();
+        for prefix in self.members.iter() {
+            if let Some(prefix) = prefix.rebase(root) {
+                seen.push(prefix);
+            }
+        }
+        Prefixes::from_vec(seen)
+    }
+
+    /// Every member placed beneath the path `root`; see [`Prefix::rooted`].
+    pub fn rooted(&self, root: &str) -> Result<Prefixes, InvalidPrefix>
+        ensures {
+            (placed : _) → result ≡ Ok placed → (path : _)
+            → specs.grants placed.members path ≡ specs.reaches (paths.names root.now) self.now.members path
+        }
+    {
+        let mut placed = Vec::new();
+        for prefix in self.members.iter() {
+            placed.push(prefix.rooted(root)?);
+        }
+        Ok(Prefixes::from_vec(placed))
+    }
+
+    /// Appends the members to `prefixes`.
+    pub fn add_to(&self, prefixes: &mut Vec<Prefix>) {
+        for prefix in self.members.iter() {
+            prefixes.push(prefix.clone());
+        }
+    }
+
+    /// The members, in canonical order.
+    pub fn as_slice(&self) -> &[Prefix]
+        ensures { result.now ≡ self.now.members }
+    {
+        &self.members
+    }
+
+    /// The number of members.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.members }
+    {
+        self.members.len()
+    }
+
+    /// Whether there are no members, so nothing is granted.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.members) 0 }
+    {
+        self.members.is_empty()
+    }
+}

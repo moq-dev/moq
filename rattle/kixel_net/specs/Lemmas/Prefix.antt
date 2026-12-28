@@ -1,0 +1,271 @@
+-- What holds of prefixes and of sets of them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total, text_total
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_cmp, same_if_list_eq
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Cmp use
+    Equal, Greater, IsAtMost, IsSorted, IsTotalOrder, Less, Ordering, list_cmp, list_eq, nat_cmp
+from Rattle.kixel_net.specs.Prefix use
+    Apart, Reduced, Segments, all_segments, beneath, by_order, grants, is_prefix, key, order, reaches, same, seen_from, starts_with
+from Rattle.kixel_net.types use prefix-Prefix as Prefix
+from Rattle.paths.specs use
+    aligned, backslash, bare, cuts, ends, escaped, escapes, is_named, joined, named, names, segment, suffix
+from Rattle.paths.specs.Lemmas.Segments use
+    AreParts, aligned_names, cuts_joined, ends_append, ends_is_escaped, joined_cuts, names_aligned, names_are_parts,
+    names_joined, names_joins, named_parts
+from RattleGenerated.Prelude use ⊤
+from native.Bool use eqb, leb
+from native.List use
+    drop, drop_left, get_elem?, length, length-eq-zero_iff, lengths, take, take-append-drop, take-length, take_left
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Text : Type 0
+Text = List ℕ
+
+-- ---- Texts and paths
+
+pub same_itself : (text : Text) → same text text ≡ true
+same_itself text = list_eq_itself eqb text (λ x. grind)
+
+pub same_is : (one other : Text) → same one other ≡ true → one ≡ other
+same_is one other is = same_if_list_eq eqb one other is (λ x y e. grind)
+
+pub starts_append : (prefix rest : Segments) → starts_with (prefix ++ rest) prefix ≡ true
+unfolding starts_with
+starts_append [] _ = refl
+starts_append (m ∷ prefix) rest = grind only (same_itself m, starts_append prefix rest)
+
+pub starts_itself : (path : Segments) → starts_with path path ≡ true
+starts_itself path = ap (λ it. starts_with it path) (sym (append-nil path)) ∙ starts_append path []
+
+pub starts_is : (path prefix : Segments) → starts_with path prefix ≡ true → (rest : Segments) × (path ≡ prefix ++ rest)
+unfolding starts_with
+starts_is path [] _ = (path, refl)
+starts_is [] (_ ∷ _) is = absurd (grind only is)
+starts_is (p ∷ path) (m ∷ prefix) is =
+    let (rest, left) = starts_is path prefix (grind only is) in
+    let first : p ≡ m = same_is p m (grind only is) in
+    (rest, λ at. first at ∷ left at)
+
+pub starts_chain : (one two three : Segments) → starts_with one two ≡ true → starts_with two three ≡ true → starts_with one three ≡ true
+starts_chain one two three first second =
+    let (a, is) = starts_is one two first in
+    let (b, was) = starts_is two three second in
+    let whole : one ≡ three ++ (b ++ a) = is ∙ ap (λ it. it ++ a) was ∙ append_assoc three b a in
+    ap (λ it. starts_with it three) whole ∙ starts_append three (b ++ a)
+
+-- ---- How a prefix is spelled
+
+pub segment_whole : (e : Bool) (part : Text) → segment e part ≡ true
+    → (cuts e part ≡ part ∷ []) × (ends e part ≡ false)
+unfolding cuts ends
+segment_whole true [] is = absurd (grind only is)
+segment_whole false [] _ = (refl, refl)
+segment_whole true (b ∷ part) is =
+    let on : segment false part ≡ true = grind only is in
+    let (cut, off) = segment_whole false part on in
+    let plain : bare true b ≡ false = grind in
+    let next : escapes true b ≡ false = grind in
+    (rw (plain, next, cut) refl, rw next off)
+segment_whole false (b ∷ part) is =
+    let plain : bare false b ≡ false = grind only is in
+    let on : segment (escapes false b) part ≡ true = grind only is in
+    let (cut, off) = segment_whole (escapes false b) part on in
+    (rw (plain, cut) refl, off)
+
+pub are_parts : (parts : Segments) → all_segments parts ≡ true → AreParts parts
+are_parts [] _ = tt
+are_parts (part ∷ []) is =
+    (((segment_whole false part (grind only is)).0, grind only is))
+are_parts (part ∷ next ∷ parts) is =
+    let (cut, off) = segment_whole false part (grind only is) in
+    ((cut, grind only is), off, are_parts (next ∷ parts) (grind only is))
+
+last_off : (part : Text) (parts : Segments) → all_segments (part ∷ parts) ≡ true → ends false (joined (part ∷ parts)) ≡ false
+unfolding joined ends
+last_off part [] is = (segment_whole false part (grind only is)).1
+last_off part (next ∷ parts) is =
+    ends_append false part (47 ∷ joined (next ∷ parts))
+      ∙ ap (λ e. ends (escapes e 47) (joined (next ∷ parts))) (segment_whole false part (grind only is)).1
+      ∙ last_off next parts (grind only is)
+
+-- A prefix is its segments joined, and there are at most 32.
+pub record Spelled (text : Text) : Type 0 where
+  pub segments : all_segments (names text) ≡ true
+  pub joins : joined (names text) ≡ text
+  pub depth : length (names text) ≤ 32
+  pub off : ends false text ≡ false
+
+pub spelled : (text : Text) → is_prefix text ≡ true → Spelled text
+unfolding is_prefix cuts named joined ends
+spelled [] _ = record { segments = refl; joins = refl; depth = omega; off = refl }
+spelled (b ∷ text) is =
+    let parts = cuts false (b ∷ text) in
+    let all : all_segments parts ≡ true = grind only is in
+    let fits : leb (length parts) 32 ≡ true = grind only is in
+    let whole : names (b ∷ text) ≡ parts = named_parts parts (are_parts parts all) in
+    let back = joined_cuts false (b ∷ text) in
+    record {
+      segments = ap all_segments whole ∙ all;
+      joins = ap joined whole ∙ back;
+      depth = rw whole (grind only fits);
+      off = sym (ap (ends false) back) ∙ all_off parts all;
+    }
+  where
+    all_off : (parts : Segments) → all_segments parts ≡ true → ends false (joined parts) ≡ false
+    all_off [] _ = refl
+    all_off (part ∷ parts) is = last_off part parts is
+
+pub spells : (parts : Segments) → all_segments parts ≡ true → length parts ≤ 32 → is_prefix (joined parts) ≡ true
+unfolding is_prefix joined
+spells [] _ _ = refl
+spells (part ∷ parts) all fits = go (joined (part ∷ parts)) (cuts_joined part parts (are_parts (part ∷ parts) all))
+  where
+    go : (text : Text) → cuts false text ≡ part ∷ parts → is_prefix text ≡ true
+    go [] _ = refl
+    go (b ∷ text) cut =
+        let few : leb (length (part ∷ parts)) 32 ≡ true = grind only fits in
+        rw cut (grind only (all, few))
+
+pub all_append : (one other : Segments) → all_segments (one ++ other) ≡ (all_segments one && all_segments other)
+all_append [] _ = refl
+all_append (part ∷ one) other = grind only (all_append one other)
+
+-- ---- The order
+
+key_total : IsTotalOrder order
+unfolding order
+key_total = record {
+  antisymm = λ x y. text_total.antisymm (key false x) (key false y);
+  trans = λ x y z. text_total.trans (key false x) (key false y) (key false z);
+  congr = λ x y z. text_total.congr (key false x) (key false y) (key false z);
+}
+
+pub by_order_total : IsTotalOrder by_order
+by_order_total = record {
+  antisymm = λ x y. key_total.antisymm x.text y.text;
+  trans = λ x y z. key_total.trans x.text y.text z.text;
+  congr = λ x y z. key_total.congr x.text y.text z.text;
+}
+
+pub order_total : IsTotalOrder order
+order_total = key_total
+
+byte_same : (e : Bool) (a b : ℕ) → cond (bare e a) 0 (suc a) ≡ cond (bare e b) 0 (suc b) → a ≡ b
+byte_same e a b is = grind only is
+
+key_same : (e : Bool) (one other : Text) → key e one ≡ key e other → one ≡ other
+unfolding key
+key_same _ [] [] _ = refl
+key_same _ [] (_ ∷ _) is = absurd (grind only is)
+key_same _ (_ ∷ _) [] is = absurd (grind only is)
+key_same e (a ∷ one) (b ∷ other) is =
+    let first : a ≡ b = byte_same e a b (grind only is) in
+    let next : key (escapes e a) one ≡ key (escapes e b) other = grind only is in
+    λ at. first at ∷ key_same (escapes e b) one other (ap (λ it. key (escapes e it) one) (sym first) ∙ next) at
+
+nat_same : (a b : ℕ) → nat_cmp a b ≡ Equal → a ≡ b
+nat_same a b is = grind only is
+
+pub order_same : (one other : Text) → order one other ≡ Equal → one ≡ other
+unfolding order
+order_same one other is = key_same false one other (same_if_list_cmp nat_cmp _ _ is nat_same)
+
+key_append : (e : Bool) (front back : Text) → key e (front ++ back) ≡ key e front ++ key (ends e front) back
+unfolding key ends
+key_append _ [] _ = refl
+key_append e (b ∷ front) back = ap (λ it. cond (bare e b) 0 (suc b) ∷ it) (key_append (escapes e b) front back)
+
+-- What is between a list and one that goes on with a 0 goes on with a 0 itself.
+between : (front middle rest : Text)
+    → IsAtMost (list_cmp nat_cmp) front middle → IsAtMost (list_cmp nat_cmp) middle (front ++ 0 ∷ rest)
+    → (middle ≡ front) ⊎ ((more : Text) × (middle ≡ front ++ 0 ∷ more))
+between [] [] _ _ _ = inl refl
+between [] (b ∷ middle) rest _ below =
+    let least : b ≡ 0 = grind only below in
+    inr (middle, ap (λ it. it ∷ middle) least)
+between (a ∷ front) [] _ above _ = absurd (above refl)
+between (a ∷ front) (b ∷ middle) rest above below =
+    let both : b ≡ a = grind only (above, below) in
+    let above' : IsAtMost (list_cmp nat_cmp) front middle = λ is. above (grind only (both, is)) in
+    let below' : IsAtMost (list_cmp nat_cmp) middle (front ++ 0 ∷ rest) = λ is. below (grind only (both, is)) in
+    elim (between front middle rest above' below') [
+      | inl is ↦ inl (λ at. both at ∷ is at)
+      | inr (more, is) ↦ inr (more, λ at. both at ∷ is at)
+    ]
+
+key_split : (e : Bool) (text front more : Text) → key e text ≡ key e front ++ 0 ∷ more
+    → (rest : Text) × (text ≡ front ++ 47 ∷ rest)
+unfolding key
+key_split _ [] [] _ is = absurd (grind only is)
+key_split _ [] (_ ∷ _) _ is = absurd (grind only is)
+key_split e (b ∷ text) [] _ is =
+    let slash : b ≡ 47 = grind only is in
+    (text, ap (λ it. it ∷ text) slash)
+key_split e (b ∷ text) (a ∷ front) more is =
+    let first : b ≡ a = byte_same e b a (grind only is) in
+    let next : key (escapes e b) text ≡ key (escapes e a) front ++ 0 ∷ more = grind only is in
+    let (rest, left) = key_split (escapes e a) text front more (ap (λ it. key (escapes e it) text) (sym first) ∙ next) in
+    (rest, λ at. first at ∷ left at)
+
+starts_nothing : (path : Segments) → starts_with path (names []) ≡ true
+unfolding starts_with named cuts
+starts_nothing _ = refl
+
+order_both : (one other : Text) → IsAtMost order one other → IsAtMost order other one → one ≡ other
+order_both one other below above =
+    order_same one other (by_answer (order one other) refl)
+  where
+    by_answer : (it : Ordering) → order one other ≡ it → order one other ≡ Equal
+    by_answer Equal is = is
+    by_answer Greater is = absurd (below is)
+    by_answer Less is = absurd (above (order_total.antisymm other one ∙ grind only is))
+
+-- Whatever is sorted between a prefix and something beneath it is beneath it too.
+pub subtree : (one two three : Text) → is_prefix one ≡ true → is_prefix three ≡ true
+    → IsAtMost order one two → IsAtMost order two three
+    → starts_with (names three) (names one) ≡ true → starts_with (names two) (names one) ≡ true
+unfolding order key
+subtree one two three one_is three_is above below under =
+    let first = spelled one one_is in
+    let last = spelled three three_is in
+    let (rest, is) = starts_is (names three) (names one) under in
+    by_place (names_aligned three one rest last.joins first.joins is) first.off
+  where
+    Under : Type 0
+    Under = starts_with (names two) (names one) ≡ true
+    if_same : two ≡ one → Under
+    if_same is = ap (λ it. starts_with (names it) (names one)) is ∙ starts_itself (names one)
+    if_beneath : (more : Text) → key false two ≡ key false one ++ 0 ∷ more → ends false one ≡ false → Under
+    if_beneath more is off =
+        let (rest, text) = key_split false two one more is in
+        ap (λ it. starts_with it (names one)) (ap names text ∙ names_joins one rest off) ∙ starts_append (names one) (names rest)
+    by_place : aligned three one → ends false one ≡ false → Under
+    by_place (inl empty) _ =
+        let none = (length-eq-zero_iff _).0 empty in
+        ap (λ it. starts_with (names two) (names it)) none ∙ starts_nothing (names two)
+    by_place (inr (same, inl done)) _ =
+        let gone = (length-eq-zero_iff _).0 done in
+        let whole : three ≡ one =
+            sym (take-append-drop (length one) three) ∙ (λ at. same at ++ gone at) ∙ append-nil one in
+        if_same (order_both two one (rw whole at below) above)
+    by_place (inr (same, inr (slash, _))) off =
+        let rest = drop (length one) three in
+        let after = drop_at rest 0 slash in
+        let whole : three ≡ one ++ 47 ∷ drop 1 rest =
+            sym (take-append-drop (length one) three) ∙ (λ at. same at ++ after at) in
+        let keys : key false three ≡ key false one ++ 0 ∷ key false (drop 1 rest) =
+            ap (key false) whole ∙ key_append false one (47 ∷ drop 1 rest)
+              ∙ ap (λ e. key false one ++ key e (47 ∷ drop 1 rest)) off in
+        elim (between (key false one) (key false two) (key false (drop 1 rest)) above
+                (λ is. below (ap (list_cmp nat_cmp (key false two)) keys ∙ is))) [
+          | inl is ↦ if_same (key_same false two one is)
+          | inr (more, is) ↦ if_beneath more is off
+        ]

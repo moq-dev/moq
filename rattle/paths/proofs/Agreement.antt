@@ -1,0 +1,238 @@
+-- A Walk starts with Some bytes, including Some []. The public constructor
+-- starts at None for the empty path, so distinguish that case in Parts.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.paths.specs use Split, Clear, Separator, segment, backslash, escaped, aligned, suffix, run
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at
+from native.List use
+    length, get_elem?, take, drop, lengths, get_elem?-eq-none, length-eq-zero_iff,
+    take-append-drop, take-append_of_le, take_left, drop_left, drop-append_of_le,
+    drop-drop, drop-length, take-length
+from std.Bool use false, true, Bool, cond, not
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil, reverse, reverse-cons, reverse-append
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+abbrev pub Pieces : Type 0
+Pieces = List Bytes
+
+abbrev pub Walk : Bytes → Pieces → Type 0
+Walk _ [] = ⊥
+Walk xs (h ∷ []) = Split xs h none
+Walk xs (h ∷ k ∷ ks) = (tail : Bytes) × Split xs h (some tail) × Walk tail (k ∷ ks)
+
+abbrev pub Parts : Bytes → Pieces → Type 0
+Parts [] ps = ps ≡ []
+Parts (x ∷ xs) ps = Walk (x ∷ xs) ps
+
+-- Every split determines the original bytes, and vice versa.
+put_back : (xs h t : Bytes) → Split xs h (some t) → xs ≡ h ++ (47 ∷ t)
+put_back xs h t (i, _, sep, head, tail) =
+    grind only (take-append-drop i xs, drop_at xs i sep.0, head, tail)
+
+same_cut : (xs h t k u : Bytes) → Split xs h (some t) → Split xs k (some u) → (h ≡ k) × (t ≡ u)
+same_cut xs h t k u (i, a, x, hi, ti) (j, b, y, kj, uj) =
+    let le : ¬ (j < i) = λ lt. a j lt y in
+    let ge : ¬ (i < j) = λ lt. b i lt x in
+    let same : i ≡ j = omega only (le, ge) in
+    grind only (same, hi, ti, kj, uj)
+
+no_cut : (xs h t : Bytes) → Clear xs (length xs) → Split xs h (some t) → ⊥
+no_cut xs _ _ clear (i, _, sep, _, _) = clear i (grind only (sep.0, get_elem?-eq-none)) sep
+
+unique : (xs : Bytes) (a b : Pieces) → Walk xs a → Walk xs b → a ≡ b
+unique _ [] _ bad _ = absurd bad
+unique _ (_ ∷ _) [] _ bad = absurd bad
+unique _ (_ ∷ []) (_ ∷ []) one two = grind only (one.0, two.0)
+unique xs (_ ∷ []) (k ∷ _ ∷ _) one (u, step, _) = absurd (no_cut xs k u one.1 step)
+unique xs (h ∷ _ ∷ _) (_ ∷ []) (t, step, _) two = absurd (no_cut xs h t two.1 step)
+unique xs (h ∷ a ∷ others) (k ∷ b ∷ bs) (t, step, left) (u, other, right) =
+    let (head, tail) = same_cut xs h t k u step other in
+    let rest = unique u (a ∷ others) (b ∷ bs) (rw tail at left) right in
+    grind only (head, rest)
+
+-- A slash resets the backslash count, so prepending a whole part
+-- cannot change whether the last part ends in a pending escape.
+reset : (xs h t : Bytes) → Split xs h (some t) → escaped xs ≡ escaped t
+reset xs h t split =
+    let back = reverse-append h (47 ∷ t) in
+    grind only (put_back xs h t split, back, reverse-cons 47 t, append_assoc (reverse t) (47 ∷ []) (reverse h),
+       stop (reverse t) (reverse h))
+  where
+    stop : (a b : Bytes) → run (a ++ (47 ∷ b)) ≡ run a
+    stop [] _ = refl
+    stop (x ∷ a) b = grind only (stop a b)
+
+clear_front : (xs more : Bytes) (n : ℕ) → n ≤ length xs → Clear xs n → Clear (xs ++ more) n
+clear_front xs more n fits clear i lt (slash, even) =
+    let same : get_elem? (xs ++ more) i ≡ get_elem? xs i = front xs more i (omega only (fits, lt)) in
+    clear i lt (sym same ∙ slash, ap escaped (sym (take-append_of_le i xs more omega)) ∙ even)
+  where
+    front : (a b : Bytes) (i : ℕ) → i < length a → get_elem? (a ++ b) i ≡ get_elem? a i
+    front [] _ _ lt = absurd (omega only lt)
+    front (_ ∷ _) _ zero _ = refl
+    front (_ ∷ a) b (suc i) lt = front a b i (omega only lt)
+
+delimiter : (h t : Bytes) → Clear h (length h) → escaped h ≡ false → Split (h ++ (47 ∷ t)) h (some t)
+delimiter h t clear even =
+    let before = take_left h (47 ∷ t) in
+    let after = drop_left h (47 ∷ t) in
+    (length h, clear_front h (47 ∷ t) _ omega clear,
+     (grind only (at_drop (h ++ (47 ∷ t)) (length h), after), ap escaped before ∙ even),
+     sym before, grind only (after, drop-drop 1 (length h) (h ++ (47 ∷ t))))
+
+extend : (xs h t more : Bytes) → Split xs h (some t) → Split (xs ++ more) h (some (t ++ more))
+extend xs h t more (i, clear, sep, head, tail) =
+    let inside : i < length xs = grind only (get_elem?-eq-none, sep.0) in
+    let keep = take-append_of_le i xs more (omega only inside) in
+    let left = drop-append_of_le i xs more (omega only inside) in
+    (i, clear_front xs more i (omega only inside) clear,
+      (grind only (left, drop_at xs i sep.0, at_drop (xs ++ more) i), ap escaped keep ∙ sep.1),
+      head ∙ sym keep, grind only (tail, drop-append_of_le (i + 1) xs more (omega only inside)))
+
+glue : (xs ys : Bytes) (a b : Pieces)
+    → Walk xs a → Walk ys b → escaped xs ≡ false → Walk (xs ++ (47 ∷ ys)) (a ++ b)
+glue _ _ [] _ bad _ _ = absurd bad
+glue _ _ (_ ∷ _) [] _ bad _ = absurd bad
+glue xs ys (h ∷ []) (k ∷ ks) (same, clear) rest even =
+    (ys, subst (λ a. Split (xs ++ (47 ∷ ys)) a (some ys)) (sym same) (delimiter xs ys clear even), rest)
+glue xs ys (h ∷ k ∷ ks) (b ∷ bs) (t, part, next) rest even =
+    (t ++ (47 ∷ ys), extend xs h t (47 ∷ ys) part,
+      glue t ys (k ∷ ks) (b ∷ bs) next rest (sym (reset xs h t part) ∙ even))
+
+-- Equal lists reconstruct equal paths. An extra part witnesses a real,
+-- unescaped separator in the longer path, even when that part is empty.
+reconstruct : (xs ys : Bytes) (a : Pieces) → Walk xs a → Walk ys a → xs ≡ ys
+reconstruct _ _ [] bad _ = absurd bad
+reconstruct _ _ (_ ∷ []) left right = sym left.0 ∙ right.0
+reconstruct xs ys (h ∷ k ∷ ks) (t, one, left) (u, two, right) =
+    grind only (put_back xs h t one, put_back ys h u two, reconstruct t u (k ∷ ks) left right)
+
+cut : (xs ys : Bytes) (a : Pieces) (b : Bytes) (bs : Pieces)
+    → Walk xs (a ++ (b ∷ bs)) → Walk ys a
+    → (t : Bytes) × (xs ≡ ys ++ (47 ∷ t)) × (escaped ys ≡ false)
+cut _ _ [] _ _ _ bad = absurd bad
+cut xs ys (h ∷ []) _ _ (t, one, _) (same, _) =
+    (t, grind only (put_back xs h t one, same), grind only (one.2.1, one.3, same))
+cut xs ys (h ∷ k ∷ ks) b bs (t, one, left) (u, two, right) =
+    let (rest, is, even) = cut t u (k ∷ ks) b bs left right in
+    (rest, grind only (put_back xs h t one, put_back ys h u two, is, append_assoc h (47 ∷ u) (47 ∷ rest)),
+      reset ys h u two ∙ even)
+
+pub prefix_implies_aligned : (xs ys : Bytes) (a b : Pieces)
+    → Parts xs (a ++ b) → Parts ys a → aligned xs ys
+prefix_implies_aligned _ [] _ _ _ _ = inl refl
+prefix_implies_aligned [] (_ ∷ _) [] _ _ bad = absurd bad
+prefix_implies_aligned [] (_ ∷ _) (_ ∷ _) _ impossible _ = absurd (grind only impossible)
+prefix_implies_aligned (x ∷ xs) (y ∷ ys) a [] full pre =
+    let eq = reconstruct (x ∷ xs) (y ∷ ys) a (rw (append-nil a) at full) pre in
+    inr (grind only (eq, take-length (y ∷ ys)), inl (grind only (eq, drop-length (y ∷ ys))))
+prefix_implies_aligned (x ∷ xs) (y ∷ ys) a (b ∷ bs) full pre =
+    let (t, eq, even) = cut (x ∷ xs) (y ∷ ys) a b bs full pre in
+    inr (grind only (eq, take_left (y ∷ ys) (47 ∷ t)),
+         inr (grind only (eq, drop_left (y ∷ ys) (47 ∷ t)), even))
+
+-- A successful strip has exactly the remaining parts, with one exception.
+-- Some [] as iterator state yields one empty part. Starting a fresh iterator
+-- with those same bytes yields no parts.
+abbrev pub Remainder : Bytes → Pieces → Pieces → Pieces → Type 0
+Remainder rest full pre tail =
+    (full ≡ pre ++ tail) ⊎ ((rest ≡ []) × (tail ≡ []) × (full ≡ pre ++ ([] ∷ [])))
+
+with_tail : (xs ys t : Bytes) (full pre tail : Pieces)
+    → Walk xs full → Walk ys pre → Parts t tail → escaped ys ≡ false
+    → xs ≡ ys ++ (47 ∷ t) → Remainder t full pre tail
+with_tail xs ys [] full pre tail walk prefix empty even eq =
+    let last : Walk [] ([] ∷ []) = (refl, λ i lt. absurd (omega only lt)) in
+    let all = glue ys [] pre ([] ∷ []) prefix last even in
+    inr (refl, empty, unique xs full (pre ++ ([] ∷ [])) walk (rw (sym eq) at all))
+with_tail xs ys (z ∷ zs) full pre tail walk prefix more even eq =
+    let all = glue ys (z ∷ zs) pre tail prefix more even in
+    inl (unique xs full (pre ++ tail) walk (rw (sym eq) at all))
+
+pub aligned_implies_prefix : (xs ys : Bytes) (full pre tail : Pieces)
+    → Parts xs full → Parts ys pre → Parts (suffix xs ys) tail
+    → aligned xs ys → Remainder (suffix xs ys) full pre tail
+aligned_implies_prefix [] [] _ _ _ a b c _ = inl (grind only (a, b, c))
+aligned_implies_prefix (x ∷ xs) [] full _ tail a b c _ =
+    inl (grind only (b, unique (x ∷ xs) full tail a c))
+aligned_implies_prefix _ (_ ∷ _) _ _ _ _ _ _ (inl empty) = absurd (omega only empty)
+aligned_implies_prefix [] (_ ∷ _) _ _ _ _ _ _ (inr (same, _)) = absurd (grind only same)
+aligned_implies_prefix (x ∷ xs) (y ∷ ys) full pre tail a b c (inr (same, inl done)) =
+    let whole = take-append-drop (length (y ∷ ys)) (x ∷ xs) in
+    let empty = (length-eq-zero_iff _).0 done in
+    let eq : x ∷ xs ≡ y ∷ ys = grind only (whole, empty, same, append-nil (y ∷ ys)) in
+    let gone : suffix (x ∷ xs) (y ∷ ys) ≡ [] = grind only empty in
+    let last : tail ≡ [] = rw gone at c in
+    inl (grind only (unique (y ∷ ys) full pre (rw eq at a) b, last, append-nil pre))
+aligned_implies_prefix (x ∷ xs) (y ∷ ys) full pre tail a b c (inr (same, inr (slash, even))) =
+    let n = length (y ∷ ys) in
+    let whole = take-append-drop n (x ∷ xs) in
+    let rest = drop n (x ∷ xs) in
+    let result : suffix (x ∷ xs) (y ∷ ys) ≡ drop 1 rest = grind in
+    with_tail (x ∷ xs) (y ∷ ys) (suffix (x ∷ xs) (y ∷ ys)) full pre tail a b c even
+      (grind only (whole, same, result, drop_at rest 0 slash))
+
+-- Scan a finite prefix, retaining the first separator if there is one.
+scan : (xs : Bytes) (n : ℕ) → Clear xs n ⊎ ((i : ℕ) × (i < n) × Clear xs i × Separator xs i)
+scan _ zero = inl (λ _ lt. absurd (omega only lt))
+scan xs (suc n) = elim (scan xs n) [
+  | inr (i, lt, clear, hit) ↦ inr (i, omega only lt, clear, hit)
+  | inl clear ↦
+      let check : Separator xs n ⊎ ¬ (Separator xs n) = grind in
+      elim check [
+        | inl hit ↦ inr (n, omega, clear, hit)
+        | inr miss ↦ inl (λ i lt sep.
+            let ways : (i < n) ⊎ (i ≡ n) = omega only lt in
+            elim ways [ inl earlier ↦ clear i earlier sep | inr same ↦ miss (rw same at sep) ])
+      ]
+]
+
+walk_exists : (n : ℕ) (xs : Bytes) → length xs ≤ n → (ps : Pieces) × Walk xs ps
+walk_exists zero xs bound = (xs ∷ [], (refl, λ _ lt. absurd (omega only (lt, bound))))
+walk_exists (suc n) xs bound = elim (scan xs (length xs)) [
+  | inl clear ↦ (xs ∷ [], (refl, clear))
+  | inr (i, lt, clear, hit) ↦
+      let tail = drop (i + 1) xs in
+      let (ps, walk) = walk_exists n tail (grind only (lengths, bound)) in
+      prepend xs (take i xs) tail ps (i, clear, hit, refl, refl) walk
+]
+  where
+    prepend : (xs h t : Bytes) (ps : Pieces) → Split xs h (some t) → Walk t ps → (all : Pieces) × Walk xs all
+    prepend _ _ _ [] _ bad = absurd bad
+    prepend _ h t (p ∷ ps) step walk = (h ∷ p ∷ ps, (t, step, walk))
+
+pub partition : (xs : Bytes) → (ps : Pieces) × Parts xs ps
+partition [] = ([], refl)
+partition (x ∷ xs) = walk_exists (length (x ∷ xs)) (x ∷ xs) omega
+
+-- No walk witnesses are required from the caller, including for the suffix.
+pub agreement : (xs ys : Bytes)
+    → (((rest : Pieces) → (partition xs).0 ≡ (partition ys).0 ++ rest → aligned xs ys)
+       × (aligned xs ys → Remainder (suffix xs ys) (partition xs).0 (partition ys).0 (partition (suffix xs ys)).0))
+agreement xs ys =
+    (λ rest same. prefix_implies_aligned xs ys (partition ys).0 rest
+        (subst (Parts xs) same (partition xs).1) (partition ys).1,
+     aligned_implies_prefix xs ys (partition xs).0 (partition ys).0 (partition (suffix xs ys)).0
+        (partition xs).1 (partition ys).1 (partition (suffix xs ys)).1)
+
+-- The decoder's pending escape is precisely the parity seen by routing.
+pending : (front : Bytes) (c : ℕ)
+    → escaped (front ++ (c ∷ [])) ≡ cond (backslash c) (not (escaped front)) false
+pending front c = grind only (reverse-append front (c ∷ []))
+
+safe : (xs front : Bytes) (flag : Bool) → segment flag xs ≡ true → escaped front ≡ flag
+    → (i : ℕ) → get_elem? xs i ≡ some 47 → escaped (front ++ take i xs) ≡ true
+safe [] _ _ _ _ i slash = absurd (grind only (get_elem?-eq-none, slash))
+safe (c ∷ xs) front flag ok state zero slash = grind only (ok, state, slash, append-nil front)
+safe (c ∷ xs) front flag ok state (suc i) slash =
+    let next = cond (backslash c) (not flag) false in
+    let valid : segment next xs ≡ true = grind only ok in
+    let parity = pending front c in
+    let rest = safe xs (front ++ (c ∷ [])) next valid (grind only (state, parity)) i slash in
+    grind only (rest, append_assoc front (c ∷ []) (take i xs))
+
+pub segment_clear : (xs : Bytes) → segment false xs ≡ true → Clear xs (length xs)
+segment_clear xs ok i _ (slash, even) = absurd (grind only (safe xs [] false ok refl i slash, even))

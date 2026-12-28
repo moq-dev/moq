@@ -1,0 +1,100 @@
+//! `kio::clock`'s `Instant`, `Wall`, `Deadlines` and `Deadline`, without the methods that read a clock or wake a task.
+
+use std::time::Duration;
+
+mod deadline;
+mod wall;
+
+pub use deadline::{Deadline, Deadlines};
+pub use wall::Wall;
+
+/// A point on the monotonic clock, in nanoseconds from the clock's origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant {
+    nanos: u64,
+}
+
+impl Instant {
+    /// The clock's origin.
+    pub const ZERO: Instant = Instant { nanos: 0 };
+
+    /// The last instant the clock can represent.
+    const MAX: Instant = Instant { nanos: u64::MAX };
+
+    /// The instant `nanos` past the origin.
+    pub fn from_nanos(nanos: u64) -> Instant
+        ensures { result.nanos ≡ nanos }
+    {
+        Instant { nanos }
+    }
+
+    /// The instant as nanoseconds from the origin.
+    pub fn to_nanos(self) -> u64
+        ensures { result ≡ self.nanos }
+    {
+        self.nanos
+    }
+
+    /// The time from `earlier` to this instant, or `None` if `earlier` is later.
+    pub fn checked_duration_since(&self, earlier: Instant) -> Option<Duration> {
+        if self.nanos < earlier.nanos { None } else { Some(Duration::from_nanos(self.nanos - earlier.nanos)) }
+    }
+
+    /// The time from `earlier` to this instant, zero if `earlier` is later.
+    pub fn saturating_duration_since(&self, earlier: Instant) -> Duration
+        ensures { specs.nanos result ≡ self.now.nanos - earlier.nanos }
+        ensures short { specs.nanos result < 2 ^ 64 }
+    {
+        Duration::from_nanos(self.nanos.saturating_sub(earlier.nanos))
+    }
+
+    /// The time from `earlier` to this instant, zero if `earlier` is later.
+    pub fn duration_since(&self, earlier: Instant) -> Duration
+        ensures { specs.nanos result ≡ self.now.nanos - earlier.nanos }
+    {
+        self.saturating_duration_since(earlier)
+    }
+
+    /// This instant moved forward by `duration`, or `None` past the clock's range.
+    pub fn checked_add(&self, duration: Duration) -> Option<Instant>
+        ensures {
+            elim result [
+              | Some at ↦ at.nanos ≡ self.now.nanos + specs.nanos duration
+              | None ↦ 2 ^ 64 ≤ self.now.nanos + specs.nanos duration
+            ]
+        }
+    {
+        let nanos = duration.as_nanos();
+        if nanos > (u64::MAX - self.nanos) as u128 {
+            return None;
+        }
+        Some(Instant { nanos: self.nanos + nanos as u64 })
+    }
+
+    /// This instant moved back by `duration`, or `None` before the clock's origin.
+    pub fn checked_sub(&self, duration: Duration) -> Option<Instant> {
+        let nanos = duration.as_nanos();
+        if nanos > self.nanos as u128 {
+            return None;
+        }
+        Some(Instant { nanos: self.nanos - nanos as u64 })
+    }
+
+    /// This instant moved forward by `duration`, stopping at the clock's last instant.
+    pub fn saturating_add(&self, duration: Duration) -> Instant
+        ensures { result.nanos ≡ min (self.now.nanos + specs.nanos duration) (2 ^ 64 - 1) }
+    {
+        match self.checked_add(duration) {
+            Some(at) => at,
+            None => Instant::MAX,
+        }
+    }
+
+    /// This instant moved back by `duration`, stopping at the clock's origin.
+    pub fn saturating_sub(&self, duration: Duration) -> Instant {
+        match self.checked_sub(duration) {
+            Some(at) => at,
+            None => Instant::ZERO,
+        }
+    }
+}

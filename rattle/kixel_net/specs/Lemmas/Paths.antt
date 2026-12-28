@@ -1,0 +1,233 @@
+-- What a path is within is one of its heads, and it is within each of those.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.kixel_net.specs.Path use
+    IsClean, IsPath, floor, heads, heads_on, scan, start, starts, step, texts, under, within
+from Rattle.kixel_net.types use path-Scan as Scan
+from Rattle.paths.specs use bare, ends, escapes
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, length, lengths, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Text : Type 0
+Text = List ℕ
+
+-- ---- The walk that finds them
+
+pub texts_push : (found : List (RefValue Text)) (it : RefValue Text) → texts (found ++ [ it ]) ≡ texts found ++ [ it.now ]
+texts_push [] it = refl
+texts_push (first ∷ found) it = ap (λ rest. first.now ∷ rest) (texts_push found it)
+
+pub heads_step : (found next : List Text) (escaping : Bool) (front : Text) (byte : ℕ) (rest : Text)
+    → ((bare escaping byte ≡ true) × (next ≡ found ++ [ front ])) ⊎ ((bare escaping byte ≡ false) × (next ≡ found))
+    → next ++ heads_on (escapes escaping byte) (front ++ [ byte ]) rest ≡ found ++ heads_on escaping front (byte ∷ rest)
+heads_step found next escaping front byte rest (inl (is, pushed)) =
+    let after = heads_on (escapes escaping byte) (front ++ [ byte ]) rest in
+    ap (λ it. it ++ after) pushed ∙ append_assoc found [ front ] after
+      ∙ ap (λ it. found ++ cond it (front ∷ after) after) (sym is)
+heads_step found next escaping front byte rest (inr (is, kept)) =
+    let after = heads_on (escapes escaping byte) (front ++ [ byte ]) rest in
+    ap (λ it. it ++ after) kept ∙ ap (λ it. found ++ cond it (front ∷ after) after) (sym is)
+
+-- ---- Texts
+
+pub text_is : (one other : Text) → list_eq eqb one other ≡ true → one ≡ other
+text_is one other is = same_if_list_eq eqb one other is (λ x y e. grind)
+
+pub text_itself : (text : Text) → list_eq eqb text text ≡ true
+text_itself text = list_eq_itself eqb text (λ x. grind)
+
+pub starts_split : (start text : Text) → starts start text ≡ true → (rest : Text) × (text ≡ start ++ rest)
+starts_split [] text is = (text, refl)
+starts_split (x ∷ start) [] is = absurd (grind only is)
+starts_split (x ∷ start) (y ∷ text) is =
+    let (rest, same) = starts_split start text (grind only is) in
+    let first : y ≡ x = grind only is in
+    (rest, λ at. first at ∷ same at)
+
+pub starts_front : (start rest : Text) → starts start (start ++ rest) ≡ true
+starts_front [] rest = refl
+starts_front (x ∷ start) rest = grind (starts_front start rest)
+
+-- What lies below a path that isn't the root goes on after it with a `/` that nothing escapes.
+pub under_split : (first : ℕ) (above text : Text) → under (first ∷ above) text ≡ true
+    → (rest : Text) × (text ≡ (first ∷ above) ++ 47 ∷ rest) × (ends false (first ∷ above) ≡ false)
+under_split first above text is =
+    let (rest, same) = starts_split (first ∷ (above ++ [ 47 ])) text (grind only is) in
+    (rest, same ∙ ap (λ it. first ∷ it) (append_assoc above [ 47 ] rest), grind only is)
+
+pub under_front : (first : ℕ) (above rest : Text) → ends false (first ∷ above) ≡ false
+    → under (first ∷ above) ((first ∷ above) ++ 47 ∷ rest) ≡ true
+under_front first above rest off =
+    ap (λ it. not it && starts (first ∷ (above ++ [ 47 ])) ((first ∷ above) ++ 47 ∷ rest)) off
+      ∙ ap (λ it. starts (first ∷ (above ++ [ 47 ])) (first ∷ it)) (sym (append_assoc above [ 47 ] rest))
+      ∙ starts_front (first ∷ (above ++ [ 47 ])) rest
+
+-- Nothing lies below a text that ends in a `\` that escapes.
+pub under_whole : (above text : Text) → under above text ≡ true → ends false above ≡ false
+unfolding ends
+under_whole [] text is = refl
+under_whole (x ∷ above) text is = let (_, _, off) = under_split x above text is in off
+
+-- ---- The `\` at the end
+
+pub ends_append : (escaping : Bool) (front back : Text) → ends escaping (front ++ back) ≡ ends (ends escaping front) back
+unfolding ends
+ends_append escaping [] back = refl
+ends_append escaping (byte ∷ front) back = ends_append (escapes escaping byte) front back
+
+-- A `/` escapes nothing, so what follows one is read afresh.
+pub ends_after : (front back : Text) → ends false (front ++ 47 ∷ back) ≡ ends false back
+unfolding ends
+ends_after front back = ends_append false front (47 ∷ back)
+
+parted : (at : ℕ) (text : Text) → text ≡ take at text ++ drop at text
+parted zero text = refl
+parted (suc at) [] = refl
+parted (suc at) (x ∷ text) = ap (λ it. x ∷ it) (parted at text)
+
+-- What follows a `/` that nothing escapes, or any `/`, at this place.
+pub ends_past : (at : ℕ) (text rest : Text) → drop at text ≡ 47 ∷ rest → ends false rest ≡ ends false text
+ends_past at text rest is =
+    sym (ends_after (take at text) rest) ∙ ap (λ it. ends false (take at text ++ it)) (sym is)
+      ∙ ap (ends false) (sym (parted at text))
+
+-- ---- Heads
+
+mod _ {A : Type 0} where
+  abbrev pub Has : A → List A → Type 0
+  Has _ [] = ⊥
+  Has x (first ∷ rest) = (x ≡ first) ⊎ Has x rest
+
+-- Where a head ends: at the end, or at a `/` that nothing escapes.
+abbrev pub Cut : (escaping : Bool) → (front text : Text) → Type 0
+Cut escaping front text =
+    (front ≡ text) ⊎ ((rest : Text) × (text ≡ front ++ 47 ∷ rest) × (ends escaping front ≡ false))
+
+further : (escaping : Bool) (byte : ℕ) (one text : Text) → Cut (escapes escaping byte) one text
+    → Cut escaping (byte ∷ one) (byte ∷ text)
+unfolding ends
+further escaping byte one text (inl is) = inl (ap (λ it. byte ∷ it) is)
+further escaping byte one text (inr (rest, is, off)) = inr (rest, ap (λ it. byte ∷ it) is, off)
+
+nearer : (escaping : Bool) (first byte : ℕ) (one text : Text) → Cut escaping (first ∷ one) (byte ∷ text)
+    → (first ≡ byte) × Cut (escapes escaping byte) one text
+unfolding ends
+nearer escaping first byte one text (inl is) = (grind only is, inl (grind only is))
+nearer escaping first byte one text (inr (rest, is, off)) =
+    let same : first ≡ byte = grind only is in
+    (same, inr (rest, grind only is, ap (λ it. ends (escapes escaping it) one) (sym same) ∙ off))
+
+is_bare : (escaping : Bool) (byte : ℕ) → bare escaping byte ≡ true → (byte ≡ 47) × (escaping ≡ false)
+is_bare false byte is = (grind only is, refl)
+is_bare true byte is = absurd (grind only is)
+
+pub head_cuts : (escaping : Bool) (front text head : Text) → Has head (heads_on escaping front text)
+    → (one : Text) × (head ≡ front ++ one) × Cut escaping one text
+unfolding ends
+head_cuts escaping [] [] head has = absurd has
+head_cuts escaping (x ∷ front) [] head (inl is) = ([], is ∙ sym (append-nil (x ∷ front)), inl refl)
+head_cuts escaping (x ∷ front) [] head (inr has) = absurd has
+head_cuts escaping front (byte ∷ text) head has =
+    by (head_cuts (escapes escaping byte) (front ++ [ byte ]) text head) (bare escaping byte) refl has
+  where
+    after : (one : Text) × (head ≡ (front ++ [ byte ]) ++ one) × Cut (escapes escaping byte) one text
+        → (one : Text) × (head ≡ front ++ one) × Cut escaping one (byte ∷ text)
+    after (one, is, cut) = (byte ∷ one, is ∙ append_assoc front [ byte ] one, further escaping byte one text cut)
+    by : (Has head (heads_on (escapes escaping byte) (front ++ [ byte ]) text)
+          → (one : Text) × (head ≡ (front ++ [ byte ]) ++ one) × Cut (escapes escaping byte) one text)
+        → (it : Bool) → bare escaping byte ≡ it
+        → Has head (cond it (front ∷ heads_on (escapes escaping byte) (front ++ [ byte ]) text)
+            (heads_on (escapes escaping byte) (front ++ [ byte ]) text))
+        → (one : Text) × (head ≡ front ++ one) × Cut escaping one (byte ∷ text)
+    by _ true is (inl same) =
+        let slash = is_bare escaping byte is in
+        ([], same ∙ sym (append-nil front), inr (text, ap (λ it. it ∷ text) slash.0, slash.1))
+    by next true is (inr has) = after (next has)
+    by next false is has = after (next has)
+
+pub cut_heads : (escaping : Bool) (front one text : Text) → Cut escaping one text → front ++ one ≢ []
+    → Has (front ++ one) (heads_on escaping front text)
+unfolding ends
+cut_heads escaping [] [] [] cut some_left = absurd (some_left refl)
+cut_heads escaping (x ∷ front) [] [] cut some_left = inl (append-nil (x ∷ front))
+cut_heads escaping front [] (byte ∷ text) (inl is) some_left = absurd (grind only is)
+cut_heads escaping front [] (byte ∷ text) (inr (rest, is, off)) some_left =
+    let slash : bare escaping byte ≡ true = grind only (is, off) in
+    let after = heads_on (escapes escaping byte) (front ++ [ byte ]) text in
+    subst (λ it. Has (front ++ []) (cond it (front ∷ after) after)) (sym slash) (inl (append-nil front))
+cut_heads escaping front (first ∷ one) [] (inl is) some_left = absurd (grind only is)
+cut_heads escaping front (first ∷ one) [] (inr (rest, is, off)) some_left = absurd (grind only is)
+cut_heads escaping front (first ∷ one) (byte ∷ text) cut some_left =
+    let (same, next) = nearer escaping first byte one text cut in
+    let moved : (front ++ [ byte ]) ++ one ≡ front ++ first ∷ one =
+      append_assoc front [ byte ] one ∙ ap (λ it. front ++ it ∷ one) (sym same) in
+    let after = heads_on (escapes escaping byte) (front ++ [ byte ]) text in
+    let has : Has (front ++ first ∷ one) after =
+      subst (λ it. Has it after) moved
+        (cut_heads (escapes escaping byte) (front ++ [ byte ]) one text next (λ none. some_left (sym moved ∙ none))) in
+    either (bare escaping byte) after has
+  where
+    either : (it : Bool) (after : List Text) → Has (front ++ first ∷ one) after → Has (front ++ first ∷ one) (cond it (front ∷ after) after)
+    either true after has = inr has
+    either false after has = has
+
+pub head_within : (text head : Text) → Has head (heads text) → within head text ≡ true
+head_within [] head (inl is) = rw is refl
+head_within (x ∷ text) head (inl is) = rw is refl
+head_within text head (inr has) =
+    let (one, same, cut) = head_cuts false [] text head has in
+    rw same (by one cut)
+  where
+    by : (one : Text) → Cut false one text → within one text ≡ true
+    by one (inl is) = rw is (ap (λ it. it || under text text) (text_itself text))
+    by [] (inr (rest, is, off)) = ap (within []) is
+    by (x ∷ one) (inr (rest, is, off)) =
+        let below : under (x ∷ one) text ≡ true = ap (under (x ∷ one)) is ∙ under_front x one rest off in
+        grind only below
+
+pub within_head : (text above : Text) → within above text ≡ true → Has above (heads text)
+within_head text [] is = inl refl
+within_head text (x ∷ above) is =
+    inr (cut_heads false [] (x ∷ above) text (by (list_eq eqb (x ∷ above) text) refl) (λ none. grind only none))
+  where
+    by : (it : Bool) → list_eq eqb (x ∷ above) text ≡ it → Cut false (x ∷ above) text
+    by true same = inl (text_is (x ∷ above) text same)
+    by false other =
+        inr (under_split x above text (grind only (is, other)))
+
+pub itself_head : (text : Text) → Has text (heads text)
+itself_head [] = inl refl
+itself_head (x ∷ text) = inr (cut_heads false [] (x ∷ text) (x ∷ text) (inl refl) (λ none. grind only none))
+
+-- No head of a text ends in a `\` that escapes, if the text itself doesn't.
+pub heads_whole : (text : Text) → ends false text ≡ false → (head : Text) → Has head (heads text) → ends false head ≡ false
+unfolding ends
+heads_whole text whole head (inl is) = rw is refl
+heads_whole text whole head (inr has) =
+    let (one, same, cut) = head_cuts false [] text head has in
+    ap (ends false) same ∙ by one cut
+  where
+    by : (one : Text) → Cut false one text → ends false one ≡ false
+    by one (inl is) = ap (ends false) is ∙ whole
+    by one (inr (rest, is, off)) = off
+
+-- ---- Valid paths
+
+ends_scan : (at : Scan) (text : Text) → ends at.escaping text ≡ (scan at text).escaping
+unfolding ends scan
+ends_scan at [] = refl
+ends_scan at (byte ∷ rest) = ends_scan (step at byte) rest
+
+-- No valid path ends in a `\` that escapes.
+pub path_whole : (text : Text) → IsPath text → ends false text ≡ false
+unfolding ends
+path_whole [] valid = refl
+path_whole (x ∷ text) (_, inl none) = absurd (grind only (none, lengths))
+path_whole (x ∷ text) (_, inr clean) = ends_scan start (x ∷ text) ∙ clean.1

@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌-◌
+from native.List use length
+from std.Path use ◌≡◌
+from Rattle.paths.specs use Progress, escape as quote, decode
+from Rattle.paths.crate.given use escape-given, unescape-given, is_segment-given, normalize-given
+from std.Bool use false
+from Rattle.paths.specs use Clear, joined, names, names_left, onto, segment
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.paths.crate.given use
+    impl-Iterator-for-Parts-a-next-given, impl-DoubleEndedIterator-for-Parts-next_back-given
+
+abbrev pub impl-Iterator-for-Parts-a-next {𝓁} : impl-Iterator-for-Parts-a-next-given {𝓁, _}
+impl-Iterator-for-Parts-a-next = record {
+  loop-i = λ now. IsBoundary now.s.now now.from × Clear now.s.now now.from;
+  loop-i-measure = λ now. length now.s.now - now.from;
+}
+
+abbrev pub impl-DoubleEndedIterator-for-Parts-next_back {𝓁} : impl-DoubleEndedIterator-for-Parts-next_back-given {𝓁, _}
+impl-DoubleEndedIterator-for-Parts-next_back = record {
+  loop-at = λ now. IsBoundary now.s.now now.to;
+  loop-at-measure = λ now. now.to;
+}
+
+abbrev pub escape {𝓁} : escape-given {𝓁, _}
+escape = record { loop-c = λ s. Progress quote s.content.now s.out s.c-iterator; }
+
+abbrev pub unescape {𝓁} : unescape-given {𝓁, _}
+unescape = record { loop-chars = λ s. Progress (decode false) s.segment.now s.out s.chars; loop-chars-measure = λ s. length s.chars; }
+
+abbrev pub is_segment {𝓁} : is_segment-given {𝓁, _}
+is_segment = record { loop-bytes = λ s. segment false s.segment.now ≡ segment false s.bytes; loop-bytes-measure = λ s. length s.bytes; }
+
+abbrev pub normalize {𝓁} : normalize-given {𝓁, _}
+normalize = record {
+  loop-part = λ s. onto s.out (names_left s.part-iterator.rest) ≡ joined (names s.path.now);
+}

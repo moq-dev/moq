@@ -2,7 +2,13 @@
 # The Rattle crates, whose proofs `snek` checks.
 # Sourced by sh/dispatch.sh, which documents the registrations and runners.
 
-module rattle '^(snek\.toml$|rattle/)' \
+# An edit to the Rust that a crate's ported.txt pins selects it too, since sh/rattle.sh then fails.
+rattle_scope='^(snek\.toml$|rattle/'
+for ported in rattle/*/ported.txt; do
+    [[ -f "$ported" ]] || continue
+    while read -r _ path; do rattle_scope+="|${path//./\\.}\$"; done <"$ported"
+done
+module rattle "$rattle_scope)" \
     tools='snek jq' flake=rattle2
 
 check_rattle() { run bash sh/local.sh just rattle; }

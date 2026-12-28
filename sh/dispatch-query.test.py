@@ -1024,6 +1024,24 @@ esac
                 # The workflow lints gate every diff.
                 self.assertIn("gh check", calls)
 
+    def test_an_edit_to_ported_rust_selects_the_crate_that_pins_it(self):
+        pins = self.repo / "rattle/kio/ported.txt"
+        pins.parent.mkdir(parents=True)
+        pins.write_text("0 rs/kio/src/wall.rs\n1 rs/kio/src/deadline.rs\n")
+        self.commit_base(
+            "rs/kio/src/wall.rs", "rs/kio/src/deadline.rs", "rs/kio/src/wall/test.rs", "rs/kio/src/wallXrs"
+        )
+        for path, selected in (
+            ("rs/kio/src/wall.rs", True),
+            ("rs/kio/src/deadline.rs", True),
+            ("rs/kio/src/wall/test.rs", False),
+            ("rs/kio/src/wallXrs", False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.assertEqual("rattle" in self.run_ci(), selected)
+                self.git("checkout", "--", path)
+
     def test_a_domain_file_selects_only_the_modules_it_registers(self):
         # The modules whose scope is a diff's own paths, beyond those every diff runs or sh/ selects.
         every = {"api_diff", "gh", "shell", "large_files", "text", "tooling"}

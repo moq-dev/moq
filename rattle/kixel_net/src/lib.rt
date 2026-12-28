@@ -1,0 +1,19 @@
+//! `kixel-net`'s core: broadcast paths, the prefixes that grant them, and the names of nodes and streams.
+//!
+//! It has no `serde`, and takes random numbers from its caller.
+
+#![total]
+
+pub mod auth;
+pub mod identity;
+mod node;
+pub mod path;
+mod prefix;
+mod rate;
+
+pub use auth::Grant;
+pub use identity::Identity;
+pub use node::NodeId;
+pub use path::Path;
+pub use prefix::{InvalidPrefix, Prefix, Prefixes};
+pub use rate::Rate;
