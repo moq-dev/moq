@@ -102,10 +102,12 @@ link to their merged PRs.
     (`[M]`, closes [#14659](https://github.com/moq-dev/moq/issues/14659)):
     a warm relay on a `0 s` `max_age` track ends a fetch of a group skipped
     while open with `NotFound` instead of `Skip` (`Rule::Ended`).
-15. [warm-relay-fetch-races-finish](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-fetch-races-finish.md)
+15. [warm-relay-fetch-races-finish](https://github.com/moq-dev/moq/pull/14696)
     (`[M]`, closes [#14660](https://github.com/moq-dev/moq/issues/14660)):
-    a warm relay warmed by a bounded-time read fails a fetch of a held group
-    with `NotFound` when the fetch races track `Finish` (`Rule::Owed`).
+    a warm relay warmed by a bounded-time read failed a fetch of a held group
+    with `NotFound` when the fetch raced track `Finish` (`Rule::Owed`). The
+    relay's copy judged its holes only up to the newest group it had heard of,
+    even once its track ended above it, so it never asked for the group.
 16. [zero-capacity-oldest-range-hang](/quest/0.22.0/cache-oracle-sweep-bugs/zero-capacity-oldest-range-hang.md)
     (`[M]`, closes [#14661](https://github.com/moq-dev/moq/issues/14661)):
     bounded `Oldest..=end` reads still hang at warm relays with `capacity: 0`

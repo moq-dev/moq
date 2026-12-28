@@ -3473,3 +3473,35 @@ test("fill: refused history below an ended feed's start settles at once", async 
 	reader.close();
 	close();
 });
+
+// A feed that asked only past the track's end is over once the end arrives, before any answer names
+// the groups below it. A relay's read of one the copy never heard of still asks a fill: ending on what
+// the copy heard would tell its viewer the group does not exist. Mirrors the Rust
+// `a_feed_past_the_end_leaves_the_groups_below_to_ask_for`.
+test("fill: a feed past the end leaves the groups below to ask for", async () => {
+	const clock = manual();
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { maxAge: null }));
+	hooks.receiveTrack(track, { resolvesStart: true });
+	const requests = track.requests();
+	// An earlier answer named group 0, the largest this copy ever heard of.
+	hooks.reportedLargest(track, { group: 0n, frame: 1 }, true);
+	hooks.startTrack(track, { start: 735n, feed: [{ start: 735n, end: 736n }] });
+	hooks.endTrack(track, { group: 211n, frame: 0 });
+	// Nothing below the end was asked, so the session settles the tail at once.
+	hooks.settleTail(track);
+
+	// As a relay reads the group its viewer names.
+	const reader = track.subscribe({ ranges: [{ start: 175n, end: 175n }], placed: new Map([[0, 175n]]) });
+	hooks.fetches(reader, true);
+	const next = reader.recvGroup();
+	const fill = await clock.drive(requests.requestedFill());
+	expect([fill?.start, fill?.end]).toEqual([175n, 176n]);
+	expect(await settlesWithin(next, clock)).toBe(false);
+	const group = defined(fill?.accept(175n));
+	group.finish();
+	expect((await clock.drive(next))?.start).toBe(175n);
+	reader.close();
+	requests.close();
+	broadcast.close();
+});

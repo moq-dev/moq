@@ -3368,13 +3368,20 @@ impl TrackState {
 	/// key past that history may yet be produced, which the subscription the read asks for
 	/// delivers (see [`TrackState::reached`]). A received copy
 	/// no subscription feeds yet that reached nothing, such as a cold relay's, holds no such
-	/// history until it ends. While a subscription feeds the copy, only a fetch judges by its ranges: a
+	/// history. One that ended reached its end, whatever it was told of the groups below it.
+	/// While a subscription feeds the copy, only a fetch judges by its ranges: a
 	/// subscriber's own ranges feed it once the upstream catches up. A track's own publisher
 	/// whose fills serve history answers a fetch's every hole, past its live edge too.
 	fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, AwaitedAt) {
 		let none = AwaitedAt::default();
 		let Some(bound) = bound else {
 			return (None, none);
+		};
+		// Once a received copy ended, nothing more is produced below its end, so that is how far its
+		// history reaches: a feed that asked only past the end says nothing of the groups below it.
+		let ended = match self.data.upstream.anchors.received() && self.is_complete() {
+			true => self.limit_key(),
+			false => None,
 		};
 		let fed = match &self.data.upstream.fed {
 			// No group may exist at or past the edge a drop froze or the declared end, so the
@@ -3384,12 +3391,12 @@ impl TrackState {
 				return (end.checked_sub(1), none);
 			}
 			super::Fed::All => return (None, none),
-			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
+			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() || ended.is_some() => fed,
 			super::Fed::Groups(_) => return (None, none),
 		};
 		// A copy no subscription feeds yet that reached nothing holds no history: its session
 		// subscribes for the read, as `reached` says, unless nothing would arrive on it.
-		let reached = match self.reached_end() {
+		let reached = match ended.or_else(|| self.reached_end()) {
 			Some(reached) => reached,
 			None if fed.is_empty() && !self.misses_unfed() => 0,
 			None => bound.end,
