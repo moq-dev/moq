@@ -127,10 +127,10 @@ pub struct Args {
 	/// schema of `test/audio-quality`, whose analyzer reduces it to underruns, trims, and
 	/// silence. Audio only, so it needs `--video off`.
 	///
-	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
+	/// With `--output-video` or `--output-audio`, the shared metrics envelope carries one `frame` line per picture written (its
 	/// index, PTS, presentation time on the wall clock and on a monotonic clock from the start
 	/// of playback, and the width and height it was decoded at, before any scaling) and a final
-	/// `manifest` line: the transport, version, and peer's implementation, the catalog's clock,
+	/// `summary` line: the transport, version, and peer's implementation, the catalog's clock,
 	/// each medium's rendition, codec, decoder, and counts, every video rendition the player
 	/// switched to, and the audio skipped, sped up, and run dry.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]

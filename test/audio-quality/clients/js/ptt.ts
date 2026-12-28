@@ -18,7 +18,7 @@ import type { Page } from "playwright";
 import { createServer } from "vite";
 import { launch, sleep } from "../../../interop/clients/js/harness";
 import type { measurement } from "./src/ptt";
-import { type PcmLayout, PTT_RELEASE_MS, PTT_TALK_MS, RECORD_CHANNELS, type Sample } from "./src/schema";
+import { type PcmLayout, PTT_RELEASE_MS, PTT_TALK_MS, RECORD_CHANNELS, readSamples, type Sample } from "./src/schema";
 
 const { values } = parseArgs({
 	options: {
@@ -43,13 +43,7 @@ const STARTUP_MS = 20_000;
 const SHUTDOWN_MS = 10_000;
 const metrics = join(out, "native.ndjson");
 const nativeLog = join(out, "native.log");
-const samples = (): Sample[] =>
-	existsSync(metrics)
-		? readFileSync(metrics, "utf8")
-				.split("\n")
-				.filter((line) => line.trim() !== "")
-				.map((line) => JSON.parse(line) as Sample)
-		: [];
+const samples = (): Sample[] => (existsSync(metrics) ? readSamples(readFileSync(metrics, "utf8")) : []);
 
 // Chromium loops this tone as its microphone. Its default fake device has silent
 // intervals of its own, which would make an audible onset ambiguous. The publisher's voice gate
@@ -249,7 +243,7 @@ async function listen(page: Page, name: string, dial: URL): Promise<void> {
 			existsSync(metrics) &&
 			readFileSync(metrics, "utf8")
 				.split("\n")
-				.some((line) => line.trim() !== "" && (JSON.parse(line) as Sample).stalled === false);
+				.some((line) => readSamples(line).some((sample) => sample.stalled === false));
 		while (!playing()) {
 			if (native.exitCode !== null)
 				throw new Error(`the native player exited ${native.exitCode} before first audio`);

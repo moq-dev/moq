@@ -32,6 +32,17 @@ pub struct ImportArgs {
 	pub cmaf: Option<bool>,
 }
 
+impl ImportArgs {
+	/// The playlist's path when it is a local file.
+	pub(crate) fn local_playlist(&self) -> Option<&std::path::Path> {
+		(!is_remote(&self.playlist)).then(|| self.playlist.as_ref())
+	}
+}
+
+fn is_remote(playlist: &str) -> bool {
+	playlist.starts_with("http://") || playlist.starts_with("https://")
+}
+
 /// HLS export (serve over HTTP, record to a directory) args.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -267,7 +278,7 @@ async fn run_announced(
 }
 
 fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
-	if playlist.starts_with("http://") || playlist.starts_with("https://") {
+	if is_remote(playlist) {
 		return Url::parse(playlist).context("invalid HLS playlist URL");
 	}
 

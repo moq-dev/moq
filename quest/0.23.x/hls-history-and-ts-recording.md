@@ -2,18 +2,18 @@
 
 ## Goal
 
-In `0.23.x`, deliver clean replacements for the two additive gateway PRs reverted from `0.22` (`#14478` and `#14384`, split from [cli-unified-metrics-schema](/quest/0.23/cli-unified-metrics-schema.md)):
+In `0.23.x`, deliver clean replacements for the two additive gateway PRs reverted from `0.22` (`#14478` and `#14384`, split from [#13881](https://github.com/moq-dev/moq/issues/13881)):
 
 1. **HLS shared catalog history (`moq-hls`, replacing `#14478`)**: coalesce concurrent in-flight `catalog::History` reads across renditions (like `#14374`'s single-flight pattern) without retaining multi-generation `Search` state on already-joined renditions (eliminating hours-long historical rescan creep, catalog-update livelock in `Step::Since`, and stale `relist` leaks across track switches).
 2. **MPEG-TS finished-recording export (`moq-mux`, replacing `#14384`)**: decouple finished-recording pacing from the 3,186-line live `jitter.rs` drift/acquire/shed state machine (no `#[cfg(test)] Playback::First` leaking into prod branching), build on `#14562`'s history reads after a finished live read, and handle relayed closed-catalog live broadcasts accurately (testing over a relay, not only in-process).
 
-Non-goals: grafting recording branches back onto `jitter.rs`'s live drift engine, or shipping breaking `--metrics` CLI schema changes here (owned by [cli-unified-metrics-schema](/quest/0.23/cli-unified-metrics-schema.md) in `0.23.0`).
+Non-goals: grafting recording branches back onto `jitter.rs`'s live drift engine, or shipping breaking `--metrics` CLI schema changes here (owned by [#13881](https://github.com/moq-dev/moq/issues/13881) in `0.23.0`).
 
 ## Plan
 
 Decided 2026-12-27 (maintainer, `/quest-plan` audit of Dec 26-27 merges): ✅ revert `#14478` (`d2014e95b5`) and `#14384` (`7c0e28d268`) cleanly in `0/` (`/quest/0/revert-gateways-cli-and-relay-push.md`) and redesign both cleanly.
 
-Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ split the breaking CLI `--metrics` schema ([cli-unified-metrics-schema](/quest/0.23/cli-unified-metrics-schema.md), `#14382`) from these two strictly additive `moq-hls` and `moq-mux` redesigns so `0.23.0` stays lean while these land in `0.23.x`.
+Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ split the breaking CLI `--metrics` schema ([#13881](https://github.com/moq-dev/moq/issues/13881), `#14382`) from these two strictly additive `moq-hls` and `moq-mux` redesigns so `0.23.0` stays lean while these land in `0.23.x`.
 
 Design constraints learned from the reverted `0.22` attempts:
 

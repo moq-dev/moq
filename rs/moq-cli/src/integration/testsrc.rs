@@ -78,8 +78,9 @@ async fn the_pattern_survives_a_relay() {
 		.lines()
 		.map(|line| serde_json::from_str(line).unwrap())
 		.collect();
-	let (manifest, frames) = lines.split_last().expect("a manifest");
-	let epoch = Duration::from_micros(manifest["clock"].as_u64().expect("the catalog's clock"));
+	let (summary, frames) = lines.split_last().expect("a summary");
+	let media = &summary["schema"]["media"];
+	let epoch = Duration::from_secs_f64(media["clock"].as_f64().expect("the catalog's clock") / 1_000.0);
 
 	let open = |name: &str| std::io::BufReader::new(std::fs::File::open(path(name)).unwrap());
 	let mut video = y4m::Reader::new(open("out.y4m")).unwrap();
@@ -91,7 +92,7 @@ async fn the_pattern_survives_a_relay() {
 		let (time, index) = shown(picture.data(), size).expect("a readable clock and counter");
 		assert!(last.is_none_or(|last| index > last), "{index} after {last:?}");
 		last = Some(index);
-		let wall = epoch + Duration::from_micros(frame["pts"].as_u64().unwrap());
+		let wall = epoch + Duration::from_secs_f64(frame["pts"].as_f64().unwrap() / 1_000.0);
 		let midnight = Duration::from_secs(wall.as_secs() / 86_400 * 86_400);
 		assert!(
 			(wall - midnight).abs_diff(time) <= Duration::from_millis(1),
@@ -128,7 +129,7 @@ async fn the_pattern_survives_a_relay() {
 	let whole = wav::SAMPLE_RATE * 9 / 100..=wav::SAMPLE_RATE * 11 / 100;
 	assert!(
 		beeps.iter().filter(|beep| whole.contains(beep)).count() >= 2,
-		"{beeps:?}: {manifest}"
+		"{beeps:?}: {media}"
 	);
 }
 

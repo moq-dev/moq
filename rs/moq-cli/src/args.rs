@@ -31,7 +31,7 @@
 //!   the separator stays unconditional rather than context-sensitive.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use moq_mux::container::ts::{TrackFilter, TrackKind};
@@ -332,6 +332,10 @@ impl Invocation {
 			if let Command::Import(import) = command
 				&& let ImportSource::Raw(raw) = &import.source
 			{
+				anyhow::ensure!(
+					!(import.metrics.is_some() && raw.metrics.is_some()),
+					"set `--metrics` once, before `raw` or after it, not both"
+				);
 				raw.validate()?;
 			}
 			if let Command::Import(import) = command
@@ -455,6 +459,12 @@ impl Invocation {
 				anyhow::bail!("`export {sink}` can't select renditions; remove {flag}");
 			}
 		}
+
+		let (mut metrics, mut media) = (Vec::new(), Vec::new());
+		for command in &self.stages {
+			command.files(&mut metrics, &mut media);
+		}
+		crate::metrics::check_paths(&metrics, &media)?;
 
 		// One stage is what the CLI has always run, so nothing below can bite.
 		if self.stages.len() == 1 {
@@ -816,6 +826,38 @@ impl Command {
 		}
 	}
 
+	/// Collect the metrics files this stage writes, and the media files and directories it reads or writes.
+	fn files<'a>(&'a self, metrics: &mut Vec<&'a Path>, media: &mut Vec<&'a Path>) {
+		match self {
+			Self::Import(import) => {
+				metrics.extend(import.metrics.as_deref());
+				match &import.source {
+					ImportSource::Raw(raw) => {
+						metrics.extend(raw.metrics.as_deref());
+						media.extend(raw.video_file.as_deref());
+						media.extend(raw.audio_file.as_deref());
+					}
+					ImportSource::Hls(hls) => media.extend(hls.local_playlist()),
+					_ => {}
+				}
+			}
+			Self::Export(export) => {
+				metrics.extend(export.metrics.as_deref());
+				match &export.sink {
+					ExportSink::Mp4(Recorded { output, .. }) => media.push(output),
+					ExportSink::Hls(hls) => media.extend(hls.output.as_deref()),
+					_ => {}
+				}
+			}
+			Self::Play(play) => {
+				metrics.extend(play.metrics.as_deref());
+				media.extend(play.output_video.as_deref());
+				media.extend(play.output_audio.as_deref());
+			}
+			_ => {}
+		}
+	}
+
 	/// The verb as typed, for error messages.
 	pub fn name(&self) -> &'static str {
 		match self {
@@ -906,6 +948,10 @@ pub struct Import {
 	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
 	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
 	pub report: Option<bool>,
+
+	/// Write versioned newline-delimited metrics for this import.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
@@ -1222,6 +1268,10 @@ pub struct Export {
 	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
+
+	/// Write versioned newline-delimited metrics for this export.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
 
 	/// The single sink draining the Origin.
 	#[usage(subcommand)]
@@ -1604,3 +1654,6 @@ mod retention_test;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod metrics_test;

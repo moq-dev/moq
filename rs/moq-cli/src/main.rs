@@ -31,6 +31,7 @@ mod inbound;
 mod integration;
 #[cfg(test)]
 mod listen_test;
+mod metrics;
 mod moq;
 mod play;
 #[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
@@ -368,6 +369,9 @@ struct Finishing {
 	/// Cancelled before the MoQ side detaches, after any drain, telling every follower to stop
 	/// waiting for its broadcast: the origin closing next fails each wait at once.
 	detach: CancellationToken,
+	/// Shared result state for metrics wrappers. A sibling stage must not report
+	/// `ok` after this invocation was aborted or failed elsewhere.
+	lifecycle: metrics::Lifecycle,
 	tasks: JoinSet<anyhow::Result<()>>,
 }
 
@@ -385,12 +389,20 @@ impl Finishing {
 			tokio::select! {
 				biased;
 				() = signals.recv() => {
+					self.lifecycle.abort();
 					tracing::warn!("second shutdown signal; leaving imports and recordings unfinished");
 					self.tasks.abort_all();
 					return None;
 				}
 				joined = self.tasks.join_next() => match joined {
-					Some(joined) => result = result.and(joined.map_err(anyhow::Error::from).and_then(|ended| ended)),
+					Some(joined) => {
+						let joined = joined.map_err(anyhow::Error::from).and_then(|ended| ended);
+						// Before the next stage ends, so its summary says so.
+						if joined.is_err() {
+							self.lifecycle.fail();
+						}
+						result = result.and(joined);
+					}
 					None => return Some(result),
 				},
 			}
@@ -871,6 +883,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	// anything bound a port or dialed out.
 	let mut client = None;
 	let mut connection = None;
+	let mut transport_task = None;
 	let local = tokio::task::LocalSet::new();
 	let result = boxed(|| async {
 		let Attached {
@@ -883,6 +896,29 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
+		finishing
+			.lifecycle
+			.set_monitor(connection.as_ref().map(moq_tokio::Connecting::monitor));
+		if let Some(connection) = &connection {
+			let monitor = connection.monitor();
+			let lifecycle = finishing.lifecycle.clone();
+			transport_task = Some(tokio::spawn(async move {
+				let mut changes = monitor.lifecycle();
+				let mut observation = changes.current();
+				loop {
+					if let Some(transport) = metrics::transport(&monitor) {
+						lifecycle.set_transport(Some(transport));
+					}
+					if matches!(observation.phase, moq_tokio::connection::Phase::Closed { .. }) {
+						break;
+					}
+					observation = match changes.changed().await {
+						Ok(observation) => observation,
+						Err(_) => break,
+					};
+				}
+			}));
+		}
 		if let Some(connection) = &connection {
 			let explicit = stages
 				.iter()
@@ -914,11 +950,17 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			&mut tasks,
 			&mut finishing,
 		)?;
+		finishing.lifecycle.started();
 
 		if locals.is_empty() {
 			boxed(|| drive(&mut tasks, &mut finishing, signals, shutdown)).await
 		} else {
-			let pipelines = locals.into_iter().map(|publish| publish.run(finishing.stop.clone()));
+			let pipelines = locals.into_iter().map(|(publish, metrics)| {
+				let stop = finishing.stop.clone();
+				with_metrics(metrics, "import", finishing.lifecycle.clone(), async move {
+					publish.run(stop).await
+				})
+			});
 			supervise(&local, pipelines, &mut finishing.tasks);
 			boxed(|| local.run_until(drive(&mut tasks, &mut finishing, signals, shutdown))).await
 		}
@@ -926,6 +968,15 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	.await;
 
 	// Even on a setup error.
+	if let Some(connection) = &connection
+		&& let Some(transport) = metrics::transport(&connection.monitor())
+	{
+		finishing.lifecycle.set_transport(Some(transport));
+	}
+	if let Some(task) = transport_task {
+		task.abort();
+		let _ = task.await;
+	}
 	finishing.detach.cancel();
 	boxed(|| stop(detach(connection, client, &cluster), &mut tasks, local)).await;
 	result
@@ -951,7 +1002,7 @@ fn spawn_stages(
 	Attachment { connection, inbound }: Attachment,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	finishing: &mut Finishing,
-) -> anyhow::Result<Vec<Publish>> {
+) -> anyhow::Result<Vec<(Publish, Option<std::path::PathBuf>)>> {
 	let uplink = report::Uplink {
 		connection: connection.map(moq_tokio::Connecting::monitor),
 		inbound,
@@ -969,6 +1020,11 @@ fn spawn_stages(
 		let name = stage.broadcast(moq);
 		match stage {
 			Command::Import(import) => {
+				// Raw file imports write their start record from the pacing boundary in
+				// `publish::file`. Other local imports use the shared lifecycle below.
+				let local_metrics = (!matches!(&import.source, ImportSource::Raw(_)))
+					.then(|| import.metrics.clone())
+					.flatten();
 				if import.source.stdin_format().is_some() {
 					claim("stdin", &mut stdin, &name)?;
 				}
@@ -1000,7 +1056,7 @@ fn spawn_stages(
 					if let Some(echo) = echo {
 						publish = publish.with_echo(echo)?;
 					}
-					locals.push(publish);
+					locals.push((publish, local_metrics));
 				}
 			}
 			Command::Export(export) => {
@@ -1163,6 +1219,27 @@ fn supervise<F>(
 	}
 }
 
+/// Run a stage with a shared metrics lifecycle.  The summary is written before
+/// the stage reports its result, including when the stage is cancelled or fails.
+async fn with_metrics<F>(
+	path: Option<std::path::PathBuf>,
+	command: &'static str,
+	lifecycle: metrics::Lifecycle,
+	work: F,
+) -> anyhow::Result<()>
+where
+	F: std::future::Future<Output = anyhow::Result<()>>,
+{
+	let Some(path) = path else {
+		return work.await;
+	};
+	let mut writer = metrics::Writer::create(&path, command)?;
+	writer.set_lifecycle(lifecycle.clone());
+	let result = work.await;
+	let status = lifecycle.status(&result);
+	result.and(writer.finish(status))
+}
+
 /// Refuse a second stage on a stream there is only one of.
 fn claim(stream: &str, held: &mut Option<String>, name: &str) -> anyhow::Result<()> {
 	if let Some(first) = held {
@@ -1198,6 +1275,7 @@ fn spawn_import(
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	finishing: &mut Finishing,
 ) -> anyhow::Result<Option<Publish>> {
+	let metrics_path = import.metrics.clone();
 	if let ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) = &import.source
 		&& webrtc.connect.is_some()
 	{
@@ -1244,42 +1322,82 @@ fn spawn_import(
 		match import.source {
 			ImportSource::Hls(hls) => {
 				warn_if_missing_format(&name);
-				gateways.spawn(hls::import(target(name), hls, identity));
+				gateways.spawn(with_metrics(
+					metrics_path.clone(),
+					"import",
+					finishing.lifecycle.clone(),
+					hls::import(target(name), hls, identity),
+				));
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
 					let name = require_broadcast(name, "import rtmp --listen")?;
-					gateways.spawn(rtmp::listen_import(target(name), addr));
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						rtmp::listen_import(target(name), addr),
+					));
 				} else if let Some(url) = rtmp.connect {
-					gateways.spawn(rtmp::connect_import(target(name), url));
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						rtmp::connect_import(target(name), url),
+					));
 				}
 			}
 			ImportSource::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					gateways.spawn(srt::listen_import(target(name), addr, srt));
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						srt::listen_import(target(name), addr, srt),
+					));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
-					gateways.spawn(srt::connect_import(target(name), url, srt));
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						srt::connect_import(target(name), url, srt),
+					));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
-				gateways.spawn(rtsp::connect_import(target(name), rtsp.connect));
+				gateways.spawn(with_metrics(
+					metrics_path.clone(),
+					"import",
+					finishing.lifecycle.clone(),
+					rtsp::connect_import(target(name), rtsp.connect),
+				));
 			}
 			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "import webrtc --listen")?;
-					gateways.spawn(webrtc::listen_import(
-						target(name),
-						webrtc::Listen {
-							addr,
-							udp_bind: webrtc.udp_bind,
-							public_addr: webrtc.public_addr,
-							max_sessions: webrtc.max_sessions,
-							cors: webrtc.cors,
-						},
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						webrtc::listen_import(
+							target(name),
+							webrtc::Listen {
+								addr,
+								udp_bind: webrtc.udp_bind,
+								public_addr: webrtc.public_addr,
+								max_sessions: webrtc.max_sessions,
+								cors: webrtc.cors,
+							},
+						),
 					));
 				} else if let Some(url) = webrtc.connect {
-					gateways.spawn(webrtc::connect_import(target(name), url, identity));
+					gateways.spawn(with_metrics(
+						metrics_path.clone(),
+						"import",
+						finishing.lifecycle.clone(),
+						webrtc::connect_import(target(name), url, identity),
+					));
 				}
 			}
 			ImportSource::Archive(args) => {
@@ -1289,7 +1407,12 @@ fn spawn_import(
 					import.max_age.is_none(),
 					"`--max-age` does not apply to `import archive`"
 				);
-				tasks.spawn(archive::import(origin.clone(), name, args, identity));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"import",
+					finishing.lifecycle.clone(),
+					archive::import(origin.clone(), name, args, identity),
+				));
 			}
 			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
@@ -1304,7 +1427,10 @@ fn spawn_import(
 				publish.announce()?;
 				local = Some(publish);
 			}
-			ImportSource::Raw(raw) => {
+			ImportSource::Raw(mut raw) => {
+				if raw.metrics.is_none() {
+					raw.metrics = metrics_path;
+				}
 				warn_if_missing_format(&name);
 				let route = origin
 					.route(
@@ -1312,8 +1438,14 @@ fn spawn_import(
 						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
-				let mut publish =
-					Publish::raw(route, &raw, ingest.bandwidth.clone(), ingest.max_age)?.with_linger(ingest.linger);
+				let mut publish = Publish::raw(
+					route,
+					&raw,
+					ingest.bandwidth.clone(),
+					ingest.max_age,
+					finishing.lifecycle.clone(),
+				)?
+				.with_linger(ingest.linger);
 				publish.announce()?;
 				local = Some(publish);
 			}
@@ -1376,6 +1508,7 @@ fn spawn_export(
 	{
 		reject_listener_cors(&webrtc.cors, "export webrtc")?;
 	}
+	let metrics_path = export.metrics.clone();
 
 	if let Some(mut args) = export.sink.subscribe(export.catalog_format, export.select) {
 		let stop = finishing.detach.clone();
@@ -1397,61 +1530,121 @@ fn spawn_export(
 			connection: connection.map(moq_tokio::Connecting::monitor),
 			grant: connection.map(|connection| report::echo_grant(connection, &target.tokens)),
 		});
-		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
+		tasks.spawn(with_metrics(
+			metrics_path,
+			"export",
+			finishing.lifecycle.clone(),
+			async move { run_container(consumer, name, args, echo, finish, stop).await },
+		));
 	} else {
 		let stop = finishing.detach.clone();
 		match export.sink {
 			ExportSink::Hls(args) => {
 				let name = require_broadcast(name, "export hls")?;
 				let catalog = export.catalog_format.map(Into::into);
-				tasks.spawn(hls::export(origin.consume(), args, name, catalog, stop));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"export",
+					finishing.lifecycle.clone(),
+					hls::export(origin.consume(), args, name, catalog, stop),
+				));
 			}
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.map(Into::into);
 				if let Some(addr) = rtmp.endpoint.listen {
 					let name = require_broadcast(name, "export rtmp --listen")?;
-					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, delay));
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						rtmp::listen_export(origin.consume(), addr, name, delay),
+					));
 				} else if let Some(url) = rtmp.endpoint.connect {
-					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay, stop));
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						rtmp::connect_export(origin.consume(), url, name, delay, stop),
+					));
 				}
 			}
 			ExportSink::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "export srt --listen")?;
-					tasks.spawn(srt::listen_export(origin.consume(), addr, name, srt));
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						srt::listen_export(origin.consume(), addr, name, srt),
+					));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
-					tasks.spawn(srt::connect_export(origin.consume(), url, name, srt));
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						srt::connect_export(origin.consume(), url, name, srt),
+					));
 				}
 			}
 			ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "export webrtc --listen")?;
-					tasks.spawn(webrtc::listen_export(
-						origin.consume(),
-						name,
-						webrtc::Listen {
-							addr,
-							udp_bind: webrtc.udp_bind,
-							public_addr: webrtc.public_addr,
-							max_sessions: webrtc.max_sessions,
-							cors: webrtc.cors,
-						},
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						webrtc::listen_export(
+							origin.consume(),
+							name,
+							webrtc::Listen {
+								addr,
+								udp_bind: webrtc.udp_bind,
+								public_addr: webrtc.public_addr,
+								max_sessions: webrtc.max_sessions,
+								cors: webrtc.cors,
+							},
+						),
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_export(origin.consume(), url, name, stop));
+					tasks.spawn(with_metrics(
+						metrics_path.clone(),
+						"export",
+						finishing.lifecycle.clone(),
+						webrtc::connect_export(origin.consume(), url, name, stop),
+					));
 				}
 			}
 			ExportSink::Archive(args) => {
-				tasks.spawn(archive::export(origin.consume(), name, args, stop));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"export",
+					finishing.lifecycle.clone(),
+					archive::export(origin.consume(), name, args, stop),
+				));
 			}
 			ExportSink::Report => {
-				tasks.spawn(report::print_report(origin.consume(), name, stop));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"export",
+					finishing.lifecycle.clone(),
+					report::print_report(origin.consume(), name, stop),
+				));
 			}
 			ExportSink::Health => {
-				tasks.spawn(report::print_health(origin.consume(), name, stop));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"export",
+					finishing.lifecycle.clone(),
+					report::print_health(origin.consume(), name, stop),
+				));
 			}
 			ExportSink::Echo => {
-				tasks.spawn(report::print_echo(origin.consume(), name, stop));
+				tasks.spawn(with_metrics(
+					metrics_path.clone(),
+					"export",
+					finishing.lifecycle.clone(),
+					report::print_echo(origin.consume(), name, stop),
+				));
 			}
 			_ => unreachable!("container formats are handled by subscribe() above"),
 		}
@@ -1519,6 +1712,7 @@ async fn drive(
 		tokio::select! {
 			biased;
 			() = signals.recv() => {
+				finishing.lifecycle.abort();
 				moq::stop();
 				// Before the drain, so a second signal cutting the drain short can't cost a
 				// recording its index.
@@ -1531,12 +1725,24 @@ async fn drive(
 				return finished;
 			}
 			Some(result) = tasks.join_next() => match result {
-				Ok(result) => break result,
+				Ok(result) => {
+					if result.is_err() {
+						finishing.lifecycle.fail();
+					}
+					break result
+				}
 				Err(err) if err.is_cancelled() => continue,
-				Err(err) => break Err(err.into()),
+				Err(err) => {
+					finishing.lifecycle.fail();
+					break Err(err.into())
+				},
 			},
 			Some(result) = finishing.tasks.join_next() => {
-				break result.map_err(anyhow::Error::from).and_then(|ended| ended);
+				let result = result.map_err(anyhow::Error::from).and_then(|ended| ended);
+				if result.is_err() {
+					finishing.lifecycle.fail();
+				}
+				break result;
 			}
 		}
 	};

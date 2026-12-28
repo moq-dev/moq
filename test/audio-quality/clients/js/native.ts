@@ -20,7 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { sleep } from "../../../interop/clients/js/harness.ts";
-import type { Environment, PcmLayout, Sample, Void } from "./src/schema.ts";
+import { type Environment, type PcmLayout, readSamples, type Sample, type Void } from "./src/schema.ts";
 
 const { values } = parseArgs({
 	options: {
@@ -64,13 +64,7 @@ const refuse = (assertion: string, detail: string) => {
 	voids.push({ assertion, detail });
 };
 
-const samples = (): Sample[] =>
-	existsSync(samplesFile)
-		? readFileSync(samplesFile, "utf8")
-				.split("\n")
-				.filter((line) => line.trim() !== "")
-				.map((line) => JSON.parse(line) as Sample)
-		: [];
+const samples = (): Sample[] => (existsSync(samplesFile) ? readSamples(readFileSync(samplesFile, "utf8")) : []);
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping the log's colour codes
 const log = () => (existsSync(logFile) ? readFileSync(logFile, "utf8").replace(/\x1b\[[0-9;]*m/g, "") : "");

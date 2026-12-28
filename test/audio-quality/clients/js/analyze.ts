@@ -21,6 +21,7 @@ import {
 	type Ms,
 	parseRow,
 	type RateStep,
+	readSamples,
 	type Sample,
 	type Shaper,
 	type ShaperCounters,
@@ -50,10 +51,7 @@ const read = (file: string) => {
 	return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 };
 
-const samples: Sample[] = (read(`${tag}.ndjson`) ?? "")
-	.split("\n")
-	.filter((line) => line.trim() !== "")
-	.map((line) => JSON.parse(line) as Sample);
+const samples: Sample[] = readSamples(read(`${tag}.ndjson`) ?? "");
 
 const page = JSON.parse(read(`${tag}.page.json`) ?? "null") as {
 	environment?: Environment;

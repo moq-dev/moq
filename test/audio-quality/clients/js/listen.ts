@@ -24,7 +24,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { Detector } from "./src/clicks.ts";
-import { type PcmLayout, PTT_RELEASE_MS, PTT_TALK_MS, type Sample } from "./src/schema.ts";
+import { type PcmLayout, PTT_RELEASE_MS, PTT_TALK_MS, readSamples, type Sample } from "./src/schema.ts";
 
 const { values } = parseArgs({
 	options: {
@@ -398,12 +398,12 @@ function player(tag: string): Item["player"] {
 	} catch {
 		return undefined;
 	}
-	const last = JSON.parse(lines.at(-1) ?? "{}") as Sample;
+	const last = readSamples(lines.join("\n")).at(-1);
 	return {
-		playerUnderruns: last.playerUnderruns,
-		playerSkips: last.playerSkips,
-		trimmed: last.trimmed,
-		accelerated: last.accelerated,
+		playerUnderruns: last?.playerUnderruns,
+		playerSkips: last?.playerSkips,
+		trimmed: last?.trimmed,
+		accelerated: last?.accelerated,
 	};
 }
 

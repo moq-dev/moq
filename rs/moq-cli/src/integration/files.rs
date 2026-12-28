@@ -118,7 +118,7 @@ async fn exits(what: &str, mut child: tokio::process::Child, output: tokio::task
 
 /// Use a separate demand-driven publisher for each player. Even on the same relay,
 /// starting the combined tracks cannot start the isolated audio before its reader joins.
-async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &Path) {
+async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &Path, linger: Duration) {
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
 	let wav = directory.path().join("out.wav");
@@ -143,7 +143,7 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 	}
 	publish
 		.args(["--broadcast", broadcast, "import", "--linger"])
-		.arg(format!("{}s", TIMEOUT.as_secs()))
+		.arg(format!("{}s", linger.as_secs()))
 		.args(["raw", "--software", "--demand", "--audio-file"])
 		.arg(audio);
 	play.args(["--broadcast", broadcast, "play"])
@@ -171,7 +171,8 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 	let mut player = play.spawn().unwrap_or_else(|err| panic!("{context}: {err}"));
 	let played = stderr(&mut player);
 	exits(&context, player, played).await;
-	// Keep the publisher connected through the player's final manifest.
+	// A lingering publisher stays connected through the player's final manifest, and one that
+	// left stays unreaped until here.
 	let pid = publisher.id().expect("publisher still serving") as libc::pid_t;
 	// SAFETY: our child has not been reaped, so its PID cannot have been reused.
 	assert_eq!(
@@ -187,18 +188,27 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 		.lines()
 		.map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{context}: metrics {line}: {err}")))
 		.collect();
-	let (manifest, frames) = lines.split_last().unwrap_or_else(|| panic!("{context}: no metrics"));
-	assert_eq!(manifest["type"], "manifest", "{context}: {manifest}");
-	assert_eq!(manifest["transport"], transport, "{context}: {manifest}");
-	assert!(manifest["version"].is_string(), "{context}: {manifest}");
+	let (summary, frames) = lines.split_last().unwrap_or_else(|| panic!("{context}: no metrics"));
+	assert_eq!(summary["type"], "summary", "{context}: {summary}");
+	assert_eq!(summary["schema"]["version"], 1, "{context}: {summary}");
+	assert_eq!(summary["schema"]["command"], "play", "{context}: {summary}");
+	assert_eq!(
+		summary["schema"]["transport"]["kind"], transport,
+		"{context}: {summary}"
+	);
+	assert!(
+		summary["schema"]["transport"]["version"].is_string(),
+		"{context}: {summary}"
+	);
 	// A relay names itself ahead of the library.
 	assert!(
-		manifest["peer_implementation"]
+		summary["schema"]["transport"]["peerImplementation"]
 			.as_str()
 			.is_some_and(|peer| peer.ends_with(moq_net::IMPLEMENTATION)),
-		"{context}: {manifest}"
+		"{context}: {summary}"
 	);
-	assert!(manifest["clock"].is_u64(), "{context}: {manifest}");
+	let manifest = &summary["schema"]["media"];
+	assert!(manifest["clock"].is_number(), "{context}: {manifest}");
 
 	if video.is_some() {
 		check_video(&y4m, &published, frames, manifest, &format!("{context} video {y4m:?}"));
@@ -216,7 +226,7 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 	assert!(manifest["audio"]["decoder"].is_string(), "{context}: {manifest}");
 	assert_eq!(manifest["audio"]["frames"], playback.frames, "{context}: {manifest}");
 	assert_eq!(
-		manifest["audio"]["sample_rate"],
+		manifest["audio"]["sampleRate"],
 		wav::SAMPLE_RATE,
 		"{context}: {manifest}"
 	);
@@ -226,7 +236,10 @@ async fn round_trip(relay: Option<&super::Relay>, video: Option<&Path>, audio: &
 		"{context}: {manifest}"
 	);
 	for count in ["at", "skips", "trimmed", "underruns", "accelerated"] {
-		assert!(manifest["audio"][count].is_u64(), "{context}: no {count}: {manifest}");
+		assert!(
+			manifest["audio"][count].is_number(),
+			"{context}: no {count}: {manifest}"
+		);
 	}
 }
 
@@ -284,12 +297,12 @@ fn check_video(
 
 	assert_eq!(frames.len() as u64, pictures, "{context}");
 	let mut last = None;
-	let mut presented = 0;
+	let mut presented = 0.0;
 	for (index, frame) in frames.iter().enumerate() {
 		assert_eq!(frame["type"], "frame", "{context}");
 		assert_eq!(frame["index"], index as u64, "{context}");
 		let pts = frame["pts"]
-			.as_u64()
+			.as_f64()
 			.unwrap_or_else(|| panic!("{context}: missing pts: {frame}"));
 		assert!(
 			last.is_none_or(|last| pts > last),
@@ -297,7 +310,7 @@ fn check_video(
 		);
 		last = Some(pts);
 		let at = frame["at"]
-			.as_u64()
+			.as_f64()
 			.unwrap_or_else(|| panic!("{context}: missing at: {frame}"));
 		assert!(at >= presented, "{context}: presented at {at} after {presented}");
 		presented = at;
@@ -345,9 +358,17 @@ async fn files_play_back_directly_and_through_a_relay() {
 	let (video, audio) = inputs(directory.path());
 	let relay = super::Relay::start(moq_relay::test_config()).await;
 	tokio::join!(
-		round_trip(None, Some(&video), &audio),
-		round_trip(None, None, &audio),
-		round_trip(Some(&relay), Some(&video), &audio),
-		round_trip(Some(&relay), None, &audio),
+		round_trip(None, Some(&video), &audio, TIMEOUT),
+		round_trip(None, None, &audio, TIMEOUT),
+		round_trip(Some(&relay), Some(&video), &audio, TIMEOUT),
+		round_trip(Some(&relay), None, &audio, TIMEOUT),
 	);
+}
+
+/// A peer that leaves while its tail still plays is the one the metrics name.
+#[tokio::test]
+async fn metrics_name_a_peer_that_left() {
+	let directory = tempfile::tempdir().unwrap();
+	let (_, audio) = inputs(directory.path());
+	round_trip(None, None, &audio, Duration::ZERO).await;
 }

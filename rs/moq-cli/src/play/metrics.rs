@@ -1,17 +1,14 @@
 //! `moq play --metrics`: what the speaker played, sampled every 250ms as NDJSON.
 //!
-//! Each line is one `Sample` of the audio-quality lane's metric schema
+//! Each sample payload uses the audio-quality lane's metric schema
 //! (`test/audio-quality/clients/js/src/schema.ts`), with the same field names
-//! and meanings, so its analyzer reduces a native run exactly as it does a
-//! browser one. Durations are milliseconds as floats. `at` is this process's
-//! monotonic clock from the first sample, `render` the device's clock, and
-//! `timestamp` the media clock, with `clock` where the presentation clock video
-//! plays from stands on it at the same instant; fields this player cannot read are left out
-//! rather than written as zero. `comfort` and `utterances` have no browser
-//! counterpart: they show how a declared silence played, for push-to-talk.
+//! and meanings, inside the shared versioned envelope. Durations are milliseconds as floats.
+//! `at` is this process's monotonic clock from the first sample, `render` the device's clock, and
+//! `timestamp` the media clock, with `clock` where the presentation clock video plays from stands
+//! on it at the same instant. Fields this player cannot read are left out rather than written as
+//! zero. `comfort` and `utterances` have no browser counterpart: they show how a declared silence
+//! played, for push-to-talk.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -23,6 +20,8 @@ use tokio::sync::mpsc;
 
 use moq_mux::sync::Consumer;
 use moq_watch::audio::Playhead;
+
+use crate::metrics::{self, ms};
 
 /// How often a sample is taken, the browser probe's interval.
 const INTERVAL: Duration = Duration::from_millis(250);
@@ -86,10 +85,6 @@ struct Stall {
 	stalled: bool,
 }
 
-fn ms(duration: Duration) -> f64 {
-	duration.as_secs_f64() * 1000.0
-}
-
 /// Running totals carried over from engines that have closed, so a speaker
 /// reopened after an idle spell continues the counts instead of restarting them.
 #[derive(Clone, Copy, Default)]
@@ -131,7 +126,7 @@ impl Totals {
 
 /// The writer, fed an [`Observer`] each time playback opens a speaker.
 pub(super) struct Metrics {
-	file: BufWriter<File>,
+	file: metrics::Writer,
 	presentation: Consumer,
 	playhead: Playhead,
 	observers: mpsc::UnboundedReceiver<Observer>,
@@ -146,6 +141,7 @@ pub(super) struct Metrics {
 	skips: u64,
 	start: Instant,
 	interval: kio::clock::Interval,
+	media: metrics::Media,
 }
 
 impl Metrics {
@@ -154,13 +150,16 @@ impl Metrics {
 		path: &Path,
 		presentation: Consumer,
 		playhead: Playhead,
+		monitor: Option<&moq_tokio::connection::Monitor>,
 	) -> anyhow::Result<(Self, mpsc::UnboundedSender<Observer>)> {
-		let file = File::create(path).with_context(|| format!("failed to create {}", path.display()))?;
+		let mut file = metrics::Writer::create(path, "play")?;
+		file.set_monitor(monitor.cloned());
 		let (observe, observers) = mpsc::unbounded_channel();
 		let mut interval = kio::clock::interval(INTERVAL);
 		interval.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
+		let started = file.schema.session.started_ms;
 		let metrics = Self {
-			file: BufWriter::new(file),
+			file,
 			presentation,
 			playhead,
 			observers,
@@ -171,6 +170,12 @@ impl Metrics {
 			skips: 0,
 			start: Instant::now(),
 			interval,
+			media: metrics::Media {
+				moq: env!("CARGO_PKG_VERSION"),
+				implementation: moq_net::IMPLEMENTATION,
+				start: started,
+				..Default::default()
+			},
 		};
 		Ok((metrics, observe))
 	}
@@ -196,13 +201,19 @@ impl Metrics {
 		self.skips = stats.skips;
 	}
 
+	pub(super) fn update_media(&mut self, player: &moq_watch::Player) {
+		self.media.update(player.stats(), player.catalog().as_deref());
+	}
+
 	/// End the measurement: close any gap still open and write one last sample.
-	pub(super) async fn finish(mut self) -> anyhow::Result<()> {
+	pub(super) async fn finish(mut self, status: &'static str) -> anyhow::Result<()> {
+		self.file.set_media(&self.media);
 		// A speaker reopened since the last sample is the one playing now: adopt it
 		// first, so it is the one told to finish.
-		if !self.observers.is_empty() {
-			self.sample()?;
-		}
+		let mut sampled = match self.observers.is_empty() {
+			true => Ok(()),
+			false => self.sample(),
+		};
 		if let Some((observer, _)) = &mut self.current {
 			// The audio thread closes the gap on its next buffer. One that never
 			// comes is a device that stopped pulling, which the render clock
@@ -211,7 +222,11 @@ impl Metrics {
 				tracing::warn!("the speaker never closed out the measurement; the last gap may be missing");
 			}
 		}
-		self.tick().await
+		// Do not wait for another interval tick while shutting down. A final sample is
+		// useful on clean EOF, an error, and a signal alike, and the writer's summary
+		// follows it immediately.
+		sampled = sampled.and(self.sample());
+		conclude(&mut self.file, sampled, status)
 	}
 
 	fn sample(&mut self) -> anyhow::Result<()> {
@@ -263,12 +278,15 @@ impl Metrics {
 			stalls,
 			utterances: std::mem::take(&mut self.utterances),
 		};
-		serde_json::to_writer(&mut self.file, &sample)?;
-		self.file.write_all(b"\n")?;
-		// Flushed per line, so a run that dies still leaves everything before it.
-		self.file.flush()?;
-		Ok(())
+		self.file.record("sample", &sample)
 	}
+}
+
+/// Write the summary, which reports a failed last sample as the run's error.
+fn conclude(file: &mut metrics::Writer, sampled: anyhow::Result<()>, status: &'static str) -> anyhow::Result<()> {
+	let status = if sampled.is_err() { "error" } else { status };
+	let finished = file.finish(status);
+	sampled.and(finished)
 }
 
 /// Move an observation's events onto the shared clock.
@@ -284,3 +302,6 @@ fn collect(observation: &Observation, base: Totals, gaps: &mut Vec<Gap>, stalls:
 		stalled: stall.stalled,
 	}));
 }
+
+#[cfg(test)]
+mod test;

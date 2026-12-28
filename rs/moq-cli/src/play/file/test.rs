@@ -7,25 +7,29 @@ use moq_net::bandwidth::{Rate, Viewers};
 use super::*;
 use crate::wav::test::{LEAD_IN, PLAYBACK_DELAY, PLAYBACK_STRETCH, Playback};
 
-/// Each line is tagged by its kind, and the manifest leaves out what it doesn't know.
+type VideoManifest = crate::metrics::Video;
+type VideoRendition = crate::metrics::VideoRendition;
+const MAX_RENDITIONS: usize = 64;
+
+/// Each payload leaves out what it doesn't know. The shared envelope adds its kind.
 #[test]
 fn records_are_tagged() {
 	let frame = serde_json::to_value(Record::Frame {
 		index: 2,
-		pts: 66_666,
-		wall: 1,
-		at: 5,
+		pts: 66.666,
+		wall: 1.0,
+		at: 5.0,
 		width: 320,
 		height: 180,
 	})
 	.unwrap();
 	assert_eq!(
 		frame,
-		serde_json::json!({"type": "frame", "index": 2, "pts": 66_666, "wall": 1, "at": 5, "width": 320, "height": 180})
+		serde_json::json!({"index": 2, "pts": 66.666, "wall": 1.0, "at": 5.0, "width": 320, "height": 180})
 	);
 
 	let mut video = VideoManifest {
-		frames: 3,
+		frames: Some(3),
 		..Default::default()
 	};
 	for name in ["video/sd", "video/hd", "video/sd"] {
@@ -34,20 +38,17 @@ fn records_are_tagged() {
 	let manifest = Manifest {
 		moq: "1.0.0",
 		implementation: "moq-rs",
-		start: 7,
-		peer_implementation: Some("relay/2".into()),
+		start: 7.0,
 		video: Some(video),
 		..Default::default()
 	};
-	let manifest = serde_json::to_value(Record::Manifest(Box::new(manifest))).unwrap();
+	let manifest = serde_json::to_value(manifest).unwrap();
 	assert_eq!(
 		manifest,
 		serde_json::json!({
-			"type": "manifest",
 			"moq": "1.0.0",
 			"implementation": "moq-rs",
-			"start": 7,
-			"peer_implementation": "relay/2",
+			"start": 7.0,
 			"video": {
 				"rendition": "video/sd",
 				"codec": "vp8",
@@ -160,14 +161,15 @@ fn the_canvas_is_the_largest_rendition_in_reach() {
 
 /// Pictures the file's size are written untouched, and others scaled to it either way, each
 /// recorded at the size it was decoded.
-#[test]
-fn pictures_are_scaled_to_the_file() {
+#[tokio::test]
+async fn pictures_are_scaled_to_the_file() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let directory = tempfile::tempdir().unwrap();
 	let (video, metrics) = (directory.path().join("out.y4m"), directory.path().join("out.ndjson"));
 	let mut writers = Writers {
 		video: Some(Video::Pending(video.clone())),
 		audio: None,
-		metrics: Some(create(&metrics).unwrap()),
+		metrics: Some(crate::metrics::Writer::create(&metrics, "play").unwrap()),
 	};
 	let header = y4m::Header {
 		size: moq_video::Size::new(8, 4),
@@ -186,12 +188,12 @@ fn pictures_are_scaled_to_the_file() {
 		writers
 			.picture(
 				moq_video::Frame::new(timestamp, surface),
-				Stamp { wall: 0, at: 0 },
+				Stamp { wall: 0.0, at: 0.0 },
 				header,
 			)
 			.unwrap();
 	}
-	writers.finish(Manifest::default()).unwrap();
+	writers.finish(Manifest::default(), "ok").unwrap();
 
 	let mut reader = y4m::Reader::new(std::io::BufReader::new(File::open(video).unwrap())).unwrap();
 	assert_eq!(reader.header(), header);
@@ -255,9 +257,18 @@ fn lines(path: &Path) -> (Vec<serde_json::Value>, serde_json::Value) {
 		.lines()
 		.map(|line| serde_json::from_str(line).unwrap())
 		.collect();
-	let manifest = lines.pop().expect("no metrics");
-	assert_eq!(manifest["type"], "manifest", "{manifest}");
-	(lines, manifest)
+	let summary = lines.pop().expect("no metrics");
+	assert_eq!(summary["type"], "summary", "{summary}");
+	assert_eq!(summary["schema"]["version"], 1, "{summary}");
+	assert_eq!(summary["schema"]["command"], "play", "{summary}");
+	assert!(
+		matches!(
+			summary["schema"]["session"]["status"].as_str(),
+			Some("ok" | "error" | "aborted")
+		),
+		"{summary}"
+	);
+	(lines, summary["schema"]["media"].clone())
 }
 
 /// The size each picture was decoded at.
@@ -308,7 +319,7 @@ async fn record_within(
 
 impl Recorded {
 	fn pts(&self) -> Vec<u64> {
-		let pts = |frame: &serde_json::Value| frame["pts"].as_u64().unwrap();
+		let pts = |frame: &serde_json::Value| (frame["pts"].as_f64().unwrap() * 1_000.0).round() as u64;
 		self.frames.iter().map(pts).collect()
 	}
 
@@ -330,7 +341,8 @@ impl Recorded {
 		let Some(last) = frames.last().filter(|_| sent().starts_with(&pts)) else {
 			panic!("lost or repeated a picture that later ones followed, wrote {pts:?}, {context}");
 		};
-		let due = last["at"].as_u64().unwrap() + missing - last["pts"].as_u64().unwrap();
+		let due = (last["at"].as_f64().unwrap() * 1_000.0).round() as u64 + missing
+			- (last["pts"].as_f64().unwrap() * 1_000.0).round() as u64;
 		if *ended < due {
 			panic!("playback ended before picture {missing} was due at {due} us, {context}");
 		}
@@ -353,7 +365,7 @@ struct Dropped<'a> {
 
 impl Drop for Dropped<'_> {
 	fn drop(&mut self) {
-		self.at.set(micros(self.start.elapsed()));
+		self.at.set(self.start.elapsed().as_micros() as u64);
 	}
 }
 
@@ -397,7 +409,16 @@ async fn record_until(
 	};
 	let play = async {
 		let network = tokio::task::JoinSet::new();
-		let play = record(player, select, outputs, None, &mut feedback, network, stop);
+		let play = record(
+			player,
+			select,
+			outputs,
+			None,
+			&mut feedback,
+			network,
+			stop,
+			Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		);
 		let publish = async {
 			publish(origin).await;
 			if matches!(writing, Writing::Held) {
@@ -424,10 +445,13 @@ async fn record_until(
 	let (frames, manifest) = lines(&metrics);
 	assert_eq!(manifest["video"]["frames"], frames.len() as u64, "{manifest}");
 	// Both clocks pace the pictures alike, from the start of playback.
-	let start = manifest["start"].as_u64().unwrap();
+	let start = manifest["start"].as_f64().unwrap();
 	for frame in &frames {
-		let (wall, at) = (frame["wall"].as_u64().unwrap(), frame["at"].as_u64().unwrap());
-		assert!(wall.abs_diff(start + at) <= 1, "{frame} on a playback from {start}");
+		let (wall, at) = (frame["wall"].as_f64().unwrap(), frame["at"].as_f64().unwrap());
+		assert!(
+			(wall - (start + at)).abs() <= 0.001,
+			"{frame} on a playback from {start}"
+		);
 	}
 	let mut reader = y4m::Reader::new(std::io::BufReader::new(File::open(video).unwrap())).unwrap();
 	let mut pictures = 0;
@@ -732,6 +756,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		&mut feedback,
 		tokio::task::JoinSet::new(),
 		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	);
 	tokio::select! {
 		biased;
@@ -750,16 +775,16 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 	let (_, manifest) = lines(&metrics);
 	let audio = &manifest["audio"];
 	assert_eq!(audio["channels"], 1, "{manifest}");
-	assert_eq!(audio["at"], MOMENT.as_micros() as u64, "{manifest}");
-	let start = manifest["start"].as_u64().unwrap() + MOMENT.as_micros() as u64;
+	assert_eq!(audio["at"], MOMENT.as_secs_f64() * 1000.0, "{manifest}");
+	let start = manifest["start"].as_f64().unwrap() + MOMENT.as_secs_f64() * 1000.0;
 	assert!(
-		audio["start"].as_u64().unwrap().abs_diff(start) <= 1,
+		(audio["start"].as_f64().unwrap() - start).abs() <= 0.001,
 		"both clocks agree: {manifest}"
 	);
 	assert_eq!(audio["underruns"], 1, "{manifest}");
-	assert!(audio["accelerated"].as_u64().unwrap() > 0, "{manifest}");
+	assert!(audio["accelerated"].as_f64().unwrap() > 0.0, "{manifest}");
 	assert_eq!(audio["skips"], 0, "{manifest}");
-	assert_eq!(audio["trimmed"], 0, "{manifest}");
+	assert_eq!(audio["trimmed"], 0.0, "{manifest}");
 }
 
 /// Deschedule the file presenter for a whole clip plus the PCM reader's 200 ms history.
@@ -833,6 +858,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 		&mut feedback,
 		tokio::task::JoinSet::new(),
 		std::future::pending(),
+		Arc::new(std::sync::atomic::AtomicBool::new(false)),
 	);
 	tokio::pin!(play);
 
@@ -892,7 +918,7 @@ async fn stalled(clock: &kio::clock::Installed, buffered: bool) {
 	let playback = Playback::read(&wav, format.layout, "paused-clock combined");
 	assert_eq!(manifest["audio"]["frames"], playback.frames, "{manifest}");
 	assert_eq!(manifest["audio"]["skips"], 0, "{manifest}");
-	assert_eq!(manifest["audio"]["trimmed"], 0, "{manifest}");
+	assert_eq!(manifest["audio"]["trimmed"], 0.0, "{manifest}");
 	let blocks = trace.lock().unwrap();
 	let mut next = 0;
 	let mut gap = None;

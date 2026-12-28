@@ -4,6 +4,27 @@ How to update your invocation and config for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `--metrics` uses one versioned NDJSON envelope ([#13881](https://github.com/moq-dev/moq/issues/13881))
+
+Readers of `moq play`, `moq import`, and `moq export` metrics must read the shared envelope on
+every line. It has a nested `schema` object with `version`, `command`, and `session` fields, plus a
+camelCase `type` and command-specific payload. `sample`, `start`, and `summary` are the currently
+emitted record types. The final `summary` line carries the session's `finishedMs` and `status` so a
+reader can distinguish a clean end (`ok`) from an error or signal shutdown (`error` or `aborted`).
+
+The old unwrapped audio samples and the file-playback `manifest` record are replaced by this
+envelope. Field names such as `output_latency`, `peer_implementation`, and `sample_rate` are now
+`outputLatency`, `peerImplementation`, and `sampleRate`. `frame` records carry decoded picture
+sizes, `start` records carry the first paced media timestamp, and the summary's nested `schema.media`
+block carries the finished media manifest. `schema.transport` carries connection metadata when
+available. All timestamps and durations are milliseconds as floating-point values.
+`moq import --metrics` records the `start` payload before the first paced frame, and every
+metrics-enabled stage flushes a final summary when it ends or is interrupted. Update consumers to
+ignore unknown record types and to unwrap only `sample` payloads when they need audio-quality
+samples.
+A `--metrics` path that is also a media file the command reads or writes, or another stage's metrics
+file, is refused before anything opens.
+
 ### `--listen-lb-*` and `--listen-preferred-*` are removed ([#14741](https://github.com/moq-dev/moq/pull/14741))
 
 `--listen-lb-id`, `--listen-lb-nonce`, `--listen-lb-forward-bind`, `--listen-lb-forward-key`, `--listen-lb-forward-peers`, `--listen-preferred-v4`, and `--listen-preferred-v6` are unknown flags, and their `MOQ_LISTEN_LB_*` and `MOQ_LISTEN_PREFERRED_*` variables stop startup.

@@ -36,6 +36,17 @@ pub fn notify_ready() {
 	}
 }
 
+/// Microseconds since the Unix epoch.
+pub fn unix_micros(wall: kio::clock::Wall) -> u64 {
+	wall.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_micros() as u64
+}
+
+/// The wall-clock time of a broadcast's PTS zero, when its clock can be represented.
+pub fn zero_micros(clock: &hang::catalog::Clock) -> Option<u64> {
+	let micros = clock.wall().as_micros().ok()?;
+	Some(unix_micros(moq_net::clock::EPOCH).saturating_add(micros as u64))
+}
+
 /// Run `work` unless `stop` fires first, returning `None` then.
 pub async fn until_stopped<T>(stop: &moq_mux::Stop, work: impl std::future::Future<Output = T>) -> Option<T> {
 	tokio::select! {

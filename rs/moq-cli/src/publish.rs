@@ -274,6 +274,11 @@ pub struct RawArgs {
 	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
 	pub demand: Option<bool>,
 
+	/// Write versioned newline-delimited playback metrics, including the exact start instant and a
+	/// final summary record.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
+
 	/// Shared encoder options.
 	#[usage(flatten)]
 	pub encode: EncodeArgs,
@@ -815,8 +820,9 @@ impl Publish {
 		args: &RawArgs,
 		bandwidth: moq_net::bandwidth::Allocator,
 		max_age: Option<std::time::Duration>,
+		lifecycle: crate::metrics::Lifecycle,
 	) -> anyhow::Result<Self> {
-		Self::paced(route, file::Files::open(args, bandwidth)?, max_age)
+		Self::paced(route, file::Files::open(args, bandwidth, lifecycle)?, max_age)
 	}
 
 	/// Build a publisher pacing a generated test pattern and beep into the native encoders.
@@ -1026,6 +1032,7 @@ impl Publish {
 					catalog,
 					report: self.report,
 					linger: self.linger,
+					lifecycle: files.metrics_lifecycle(),
 				};
 				crate::boxed(|| publish.run(*files, gate, stop)).await
 			}
@@ -1039,6 +1046,7 @@ struct Files {
 	catalog: moq_mux::catalog::Producer,
 	report: Option<crate::report::Stats>,
 	linger: std::time::Duration,
+	lifecycle: crate::metrics::Lifecycle,
 }
 
 impl Files {
@@ -1055,10 +1063,11 @@ impl Files {
 			mut catalog,
 			mut report,
 			linger,
+			lifecycle,
 		} = self;
 		// Held until the encoders have registered their renditions, so the first catalog lists them.
 		let publish = crate::boxed(|| files.run(&broadcast, &catalog, &stop, gate));
-		let finished = match report.as_mut() {
+		let (finished, mut metrics) = match report.as_mut() {
 			Some(report) => tokio::select! {
 				finished = publish => finished,
 				never = report.run() => match never {},
@@ -1068,13 +1077,24 @@ impl Files {
 		if let Some(report) = &mut report {
 			report.finish();
 		}
-		catalog.finish()?;
+		if let Err(error) = catalog.finish() {
+			if let Some(metrics) = &mut metrics {
+				let _ = metrics.finish("error");
+			}
+			return Err(error.into());
+		}
 		if stop.is_stopped() {
+			if let Some(metrics) = &mut metrics {
+				metrics.finish(lifecycle.status(&Ok(())))?;
+			}
 			return Ok(());
 		}
 		tracing::info!(?linger, "source ended; serving the finished broadcast");
 		let tail = moq_mux::Linger::new([broadcast], (finished, catalog, report), linger);
 		crate::moq::until_stopped(&stop, tail.wait()).await;
+		if let Some(metrics) = &mut metrics {
+			metrics.finish(lifecycle.status(&Ok(())))?;
+		}
 		Ok(())
 	}
 }
