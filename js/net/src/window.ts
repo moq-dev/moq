@@ -1902,8 +1902,8 @@ function live(range: Range, latest: bigint | undefined, holdings: Holdings): Pla
 	// A hop whose copies place the join waits on them, as one with no group yet does.
 	if (holdings.defers?.()) return "pending";
 	// A pre-lite-07 bounded feed may have left the retained latest group behind the live edge.
-	// Keep this join pending until the open feed widens, rather than resolving it to the oldest held group.
-	if (holdings.awaitsBounded?.(range.end)) return "pending";
+	// Keep this join reaching until the open feed widens, without exposing retained groups meanwhile.
+	if (holdings.awaitsBounded?.(range.end)) return "reaching";
 	// Placed already, where a copy resolved it: one left with no start reached back.
 	if (!holdings.resolves()) return { group: 0n, floored: false };
 	const budget = rangeBudget(range);

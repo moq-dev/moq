@@ -3,7 +3,7 @@
 // Mirrors rs/moq-net/tests/integration/history_after_live.rs.
 
 import { expect, spyOn, test } from "bun:test";
-import { Duration, sleep, timeout } from "@moq/clock";
+import { Duration, sleep, timeout, yieldNow } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import { useManualClock } from "./clock.test-util.ts";
@@ -68,15 +68,15 @@ async function chain({ hops, groups, passthrough = false, maxAge = null, empty =
 	);
 	const at = (micros: number) =>
 		passthrough ? Timestamp.unscaled(BigInt(micros)) : new Timestamp(micros, Timescale.MICRO);
-	const publish = () => {
-		for (let i = 0; i < groups; i++) {
+	const publish = (finish = true, start = 0, end = groups) => {
+		for (let i = start; i < end; i++) {
 			const key = FIRST + i * STEP;
 			const group = track.appendGroup({ payload, timestamp: at(key) });
 			for (let frame = 1; frame < FRAMES; frame++)
 				group.writeFrame({ payload, timestamp: at(passthrough ? key : key + (frame * STEP) / FRAMES) });
 			group.finish();
 		}
-		track.finish();
+		if (finish) track.finish();
 	};
 	if (!empty) publish();
 	const closers = [() => source.close(), () => route.broadcast.close(), () => track.close(), () => catalog.close()];
@@ -309,17 +309,68 @@ for (const [name, hops] of [
 	});
 }
 
-test("a latest reader beside a nonempty bounded draft-22 to lite-06 copy gets only the latest group", async () => {
+for (const [name, hops, retainedCases] of [
+	["direct lite-06", [L6], [false, true]],
+	["single draft-22", [D22], [false, true]],
+	["draft-22 to lite-06", [D22, L6], [false, true]],
+	// IETF copies deliberately do not use the legacy-feed proof from this fix.
+	["lite-06 to draft-22", [L6, D22], [false]],
+] as [string, Alpn[], boolean[]][]) {
+	for (const retained of retainedCases) {
+		test(`a latest reader beside a nonempty bounded copy gets only the latest group, ${name}, retained=${retained}`, async () => {
+			const clock = manual();
+			const { remotes, close } = await chain({ hops, groups: 4 });
+			try {
+				const viewer = defined(remotes.at(-1));
+				let held: Ordered | undefined;
+				if (retained) {
+					const bounded: Subscription = {
+						ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }],
+					};
+					held = viewer.track("video").subscribe(bounded).ordered();
+					expect(await drain(clock, held, false)).toEqual(whole(2));
+				}
+				expect(await read(clock, viewer, LATEST)).toEqual(whole(4, 3));
+				if (retained) expect(await read(clock, viewer, ALL)).toEqual(whole(4));
+				held?.close();
+			} finally {
+				close();
+			}
+		});
+	}
+}
+
+test("a latest reader beside a nonempty bounded lite-06 copy gets a group before an open track ends", async () => {
 	const clock = manual();
-	const { remotes, close } = await chain({ hops: [D22, L6], groups: 4 });
+	const { publish, track, remotes, close } = await chain({ hops: [L6], groups: 4, empty: true });
 	try {
 		const viewer = defined(remotes.at(-1));
 		const bounded: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }] };
 		const held = viewer.track("video").subscribe(bounded).ordered();
-		expect(await drain(clock, held, false)).toEqual(whole(2));
-		expect(await read(clock, viewer, LATEST)).toEqual(whole(4, 3));
-		expect(await read(clock, viewer, ALL)).toEqual(whole(4));
+		await clock.drive(timeout(STALL, held.info()));
+		await clock.drive(sleep(Duration.millis(1)));
+		publish(false, 0, 2);
+		await clock.drive(yieldNow());
+		for (let index = 0; index < 2; index++) {
+			const group = defined(await clock.drive(timeout(STALL, held.nextGroup())));
+			expect(Number(group.start)).toBe(FIRST + index * STEP);
+			group.close();
+		}
+		const latest = viewer.track("video").subscribe(LATEST).ordered();
+		await clock.drive(yieldNow());
+		publish(false, 2, 3);
+		await clock.drive(yieldNow());
+		const group = defined(await clock.drive(timeout(STALL, latest.nextGroup())));
+		expect(Number(group.start)).toBe(FIRST + 2 * STEP);
+		group?.close();
+		publish(false, 3, 4);
+		const final = defined(await clock.drive(timeout(STALL, latest.nextGroup())));
+		expect(Number(final.start)).toBe(FIRST + 3 * STEP);
+		final.close();
+		track.finish();
+		expect(await clock.drive(timeout(STALL, latest.nextGroup()))).toBeUndefined();
 		held.close();
+		latest.close();
 	} finally {
 		close();
 	}

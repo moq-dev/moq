@@ -38,6 +38,7 @@ struct Chain {
 	origins: Vec<origin::Producer>,
 	_links: Vec<MockPair>,
 	_hold: Vec<Box<dyn std::any::Any>>,
+	pending: Option<track::Producer>,
 }
 
 /// What a read got: which group it started at, and how many groups and frames followed in order.
@@ -71,6 +72,15 @@ fn within(max: Duration) -> Subscription {
 
 impl Chain {
 	async fn new(hops: &[&str], groups: u64, passthrough: bool, max_age: Option<Duration>) -> Self {
+		Self::build(hops, groups, passthrough, max_age, false).await
+	}
+
+	/// Build a chain whose source remains open until [`Self::finish`] is called.
+	async fn unfinished(hops: &[&str], groups: u64, passthrough: bool, max_age: Option<Duration>) -> Self {
+		Self::build(hops, groups, passthrough, max_age, true).await
+	}
+
+	async fn build(hops: &[&str], groups: u64, passthrough: bool, max_age: Option<Duration>, empty: bool) -> Self {
 		let publisher = origin(1);
 		let route = publisher
 			.route("live", moq_net::origin::RouteOptions::hidden())
@@ -80,18 +90,12 @@ impl Chain {
 		let catalog = route.broadcast().create_track("catalog", Info::default()).unwrap();
 		let video = route.broadcast().create_track("video", info).unwrap();
 		route.announce().unwrap();
-		for key in (0..groups).map(|group| FIRST + group * STEP) {
-			let at = |frame: u64| match passthrough {
-				true => Timestamp::unscaled(key),
-				false => Timestamp::new(key + frame * STEP / FRAMES, Timescale::MICRO).unwrap(),
-			};
-			let mut group = video.append_group(Frame::new(at(0), &b"x"[..])).unwrap();
-			for frame in 1..FRAMES {
-				group.write_frame(Frame::new(at(frame), &b"x"[..])).unwrap();
-			}
-			group.finish().unwrap();
-		}
-		let finished = video.finish().unwrap();
+		let (pending, finished) = if empty {
+			(Some(video), None)
+		} else {
+			write_groups(&video, groups, passthrough);
+			(None, Some(video.finish().unwrap()))
+		};
 
 		let mut origins = vec![publisher];
 		let mut links = Vec::new();
@@ -113,8 +117,26 @@ impl Chain {
 		Self {
 			origins,
 			_links: links,
-			_hold: vec![Box::new(catalog), Box::new(route), Box::new(finished)],
+			_hold: {
+				let mut hold: Vec<Box<dyn std::any::Any>> = vec![Box::new(catalog), Box::new(route)];
+				if let Some(finished) = finished {
+					hold.push(Box::new(finished));
+				}
+				hold
+			},
+			pending,
 		}
+	}
+
+	/// Publish all groups while leaving the source track open.
+	fn publish(&self, groups: u64, passthrough: bool) {
+		write_groups(self.pending.as_ref().expect("unfinished chain"), groups, passthrough);
+	}
+
+	/// Finish a source track after its open-feed behavior has been observed.
+	fn finish(&mut self) {
+		let video = self.pending.take().expect("unfinished chain");
+		self._hold.push(Box::new(video.finish().unwrap()));
 	}
 
 	/// Subscribe past `hop` sessions.
@@ -148,6 +170,20 @@ impl Chain {
 			drain(&mut probe).await
 		};
 		kio::clock::timeout(TIMEOUT, read).await.expect("the probe stalled")
+	}
+}
+
+fn write_groups(video: &track::Producer, groups: u64, passthrough: bool) {
+	for key in (0..groups).map(|group| FIRST + group * STEP) {
+		let at = |frame: u64| match passthrough {
+			true => Timestamp::unscaled(key),
+			false => Timestamp::new(key + frame * STEP / FRAMES, Timescale::MICRO).unwrap(),
+		};
+		let mut group = video.append_group(Frame::new(at(0), &b"x"[..])).unwrap();
+		for frame in 1..FRAMES {
+			group.write_frame(Frame::new(at(frame), &b"x"[..])).unwrap();
+		}
+		group.finish().unwrap();
 	}
 }
 
@@ -293,20 +329,66 @@ async fn a_wider_reader_beside_an_empty_bounded_one_gets_the_track() {
 
 #[kio::test]
 async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_only_the_latest_group() {
-	for hops in [&["moq-transport-22", "moq-lite-06"][..]] {
-		let case = format!("{hops:?}");
-		let chain = Chain::new(hops, 4, false, None).await;
-		let bounded = Subscription::default().with_ranges([keys(0..=FIRST + STEP)]);
-		let mut bounded = chain.subscribe(hops.len(), bounded).await.ordered();
-		assert_eq!(drain(&mut bounded).await, whole(2, 0), "{case}: bounded");
-		let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
-		assert_eq!(drain(&mut live).await, whole(4, 3), "{case}: latest");
-		drop(live);
-		let mut history = chain.subscribe(hops.len(), all()).await.ordered();
-		assert_eq!(drain(&mut history).await, whole(4, 0), "{case}: history");
-		drop(history);
-		drop(bounded);
+	for (name, hops, retained_cases) in [
+		("direct lite-06", &["moq-lite-06"][..], &[false, true][..]),
+		("single draft-22", &["moq-transport-22"][..], &[false, true][..]),
+		(
+			"draft-22 to lite-06",
+			&["moq-transport-22", "moq-lite-06"][..],
+			&[false, true][..],
+		),
+		// The reverse chain ends at an IETF copy, which deliberately does not use the legacy-feed proof.
+		(
+			"lite-06 to draft-22",
+			&["moq-lite-06", "moq-transport-22"][..],
+			&[false][..],
+		),
+	] {
+		for &retained in retained_cases {
+			let case = format!("{name}, retained={retained}");
+			let chain = Chain::new(hops, 4, false, None).await;
+			if retained {
+				let bounded = Subscription::default().with_ranges([keys(0..=FIRST + STEP)]);
+				let mut bounded = chain.subscribe(hops.len(), bounded).await.ordered();
+				assert_eq!(drain(&mut bounded).await, whole(2, 0), "{case}: bounded");
+				// `subscribe` gets a new consumer handle here, covering the separate-consumer case.
+				let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
+				assert_eq!(drain(&mut live).await, whole(4, 3), "{case}: latest");
+				drop(live);
+				drop(bounded);
+			} else {
+				let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
+				assert_eq!(drain(&mut live).await, whole(4, 3), "{case}: latest");
+			}
+			if retained {
+				let mut history = chain.subscribe(hops.len(), all()).await.ordered();
+				assert_eq!(drain(&mut history).await, whole(4, 0), "{case}: history");
+				drop(history);
+			}
+		}
 	}
+}
+
+#[kio::test]
+async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_a_group_before_an_open_track_ends() {
+	let hops = ["moq-lite-06"];
+	let mut chain = Chain::unfinished(&hops, 4, false, None).await;
+	let bounded = Subscription::default().with_ranges([keys(0..=FIRST + STEP)]);
+	let bounded = chain.subscribe(hops.len(), bounded).await.ordered();
+	let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
+	chain.publish(4, false);
+	let mut group = kio::clock::timeout(TIMEOUT, live.next_group())
+		.await
+		.expect("the open latest read stalled")
+		.expect("the open latest read failed")
+		.expect("the open latest read ended early");
+	assert_eq!(group.start, FIRST + 3 * STEP);
+	while group.read_frame().await.unwrap().is_some() {}
+	drop(group);
+	chain.finish();
+	assert!(live.next_group().await.unwrap().is_none());
+	drop(live);
+	drop(bounded);
 }
 
 /// A bounded reader on an ended track that never held its groups ends too, over an IETF relay that

@@ -92,6 +92,7 @@ import {
 	type Found,
 	foundFrom,
 	type Holdings,
+	isLatest,
 	joinsLive,
 	liveStart,
 	placedAsTimes,
@@ -1316,14 +1317,14 @@ let reportedKey: (producer: Producer) => bigint | undefined;
 // The newest group this producer received from its live feed, excluding fetched history;
 // assigned in its static block.
 let newestProduced: (producer: Producer) => bigint | undefined;
-// Whether a received pre-lite-07 copy saw a bounded feed before its live edge; assigned in its static block.
-let boundedFeedSeen: (producer: Producer) => boolean;
-// Mark a received pre-lite-07 copy after a retained bounded sink proves its first edge stale.
-let markBoundedFeed: (producer: Producer) => void;
-// Whether a producer's upstream is an IETF copy, whose sequence keys do not carry the legacy edge proof.
-let ietfCopy: (producer: Producer) => boolean;
 // Whether another live reader's finite range stops before `key`; assigned in its static block.
 let hasBoundedSink: (producer: Producer, current: TrackState, key: bigint) => boolean;
+// Whether a received pre-lite-07 copy still has a bounded feed; assigned in its static block.
+let boundedFeedSeen: (producer: Producer) => boolean;
+// Whether a received pre-lite-07 copy still needs its bounded feed widened; assigned in its static block.
+let legacyBounded: (producer: Producer, current: TrackState, key: bigint) => boolean;
+// Whether a producer's upstream is an IETF copy, whose sequence keys do not carry the legacy edge proof.
+let ietfCopy: (producer: Producer) => boolean;
 // A received copy stays a copy even after cacheTrack detaches its wire.
 let ownPublisher: (producer: Producer) => boolean;
 // The runs of `[start, end)` a publisher's own history settles, even once its cache lets the groups
@@ -2036,9 +2037,12 @@ export class Producer {
 	// The newest group received from the live feed, excluding fetched history. Mirrors Rust's
 	// `newest_produced`, which remains an edge witness after the cache evicts the group.
 	#newestProduced?: bigint;
-	// A pre-lite-07 edge had a non-empty bounded feed. Keep live joins waiting until an open feed
+	// A pre-lite-07 edge's feed state. A bounded feed keeps live joins waiting until an open feed
 	// delivers its first group, or until the copy completes.
-	#boundedFeedSeen = false;
+	#legacyFeed: "unknown" | "bounded" | "open" = "unknown";
+	// The newest group held when the bounded feed was observed. The widened feed must deliver a
+	// newer group before it can establish the live edge.
+	#boundedLatest?: bigint;
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
@@ -3093,13 +3097,14 @@ export class Producer {
 			// What sat here unfed may be long past at the publisher, whatever this feed brings.
 			producer.#markUnfedLapsed();
 			producer.#wire.served = served;
-			if (
-				!producer.#startsAtKeys &&
-				served.feed !== undefined &&
-				served.feed.length > 0 &&
-				!served.feed.some((run) => run.end === UNBOUNDED)
-			)
-				producer.#boundedFeedSeen = true;
+			if (served.feed !== undefined && served.feed.length > 0) {
+				if (served.feed.some((run) => run.end === UNBOUNDED)) {
+					if (producer.#legacyFeed !== "bounded") producer.#legacyFeed = "open";
+				} else {
+					producer.#legacyFeed = "bounded";
+					producer.#boundedLatest = producer.#newestProduced;
+				}
+			}
 			producer.#owe();
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
 			// The feed it declares may not cover a key owed until now.
@@ -3242,20 +3247,23 @@ export class Producer {
 				? producer.#reportedLargest
 				: undefined;
 		newestProduced = (producer) => producer.#newestProduced;
-		boundedFeedSeen = (producer) => producer.#boundedFeedSeen;
-		markBoundedFeed = (producer) => {
-			producer.#boundedFeedSeen = true;
-		};
-		ietfCopy = (producer) => producer.#state.info.peek()?.ietf !== undefined;
-		hasBoundedSink = (producer, current, key) => {
-			const result = [...producer.#sinks].some(
+		boundedFeedSeen = (producer) => producer.#legacyFeed === "bounded";
+		hasBoundedSink = (producer, current, key) =>
+			[...producer.#sinks].some(
 				(sink) =>
 					sink !== current &&
 					sink.closed.peek() === undefined &&
 					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
 			);
-			return result;
+		legacyBounded = (producer, current, key) => {
+			if (producer.#legacyFeed === "bounded") return true;
+			if (producer.#legacyFeed === "open") return false;
+			if (!hasBoundedSink(producer, current, key)) return false;
+			producer.#legacyFeed = "bounded";
+			producer.#boundedLatest = producer.#newestProduced;
+			return true;
 		};
+		ietfCopy = (producer) => producer.#state.info.peek()?.ietf !== undefined;
 		ownPublisher = (producer) => !producer.#copy;
 		appended = (producer) => producer.#appended ?? 0n;
 		// `#produced` holds only keys at or above `#appended`, so the runs stay sorted and disjoint.
@@ -4736,7 +4744,12 @@ export class Producer {
 		this.#fills.arrived(group.start);
 		if (!fetched) {
 			this.#newestProduced = max(this.#newestProduced ?? group.start, group.start);
-			if (this.#boundedFeedSeen && this.#feedsFrom(group.start)) this.#boundedFeedSeen = false;
+			if (
+				this.#legacyFeed === "bounded" &&
+				this.#feedsFrom(group.start) &&
+				(this.#boundedLatest === undefined || group.start > this.#boundedLatest)
+			)
+				this.#legacyFeed = "open";
 		}
 		this.#advance(group.start, !fetched);
 		if (!fetched) {
@@ -7467,16 +7480,15 @@ export class Subscriber {
 		const latest = this.#latestGroup();
 		const waits = this.#holdings().awaitsLatest?.(undefined) ?? false;
 		let boundedWait = false;
-		if (waits && producer) {
-			const anchors = timeAnchors(producer);
-			if (!anchors.answersEdge && !anchors.atKeys && boundedFeedSeen(producer)) this.#awaitedBounded = true;
-		}
 		if (producer) {
 			const anchors = timeAnchors(producer);
 			const key = (newestProduced(producer) ?? latest ?? 0n) + 1n;
-			const boundedSink = hasBoundedSink(producer, this.#state, key);
-			if (!anchors.answersEdge && !anchors.atKeys && !ietfCopy(producer) && boundedSink) {
-				markBoundedFeed(producer);
+			if (
+				this.#isLatestJoin() &&
+				!anchors.answersEdge &&
+				!ietfCopy(producer) &&
+				legacyBounded(producer, this.#state, key)
+			) {
 				this.#awaitedBounded = true;
 				boundedWait = true;
 			}
@@ -7535,6 +7547,18 @@ export class Subscriber {
 		return this.#resume ? undefined : this.#state.largest.peek()?.group;
 	}
 
+	// Whether this reader has a zero-budget live range, whose edge must not come from a retained
+	// bounded legacy feed. History readers sharing the copy do not wait for that edge.
+	#isLatestJoin(): boolean {
+		return [...this.#state.update.entries()].some(([, range]) => isLatest(range));
+	}
+
+	// Whether this reader still waits for a newer group after a retained bounded legacy feed.
+	#awaitsBounded(): boolean {
+		const producer = this.#state.producer;
+		return this.#awaitedBounded && !this.#complete() && producer !== undefined && boundedFeedSeen(producer);
+	}
+
 	// Resolve this reader's ranges again, as when they are replaced.
 	#resolve(): void {
 		const update = this.#state.update;
@@ -7544,7 +7568,7 @@ export class Subscriber {
 		// By the keys the ranges hold, which an edit's Range IDs set, as the Rust `Change::All` has it.
 		this.#window = Window.keyed(
 			update.given() ? update.entries() : [[0n, {}]],
-			this.#awaitedBounded ? undefined : this.#latestGroup(),
+			this.#awaitsBounded() ? undefined : this.#latestGroup(),
 			this.#holdings(),
 			(key) => update.placed(key),
 		);
@@ -7721,29 +7745,18 @@ export class Subscriber {
 				// group behind the live edge while the copy is still open, so wait for the widened feed
 				// before using its cached largest group as a live join edge. Mirrors Rust's FirstGroup case.
 				const newest = newestProduced(producer);
-				let boundedFirst =
+				const boundedFirst =
+					this.#isLatestJoin() &&
 					receivedCopy(producer) &&
 					!answersEdge &&
 					!ietfCopy(producer) &&
 					!this.#complete() &&
 					newest !== undefined &&
-					boundedFeedSeen(producer);
-				if (
-					!boundedFirst &&
-					receivedCopy(producer) &&
-					!answersEdge &&
-					!ietfCopy(producer) &&
-					!this.#complete() &&
-					newest !== undefined &&
-					hasBoundedSink(producer, state, newest + 1n)
-				) {
-					markBoundedFeed(producer);
-					boundedFirst = true;
-				}
+					legacyBounded(producer, state, newest + 1n);
 				if (boundedFirst) return true;
 				return tailAsks(producer).length > 0;
 			},
-			awaitsBounded: () => this.#awaitedBounded,
+			awaitsBounded: () => this.#awaitsBounded(),
 			neverProduced: (start, end) => drops.skipsCover(start, end),
 			gone: (start, end) => start >= end || (drops.goneAt(start)?.end ?? start) >= end,
 		};
@@ -7772,11 +7785,19 @@ export class Subscriber {
 			this.#ask();
 			return undefined;
 		}
-		if (this.#window.pending && this.#awaitedBounded && this.#state.end.peek() !== undefined && !this.#complete())
+		if ((this.#window.pending || this.#window.reaching) && this.#awaitsBounded()) {
+			return undefined;
+		}
+		if (
+			(this.#window.pending || this.#window.reaching) &&
+			this.#awaitedBounded &&
+			this.#state.end.peek() !== undefined &&
+			!this.#complete()
+		)
 			return undefined;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending
-			? this.#awaitedBounded
+			? this.#awaitsBounded()
 				? this.#latestGroup()
 				: this.#state.first
 			: ((this.#awaitsAnswer && !this.#session ? this.#answeredLatest() : undefined) ?? this.#latestGroup());
