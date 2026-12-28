@@ -8,8 +8,11 @@
 //! compiles no Verus crate.
 
 use std::num::NonZero;
+use std::time::Duration;
 
+use crate::clock::Instant;
 use crate::coding::varint::MAX_QUIC;
+use kio::clock::Wall;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -332,6 +335,23 @@ impl Timestamp {
 	/// Returns [`TimeOverflow`] if the scale is zero or the value is out of range.
 	pub fn from_scale(value: u64, units_per_second: u64) -> Result<Self, TimeOverflow> {
 		Self::new(value, Timescale::new(units_per_second)?)
+	}
+
+	/// Whole monotonic milliseconds since [`Instant::ZERO`] on the instant's clock.
+	/// Unlike [`From<Instant>`], this uses no jittered anchor.
+	pub fn from_instant(instant: Instant) -> Result<Self, TimeOverflow> {
+		Self::from_millis(instant.duration_since(Instant::ZERO).as_millis() as u64)
+	}
+
+	/// Nanoseconds elapsed since an origin chosen by the caller, as in [`TryFrom<Duration>`].
+	/// Returns [`TimeOverflow`] past `2^61 - 1` nanoseconds.
+	pub fn from_duration(duration: Duration) -> Result<Self, TimeOverflow> {
+		Self::try_from(duration)
+	}
+
+	/// Whole wall-clock milliseconds since [`Wall::UNIX_EPOCH`].
+	pub fn from_wall(wall: Wall) -> Result<Self, TimeOverflow> {
+		Self::from_millis(wall.saturating_duration_since(Wall::UNIX_EPOCH).as_millis() as u64)
 	}
 
 	/// Convert a number of seconds to a timestamp at [`Timescale::SECOND`].

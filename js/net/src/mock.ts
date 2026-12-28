@@ -24,7 +24,7 @@ export function frameJson(frame: { payload: Uint8Array } | undefined): unknown {
 	return text === undefined ? undefined : JSON.parse(text);
 }
 /** A UTF-8 text frame stamped `timestamp` (now by default), for a test writing to a timed track. */
-export function textFrame(text: string, timestamp = Timestamp.now()): Frame {
+export function textFrame(text: string, timestamp = Timestamp.fromInstant(now())): Frame {
 	return { payload: new TextEncoder().encode(text), timestamp };
 }
 

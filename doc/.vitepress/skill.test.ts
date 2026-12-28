@@ -31,5 +31,5 @@ test("the application skill and setup guide send agents to each scoped bundle be
 	expect(skill).toContain("https://doc.moq.dev/llms.txt");
 	expect(skill).toContain("with_publisher(&origin)");
 	expect(skill).toContain("publish: origin.consume()");
-	expect(skill).toContain("next(track, Time.Timestamp.now())");
+	expect(skill).toContain("next(track, Time.Timestamp.fromInstant(Clock.now()))");
 });

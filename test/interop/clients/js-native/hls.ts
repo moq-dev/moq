@@ -90,7 +90,7 @@ try {
 			audio: { renditions: renditions.audio },
 			sync: { interval: Catalog.u53(INTERVAL) },
 		}),
-		Moq.Time.Timestamp.now(),
+		Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
 	);
 	catalog.finish();
 	publication.announce();

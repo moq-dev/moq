@@ -29,7 +29,7 @@ const route = origin.route(Moq.Path.from("chat.room"), { hidden: true });
 const track = route.broadcast.createTrack("messages", { timescale: Moq.Time.Timescale.MILLI });
 // Undefined while a live track already holds the name.
 if (!track) throw new Error("track name taken");
-const now = Moq.Time.Timestamp.now();
+const now = Moq.Time.Timestamp.fromInstant(Moq.Clock.now());
 const group = track.appendGroup({ payload: new TextEncoder().encode("hello"), timestamp: now });
 group.finishAt(group.start + 1n); // one-tick final group; otherwise pass the next one's start
 track.finish();
@@ -44,7 +44,7 @@ route.announce();
 - **Ending a group**: call `finishAt(end)` as soon as the end is known: `start + 1n` for an untimed track, or the next group's start when timestamps follow a fixed cadence. For the final timed group, use its presentation end. The last frame's timestamp is an accepted fallback, although a time seek can skip content at that exact timestamp. Otherwise hold the group until the next append and pass that group's start.
 - **Demand**: `broadcast.demand().wanted` is a signal that is true while anyone reads any track, so an on-demand publisher can idle. `broadcast.demandWhere((name) => !name.startsWith(".status"))` counts only the tracks it names.
 - **Ending cleanly**: call `track.finish()` when content ends. Keep the track and route open until late readers no longer need them, then close both.
-- **Timing & durations**: tracks are timed (`timescale`) or untimed (omitted); pass explicit `Time.Timestamp` values on every frame write. All durations (`maxAge`, timeouts, join ranges) use [`@moq/clock`](./clock) (`Moq.Clock.Duration`).
+- **Timing & durations**. Pass a timestamp on every frame. On a timed track, choose one origin for all frames. Use `Moq.Time.Timestamp.fromInstant(Moq.Clock.now())` for monotonic time since `Instant.ZERO`, `fromDuration(elapsed)` for a custom origin, or `fromWall(Moq.Clock.wall())` for Unix time. On an untimed track, omit `timescale` and use `Moq.Time.Timestamp.unscaled(key)`. Durations such as `maxAge` use [`@moq/clock`](./clock) (`Moq.Clock.Duration`).
 - **Subscriptions & `maxAge`**: `track.subscribe()` defaults to live edge only (`max: 0`). Authored tracks default to `maxAge: 0`; set a larger duration (or `null` for unlimited) if late joiners or fetches need history. Pass `{ ranges: [...] }` for time seeks, history, or live joins.
 - **Latest value**: read a status, snapshot, or renewed token with `broadcast.track(name).subscribe().ordered()` and `readFrame()`. It reads frames across groups and moves on from a group that was superseded, evicted, or aborted, so only the track's own error ends it.
 - **Group errors are gaps**: an error from a group's `readFrame()` ends only that group; continue reading the next group. Never match on error codes.
@@ -55,7 +55,7 @@ route.announce();
 - **Streaming large frames**: write and read arbitrarily large frames incrementally without buffering the whole frame in memory:
 
 ```ts
-const frame = group.createFrame({ size: file.size, timestamp: Moq.Time.Timestamp.now() });
+const frame = group.createFrame({ size: file.size, timestamp: Moq.Time.Timestamp.fromInstant(Moq.Clock.now()) });
 for await (const chunk of file.stream()) frame.write(chunk);
 frame.finish();
 

@@ -36,7 +36,9 @@ test("metadata updates reach existing subscribers until the serving handle close
 	const presence = new Json.Snapshot.Consumer<{ info: Preview }>({ track: reader.track(TRACK.preview) });
 	try {
 		expect(catalog.peek().hang).toEqual({ user: { track: TRACK.user }, preview: { track: TRACK.preview } });
-		expect((await profile.latest())?.value.name).toBe("Alice");
+		const first = await profile.latest();
+		expect(first?.value.name).toBe("Alice");
+		expect(first?.at).toEqual(Net.Time.Timestamp.fromMillis(0));
 		expect((await presence.latest())?.value.info).toEqual({ video: true });
 		user.name.set("Bob");
 		await flush();
@@ -94,8 +96,8 @@ test("metadata clears when entries disappear or broadcast becomes inactive", asy
 	const preview = new Json.Snapshot.Producer({
 		track: defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI })),
 	});
-	user.update({ name: "Alice" }, Net.Time.Timestamp.now());
-	preview.update({ info: { video: true } }, Net.Time.Timestamp.now());
+	user.update({ name: "Alice" }, Net.Time.Timestamp.fromInstant(Net.Clock.now()));
+	preview.update({ info: { video: true } }, Net.Time.Timestamp.fromInstant(Net.Clock.now()));
 	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
 	try {
 		await flush();
@@ -246,8 +248,8 @@ test("an unrelated catalog update keeps the metadata subscriptions", async () =>
 	const preview = new Json.Snapshot.Producer({
 		track: defined(net.createTrack(TRACK.preview, { timescale: Net.Time.Timescale.MILLI })),
 	});
-	user.update({ name: "Alice" }, Net.Time.Timestamp.now());
-	preview.update({ info: { video: true } }, Net.Time.Timestamp.now());
+	user.update({ name: "Alice" }, Net.Time.Timestamp.fromInstant(Net.Clock.now()));
+	preview.update({ info: { video: true } }, Net.Time.Timestamp.fromInstant(Net.Clock.now()));
 	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
 	const names: (string | undefined)[] = [];
 	const previews: Preview[] = [];
@@ -319,8 +321,11 @@ test("replacing the active broadcast with the same catalog drops old metadata an
 			reader,
 			chat,
 			update(name: string, video: boolean) {
-				user.update({ name }, Json.next(userTrack, Net.Time.Timestamp.now()));
-				preview.update({ info: { video } }, Json.next(previewTrack, Net.Time.Timestamp.now()));
+				user.update({ name }, Json.next(userTrack, Net.Time.Timestamp.fromInstant(Net.Clock.now())));
+				preview.update(
+					{ info: { video } },
+					Json.next(previewTrack, Net.Time.Timestamp.fromInstant(Net.Clock.now())),
+				);
 			},
 			close() {
 				chat.close();

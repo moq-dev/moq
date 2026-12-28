@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Duration, Instant, Wall } from "@moq/clock";
 import { floorAt, Timescale, Timestamp } from "./time.ts";
 
 test("Timescale accepts the safe integer range", () => {
@@ -21,6 +22,27 @@ test("Timescale rejects values that cannot encode losslessly", () => {
 	]) {
 		expect(() => Timescale(value)).toThrow(RangeError);
 	}
+});
+
+test("Timestamp round-trips milliseconds from each clock origin", () => {
+	for (const ms of [0, 1.125, 1_700_000_000_000.25, Number.MAX_SAFE_INTEGER]) {
+		const elapsed = Duration.millis(ms);
+		const instant = Instant.ZERO.saturatingAdd(elapsed);
+		const wall = Wall.unixMillis(ms);
+		const at = Timestamp.fromInstant(instant);
+		expect(at).toEqual(Timestamp.fromMillis(ms));
+		expect(Instant.ZERO.checkedAdd(Duration.millis(at.asMillis()))).toEqual(instant);
+		expect(Duration.millis(Timestamp.fromDuration(elapsed).asMillis())).toEqual(elapsed);
+		expect(Wall.unixMillis(Timestamp.fromWall(wall).asMillis())).toEqual(wall);
+	}
+});
+
+test("Timestamp rejects clock readings past the safe millisecond range", () => {
+	const ms = Number.MAX_SAFE_INTEGER + 1;
+	const elapsed = Duration.millis(ms);
+	expect(() => Timestamp.fromInstant(Instant.ZERO.saturatingAdd(elapsed))).toThrow(RangeError);
+	expect(() => Timestamp.fromDuration(elapsed)).toThrow(RangeError);
+	expect(() => Timestamp.fromWall(Wall.unixMillis(ms))).toThrow(RangeError);
 });
 
 test("Timestamp rejects negative values", () => {

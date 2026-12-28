@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::time::Duration;
 
+use kio::clock::{Instant, Wall};
+
 use crate::coding::varint::MAX_QUIC;
 
 const MAX_TIMESTAMP: u64 = 0x1fff_ffff_ffff_ffff;
@@ -251,6 +253,16 @@ impl Timestamp {
         let left = self.value as u128 * two as u128;
         let right = other.value as u128 * one as u128;
         Some(left.cmp(&right).then(one.cmp(&two)).then(self.value.cmp(&other.value)))
+    }
+
+    /// Whole monotonic milliseconds since [`Instant::ZERO`].
+    pub fn from_instant(instant: Instant) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::from_millis(instant.to_nanos() / 1_000_000)
+    }
+
+    /// Whole wall-clock milliseconds since [`Wall::UNIX_EPOCH`].
+    pub fn from_wall(wall: Wall) -> Result<Timestamp, TimeOverflow> {
+        Timestamp::from_millis(wall.to_nanos() / 1_000_000)
     }
 
     /// The time of a duration, in nanoseconds.

@@ -53,7 +53,7 @@ const route = origin.route(Moq.Path.from("state"));
 const track = route.broadcast.createTrack("state", { timescale: Moq.Time.Timescale.MILLI });
 if (!track) throw new Error("state track already exists");
 const state = new Snapshot.Producer({ track });
-state.update({ online: true, room: "demo" }, next(track, Moq.Time.Timestamp.now()));
+state.update({ online: true, room: "demo" }, next(track, Moq.Time.Timestamp.fromInstant(Moq.Clock.now())));
 route.announce();
 ```
 

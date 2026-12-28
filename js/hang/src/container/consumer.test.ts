@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Duration, type Installed } from "@moq/clock";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
@@ -715,8 +715,8 @@ test("Consumer index spans MoQ frames for keyframe detection", async () => {
 	const consumer = new Consumer(replay(track), { format: multiFormat, delay: { max: Duration.millis(500) } });
 
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.now() }); // first MoQ frame → 3 samples
-	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.now() }); // second MoQ frame → 3 samples
+	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.fromInstant(now()) }); // first MoQ frame → 3 samples
+	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.fromInstant(now()) }); // second MoQ frame → 3 samples
 	group.finish();
 	track.finish();
 	track.close();
@@ -1213,11 +1213,11 @@ test("Consumer keeps a trailing duration marker internal", async () => {
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({
 		payload: encodeLegacyFrame(0, new Uint8Array([0xde, 0xad])),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.writeFrame({
 		payload: encodeLegacyFrame(33_000, new Uint8Array()),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.finish();
 	track.finish();
@@ -1243,11 +1243,11 @@ test("Consumer reads a leading marker as an end and keeps the first media keyfra
 	const group = hooks.createEmpty(track, 0n);
 	group.writeFrame({
 		payload: encodeLegacyFrame(20_000, new Uint8Array()),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.writeFrame({
 		payload: encodeLegacyFrame(20_000, new Uint8Array([0xde, 0xad])),
-		timestamp: Time.Timestamp.now(),
+		timestamp: Time.Timestamp.fromInstant(now()),
 	});
 	group.finish();
 	track.finish();
@@ -1679,8 +1679,8 @@ test("Consumer handles empty decode result without deadlock", async () => {
 	const consumer = new Consumer(replay(track), { format: emptyThenValid, delay: { max: Duration.millis(500) } });
 
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.now() }); // empty decode
-	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.now() }); // valid decode
+	group.writeFrame({ payload: new Uint8Array([0x01]), timestamp: Time.Timestamp.fromInstant(now()) }); // empty decode
+	group.writeFrame({ payload: new Uint8Array([0x02]), timestamp: Time.Timestamp.fromInstant(now()) }); // valid decode
 	group.finish();
 	track.finish();
 	track.close();
@@ -1704,7 +1704,7 @@ test("Consumer preserves empty media from formats without endpoint markers", asy
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(), { format, delay: { max: Duration.millis(500) } });
 	const group = hooks.createEmpty(track, 0n);
-	group.writeFrame({ payload: new Uint8Array([1]), timestamp: Time.Timestamp.now() });
+	group.writeFrame({ payload: new Uint8Array([1]), timestamp: Time.Timestamp.fromInstant(now()) });
 	group.finish();
 	track.finish();
 	track.close();

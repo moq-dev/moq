@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
+import { Duration, Instant, now, Wall, yieldNow } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import * as fc from "fast-check";
@@ -3925,7 +3925,7 @@ test("largest ends at the declared end while the producer stays open", async () 
 	const subscriber = producer.subscribe();
 
 	const group = hooks.appendNext(producer);
-	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.fromInstant(now()) });
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
 
 	// The end is reached, but the open group can still raise the largest.
@@ -3943,7 +3943,7 @@ test("skipping the largest settles the reader at the declared end", async () => 
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
 	const group = hooks.appendNext(producer);
-	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.fromInstant(now()) });
 	producer.finishAt({ group: 1n, frame: 0 });
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
 	const ended = subscriber.largest();
@@ -3989,7 +3989,7 @@ test("a recreated largest group is reported before the end", async () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = producer.subscribe();
 	// The recreated group carries the same content, timestamps included.
-	const timestamp = Timestamp.now();
+	const timestamp = Timestamp.fromInstant(now());
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("a"), timestamp });
 	hooks.abortGroup(first, new Error("cut"));
@@ -4135,7 +4135,7 @@ test("largest survives a mirror replay of a group with a shed front", async () =
 
 	const group = hooks.appendNext(producer);
 	for (let i = 0; i < 40; i++) {
-		group.writeFrame({ payload: new Uint8Array(1024 * 1024), timestamp: Timestamp.now() });
+		group.writeFrame({ payload: new Uint8Array(1024 * 1024), timestamp: Timestamp.fromInstant(now()) });
 	}
 
 	// Subscribing now replays into a fresh sink; shedding leaves the absolute live edge intact.

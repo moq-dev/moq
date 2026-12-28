@@ -135,10 +135,6 @@ pub fn compare(one: Timestamp, other: Timestamp) -> Option<Ordering> {
 	one.partial_cmp(&other)
 }
 
-pub fn from_duration(it: Duration) -> Option<Timestamp> {
-	it.try_into().ok()
-}
-
 pub fn to_duration(it: Timestamp) -> Option<Duration> {
 	it.try_into().ok()
 }

@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn clock_timestamps_round_trip_whole_millis_from_their_own_zero() {
+	for millis in [0, 1, 1_700_000_000_123, u64::MAX / 1_000_000] {
+		let elapsed = Duration::from_millis(millis);
+		let instant = Instant::ZERO.checked_add(elapsed).unwrap();
+		let wall = Wall::UNIX_EPOCH + elapsed;
+		let monotonic = Timestamp::from_instant(instant).unwrap();
+		let unix = Timestamp::from_wall(wall).unwrap();
+		assert_eq!(monotonic, Timestamp::from_millis(millis).unwrap());
+		assert_eq!(unix, monotonic);
+		assert_eq!(Instant::ZERO.checked_add(monotonic.try_into().unwrap()), Some(instant));
+		assert_eq!(Wall::UNIX_EPOCH + Duration::try_from(unix).unwrap(), wall);
+	}
+}
+
+#[test]
+fn clock_timestamps_round_down_even_at_the_last_nanosecond() {
+	let last = Duration::from_nanos(u64::MAX);
+	let expected = Timestamp::from_millis(u64::MAX / 1_000_000).unwrap();
+	assert_eq!(
+		Timestamp::from_instant(Instant::ZERO.saturating_add(last)),
+		Ok(expected)
+	);
+	assert_eq!(Timestamp::from_wall(Wall::UNIX_EPOCH + last), Ok(expected));
+}
+
+#[test]
+fn duration_timestamps_round_trip_through_the_nanosecond_limit() {
+	for nanos in [0, 1, MAX_TIMESTAMP] {
+		let elapsed = Duration::from_nanos(nanos);
+		let timestamp = Timestamp::from_duration(elapsed).unwrap();
+		assert_eq!(timestamp.scale(), Some(Timescale::NANO));
+		assert_eq!(Duration::try_from(timestamp).unwrap(), elapsed);
+	}
+	assert!(Timestamp::from_duration(Duration::from_nanos(MAX_TIMESTAMP + 1)).is_err());
+	assert!(Timestamp::from_duration(Duration::MAX).is_err());
+}
+
+#[test]
 fn test_from_secs() {
 	let time = Timestamp::from_secs(5).unwrap();
 	assert_eq!(time.scale(), Some(Timescale::SECOND));

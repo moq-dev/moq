@@ -27,11 +27,11 @@ A JSON value is published over a [`@moq/net`](https://www.npmjs.com/package/@moq
 
 ```ts
 import { Snapshot, next } from "@moq/json";
-import { Time } from "@moq/net";
+import { Clock, Time } from "@moq/net";
 
 // Publish: each update supersedes the last.
 const producer = new Snapshot.Producer({ track });
-producer.update({ hello: "world" }, next(track, Time.Timestamp.now()));
+producer.update({ hello: "world" }, next(track, Time.Timestamp.fromInstant(Clock.now())));
 
 // Consume: each state in order, with the timestamp of the frame that produced it. The consumer
 // subscribes to the track itself; pass `broadcast.track(name)` for a remote one.
@@ -54,11 +54,11 @@ An ordered log of self-contained records, one JSON value per frame, all riding a
 
 ```ts
 import { Stream } from "@moq/json";
-import { Time } from "@moq/net";
+import { Clock, Time } from "@moq/net";
 
 const producer = new Stream.Producer({ track });
-producer.append({ event: "started" }, Time.Timestamp.now());
-producer.append({ event: "stopped" }, Time.Timestamp.now());
+producer.append({ event: "started" }, Time.Timestamp.fromInstant(Clock.now()));
+producer.append({ event: "stopped" }, Time.Timestamp.fromInstant(Clock.now()));
 
 const consumer = new Stream.Consumer({ track });
 for await (const { value, at } of consumer) {
@@ -72,11 +72,11 @@ Push records at the back and retire them from the front. A reader gets the first
 
 ```ts
 import { Window, next } from "@moq/json";
-import { Time } from "@moq/net";
+import { Clock, Time } from "@moq/net";
 
 const producer = new Window.Producer<number>({ track });
 const consumer = new Window.Consumer<number>({ track });
-producer.push(42, next(track, Time.Timestamp.now()));
+producer.push(42, next(track, Time.Timestamp.fromInstant(Clock.now())));
 console.log(await consumer.next());
 consumer.close();
 producer.finish();

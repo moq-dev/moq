@@ -2,9 +2,11 @@
 
 use std::cmp::Ordering;
 
+use kio::clock::{Instant, Wall};
+
 use super::codec::{
-    Decoder, Form, Timescale, Timestamp, Writer, compare, decode_error, encode_error, from_duration, scale_shown, session,
-    size, stream, time_shown, to_duration,
+    Decoder, Form, Timescale, Timestamp, Writer, compare, decode_error, encode_error, scale_shown, session, size, stream,
+    time_shown, to_duration,
 };
 use super::script::{Script, put, put_bool, put_duration, put_option, put_text};
 
@@ -183,7 +185,10 @@ fn times(script: &mut Script<'_>, out: &mut Vec<u8>) -> Option<()> {
     if let Some(duration) = duration {
         put_duration(out, duration);
     }
-    put_time(out, from_duration(script.duration()));
+    let elapsed = script.duration();
+    put_time(out, Timestamp::from_duration(elapsed).ok());
+    put_time(out, Timestamp::from_instant(Instant::ZERO.saturating_add(elapsed)).ok());
+    put_time(out, Timestamp::from_wall(Wall::UNIX_EPOCH.saturating_add(elapsed)).ok());
     // Often of the same scale, or the same moment in another.
     let other = match script.below(4) {
         0 | 1 => {

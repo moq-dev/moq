@@ -808,7 +808,10 @@ describe("cross-broadcast renditions", () => {
 		const origin = new Signal<Moq.Origin.Reader>(scoped);
 		const name = Path.from("room/main.hang");
 		const local = defined(publish(scoped, name).createTrack("local", { timescale: Moq.Time.Timescale.MILLI }));
-		local.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+		local.writeFrame({
+			payload: new TextEncoder().encode("frame"),
+			timestamp: Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
+		});
 		const source = new Broadcast({
 			origin,
 			name,
@@ -1195,9 +1198,10 @@ describe("wildcard renditions", () => {
 
 			if (!request) throw new Error("expected a request");
 			const job = request.route({ hidden: true });
-			job.broadcast
-				.createTrack("video", { timescale: Moq.Time.Timescale.MILLI })
-				.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+			job.broadcast.createTrack("video", { timescale: Moq.Time.Timescale.MILLI }).writeFrame({
+				payload: new TextEncoder().encode("frame"),
+				timestamp: Moq.Time.Timestamp.fromInstant(Moq.Clock.now()),
+			});
 			job.announce();
 			const produced = job.broadcast;
 			await waitFor(

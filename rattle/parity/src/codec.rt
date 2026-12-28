@@ -141,10 +141,6 @@ pub fn compare(one: Timestamp, other: Timestamp) -> Option<Ordering> {
     one.compare(other)
 }
 
-pub fn from_duration(it: Duration) -> Option<Timestamp> {
-    Timestamp::from_duration(it).ok()
-}
-
 pub fn to_duration(it: Timestamp) -> Option<Duration> {
     it.to_duration().ok()
 }
