@@ -4412,7 +4412,13 @@ export class Producer {
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
 		if (at >= departed.length || (above !== undefined && departed[at].start >= above)) return;
-		departed.splice(at, 1);
+		const [shadowed] = departed.splice(at, 1);
+		// A wait above the evicted key can still depend on the forgotten arrival. Invalidate
+		// its cached deadline even when the eviction itself already signalled a change.
+		for (const sink of this.#sinks) {
+			move(sink, shadowed.start);
+			sink.timelineChanged.update((revision) => revision + 1);
+		}
 	}
 
 	// Where group `key` must start and the start above it its frames and end stay below: the
