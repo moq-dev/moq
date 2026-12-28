@@ -27,10 +27,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
   `stats-grant-publisher-id`, `stats-scoped-per-level`,
   `retire-private-cross-crate-features`, `narrow-rust-crate-roots`.
-- **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: `js-app-api-redesign`
-  (unified `@moq/{watch,publish,room}` `Connection`/source, writable `Signal`
-  controls, symmetric `Local`/`Member`, unified `@moq/publish` `out.error`,
-  required telemetry/DVR fields), `js-022-additive-shims`,
+- **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: `js-022-additive-shims`,
   `js-opaque-zod-schemas`,
   `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,

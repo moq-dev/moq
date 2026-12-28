@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast.ts";
+import type { BroadcastReader } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
 import { decoderConfigKey } from "./config.ts";
@@ -20,7 +20,7 @@ export type Target = {
 /** Signals the source reads. */
 export type SourceInput = {
 	/** The broadcast to read audio from. */
-	broadcast: Getter<Broadcast | undefined>;
+	broadcast: Getter<BroadcastReader | undefined>;
 
 	/** The desired audio rendition or language. */
 	target: Getter<Target | undefined>;
@@ -81,9 +81,9 @@ export class Source {
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
-	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	readonly #from = new Signal<BroadcastReader | undefined>(undefined);
 	/** The broadcast whose catalog the selection came from, set with it. @internal */
-	readonly from: Getter<Broadcast | undefined> = this.#from;
+	readonly from: Getter<BroadcastReader | undefined> = this.#from;
 	readonly #snapshot = new Signal<number | undefined>(undefined);
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;

@@ -102,7 +102,7 @@ const video = new Publish.Signals.Computed((effect) => effect.get(camera.out.sou
 const capture = new Publish.Video.Capture({ source: video, orientation: camera.out.orientation });
 
 const broadcast = new Publish.Broadcast({
-    origin: connection.origin,
+    connection,
     enabled: true,
     name: Publish.Net.Path.from("alice.hang"),
     display: capture.out.display,
@@ -110,13 +110,17 @@ const broadcast = new Publish.Broadcast({
 });
 
 // Video encodes while enabled. Audio buffers raw PCM until someone subscribes.
-// Pass `onDemand: "off"` to the broadcast to encode both continuously.
+// Set `broadcast.onDemand` to "off" to encode both continuously.
 new Publish.Video.Encoder("video/hd", { broadcast, capture, enabled: true });
 new Publish.Video.Encoder("video/sd", { broadcast, capture, enabled: true, config: { maxScale: 0.25 } });
 const audioSource = new Publish.Signals.Computed((effect) => effect.get(microphone.out.source)?.audio);
 const audioCapture = new Publish.Audio.Capture({ source: audioSource });
 new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: true });
 ```
+
+The encoders split the connection's send bandwidth estimate. To publish without a `connection`, pass an `origin` you serve yourself, with an optional `bandwidth` estimate.
+
+`broadcast.out.error` is the broadcast's own failure or the first among its encoders, and `<moq-publish>` reports capture and encoder failures alike on `el.out.error`.
 
 For a [custom preview](/lib/js/watch#custom-rendering), use `Publish.latestFrame(effect, capture.out.frames)`. Note that browser screen capture must be constructed inside a user gesture, and audio capture activates after the first page interaction.
 

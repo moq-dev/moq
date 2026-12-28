@@ -4,8 +4,10 @@ import { Report, Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { type Destination, type DestinationInput, destination } from "./destination.ts";
+import { asError } from "./error.ts";
 import { end, type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
@@ -16,31 +18,10 @@ import { thumbnail } from "./video/thumbnail.ts";
 const VIDEO_REFRESH = { ratio: 2 };
 
 /**
- * Signals the broadcast reads. Whoever owns the backing Signal (the element, or another component
- * whose output is wired in, e.g. a Video.Capture's `display`) does the writing.
+ * Signals the broadcast reads: where it publishes, plus what a capture reports about its picture.
+ * Whoever owns the backing Signal does the writing.
  */
-export type BroadcastInput = {
-	/**
-	 * The origin to publish into. Independent of any connection: whichever sessions serve the
-	 * origin announce the broadcast, and it survives their reconnects.
-	 */
-	origin: Getter<Moq.Origin.Table | undefined>;
-
-	/** Whether to create the broadcast. Defaults to true. */
-	enabled: Getter<boolean>;
-
-	/**
-	 * Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
-	 * see or subscribe to it. The flip rather than a gate on creating it: tracks can be
-	 * populated while this is false, then announced once ready. The catalog is served from the
-	 * first announce, so its first snapshot is the one current at announce time.
-	 * Turning it off withdraws the route, and turning it back on continues the same stream.
-	 */
-	announce: Getter<boolean>;
-
-	/** The broadcast name. */
-	name: Getter<Moq.Path.Valid>;
-
+export type BroadcastInput = DestinationInput & {
 	/**
 	 * The captured picture size, shared by all video renditions. Usually wired from a
 	 * Video.Capture's `display` output. The catalog display swaps it for a quarter-turn `rotation`,
@@ -56,11 +37,32 @@ export type BroadcastInput = {
 		| undefined
 	>;
 
-	/** Whether the video should be flipped horizontally on playback. Catalog video-section metadata. */
-	flip: Getter<boolean>;
-
-	/** Clockwise video rotation in degrees. Catalog video-section metadata. */
+	/**
+	 * Clockwise video rotation in degrees. Usually wired from a Video.Capture's `rotation` output.
+	 * Catalog video-section metadata.
+	 */
 	rotation: Getter<number>;
+};
+
+/** The broadcast's writable settings: set one any time, or pass a Signal to share it. */
+export type BroadcastControls = {
+	/** Whether to create the broadcast. Defaults to true. */
+	enabled: Signal<boolean>;
+
+	/**
+	 * Whether to announce the broadcast. Defaults to true. Until it is announced nobody can
+	 * see or subscribe to it. The flip rather than a gate on creating it: tracks can be
+	 * populated while this is false, then announced once ready. The catalog is served from the
+	 * first announce, so its first snapshot is the one current at announce time.
+	 * Turning it off withdraws the route, and turning it back on continues the same stream.
+	 */
+	announce: Signal<boolean>;
+
+	/** The broadcast name. */
+	name: Signal<Moq.Path.Valid>;
+
+	/** Whether the video should be flipped horizontally on playback. Catalog video-section metadata. */
+	flip: Signal<boolean>;
 
 	/**
 	 * How long, in milliseconds, a superseded group of this broadcast's media tracks stays fresh,
@@ -73,24 +75,14 @@ export type BroadcastInput = {
 	 * shortens how far back a fetch can reach. A track's max age is fixed when it is created,
 	 * so changing this publishes a new network broadcast.
 	 */
-	maxAge: Getter<Duration | null | undefined>;
+	maxAge: Signal<Duration | null | undefined>;
 
 	/**
 	 * Whether to publish a stats track and name it in the catalog's `stats` section. Defaults to
 	 * false. The track reports each rendition's {@link Rendition.stats} under its ID, plus the
 	 * connection's transport counters and PROBE round-trip time, about once a second while someone subscribes.
 	 */
-	stats: Getter<boolean>;
-
-	/**
-	 * The connection's PROBE estimates, whose round-trip time the stats track reports. Observed only
-	 * while the stats track has a subscriber, since observing it asks the peer for PROBE updates.
-	 */
-	probe: Getter<Moq.Connection.Probe | undefined>;
-	/** Transport counters observed while the report has a subscriber. */
-	sample: Getter<Moq.Connection.Sample | undefined>;
-	/** The wire transport carrying the reporting connection. */
-	transport?: Getter<Moq.Connection.Transport | undefined>;
+	stats: Signal<boolean>;
 
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition's `broadcast`
@@ -100,17 +92,19 @@ export type BroadcastInput = {
 	 *
 	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
 	 */
-	echoPath: Getter<Moq.Path.Relative | undefined>;
+	echoPath: Signal<Moq.Path.Relative | undefined>;
 
 	/** Offer JPEG stills on demand from the first enabled video encoder. Defaults to true. */
-	thumbnail?: Getter<boolean>;
+	thumbnail: Signal<boolean>;
 
 	/** Which renditions wait for a subscriber before encoding. Defaults to `"retain"`. */
-	onDemand: Getter<OnDemand>;
+	onDemand: Signal<OnDemand>;
 };
 
-/** Constructor options for {@link Broadcast}. */
-export type BroadcastProps = Inputs<BroadcastInput>;
+/** Constructor options for {@link Broadcast}: where to publish, the capture's wires, and the settings. */
+export type BroadcastProps = Destination &
+	Inputs<Omit<BroadcastInput, keyof DestinationInput>> &
+	SignalInputs<BroadcastControls>;
 
 /** Signals the broadcast derives. */
 export type BroadcastOutput = {
@@ -134,9 +128,15 @@ export type BroadcastOutput = {
 	/**
 	 * The registered renditions keyed by catalog ID, replaced on every registration and removal.
 	 * Read-only views: their producers keep writing config and stats and own their teardown.
-	 * Always present on a broadcast; optional for existing implementations.
 	 */
-	renditions?: Getter<ReadonlyMap<string, RenditionInfo>>;
+	renditions: Getter<ReadonlyMap<string, RenditionInfo>>;
+
+	/**
+	 * Why the broadcast or one of its renditions stopped: the first failure still standing, or undefined
+	 * while everything is healthy. The other renditions keep publishing; read each one's `error` in
+	 * {@link renditions} to tell them apart, and retry through its producer, such as an encoder's `retry()`.
+	 */
+	error: Getter<Error | undefined>;
 };
 
 /**
@@ -179,16 +179,39 @@ function longestGroup(effect: Effect, renditions: ReadonlyMap<string, Rendition<
  * import { Broadcast } from "@moq/publish";
  * import { type Connection, Path } from "@moq/net";
  * declare const connection: Connection;
- * const broadcast = new Broadcast({ origin: connection.origin, name: Path.from("alice.hang") });
+ * const broadcast = new Broadcast({ connection, name: Path.from("alice.hang") });
  * // Call broadcast.close() when publishing ends.
  * ```
  */
-export class Broadcast {
+export class Broadcast implements Readonly<BroadcastControls> {
 	/** The catalog track name served to subscribers. */
 	static readonly CATALOG_TRACK = Catalog.TRACK;
 
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<BroadcastInput>;
+
+	/** Whether to create the broadcast. See {@link BroadcastControls.enabled}. */
+	readonly enabled: Signal<boolean>;
+	/** Whether to announce the broadcast. See {@link BroadcastControls.announce}. */
+	readonly announce: Signal<boolean>;
+	/** The broadcast name. */
+	readonly name: Signal<Moq.Path.Valid>;
+	/** Whether the video should be flipped horizontally on playback. */
+	readonly flip: Signal<boolean>;
+	/** How long a superseded media group stays fetchable. See {@link BroadcastControls.maxAge}. */
+	readonly maxAge: Signal<Duration | null | undefined>;
+	/** Whether to publish a stats track. See {@link BroadcastControls.stats}. */
+	readonly stats: Signal<boolean>;
+	/**
+	 * Where viewers may publish feedback. See {@link BroadcastControls.echoPath}.
+	 *
+	 * @deprecated 0.23.0 replaces `.echo` broadcasts with `feedbackPath` over `LISTEN`/`PUBLISH`.
+	 */
+	readonly echoPath: Signal<Moq.Path.Relative | undefined>;
+	/** Whether to offer JPEG stills on demand. */
+	readonly thumbnail: Signal<boolean>;
+	/** Which renditions wait for a subscriber before encoding. See {@link OnDemand}. */
+	readonly onDemand: Signal<OnDemand>;
 
 	/**
 	 * The catalog, editable at any time regardless of whether anyone is subscribed. The base
@@ -208,8 +231,8 @@ export class Broadcast {
 		renditions: this.#renditions as Getter<ReadonlyMap<string, RenditionInfo>>,
 	};
 
-	/** The network broadcast, the group length it declared, and the registered renditions, read-only. */
-	readonly out: Readonlys<BroadcastOutput> = this.#out;
+	/** The derived outputs, read-only. */
+	readonly out: Readonlys<BroadcastOutput>;
 
 	// The writable signals backing each Rendition's read-only `track` and `slot`, keyed by name.
 	// A static network track is exposed here while it is open. On-demand gates non-audio tracks
@@ -227,26 +250,39 @@ export class Broadcast {
 	#listed = new Map<string, Listing>();
 	readonly #thumbnailNames = new Set<string>();
 
+	// Why the origin refused the current name.
+	readonly #refused = new Signal<Error | undefined>(undefined);
+
 	readonly #started = now();
 	#signals = new Effect();
 
-	constructor(props?: BroadcastProps) {
+	constructor(props: BroadcastProps) {
 		this.in = {
-			origin: getter(props?.origin),
-			enabled: getter(props?.enabled ?? true),
-			announce: getter(props?.announce ?? true),
-			name: getter(props?.name ?? Moq.Path.empty()),
-			display: getter(props?.display),
-			flip: getter(props?.flip ?? false),
-			rotation: getter(props?.rotation ?? 0),
-			maxAge: getter(props?.maxAge),
-			stats: getter(props?.stats ?? false),
-			probe: getter(props?.probe),
-			sample: getter(props?.sample),
-			transport: getter(props?.transport),
-			echoPath: getter(props?.echoPath),
-			thumbnail: getter(props?.thumbnail ?? true),
-			onDemand: getter(props?.onDemand ?? "retain"),
+			...destination(props),
+			display: getter(props.display),
+			rotation: getter(props.rotation ?? 0),
+		};
+		this.enabled = Signal.from(props.enabled ?? true);
+		this.announce = Signal.from(props.announce ?? true);
+		this.name = Signal.from(props.name ?? Moq.Path.empty());
+		this.flip = Signal.from(props.flip ?? false);
+		this.maxAge = Signal.from(props.maxAge);
+		this.stats = Signal.from(props.stats ?? false);
+		this.echoPath = Signal.from(props.echoPath);
+		this.thumbnail = Signal.from(props.thumbnail ?? true);
+		this.onDemand = Signal.from<OnDemand>(props.onDemand ?? "retain");
+
+		this.out = {
+			...this.#out,
+			error: this.#signals.computed((effect) => {
+				const refused = effect.get(this.#refused);
+				if (refused) return refused;
+				for (const rendition of effect.get(this.#renditions).values()) {
+					const error = effect.get(rendition.error);
+					if (error) return error;
+				}
+				return undefined;
+			}),
 		};
 
 		this.#signals.run(this.#runCatalog.bind(this));
@@ -254,7 +290,7 @@ export class Broadcast {
 		this.#signals.run(this.#run.bind(this));
 
 		const device = this.#signals.computed((effect) => {
-			if (this.in.thumbnail && !effect.get(this.in.thumbnail)) return;
+			if (!effect.get(this.thumbnail)) return;
 			for (const rendition of effect.get(this.#renditions).values()) {
 				const capture = rendition.capture && effect.get(rendition.capture);
 				if (capture) return capture;
@@ -272,15 +308,7 @@ export class Broadcast {
 				name = `thumbnail/${++revision}`;
 			} while (taken.has(name) || this.#thumbnailNames.has(name));
 			this.#thumbnailNames.add(name);
-			thumbnail(
-				effect,
-				active,
-				this.catalog,
-				capture,
-				effect.get(this.in.rotation),
-				effect.get(this.in.flip),
-				name,
-			);
+			thumbnail(effect, active, this.catalog, capture, effect.get(this.in.rotation), effect.get(this.flip), name);
 		});
 	}
 
@@ -356,7 +384,7 @@ export class Broadcast {
 	// Keep the base catalog sections in sync with the registered renditions, leaving extension sections
 	// alone. A section with zero defined configs is deleted.
 	#runCatalog(effect: Effect) {
-		const enabled = effect.get(this.in.enabled);
+		const enabled = effect.get(this.enabled);
 		const renditions = effect.get(this.#renditions);
 		const publication = effect.get(this.#publication);
 		if (publication) effect.get(publication.renames);
@@ -391,7 +419,7 @@ export class Broadcast {
 		}
 
 		const display = effect.get(this.in.display);
-		const flip = effect.get(this.in.flip);
+		const flip = effect.get(this.flip);
 		const rotation = effect.get(this.in.rotation);
 
 		// Fixed by the first listing of video or audio, since an export numbers segments on it.
@@ -447,9 +475,9 @@ export class Broadcast {
 	// Solicit feedback in the catalog's `echo` section. A path above the root names no broadcast, and a
 	// viewer refuses the whole catalog for it, so it is left out instead.
 	#runEcho(effect: Effect) {
-		const path = effect.get(this.in.echoPath);
+		const path = effect.get(this.echoPath);
 		if (path === undefined) return;
-		const name = effect.get(this.in.name);
+		const name = effect.get(this.name);
 		if (Moq.Path.tryResolve(name, path) === undefined) {
 			console.warn(
 				`not soliciting feedback: echo path ${JSON.stringify(path)} walks above the root from ${name} or exceeds the path limits`,
@@ -469,7 +497,7 @@ export class Broadcast {
 	// Name the stats track in the catalog and write a report every interval while someone subscribes.
 	// The track lives as long as the network broadcast, so disabling stats only stops reporting.
 	#runStats(effect: Effect, report: () => Report.Writer<Stats.Snapshot, Stats.SnapshotInput>) {
-		if (!effect.get(this.in.stats)) return;
+		if (!effect.get(this.stats)) return;
 		const writer = report();
 
 		this.catalog.mutate((catalog) => {
@@ -506,7 +534,7 @@ export class Broadcast {
 				this.#started,
 				this.in.probe.peek(),
 				this.in.sample.peek(),
-				this.in.transport?.peek(),
+				this.in.transport.peek(),
 			),
 			renditions,
 		};
@@ -536,12 +564,12 @@ export class Broadcast {
 	}
 
 	#run(effect: Effect) {
-		const values = effect.getAll([this.in.enabled, this.in.origin]);
+		const values = effect.getAll([this.enabled, this.in.origin]);
 		if (!values) return;
 		const [_enabled, origin] = values;
 
-		const name = effect.get(this.in.name);
-		const maxAge = effect.get(this.in.maxAge);
+		const name = effect.get(this.name);
+		const maxAge = effect.get(this.maxAge);
 		if (Catalog.detectFormat(name) === undefined) {
 			console.warn(
 				`You should append .hang to broadcast name ${JSON.stringify(name)} to make the catalog format explicit.`,
@@ -552,7 +580,15 @@ export class Broadcast {
 		// broadcast and new subscriptions land on the same producer. Hidden until the catalog is
 		// served. The route mints one identity, kept across withdraw and announce, so toggling
 		// `announce` continues the same stream for viewers; a new route is a new stream.
-		const route = origin.route(name, { hidden: true });
+		let route: Moq.Origin.Route;
+		try {
+			route = origin.route(name, { hidden: true });
+		} catch (error) {
+			// Such as a name past the wire limits, or outside a scoped origin.
+			effect.set(this.#refused, asError(error), undefined);
+			console.error("failed to publish the broadcast", name, error);
+			return;
+		}
 		const broadcast = route.broadcast;
 		effect.cleanup(() => route.close());
 
@@ -585,7 +621,7 @@ export class Broadcast {
 
 		let serving = false;
 		effect.run((inner) => {
-			if (!inner.get(this.in.announce)) {
+			if (!inner.get(this.announce)) {
 				route.withdraw();
 				return;
 			}
@@ -684,7 +720,7 @@ export class Broadcast {
 					}
 					const idle =
 						rendition.kind !== "audio" &&
-						gate.get(this.in.onDemand) === "all" &&
+						gate.get(this.onDemand) === "all" &&
 						!gate.get(served.demand().wanted);
 					handle.track.set(idle ? undefined : served);
 					if (entry.slot.prepared.peek()?.track === served) entry.slot.prepared.set(undefined);

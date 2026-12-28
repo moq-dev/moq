@@ -25,6 +25,12 @@ export type MicrophoneOutput = {
 	state: Getter<State>;
 	/** The live microphone track, otherwise undefined. */
 	source: Getter<Media | undefined>;
+	/**
+	 * What the browser reported once the device could not be opened or reopened, also in `state`. Clears on
+	 * the next attempt. A refused permission is the user's choice rather than an error: `state` reports
+	 * it as `dismissed`.
+	 */
+	error: Getter<Error | undefined>;
 };
 
 /** Captures audio from a microphone, tracking the available devices. */
@@ -42,6 +48,7 @@ export class Microphone {
 	readonly #out = {
 		state: this.#state.state,
 		source: this.#state.source,
+		error: this.#state.error,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<MicrophoneOutput> = this.#out;

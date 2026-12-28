@@ -84,10 +84,8 @@ test("indicators follow a swapped connection while the broadcast is unchanged", 
 	const viewer = {
 		video: player.video,
 		audio: player.audio,
-		broadcast: player.broadcast,
-		controls: player.in,
-		connection: refusing,
-		out: { connection: active },
+		controls: player.controls,
+		out: { connection: active, broadcast: player.out.broadcast },
 	};
 
 	const effect = new Effect();

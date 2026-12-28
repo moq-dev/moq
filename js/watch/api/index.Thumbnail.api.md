@@ -32,7 +32,7 @@ export namespace Thumbnail {
 		readonly out: Readonlys<Thumbnail.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		target: Getter<ThumbnailBox | undefined>;
 	};
 	export type SourceOutput = {

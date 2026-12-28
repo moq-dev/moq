@@ -46,7 +46,7 @@ let sources = 0;
 function watchBroadcast(catalog: Signal<Catalog.Root>): Broadcast {
 	const media = closedConsumer(`source-${sources++}`);
 	return {
-		in: { name: new Signal(Moq.Path.from("watched")) },
+		path: new Signal(Moq.Path.from("watched")),
 		out: { catalog, active: new Signal(undefined) },
 		relativeBroadcast: () => media,
 		origin: new Signal(undefined),
@@ -390,7 +390,8 @@ async function guardedPlayback(
 		backup !== undefined ? { backup: config({ codec: "vp8", preference: -1 }), video } : { video };
 	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
+		path: new Signal(Moq.Path.from("watched")),
+		sync: new Signal(undefined),
 		out: { catalog, active },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
 		origin: new Signal(undefined),
@@ -2588,7 +2589,8 @@ it("switching away from a referenced rendition keeps its measured bitrate", asyn
 		},
 	});
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { name: new Signal(Moq.Path.from("room/ladder")), sync: new Signal(undefined) },
+		path: new Signal(Moq.Path.from("room/ladder")),
+		sync: new Signal(undefined),
 		out: { catalog, active: new Signal<Moq.Broadcast.Consumer | undefined>(ladderConsumer) },
 		relativeBroadcast: (effect: Effect, rel?: Moq.Path.Relative) => {
 			if (!rel) return ladderConsumer;

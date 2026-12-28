@@ -55,7 +55,7 @@ function setup(initial: SourceType = "camera") {
 
 	Announce.run(effect, announcing, {
 		camera,
-		onCameraError: () => source.set(undefined),
+		onStartupError: () => source.set(undefined),
 		mode,
 		source: effect.computed((effect) => (effect.get(connected) ? effect.get(source) : undefined)),
 		video,
@@ -189,7 +189,7 @@ test("capture gaps keep the broadcast identity and its track sequences", async (
 	await start(env);
 	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer");
-	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.in.name.peek());
+	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.name.peek());
 	if (!request) throw new Error("expected a follower");
 	const identity = request.active.peek()?.identity;
 	const active: boolean[] = [];

@@ -12,6 +12,7 @@ import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record, watch } from "./recording.test-util.ts";
 import * as captions from "./text/captions.ts";
+import type * as Video from "./video/index.ts";
 
 // Captions render through media-captions, which needs a real DOM: note what each frame shows instead.
 const shown: { at: number; text: string[] }[] = [];
@@ -66,7 +67,7 @@ async function play(
 		device: ReturnType<typeof browser>;
 		player: InstanceType<typeof Player>;
 		paused: Signal<boolean>;
-		visible: Signal<"always" | "never">;
+		visible: Signal<Video.Visible>;
 		mode: Signal<"live" | "dvr">;
 	}) => Promise<void>,
 	options: Options = {},
@@ -131,7 +132,7 @@ async function play(
 	build(recording);
 	if (!options.growing) recording.finish();
 	const paused = new Signal(false);
-	const visible = new Signal<"always" | "never">("always");
+	const visible = new Signal<Video.Visible>("always");
 	const mode = new Signal<"live" | "dvr">(options.live ? "live" : "dvr");
 	const player = new Player({
 		origin,
@@ -897,7 +898,7 @@ test("DVR priming exits refill drain without flushing once async decode outputs 
 });
 
 test("seeking requires DVR mode", () => {
-	const player = new Player({ name: NAME });
+	const player = new Player({ origin: undefined, name: NAME });
 	try {
 		expect(() => player.seek(Duration.secs(1))).toThrow();
 	} finally {

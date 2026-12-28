@@ -61,6 +61,7 @@ export default class extends HTMLElement {
 	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "invisible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
 	readonly out: {
 		readonly connection: Getter<Connection>;
+		readonly error: Getter<Error | undefined>;
 	};
 	get preview(): Preview.Mode;
 	set preview(value: Preview.Mode);

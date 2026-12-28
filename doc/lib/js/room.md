@@ -25,17 +25,15 @@ const connection = new Connection({
 });
 
 const local = new Local({
-    origin: connection.origin,
-    bandwidth: connection.allocator,
+    connection,
     identity: Path.from("alice"),
     user: { name: "Alice" },
+    enabled: true,
 });
-local.enabled.set(true);
 local.camera.enabled.set(true);
 
 const room = new Room({
-    origin: connection.origin,
-    viewers: connection.viewers,
+    connection,
     identity: Path.from("alice"),
 });
 ```
@@ -43,7 +41,7 @@ const room = new Room({
 - **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Viewers need publish access under `echoPath`: a prefix like `viewers` is shared by camera and screen, so give each player its own echo name, while `""` keeps feedback under each broadcast's own path. `echoPath` is deprecated: 0.23.0 replaces it with `feedbackPath`.
 - **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it. `local.microphone` and `local.screen.audio` have the same `error` and `retry()` for audio.
 - **Audio waiting for a gesture**: `local.microphone.blocked` and `local.screen.audio.blocked` are true while the browser holds audio capture until the page's first click or keypress, so ask the user for one.
-- **Remote participants** appear in `room.out.remotes`, keyed by participant ID. Each `Remote` exposes separate `out.camera` and `out.screen` members. Attach a canvas with `member.canvas.set(canvas)`, mute with `member.muted.set(true)`, and read stats from `member.player`.
+- **Remote participants** appear in `room.out.remotes`, keyed by participant ID. Each `Remote` exposes separate `out.camera` and `out.screen` members. Attach a canvas with `member.video.canvas.set(canvas)`, mute with `member.audio.muted.set(true)`, and read stats from `member.player`. `member.video` and `member.audio` are the player's own [controls](/lib/js/watch#without-the-element), so `volume`, `pan`, and `target` are there too.
 - **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
 - **Bundled apps and strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#hosted-assets) and [publish](/lib/js/publish#hosted-assets).
 

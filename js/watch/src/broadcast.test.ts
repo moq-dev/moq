@@ -70,7 +70,7 @@ describe("unsupported catalog", () => {
 		const logged = spyOn(console, "error").mockImplementation(() => {});
 		const catalog = new Signal<Catalog.Root | undefined>({ version: Catalog.VERSION + 1 });
 		const enabled = new Signal(true);
-		const source = new Broadcast({ catalogFormat: "manual", catalog, enabled });
+		const source = new Broadcast({ origin: undefined, catalogFormat: "manual", catalog, enabled });
 		try {
 			await waitFor(source.out.status, (value) => value === "unsupported");
 			expect(source.out.status.peek()).toBe("unsupported");
@@ -188,7 +188,7 @@ for (const driven of [true, false]) {
 			name,
 			catalogFormat: "hang",
 			enabled: true,
-			...(driven ? { tail } : {}),
+			playout: driven ? { tail } : undefined,
 		});
 		try {
 			const ready = source.out.catalog.changed();
@@ -1267,7 +1267,7 @@ describe("wildcard renditions", () => {
 describe("manual catalog", () => {
 	it("republishes a manual catalog mutated in place", async () => {
 		const owner = new Origin.Producer();
-		const catalog = new Signal<Catalog.Root>({
+		const catalog = new Signal<Catalog.Root | undefined>({
 			video: { renditions: { one: video("avc1.64001e") } },
 		} as Catalog.Root);
 		const source = new Broadcast({ origin: owner, enabled: true, catalogFormat: "manual", catalog });
@@ -1284,7 +1284,7 @@ describe("manual catalog", () => {
 
 			// The input is a signal the caller owns, so it can be updated in place.
 			catalog.mutate((c) => {
-				if (c.video) c.video.renditions.two = video("avc1.640028");
+				if (c?.video) c.video.renditions.two = video("avc1.640028");
 			});
 			await waitFor(
 				source.out.catalog,

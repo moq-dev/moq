@@ -496,7 +496,7 @@ export class Decoder {
 		const previous = outgoing ? { path: outgoing.broadcast.path, consumer: outgoing.consumer } : this.#retired;
 		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
-		const feedback: Key = { path: broadcast.in.name.peek(), id: track };
+		const feedback: Key = { path: broadcast.path.peek(), id: track };
 		const catalogActive = broadcast.out.active.peek();
 		const rendition = new Rendition({
 			onFrame: (track, frame) => {

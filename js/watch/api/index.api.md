@@ -3,31 +3,40 @@
 ```ts
 import { Bandwidth } from "@moq/net";
 import { Catalog } from "@moq/msf";
+import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
 import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
+import { GetterInit } from "@moq/signals";
 import { Inputs } from "@moq/signals";
 import { Origin } from "@moq/net";
 import { Path } from "@moq/net";
 import { Readonlys } from "@moq/signals";
 import { Root } from "@moq/hang/catalog";
+import { Signal } from "@moq/signals";
+import { SignalInputs } from "@moq/signals";
 import { Wall } from "@moq/clock";
 
-export class Broadcast {
-	constructor(props?: BroadcastProps);
-	close(): void;
-	readonly in: Readonlys<BroadcastInput>;
-	include(effect: Effect, id: string): Broadcast;
-	readonly out: Readonlys<BroadcastOutput>;
+export class Broadcast extends BroadcastReader implements Readonly<BroadcastControls> {
+	constructor(props: BroadcastProps);
+	readonly catalog: Signal<Root | undefined>;
+	readonly catalogFormat: Signal<CatalogFormat | undefined>;
+	readonly enabled: Signal<boolean>;
+	readonly follow: Signal<boolean>;
+	readonly name: Signal<Path.Valid>;
 }
 
+export type BroadcastControls = {
+	catalog: Signal<Root | undefined>;
+	catalogFormat: Signal<CatalogFormat | undefined>;
+	enabled: Signal<boolean>;
+	follow: Signal<boolean>;
+	name: Signal<Path.Valid>;
+};
+
 export type BroadcastInput = {
-	catalog: Getter<Root | undefined>;
-	catalogFormat: Getter<CatalogFormat | undefined>;
-	enabled: Getter<boolean>;
-	follow: Getter<boolean>;
-	name: Getter<Path.Valid>;
+	broadcast: Getter<import("@moq/net").Broadcast.Consumer | undefined>;
 	origin: Getter<Origin.Reader | undefined>;
 };
 
@@ -38,7 +47,20 @@ export type BroadcastOutput = {
 	status: Getter<Status>;
 };
 
-export type BroadcastProps = Inputs<BroadcastInput>;
+export type BroadcastProps = (FromBroadcast & SignalInputs<Omit<BroadcastControls, "follow" | "name">> & {
+	follow?: never;
+	name?: never;
+} | (FromConnection | FromOrigin) & SignalInputs<BroadcastControls>) & {};
+
+export class BroadcastReader {
+	protected constructor(wiring?: never);
+	close(): void;
+	readonly enabled: Getter<boolean>;
+	readonly in: Readonlys<BroadcastInput>;
+	include(effect: Effect, id: string): BroadcastReader;
+	readonly out: Readonlys<BroadcastOutput>;
+	readonly path: Getter<Path.Valid>;
+}
 
 export { BufferedRange } from "@moq/hang/container";
 
@@ -56,6 +78,24 @@ export interface Fanout<T> {
 	subscribe(effect: Effect, queue?: number): ReadableStream<T>;
 }
 
+export type FromBroadcast = {
+	broadcast: GetterInit<import("@moq/net").Broadcast.Consumer | undefined>;
+	connection?: never;
+	origin?: never;
+};
+
+export type FromConnection = {
+	broadcast?: never;
+	connection: GetterInit<Connection | undefined>;
+	origin?: never;
+};
+
+export type FromOrigin = {
+	broadcast?: never;
+	connection?: never;
+	origin: GetterInit<Origin.Reader | undefined>;
+};
+
 export * as Hang from "@moq/hang";
 
 export type Mode = "dvr" | "live";
@@ -65,13 +105,14 @@ export * as Msf from "@moq/msf";
 export * as Net from "@moq/net";
 
 export class Player {
-	constructor(props?: PlayerProps);
+	constructor(props: PlayerProps);
 	readonly audio: Audio.Decoder;
 	readonly broadcast: Broadcast;
 	close(): void;
+	readonly controls: Readonly<PlayerControls>;
 	readonly emitter: Audio.Emitter;
 	feedback(): Record<string, Echo.RenditionInput>;
-	readonly in: Readonlys<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { readonly [K in "audio" | "text" | "video" | "viewer"]: Readonlys<PlayerInput[K]> };
+	readonly in: Readonlys<PlayerInput>;
 	readonly out: Readonlys<PlayerOutput>;
 	readonly renderer: Video.Renderer;
 	reset(): void;
@@ -82,48 +123,73 @@ export class Player {
 	readonly video: Video.Decoder;
 }
 
+export type PlayerAudio = {
+	muted: Signal<boolean>;
+	pan: Signal<number | undefined>;
+	priority: Signal<number>;
+	target: Signal<Audio.Target | undefined>;
+	volume: Signal<number>;
+};
+
+export type PlayerControls = {
+	archive: Signal<Path.Valid | undefined>;
+	audio: Readonly<PlayerAudio>;
+	catalog: Signal<Root | undefined>;
+	catalogFormat: Signal<CatalogFormat | undefined>;
+	delay: Signal<Delay>;
+	enabled: Signal<boolean>;
+	follow: Signal<boolean>;
+	lookahead: Signal<Duration>;
+	mode: Signal<Mode>;
+	name: Signal<Path.Valid>;
+	paused: Signal<boolean>;
+	stretch: Signal<Duration>;
+	text: Readonly<PlayerText>;
+	video: Readonly<PlayerVideo>;
+	viewer: Readonly<PlayerViewer>;
+};
+
 export type PlayerInput = {
-	archive?: Getter<Path.Valid | undefined>;
-	audio: {
-		muted: Getter<boolean>;
-		priority: Getter<number>;
-		target: Getter<Audio.Target | undefined>;
-		volume: Getter<number>;
-	};
-	catalog: Getter<Root | undefined>;
-	catalogFormat: Getter<CatalogFormat | undefined>;
-	delay: Getter<Delay>;
-	enabled: Getter<boolean>;
-	follow: Getter<boolean>;
-	lookahead: Getter<Duration>;
-	mode?: Getter<Mode>;
-	name: Getter<Path.Valid>;
+	broadcast: Getter<import("@moq/net").Broadcast.Consumer | undefined>;
+	connection: Getter<Connection | undefined>;
 	origin: Getter<Origin.Reader | undefined>;
-	paused: Getter<boolean>;
-	stretch: Getter<Duration>;
-	text: {
-		container: Getter<HTMLElement | undefined>;
-		target: Getter<string | undefined>;
-	};
-	video: {
-		backend: Getter<Video.Backend>;
-		canvas: Getter<Video.Canvas | undefined>;
-		priority: Getter<number>;
-		target: Getter<Video.Target | undefined>;
-		visible: Getter<Video.Visible>;
-	};
-	viewer: {
-		max: Getter<number | undefined>;
-		viewers: Getter<Pick<Bandwidth.Viewers, "watch"> | undefined>;
-	};
+	viewers: Getter<Viewers | undefined>;
 };
 
 export type PlayerOutput = {
-	broadcast?: Getter<Broadcast>;
+	broadcast: Getter<BroadcastReader>;
 	grant: Getter<number | undefined>;
 };
 
-export type PlayerProps = Inputs<Omit<PlayerInput, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: Inputs<PlayerInput[K]> };
+export type PlayerProps = FromBroadcast & {
+	archive?: never;
+	follow?: never;
+	name?: never;
+	viewers?: GetterInit<Viewers | undefined>;
+} & Omit<PlayerSettings, "archive" | "follow" | "name"> | FromConnection & {
+	viewers?: never;
+} & PlayerSettings | FromOrigin & {
+	viewers?: GetterInit<Viewers | undefined>;
+} & PlayerSettings;
+
+export type PlayerSettings = SignalInputs<Omit<PlayerControls, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: SignalInputs<PlayerControls[K]> };
+
+export type PlayerText = {
+	container: Signal<HTMLElement | undefined>;
+	target: Signal<string | undefined>;
+};
+
+export type PlayerVideo = {
+	backend: Signal<Video.Backend>;
+	canvas: Signal<Video.Canvas | undefined>;
+	priority: Signal<number>;
+	target: Signal<Video.Target | undefined>;
+	visible: Signal<Video.Visible>;
+};
+
+export type PlayerViewer = {
+	max: Signal<number | undefined>;
+};
 
 export * as Signals from "@moq/signals";
 
@@ -142,7 +208,7 @@ export class Sync {
 export type SyncInput = {
 	delay: Getter<Delay>;
 	lookahead: Getter<Duration>;
-	mode?: Getter<Mode>;
+	mode: Getter<Mode>;
 	stretch: Getter<Duration>;
 };
 
@@ -155,6 +221,8 @@ export type SyncOutput = {
 };
 
 export type SyncProps = Inputs<SyncInput>;
+
+export type Viewers = Pick<Bandwidth.Viewers, "watch">;
 
 export function assets(url: URL | string): void;
 

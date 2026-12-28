@@ -130,8 +130,8 @@ export type EncoderInput = {
 	capture: Getter<Capture | undefined>;
 
 	/**
-	 * The connection's bandwidth allocator. While a subscriber is attached, audio reserves
-	 * its configured bitrate so video's share is honest. Opus follows the resulting grant while
+	 * The bandwidth allocator to draw from, or undefined (the default) for the broadcast's own. While a
+	 * subscriber is attached, audio reserves its configured bitrate so video's share is honest. Opus follows the resulting grant while
 	 * keeping that configured rate as its ceiling.
 	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
@@ -641,6 +641,7 @@ export class Encoder {
 		// Publish the resolved config; undefined (no capture) drops it from the catalog.
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
+		effect.proxy(rendition.failure, this.out.error);
 
 		// Rebuilt by {@link discard}, so nothing captured for the previous audience drains into the next.
 		effect.run((effect) => {
@@ -654,7 +655,7 @@ export class Encoder {
 				if (!capture || !effect.get(capture.out.frames)) return;
 				const format = effect.get(capture.out.format);
 				if (!format || effect.get(this.#fatal) || effect.get(this.#failures).length > 0) return;
-				const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+				const retention = effect.get(broadcast.maxAge) ?? Container.MAX_AGE;
 				const flushes: (() => void)[] = [];
 				this.#pending = { format, frames: new Backlog(retention, format.sampleRate), ended: false, flushes };
 				effect.cleanup(() => {
@@ -677,7 +678,7 @@ export class Encoder {
 				}
 
 				// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
-				const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+				const maxAge = effect.get(broadcast.maxAge) ?? Container.MAX_AGE;
 				this.#encode(maxAge, effect);
 			});
 		});
@@ -716,7 +717,7 @@ export class Encoder {
 
 			// Claim synchronously before draining a new subscriber's retained PCM. The grant
 			// itself is watched in the pipeline, so retuning never changes the claim.
-			const allocator = effect.get(this.in.bandwidth);
+			const allocator = effect.get(this.in.bandwidth) ?? effect.get(broadcast.in.bandwidth);
 			if (enabled && track && allocator && !fatal && effect.get(track.demand().wanted)) {
 				const ceiling = effect.get(this.#config)?.catalog.bitrate;
 				if (ceiling !== undefined) {
@@ -726,7 +727,7 @@ export class Encoder {
 				}
 			}
 
-			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
+			const onDemand = effect.get(broadcast.onDemand) !== "off";
 			// Only a live subscription states how far back it reaches, which sizes the replay. Other
 			// demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch, keeps the audio
 			// retained for the subscription that follows rather than replaying all of it.

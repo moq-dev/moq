@@ -128,7 +128,7 @@ const video = new Publish.Signals.Computed((effect) => effect.get(camera.out.sou
 const capture = new Publish.Video.Capture({ source: video, orientation: camera.out.orientation });
 
 const broadcast = new Publish.Broadcast({
-    origin: connection.origin,
+    connection,
     enabled: true,
     name: Publish.Net.Path.from("room/alice.hang"),
     display: capture.out.display,
@@ -153,9 +153,16 @@ audio.volume.set(0.8);
 audio.config.set({ codec: { mime: "opus", bitrate: 64_000 } });
 ```
 
+Publish to either a `connection`, which also splits its send bandwidth estimate between the encoders and
+supplies the statistics the `stats` track reports, or an `origin` you serve yourself, with optional
+`bandwidth`, `probe`, and `sample`. Settings such as `broadcast.enabled`, `broadcast.name`, and
+`broadcast.onDemand` are writable signals, seeded by the matching prop. Pass a `Signal` to share your own; the
+broadcast never closes it.
+
 An encoder that fails sets `out.error` and stops until its capture or settings change; call
 `hd.retry()` or `audio.retry()` to restart it with the same ones. For audio, this also rebuilds a
-capture that failed to start.
+capture that failed to start. `broadcast.out.error` is the broadcast's own failure or the first among its encoders, and
+`<moq-publish>` reports capture and encoder failures alike on its own `out.error`.
 
 Video encoders prefer hardware encoding, including on Firefox 143 and newer. AV1 is only
 considered with hardware acceleration; software selection starts with H.264.

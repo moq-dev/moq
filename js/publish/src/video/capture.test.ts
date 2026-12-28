@@ -498,13 +498,18 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: live,
 		join: new Signal(undefined),
 		close: () => {},
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture,
 	});
 
@@ -612,13 +617,18 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: live,
 		join: new Signal(undefined),
 		close: () => {},
 	};
 	const encoder = new Encoder("video", {
 		enabled: true,
-		broadcast: { video: () => rendition, out: { join: new Signal(undefined) } } as never,
+		broadcast: {
+			video: () => rendition,
+			in: { bandwidth: new Signal(undefined) },
+			out: { join: new Signal(undefined) },
+		} as never,
 		capture,
 	});
 

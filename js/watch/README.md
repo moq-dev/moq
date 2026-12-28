@@ -90,28 +90,25 @@ Pausing holds that position. A growing recording can keep appending until the pu
 In DVR mode, `seek(timestamp)` on the element or `Player` jumps to a media time: playback resumes at
 `timestamp`, or at the next group when it falls in a gap or before the oldest retained one. The catalog
 in effect at that time picks the renditions, so a recording whose ingest sessions renamed tracks still
-plays across them. Set `mode` back to `live` to rejoin the live edge; a headless `Player` that needs to
-return to live takes `mode` as a writable signal it keeps.
+plays across them. Set `mode` back to `live` to rejoin the live edge: `el.mode = "live"` on the element, or
+`player.controls.mode.set("live")` on a `Player`.
 
 To rewind past what the live broadcast's cache keeps, name an [archive](https://doc.moq.dev/concept/archives)
 of it with the `archive` attribute or `Player` input:
 
 ```typescript
 import * as Watch from "@moq/watch";
-import { Signal } from "@moq/signals";
 
 const connection = new Watch.Net.Connection({ url: new URL("https://relay.example.com/anon"), enabled: true });
-const mode = new Signal<Watch.Mode>("live");
 const player = new Watch.Player({
-    origin: connection.origin,
+    connection,
     name: Watch.Net.Path.from("room/alice.hang"),
     archive: Watch.Net.Path.from("archive/alice"),
-    mode,
 });
 
-mode.set("dvr");
+player.controls.mode.set("dvr");
 player.seek(Watch.Clock.wall().sub(Watch.Clock.Duration.secs(3600))); // an hour ago
-mode.set("live"); // back to the live edge
+player.controls.mode.set("live"); // back to the live edge
 ```
 
 A seek within the live track's max age plays from the live broadcast, and an older one from the archive.
@@ -138,38 +135,50 @@ Only the distance mode suspends video while the tab is hidden; `always` keeps do
 
 ## JavaScript API
 
-For a headless player, construct `Player` with a connection origin and a canvas.
+For a headless player, construct `Player` with a connection and a canvas.
 It owns the broadcast, rendition selection, synchronized decoders, video
-renderer, audio emitter, and captions. Pass `Signal` values to change controls
-later; call `close()` when playback ends.
+renderer, audio emitter, and captions. Change settings later through
+`player.controls`; call `close()` when playback ends.
 
 ```typescript
 import * as Watch from "@moq/watch";
-import { Signal } from "@moq/signals";
 
 const connection = new Watch.Net.Connection({
     url: new URL("https://relay.example.com/anon"),
     enabled: true,
 });
-const muted = new Signal(false);
 const player = new Watch.Player({
-    origin: connection.origin,
-    viewer: { viewers: connection.viewers },
+    connection,
     name: Watch.Net.Path.from("room/alice.hang"),
     video: { canvas },
-    audio: { muted },
 });
+player.controls.audio.muted.set(true);
 
 // player.broadcast, player.video, player.audio, player.text,
 // player.renderer, player.emitter, and player.sync expose the pipeline.
 // Later: player.close(); connection.close();
 ```
 
-Per-media inputs nest by kind: `video` takes `target`, `canvas`, `visible`,
-`backend`, and `priority`; `audio` takes `target`, `volume`, `muted`, and
-`priority`; `text` takes the caption `target` and its `container`. A `target` pins a rendition by catalog
-name or, for video, caps its size and bitrate. `<moq-watch>` exposes the same
-signals under `controls.video`, `controls.audio`, and `controls.text`.
+Play from exactly one source:
+
+- `connection`: a `Connection`. Its players share the receive bandwidth estimate, and the player reads its
+  transport statistics.
+- `origin`: an `Origin` you read from yourself. Pass `viewers` to share an estimate between players on it.
+- `broadcast`: a `Broadcast.Consumer` you already hold, which takes no `name`, `follow`, or `archive`. The player
+  never closes it.
+
+Each may be a `Signal` and may start `undefined`, so a player can be built before there is anything to play.
+
+Every setting is a writable signal on `player.controls`, seeded by the matching prop. Pass a value, or a
+`Signal` of your own to share it: two players given one `muted` signal mute together, and closing a player
+leaves your signal alone. A read-only `Computed` or `Derived` is refused with a `TypeError`, so mirror it with
+an `Effect` that sets the control.
+
+Per-media settings nest by kind: `video` holds `target`, `canvas`, `visible`,
+`backend`, and `priority`; `audio` holds `target`, `volume`, `muted`, `pan`, and
+`priority`; `text` holds the caption `target` and its `container`. A `target` pins a rendition by catalog
+name or, for video, caps its size and bitrate. `pan` places the audio between the left (`-1`) and right (`1`)
+speakers. `<moq-watch>` exposes the same signals under its own `controls`.
 
 `<moq-watch>` wraps this same `Player` and maps attributes to its controls.
 `Broadcast`, `Sync`, and the `Video`, `Audio`, and `Text` components remain

@@ -1,8 +1,9 @@
+import { follow } from "@moq/browser";
 import type { Duration } from "@moq/clock";
 import type { Stats } from "@moq/hang";
 import type * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
-import { type Getter, Signal } from "@moq/signals";
+import { Derived, type Getter, Signal } from "@moq/signals";
 import type { Slot } from "./publication.ts";
 import type { Capture } from "./video/capture.ts";
 
@@ -33,6 +34,8 @@ export type RenditionInfo = {
 		>;
 		/** What its producer has sent, as the stats track reports it, or `undefined` while unreported. */
 		readonly stats: Getter<Stats.RenditionInput | undefined>;
+		/** Why it stopped publishing, or `undefined` while nothing failed. */
+		readonly error: Getter<Error | undefined>;
 	};
 }[Kind];
 
@@ -97,6 +100,15 @@ export class Rendition<Config> {
 	 */
 	readonly stats = new Signal<Stats.RenditionInput | undefined>(undefined);
 
+	/** @internal Why its encoder can't encode, which may not involve the track, such as an invalid setting. */
+	readonly failure = new Signal<Error | undefined>(undefined);
+
+	/**
+	 * Why it stopped publishing: what its encoder failed with, or what its producer closed {@link track}
+	 * with. `undefined` while nothing failed, and again once the encoder recovers.
+	 */
+	readonly error: Getter<Error | undefined>;
+
 	/**
 	 * The open track producer, or `undefined` while the network broadcast is down, after the track
 	 * closes, and, for non-audio tracks with the broadcast's `onDemand: "all"`, while no subscriber is attached.
@@ -126,6 +138,10 @@ export class Rendition<Config> {
 		this.kind = kind;
 		this.track = track;
 		this.slot = slot;
+		this.error = new Derived(
+			[this.failure, follow(new Derived([slot], (slot) => slot?.error))],
+			(failure, closed) => failure ?? closed,
+		);
 		this.#close = close;
 	}
 

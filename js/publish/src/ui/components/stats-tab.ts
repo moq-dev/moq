@@ -74,7 +74,7 @@ export function statsTab(parent: Effect, publish: MoqPublish): HTMLElement {
 		const connection = effect.get(publish.out.connection);
 		const url = effect.get(connection.url);
 		const status = effect.get(connection.status);
-		const name = effect.get(publish.broadcast.in.name);
+		const name = effect.get(publish.broadcast.name);
 		nStatus.textContent = status;
 		nServer.textContent = url?.host ?? "-";
 		nName.textContent = name?.toString() || "-";

@@ -16,7 +16,7 @@ async function settle(times = 5): Promise<void> {
 
 test("an encoder registers its rendition on the broadcast", async () => {
 	onTestFinished(new Manual().install().close);
-	const broadcast = new Broadcast({ enabled: true });
+	const broadcast = new Broadcast({ origin: undefined });
 	const encoder = new Encoder("video/hd", { broadcast });
 	await settle();
 

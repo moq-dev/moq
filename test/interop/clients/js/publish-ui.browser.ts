@@ -797,9 +797,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 			.click();
 		await page.waitForFunction(() => {
 			const publish = document.querySelector<MoqPublish>("moq-publish");
-			return (
-				publish?.broadcast.in.announce.peek() && publish.video.settled.peek() && publish.audio.settled.peek()
-			);
+			return publish?.broadcast.announce.peek() && publish.video.settled.peek() && publish.audio.settled.peek();
 		});
 		const publication = await page.evaluateHandle(() => {
 			const publish = document.querySelector<MoqPublish>("moq-publish");
@@ -845,7 +843,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 				resumed,
 			] as const),
 		).toBe(true);
-		expect(await publication.evaluate(({ publish }) => publish.broadcast.in.announce.peek())).toBe(true);
+		expect(await publication.evaluate(({ publish }) => publish.broadcast.announce.peek())).toBe(true);
 		expect(await gate.evaluate((gate) => gate.calls)).toBe(calls);
 		await gate.evaluate((gate) => gate.release());
 
@@ -862,7 +860,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 		expect(
 			await publication.evaluate(({ publish }) => ({
 				sourceMissing: publish.sources.video.peek()?.out.source.peek() === undefined,
-				announcing: publish.broadcast.in.announce.peek(),
+				announcing: publish.broadcast.announce.peek(),
 			})),
 		).toEqual({ sourceMissing: true, announcing: true });
 		await gate.evaluate((gate) => gate.release());
@@ -871,7 +869,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 		await publication.evaluate(({ publish }) => {
 			publish.source = undefined;
 		});
-		await page.waitForFunction(({ publish }) => !publish.broadcast.in.announce.peek(), publication);
+		await page.waitForFunction(({ publish }) => !publish.broadcast.announce.peek(), publication);
 		await publication.evaluate(({ publish }) => {
 			publish.remove();
 		});
@@ -1193,6 +1191,7 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 				["moq-watch", "visible", "sometimes", "visible", "never"],
 				["moq-watch", "delay", "30", "delay", "instant"],
 				["moq-watch", "lookahead", "30", "lookahead", lookahead],
+				["moq-watch", "mode", "vod", "mode", "dvr"],
 				["moq-watch", "catalog-format", "guess", "catalogFormat", "manual"],
 				["moq-publish", "source", "monitor", "source", undefined],
 				["moq-publish", "preview", "mse", "preview", "none"],
@@ -1443,7 +1442,7 @@ test("upgraded markup keeps every attribute and cancelled writes reflect the fin
 			const host = document.createElement("div");
 			host.innerHTML =
 				'<moq-publish url="https://relay.example" name="studio" source="camera"></moq-publish>' +
-				'<moq-watch url="https://relay.example" name="show" muted></moq-watch>';
+				'<moq-watch url="https://relay.example" name="show" mode="dvr" archive="show/.archive" muted></moq-watch>';
 			customElements.upgrade(host);
 			const publish = host.children[0] as MoqPublish;
 			const watch = host.children[1] as HTMLElementTagNameMap["moq-watch"];
@@ -1453,12 +1452,16 @@ test("upgraded markup keeps every attribute and cancelled writes reflect the fin
 			fresh.controls.audio.muted.set(false);
 			watch.setAttribute("paused", "");
 			watch.controls.paused.set(false);
+			const upgraded = [watch.mode, watch.archive?.toString(), watch.controls.mode.peek()];
+			watch.controls.mode.set("live");
+			watch.archive = undefined;
 			await new Promise((resolve) => setTimeout(resolve, 0));
 
 			const result = {
 				publish: [publish.getAttribute("url"), publish.name.toString(), publish.source],
 				watch: [watch.getAttribute("url"), watch.name.toString(), watch.muted],
 				cancelled: [fresh.hasAttribute("muted"), watch.hasAttribute("paused")],
+				history: [upgraded, watch.hasAttribute("mode"), watch.hasAttribute("archive")],
 			};
 			for (const element of [publish, watch, fresh]) element.close();
 			return result;
@@ -1467,6 +1470,7 @@ test("upgraded markup keeps every attribute and cancelled writes reflect the fin
 			publish: ["https://relay.example/", "studio", "camera"],
 			watch: ["https://relay.example/", "show", true],
 			cancelled: [false, false],
+			history: [["dvr", "show/.archive", "dvr"], false, false],
 		});
 	} finally {
 		await browser.close();

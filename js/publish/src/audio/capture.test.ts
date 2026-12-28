@@ -495,6 +495,7 @@ test("a failed encoder stays failed until the capture source changes", async () 
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {},
@@ -502,7 +503,9 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
+			in: { bandwidth: new Signal(undefined) },
+			maxAge: new Signal(undefined),
+			onDemand: new Signal("off"),
 		} as never,
 		capture,
 		enabled,
@@ -792,7 +795,7 @@ function liveBadge(encoder: InstanceType<typeof Encoder>, capture: InstanceType<
 				auth: new Signal(undefined),
 			}),
 		},
-		broadcast: { in: { name: new Signal(Moq.Path.from("replace.hang")), announce: on } },
+		broadcast: { name: new Signal(Moq.Path.from("replace.hang")), announce: on },
 		sources: { video: new Signal(undefined), audio: new Signal(undefined) },
 		video: {
 			in: { enabled: on, capture: new Signal({ in: { source: new Signal({}) } }) },

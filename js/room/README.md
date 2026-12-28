@@ -42,20 +42,19 @@ const connection = new Connection({
 
 const identity = Path.from("alice");
 const local = new Local({
-	origin: connection.origin,
-	bandwidth: connection.allocator,
+	connection,
 	identity,
 	user: { name: "Alice" },
+	enabled: true,
 });
-local.enabled.set(true);
 local.camera.enabled.set(true);
 local.microphone.enabled.set(true);
 
-const room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
+const room = new Room({ connection, identity });
 
 // room.out.remotes is a ReadonlyMap<identity, Remote>. Each Remote has out.camera and
-// out.screen Members; call member.canvas.set(canvas) to display video and
-// member.muted.set(true) to silence them. member.player is the Watch.Player, reporting
+// out.screen Members; call member.video.canvas.set(canvas) to display video and
+// member.audio.muted.set(true) to silence them. member.player is the Watch.Player, reporting
 // the playing timestamps and receive stats.
 ```
 
@@ -69,7 +68,7 @@ If you render your own media, use `Roster` in place of `Room`. It watches announ
 import { Roster } from "@moq/room";
 import { Effect } from "@moq/signals";
 
-const roster = new Roster({ origin: connection.origin, identity });
+const roster = new Roster({ connection, identity });
 const view = new Effect((effect) => {
 	for (const [id, paths] of effect.get(roster.out.participants)) {
 		console.log(id, effect.get(paths.camera), effect.get(paths.screen));
@@ -113,4 +112,4 @@ const event = await consumer.next(); // { value: { checkpoint: { index: 0, recor
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.html).
 
-Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat retains ten seconds of uncompressed JSON strings. It delivers the initial messages and catch-up batches as one `checkpoint` each. A reader keeping up sees each subsequent message as a `push`, with `pop` for expired messages and `skip` for missed ones. Chat is incompatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.
+Room members start unmuted, like `@moq/watch`'s `Player`; call `member.audio.muted.set(true)` to silence one. Chat retains ten seconds of uncompressed JSON strings. It delivers the initial messages and catch-up batches as one `checkpoint` each. A reader keeping up sees each subsequent message as a `push`, with `pop` for expired messages and `skip` for missed ones. Chat is incompatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.

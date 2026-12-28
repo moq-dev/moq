@@ -68,7 +68,7 @@ export namespace Video {
 		readonly out: Readonlys<Video.SourceOutput>;
 	}
 	export type SourceInput = {
-		broadcast: Getter<Broadcast | undefined>;
+		broadcast: Getter<BroadcastReader | undefined>;
 		rate: Getter<number | undefined>;
 		target: Getter<Video.Target | undefined>;
 	};

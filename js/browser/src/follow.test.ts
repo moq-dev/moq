@@ -37,3 +37,23 @@ test("follow observes only the current inner getter, and only while observed", a
 	aSubscribe.mockRestore();
 	bSubscribe.mockRestore();
 });
+
+test("follow reads undefined while the source holds no getter", async () => {
+	const inner = new Signal(1);
+	const source = new Signal<Signal<number> | undefined>(undefined);
+	const followed = follow(source);
+	const seen: (number | undefined)[] = [];
+	const dispose = followed.subscribe((value) => seen.push(value));
+
+	expect(followed.peek()).toBeUndefined();
+	source.set(inner);
+	await yieldNow();
+	inner.set(2);
+	await yieldNow();
+	source.set(undefined);
+	await yieldNow();
+	inner.set(3);
+	await yieldNow();
+	expect(seen).toEqual([1, 2, undefined]);
+	dispose();
+});

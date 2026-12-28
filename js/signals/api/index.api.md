@@ -107,7 +107,7 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 	readonly [SIGNAL_BRAND]: true;
 	changed(): Promise<T>;
 	changed(fn: Subscriber<T>): Dispose;
-	static from<T>(value: Signal<T> | T): Signal<T>;
+	static from<T>(value: SignalInit<T>): Signal<T>;
 	mutate<R>(fn: (value: T) => R): R;
 	peek(): T;
 	static race<T extends readonly unknown[]>(...sigs: { [K in keyof T]: Getter<T[K]> }): GetPromise<Awaited<T[number]>>;
@@ -116,6 +116,10 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 	update(fn: (prev: T) => T): void;
 	watch(fn: Subscriber<T>): Dispose;
 }
+
+export type SignalInit<T> = Signal<T> | T;
+
+export type SignalInputs<C extends SignalMap> = { [K in keyof C]?: C[K] extends Signal<infer T> ? SignalInit<T> : never };
 
 export type SignalMap = Record<string, Getter<unknown>>;
 

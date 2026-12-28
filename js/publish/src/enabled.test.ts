@@ -71,8 +71,8 @@ async function settle(times = 5): Promise<void> {
 async function enabled(mode: Mode): Promise<{ values: boolean[]; userMedia: number; displayMedia: number }> {
 	const installed = installMediaDevices();
 	const props = inputs(mode);
+	const broadcast = new Publish.Broadcast({ origin: undefined, ...props });
 	const components = [
-		new Publish.Broadcast(props),
 		new Publish.Video.Encoder("video", props),
 		new Publish.Audio.Capture(props),
 		new Publish.Audio.Encoder("audio", props),
@@ -84,13 +84,16 @@ async function enabled(mode: Mode): Promise<{ values: boolean[]; userMedia: numb
 
 	try {
 		await settle();
-		const values = components.map((component) => component.in.enabled.peek());
+		const values = [broadcast.enabled, ...components.map((component) => component.in.enabled)].map((enabled) =>
+			enabled.peek(),
+		);
 		return {
 			values,
 			userMedia: installed.media.userMedia,
 			displayMedia: installed.media.displayMedia,
 		};
 	} finally {
+		broadcast.close();
 		for (const component of components) component.close();
 		await settle();
 		installed.restore();

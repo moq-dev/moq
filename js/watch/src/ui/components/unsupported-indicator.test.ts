@@ -22,9 +22,15 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 	};
 	const pending = new Signal(true);
 	const watch = {
-		connection: { url: new Signal(undefined), status: new Signal("connected"), error: new Signal(undefined) },
+		out: {
+			connection: new Signal({
+				url: new Signal(undefined),
+				status: new Signal("connected"),
+				error: new Signal(undefined),
+			}),
+			broadcast: new Signal({ out: { status: new Signal("live"), error: new Signal(undefined) } }),
+		},
 		controls: { paused: new Signal(false) },
-		broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
 		video: {
 			out: { error: new Signal(undefined) },
 			source: { pending: new Signal(false), out: { ...video, config: new Signal(undefined) } },

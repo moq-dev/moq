@@ -5,7 +5,7 @@
  *
  * @module
  */
-import { HTMLElement as BrowserHTMLElement, Enabled, follow, stylesheet } from "@moq/browser";
+import { HTMLElement as BrowserHTMLElement, Enabled, stylesheet } from "@moq/browser";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, readonlys, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
@@ -193,6 +193,13 @@ export default class MoqPublish extends HTMLElement {
 	readonly out: {
 		/** The connection in use, including any connection lent by the page. */
 		readonly connection: Getter<Moq.Connection>;
+		/**
+		 * Why capture or publishing failed: the selected source's error, then the broadcast's first failed
+		 * rendition. A camera that fails before going live is deselected, and its error stays until the next
+		 * selection. A refused permission is the user's choice rather than an error, reported by the
+		 * source's `out.state`, and `connection` reports its own `error`.
+		 */
+		readonly error: Getter<Error | undefined>;
 	};
 	#capture: Video.Capture;
 	/** The broadcast being published. */
@@ -219,8 +226,8 @@ export default class MoqPublish extends HTMLElement {
 	/** The selected input sources driving capture, read-only. */
 	readonly sources = readonlys(this.#sources);
 
-	/** @internal Startup failure shown in the picker until the next selection. */
-	readonly cameraError = new Signal<Error | undefined>(undefined);
+	/** The failure that deselected the camera, shown in the source picker until the next selection. @internal */
+	readonly startupError = new Signal<Error | undefined>(undefined);
 
 	// The captured media tracks, written by #runSource. Fed to the video and audio captures, so
 	// consumers read them back via `video.capture` / `audio.capture` rather than here.
@@ -284,8 +291,23 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.out = { connection: active };
-		const allocator = follow(new Derived([active], (connection) => connection.allocator));
+		this.out = {
+			connection: active,
+			error: this.signals.computed((effect) => {
+				const startup = effect.get(this.startupError);
+				if (startup) return startup;
+				const holders = [
+					effect.get(this.#sources.video),
+					effect.get(this.#sources.audio),
+					effect.get(this.#sources.file),
+				];
+				for (const holder of holders) {
+					const error = holder && effect.get(holder.out.error);
+					if (error) return error;
+				}
+				return effect.get(this.broadcast.out.error);
+			}),
+		};
 
 		this.signals.run((effect) => {
 			const enabled = effect.get(this.#enabled);
@@ -314,7 +336,7 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => audioCapture.close());
 
 		this.broadcast = new Broadcast({
-			origin: follow(new Derived([active], (connection) => connection.origin)),
+			connection: active,
 			enabled: this.#enabled,
 			announce: this.#announcing,
 			name: this.#name,
@@ -322,9 +344,6 @@ export default class MoqPublish extends HTMLElement {
 			flip: this.#flip,
 			rotation: this.#capture.out.rotation,
 			stats: this.controls.stats,
-			probe: follow(new Derived([active], (connection) => connection.probe)),
-			sample: follow(new Derived([active], (connection) => connection.sample)),
-			transport: follow(new Derived([active], (connection) => connection.transport)),
 			echoPath: this.controls.echoPath,
 		});
 		this.signals.cleanup(() => this.broadcast.close());
@@ -333,7 +352,6 @@ export default class MoqPublish extends HTMLElement {
 			broadcast: this.broadcast,
 			capture: this.#capture,
 			enabled: this.#videoEnabled,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.video.close());
 
@@ -342,7 +360,6 @@ export default class MoqPublish extends HTMLElement {
 			enabled: this.#enabled,
 			muted: this.controls.audio.muted,
 			capture: audioCapture,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.audio.close());
 
@@ -362,9 +379,9 @@ export default class MoqPublish extends HTMLElement {
 				const video = effect.get(this.sources.video);
 				return video instanceof Source.Camera ? effect.get(video.out.state) : undefined;
 			}),
-			onCameraError: (error) => {
+			onStartupError: (error) => {
 				if (this.source !== "camera") return;
-				this.cameraError.set(error);
+				this.startupError.set(error);
 				// Changing selection closes both devices, including any pending microphone request.
 				this.source = undefined;
 			},
@@ -614,7 +631,7 @@ export default class MoqPublish extends HTMLElement {
 		// the connection gate releases their capture and device discovery. `muted` and `visible`
 		// release a device only with `idle="release"`.
 		if (!source) return;
-		this.cameraError.set(undefined);
+		this.startupError.set(undefined);
 
 		if (source === "camera") {
 			const video = new Source.Camera({ enabled: this.#videoCapture, device: { enabled: this.#enabled } });

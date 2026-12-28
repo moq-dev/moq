@@ -125,11 +125,19 @@ export class Signal<T> implements Getter<T>, Setter<T> {
 		this.#value = value;
 	}
 
-	/** Returns the value if it's already a Signal, otherwise wraps it in a new Signal. */
-	static from<T>(value: T | Signal<T>): Signal<T> {
+	/**
+	 * Returns the value if it's already a Signal, otherwise wraps it in a new Signal.
+	 *
+	 * Throws a `TypeError` for any other readable, such as a {@link Computed}: it has no write side to
+	 * share, and wrapping it would freeze it into a constant. Use {@link getter} to accept one read-only.
+	 */
+	static from<T>(value: SignalInit<T>): Signal<T> {
 		// Use brand check instead of instanceof to work across package instances
 		if (branded(value, SIGNAL_BRAND)) {
 			return value as Signal<T>;
+		}
+		if (branded(value, GETTER_BRAND) || getterShaped(value)) {
+			throw new TypeError("expected a value or a Signal, got a read-only signal");
 		}
 		return new Signal(value as T);
 	}
@@ -733,6 +741,35 @@ function getterShaped(value: unknown): boolean {
  * ```
  */
 export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterType<I[K]>> };
+
+/**
+ * A value or an existing {@link Signal} holding it: the argument form accepted by {@link Signal.from}
+ * and, per-field, by {@link SignalInputs}. The write-side twin of {@link GetterInit}: a component
+ * writes through a Signal passed here, so it is shared with the caller rather than copied, and
+ * closing the component leaves it usable.
+ */
+export type SignalInit<T> = T | Signal<T>;
+
+/**
+ * Derives a component's constructor argument from its writable controls: every entry becomes optional
+ * and accepts a {@link SignalInit} of that field's value. The write-side twin of {@link Inputs}.
+ *
+ * ```ts
+ * type Controls = { muted: Signal<boolean> };
+ * class Speaker {
+ *   readonly muted: Signal<boolean>;
+ *   constructor(props?: SignalInputs<Controls>) {
+ *     this.muted = Signal.from(props?.muted ?? false);
+ *   }
+ * }
+ * const shared = new Signal(true);
+ * new Speaker({ muted: true });
+ * new Speaker({ muted: shared }).muted === shared;
+ * ```
+ */
+export type SignalInputs<C extends SignalMap> = {
+	[K in keyof C]?: C[K] extends Signal<infer T> ? SignalInit<T> : never;
+};
 
 /** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
 export interface EventOptions {

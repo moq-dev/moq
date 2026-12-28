@@ -145,15 +145,17 @@ import * as Watch from "@moq/watch";
 // follows reconnects and restarts.
 const connection = new Moq.Connection({ url: new URL("https://relay.example.com/anon") });
 const player = new Watch.Player({
-    origin: connection.origin,
+    connection,
     name: Moq.Path.from("alice.hang"),
     video: { canvas },
-    viewer: { viewers: connection.viewers },
 });
+player.controls.audio.volume.set(0.8);
 // Call player.close() when playback ends.
 ```
 
-Pass `viewer: { viewers: connection.viewers }` so multiple players on one connection share its receive bandwidth estimate fairly instead of competing for the whole link.
+Players given the same `connection` share its receive bandwidth estimate instead of competing for the whole link. To play without one, pass an `origin` (with optional `viewers`), or the `broadcast` you already hold; exactly one of the three.
+
+Every setting is a writable signal on `player.controls`, seeded by the prop of the same name: `mode`, `paused`, `delay`, and the rest at the top, then `video`, `audio`, and `text`. Pass a `Signal` as the prop to share your own, such as one `muted` across a grid of players. `controls.audio.pan` places a player between the left (`-1`) and right (`1`) speakers.
 
 Selection prices a rendition at its catalog `bitrate`. Without one it assumes a typical rate for the coded size (about 6 Mb/s for 1080p30 H.264), raised to what the media is measured to need once it plays.
 
@@ -190,6 +192,8 @@ In `mode="dvr"`, `el.seek(time)` plays history. The live broadcast answers withi
 ```html
 <moq-watch url="..." name="room/alice.hang" archive="archive/alice"></moq-watch>
 ```
+
+Both `mode` and `archive` can change at any time, as attributes or as properties:
 
 ```ts
 import { Clock } from "@moq/watch";

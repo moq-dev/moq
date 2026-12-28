@@ -397,7 +397,9 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	// The catalog broadcast's identity, identified by its `closed` handle.
 	const active = new Signal({ closed: {} });
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled, name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
+		enabled,
+		path: new Signal(Moq.Path.from("watched")),
+		sync: new Signal(undefined),
 		out: { catalog, active },
 		relativeBroadcast,
 		origin: new Signal(undefined),
@@ -2188,11 +2190,13 @@ describe("an audio graph that fails to load", () => {
 						out: { stalled: new Signal(false), error: new Signal(undefined) },
 					},
 					audio: decoder,
-					broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
-					connection: {
-						url: new Signal(new URL("https://relay.test")),
-						status: new Signal("connected"),
-						error: new Signal(undefined),
+					out: {
+						broadcast: new Signal({ out: { status: new Signal("live"), error: new Signal(undefined) } }),
+						connection: new Signal({
+							url: new Signal(new URL("https://relay.test")),
+							status: new Signal("connected"),
+							error: new Signal(undefined),
+						}),
 					},
 					controls: { paused: new Signal(false), delay: playback.delay },
 				} as unknown as Parameters<typeof observeIndicators>[1]);
@@ -2244,11 +2248,9 @@ describe("an audio graph that fails to load", () => {
 				});
 				const source = new Source({
 					broadcast: {
-						in: {
-							enabled: new Signal(true),
-							name: new Signal(Moq.Path.from("watched")),
-							sync: new Signal(undefined),
-						},
+						enabled: new Signal(true),
+						path: new Signal(Moq.Path.from("watched")),
+						sync: new Signal(undefined),
 						out: {
 							active: new Signal(undefined),
 							catalog: new Signal({
@@ -2342,7 +2344,9 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	let producer = new Moq.Broadcast.Producer();
 	const media = new Signal<Moq.Broadcast.Consumer>(producer.consume());
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
+		enabled: new Signal(true),
+		path: new Signal(Moq.Path.from("watched")),
+		sync: new Signal(undefined),
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
 		origin: new Signal(undefined),
@@ -2790,7 +2794,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 	});
 	const source = new VideoSource({
 		broadcast: {
-			in: { name: new Signal(Moq.Path.from("live")) },
+			path: new Signal(Moq.Path.from("live")),
 			out: {
 				active: new Signal(undefined),
 				catalog: new Signal({
@@ -2918,7 +2922,9 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 	const logged = spyOn(console, "warn").mockImplementation(() => {});
 	const source = new Source({
 		broadcast: {
-			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
+			enabled: new Signal(true),
+			path: new Signal(Moq.Path.from("watched")),
+			sync: new Signal(undefined),
 			out: {
 				catalog: new Signal({
 					audio: {

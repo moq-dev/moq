@@ -1,6 +1,6 @@
 import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast.ts";
+import type { BroadcastReader } from "../broadcast.ts";
 import type { Origin } from "../sync.ts";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
@@ -23,7 +23,7 @@ export function renderable(config: Catalog.TextConfig): boolean {
 /** Signals the source reads. */
 export type SourceInput = {
 	/** The broadcast to read captions from. */
-	broadcast: Getter<Broadcast | undefined>;
+	broadcast: Getter<BroadcastReader | undefined>;
 
 	/** The selected caption rendition ID, or `undefined` for off (the default; captions are opt-in). */
 	target: Getter<string | undefined>;
@@ -65,13 +65,13 @@ export class Source {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
 	// The broadcast and timeline origin of the catalog `available` came from.
-	readonly #available = new Signal<{ from?: Broadcast; origin?: Origin }>({});
+	readonly #available = new Signal<{ from?: BroadcastReader; origin?: Origin }>({});
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
-	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	readonly #from = new Signal<BroadcastReader | undefined>(undefined);
 	/** The broadcast whose catalog the selection came from, set with it. @internal */
-	readonly from: Getter<Broadcast | undefined> = this.#from;
+	readonly from: Getter<BroadcastReader | undefined> = this.#from;
 
 	#signals = new Effect();
 

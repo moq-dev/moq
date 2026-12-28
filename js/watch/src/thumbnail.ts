@@ -9,7 +9,7 @@ import { Thumbnail } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Broadcast } from "./broadcast.ts";
+import type { BroadcastReader } from "./broadcast.ts";
 
 // The image formats every supported browser decodes in an `<img>` or `createImageBitmap`.
 const DECODABLE = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -17,7 +17,7 @@ const DECODABLE = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]
 /** Signals the source reads. */
 export type SourceInput = {
 	/** The broadcast to read stills from. */
-	broadcast: Getter<Broadcast | undefined>;
+	broadcast: Getter<BroadcastReader | undefined>;
 
 	/**
 	 * The pixel box the still is shown in: the smallest image covering it is selected, or the

@@ -92,9 +92,10 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		status: new Signal<string>("connecting"),
 		error: new Signal<Error | undefined>(undefined),
 	};
+	const broadcast = { out: { status: new Signal("connecting"), error: new Signal(undefined) } };
 	const watch = {
 		connection,
-		out: { connection: new Signal(connection) },
+		out: { connection: new Signal(connection), broadcast: new Signal(broadcast) },
 		controls: { paused: new Signal(false) },
 		video: {
 			out: { error: new Signal(undefined) },
@@ -107,7 +108,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 			blocked: new Signal(false),
 			source: { out: { catalog: new Signal(undefined), error: new Signal(undefined) } },
 		},
-		broadcast: { out: { status: new Signal("connecting"), error: new Signal(undefined) } },
+		broadcast,
 		sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
 	} as unknown as MoqWatch;
 

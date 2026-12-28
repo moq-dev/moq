@@ -3,7 +3,7 @@ import { Container } from "@moq/hang";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Time } from "@moq/net";
 import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals";
-import type { Broadcast } from "./broadcast.ts";
+import type { BroadcastReader } from "./broadcast.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 /**
@@ -120,12 +120,12 @@ export function ticksAt(at: Duration, timescale: Time.Timescale): bigint {
 export function resolving(
 	effect: Effect,
 	sync: Sync,
-	broadcast: Broadcast,
-	from: Getter<Broadcast | undefined>,
+	broadcast: BroadcastReader,
+	from: Getter<BroadcastReader | undefined>,
 	origin: Getter<Origin | undefined>,
 ): boolean {
 	if (!effect.get(broadcast.out.active)) return false;
-	if (effect.get(broadcast.in.sync) !== sync) return false;
+	if (effect.get(broadcast.sync) !== sync) return false;
 	if (effect.get(from) !== broadcast) return true;
 	if (effect.get(sync.mode) !== "dvr") return false;
 	return effect.get(origin)?.id !== effect.get(sync.origin).id;

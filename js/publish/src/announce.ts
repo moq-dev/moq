@@ -15,7 +15,8 @@ export interface Props {
 	// The selected source while the element is connected; it stays set across capture gaps.
 	source: Getter<SourceType | File | undefined>;
 	camera: Getter<State | undefined>;
-	onCameraError: (error: Error) => void;
+	// Called when the camera failed before going live, to report it and deselect the source.
+	onStartupError: (error: Error) => void;
 	video: Track;
 	audio: Track;
 }
@@ -41,7 +42,7 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 		const audio = audioEnabled && effect.get(props.audio.source) !== undefined;
 
 		const error = startupError(source, latched, videoEnabled, () => effect.get(props.camera));
-		if (error) props.onCameraError(error);
+		if (error) props.onStartupError(error);
 
 		const settled = (!video || !!effect.get(props.video.settled)) && (!audio || !!effect.get(props.audio.settled));
 

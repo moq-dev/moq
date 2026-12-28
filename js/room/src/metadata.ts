@@ -276,7 +276,7 @@ export type Consumed = {
  * Track names come from the catalog's `hang` section so a publisher that
  * renamed them still works. Missing sections leave the signals empty.
  */
-export function consume(broadcast: Watch.Broadcast): Consumed {
+export function consume(broadcast: Watch.BroadcastReader): Consumed {
 	const user = {
 		id: new Signal<string | undefined>(undefined),
 		name: new Signal<string | undefined>(undefined),

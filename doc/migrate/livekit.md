@@ -61,25 +61,23 @@ const connection = new Connection({
 });
 const identity = Path.from("alice");
 const local = new Local({
-	origin: connection.origin,
-	bandwidth: connection.allocator,
+	connection,
 	identity,
 	user: { name: "Alice" },
+	enabled: true,
 });
-local.enabled.set(true);
 local.camera.enabled.set(true);
 local.microphone.enabled.set(true);
 
 const room = new Room({
-	origin: connection.origin,
-	viewers: connection.viewers,
+	connection,
 	identity,
 });
 ```
 
 The room roster is announcement-driven. There is no SDP renegotiation when a
-participant joins. Attach a remote member's canvas and set its `muted` signal
-when the UI needs to silence it.
+participant joins. Set a remote member's `video.canvas` to show it, and its
+`audio.muted` when the UI needs to silence it.
 
 For an agent that emits audio faster than real time, set
 `<moq-watch lookahead="30s">` so the player paces the burst. Call `reset()` on

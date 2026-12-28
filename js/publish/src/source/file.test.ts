@@ -1,6 +1,7 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { stubGlobals } from "@moq/common/test";
 import { Signal } from "@moq/signals";
 import * as Mediabunny from "mediabunny";
 import { File as FileSource, media } from "./file.ts";
@@ -67,10 +68,12 @@ test("exposes a decode error until the file is cleared", async () => {
 	try {
 		let state = source.out.state.peek();
 		while (state.kind !== "ended") state = await source.out.state.changed();
-		expect(state).toMatchObject({ kind: "ended", reason: "error" });
+		if (state.reason !== "error") throw new Error(`expected an error, ended ${state.reason}`);
+		expect(source.out.error.peek()).toBe(state.error);
 		source.file.set(undefined);
 		await settle();
 		expect(source.out.state.peek()).toEqual({ kind: "off" });
+		expect(source.out.error.peek()).toBeUndefined();
 	} finally {
 		source.close();
 	}
@@ -201,5 +204,59 @@ test("an image is one frame, stamped now, and ends on teardown", async () => {
 		else Reflect.deleteProperty(globalThis, "createImageBitmap");
 		if (videoFrame) Object.defineProperty(globalThis, "VideoFrame", videoFrame);
 		else Reflect.deleteProperty(globalThis, "VideoFrame");
+	}
+});
+
+// One track of a two-track file failing leaves the other publishing, so only `error` says so.
+test("reports a failed track while the other keeps playing, then ends once both fail", async () => {
+	onTestFinished(new Manual().install().close);
+	using _error = spyOn(console, "error").mockImplementation(() => {});
+	using _codecs = stubGlobals({ AudioEncoder: class {}, AudioDecoder: class {} });
+	const track = {
+		canDecode: async () => true,
+		computePacketStats: async () => ({ averagePacketRate: 30 }),
+		getRotation: async () => 0,
+		getSampleRate: async () => 48000,
+		getNumberOfChannels: async () => 2,
+	};
+	const failures = { video: new Error("video decode"), audio: new Error("audio decode") };
+	const sink = (failure: Error) =>
+		class {
+			// biome-ignore lint/correctness/useYield: it fails before its first sample.
+			async *samples() {
+				throw failure;
+			}
+		};
+	using _load = spyOn(media, "load").mockResolvedValue({
+		ALL_FORMATS: [],
+		BlobSource: class {},
+		Input: class {
+			canRead = async () => true;
+			getPrimaryVideoTrack = async () => track;
+			getPrimaryAudioTrack = async () => track;
+			getFirstTimestamp = async () => 0;
+			computeDuration = async () => 1;
+			dispose() {}
+		},
+		VideoSampleSink: sink(failures.video),
+		AudioSampleSink: sink(failures.audio),
+	} as never);
+
+	const source = new FileSource({ file: new File([], "clip.mp4", { type: "video/mp4" }) });
+	try {
+		while (!source.out.source.peek()) await source.out.source.changed();
+		const { video, audio } = source.out.source.peek() ?? {};
+		if (!video || !("frames" in video) || !audio || !("samples" in audio)) throw new Error("expected both tracks");
+		expect(source.out.error.peek()).toBeUndefined();
+
+		await expect(audio.samples.getReader().read()).rejects.toThrow("audio decode");
+		expect(source.out.error.peek()).toBe(failures.audio);
+		expect(source.out.state.peek().kind).toBe("live");
+
+		await expect(video.frames.getReader().read()).rejects.toThrow("video decode");
+		expect(source.out.state.peek()).toMatchObject({ kind: "ended", reason: "error" });
+		expect(source.out.error.peek()).toBe(failures.video);
+	} finally {
+		source.close();
 	}
 });

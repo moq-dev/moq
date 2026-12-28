@@ -1,4 +1,4 @@
-import { afterAll, expect, onTestFinished, spyOn, test } from "bun:test";
+import { afterAll, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
@@ -72,6 +72,35 @@ test("only an explicit DVR mode starts in history", () => {
 	expect(() => parseMode("")).toThrow("mode");
 });
 
+test("mode and archive are attributes like any other, shared with the controls", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	expect(MoqWatch.observedAttributes).toContain("mode");
+	expect(MoqWatch.observedAttributes).toContain("archive");
+	const el = new MoqWatch();
+	const reflected: [string, string | null][] = [];
+	el.setAttribute = (name, value) => void reflected.push([name, value]);
+	el.removeAttribute = (name) => void reflected.push([name, null]);
+	try {
+		el.attributeChangedCallback("mode", null, "dvr");
+		expect([el.mode, el.controls.mode.peek(), el.sync.mode.peek()]).toEqual(["dvr", "dvr", "dvr"]);
+		expect(() => el.attributeChangedCallback("mode", "dvr", "vod")).toThrow("mode");
+		expect(el.mode).toBe("dvr");
+
+		reflected.length = 0;
+		el.controls.mode.set("live");
+		el.archive = "room/.archive";
+		await yieldNow();
+		expect(reflected).toContainEqual(["archive", "room/.archive"]);
+		// Refused markup stays put until corrected.
+		expect(reflected.map(([name]) => name)).not.toContain("mode");
+		el.mode = "live";
+		expect(reflected).toContainEqual(["mode", null]);
+	} finally {
+		el.close();
+	}
+});
+
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
@@ -94,7 +123,7 @@ test("a lent connection suspends the element's own and is followed, never config
 		expect(own.enabled.peek()).toBe(false);
 		expect(own.status.peek()).toBe("disconnected");
 		expect(el.broadcast.in.origin.peek()).toBe(first.origin.peek());
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		// The URL configures the element's own connection, not the lent one.
 		expect(own.url.peek()?.href).toBe("https://own.test/");
 		expect(first.url.peek()).toBeUndefined();
@@ -172,20 +201,35 @@ test("the rendered size steers selection only while the page sets no width or he
 		await yieldNow();
 		expect(selected.peek()).toEqual({ width: 1280 });
 		resize(200, 100);
+		await yieldNow();
 		expect(selected.peek()).toEqual({ width: 1280 });
 
 		// Cleared: the latest rendered size applies, without being written into the page's control.
 		target.set(undefined);
+		await yieldNow();
 		expect(selected.peek()).toEqual({ width: 400, height: 200 });
 		expect(target.peek()).toBeUndefined();
 
 		// Set after mount.
 		target.set({ height: 720 });
 		resize(300, 150);
+		await yieldNow();
 		expect(selected.peek()).toEqual({ height: 720 });
+
+		// Edited in place: selection still hears of it.
+		const edited = mock(() => {});
+		const unsubscribe = selected.subscribe(edited);
+		target.mutate((prev) => {
+			if (prev) prev.height = 360;
+		});
+		await yieldNow();
+		expect(edited).toHaveBeenCalledTimes(1);
+		expect(selected.peek()).toEqual({ height: 360 });
+		unsubscribe();
 
 		// Other budgets combine with the rendered size, notifying selection as it changes.
 		target.set({ pixels: 1000 });
+		await yieldNow();
 		expect(selected.peek()).toEqual({ pixels: 1000, width: 600, height: 300 });
 		const changed = selected.changed();
 		resize(50, 100);
@@ -196,9 +240,11 @@ test("the rendered size steers selection only while the page sets no width or he
 		target.update((prev) => ({ ...prev, name: "hd" }));
 		target.update((prev) => ({ ...prev, name: undefined }));
 		resize(10, 20);
+		await yieldNow();
 		expect(selected.peek()).toEqual({ name: undefined, width: 20, height: 40 });
 
 		el.disconnectedCallback();
+		await yieldNow();
 		expect(selected.peek()).toEqual({ name: undefined });
 	} finally {
 		el.close();
@@ -222,7 +268,7 @@ test("one lent connection drives several elements, and closing one leaves it to 
 		expect(shared.closed.peek()).toBeUndefined();
 		expect(b.connection).toBe(shared);
 		expect(b.broadcast.in.origin.peek()).toBe(shared.origin.peek());
-		expect(b.broadcast.in.enabled.peek()).toBe(true);
+		expect(b.broadcast.enabled.peek()).toBe(true);
 	} finally {
 		a.close();
 		b.close();

@@ -134,7 +134,7 @@ export class Fixture {
 		this.#signals.cleanup(() => capture.close());
 
 		const broadcast = new Publish.Broadcast({
-			origin: connection.origin,
+			connection,
 			enabled: true,
 			name: Moq.Path.from(name),
 			display: capture.out.display,

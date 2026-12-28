@@ -64,7 +64,7 @@ export type Origin = {
 /** Signals the sync reads. */
 export type SyncInput = {
 	/** DVR paces retained media from its opening, independent of the live edge. Defaults to live. */
-	mode?: Getter<Mode>;
+	mode: Getter<Mode>;
 	/** How far playback trails the live edge. See {@link Delay}. */
 	delay: Getter<Delay>;
 
@@ -205,7 +205,7 @@ const millis = (at: Instant): number => at.since(Instant.ZERO).asMillis();
 
 /** The state a {@link Sync} and its track handles share. @internal */
 export class Clock {
-	readonly in: Required<Readonlys<SyncInput>>;
+	readonly in: Readonlys<SyncInput>;
 	readonly out = {
 		instant: new Signal<boolean>(false),
 		reference: new Signal<number | undefined>(undefined),

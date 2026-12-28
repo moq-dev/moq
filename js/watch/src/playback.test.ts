@@ -20,6 +20,7 @@ import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from 
 import { Player } from "./player.ts";
 import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
+import type * as Video from "./video/index.ts";
 import * as playhead from "./video/playhead.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubGlobals } from "./webcodecs.test-util.ts";
@@ -225,7 +226,7 @@ for (const kind of ["sealed", "growing", "local"]) {
 			recording.finish();
 		}
 
-		const target = new Signal({ name: "hd" });
+		const target = new Signal<Video.Target | undefined>({ name: "hd" });
 		const paused = new Signal(false);
 		const player = new Player({
 			origin,
@@ -546,7 +547,7 @@ async function replay({
 		name: NAME,
 		catalogFormat: "hang",
 		delay,
-		viewer: { viewers: reload.viewers },
+		viewers: reload.viewers,
 		video: { canvas: device.canvas, backend: "2d", visible: "always" },
 		audio: { muted },
 	});
@@ -556,9 +557,8 @@ async function replay({
 	const indicators = observeIndicators(signals, {
 		video: player.video,
 		audio: player.audio,
-		broadcast: player.broadcast,
-		connection: reload,
-		controls: player.in,
+		out: { connection: new Signal(reload), broadcast: player.out.broadcast },
+		controls: player.controls,
 	});
 	const stamps: { connected?: number; catalog?: number; group?: number } = {};
 	signals.watch(reload.status, (status) => {

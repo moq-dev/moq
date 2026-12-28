@@ -3,6 +3,7 @@ import { now } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";
+import { asError } from "../error.ts";
 import * as MediaClock from "../media-clock.ts";
 import { decodedStream, pace } from "./pace.ts";
 import { Timeline } from "./timeline.ts";
@@ -26,6 +27,11 @@ export type FileOutput = {
 	state: Getter<State>;
 	/** The sources decoded from the file, otherwise undefined. */
 	source: Getter<Media | undefined>;
+	/**
+	 * Why the file, or one of its tracks, can't be decoded. A track that fails while the other keeps
+	 * playing is reported only here: `state` stays `live`. Clears with the next file or enable.
+	 */
+	error: Getter<Error | undefined>;
 };
 
 /** @internal Lazy demuxer import, replaceable in teardown tests. */
@@ -61,6 +67,7 @@ export class File {
 	readonly #out = {
 		state: this.#state.state,
 		source: this.#state.source,
+		error: this.#state.error,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<FileOutput> = this.#out;
@@ -90,7 +97,10 @@ export class File {
 				if (state.kind === "live" && track) {
 					failed.add(track);
 					const tracks = (["video", "audio"] as const).filter((kind) => state.media[kind]);
-					if (!tracks.every((kind) => failed.has(kind))) return;
+					if (!tracks.every((kind) => failed.has(kind))) {
+						if (!this.#state.partial.peek()) this.#state.partial.set(asError(err));
+						return;
+					}
 				}
 				this.#state.set(ended(err));
 			};

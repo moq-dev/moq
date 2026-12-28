@@ -6,6 +6,7 @@ import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Player } from "./player.ts";
+import type * as Video from "./video/index.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
 
@@ -56,7 +57,7 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 	const enabled = new Signal(true);
 	const paused = new Signal(false);
 	const muted = new Signal(false);
-	const player = new Player({ enabled, paused, audio: { muted }, video: { visible: "always" } });
+	const player = new Player({ origin: undefined, enabled, paused, audio: { muted }, video: { visible: "always" } });
 	try {
 		await waitFor(player.text.in.broadcast, (value) => value === player.broadcast);
 		expect(player.video.source.in.broadcast.peek()).toBe(player.broadcast);
@@ -83,7 +84,7 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 
 		enabled.set(false);
 		await waitFor(player.video.in.enabled, (value) => value === false);
-		expect(player.broadcast.in.enabled.peek()).toBe(false);
+		expect(player.broadcast.enabled.peek()).toBe(false);
 		expect(player.video.in.enabled.peek()).toBe(false);
 		expect(player.audio.in.enabled.peek()).toBe(false);
 		expect(player.textRenderer.in.enabled.peek()).toBe(false);
@@ -161,7 +162,14 @@ test("Player claims its viewer only while it downloads, and an override replaces
 	const enabled = new Signal(true);
 	const muted = new Signal(false);
 	const max = new Signal<number | undefined>(1_500_000);
-	const player = new Player({ enabled, audio: { muted }, video: { visible: "never" }, viewer: { viewers, max } });
+	const player = new Player({
+		origin: undefined,
+		viewers,
+		enabled,
+		audio: { muted },
+		video: { visible: "never" },
+		viewer: { max },
+	});
 	try {
 		await waitFor(viewers.target, (value) => value === 1_500_000);
 		expect(viewers.target.peek()).toBe(1_500_000);
@@ -224,7 +232,7 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 	using _context = stubAudioContext();
 	const estimate = new Signal<number | undefined>(undefined);
 	const viewers = new Bandwidth.Viewers(estimate);
-	const visible = new Signal<"always" | "never">("always");
+	const visible = new Signal<Video.Visible>("always");
 	const video = (width: number, height: number, bitrate: number) =>
 		Catalog.VideoConfigSchema.parse({
 			codec: "avc1.640028",
@@ -253,11 +261,12 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		},
 	};
 	const player = new Player({
+		origin: undefined,
+		viewers,
 		name: Path.from("live"),
 		catalogFormat: "manual",
 		catalog,
 		video: { visible },
-		viewer: { viewers },
 	});
 	try {
 		await waitFor(viewers.target, (value) => value === 5_100_000);
@@ -298,7 +307,7 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 
 test("Player feedback merges each decoder's counters for the watched catalog", () => {
 	const name = Path.from("room/live");
-	const player = new Player({ name });
+	const player = new Player({ origin: undefined, name });
 	try {
 		const paths: Path.Valid[] = [];
 		player.video.feedback = (path) => {

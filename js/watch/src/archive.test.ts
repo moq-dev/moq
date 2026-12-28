@@ -10,6 +10,7 @@ import { defined } from "./defined.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { Player } from "./player.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record } from "./recording.test-util.ts";
+import type * as Video from "./video/index.ts";
 
 const ARCHIVE = Path.from("archive/recording");
 // The live broadcast keeps 2 s behind its edge at 6 s, whose newest group starts at 5 s.
@@ -73,7 +74,7 @@ async function rewind(
 		enabled: Signal<boolean>;
 		archive: Signal<Path.Valid | undefined>;
 		muted: Signal<boolean>;
-		visible: Signal<"always" | "never">;
+		visible: Signal<Video.Visible>;
 		/** Take the live broadcast away. */
 		leave: () => void;
 		/** The newest media the live broadcast published, in ms. */
@@ -152,7 +153,7 @@ async function rewind(
 		const enabled = new Signal(!options.disabled);
 		const path = new Signal<Path.Valid | undefined>(options.unnamed ? undefined : ARCHIVE);
 		const muted = new Signal(options.silent ?? false);
-		const visible = new Signal<"always" | "never">("always");
+		const visible = new Signal<Video.Visible>("always");
 		const player = new Player({
 			origin,
 			name,

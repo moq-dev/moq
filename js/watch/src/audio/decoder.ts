@@ -105,10 +105,9 @@ export type DecoderOutput = {
 	/**
 	 * The latest arrival jitter measured while decoding: how much buffer late frames need, excluding
 	 * the codec frame and any advertised floor. A rendition read from the same path continues the
-	 * outgoing estimate, since it measures the path. Undefined while not decoding. Always
-	 * present on a decoder; optional for existing implementations.
+	 * outgoing estimate, since it measures the path. Undefined while not decoding.
 	 */
-	jitter?: Getter<Duration | undefined>;
+	jitter: Getter<Duration | undefined>;
 };
 
 /** Cumulative audio statistics since the decoder started. */
@@ -509,7 +508,7 @@ export class Decoder {
 		if (!channelCount) return;
 		// Rendition absence keeps the graph warm, but a disabled broadcast releases its resources.
 		const broadcast = effect.get(this.source.in.broadcast);
-		if (!broadcast || !effect.get(broadcast.in.enabled)) return;
+		if (!broadcast || !effect.get(broadcast.enabled)) return;
 
 		const buffered = effect.get(this.sync.out.buffered);
 
@@ -780,7 +779,7 @@ export class Decoder {
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
-		const rendition: Key = { path: broadcast.in.name.peek(), id: track };
+		const rendition: Key = { path: broadcast.path.peek(), id: track };
 		// Reselecting closes only a candidate. An active decoder lives until takeover or a stop.
 		effect.cleanup(() => {
 			if (this.#pending.peek()?.effect === run) this.#pending.set(undefined);

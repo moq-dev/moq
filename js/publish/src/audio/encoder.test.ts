@@ -918,6 +918,7 @@ async function setup(
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
 		stats: new Signal(undefined),
+		failure: new Signal(undefined),
 		track: new Signal<Moq.Track.Producer | undefined>(track),
 		join: new Signal(undefined),
 		close: () => {},
@@ -930,10 +931,12 @@ async function setup(
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			in: { maxAge: new Signal(undefined), onDemand: new Signal(onDemand) },
+			// The encoder draws from its broadcast's allocator unless given its own.
+			in: { bandwidth: new Signal(bandwidth) },
+			maxAge: new Signal(undefined),
+			onDemand: new Signal(onDemand),
 		} as never,
 		capture: source ?? (capture as never),
-		bandwidth,
 		enabled,
 		config: { codec, join },
 	});
@@ -2065,7 +2068,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 		await settle();
 		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
-		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
+		announced = broadcast.in.origin.peek()?.follow(broadcast.name.peek());
 		const epoch = announced?.active.peek()?.identity;
 		const sibling = broadcast.video("video");
 		sibling.config.set({ codec: "avc1.640028", container: { kind: "legacy" } });

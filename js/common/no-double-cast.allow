@@ -89,12 +89,10 @@ test/interop/clients/js/harness.test.ts
 test/interop/clients/js/harness.ts
 test/interop/clients/js/media.ts
 test/interop/clients/js/publish-ui.browser.ts
-test/interop/clients/js/source-selection/main.ts
 test/interop/clients/js/src/capabilities.ts
 test/interop/clients/js/src/contract.ts
 test/interop/clients/js/src/fixture.ts
 test/interop/clients/js/src/stalls.ts
-test/interop/clients/js/transcript-relay/main.ts
 test/interop/clients/js/ui-dom.browser.ts
 test/interop/clients/js/watch-ui/main.ts
 test/interop/compat/client.ts

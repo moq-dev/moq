@@ -506,6 +506,8 @@ for (const [kind, create] of [
 		await settle();
 
 		expect(ending(source)).toBe("dismissed");
+		// The user's choice, not a failure.
+		expect(source.out.error.peek()).toBeUndefined();
 		expect(source.out.source.peek()).toBeUndefined();
 		await backoff(time);
 		expect(media.attempts).toBe(1);
@@ -557,10 +559,12 @@ for (const [kind, create] of [
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 1);
 			expect(ending(source)).toBe(error);
+			expect(source.out.error.peek()).toBe(error);
 
 			enabled.set(false);
 			await settle();
 			expect(ending(source)).toBeUndefined();
+			expect(source.out.error.peek()).toBeUndefined();
 			enabled.set(true);
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 2);

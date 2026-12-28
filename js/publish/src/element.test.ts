@@ -176,7 +176,7 @@ test("a lent connection suspends the element's own and is followed, never config
 		expect(own.status.peek()).toBe("disconnected");
 		expect(el.broadcast.in.origin.peek()).toBe(first.origin.peek());
 		// The element runs on the lent connection, so the broadcast is on.
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		// The URL configures the element's own connection, not the lent one.
 		expect(own.url.peek()?.href).toBe("https://own.test/");
 		expect(first.url.peek()).toBeUndefined();
@@ -249,11 +249,11 @@ test("a page's disable of the own connection survives a loan", async () => {
 		own.enabled.set(false);
 		el.connection = connection;
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		el.connection = undefined;
 		await settle();
 		expect(own.enabled.peek()).toBe(false);
-		expect(el.broadcast.in.enabled.peek()).toBe(false);
+		expect(el.broadcast.enabled.peek()).toBe(false);
 	} finally {
 		el.close();
 	}
@@ -270,21 +270,21 @@ test("disabling a lent connection suspends the element", async () => {
 		el.connection = connection;
 		el.connectedCallback();
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(false);
+		expect(el.broadcast.enabled.peek()).toBe(false);
 		connection.enabled.set(true);
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		connection.enabled.set(false);
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(false);
+		expect(el.broadcast.enabled.peek()).toBe(false);
 		// Ending the loan stops following it.
 		el.connection = undefined;
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		connection.enabled.set(true);
 		connection.enabled.set(false);
 		await settle();
-		expect(el.broadcast.in.enabled.peek()).toBe(true);
+		expect(el.broadcast.enabled.peek()).toBe(true);
 		expect(el.connection.enabled.peek()).toBe(true);
 
 		// A closed element never observes a lent connection again.
@@ -320,6 +320,30 @@ test("the replaced invisible attribute suspends the element", async () => {
 	}
 });
 
+// The source picker blames the camera for a startup failure, so nothing else may count as one.
+test("a failed rendition is an error, but not a camera failure", async () => {
+	using connection = new FakeConnection();
+	const el = new MoqPublish();
+	try {
+		el.connection = connection;
+		el.name = "failed.hang";
+		el.connectedCallback();
+		await settle();
+		const rendition = el.broadcast.video("custom");
+		await settle();
+		const slot = rendition.slot.peek();
+		if (!slot) throw new Error("expected a registered rendition");
+		const failure = new Error("encoder failed");
+		slot.error.set(failure);
+		await settle();
+		expect(el.source).toBeUndefined();
+		expect(el.out.error.peek()).toBe(failure);
+		expect(el.startupError.peek()).toBeUndefined();
+	} finally {
+		el.close();
+	}
+});
+
 test.each([
 	["open", "NotFoundError"],
 	["pending", "NotFoundError"],
@@ -339,7 +363,7 @@ test.each([
 	Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: devices });
 	const el = new MoqPublish();
 	const announced = mock(() => {});
-	el.broadcast.in.announce.subscribe(announced);
+	el.broadcast.announce.subscribe(announced);
 	try {
 		// Exercise the real device owners without starting a Web Audio graph in Bun.
 		el.audio.in.capture.peek()?.close();
@@ -360,11 +384,19 @@ test.each([
 		expect(el.source).toBeUndefined();
 		expect(el.sources.video.peek()).toBeUndefined();
 		expect(el.sources.audio.peek()).toBeUndefined();
+		// The failure outlives the source it deselected, until the next selection.
+		expect(el.out.error.peek()).toBe(error);
+		expect(el.startupError.peek()).toBe(error);
 		el.source = "camera";
 		el.visible = "never";
 		await settle();
 		expect(el.source).toBe("camera");
 		expect(el.sources.video.peek()).toBeDefined();
+		// A hidden camera is not deselected, so its own failure stands until it is.
+		expect(el.out.error.peek()).toBe(error);
+		el.source = undefined;
+		await settle();
+		expect(el.out.error.peek()).toBeUndefined();
 	} finally {
 		el.close();
 		if (original) Object.defineProperty(navigator, "mediaDevices", original);
@@ -448,7 +480,7 @@ test("a shared connection renews its credential across an expiry and outlives on
 		expect(shared.closed.peek()).toBeUndefined();
 		expect(shared.status.peek()).toBe("connected");
 		expect(b.broadcast.in.origin.peek()).toBe(shared.origin.peek());
-		expect(b.broadcast.in.enabled.peek()).toBe(true);
+		expect(b.broadcast.enabled.peek()).toBe(true);
 		await clock.drive(waitFor(server.announced, (paths) => paths.length === 1));
 		expect(server.announced.peek()).toEqual(["b.hang"]);
 	} finally {

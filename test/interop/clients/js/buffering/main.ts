@@ -18,11 +18,12 @@ const connection = {
 	status: new Signal("connected"),
 	error: new Signal(undefined),
 };
+const broadcast = { out: { status: new Signal("live"), error: new Signal(undefined) } };
 // Only the dependencies read by these three components are needed. Own the signals here so
 // the test can hold either stall indefinitely without audio devices, networking, or timers.
 const watch = {
 	connection,
-	out: { connection: new Signal(connection) },
+	out: { connection: new Signal(connection), broadcast: new Signal(broadcast) },
 	controls: { paused, delay: new Signal(100) },
 	audio: {
 		in: { enabled: new Signal(true) },
@@ -42,7 +43,7 @@ const watch = {
 		},
 		out: { stalled: new Signal(video), error: new Signal(undefined) },
 	},
-	broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
+	broadcast,
 	get paused() {
 		return paused.peek();
 	},

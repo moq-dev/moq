@@ -101,6 +101,7 @@ for (const [name, reason] of [
 			expect(screen.out.state.peek()).toEqual(
 				reason === "error" ? { kind: "ended", reason, error } : { kind: "ended", reason },
 			);
+			expect(screen.out.error.peek()).toBe(reason === "error" ? error : undefined);
 			expect(screen.out.source.peek()).toBeUndefined();
 
 			screen.video.set({ frameRate: 15 });
@@ -116,6 +117,7 @@ for (const [name, reason] of [
 			await settle();
 			expect(env.pickers).toHaveLength(2);
 			expect(screen.out.state.peek()).toEqual({ kind: "prompting" });
+			expect(screen.out.error.peek()).toBeUndefined();
 		} finally {
 			screen.close();
 		}

@@ -24,6 +24,7 @@ export { assets } from "./assets.ts";
 /** Audio rendition selection, decoding, and playback. */
 export * as Audio from "./audio/index.ts";
 export * from "./broadcast.ts";
+export type { FromBroadcast, FromConnection, FromOrigin, Viewers } from "./from.ts";
 export { toHang } from "./msf.ts";
 export * from "./player.ts";
 export { type Delay, type Mode, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";

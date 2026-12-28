@@ -3,6 +3,7 @@
 ```ts
 import { Audio } from "@moq/watch";
 import { Broadcast } from "@moq/watch";
+import { BroadcastReader } from "@moq/watch";
 import { CatalogFormat } from "@moq/watch";
 import { Connection } from "@moq/net";
 import { Delay } from "@moq/watch";
@@ -22,7 +23,7 @@ export default class extends HTMLElement {
 	constructor();
 	get archive(): Path.Valid | undefined;
 	set archive(value: Path.Valid | string | undefined);
-	attributeChangedCallback(name: "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
+	attributeChangedCallback(name: "archive" | "audio-priority" | "backend" | "captions" | "catalog-format" | "delay" | "echo" | "follow" | "lookahead" | "mode" | "muted" | "name" | "paused" | "stretch" | "url" | "versions" | "video-priority" | "visible" | "volume", oldValue: null | string, newValue: null | string): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -42,12 +43,14 @@ export default class extends HTMLElement {
 	readonly controls: {
 		audio: {
 			muted: Signal<boolean>;
+			pan: Signal<number | undefined>;
 			priority: Signal<number>;
 			target: Signal<Audio.Target | undefined>;
 			volume: Signal<number>;
 		};
 		delay: Signal<Delay>;
 		lookahead: Signal<Duration>;
+		mode: Signal<Mode>;
 		paused: Signal<boolean>;
 		stretch: Signal<Duration>;
 		text: {
@@ -79,9 +82,9 @@ export default class extends HTMLElement {
 	set muted(value: boolean);
 	get name(): Path.Valid;
 	set name(value: Path.Valid | string);
-	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
+	static observedAttributes: readonly ["url", "versions", "name", "archive", "mode", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	readonly out: {
-		readonly broadcast?: Getter<Broadcast>;
+		readonly broadcast: Getter<BroadcastReader>;
 		readonly connection: Getter<Connection>;
 	};
 	get paused(): boolean;
