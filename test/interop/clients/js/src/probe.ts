@@ -184,8 +184,17 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 	let toneCheck: ToneCheck | undefined;
 	let root: AudioNode | undefined;
 	let seq = 0;
+	let paintedFrames = 0;
+	let lastPaintedFrame: number | undefined;
+	const stopQuality = el.out.quality.subscribe(() => {});
 
 	const sample = () => {
+		const quality = el.out.quality.peek();
+		const canvas = readCanvas(el.querySelector("canvas"));
+		if ("frameId" in canvas && canvas.frameId !== undefined && canvas.frameId !== lastPaintedFrame) {
+			paintedFrames++;
+			lastPaintedFrame = canvas.frameId;
+		}
 		// A broadcast restart can replace the graph. Follow its root across lifetimes.
 		const current = el.audio.out.root.peek();
 		if (current !== root) {
@@ -212,13 +221,15 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 			broadcastStatus: el.broadcast.out.status.peek(),
 			userActivated: navigator.userActivation.hasBeenActive,
 			at: performance.timeOrigin + performance.now(),
-			...readCanvas(el.querySelector("canvas")),
-			videoFrames: el.video.out.stats.peek()?.frames ?? 0,
+			...canvas,
+			videoFrames: quality.video?.frames ?? 0,
+			decoderVideoFrames: el.video.out.stats.peek()?.frames ?? 0,
+			paintedFrames,
 			videoTimestamp: el.video.out.timestamp.peek()?.asMillis(),
 			videoCodedWidth: el.video.out.frame.peek()?.codedWidth,
 			videoCodedHeight: el.video.out.frame.peek()?.codedHeight,
 			videoTrack: el.broadcast.out.catalog.peek()?.video?.renditions.video?.track ?? "video",
-			videoCodec: el.broadcast.out.catalog.peek()?.video?.renditions.video?.codec,
+			videoCodec: quality.video?.codec,
 			hasAudio: el.broadcast.out.catalog.peek()?.audio !== undefined,
 			audioBytes: el.audio.out.stats.peek()?.bytes ?? 0,
 			audioContext: el.audio.out.context.peek()?.state,
@@ -228,12 +239,14 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 				.peek()
 				.map(({ start, end }) => [Math.round(start.asMillis()), Math.round(end.asMillis())]),
 			audioError: el.audio.out.error.peek()?.message,
-			delay: el.sync.out.delay.peek().asMillis(),
+			delay: quality.delayMs,
+			syncDelay: el.sync.out.delay.peek().asMillis(),
+			quality,
 			...(analyser ? analyze(analyser, spectrum, wave) : {}),
-			audioCodec: audioRendition?.codec,
-			audioChannels: audioRendition?.numberOfChannels,
-			audioSampleRate: audioRendition?.sampleRate,
-			audioRendition: audioName,
+			audioCodec: quality.audio?.codec,
+			audioChannels: quality.audio?.channels,
+			audioSampleRate: quality.audio?.sampleRate,
+			audioRendition: quality.audio?.rendition ?? audioName,
 			audioTrack: audioRendition?.track ?? audioName,
 			audioCatalogDelay: audioRendition?.delay,
 			audioCatalogJitter: audioRendition?.jitter,
@@ -262,6 +275,7 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 	const timer = self.setInterval(sample, SAMPLE_MS);
 	return () => {
 		self.clearInterval(timer);
+		stopQuality();
 		unsubscribe();
 		arrival.reset();
 	};

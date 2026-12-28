@@ -9,6 +9,7 @@ import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
+import { Health } from "@moq/hang";
 import { Inputs } from "@moq/signals";
 import { Origin } from "@moq/net";
 import { Path } from "@moq/net";
@@ -134,6 +135,26 @@ export type PlayerAudio = {
 	volume: Signal<number>;
 };
 
+export type PlayerAudioQuality = {
+	acceleratedMs: number;
+	bitrateBps?: number;
+	bufferedMs: number;
+	bytes: number;
+	channels?: number;
+	codec?: string;
+	errors: number;
+	frames: number;
+	jitterMs?: number;
+	late: number;
+	rendition?: string;
+	sampleRate?: number;
+	skips: number;
+	stalledMs: number;
+	stalls: number;
+	trimmedMs: number;
+	underruns: number;
+};
+
 export type PlayerControls = {
 	archive: Signal<Path.Valid | undefined>;
 	audio: Readonly<PlayerAudio>;
@@ -163,6 +184,7 @@ export type PlayerInput = {
 export type PlayerOutput = {
 	broadcast: Getter<BroadcastReader>;
 	grant: Getter<number | undefined>;
+	quality: Getter<PlayerQuality>;
 	state: Getter<PlayerState>;
 };
 
@@ -176,6 +198,27 @@ export type PlayerProps = FromBroadcast & {
 } & PlayerSettings | FromOrigin & {
 	viewers?: GetterInit<Viewers | undefined>;
 } & PlayerSettings;
+
+export type PlayerQuality = {
+	audio?: PlayerAudioQuality;
+	avSkewMs?: number;
+	delayMs: number;
+	evidence: PlayerQualityEvidence;
+	startupMs?: number;
+	transport?: {
+		estimatedRecvBps?: number;
+		grantBps?: number;
+		rttMs?: number;
+		transport?: Connection.Transport;
+	};
+	verdict: Health.Verdict;
+	video?: PlayerVideoQuality;
+};
+
+export type PlayerQualityEvidence = {
+	renditions: Record<string, Health.Evidence[]>;
+	transport: Health.Evidence[];
+};
 
 export type PlayerSecondaryError = {
 	codecs?: string[];
@@ -245,6 +288,22 @@ export type PlayerVideo = {
 	priority: Signal<number>;
 	target: Signal<Video.Target | undefined>;
 	visible: Signal<Video.Visible>;
+};
+
+export type PlayerVideoQuality = {
+	bitrateBps?: number;
+	bufferedMs: number;
+	bytes: number;
+	codec?: string;
+	errors: number;
+	fps?: number;
+	frames: number;
+	height?: number;
+	late: number;
+	rendition?: string;
+	stalledMs: number;
+	stalls: number;
+	width?: number;
 };
 
 export type PlayerViewer = {

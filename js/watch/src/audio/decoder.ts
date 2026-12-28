@@ -6,7 +6,7 @@ import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import { resolveContainer } from "../container.ts";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { arrivedAt, type Correction, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { audioStalled, type Cause } from "../flow.ts";
 import {
 	type Exhausted,
@@ -430,9 +430,21 @@ export class Decoder {
 		return this.#tally.report(path);
 	}
 
+	/** What local audio correction counters were accumulated for each rendition. @internal */
+	// fallow-ignore-next-line unused-class-member -- quality reads this through its structural audio view
+	corrections(path: Moq.Path.Valid): Record<string, Correction> {
+		return this.#tally.corrections(path);
+	}
+
 	// Count into a rendition's feedback and the decoder's running totals.
-	#count(key: Key | undefined, counts: Partial<Record<Counter, number>>, totals?: (stats: Stats) => Partial<Stats>) {
+	#count(
+		key: Key | undefined,
+		counts: Partial<Record<Counter, number>>,
+		totals?: (stats: Stats) => Partial<Stats>,
+		correction?: Partial<Correction>,
+	) {
 		if (key) this.#tally.count(key, counts);
+		if (key && correction) this.#tally.correction(key, correction);
 		if (totals) this.#out.stats.update((current) => ({ ...(current ?? EMPTY), ...totals(current ?? EMPTY) }));
 	}
 
@@ -618,7 +630,9 @@ export class Decoder {
 				const added = skips - skipped;
 				skipped = skips;
 				if (added <= 0) return;
-				this.#count(undefined, {}, (stats) => ({ skips: stats.skips + added }));
+				const phase = this.#phase.peek();
+				const key = phase.kind === "running" ? phase.key : undefined;
+				this.#count(key, {}, (stats) => ({ skips: stats.skips + added }), { skips: added });
 			});
 			// Each ring's totals start at zero too, so carry each forward by its rise.
 			let trimmed = Duration.ZERO;
@@ -627,15 +641,24 @@ export class Decoder {
 				const total = inner.get(ring.trimmed);
 				const added = total.sub(trimmed);
 				trimmed = total;
-				if (added.gt(Duration.ZERO))
-					this.#count(undefined, {}, (stats) => ({ trimmed: stats.trimmed.add(added) }));
+				if (added.gt(Duration.ZERO)) {
+					const phase = this.#phase.peek();
+					const key = phase.kind === "running" ? phase.key : undefined;
+					this.#count(key, {}, (stats) => ({ trimmed: stats.trimmed.add(added) }), {
+						trimmedMs: added.asMillis(),
+					});
+				}
 			});
 			effect.run((inner) => {
 				const total = inner.get(ring.accelerated);
 				const added = total.sub(accelerated);
 				accelerated = total;
 				if (added.gt(Duration.ZERO)) {
-					this.#count(undefined, {}, (stats) => ({ accelerated: stats.accelerated.add(added) }));
+					const phase = this.#phase.peek();
+					const key = phase.kind === "running" ? phase.key : undefined;
+					this.#count(key, {}, (stats) => ({ accelerated: stats.accelerated.add(added) }), {
+						acceleratedMs: added.asMillis(),
+					});
 				}
 			});
 

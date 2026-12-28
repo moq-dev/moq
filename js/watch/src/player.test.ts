@@ -5,6 +5,7 @@ import { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 import { Player } from "./player.ts";
 import { Timeline } from "./timeline.ts";
 import type * as Video from "./video/index.ts";
@@ -12,8 +13,10 @@ import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
 
 let installed: Installed;
+let clock: Manual;
 beforeEach(() => {
-	installed = new Manual().install();
+	clock = new Manual();
+	installed = clock.install();
 });
 afterEach(() => {
 	installed.close();
@@ -251,6 +254,51 @@ function stubAudioContext(): Disposable {
 		},
 	};
 }
+
+test("startup excludes the time its connection was disabled", async () => {
+	using fake = new FakeConnection();
+	const enabled = new Signal(false);
+	// What the fake lacks, laid over it so that it never dials the URL.
+	const connection: FakeConnection = Object.create(fake, {
+		url: { value: new Signal(new URL("https://relay.test/")) },
+		status: { value: new Signal("connected") },
+		enabled: { value: enabled },
+		closed: { value: new Signal(undefined) },
+	});
+	const name = Path.from("live.hang");
+	const player = new Player({ connection, name, catalogFormat: "manual", catalog: {} });
+	const stop = player.out.quality.subscribe(() => {});
+	const paint = async (timestamp: number) => {
+		(player.renderer.painted as Signal<VideoFrame | undefined>).set({ timestamp, close() {} } as VideoFrame);
+		await yieldNow();
+		await clock.advance(Duration.secs(1));
+	};
+	try {
+		await yieldNow();
+		await clock.advance(Duration.secs(60));
+		enabled.set(true);
+		await yieldNow();
+		const publication = fake.origin.peek()?.route(name);
+		await waitFor(player.out.state, ({ kind }) => kind === "playing");
+		await clock.advance(Duration.millis(100));
+		await paint(0);
+		expect(player.out.quality.peek().startupMs).toBe(100);
+
+		// Turning it off again starts the measure over.
+		enabled.set(false);
+		await yieldNow();
+		await clock.advance(Duration.secs(60));
+		enabled.set(true);
+		await yieldNow();
+		await clock.advance(Duration.millis(200));
+		await paint(1);
+		expect(player.out.quality.peek().startupMs).toBe(200);
+		publication?.broadcast.close();
+	} finally {
+		stop();
+		player.close();
+	}
+});
 
 test("Player selects video from its viewer grant less audio, moving up as the grant rises", async () => {
 	using _decoders = stubSupport({ video: () => true, audio: () => true });

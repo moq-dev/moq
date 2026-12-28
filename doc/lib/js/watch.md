@@ -57,6 +57,20 @@ el.out.state.subscribe((state) => {
 
 `live` is false while `mode="dvr"` plays history, `audioBlocked` is true until a gesture unlocks audio, and `videoHidden` says why hidden video is not downloading. The signals behind it stay available, such as `el.broadcast.out.status` and `el.video.out.error`.
 
+### Quality
+
+`el.out.quality` (and `player.out.quality`) is a plain-data snapshot of selected media, transport
+measurements, and `Hang.Health.viewer` evidence. Its verdict is gated by `el.out.state`, so failed
+players are unhealthy and paused or offline players remain unknown. It is demand-driven. Subscribe
+to it or read it through a reactive effect while the snapshot is needed. With no readers it does no
+health reports or probe work, and `peek()` returns the current state-gated placeholder.
+
+```ts
+el.out.quality.subscribe((quality) => {
+	console.log(quality.verdict, quality.video?.bitrateBps, quality.audio?.underruns);
+});
+```
+
 ## WebGPU or Canvas2D
 
 `backend="auto"` uses WebGPU (zero-copy `VideoFrame` import with proper sRGB/Display P3 color handling) where available and falls back to Canvas2D otherwise. Lost GPU contexts recover automatically.
@@ -71,7 +85,7 @@ A failed video decoder restarts at the next keyframe. If it fails again, automat
 
 ## Feedback
 
-When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). You can also read the same metrics locally via `player.feedback()` and grade them with `Hang.Health.viewer`.
+When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). For local playback health, use the demand-driven `player.out.quality` snapshot. `player.feedback()` remains available when an application needs to build its own echo report.
 
 ## Playing in step
 

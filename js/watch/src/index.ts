@@ -27,6 +27,12 @@ export * from "./broadcast.ts";
 export type { FromBroadcast, FromConnection, FromOrigin, Viewers } from "./from.ts";
 export { toHang } from "./msf.ts";
 export * from "./player.ts";
+export type {
+	PlayerAudioQuality,
+	PlayerQuality,
+	PlayerQualityEvidence,
+	PlayerVideoQuality,
+} from "./quality.ts";
 export { type Delay, type Mode, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
 /** Caption and subtitle playback. */
 export * as Text from "./text/index.ts";

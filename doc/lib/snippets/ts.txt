@@ -33,13 +33,15 @@ declare const input: HTMLInputElement;
 @@ doc/lib/js/watch.md#1
 declare const el: import("@moq/watch/element").default;
 @@ doc/lib/js/watch.md#2
-declare const connection: import("@moq/net").Connection, canvases: HTMLCanvasElement[];
+declare const el: import("@moq/watch/element").default;
 @@ doc/lib/js/watch.md#3
+declare const connection: import("@moq/net").Connection, canvases: HTMLCanvasElement[];
+@@ doc/lib/js/watch.md#4
 declare const el: import("@moq/watch/element").default;
 declare function handler(): void;
-@@ doc/lib/js/watch.md#6
-declare const canvas: HTMLCanvasElement;
 @@ doc/lib/js/watch.md#7
+declare const canvas: HTMLCanvasElement;
+@@ doc/lib/js/watch.md#8
 import * as Watch from "@moq/watch";
 declare const player: Watch.Player;
 @@ doc/migrate/livekit.md#1

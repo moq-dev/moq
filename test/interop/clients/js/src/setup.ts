@@ -131,6 +131,7 @@ if (role === "finish-publish" || role === "finish-subscribe") {
 		changeAudioChannels: () => fixture?.changeAudioChannels(),
 		addAudioRendition: () => fixture?.addAudioRendition(),
 		removeAudioRendition: () => fixture?.removeAudioRendition(),
+		stallVideo: () => fixture?.stallVideo(),
 	});
 } else if (role === "subscribe") {
 	await customElements.whenDefined("moq-watch");

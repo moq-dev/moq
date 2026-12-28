@@ -1,4 +1,4 @@
-import { Duration, type Wall } from "@moq/clock";
+import { Duration, now, type Wall } from "@moq/clock";
 import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
@@ -10,6 +10,7 @@ import type { Broadcast, BroadcastReader, CatalogFormat } from "./broadcast.ts";
 import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom, type Viewers } from "./from.ts";
+import { observeQuality, type PlayerQuality } from "./quality.ts";
 import { observeState, type PlayerState } from "./state.ts";
 import { type Delay, type Mode, STRETCH, Sync, validateDelay } from "./sync.ts";
 import * as Text from "./text/index.ts";
@@ -174,6 +175,8 @@ export type PlayerOutput = {
 	 * enough to draw a player's whole status from. The component signals carry the detail behind it.
 	 */
 	state: Getter<PlayerState>;
+	/** A demand-driven, plain snapshot of playback quality and viewer health. */
+	quality: Getter<PlayerQuality>;
 };
 
 export type { PlayerSecondaryError, PlayerState } from "./state.ts";
@@ -394,6 +397,10 @@ export class Player {
 		});
 		const grant = holdViewer(this.#signals, source.viewers, max);
 		const { video, audio, renderer } = this;
+		let qualityBroadcast = playing.peek().out.active.peek();
+		const qualityStarted = new Signal<ReturnType<typeof now> | undefined>(undefined);
+		const qualityFirst = new Signal<ReturnType<typeof now> | undefined>(undefined);
+		let qualityStartFrame: object | undefined;
 		const state = observeState(this.#signals, {
 			video,
 			audio,
@@ -402,7 +409,68 @@ export class Player {
 			connection: source.connection,
 			broadcast: playing,
 		});
-		this.out = { grant, broadcast: playing, state };
+		this.#signals.run((effect) => {
+			const enabled = effect.get(controls.enabled);
+			const paused = effect.get(controls.paused);
+			const connection = effect.get(source.connection);
+			// A connection with nothing to dial leaves the player idle, which is no part of startup.
+			const undialed =
+				connection !== undefined &&
+				(effect.get(connection.url) === undefined ||
+					!effect.get(connection.enabled) ||
+					effect.get(connection.closed) !== undefined);
+			if (!enabled || paused || undialed) {
+				qualityStarted.set(undefined);
+				qualityFirst.set(undefined);
+				qualityStartFrame = undefined;
+				return;
+			}
+			const active = effect.get(effect.get(playing).out.active);
+			if (active !== qualityBroadcast) {
+				const previous = qualityBroadcast;
+				qualityBroadcast = active;
+				if (previous !== undefined) {
+					qualityStarted.set(active === undefined ? undefined : now());
+					qualityStartFrame = effect.get(renderer.painted);
+				}
+				qualityFirst.set(undefined);
+			}
+			if (qualityStarted.peek() === undefined) {
+				qualityStarted.set(now());
+				qualityStartFrame = effect.get(renderer.painted);
+			}
+			if (active === undefined) return;
+			if (qualityFirst.peek() !== undefined) return;
+			const playback = effect.get(state);
+			if (playback.kind !== "playing" && playback.kind !== "buffering") return;
+			const audioTimestamp = effect.get(audio.out.timestamp);
+			const audible =
+				audioTimestamp !== undefined &&
+				!effect.get(audio.out.blocked) &&
+				!effect.get(audio.out.stalled) &&
+				!playback.audioBlocked;
+			const frame = effect.get(renderer.painted);
+			const painted = !playback.videoHidden && frame !== undefined && frame !== qualityStartFrame;
+			const videoConfigured = effect.get(video.source.out.config) !== undefined;
+			const catalog = effect.get(effect.get(playing).out.catalog);
+			const hasVideo = videoConfigured || catalog?.video !== undefined;
+			const primaryVideo = effect.get(this.#videoEnabled) && hasVideo && !playback.videoHidden;
+			const audioCanStart = catalog !== undefined && !primaryVideo && audible;
+			if (qualityFirst.peek() === undefined && (painted || audioCanStart)) qualityFirst.set(now());
+		});
+		const quality = observeQuality(this.#signals, {
+			started: qualityStarted,
+			first: qualityFirst,
+			state,
+			grant,
+			connection: source.connection,
+			broadcast: playing,
+			sync: this.sync,
+			video: this.video,
+			audio: this.audio,
+			renderer: this.renderer,
+		});
+		this.out = { grant, broadcast: playing, state, quality };
 
 		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
 		// while video isn't downloading, says nothing about it, so selection holds its last rate.
@@ -484,7 +552,7 @@ export class Player {
 	 * What this player received and played of each rendition in the catalog of the broadcast being played,
 	 * keyed by rendition ID: the cumulative counters its feedback report carries. Parse them with the
 	 * connection's transport counters through `Hang.Echo.SnapshotSchema`, and grade two consecutive
-	 * snapshots with `Hang.Health.viewer`.
+	 * snapshots with `Hang.Health.viewer`. For a ready-to-use local snapshot, observe `out.quality`.
 	 */
 	feedback(): Record<string, Echo.RenditionInput> {
 		return collect([this.video, this.audio], this.#rewind.playing.peek().path.peek());

@@ -62,6 +62,7 @@ export class Fixture {
 	readonly #videoEnabled = new Signal(true);
 	#timer: number | undefined;
 	readonly #canvas: HTMLCanvasElement;
+	readonly #endPicture: () => void;
 	readonly #video: Publish.Video.Encoder;
 	readonly #broadcast: Publish.Broadcast;
 	readonly #audioCapture: Publish.Audio.Capture;
@@ -125,10 +126,12 @@ export class Fixture {
 			const frames = canvasFrames(canvas);
 			source = frames.source;
 			take = frames.take;
+			this.#endPicture = frames.end;
 		} else {
 			const track = canvas.captureStream(Pattern.FPS).getVideoTracks()[0] as Publish.Video.StreamTrack;
 			this.#signals.cleanup(() => track.stop());
 			source = track;
+			this.#endPicture = () => track.stop();
 		}
 		const capture = new Publish.Video.Capture({ source });
 		this.#signals.cleanup(() => capture.close());
@@ -403,6 +406,14 @@ export class Fixture {
 		this.#alt.set(undefined);
 	}
 
+	/**
+	 * End the picture's source without ending its track, so the viewer waits on a frame that never comes.
+	 * Withholding frames is not enough: the capture repeats a quiet source's last picture.
+	 */
+	stallVideo(): void {
+		this.#endPicture();
+	}
+
 	/** Stop publishing and release the capture, audio graph, and session. */
 	close(): void {
 		this.#signals.close();
@@ -411,16 +422,22 @@ export class Fixture {
 	}
 }
 
-function canvasFrames(canvas: HTMLCanvasElement): { source: Publish.Video.FrameSource; take: () => void } {
+function canvasFrames(canvas: HTMLCanvasElement): {
+	source: Publish.Video.FrameSource;
+	take: () => void;
+	end: () => void;
+} {
 	// Each frame is made off the canvas for a read already waiting, so none is ever queued where a
 	// cancel would drop it unclosed. A tick with no read waiting skips the frame, as a slow capture
 	// track would.
 	let waiting: (() => void) | undefined;
 	let deliver: ((frame: VideoFrame) => void) | undefined;
+	let finish: (() => void) | undefined;
 	const frames = new ReadableStream<VideoFrame>(
 		{
 			start: (controller) => {
 				deliver = (frame) => controller.enqueue(frame);
+				finish = () => controller.close();
 			},
 			pull: () =>
 				new Promise<void>((resolve) => {
@@ -430,6 +447,7 @@ function canvasFrames(canvas: HTMLCanvasElement): { source: Publish.Video.FrameS
 				waiting?.();
 				waiting = undefined;
 				deliver = undefined;
+				finish = undefined;
 			},
 		},
 		{ highWaterMark: 0 },
@@ -441,5 +459,12 @@ function canvasFrames(canvas: HTMLCanvasElement): { source: Publish.Video.FrameS
 		deliver(new VideoFrame(canvas, { timestamp: Math.round(Publish.MediaClock.now().asMicros()) }));
 		resolve();
 	};
-	return { source: { frames, frameRate: Pattern.FPS }, take };
+	const end = () => {
+		finish?.();
+		finish = undefined;
+		deliver = undefined;
+		waiting?.();
+		waiting = undefined;
+	};
+	return { source: { frames, frameRate: Pattern.FPS }, take, end };
 }

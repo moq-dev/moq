@@ -46,6 +46,15 @@ export class Failure extends Error {
 	}
 }
 
+/** Await `run`, renaming any {@link Failure} to `assertion` so a control aimed at the original name rejects it. */
+export async function relabel(assertion: string, run: Promise<void>): Promise<void> {
+	try {
+		await run;
+	} catch (err) {
+		throw err instanceof Failure ? new Failure(assertion, err.message) : err;
+	}
+}
+
 /** Throw a named {@link Failure} unless `ok`. The detail is only built when it fails. */
 export function check(ok: boolean, assertion: string, detail: () => string): void {
 	if (!ok) throw new Failure(assertion, detail());

@@ -1,30 +1,16 @@
 import { formatBitrate, formatFps, formatHz, formatMillis, graph, statCard, statLine } from "@moq/browser/ui";
 import * as DOM from "@moq/browser/ui/dom";
-import { Duration, Instant, now } from "@moq/clock";
 import type { Effect, Getter } from "@moq/signals";
 import type MoqWatch from "../element.ts";
+import type { PlayerQuality, PlayerQualityEvidence } from "../quality.ts";
 import { audio as audioIcon, network as networkIcon, video as videoIcon } from "./icons.ts";
-
-const POLL = Duration.millis(250);
-
-/** Bitrate from a byte counter, sampled across an interval. */
-function rate(prev: { bytes: number; when: number }, bytes: number, now: number): number | undefined {
-	if (prev.bytes <= 0) return undefined;
-	const elapsed = now - prev.when;
-	const delta = bytes - prev.bytes;
-	if (delta <= 0 || elapsed <= 0) return undefined;
-	// bytes → bits (*8); elapsed is ms, so *1000/elapsed gives a per-second rate.
-	return delta * 8 * (1000 / elapsed);
-}
 
 function hasRenditions(catalog: { renditions?: Record<string, unknown> } | undefined): boolean {
 	return Object.keys(catalog?.renditions ?? {}).length > 0;
 }
 
 interface TrackOptions {
-	// Hide the card entirely when this catalog has no renditions.
-	catalog: Getter<{ renditions?: Record<string, unknown> } | undefined>;
-	// Show the status pill when this is true (e.g. muted / paused).
+	catalog: Getter<{ renditions?: Record<string, unknown>; display?: { width: number; height: number } } | undefined>;
 	flag: Getter<boolean>;
 	label: string;
 }
@@ -39,110 +25,147 @@ function track(parent: Effect, card: { el: HTMLElement; status: HTMLElement }, o
 	});
 }
 
-/** The Stats tab: live codec/network detail plus rolling graphs. */
+/** The Stats tab, driven entirely by the player's canonical quality snapshot. */
 export function statsTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body stats" });
-	parent.run((effect) => effect.cleanup(effect.get(watch.out.connection).probe.subscribe(() => {})));
 
-	// Video card: static detail as rows, live bitrate/fps as graphs (no duplicate rows).
 	const videoCard = statCard("video", "Video", videoIcon);
 	const vRes = statLine(videoCard.grid, "Resolution");
 	const vCodec = statLine(videoCard.grid, "Codec");
-	// The same decoder counters the viewer's feedback reports.
 	const vLate = statLine(videoCard.grid, "Late frames");
 	const vStalls = statLine(videoCard.grid, "Stalls");
+	const vHealth = statLine(videoCard.grid, "Rendition health");
+	const vEvidence = statLine(videoCard.grid, "Rendition evidence");
 	const vBitrateGraph = graph(parent, "Bitrate", { color: "#a855f7", format: formatBitrate });
 	const vFpsGraph = graph(parent, "Frame rate", { color: "#facc15", format: formatFps });
 	videoCard.el.append(vBitrateGraph.el, vFpsGraph.el);
-	track(parent, videoCard, {
-		catalog: watch.video.source.out.catalog,
-		flag: watch.controls.paused,
-		label: "paused",
-	});
+	track(parent, videoCard, { catalog: watch.video.source.out.catalog, flag: watch.controls.paused, label: "paused" });
 
-	// Audio card.
 	const audioCard = statCard("audio", "Audio", audioIcon);
 	const aCodec = statLine(audioCard.grid, "Codec");
-	const aRate2 = statLine(audioCard.grid, "Sample rate");
+	const aRate = statLine(audioCard.grid, "Sample rate");
 	const aChannels = statLine(audioCard.grid, "Channels");
 	const aBitrate = statLine(audioCard.grid, "Bitrate");
 	const aUnderruns = statLine(audioCard.grid, "Underruns");
 	const aSkips = statLine(audioCard.grid, "Skips");
 	const aLate = statLine(audioCard.grid, "Late frames");
+	const aHealth = statLine(audioCard.grid, "Rendition health");
+	const aEvidence = statLine(audioCard.grid, "Rendition evidence");
 	track(parent, audioCard, {
 		catalog: watch.audio.source.out.catalog,
 		flag: watch.controls.audio.muted,
 		label: "muted",
 	});
 
-	// Network card: congestion-control estimate vs. the bitrate we actually pull.
 	const netCard = statCard("network", "Network", networkIcon);
 	const nMax = statLine(netCard.grid, "Estimated max");
 	const nActual = statLine(netCard.grid, "Actual");
+	const nRtt = statLine(netCard.grid, "Round trip");
+	const nHealth = statLine(netCard.grid, "Viewer health");
+	const nEvidence = statLine(netCard.grid, "Transport evidence");
 	const nRttGraph = graph(parent, "Round trip", { color: "#00dfff", format: (v) => formatMillis(v) });
 	netCard.el.append(nRttGraph.el);
+	for (const evidence of [vEvidence, aEvidence, nEvidence]) {
+		evidence.style.whiteSpace = "normal";
+		evidence.style.overflow = "visible";
+		evidence.style.textOverflow = "clip";
+		evidence.style.textAlign = "left";
+	}
 
 	container.append(videoCard.el, audioCard.el, netCard.el);
 
-	// Monotonic milliseconds.
-	const at = () => now().since(Instant.ZERO).asMillis();
-	let vPrev = { frames: 0, bytes: 0, when: at() };
-	let aPrev = { bytes: 0, when: at() };
+	parent.run((effect) => {
+		const quality = effect.get(watch.out.quality);
+		const video = quality.video;
+		const audio = quality.audio;
+		const transport = quality.transport;
+		const videoCatalog = effect.get(watch.video.source.out.catalog);
+		const audioBlocked = effect.get(watch.audio.out.blocked);
+		const audioStalled = effect.get(watch.audio.out.stalled);
 
-	parent.interval(() => {
-		const now = at();
+		const width = video?.width ?? videoCatalog?.display?.width;
+		const height = video?.height ?? videoCatalog?.display?.height;
+		vRes.textContent = width && height ? `${width}×${height}` : "-";
+		vCodec.textContent = video?.codec ?? "-";
+		vLate.textContent = video ? `${video.late}` : "-";
+		vStalls.textContent = video ? `${video.stalls} (${formatMillis(video.stalledMs)})` : "-";
+		vHealth.textContent = video ? renditionVerdict(quality, video.rendition) : "-";
+		vEvidence.textContent = video ? formatRenditionEvidence(quality.evidence.renditions, video.rendition) : "-";
 
-		// Video. Resolution comes from the active rendition (catalog.display is optional).
-		const vConf = watch.video.source.out.config.peek();
-		const vCat = watch.video.source.out.catalog.peek();
-		const vStats = watch.video.out.stats.peek();
-		const w = vConf?.codedWidth ?? vCat?.display?.width;
-		const h = vConf?.codedHeight ?? vCat?.display?.height;
-		vRes.textContent = w && h ? `${w}×${h}` : "-";
-		vCodec.textContent = vConf?.codec ?? "-";
+		aCodec.textContent = audio?.codec ?? "-";
+		aRate.textContent = audio?.sampleRate ? formatHz(audio.sampleRate) : "-";
+		aChannels.textContent = audio?.channels ? `${audio.channels}` : "-";
+		aBitrate.textContent = audio?.bitrateBps === undefined ? "-" : formatBitrate(audio.bitrateBps);
+		aUnderruns.textContent = audio
+			? `${audio.underruns}${audioBlocked ? " (blocked)" : audioStalled ? " (buffering)" : ""}`
+			: "-";
+		aSkips.textContent = audio ? `${audio.skips}` : "-";
+		aLate.textContent = audio ? `${audio.late}` : "-";
+		aHealth.textContent = audio ? renditionVerdict(quality, audio.rendition) : "-";
+		aEvidence.textContent = audio ? formatRenditionEvidence(quality.evidence.renditions, audio.rendition) : "-";
 
-		let fps: number | undefined;
-		if (vStats && vPrev.frames > 0) {
-			const elapsed = now - vPrev.when;
-			const delta = vStats.frames - vPrev.frames;
-			if (delta > 0 && elapsed > 0) fps = delta / (elapsed / 1000);
-		}
-		const vBitrate = vStats ? rate(vPrev, vStats.bytes, now) : undefined;
-		vBitrateGraph.push(vBitrate);
-		vFpsGraph.push(fps);
-		if (vStats) vPrev = { frames: vStats.frames, bytes: vStats.bytes, when: now };
-		vLate.textContent = vStats ? `${vStats.late}` : "-";
-		vStalls.textContent = vStats ? `${vStats.stalls} (${formatMillis(vStats.stalled.asMillis())})` : "-";
+		nMax.textContent = transport?.estimatedRecvBps === undefined ? "-" : formatBitrate(transport.estimatedRecvBps);
+		const actual = (video?.bitrateBps ?? 0) + (audio?.bitrateBps ?? 0);
+		nActual.textContent =
+			video?.bitrateBps !== undefined || audio?.bitrateBps !== undefined ? formatBitrate(actual) : "-";
+		nRtt.textContent = transport?.rttMs === undefined ? "-" : formatMillis(transport.rttMs);
+		nHealth.textContent = quality.verdict;
+		nEvidence.textContent = formatEvidence(quality.evidence.transport, "transport");
 
-		// Audio.
-		const aConf = watch.audio.source.out.config.peek();
-		const aStats = watch.audio.out.stats.peek();
-		aCodec.textContent = aConf?.codec ?? "-";
-		aRate2.textContent = aConf?.sampleRate ? formatHz(aConf.sampleRate) : "-";
-		aChannels.textContent = aConf?.numberOfChannels ? `${aConf.numberOfChannels}` : "-";
-		const aBitrate2 = aStats ? rate(aPrev, aStats.bytes, now) : undefined;
-		aBitrate.textContent = aBitrate2 !== undefined ? formatBitrate(aBitrate2) : "-";
-		if (aStats) aPrev = { bytes: aStats.bytes, when: now };
-
-		// A non-zero count means the target is below what arrivals actually need.
-		const aUnder = aStats?.underruns ?? 0;
-		if (watch.audio.out.blocked.peek()) aUnderruns.textContent = `${aUnder} (blocked)`;
-		else aUnderruns.textContent = watch.audio.out.stalled.peek() ? `${aUnder} (buffering)` : `${aUnder}`;
-		// Each one dropped buffered audio, too far above the target to stretch back onto it.
-		aSkips.textContent = aStats ? `${aStats.skips}` : "-";
-		aLate.textContent = aStats ? `${aStats.late}` : "-";
-
-		// Network. "Estimated max" is the congestion controller / PROBE estimate;
-		// "Actual" is the goodput we measure from the video + audio byte counters.
-		const probe = watch.connection.probe.peek();
-		const estimate = probe?.estimatedRecvRate;
-		nMax.textContent = estimate ? formatBitrate(estimate) : "-";
-		const actual =
-			vBitrate !== undefined || aBitrate2 !== undefined ? (vBitrate ?? 0) + (aBitrate2 ?? 0) : undefined;
-		nActual.textContent = actual !== undefined ? formatBitrate(actual) : "-";
-		const rtt = probe?.rtt;
-		nRttGraph.push(rtt !== undefined && !rtt.isZero() ? rtt.asMillis() : undefined);
-	}, POLL);
+		// Quality reports arrive once per second even when all values are unchanged. Use
+		// that existing cadence for graph history so a stall still scrolls as zero without
+		// introducing another timer loop in the Stats tab.
+		vBitrateGraph.push(video?.bitrateBps);
+		vFpsGraph.push(video?.fps);
+		nRttGraph.push(transport?.rttMs);
+	});
 
 	return container;
+}
+
+function formatEvidence(evidence: PlayerQualityEvidence["transport"], label: string): string {
+	const items = evidence.map((item) => `${label} ${item.input}=${formatEvidenceValue(item.value)} ${item.verdict}`);
+	return items.length === 0 ? "-" : items.join(", ");
+}
+
+// A catalog may name a rendition after an Object.prototype member, such as `toString`.
+function evidenceOf(
+	renditions: PlayerQualityEvidence["renditions"],
+	id: string | undefined,
+): PlayerQualityEvidence["transport"] {
+	return id !== undefined && Object.hasOwn(renditions, id) ? renditions[id] : [];
+}
+
+function renditionVerdict(quality: PlayerQuality, rendition: string | undefined): PlayerQuality["verdict"] {
+	if (rendition === undefined) return "unknown";
+	return worstVerdict(evidenceOf(quality.evidence.renditions, rendition));
+}
+
+function formatRenditionEvidence(
+	renditions: PlayerQualityEvidence["renditions"],
+	selected: string | undefined,
+): string {
+	const items = evidenceOf(renditions, selected).map(
+		(item) => `${selected} ${item.input}=${formatEvidenceValue(item.value)} ${item.verdict}`,
+	);
+	for (const [rendition, evidence] of Object.entries(renditions)) {
+		if (rendition === selected) continue;
+		for (const item of evidence) {
+			if (item.verdict === "healthy") continue;
+			items.push(`affected ${rendition} ${item.input}=${formatEvidenceValue(item.value)} ${item.verdict}`);
+		}
+	}
+	return items.length === 0 ? "-" : items.join(", ");
+}
+
+function worstVerdict(evidence: PlayerQualityEvidence["transport"]): PlayerQuality["verdict"] {
+	const severity: Record<PlayerQuality["verdict"], number> = { unknown: 0, healthy: 1, degraded: 2, unhealthy: 3 };
+	return evidence.reduce<PlayerQuality["verdict"]>(
+		(worst, item) => (severity[item.verdict] > severity[worst] ? item.verdict : worst),
+		"unknown",
+	);
+}
+
+function formatEvidenceValue(value: number | undefined): string {
+	return value === undefined ? "-" : Number.isInteger(value) ? `${value}` : value.toFixed(3);
 }

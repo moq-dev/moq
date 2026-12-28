@@ -12,6 +12,7 @@ import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { Mode } from "@moq/watch";
 import { Path } from "@moq/net";
+import { PlayerQuality } from "@moq/watch";
 import { Root } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { Sync } from "@moq/watch";
@@ -110,6 +111,7 @@ export default class extends HTMLElement {
 	readonly out: {
 		readonly broadcast: Getter<BroadcastReader>;
 		readonly connection: Getter<Connection>;
+		readonly quality: Getter<PlayerQuality>;
 		readonly state: Getter<import("@moq/watch").PlayerState>;
 	};
 	get paused(): boolean;

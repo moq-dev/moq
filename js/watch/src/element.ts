@@ -17,6 +17,7 @@ import { type Broadcast, type BroadcastReader, CATALOG_FORMATS, type CatalogForm
 import { formatDuration, parseDuration } from "./duration.ts";
 import { checkName, Echo } from "./echo.ts";
 import { Player, type PlayerState } from "./player.ts";
+import type { PlayerQuality } from "./quality.ts";
 import { DELAY_MAX, type Delay, isAutoDelay, type Mode, STRETCH, type Sync, validateDelay } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import { Timeline, type TimelineDelay } from "./timeline.ts";
@@ -207,6 +208,8 @@ export default class MoqWatch extends HTMLElement {
 		readonly broadcast: Getter<BroadcastReader>;
 		/** What the player is doing, as one plain value. `<moq-watch-ui>` draws its whole status from it. */
 		readonly state: Getter<PlayerState>;
+		/** A demand-driven, plain snapshot of playback quality and viewer health. */
+		readonly quality: Getter<PlayerQuality>;
 	};
 
 	readonly #player: Player;
@@ -382,7 +385,12 @@ export default class MoqWatch extends HTMLElement {
 			text: { ...this.controls.text, container: this.#captionsOverlay },
 		});
 		this.signals.cleanup(() => this.#player.close());
-		this.out = { connection: active, broadcast: this.#player.out.broadcast, state: this.#player.out.state };
+		this.out = {
+			connection: active,
+			broadcast: this.#player.out.broadcast,
+			state: this.#player.out.state,
+			quality: this.#player.out.quality,
+		};
 
 		// Owned here rather than by the player, which only reads its origin: feedback publishes into it.
 		const echo = new Echo({
