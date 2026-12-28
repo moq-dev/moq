@@ -183,12 +183,24 @@ describe("styles", () => {
 		);
 	});
 
-	it("draws a style every run shares on the cue box, in any CSS color", () => {
+	it("draws a style every run shares on the cue box, in any CSS color, including across br breaks", () => {
 		const [cue] = cues(
 			tt(`<p begin="0s" end="1s" tts:color="#123456" tts:fontFamily="serif">a <span>b</span></p>`),
 		);
 		expect(cue.style).toEqual({ "--cue-color": "#123456", "font-family": "serif" });
 		expect(cue.text).toBe("a b");
+
+		const style = `<styling><style xml:id="s" tts:fontSize="80%" tts:backgroundColor="#000000c2" tts:color="#ffcc00"/></styling>`;
+		const [multiline] = cues(
+			tt(`<p begin="0s" end="1s"><span style="s">Line one</span><br/><span style="s">Line two</span></p>`, style),
+		);
+		expect(multiline.style).toEqual({
+			"--cue-color": "#ffcc00",
+			"--cue-bg-color": "#000000c2",
+			"font-size": "calc(var(--overlay-height) * 4 / 100)",
+			"--cue-line-height": "1.2em",
+		});
+		expect(multiline.text).toBe("Line one\nLine two");
 	});
 
 	it("drops a differing color that no WebVTT color class draws", () => {
@@ -396,9 +408,14 @@ describe("styles", () => {
 		expect(a.region).toBe(b.region);
 	});
 
-	it("scales a percentage font size from the size unsized text draws at", () => {
-		const [cue] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="100%">x</p>`));
-		expect(cue.style?.["font-size"]).toBe("calc(var(--overlay-height) * 5 / 100)");
+	it("scales percentage and em font sizes from the parent size and ignores unsupported font-size units", () => {
+		const [pct] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="100%">x</p>`));
+		expect(pct.style?.["font-size"]).toBe("calc(var(--overlay-height) * 5 / 100)");
+		const [em] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="0.8em">x</p>`));
+		expect(em.style?.["font-size"]).toBe("calc(var(--overlay-height) * 4 / 100)");
+		const [unsupported] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="12pt">x</p>`));
+		expect(unsupported.style).toBeUndefined();
+		expect(unsupported.text).toBe("x");
 	});
 
 	it("sizes fonts in cells, keeps explicit zero size, and drops a size that differs within a cue", () => {

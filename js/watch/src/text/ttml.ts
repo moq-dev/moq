@@ -485,22 +485,26 @@ class Decoder {
 	}
 
 	// A specified style with its font size as a percentage of the video height. `parent` is the font
-	// size a percentage size scales.
+	// size a percentage or `em` size scales. Unsupported font-size styling is ignored rather than
+	// refusing the whole document.
 	#resolve(spec: Specified, parent: number): Look {
 		const { size, ...look } = spec;
 		if (size !== undefined) {
 			// A second value is the height; IMSC sizes glyphs by it.
 			const parts = size.trim().split(/\s+/);
-			if (parts.length > 2) throw new Error(`TTML font size ${size} is malformed`);
-			look.fontSize = this.#length(parts[parts.length - 1], parent);
+			if (parts.length <= 2) {
+				const resolved = this.#length(parts[parts.length - 1], parent);
+				if (resolved !== undefined) look.fontSize = resolved;
+			}
 		}
 		return look;
 	}
 
-	// A TTML length as a percentage of the video height; a percentage scales `relative`.
-	#length(value: string, relative: number): number {
-		const match = /^(\d+(?:\.\d+)?)(px|c|rh|%)$/.exec(value);
-		if (!match) throw new Error(`TTML length ${value} is not supported`);
+	// A TTML font-size length as a percentage of the video height, or `undefined` when unsupported;
+	// `%` and `em` scale `relative`.
+	#length(value: string, relative: number): number | undefined {
+		const match = /^(\d+(?:\.\d+)?)(px|c|rh|%|em)$/.exec(value);
+		if (!match) return undefined;
 		const n = Number(match[1]);
 		switch (match[2]) {
 			case "c":
@@ -509,9 +513,10 @@ class Decoder {
 				return n;
 			case "%":
 				return (n * relative) / 100;
+			case "em":
+				return n * relative;
 			default:
-				if (!this.#extent) throw new Error(`TTML length ${value} needs a root tts:extent`);
-				return (100 * n) / this.#extent[1];
+				return this.#extent ? (100 * n) / this.#extent[1] : undefined;
 		}
 	}
 
@@ -822,12 +827,15 @@ function bound(runs: Run[]): Run[] {
 	return kept;
 }
 
-// Whether every run has the same value for one field, and that value when it does.
+// Whether every visible (non-whitespace) run has the same value for one field, and that value when
+// it does. Ignoring whitespace-only runs (such as `<br/>` between styled spans) keeps cue-box
+// styles intact across multi-line captions.
 type Shared<T> = { same: true; value: T } | { same: false };
 
 function shared<K extends keyof Run>(runs: Run[], key: K): Shared<Run[K]> {
-	const first = runs[0]?.[key];
-	return runs.every((run) => run[key] === first) ? { same: true, value: first } : { same: false };
+	const visible = runs.filter((run) => run.text.trim().length > 0);
+	const first = visible[0]?.[key];
+	return visible.every((run) => run[key] === first) ? { same: true, value: first } : { same: false };
 }
 
 // Escape decoded text so it stays text in cue markup. media-captions decodes entities in cue text

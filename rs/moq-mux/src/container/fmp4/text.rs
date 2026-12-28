@@ -48,8 +48,8 @@ pub(super) struct Track {
 	pub held: Option<Held>,
 	/// The held sample a later fragment ended, published once that fragment is validated.
 	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
-	/// Whether the catalog already carries this track's initial fragment span.
-	pub jitter_declared: bool,
+	/// Earliest presentation timestamp of a durationed cue published from the current moof.
+	pub fragment_earliest: Option<Timestamp>,
 }
 
 /// The largest text sample held across fragments for its duration: one per track stays within
@@ -81,6 +81,7 @@ impl Track {
 		resolver: &mut sample::Resolver,
 		timebase: &mut crate::catalog::Timebase<E>,
 	) -> crate::Result<Vec<Sample>> {
+		self.fragment_earliest = None;
 		let mut dts = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?.base_media_decode_time;
 		// Overlap is checked as samples publish: ffmpeg's samples without cues overlap the next one.
 		// A refused successor leaves the sample held, so finishing still fails its track.
@@ -143,41 +144,6 @@ impl Track {
 		}
 		self.end_decode_time = Some(dts);
 		Ok(samples)
-	}
-
-	/// The media span covered by a fragment's samples: how late its earliest cue arrives behind
-	/// its timestamp once the fragment finishes muxing.
-	pub fn jitter(samples: &[Sample]) -> crate::Result<Option<std::time::Duration>> {
-		let Some(first) = samples.first() else {
-			return Ok(None);
-		};
-		let mut earliest = first.timestamp;
-		let mut end = earliest;
-		for sample in samples {
-			if sample.timestamp < earliest {
-				earliest = sample.timestamp;
-			}
-			let reach = match sample.duration {
-				Some(duration) => sample.timestamp.checked_add(duration)?,
-				None => sample.timestamp,
-			};
-			end = crate::container::later(end, reach);
-		}
-		let span: std::time::Duration = end.checked_sub(earliest)?.try_into()?;
-		Ok((!span.is_zero()).then_some(span))
-	}
-
-	/// Record a fragment's media span on the estimator, and advertise it in the catalog once.
-	pub fn observe_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
-		if jitter.is_zero() {
-			return Ok(());
-		}
-		self.producer.reorder(jitter);
-		if !self.jitter_declared {
-			self.producer.raise_jitter(jitter)?;
-			self.jitter_declared = true;
-		}
-		Ok(())
 	}
 
 	/// Publish a sample whose bytes have arrived, or hold an unended one until it is ended.
@@ -253,10 +219,23 @@ impl Track {
 		}
 		let end = sample.timestamp.checked_add(duration)?;
 		let payload = self.render(sample, end, data)?;
-		// A durationless sample only learns its span when the next fragment ends it; record and
-		// declare that span once its document has validated.
-		if sample.duration.is_none() {
-			self.observe_jitter(std::time::Duration::try_from(duration)?)?;
+		// Only cues that actually publish raise catalog jitter (dropped cue-free documents do not).
+		// Durationless samples are held for their own display span, and durationed ones span from
+		// the earliest published cue in their fragment; `raise_jitter` is monotonic and ignores
+		// smaller spans.
+		let span = if sample.duration.is_some() {
+			let earliest = match self.fragment_earliest {
+				Some(earliest) if earliest <= sample.timestamp => earliest,
+				_ => sample.timestamp,
+			};
+			self.fragment_earliest = Some(earliest);
+			std::time::Duration::try_from(end.checked_sub(earliest)?)?
+		} else {
+			std::time::Duration::try_from(duration)?
+		};
+		if !span.is_zero() {
+			self.producer.reorder(span);
+			self.producer.raise_jitter(span)?;
 		}
 		if self.discontinuity {
 			self.producer.discontinuity()?;

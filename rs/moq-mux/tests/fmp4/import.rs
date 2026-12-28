@@ -1877,15 +1877,17 @@ async fn partial_finish_discards_held_ttml_cue_and_ends_text_track_cleanly() {
 	assert_eq!(frames, [100_000]);
 }
 
-/// Text tracks declare their first fragment's span as catalog `jitter` (static once declared),
-/// including durationless samples once the next fragment ends them, and honor `with_jitter`.
+/// Published text cues raise catalog `jitter` monotonically (ignoring dropped cue-free documents),
+/// including durationless cues as longer spans arrive, and honor `with_jitter`.
 #[tokio::test(start_paused = true)]
 async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
 	let doc = || TTML.as_bytes().to_vec();
+	let bare = || br#"<tt xml:lang="" xmlns="http://www.w3.org/ns/ttml" />"#.to_vec();
 	let text_jitter =
 		|catalog: &moq_mux::catalog::Producer| catalog.snapshot().text.renditions.values().next().unwrap().jitter;
 
-	// Durationed: first fragment declares its span; a later, longer fragment keeps the catalog static.
+	// Dropped cue-free documents (as ffmpeg emits before cues) must not lock jitter; a later
+	// published durationless cue raises it to its actual span.
 	{
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -1893,13 +1895,16 @@ async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
 		importer
 			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
 			.unwrap();
-		importer.decode(&webvtt_fragment(0, &[doc()], 1000)).unwrap();
-		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1000)));
-		importer.decode(&webvtt_fragment(1000, &[doc()], 3000)).unwrap();
+		importer.decode(&webvtt_fragment(0, &[bare()], 100)).unwrap();
+		importer.decode(&webvtt_fragment(500, &[bare()], 67)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(1500, &[empty()], 0)).unwrap();
 		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1000)));
 	}
 
-	// Durationless: resolved when the next fragment's `tfdt` ends the held sample, static thereafter.
+	// Durationless cues: jitter rises monotonically to the longest held span and never decreases.
 	{
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -1909,13 +1914,15 @@ async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
 			.unwrap();
 		importer.decode(&webvtt_fragment(0, &[doc()], 0)).unwrap();
 		assert_eq!(text_jitter(&catalog), None);
-		importer.decode(&webvtt_fragment(1500, &[doc()], 0)).unwrap();
-		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1500)));
-		importer.decode(&webvtt_fragment(4500, &[doc()], 0)).unwrap();
-		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1500)));
+		importer.decode(&webvtt_fragment(500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(500)));
+		importer.decode(&webvtt_fragment(3500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
+		importer.decode(&webvtt_fragment(4000, &[empty()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
 	}
 
-	// `with_jitter` acts as a floor on text tracks too, while a longer first fragment still raises it.
+	// `with_jitter` acts as a floor on text tracks too, while a longer published cue still raises it.
 	for (fragment_ms, expected_ms) in [(1000, 2500), (4000, 4000)] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();

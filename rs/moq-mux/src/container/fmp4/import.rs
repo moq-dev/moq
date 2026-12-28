@@ -970,7 +970,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				discontinuity: false,
 				held: None,
 				ended: None,
-				jitter_declared: false,
+				fragment_earliest: None,
 			},
 		);
 		Ok(true)
@@ -1133,14 +1133,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Validate every track before opening any payload writer. Otherwise a later traf's
 		// backwards run or reused bytes could fail after earlier tracks published data.
 		let mut anchored = false;
-		let mut text_jitters = Vec::new();
 		for traf in &moof.traf {
 			let id = traf.tfhd.track_id;
 			if let Some(track) = self.text.get_mut(&id) {
 				let samples = track.prepare(traf, &mut resolver, &mut self.timebase)?;
-				if let Some(jitter) = super::text::Track::jitter(&samples)? {
-					text_jitters.push((id, jitter));
-				}
 				mdat.text.reserve(samples.len());
 				for sample in samples {
 					mdat.chunks.push_back(Chunk {
@@ -1228,14 +1224,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				writer: None,
 			});
 		}
-		// Every track validated, so a text sample this moof ended may publish and text fragment
-		// spans can be declared on the catalog.
-		for (id, jitter) in text_jitters {
-			self.text
-				.get_mut(&id)
-				.expect("planned text track")
-				.observe_jitter(jitter)?;
-		}
+		// Every track validated, so a text sample this moof ended may publish.
 		for track in self.text.values_mut() {
 			track.flush()?;
 		}
