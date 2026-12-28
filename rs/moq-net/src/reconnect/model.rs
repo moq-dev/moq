@@ -7,7 +7,7 @@
 //! their side of the comparison. The simulated-clock tests check actual durations,
 //! jitter and redirect-loop scoring separately.
 //!
-//! An [`Oracle`] says from the inputs alone where each dial must go and which session must
+//! An `Oracle` says from the inputs alone where each dial must go and which session must
 //! leave, and never reads the policy's own targets.
 
 use super::*;

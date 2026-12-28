@@ -10,8 +10,14 @@ use url::{Host, Url};
 /// Where `moq auth serve` listens by default, and so the packaged relay.toml asks.
 const PORT: u16 = 4440;
 
-/// Bounds the probe where a full backlog drops it; loopback otherwise answers at once.
-const PROBE: Duration = Duration::from_secs(1);
+/// Bound a probe dropped by a full backlog. Windows retries SYNs for about two
+/// seconds even on a closed loopback port (Nightly 52120015508), so allow those
+/// retries in addition to the usual second for the probe.
+const PROBE: Duration = if cfg!(windows) {
+	Duration::from_secs(3)
+} else {
+	Duration::from_secs(1)
+};
 
 /// The packaged auth server's address, and whether its absence was reported.
 pub(super) struct Server {
@@ -44,7 +50,12 @@ impl Server {
 		if self.told.is_completed() {
 			return;
 		}
-		let connect = tokio::net::TcpStream::connect(self.addrs.as_slice());
+		// Probe both localhost addresses concurrently so each gets the full budget.
+		let connect = futures_util::future::select_ok(
+			self.addrs
+				.iter()
+				.map(|addr| Box::pin(tokio::net::TcpStream::connect(addr))),
+		);
 		// A server that accepts, or is too busy to, is running: its own error says more.
 		if !matches!(kio::clock::timeout(PROBE, connect).await, Ok(Err(_))) {
 			return;

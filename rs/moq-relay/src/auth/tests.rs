@@ -71,7 +71,11 @@ async fn an_absent_auth_server_is_hinted_once() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
 	let client = moq_auth::Client::new(format!("http://{addr}/").parse().unwrap(), None).unwrap();
-	let packaged = Some(Arc::new(packaged::Server::at(vec![addr])));
+	// Like localhost with a server on only its second address. Reserve the
+	// first port without listening so no other test can answer the probe.
+	let closed = tokio::net::TcpSocket::new_v4().unwrap();
+	closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+	let packaged = Some(Arc::new(packaged::Server::at(vec![closed.local_addr().unwrap(), addr])));
 	let auth = Auth::new("test", Decider::Server { client, packaged });
 	let admit = || auth.admit(auth.request(moq_auth::Transport::Http, "/"));
 

@@ -548,9 +548,10 @@ impl Connection {
 	/// measures the path. A controller that paces its own probe cluster, which only the `lab`
 	/// feature's GoogCC does, gets it filled at its pace instead, and may aim its probes at the
 	/// target. Duplicates count against congestion control,
-	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again. An
-	/// attempt that misses the target sits out a few seconds before retrying it, and a changed
-	/// target is retried at once. A controller that never probes ([`Self::bandwidth_probes`])
+	/// as [`PathStats::sent_bandwidth_probe_bytes`]. A reset stream's data is never sent again.
+	/// After a stall or little progress the sender waits a few seconds before retrying. If the
+	/// controller stops a probe mid-climb, the sender can resume when the controller probes
+	/// again. A changed target is retried at once. A controller that never probes ([`Self::bandwidth_probes`])
 	/// ignores the target, and zero, the default, never probes.
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))

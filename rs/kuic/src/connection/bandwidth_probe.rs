@@ -10,7 +10,7 @@
 //! needs no wire change, and repairs a loss of its original. It is never retransmitted, and a
 //! reset stream's data is never sent again, so a probe never sends past a group's expiry.
 //!
-//! An attempt that ends short of the target found the path's ceiling, and another would only
+//! An attempt that stalls short of the target found the path's ceiling, and another would only
 //! spend the same duplicates finding it again. So each miss in a row doubles how long the probe
 //! sits out before retrying the target. The controller can withhold headroom longer, as BBR3
 //! does after congestion. A miss shows within two rounds, as a round of duplicates that raised
@@ -18,6 +18,8 @@
 //! itself, so an attempt stops there. Each raise restarts that count: an attempt that begins
 //! below the plateau, as once BBR3 has aged an application-limited estimate, climbs back to it
 //! and then stalls rather than filling the rest of the controller's probe.
+//! The controller can also withdraw headroom mid-climb. If the estimate grew by a quarter
+//! and is still at a fresh peak, leave the next attempt to the controller without a backoff.
 
 use std::{ops::Bound, time::Duration};
 
@@ -60,7 +62,7 @@ pub(super) struct BandwidthProbe {
 	/// The rate the caller asked to probe up to, in bytes per second; zero turns probing off
 	target: u64,
 	phase: Phase,
-	/// Attempts in a row that missed the target
+	/// Attempts in a row that stalled or made too little progress
 	misses: u32,
 	/// Holds everything sent while probing to `target`, which the controller's probing gain
 	/// alone may reach past, unless the controller paces its own probe ([`paces_probe`])
@@ -77,7 +79,16 @@ pub(super) struct BandwidthProbe {
 
 enum Phase {
 	Idle,
-	Probing(Attempt),
+	Probing {
+		/// The estimate at the first duplicate, in bytes per second
+		start: u64,
+		/// The highest estimate since then
+		peak: u64,
+		/// The packet number whose acknowledgment ends the round in progress
+		round: u64,
+		/// Rounds acknowledged in full since the attempt began or last raised the estimate
+		flat: u32,
+	},
 	Backoff {
 		resume: Instant,
 	},
@@ -85,26 +96,17 @@ enum Phase {
 	/// Stop sending immediately, but let that flight finish reporting progress.
 	Pending {
 		resume: Instant,
-		estimate: u64,
+		peak: u64,
 		last: u64,
 	},
 }
 
-/// Probing toward the target
-struct Attempt {
-	/// The highest bandwidth estimate since it began, in bytes per second
-	estimate: u64,
-	/// The packet number whose acknowledgment ends the round in progress
-	round: u64,
-	/// Rounds acknowledged in full since the attempt began or last raised the estimate
-	flat: u32,
-}
-
-impl Attempt {
+impl Phase {
 	/// An attempt from `estimate`, whose first round ends once packet `next` is acknowledged
-	fn new(estimate: u64, next: u64) -> Self {
-		Self {
-			estimate,
+	fn probing(estimate: u64, next: u64) -> Self {
+		Self::Probing {
+			start: estimate,
+			peak: estimate,
 			round: next,
 			flat: 0,
 		}
@@ -155,7 +157,7 @@ impl BandwidthProbe {
 	/// Keep feedback dense through the probe round, including media sent between
 	/// duplicates. A busy sender may never try another duplicate to end the attempt.
 	pub(super) fn sampling(&self, acked: Option<u64>) -> bool {
-		matches!(&self.phase, Phase::Probing(attempt) if acked.is_none_or(|pn| pn < attempt.round))
+		matches!(self.phase, Phase::Probing { round, .. } if acked.is_none_or(|pn| pn < round))
 	}
 
 	/// Probe up to `bytes_per_second`, retrying a changed target at once
@@ -183,11 +185,7 @@ impl BandwidthProbe {
 		match &mut self.phase {
 			Phase::Idle => probing,
 			Phase::Backoff { .. } => false,
-			Phase::Pending {
-				resume,
-				estimate: peak,
-				last,
-			} => {
+			Phase::Pending { resume, peak, last } => {
 				// A single ACK may cover the tail and later media together.
 				if probing && estimate > *peak {
 					self.misses = self.misses.saturating_sub(1);
@@ -199,15 +197,31 @@ impl BandwidthProbe {
 				}
 				false
 			}
-			Phase::Probing(attempt) => {
-				if estimate > attempt.estimate {
-					*attempt = Attempt::new(estimate, rounds.next);
-				} else if rounds.acked.is_some_and(|acked| acked >= attempt.round) {
-					attempt.round = rounds.next;
-					attempt.flat += 1;
+			Phase::Probing {
+				start,
+				peak,
+				round,
+				flat,
+			} => {
+				if estimate > *peak {
+					*peak = estimate;
+					*round = rounds.next;
+					*flat = 0;
+				} else if rounds.acked.is_some_and(|acked| acked >= *round) {
+					*round = rounds.next;
+					*flat += 1;
 				}
-				if probing && attempt.flat < 2 {
+				if probing && *flat < 2 {
 					return true;
+				}
+				// ProbeBW_UP can end while delivery is still climbing. Require BBR's
+				// full-bandwidth growth (draft-ietf-ccwg-bbr-07 §5.3.1.2) across the
+				// attempt and a peak this round. Even one flat round can mean we
+				// merely climbed back to the same ceiling after the estimate aged.
+				if *flat == 0 && estimate == *peak && *start > 0 && estimate.saturating_sub(*start) >= start.div_ceil(4)
+				{
+					self.restart();
+					return false;
 				}
 				self.misses = self.misses.saturating_add(1);
 				let backoff = BACKOFF.saturating_mul(2u32.saturating_pow(self.misses - 1));
@@ -218,7 +232,7 @@ impl BandwidthProbe {
 				{
 					Phase::Pending {
 						resume,
-						estimate: attempt.estimate,
+						peak: *peak,
 						last,
 					}
 				} else {
@@ -251,7 +265,7 @@ impl BandwidthProbe {
 	pub(super) fn poll_timeout(&self) -> Option<Instant> {
 		match self.phase {
 			Phase::Backoff { resume } | Phase::Pending { resume, .. } => Some(resume),
-			Phase::Idle | Phase::Probing(_) => None,
+			Phase::Idle | Phase::Probing { .. } => None,
 		}
 	}
 
@@ -343,7 +357,7 @@ impl<R: Route> Conn<R> {
 		}
 		let estimate = metrics.bandwidth_estimate.unwrap_or(0);
 		if matches!(self.bandwidth_probe.phase, Phase::Idle) {
-			self.bandwidth_probe.phase = Phase::Probing(Attempt::new(estimate, rounds.next));
+			self.bandwidth_probe.phase = Phase::probing(estimate, rounds.next);
 		}
 		Ready::Send
 	}
@@ -480,239 +494,4 @@ fn sources(packets: &SentPackets, floor: u64, cursor: u64) -> impl Iterator<Item
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const RTT: Duration = Duration::from_millis(200);
-	const TARGET: u64 = 500_000;
-	/// The path's rate, short of the target
-	const PATH: u64 = 375_000;
-	const MS: Duration = Duration::from_millis(1);
-	/// Packets sent each round
-	const ROUND: u64 = 10;
-
-	fn probe(now: Instant) -> BandwidthProbe {
-		let mut probe = BandwidthProbe::new(&transport::Config::default(), now);
-		probe.set_target(TARGET);
-		probe
-	}
-
-	/// Packet numbers `n` rounds on: the first packet of this round acknowledged, the rest in
-	/// flight
-	fn round(n: u64) -> Rounds {
-		Rounds {
-			acked: (n > 0).then(|| n * ROUND),
-			next: (n + 1) * ROUND,
-		}
-	}
-
-	/// Begin an attempt in round `n` at `now`, as the first probe packet does
-	fn attempt(probe: &mut BandwidthProbe, n: u64, now: Instant, estimate: u64) {
-		assert!(
-			probe.judge(true, Some(estimate), round(n), now),
-			"sitting out at {now:?}"
-		);
-		probe.phase = Phase::Probing(Attempt::new(estimate, round(n).next));
-	}
-
-	/// Miss two round trips after `now`, with an attempt whose duplicates raised nothing
-	fn stall(probe: &mut BandwidthProbe, now: Instant) -> Instant {
-		attempt(probe, 0, now, PATH);
-		assert!(
-			probe.judge(true, Some(PATH), round(1), now.saturating_add(RTT)),
-			"stopped before a round of duplicates came back"
-		);
-		let missed = now.saturating_add(2 * RTT);
-		assert!(
-			!probe.judge(true, Some(PATH), round(2), missed),
-			"kept filling a stalled attempt"
-		);
-		missed
-	}
-
-	#[test]
-	fn late_raise_resumes_the_probe_without_counting_a_miss() {
-		let now = Instant::now();
-		let mut probe = probe(now);
-		let missed = stall(&mut probe, now);
-		let tail = Rounds {
-			acked: Some(round(2).next - 1),
-			..round(2)
-		};
-		assert!(probe.judge(true, Some(PATH + 1), tail, missed));
-		assert_eq!(probe.poll_timeout(), None);
-		let next = stall(&mut probe, missed);
-		assert_eq!(probe.poll_timeout(), Some(next.saturating_add(BACKOFF)));
-	}
-
-	#[test]
-	fn only_outstanding_feedback_can_resume_the_same_probe() {
-		for (probing, acked) in [(true, round(2).next - 1), (false, 2 * ROUND)] {
-			let now = Instant::now();
-			let mut probe = probe(now);
-			let missed = stall(&mut probe, now);
-			let feedback = Rounds {
-				acked: Some(acked),
-				..round(2)
-			};
-			assert!(!probe.judge(probing, Some(PATH), feedback, missed));
-			assert!(!probe.judge(true, Some(PATH + 1), round(3), missed));
-		}
-	}
-
-	#[test]
-	fn fully_acked_stall_keeps_its_backoff() {
-		let now = Instant::now();
-		let mut probe = probe(now);
-		attempt(&mut probe, 0, now, PATH);
-		assert!(probe.judge(true, Some(PATH), round(1), now));
-		let all = Rounds {
-			acked: Some(round(2).next - 1),
-			..round(2)
-		};
-		assert!(!probe.judge(true, Some(PATH), all, now));
-		assert!(!probe.judge(true, Some(PATH + 1), round(3), now));
-	}
-
-	/// Each miss in a row sits out longer, up to the bound
-	#[test]
-	fn backs_off_each_miss() {
-		let mut now = Instant::now();
-		let mut probe = probe(now);
-		for backoff in [BACKOFF, MAX_BACKOFF, MAX_BACKOFF] {
-			now = stall(&mut probe, now);
-			assert!(!probe.judge(
-				true,
-				Some(PATH),
-				round(2),
-				now.saturating_add(backoff).saturating_sub(MS)
-			));
-			now = now.saturating_add(backoff);
-		}
-	}
-
-	/// Asking again before the instant the probe's pacing named, with nothing sent, names it
-	/// again, however little time passed: a driver's timer armed for it stays put
-	#[test]
-	fn pacing_keeps_its_release() {
-		let start = Instant::now();
-		let mtu = 1200;
-		// A byte every 1.6 µs, asked again every 700 ns
-		let rate = 625_000;
-		let mut bucket = Bucket::full(u64::from(mtu), start);
-		assert_eq!(bucket.delay(rate, u64::from(mtu), mtu, start), None);
-		bucket.on_transmit(mtu);
-		let release = bucket
-			.delay(rate, u64::from(mtu), mtu, start)
-			.expect("an empty bucket waits");
-		let mut now = start;
-		while now < release {
-			assert_eq!(
-				bucket.delay(rate, u64::from(mtu), mtu, now),
-				Some(release),
-				"at {now:?}"
-			);
-			now = now.saturating_add(Duration::from_nanos(700));
-		}
-		assert_eq!(bucket.delay(rate, u64::from(mtu), mtu, release), None);
-	}
-
-	/// Sitting out names when it ends, so a connection with nothing else due is woken to
-	/// probe again then
-	#[test]
-	fn sitting_out_wakes_when_it_ends() {
-		let start = Instant::now();
-		let mut probe = probe(start);
-		assert_eq!(probe.poll_timeout(), None);
-		let missed = stall(&mut probe, start);
-		let resume = missed.saturating_add(BACKOFF);
-		assert_eq!(probe.poll_timeout(), Some(resume));
-
-		probe.handle_timeout(resume.saturating_sub(MS));
-		assert_eq!(probe.poll_timeout(), Some(resume), "cleared early");
-		probe.handle_timeout(resume);
-		assert_eq!(probe.poll_timeout(), None, "still due once handled");
-		assert!(probe.judge(true, Some(PATH), round(2), resume));
-	}
-
-	/// A round that takes many round trips, as the controller's pacing or the peer's ACK delay
-	/// spreads it out, is still judged whole
-	#[test]
-	fn slow_round_is_not_a_stall() {
-		let now = Instant::now();
-		let mut probe = probe(now);
-		attempt(&mut probe, 0, now, PATH);
-		let late = now.saturating_add(10 * RTT);
-		assert!(probe.judge(true, Some(PATH), round(0), late));
-		assert!(probe.judge(true, Some(PATH), round(1), late));
-		assert!(
-			probe.judge(true, Some(PATH + 1), round(1), late.saturating_add(RTT)),
-			"a raise in the second round"
-		);
-		assert!(probe.judge(true, Some(PATH + 1), round(2), late.saturating_add(RTT)));
-	}
-
-	/// An attempt that raises the estimate goes on until the controller's probe ends, which misses
-	/// if it is still short of the target
-	#[test]
-	fn rising_attempt_misses_at_its_end() {
-		let now = Instant::now();
-		let mut probe = probe(now);
-		attempt(&mut probe, 0, now, PATH);
-		let later = now.saturating_add(4 * RTT);
-		assert!(probe.judge(true, Some(PATH + 1), round(4), later));
-		assert!(!probe.judge(false, Some(PATH + 1), round(4), later));
-		assert!(!probe.judge(
-			true,
-			Some(PATH + 1),
-			round(5),
-			later.saturating_add(BACKOFF).saturating_sub(MS)
-		));
-		assert!(probe.judge(true, Some(PATH + 1), round(5), later.saturating_add(BACKOFF)));
-	}
-
-	/// An attempt that begins below the plateau stalls two rounds after it climbs back, rather
-	/// than going on until the controller's probe ends; dipping and recovering to the plateau
-	/// is not a raise
-	#[test]
-	fn climbing_back_stalls_at_the_plateau() {
-		let now = Instant::now();
-		let mut probe = probe(now);
-		attempt(&mut probe, 0, now, PATH / 2);
-		assert!(probe.judge(true, Some(PATH), round(1), now.saturating_add(RTT)));
-		assert!(
-			probe.judge(true, Some(PATH * 3 / 4), round(2), now.saturating_add(2 * RTT)),
-			"stalled before a round of duplicates came back"
-		);
-		assert!(
-			!probe.judge(true, Some(PATH), round(3), now.saturating_add(3 * RTT)),
-			"kept filling once the estimate stopped rising"
-		);
-	}
-
-	/// Reaching the target, or the caller changing it, retries the target at once
-	#[test]
-	fn reach_or_new_target_resets() {
-		let mut now = Instant::now();
-		let mut probe = probe(now);
-		now = stall(&mut probe, now);
-		now = stall(&mut probe, now.saturating_add(BACKOFF));
-
-		// The estimate reached the target, then aged below it
-		assert!(!probe.judge(true, Some(TARGET), round(2), now));
-		now = stall(&mut probe, now);
-		assert!(
-			probe.judge(true, Some(PATH), round(2), now.saturating_add(BACKOFF)),
-			"the misses before still count"
-		);
-
-		now = stall(&mut probe, now.saturating_add(BACKOFF));
-		probe.set_target(TARGET);
-		assert!(
-			!probe.judge(true, Some(PATH), round(2), now),
-			"the same target retried at once"
-		);
-		probe.set_target(2 * TARGET);
-		assert!(probe.judge(true, Some(PATH), round(2), now));
-	}
-}
+mod tests;

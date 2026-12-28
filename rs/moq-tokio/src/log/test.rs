@@ -616,8 +616,10 @@ fn json_output_keeps_caps_and_hides_camera_urls() {
 #[cfg(not(feature = "json"))]
 #[test]
 fn json_format_requires_the_feature() {
-	let mut log = Log::default();
-	log.format = LogFormat::Json;
+	let log = Log {
+		format: LogFormat::Json,
+		..Log::default()
+	};
 	assert!(matches!(
 		super::process_output::<super::Filter>(&log),
 		Err(crate::Error::LogFormatUnavailable(_))
@@ -627,8 +629,10 @@ fn json_format_requires_the_feature() {
 #[cfg(target_os = "android")]
 #[test]
 fn json_format_is_rejected_on_android() {
-	let mut log = Log::default();
-	log.format = LogFormat::Json;
+	let log = Log {
+		format: LogFormat::Json,
+		..Log::default()
+	};
 	assert!(matches!(
 		super::process_output::<super::Filter>(&log),
 		Err(crate::Error::LogFormatUnavailable(
