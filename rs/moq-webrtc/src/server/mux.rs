@@ -52,8 +52,8 @@
 //! sessions are never evicted, and count only against the server's own limit, if any.
 //!
 //! The socket is either bound by the mux, or a port shared with other stacks that
-//! feeds the mux the WebRTC media path ([`Feed`]), such as a QUIC listener's
-//! [`moq_tokio::quic::demux::WebRtc`]. A feed that ends closes every session and
+//! feeds the mux the WebRTC media path, such as a QUIC listener's
+//! `moq_tokio::quic::demux::WebRtc`. A feed that ends closes every session and
 //! refuses new ones, since nothing will reach them again.
 
 use std::cmp::Reverse;
@@ -61,13 +61,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+#[cfg(any(feature = "demux", feature = "test-support"))]
 use std::task::Poll;
 use std::time::Duration;
 
-use crate::ice::{Answer, Inbound, Link, Packet, Transmit};
+#[cfg(any(feature = "demux", feature = "test-support"))]
+use crate::ice::Transmit;
+use crate::ice::{Answer, Inbound, Link, Packet};
+#[cfg(any(feature = "demux", feature = "test-support"))]
 use bytes::Bytes;
 use kio::clock::Instant;
 use kuic_sock::udp::{RecvMeta, UdpSocketState};
+#[cfg(feature = "demux")]
 use moq_tokio::quic::demux::WebRtc;
 use str0m::ice::{IceCreds, StunMessage, TransId};
 use tokio::io::Interest;
@@ -347,6 +352,7 @@ impl Registry {
 	}
 
 	/// Drop every session, ending each one's inbound, and refuse new ones.
+	#[cfg(any(feature = "demux", feature = "test-support"))]
 	fn close(&mut self) {
 		self.closed = true;
 		self.by_ufrag.clear();
@@ -754,6 +760,7 @@ impl Mux {
 	/// Serve the WebRTC media path a listener on a shared port diverts to `webrtc`,
 	/// answering through that port. Candidates are chosen as [`Self::bind`] does, against
 	/// the port's address.
+	#[cfg(feature = "demux")]
 	pub(crate) fn feed(webrtc: WebRtc, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let local = webrtc
 			.local_addr()
@@ -777,7 +784,7 @@ impl Mux {
 	}
 
 	/// The source of each pending session, oldest first.
-	#[cfg(all(test, feature = "server"))]
+	#[cfg(all(test, feature = "server", feature = "client"))]
 	pub(crate) fn pending_sources(&self) -> Vec<Option<IpAddr>> {
 		let registry = self.registry.lock().unwrap();
 		registry.pending.values().map(|pending| pending.source).collect()
@@ -789,6 +796,7 @@ impl Mux {
 	}
 
 	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
+	#[cfg(any(feature = "demux", feature = "test-support"))]
 	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let candidates = server_candidates(ice_candidates, local, routed_ip)?;
 		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
@@ -932,10 +940,12 @@ fn dispatch(registry: &Mutex<Registry>, src: SocketAddr, dst_ip: Option<IpAddr>,
 }
 
 /// A datagram a [`Feed`] delivers: its contents, its source, and the local IP it reached.
+#[cfg(any(feature = "demux", feature = "test-support"))]
 type Fed = (Bytes, SocketAddr, Option<IpAddr>);
 
 /// A port shared with other stacks, which delivers the WebRTC media path and sends
 /// replies from the same port.
+#[cfg(any(feature = "demux", feature = "test-support"))]
 trait Feed: Transmit {
 	/// The next datagram, or `None` once nothing more will arrive.
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>>;
@@ -949,6 +959,7 @@ impl Feed for kuic::sim::udp::Socket {
 	}
 }
 
+#[cfg(feature = "demux")]
 impl Feed for WebRtc {
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>> {
 		WebRtc::poll_recv(self, waiter).map(|datagram| datagram.map(|d| (d.data, d.remote, d.local)))
@@ -956,6 +967,7 @@ impl Feed for WebRtc {
 }
 
 // The listener's socket wakes every sender blocked on it, so any number may wait.
+#[cfg(feature = "demux")]
 impl Transmit for WebRtc {
 	fn poll_send(&self, waiter: &kio::Waiter, transmit: &kuic_sock::udp::Transmit<'_>) -> Poll<io::Result<()>> {
 		WebRtc::poll_send(self, waiter, transmit)
@@ -967,6 +979,7 @@ impl Transmit for WebRtc {
 }
 
 /// Route everything `feed` delivers until it ends, then close every session.
+#[cfg(any(feature = "demux", feature = "test-support"))]
 async fn follow<F: Feed>(feed: Arc<F>, registry: Arc<Mutex<Registry>>) {
 	// Listeners on other threads can keep the feed ready forever, and tokio's budget cannot
 	// see a kio poll, so this yields on its own to let the sessions it feeds run.

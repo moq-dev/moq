@@ -42,7 +42,7 @@ moq-transcode = { workspace = true, optional = true, features = ["default", "kod
 moq-uring = { workspace = true, optional = true, features = ["default", "quic"] }
 moq-video = { workspace = true, optional = true, features = ["capture", "capture-camera", "capture-screen", "default", "kodecs-h264-encode", "mediacodec", "nvidia", "openh264", "render", "v4l2", "vaapi"] }
 moq-watch = { workspace = true, optional = true, features = ["_test", "default", "nvidia", "openh264", "speaker", "v4l2", "vaapi"] }
-moq-webrtc = { workspace = true, optional = true, features = ["default", "server", "test-support"] }
+moq-webrtc = { workspace = true, optional = true, features = ["client", "default", "demux", "server", "test-support"] }
 qmux = { workspace = true, optional = true, features = ["default", "native"] }
 wgpu = { workspace = true, optional = true, features = ["dx12", "gles", "metal", "parking_lot", "std", "vulkan", "wgsl"] }
 

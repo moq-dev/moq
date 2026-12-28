@@ -18,7 +18,7 @@ use url::Url;
 use crate::Error;
 
 /// Outbound WHIP/WHEP client configuration.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
 	/// Which HTTP and ICE destinations to dial. Defaults to every address.
@@ -54,14 +54,26 @@ impl<'a> Pull<'a> {
 	}
 }
 
-/// Settings for one [`Client::publish_with_options`] call.
-#[derive(Clone, Debug, Default)]
+/// A remote WHIP endpoint and the local broadcast to publish to it.
 #[non_exhaustive]
-pub struct PublishOptions {
+pub struct Push {
+	/// Remote WHIP endpoint.
+	pub url: Url,
+	/// The resolved broadcast and the origin for any sibling renditions.
+	pub source: moq_mux::Source,
 	bearer: Option<Bearer>,
 }
 
-impl PublishOptions {
+impl Push {
+	/// Push `source` to `url` without a bearer token.
+	pub fn new(url: Url, source: moq_mux::Source) -> Self {
+		Self {
+			url,
+			source,
+			bearer: None,
+		}
+	}
+
 	/// Authenticate the WHIP session with a bearer token
 	/// ([RFC 9725](https://www.rfc-editor.org/rfc/rfc9725.html#section-4.7)).
 	///
@@ -75,7 +87,6 @@ impl PublishOptions {
 }
 
 /// The `Authorization` value of a WHIP session, which never prints its token.
-#[derive(Clone)]
 pub(crate) struct Bearer(header::HeaderValue);
 
 impl Bearer {
@@ -107,15 +118,8 @@ pub struct Client {
 }
 
 impl Client {
-	/// Build a dialer. The underlying [`reqwest::Client`] (with its connection pool and rustls
-	/// config) is created once here and reused across every [`pull_ingest`](Self::pull_ingest) /
-	/// [`publish`](Self::publish) call.
-	pub fn new() -> crate::Result<Self> {
-		Self::with_config(Config::default())
-	}
-
 	/// Build a dialer with one policy for signaling, redirects and remote ICE peers.
-	pub fn with_config(config: Config) -> crate::Result<Self> {
+	pub fn new(config: Config) -> crate::Result<Self> {
 		let http = builder(&config.policy).build().map_err(Error::http)?;
 		Ok(Self {
 			http,
@@ -194,55 +198,24 @@ impl Client {
 		Ok(())
 	}
 
-	/// `client pull`: ingest a remote WHEP feed into `broadcast`, publishing its renditions
-	/// on `catalog`, until the session ends.
-	///
-	/// The catalog gets its first update once the session negotiates a track. A clean peer close
-	/// finishes the media tracks and catalog so readers can drain them. The caller owns
-	/// the broadcast and its announcement. A lost connection drops the tracks unfinished.
-	#[deprecated(note = "use Client::pull_ingest with client::Pull")]
-	pub async fn pull(
-		&self,
-		url: Url,
-		broadcast: &moq_net::broadcast::Producer,
-		catalog: &moq_mux::catalog::Producer,
-	) -> crate::Result<()> {
-		let sink = crate::ingest::IngestSink::new(broadcast.clone(), catalog.clone());
-		let mut session = whep::dial(self, url, sink).await?;
-		crate::session::end("whep client", session.run().await)?;
-		session.finish()?;
-		Ok(())
-	}
-
 	/// Pull a WHEP feed, announcing it when the first catalog arrives.
 	///
 	/// A clean peer close finishes the tracks and keeps them available for the configured
 	/// linger. [`moq_mux::Ingest::stop`] finishes without waiting, even during negotiation
 	/// or linger. A lost connection drops the tracks unfinished.
-	pub async fn pull_ingest(&self, pull: Pull<'_>) -> crate::Result<()> {
+	pub async fn pull(&self, pull: Pull<'_>) -> crate::Result<()> {
 		whep::pull(self, pull).await
 	}
 
-	/// `client publish`: push the broadcast `source` resolved to a remote WHIP endpoint,
-	/// until the session ends.
+	/// Push a resolved broadcast to a remote WHIP endpoint until the session ends.
 	///
 	/// It stays on that publisher identity, and fails once the identity's route dies. A
 	/// broadcast that ends cleanly closes the peer connection once its last frames are sent,
 	/// then sends a `DELETE` if the WHIP server supplied a resource on its origin.
 	/// The source's origin resolves a rendition whose catalog `broadcast` field references
 	/// a sibling broadcast.
-	pub async fn publish(&self, url: Url, source: moq_mux::Source) -> crate::Result<()> {
-		self.publish_with_options(url, source, PublishOptions::default()).await
-	}
-
-	/// [`publish`](Self::publish) with settings of its own, such as a bearer token.
-	pub async fn publish_with_options(
-		&self,
-		url: Url,
-		source: moq_mux::Source,
-		options: PublishOptions,
-	) -> crate::Result<()> {
-		whip::dial(self, url, source, options).await
+	pub async fn publish(&self, push: Push) -> crate::Result<()> {
+		whip::publish(self, push).await
 	}
 }
 

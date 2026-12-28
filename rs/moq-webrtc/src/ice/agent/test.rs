@@ -4,7 +4,7 @@ use str0m::media::{Direction, MediaKind};
 use tokio::net::UdpSocket;
 
 use super::*;
-use crate::peer::{LATENCY, Net, Offer};
+use crate::peer::{Net, Offer};
 
 #[test]
 #[tracing_test::traced_test]
@@ -396,10 +396,11 @@ async fn a_shared_datagram_counts_once() {
 	);
 }
 
+#[cfg(all(feature = "client", feature = "server"))]
 impl Agent {
 	/// Take in what is still on the way once the gateway stopped sending.
 	pub(crate) async fn settle(&mut self) {
-		kio::clock::sleep(LATENCY * 2).await;
+		kio::clock::sleep(crate::peer::LATENCY * 2).await;
 		self.receive_queued();
 	}
 }

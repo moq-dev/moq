@@ -161,14 +161,11 @@ impl<'a> Request<'a> {
 /// Accept a WHIP SDP offer and publish the negotiated WebRTC media into the
 /// [`Request`]'s producer under its broadcast.
 ///
-/// This is the negotiation core behind [`Server::publish_router`], exposed so an embedder can
-/// own the HTTP route and authentication: verify the request, resolve the
-/// authorized broadcast name, scope `publisher` to the caller's grants, then hand
-/// the raw SDP offer here. Taking the producer explicitly (rather than using the
-/// server's) lets the embedder publish through a *scoped* origin, so the publish
-/// scope is enforced by moq-net exactly as for a native session; the bundled
-/// [`Server::publish_router`] passes the server's own (unauthenticated) producer. It parses the
-/// offer, registers a media session on the shared mux, announces the
+/// To own the HTTP route and authentication, verify the request, resolve the authorized
+/// broadcast name, scope `publisher` to the caller's grants, and pass the raw SDP offer here.
+/// The bundled `Server::publish_router` uses this same handler without authentication.
+///
+/// The handler parses the offer, registers a media session on the shared mux, announces the
 /// broadcast under a fresh identity once negotiation succeeds (so a fast subscriber
 /// doesn't 404 in the gap before the first RTP packet, and a reconnecting
 /// encoder replaces a stale session's broadcast at once), and returns the SDP answer plus an opaque `resource_id` for the WHIP

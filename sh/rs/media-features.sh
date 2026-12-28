@@ -174,5 +174,15 @@ if ((all)); then check -p moq-audio --no-default-features --features capture,pip
 audio_capture=$(tree -p moq-audio --no-default-features --features capture,pipewire)
 require_crate "$audio_capture" cpal "moq-audio PipeWire capture"
 
+# A WebRTC embedder can supply its own HTTP handlers and bind a dedicated UDP port.
+webrtc_minimal=$(tree -p moq-webrtc --no-default-features)
+for crate in moq-tokio kuic reqwest axum; do
+    forbid_crate "$webrtc_minimal" "$crate" "moq-webrtc minimal"
+done
+webrtc_client=$(tree -p moq-webrtc --no-default-features --features client)
+for crate in moq-tokio kuic; do
+    forbid_crate "$webrtc_client" "$crate" "moq-webrtc client"
+done
+
 finish
 echo "media features: dependency contracts ok"

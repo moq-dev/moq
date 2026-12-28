@@ -98,6 +98,7 @@ impl From<std::io::Error> for Error {
 	}
 }
 
+#[cfg(feature = "client")]
 impl Error {
 	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
 	pub(crate) fn http(err: reqwest::Error) -> Self {

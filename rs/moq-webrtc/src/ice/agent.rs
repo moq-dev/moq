@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
+#[cfg(any(feature = "client", feature = "test-support"))]
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -43,11 +44,13 @@ pub enum Error {
 	Rtc(String),
 
 	/// The UDP socket the agent owns failed to receive.
+	#[cfg(any(feature = "client", feature = "test-support"))]
 	#[error("socket error: {0}")]
 	Socket(SocketError),
 }
 
 /// A receive error, shared so every later [`Agent::drive`] reports the same one.
+#[cfg(any(feature = "client", feature = "test-support"))]
 #[derive(Clone, Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct SocketError(pub Arc<std::io::Error>);
@@ -315,7 +318,7 @@ impl Agent {
 	/// mux marks what the peer signed.
 	pub fn set_ice_lite(&mut self, password: String) {
 		self.lite = Some(super::lite::Paths::default());
-		self.peer_password = Some(password);
+		self.set_peer_password(Some(password));
 	}
 
 	/// Watch for ICE connecting: `true` from then on, and closed once the agent drops.

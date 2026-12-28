@@ -1,5 +1,6 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(any(feature = "demux", feature = "test-support"))]
 use std::panic::RefUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -10,6 +11,7 @@ use moq_net::{stats, transport};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(any(feature = "client", feature = "test-support"))]
 use super::canonical;
 
 /// Keeps a remote routed to WebRTC on a port shared with other stacks, until dropped.
@@ -19,6 +21,7 @@ pub type Pin = Box<dyn Send>;
 /// it sends through rather than a socket of its own.
 ///
 /// `RefUnwindSafe` keeps [`crate::Server`], which holds one, unwind safe.
+#[cfg(any(feature = "demux", feature = "test-support"))]
 pub trait Transmit: Send + Sync + RefUnwindSafe + 'static {
 	/// Send `transmit`, or register `waiter` to wake once the port may have room. Any
 	/// number of agents may wait at once. Its destination is in [`canonical`] form, and
@@ -40,6 +43,7 @@ pub enum Link {
 		state: Option<Arc<UdpSocketState>>,
 	},
 	/// A port shared with other stacks, which maps destinations itself.
+	#[cfg(any(feature = "demux", feature = "test-support"))]
 	Shared(Arc<dyn Transmit>),
 }
 
@@ -55,15 +59,17 @@ impl Link {
 	pub(super) fn v6(&self) -> io::Result<bool> {
 		match self {
 			Self::Udp { socket, .. } => Ok(socket.local_addr()?.is_ipv6()),
+			#[cfg(any(feature = "demux", feature = "test-support"))]
 			Self::Shared(_) => Ok(false),
 		}
 	}
 
 	/// The port pins `remote` to WebRTC, where it is shared with other stacks.
-	pub(super) fn pin(&self, remote: SocketAddr) -> Option<Pin> {
+	pub(super) fn pin(&self, _remote: SocketAddr) -> Option<Pin> {
 		match self {
 			Self::Udp { .. } => None,
-			Self::Shared(transmit) => Some(transmit.pin(remote)),
+			#[cfg(any(feature = "demux", feature = "test-support"))]
+			Self::Shared(transmit) => Some(transmit.pin(_remote)),
 		}
 	}
 
@@ -77,6 +83,7 @@ impl Link {
 			} => socket.try_io(tokio::io::Interest::WRITABLE, || {
 				state.try_send(socket.as_ref().into(), &transmit(data, dst, src_ip))
 			}),
+			#[cfg(any(feature = "demux", feature = "test-support"))]
 			Self::Shared(shared) => return shared.poll_send(&kio::Waiter::noop(), &transmit(data, dst, src_ip)),
 		};
 		match result {
@@ -94,6 +101,7 @@ impl Link {
 					return result;
 				}
 			},
+			#[cfg(any(feature = "demux", feature = "test-support"))]
 			Self::Shared(shared) => kio::wait(|waiter| shared.poll_send(waiter, &transmit(data, dst, src_ip))).await,
 		}
 	}
@@ -132,6 +140,7 @@ pub struct Packet {
 	pub copy: bool,
 }
 
+#[cfg(any(feature = "client", feature = "test-support"))]
 impl Packet {
 	pub fn new(data: Vec<u8>, src: SocketAddr) -> Self {
 		Self {
@@ -284,12 +293,13 @@ impl Socket {
 	}
 
 	/// The count of DTLS ClientHello flights this socket sends.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "client", feature = "server"))]
 	pub(crate) fn client_hellos(&self) -> Arc<std::sync::atomic::AtomicUsize> {
 		self.sender.client_hellos.clone()
 	}
 
 	/// The advertised host candidates, which are never empty.
+	#[cfg(any(feature = "client", test))]
 	pub fn locals(&self) -> &[SocketAddr] {
 		&self.locals
 	}
@@ -307,10 +317,12 @@ pub struct Inbound {
 }
 
 /// A client socket, with one reader per ICE agent.
+#[cfg(any(feature = "client", feature = "test-support"))]
 pub(crate) trait Receive: Send + Sync + 'static {
 	fn receive(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
 }
 
+#[cfg(any(feature = "client", test))]
 impl Receive for UdpSocket {
 	async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
 		self.recv_from(buf).await
@@ -318,6 +330,7 @@ impl Receive for UdpSocket {
 }
 
 /// Drive a private client socket until its agent drops.
+#[cfg(any(feature = "client", feature = "test-support"))]
 pub fn reader(socket: Arc<impl Receive>) -> Inbound {
 	let (tx, rx) = mpsc::channel(INBOX);
 	let (failed, failure) = oneshot::channel();
