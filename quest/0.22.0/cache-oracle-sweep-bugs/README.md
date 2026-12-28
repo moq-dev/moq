@@ -122,14 +122,11 @@ the three independent rules of
 [#14610](https://github.com/moq-dev/moq/issues/14610). This epic closes both
 issues only after every pinned vector passes together on the same head.
 
-1. Verify `found_bugs_stay_fixed` honors `env("KIO_SIM_SEED", SEED)`, make the
-   gate replay the pinned corpus with more than one seed (default FIFO plus a
-   second schedule/seed), and update `test/cache-oracle.sh` to replay
-   `found_bugs_stay_fixed` under the nightly random/probe schedule for both
-   the pinned regression seeds (`206` and `1759502628`) and the nightly random
-   seed (`KIO_SIM_SEED="$MOQ_CACHE_SEED"`), so both the merge gate and nightly
-   guard known failing interleavings and explore fresh schedules alongside the
-   focused Rust tests in `just ci`.
+1. Make the merge gate replay the pinned corpus with more than one seed: default
+   FIFO plus a second schedule and seed. `found_bugs_stay_fixed` already honors
+   `KIO_SIM_SEED`, and [PR #14647](https://github.com/moq-dev/moq/pull/14647)
+   makes nightly's `test/cache-oracle.sh` replay it under the random/probe
+   schedule for seeds `206`, `1759502628`, and `$MOQ_CACHE_SEED`.
 2. Verify `found_bugs_stay_fixed` passes twice in fresh processes with all
    pinned vectors from this epic present and no `KNOWN` exemptions added for
    them:
@@ -153,6 +150,18 @@ issues only after every pinned vector passes together on the same head.
    script that breaks one. Replay each script it shrinks to on the base commit
    to tell a regression from an older bug. File separate issues for any newly
    uncovered product bugs rather than adding `KNOWN` entries.
+
+A first pass on `main` at 6e1426bebb found bugs no child above covers, so steps 2
+and 4 fail until they are fixed:
+
+- [#14658](https://github.com/moq-dev/moq/issues/14658): step 2 fails under seed
+  `1759502628`, on a lost publisher wakeup in `front_untells_copy`.
+- [#14659](https://github.com/moq-dev/moq/issues/14659),
+  [#14660](https://github.com/moq-dev/moq/issues/14660), and
+  [#14661](https://github.com/moq-dev/moq/issues/14661): sweeps in step 4 break
+  `Rule::Ended` and `Rule::Owed`.
+- [#14495](https://github.com/moq-dev/moq/issues/14495): sweeps in step 4 also
+  break `Rule::Old` before the max age has passed.
 
 ## Closes
 

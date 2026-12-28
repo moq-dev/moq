@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Nightly compares relays that cached against ones that did not over fresh random scripts; a
-# failure prints its shrunk script and the settings that replay it.
+# failure prints its shrunk script and the settings that replay it. The scripts that found past bugs
+# replay first.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -14,5 +15,16 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLO
 # Known failures keep their replays, so only a failing sweep leaves them behind.
 TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/cache-oracle.XXXXXX")
 export TMPDIR
-just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E 'test(/^cache_oracle::a_/)'
+# One failure does not hide the rest: every replay and the sweep run before this fails.
+failed=0
+oracle() {
+    just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E "$1" || failed=1
+}
+# Under these two seeds the random schedule hit bugs that FIFO, all the merge gate runs, does not.
+for seed in 206 1759502628 "$MOQ_CACHE_SEED"; do
+    echo "Cache oracle: replaying found bugs with KIO_SIM_SEED=$seed"
+    KIO_SIM_SEED=$seed oracle 'test(=cache_oracle::found_bugs_stay_fixed)'
+done
+oracle 'test(/^cache_oracle::a_/)'
+[[ $failed == 0 ]] || exit 1
 rm -rf "$TMPDIR"
