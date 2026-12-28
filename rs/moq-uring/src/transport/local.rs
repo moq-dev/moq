@@ -66,13 +66,6 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.send_group(priority).map(Local::new)
 	}
 
-	fn send_datagram(
-		&self,
-		mut payload: Bytes,
-		options: poll::SendOptions<'_, Local<<S::SendStream as poll::SendStream>::Group>>,
-	) -> Result<(), Self::Error> {
-		self.send_datagram_buf(&mut payload, options)
-	}
 	fn send_datagram_buf(
 		&self,
 		payload: &mut dyn bytes::Buf,

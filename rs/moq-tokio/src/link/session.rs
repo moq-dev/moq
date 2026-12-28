@@ -184,9 +184,6 @@ impl poll::Session for Session {
 		}))
 	}
 
-	fn send_datagram(&self, mut payload: Bytes, send: poll::SendOptions<'_, SendGroup>) -> Result<(), SessionError> {
-		self.send_datagram_buf(&mut payload, send)
-	}
 	fn send_datagram_buf(
 		&self,
 		payload: &mut dyn bytes::Buf,

@@ -482,10 +482,6 @@ impl poll::Session for Session {
 		None
 	}
 
-	fn send_datagram(&self, mut payload: Bytes, options: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
-		self.send_datagram_buf(&mut payload, options)
-	}
-
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, _: poll::SendOptions<'_, poll::Ungrouped>) -> Result<(), Error> {
 		if let Some(err) = closed(&self.conn().close) {
 			return Err(err);

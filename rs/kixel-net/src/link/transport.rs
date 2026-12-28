@@ -149,9 +149,6 @@ impl<S: Session> Session for Transport<S> {
 		self.session().send_group(priority)
 	}
 
-	fn send_datagram(&self, mut payload: Bytes, options: SendOptions<'_, Group<S>>) -> Result<(), Self::Error> {
-		self.send_datagram_buf(&mut payload, options)
-	}
 	fn send_datagram_buf(
 		&self,
 		payload: &mut dyn bytes::Buf,

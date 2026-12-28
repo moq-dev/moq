@@ -2523,11 +2523,12 @@ mod tests {
 		fn send_group(&self, _: i64) -> Option<moq_net::transport::poll::Ungrouped> {
 			None
 		}
-		fn send_datagram(
+		fn send_datagram_buf(
 			&self,
-			_: bytes::Bytes,
+			payload: &mut dyn bytes::Buf,
 			_: moq_net::transport::poll::SendOptions<'_, moq_net::transport::poll::Ungrouped>,
 		) -> Result<(), ScriptedError> {
+			payload.advance(payload.remaining());
 			Ok(())
 		}
 		fn poll_recv_datagram(&self, _: &kio::Waiter) -> std::task::Poll<Result<bytes::Bytes, ScriptedError>> {

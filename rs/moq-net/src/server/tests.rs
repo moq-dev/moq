@@ -158,11 +158,12 @@ impl crate::transport::poll::Session for FakeSession {
 		None
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		_: Bytes,
+		payload: &mut dyn bytes::Buf,
 		_: crate::transport::poll::SendOptions<'_, crate::transport::poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
+		payload.advance(payload.remaining());
 		Ok(())
 	}
 	fn poll_recv_datagram(&self, _waiter: &kio::Waiter) -> std::task::Poll<Result<Bytes, Self::Error>> {

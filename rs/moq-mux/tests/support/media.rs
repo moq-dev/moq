@@ -815,12 +815,12 @@ impl moq_net::transport::poll::Session for Gated {
 		self.inner.send_group(priority)
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		mut payload: Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: moq_net::transport::poll::SendOptions<'_, moq_net::transport::poll::Ungrouped>,
 	) -> Result<(), Self::Error> {
-		self.inner.send_datagram_buf(&mut payload, options)
+		self.inner.send_datagram_buf(payload, options)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<Bytes, Self::Error>> {

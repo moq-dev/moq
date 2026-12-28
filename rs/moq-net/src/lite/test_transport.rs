@@ -630,12 +630,13 @@ impl poll::Session for DeadStreamSession {
 		None
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		payload: bytes::Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options);
+		self.log
+			.record_datagram(payload.copy_to_bytes(payload.remaining()), options);
 		Ok(())
 	}
 
@@ -901,12 +902,13 @@ impl poll::Session for SinkSession {
 		self.groups.then(|| SinkGroup::open(self.log.clone(), priority))
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		payload: bytes::Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options);
+		self.log
+			.record_datagram(payload.copy_to_bytes(payload.remaining()), options);
 		Ok(())
 	}
 
@@ -1429,12 +1431,13 @@ impl poll::Session for ScriptedSession {
 		self.groups.then(|| SinkGroup::open(self.log.clone(), priority))
 	}
 
-	fn send_datagram(
+	fn send_datagram_buf(
 		&self,
-		payload: bytes::Bytes,
+		payload: &mut dyn bytes::Buf,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options);
+		self.log
+			.record_datagram(payload.copy_to_bytes(payload.remaining()), options);
 		Ok(())
 	}
 

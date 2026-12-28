@@ -104,13 +104,6 @@ impl poll::Session for Rated {
 		self.inner.send_group(priority)
 	}
 
-	fn send_datagram(
-		&self,
-		mut payload: bytes::Bytes,
-		options: poll::SendOptions<'_, poll::Ungrouped>,
-	) -> Result<(), Self::Error> {
-		self.send_datagram_buf(&mut payload, options)
-	}
 	fn send_datagram_buf(
 		&self,
 		payload: &mut dyn bytes::Buf,

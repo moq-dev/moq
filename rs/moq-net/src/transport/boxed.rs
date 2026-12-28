@@ -1363,10 +1363,6 @@ impl poll::Session for Session {
 		Some(group)
 	}
 
-	fn send_datagram(&self, mut payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error> {
-		self.inner.session.send_datagram_buf(&mut payload, options)
-	}
-
 	fn send_datagram_buf(&self, payload: &mut dyn Buf, options: SendOptions<'_, Group>) -> Result<(), Error> {
 		self.inner.session.send_datagram_buf(payload, options)
 	}
