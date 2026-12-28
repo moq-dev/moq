@@ -30,11 +30,7 @@ pub struct Driver {
 	//
 	// In a `Cell`, which is never `Sync` whatever it holds, so the `Sync` check stops there
 	// instead of walking into the box (which overflows the recursion limit).
-	#[cfg(feature = "unsafe")]
 	state: std::cell::Cell<Box<State>>,
-	// Reuse the existing allocation to stop downstream Send checks at the driver.
-	#[cfg(not(feature = "unsafe"))]
-	state: std::cell::Cell<Box<dyn std::borrow::BorrowMut<State> + Send>>,
 	clock: Deadlines,
 	/// The direct broadcasts' cache pool, when no origin driver collects it.
 	pool: Option<crate::cache::Pool>,
@@ -100,20 +96,14 @@ impl Driver {
 	/// The state behind the driver, for a model of its gates.
 	#[cfg(test)]
 	pub(crate) fn state(&mut self) -> &mut State {
-		let state = self.state.get_mut().as_mut();
-		#[cfg(not(feature = "unsafe"))]
-		let state = state.borrow_mut();
-		state
+		self.state.get_mut()
 	}
 
 	/// Process ready work at `now`, registering for external activity.
 	///
 	/// Panics if `now` is earlier than the previous poll or construction time.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
-		let state = self.state.get_mut().as_mut();
-		#[cfg(not(feature = "unsafe"))]
-		let state = state.borrow_mut();
-		let state = Polling(state);
+		let state = Polling(self.state.get_mut());
 		waiter.batch(|| {
 			self.clock.advance(now);
 			match state.0.poll(waiter) {
@@ -240,5 +230,4 @@ const _: () = {
 };
 
 // SAFETY: the assertion above proves every field `Send`.
-#[cfg(feature = "unsafe")]
 unsafe impl Send for Driver {}

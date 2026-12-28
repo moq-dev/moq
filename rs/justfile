@@ -173,17 +173,15 @@ capture *args:
 capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
-# Isolate the poll-only model with both storage backends, including dev edges. Nightly's `features` runs it.
+# Isolate the poll-only model, including dev edges. Nightly's `features` runs it.
 no-async:
     #!/usr/bin/env bash
     set -euo pipefail
     bash sh/local.sh bash sh/rs/net-tree.sh
-    for storage in --no-default-features --features=unsafe; do
-        CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kio -p kixel-net -p moq-net "$storage" --lib --tests
-        if [[ -n "${CI_STRICT:-}" ]]; then
-            RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio -p kixel-net -p moq-net "$storage" --no-deps
-        fi
-    done
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kio -p kixel-net -p moq-net --lib --tests
+    if [[ -n "${CI_STRICT:-}" ]]; then
+        RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio -p kixel-net -p moq-net --no-deps
+    fi
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
@@ -282,7 +280,6 @@ features *shards:
     for shard in "${shards[@]}"; do
         case $shard in
             isolated)
-                run just rs net-features --all
                 run just rs coroutines
                 run just rs quic-features --all
                 run just rs crypto-features --all
@@ -316,23 +313,18 @@ features *shards:
     done
     finish
 
-# Test both storage backends, comparing native traces, and run safe sessions.
-[positional-arguments]
-net-features *args:
-    bash sh/rs/net-features.sh "$@"
-
-# Prove the poll-only library builds compile no coroutines and document cleanly.
+# Prove the poll-only library builds compile no coroutines and document cleanly, and
+# that each library's own `async` builds alone, without a sibling's features.
 coroutines:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
-    for storage in --no-default-features --features=unsafe; do
-        run bash sh/rs/coroutines.sh kio -- "$storage" --features macros,runtime,manual,serde
-        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps "$storage" --features macros,runtime,manual,serde
-        run bash sh/rs/coroutines.sh kixel-net -- "$storage"
-        run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps "$storage"
-        run bash sh/rs/coroutines.sh moq-net -- "$storage"
-    done
+    run bash sh/rs/coroutines.sh kio -- --features macros,runtime,manual,serde
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --features macros,runtime,manual,serde
+    run bash sh/rs/coroutines.sh kixel-net
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps
+    run bash sh/rs/coroutines.sh moq-net
+    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-net --no-deps
     run bash sh/rs/coroutines.sh moq-json -- --no-default-features
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features
     run bash sh/rs/coroutines.sh hang -- --no-default-features
@@ -346,6 +338,9 @@ coroutines:
     run bash sh/rs/coroutines.sh moq-crypto -- --no-default-features --features provider
     run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-crypto --no-deps --no-default-features --features provider
     run bash sh/rs/coroutines.sh rs/moq-auth/Cargo.toml -- --no-default-features
+    for crate in moq-json hang moq-stats moq-mux; do
+        run bash sh/local.sh cargo check --locked --lib -p "$crate" --no-default-features --features async
+    done
     finish
 
 # Prove kuic leaves kio's dev-only clock runtime to its consumers, and lints without its default features; a workspace build unifies both back in.

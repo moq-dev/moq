@@ -29,7 +29,7 @@ pub struct Consumer {
 	// ordinals match this group's only while its Object IDs do.
 	pub(super) adopted: bool,
 	// Carries the read across route changes and onto flights. Boxed: it is the rare case.
-	pub(super) carry: Option<SendBox<Carry>>,
+	pub(super) carry: Option<Box<Carry>>,
 	// The frame read that last parked, answered again without the read path until something
 	// it parked on fires, once a read parks twice in a row; see [`Self::poll_read_as`].
 	pub(super) idle: Option<Box<Idle<()>>>,
@@ -60,7 +60,7 @@ enum Progress {
 }
 
 /// Drop an end check's held copy once the reader moved to another copy itself.
-pub(super) fn drop_finishing(carry: &mut Option<SendBox<Carry>>) {
+pub(super) fn drop_finishing(carry: &mut Option<Box<Carry>>) {
 	if let Some(carry) = carry {
 		carry.finishing = None;
 	}
@@ -232,7 +232,7 @@ impl Clone for Consumer {
 			expired: self.expired,
 			lapse: Lapse::Off,
 			adopted: self.adopted,
-			carry: self.carry.as_deref().cloned().map(SendBox::new),
+			carry: self.carry.as_deref().cloned().map(Box::new),
 			// A clone reads in parallel, so it parks for itself.
 			idle: None,
 			parked: false,
@@ -971,7 +971,7 @@ impl Consumer {
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
 	/// age, or `None` while it was not.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn expired_under(&self) -> Option<std::time::Duration> {
 		self.delivery.stale_under.get().copied()
 	}
@@ -1604,7 +1604,7 @@ impl Consumer {
 		match (&mut self.carry, ride) {
 			(Some(carry), ride) => carry.ride = ride,
 			(None, Some(ride)) => {
-				self.carry = Some(SendBox::new(Carry {
+				self.carry = Some(Box::new(Carry {
 					ride: Some(ride),
 					..Default::default()
 				}))

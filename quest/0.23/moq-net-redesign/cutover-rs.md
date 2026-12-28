@@ -47,7 +47,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 - [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) - provides permanent `moq-lite-01..07` compatibility
 - [Implement isolated moq-transport adapter with opaque ext property proxying](/quest/0.23/moq-net-redesign/wire-ietf.md) - provides client and relay-edge `moq-transport` adapter
 - [Make async unconditional and drop the no-async feature matrix](/quest/0.23/drop-no-async-feature.md) - removes `no-async` matrix before cutting `rs/moq-net` over
-- [Make unsafe unconditional in kio, kixel-net, and moq-net](/quest/0.23/drop-unsafe-feature.md) - removes `unsafe` feature matrix before cutting `rs/moq-net` over
 - [Decouple qmux from moq-net via kixel-net::bandwidth and remove kuic cfg(any()) hack](/quest/0.23/qmux-decouple-from-moq-net.md) - removes inverted `qmux -> moq-net` edge before splitting `moq-wire`
 
 ## Related

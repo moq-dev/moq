@@ -24,7 +24,7 @@ macro_rules! over_a_link {
 }
 
 mod auth;
-#[cfg(all(feature = "async", feature = "unsafe", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "async", target_os = "linux", target_env = "gnu"))]
 mod cache_oracle;
 mod catalog_acquisition;
 mod catalog_churn;
@@ -103,7 +103,7 @@ mod wide_key;
 mod widened_max_age;
 
 // `cache_oracle` replays each case in fresh processes.
-#[cfg(all(feature = "async", feature = "unsafe", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(feature = "async", target_os = "linux", target_env = "gnu"))]
 kio::clock::sim::replayable!();
 
 /// A subscription under one staleness budget, as a subscription-wide max age once applied.

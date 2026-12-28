@@ -1,5 +1,4 @@
-//! Run the same lifecycle with both storage implementations. The feature matrix
-//! compares the observations, including which lookups were empty versus evicted.
+//! Run a log through its lifecycle, including which lookups are empty versus evicted.
 
 use std::sync::{
 	Arc,
@@ -26,21 +25,13 @@ fn storage_trace() {
 	send_sync::<Reader<Entry>>();
 
 	let mut writer = Writer::<Entry>::new(5);
-	// The last reader drops the private collector. No global pins or
-	// assumptions about when collection runs enter the comparison.
-	#[cfg(feature = "unsafe")]
-	{
-		Arc::get_mut(&mut writer.shared).unwrap().collector = Some(super::epoch::Collector::new());
-	}
+	// The last reader drops the private collector, so no global pins or
+	// assumptions about when collection runs affect the drop counts.
+	Arc::get_mut(&mut writer.shared).unwrap().collector = Some(super::epoch::Collector::new());
 	let mut reader = writer.reader();
 	let mut other = reader.clone();
 	let drops = [(); 4].map(|_| Arc::new(AtomicUsize::new(0)));
-	let mut trace = Vec::new();
-	let mut observe = |index| {
-		let result = other.read().get(index).map(|entry| entry.map(|entry| entry.index));
-		trace.push((index, result));
-		result
-	};
+	let mut observe = |index| other.read().get(index).map(|entry| entry.map(|entry| entry.index));
 	let push = |writer: &mut Writer<Entry>, slot: usize| {
 		let before = writer.heap();
 		let index = writer.end();
@@ -96,15 +87,7 @@ fn storage_trace() {
 	assert_eq!(drops[3].load(Ordering::Relaxed), 0);
 	drop(read);
 	drop((reader, other));
-	let destroyed = drops.map(|count| count.load(Ordering::Relaxed));
-	assert_eq!(destroyed, [1; 4]);
-	if let Some(dir) = std::env::var_os("STORAGE_TRACE_DIR") {
-		std::fs::write(
-			std::path::PathBuf::from(dir).join("log"),
-			format!("{trace:?} {destroyed:?}\n"),
-		)
-		.unwrap();
-	}
+	assert_eq!(drops.map(|count| count.load(Ordering::Relaxed)), [1; 4]);
 }
 
 /// Readers on other threads see every entry the writer published, in order, while

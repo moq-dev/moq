@@ -1,4 +1,4 @@
-//! What one eviction would leave, shared by both storage backends.
+//! What one eviction would leave.
 
 /// What [`Writer::evict`](super::Writer::evict) to `index` would leave, from [`Writer::evictions`](super::Writer::evictions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

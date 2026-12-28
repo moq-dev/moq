@@ -82,12 +82,10 @@ if [[ "${1:-}" == --wasm ]]; then
     for package in "$@"; do
         modes=(minimal)
         case "$package" in
-            moq-net) modes+=(async default-async) ;;
-            hang | moq-json | moq-stats) modes+=(async) ;;
+            moq-net | hang | moq-json | moq-stats) modes+=(async) ;;
         esac
         for mode in "${modes[@]}"; do
-            args=(--target wasm32-wasip1 --manifest-path "rs/$package/Cargo.toml")
-            if [[ "$mode" != default-async ]]; then args+=(--no-default-features); fi
+            args=(--target wasm32-wasip1 --manifest-path "rs/$package/Cargo.toml" --no-default-features)
             if [[ "$mode" != minimal ]]; then args+=(--features async); fi
             tree=$(cargo tree --locked "${args[@]}" -e normal --prefix none)
             if grep -E '^(wasm-bindgen|js-sys|web-sys|tokio|tokio-tungstenite|tokio-rustls|rustls-platform-verifier|reqwest|socket2|mio) ' <<<"$tree"; then

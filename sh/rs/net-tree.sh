@@ -2,37 +2,25 @@
 set -euo pipefail
 
 # Check each root alone so a sibling cannot supply a missing feature edge.
-# Check crossbeam-epoch on normal edges and feature leakage on test edges too.
-crates=(kio kixel-net moq-net)
-for crate in "${crates[@]}"; do
+# Test edges must not leak `async` or `_fuzz` either, or the poll-only tests would hide it.
+for crate in kio kixel-net moq-net; do
     tree=(cargo tree --locked -p "$crate" --prefix none --format '{p} [{f}]')
     normal=$("${tree[@]}" -e normal)
-    if ! grep -q '^crossbeam-epoch ' <<<"$normal" ||
-        grep -E '^(kio|kixel-net|moq-net) ' <<<"$normal" | grep -v '\[[^]]*unsafe'; then
-        echo "$crate must enable unsafe storage by default throughout its normal dependencies" >&2
-        exit 1
-    fi
-    if grep -E '^tokio |^(kio|kixel-net|moq-net) .*\[[^]]*(_fuzz|async)' <<<"$normal"; then
+    tests=$("${tree[@]}")
+    if grep -E '^tokio |^(kio|kixel-net|moq-net) .*\[[^]]*(_fuzz|async)' <<<"$normal" ||
+        grep -E '^(kixel-net|moq-net) .*\[[^]]*(_fuzz|async)' <<<"$tests"; then
         echo "$crate must remain poll-only by default" >&2
         exit 1
     fi
-    for mode in poll async; do
-        args=(--no-default-features)
-        if [[ $mode == async ]]; then args+=(--features async); fi
-        normal=$("${tree[@]}" -e normal "${args[@]}")
-        tests=$("${tree[@]}" "${args[@]}")
-        if grep -E '^crossbeam-epoch |^(kio|kixel-net|moq-net) .*\[[^]]*unsafe' <<<"$normal" ||
-            grep -E '^(kio|kixel-net|moq-net) .*\[[^]]*(default|unsafe)' <<<"$tests"; then
-            echo "$crate ($mode) enabled unsafe storage without defaults" >&2
-            exit 1
-        fi
-        if [[ $mode == poll ]]; then
-            if grep -E '^tokio ' <<<"$normal" || grep -E '^(kixel-net|moq-net) .*\[[^]]*(_fuzz|async)' <<<"$tests"; then
-                echo "$crate without async must keep the poll-only model" >&2
-                exit 1
-            fi
-        fi
-    done
+done
+
+# A library can return a handle it never awaits, so only its caller would miss the wrappers.
+for crate in moq-json hang moq-stats moq-mux; do
+    normal=$(cargo tree --locked -p "$crate" --no-default-features --features async -e normal --prefix none --format '{lib} {f}')
+    if grep -E '^(kio|moq_net|moq_json|hang) ' <<<"$normal" | grep -vw async; then
+        echo "$crate/async must enable async on its dependencies" >&2
+        exit 1
+    fi
 done
 
 normal=$(cargo tree --locked -p hang -e normal --prefix none)

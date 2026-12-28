@@ -13,13 +13,9 @@ publish = false
 name = "kio"
 path = "../src/lib.rs"
 
-[features]
-default = ["unsafe"]
-unsafe = ["dep:crossbeam-epoch", "dep:libc"]
-
 # kio's default dependencies, at its versions: the proof covers the default build.
 [dependencies]
-crossbeam-epoch = { version = "0.9.21", optional = true }
+crossbeam-epoch = "0.9.21"
 rand = "0.10.1"
 parking_lot = "0.13"
 smallvec = { version = "1.15", features = ["const_new", "union"] }
@@ -27,7 +23,7 @@ smallvec = { version = "1.15", features = ["const_new", "union"] }
 vstd = "=0.0.0-2026-11-22-0344"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 
 # kio's remaining features, which this package leaves off, and the cfgs `cargo verus` sets.
 [lints.rust]

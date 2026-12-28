@@ -16,18 +16,14 @@ verify = true
 name = "moq_net"
 path = "../src/lib.rs"
 
-[features]
-default = ["unsafe"]
-unsafe = ["kio/unsafe", "kixel-net/unsafe"]
-
 # moq-net's default dependencies, at its versions: the proof covers the default build.
 [dependencies]
 arrayvec = "0.7"
 bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
-kio = { path = "../../kio", default-features = false, features = ["macros"] }
-kixel-net = { path = "../../kixel-net", default-features = false, features = ["_kixel", "_wire"] }
+kio = { path = "../../kio", features = ["macros"] }
+kixel-net = { path = "../../kixel-net", features = ["_kixel", "_wire"] }
 rand = "0.10.1"
 rangemap = "1.10"
 serde = { version = "1", features = ["derive"] }

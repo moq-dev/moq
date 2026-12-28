@@ -1139,8 +1139,10 @@ use production::Production;
 #[cfg(feature = "async")]
 use proven::Basis;
 use proven::Proven;
+#[cfg(feature = "async")]
+pub(crate) use upstream::Settled;
 use upstream::Upstream;
-pub(crate) use upstream::{Latest, Oldest, Settled};
+pub(crate) use upstream::{Latest, Oldest};
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};

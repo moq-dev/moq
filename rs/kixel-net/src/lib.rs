@@ -22,7 +22,6 @@
 //! `kixel-00-wip` protocol. They are exempt from semver outside the moq crates: any release may break other users of them.
 
 #![warn(missing_docs)]
-#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 
 pub mod auth;
 pub mod clock;

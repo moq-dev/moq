@@ -1808,7 +1808,7 @@ impl Subscriber {
 	/// upstream answered with the edge, or its declared end leaves room for no later group. An
 	/// ended copy its upstream never told the largest [`Self::knows_edge`] without vouching for
 	/// it. `false` while a front's reader has no copy serving. Registers `waiter` for that.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn vouches_edge(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {

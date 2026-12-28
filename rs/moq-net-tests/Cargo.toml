@@ -14,7 +14,7 @@ futures-channel = { workspace = true }
 futures-util = { workspace = true }
 hang = { path = "../hang" }
 kio = { path = "../kio", features = ["sim"] }
-kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
+kixel-net = { path = "../kixel-net", features = ["test-support"] }
 moq-json = { path = "../moq-json", features = ["async"] }
 moq-mux = { path = "../moq-mux", features = ["async"] }
 moq-net = { path = "../moq-net", features = ["_kixel", "_relay", "_fuzz", "test-support"] }

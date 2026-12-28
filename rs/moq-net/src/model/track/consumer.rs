@@ -1060,7 +1060,7 @@ impl Consumer {
 			Backend::Routed(front) => {
 				let routes = front.read().data.clone();
 				return kio::Pending::new(Fetching {
-					backend: Backend::Routed(crate::util::SendBox::new(routes.fetch_group(
+					backend: Backend::Routed(Box::new(routes.fetch_group(
 						key,
 						FetchOptions {
 							options,
@@ -1911,7 +1911,7 @@ pub(crate) struct FetchOptions {
 /// or produced after a wire FETCH), or a stream error if it can never exist. Drops return
 /// `StreamError::NotFound`, while declared skips return `StreamError::Skip`.
 pub struct Fetching {
-	backend: Backend<CachedFetch, crate::util::SendBox<super::super::resume::Fetching>>,
+	backend: Backend<CachedFetch, Box<super::super::resume::Fetching>>,
 	// Where the caller's read ends, short of what the backend filled.
 	end: Option<u64>,
 	stats: stats::Scope,

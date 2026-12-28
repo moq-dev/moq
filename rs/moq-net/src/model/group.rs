@@ -36,10 +36,7 @@ mod producer;
 mod state;
 use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
-use crate::{
-	Timescale, stats, track,
-	util::{SendBox, SendCell},
-};
+use crate::{Timescale, stats, track, util::SendCell};
 use bytes::Bytes;
 #[cfg(feature = "_fuzz")]
 use codec::Release;
@@ -140,9 +137,6 @@ pub(super) const ENTRY_HEAP: u64 = log::Writer::<Entry>::ENTRY_HEAP as u64;
 /// slot; each segment of slots after it is charged as it is allocated.
 /// Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is derived rather than measured.
 pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<ChannelState>::HEAP
-	// Safe storage moves the group data out of the channel, and the frame log out of the
-	// `Pace`, into boxes of their own.
-	+ if cfg!(feature = "unsafe") { 0 } else { size_of::<GroupState>() + size_of::<Log<Entry>>() }
 	// `Alive` behind an `Arc`'s two reference counts, which it is pointer-aligned to sit
 	// straight after.
 	+ 2 * size_of::<usize>()

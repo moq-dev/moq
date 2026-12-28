@@ -69,12 +69,7 @@ cargo --version
 proofs=()
 for crate in "${crates[@]}"; do
     case "$crate" in
-        moq-net)
-            proofs+=(
-                "moq-net -p moq-net --features async --lib --test send"
-                "moq-net-minimal -p moq-net --no-default-features --features async --lib --test send"
-            )
-            ;;
+        moq-net) proofs+=("moq-net -p moq-net --features async --lib --test send") ;;
         # It spawns the session future, which must prove Send at the same limit.
         moq-tokio) proofs+=("moq-tokio -p moq-tokio --lib") ;;
         # The relay spawns cluster dials and accepted sessions, which nest the deepest futures.

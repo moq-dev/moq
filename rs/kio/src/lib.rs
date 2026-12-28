@@ -48,7 +48,6 @@
 //! Release builds compile none of it.
 
 #![warn(missing_docs)]
-#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // The test harness names `log`'s own tests from the crate root.
 #![cfg_attr(test, expect(deprecated, reason = "log stays tested until 0.8 removes it"))]
 // Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
@@ -74,7 +73,6 @@ mod waiter;
 pub mod clock;
 pub mod coop;
 #[deprecated(note = "removed in kio 0.8: keep the entries behind a lock of your own")]
-#[cfg_attr(not(feature = "unsafe"), path = "log/safe.rs")]
 pub mod log;
 #[cfg(feature = "model")]
 pub mod model;

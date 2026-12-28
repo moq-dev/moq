@@ -55,6 +55,7 @@ impl Settled {
 
 	/// Whether it accounted for all that a feed asking these would bring, always so for the same
 	/// ask.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn covers(&self, start: Option<u64>, end: u64, budget: Duration) -> bool {
 		let from = match (start, self.start) {
 			(Some(wanted), Some(start)) => wanted >= start,

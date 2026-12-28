@@ -802,6 +802,7 @@ impl Misses {
 	}
 
 	/// Whether [`Self::answer`] has a copy to hand out for `key`.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn answers(&self, state: &TrackState, key: u64) -> bool {
 		(state.data.lookup.get(&key)).is_some_and(|slot| slot.serves_end())
 			|| (self.unheld.contains(&key) && state.flies_lost())
@@ -3715,7 +3716,6 @@ impl Lost {
 	}
 
 	/// Whether [`Self::expire`] has something to forget.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn is_due(&self, now: crate::clock::Instant, grace: Duration) -> bool {
 		(self.order.front()).is_some_and(|(at, _)| now.duration_since(*at) >= grace)
 	}

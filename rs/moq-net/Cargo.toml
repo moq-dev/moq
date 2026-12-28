@@ -17,9 +17,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 features = ["async"]
 
 [features]
-default = ["unsafe"]
-# Zero-copy reads of in-progress frames, and kio's and kixel-net's own unsafe storage.
-unsafe = ["kio/unsafe", "kixel-net/unsafe"]
+default = []
 # The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
 # poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
 # methods and explicit-time model drivers stay available without it.
@@ -84,12 +82,12 @@ url = { workspace = true }
 futures-channel = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
 # The tests' executor, with simulated time and the installed manual clock.
-kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
-kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
+kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+kixel-net = { path = "../kixel-net", features = ["test-support"] }
 # The exhaustive model checker for the state-machine tests.
 klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", default-features = false, features = ["_kixel", "_relay", "test-support"] }
+moq-net = { path = ".", features = ["_kixel", "_relay", "test-support"] }
 pollster = { workspace = true }
 proptest = { workspace = true }
 qmux = { path = "../qmux", default-features = false }

@@ -45,20 +45,13 @@ mod write;
 mod written;
 use handoff::Handoff;
 
-#[cfg(feature = "unsafe")]
-mod segment;
-#[cfg(not(feature = "unsafe"))]
-#[path = "frame/safe.rs"]
 mod segment;
 
-#[cfg(feature = "unsafe")]
-use segment::{OWNER_HEAP, SEGMENT_HEAP, Segment};
-use segment::{Open, SEALED_HEAP};
+use segment::{OWNER_HEAP, Open, SEALED_HEAP, SEGMENT_HEAP, Segment};
 
 use crate::cache;
 use crate::clock::Instant;
 use crate::group::{self, ChannelState};
-use crate::util::SendBox;
 use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
 /// A chunk of data with an upfront size and a presentation timestamp.
@@ -716,7 +709,6 @@ impl FrameContent {
 		match self.storage.get() {
 			Some(FrameStorage::Chain(segments)) => segments.lock().heap(),
 			// The segment, and the readers' owner of it that the frozen payload keeps.
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { .. } | FrameStorage::Growing(_)) => SEGMENT_HEAP + OWNER_HEAP,
 			Some(FrameStorage::Shared(_)) | None => 0,
 		}
@@ -786,16 +778,14 @@ enum FrameStorage {
 	Shared(Payload),
 	// Allocated at the frame's size, so a write never takes the lock; only readers share
 	// the owner through it.
-	#[cfg(feature = "unsafe")]
 	Fixed {
 		segment: Arc<Segment>,
 		shared: Mutex<Option<Bytes>>,
 	},
 	// Replaced by a larger copy whenever a write outgrows it.
-	#[cfg(feature = "unsafe")]
 	Growing(Mutex<Open>),
-	// Large frames, and all chunked frames without `unsafe`. A one-segment
-	// chain freezes as a whole payload. Boxed to keep whole writes small.
+	// Large frames. A one-segment chain freezes as a whole payload. Boxed to keep whole
+	// writes small.
 	Chain(Box<Mutex<Segments>>),
 }
 
@@ -1108,9 +1098,7 @@ impl FrameBuf {
 	pub(super) fn allocated(&self) -> usize {
 		match self.content.storage.get() {
 			Some(FrameStorage::Shared(payload)) => payload.len(),
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { segment, .. }) => segment.capacity,
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Growing(open)) => open.lock().capacity(),
 			Some(FrameStorage::Chain(segments)) => {
 				let segments = segments.lock();
@@ -1434,7 +1422,7 @@ enum Resume {
 	/// from it continues once the pool evicts the copy.
 	Arriving { key: u64, frame: u64 },
 	/// A front's logical track, across route changes.
-	Route(SendBox<Routed>),
+	Route(Box<Routed>),
 	/// The flight continuing it since the pool evicted the copy.
 	Flight(Box<super::track::Refly>),
 }
@@ -1447,7 +1435,7 @@ impl Clone for Resume {
 				key: *key,
 				frame: *frame,
 			},
-			Self::Route(route) => Self::Route(SendBox::new((**route).clone())),
+			Self::Route(route) => Self::Route(Box::new((**route).clone())),
 			Self::Flight(flight) => Self::Flight(flight.clone()),
 		}
 	}
@@ -1498,7 +1486,7 @@ impl Consumer {
 
 	/// Carry this frame across a front's route changes; see [`super::resume`].
 	pub(super) fn with_recover(mut self, recover: super::resume::Recover, index: u64) -> Self {
-		self.resume = Resume::Route(SendBox::new(Routed {
+		self.resume = Resume::Route(Box::new(Routed {
 			recover,
 			index,
 			flight: None,

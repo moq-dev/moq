@@ -88,7 +88,7 @@ pub(super) struct PrepareFetch {
 	pub(in crate::ietf::publisher) ahead: Option<Ahead>,
 	pub(in crate::ietf::publisher) info: track::Resolving,
 	/// A live join held while the upstream has yet to say where the live edge is.
-	edge: Option<crate::util::SendBox<track::Subscriber>>,
+	edge: Option<Box<track::Subscriber>>,
 	state: PrepareFetchState,
 }
 
@@ -349,7 +349,7 @@ impl Ahead {
 /// An older group still arriving can finish, and an implicit Largest Object request on
 /// an origin or moq-lite copy can end at the live edge.
 pub(super) fn poll_settle(
-	edge: &mut Option<crate::util::SendBox<track::Subscriber>>,
+	edge: &mut Option<Box<track::Subscriber>>,
 	waiter: &kio::Waiter,
 	track: &track::Consumer,
 	range: &FetchRange,
@@ -392,9 +392,7 @@ pub(super) fn poll_settle(
 		// about it. It always tells a live join.
 		if edge.is_none() {
 			let join = track.subscribe(track::Subscription::default()).into_inner();
-			*edge = Some(crate::util::SendBox::new(
-				ready!(join.poll_ok(waiter)).map_err(with_reason)?,
-			));
+			*edge = Some(Box::new(ready!(join.poll_ok(waiter)).map_err(with_reason)?));
 		}
 		// Polled for a relay's copy to take the join too.
 		if edge.as_mut().is_some_and(|join| !join.knows_edge(waiter)) {
@@ -599,7 +597,7 @@ pub(super) enum FindLast {
 		best: Option<(u64, group::Consumer)>,
 	},
 	Reading {
-		reader: crate::util::SendBox<track::Subscriber>,
+		reader: Box<track::Subscriber>,
 		range: FetchRange,
 		compression: bool,
 		best: Option<(u64, group::Consumer)>,
@@ -731,7 +729,7 @@ impl FindLast {
 					let reader = ready!(open.poll_ok(waiter))?;
 					let best = best.take();
 					*self = Self::Reading {
-						reader: crate::util::SendBox::new(reader),
+						reader: Box::new(reader),
 						range: *range,
 						compression: *compression,
 						past: best.as_ref().map(|(_, group)| group.clone().with_range(u64::MAX..)),
@@ -832,7 +830,7 @@ pub(super) enum RangeSource {
 	},
 	/// A history read asking the serving copy for the groups it misses.
 	Opening(track::Subscribing, bool),
-	Reading(crate::util::SendBox<track::Ordered>, bool),
+	Reading(Box<track::Ordered>, bool),
 }
 
 impl RangeSource {
@@ -906,7 +904,7 @@ impl RangeSource {
 				}
 				Self::Opening(open, compression) => {
 					let reader = ready!(open.poll_ok(waiter))?.ordered();
-					*self = Self::Reading(crate::util::SendBox::new(reader), *compression);
+					*self = Self::Reading(Box::new(reader), *compression);
 					continue;
 				}
 				Self::Reading(reader, compression) => {

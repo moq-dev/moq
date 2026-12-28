@@ -2,9 +2,6 @@
 
 Media-agnostic networking primitives, poll-native transport traits, the sans-IO path-vector router shared below `moq-net`, and the `kixel-00-wip` link.
 
-Disable the default `unsafe` feature to check UTF-8 when reading inline paths
-and use safe storage in `kio`. The `async` feature is independent.
-
 ## Link
 
 [`link`](https://github.com/moq-dev/moq/blob/main/rs/kixel-net/src/link/mod.rs) runs [draft-lcurley-kixel](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-kixel.md) over any
