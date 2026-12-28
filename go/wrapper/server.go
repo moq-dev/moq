@@ -232,6 +232,7 @@ func (s *Server) All(ctx context.Context) iter.Seq2[*Request, error] {
 // Serve accepts every session in a loop, holding each one alive in its own
 // goroutine until it closes, so memory does not grow with past connections. It
 // returns after accepting stops or fails and all of its sessions have closed.
+// Ending ctx closes the listener and every session.
 //
 // To inspect or reject requests, range over All instead:
 //
@@ -271,9 +272,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			if err != nil {
 				return
 			}
-			// Hold the session until it closes; Closed shuts it down if ctx is
-			// cancelled so this goroutine (and the deferred Wait) can't hang.
+			// Hold the session until it closes or ctx ends. Closed ends only its
+			// wait, so Cancel is what disconnects the peer.
 			_ = session.Closed(ctx)
+			session.Cancel(0)
 		}(req)
 	}
 }

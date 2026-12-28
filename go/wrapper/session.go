@@ -18,12 +18,11 @@ type Session struct {
 
 // Closed blocks until the session closes and returns the reason. A graceful
 // close reports an error for which IsShutdown returns true. After Shutdown, it
-// waits for the drain and reports delivery failures. Cancelling ctx gives
-// up waiting and shuts the session down, so a caller that no longer cares about
-// the connection can tear it down by cancelling. That teardown is a Cancel(0), a
-// clean close, so a later Closed (after Shutdown) or Client.Close reports ErrClosed.
+// waits for the drain and reports delivery failures. Cancelling ctx ends only
+// this wait and returns ctx.Err(), leaving the session connected: call Cancel or
+// Shutdown to end it.
 func (s *Session) Closed(ctx context.Context) error {
-	return bridge.CallErr(ctx, s.abort, s.inner.Closed)
+	return bridge.CallErr(ctx, nil, s.inner.Closed)
 }
 
 // ConnectionState is one coherent lifecycle snapshot.
@@ -556,11 +555,6 @@ func (s *Session) ConsumeBroadcast(path string) (*BroadcastConsumer, error) {
 // Finish or close live tracks first; the drain times out after one second.
 func (s *Session) Shutdown() {
 	s.inner.Shutdown()
-}
-
-// abort tears the session down without draining, for a cancelled ctx.
-func (s *Session) abort() {
-	s.inner.Cancel(0)
 }
 
 // Cancel closes the session abruptly with an application error code.

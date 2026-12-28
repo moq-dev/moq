@@ -54,7 +54,10 @@ func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 			r.sessions = append(r.sessions, session)
 			r.mu.Unlock()
 			// Hold the session until it closes, like Server.Serve does.
-			go func() { _ = session.Closed(ctx) }()
+			go func() {
+				defer session.Cancel(0)
+				_ = session.Closed(ctx)
+			}()
 		}
 	}()
 	return r

@@ -238,7 +238,10 @@ func ExampleServer_All() {
 		if err != nil {
 			continue
 		}
-		// Hold the session to keep the connection alive.
-		go func() { _ = session.Closed(ctx) }()
+		// Hold the session to keep the connection alive, disconnecting once ctx ends.
+		go func() {
+			defer session.Cancel(0)
+			_ = session.Closed(ctx)
+		}()
 	}
 }

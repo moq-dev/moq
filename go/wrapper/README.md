@@ -184,7 +184,7 @@ yourself, bare or wrapped with `%w`, gets the same answer as the native error.
 
 Every call that can block takes a `context.Context` and aborts cleanly when it is
 cancelled, leaving nothing running in the background. A one-shot call (a subscribe,
-a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`) aborts on
+a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`, `Session.Closed`) aborts on
 its own and leaves the object usable, a stream read included; a range loop over a consumer's stream or a `Claim` cancels it when its context ends (a break leaves a claim advertised), while `Server.All` leaves the listener open.
 See the package doc for details.
 

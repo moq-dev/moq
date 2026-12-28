@@ -49,7 +49,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `archive-write-v3`, `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
   `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
   `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,
-  `reconnect-mode-enum`, `go-closed-ctx`.
+  `reconnect-mode-enum`.
 
 Strictly additive work sits in [0.23.x](/quest/0.23.x/README.md) (held until
 `0.23.0` publishes and resets `phase = "additive"`), while `0.22.0` active bug

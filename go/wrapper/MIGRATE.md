@@ -2,6 +2,21 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `Session.Closed(ctx)` no longer closes the session
+
+When `ctx` ends, `Closed` returns `ctx.Err()` and leaves the session connected. It used to disconnect with `Cancel(0)`. Existing code still compiles, so check each caller that cancelled `ctx` to disconnect: without an explicit `Cancel` or `Shutdown`, the session stays connected until it is garbage collected.
+
+```go
+go func() {
+    defer session.Cancel(0) // or Shutdown() to drain first
+    _ = session.Closed(ctx)
+}()
+```
+
+`Server.Serve(ctx)` still closes its sessions when `ctx` ends.
+
 ## 0.7 -> 0.22
 
 ### `Dial` takes a `ClientConfig`
