@@ -497,6 +497,18 @@ mod imp {
 			let Some(path) = self.path.clone() else {
 				return Ok(None);
 			};
+			#[cfg(not(feature = "web"))]
+			{
+				let unavailable = self
+					.inherited
+					.keys()
+					.filter(|role| matches!(role, Role::WebHttp | Role::WebHttps | Role::Internal))
+					.collect::<Vec<_>>();
+				anyhow::ensure!(
+					unavailable.is_empty(),
+					"cannot take over {unavailable:?} without the `web` feature; build with `web` or stop the predecessor without handoff"
+				);
+			}
 			let control = self.unix(Role::Control, &path)?.expect("handoff is on");
 			// Whatever the predecessor held that this relay no longer serves stays with
 			// the predecessor until it exits.

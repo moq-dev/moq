@@ -24,9 +24,12 @@
 use std::{pin::Pin, task::Poll};
 
 use anyhow::Context;
+#[cfg(feature = "web")]
 use axum::Router;
 
-use crate::{Builder, Config, Connection, auth, auth::Admissions, cluster, internal, shutdown, web};
+use crate::{Builder, Config, Connection, auth, auth::Admissions, cluster, shutdown};
+#[cfg(feature = "web")]
+use crate::{internal, web};
 
 /// A handle that waits until a relay has finished startup.
 #[derive(Clone)]
@@ -64,7 +67,7 @@ enum Startup {
 /// The accessors borrow, and [`Self::run`] consumes the relay, so clone the
 /// application handles ([`Self::cluster`], [`Self::auth`],
 /// [`Self::stats`], [`Self::shutdown`], [`Self::shutdown_trigger`]) first,
-/// then mount extra routes with [`Self::with_web`] / [`Self::with_internal`].
+/// then mount extra routes with `with_web` or `with_internal` when `web` is enabled.
 /// An application that decides admissions itself leaves `[auth]` empty and
 /// takes [`Self::admissions`]. `run` is the serving loop; it returns after
 /// [`shutdown::Trigger::start`] drains the sessions, with the sockets released
@@ -93,7 +96,9 @@ pub struct Relay {
 	/// The cluster's origin, cache, and stats work, polled for as long as [`Self::run`]
 	/// runs. `None` only once `run` took it.
 	driver: Option<cluster::Driver>,
+	#[cfg(feature = "web")]
 	internal: internal::Internal,
+	#[cfg(feature = "web")]
 	web: web::Web,
 	addr: Option<std::net::SocketAddr>,
 	shutdown: shutdown::Observer,
@@ -102,8 +107,10 @@ pub struct Relay {
 	/// the embedder firing [`Self::shutdown_trigger`].
 	signals: bool,
 	/// Replacement for the default public router. `None` serves [`web::Web::routes`].
+	#[cfg(feature = "web")]
 	web_routes: Option<Router>,
 	/// Replacement for the default ops router. `None` serves [`internal::Internal::routes`].
+	#[cfg(feature = "web")]
 	internal_routes: Option<Router>,
 	/// Live sessions on this node, listed and nudged from the internal listener.
 	sessions: crate::session::Registry,
@@ -154,7 +161,7 @@ impl Relay {
 		let crate::config::Resolved {
 			mut config,
 			quic,
-			tls: mut listen_tls,
+			tls: listen_tls,
 			connect_tls,
 			implementation,
 			healthy,
@@ -163,7 +170,8 @@ impl Relay {
 			listen_cids,
 			cluster_cids,
 			stats: stats_hooks,
-			https: https_hooks,
+			#[cfg(feature = "web")]
+			https_hooks,
 		} = resolved;
 		config.quic = quic;
 		config.listen.config.cids = listen_cids;
@@ -185,8 +193,9 @@ impl Relay {
 			}
 			false => {
 				let client_ca = matches!(listen_tls.client_auth, moq_tokio::tls::ClientAuth::Roots { .. })
-					|| !config.web.https.root.is_empty()
 					|| !config.cluster.listen.root.is_empty();
+				#[cfg(feature = "web")]
+				let client_ca = client_ca || !config.web.https.root.is_empty();
 				(config.auth.init(node, &connect_tls, client_ca)?, None)
 			}
 		};
@@ -195,6 +204,7 @@ impl Relay {
 		let (mut shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
 		shutdown_trigger.cluster = cluster_shutdown.map(|peers| peers.with_external(&shutdown));
 		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown);
+		#[cfg(feature = "web")]
 		let handshake_timeout = config.listen.config.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
@@ -208,6 +218,9 @@ impl Relay {
 		// Load once for all workers and streams, leaving plaintext-only configurations
 		// intact for the server to reject unused TLS settings.
 		let mut listen = config.listen.config.clone();
+		#[cfg(feature = "web")]
+		let mut listen_tls = listen_tls;
+		#[cfg(feature = "web")]
 		if let Some(generated) = &https_hooks.generated {
 			// Already generated, and HTTPS serves it even with no TLS listener here.
 			listen.tls.generate.clear();
@@ -420,7 +433,9 @@ impl Relay {
 
 		// The same identity serves QUIC and `tls://`, so it is reported under QUIC unless
 		// the relay is stream-only. Without either there is no certificate to report.
+		#[cfg(feature = "web")]
 		let tls_acceptor = server.tls_acceptor();
+		#[cfg(all(feature = "web", feature = "metrics"))]
 		let served = match (addr, &tls_acceptor) {
 			(Some(_), _) => Some(("quic", certificates.clone())),
 			(None, Some(_)) => Some(("tcp", certificates.clone())),
@@ -429,33 +444,32 @@ impl Relay {
 
 		let sessions = crate::session::Registry::new();
 		let (ready, _) = tokio::sync::watch::channel(Startup::Starting);
-		let http = match config.web.http.listen {
-			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttp, addr)?,
-			None => None,
+		#[cfg(feature = "web")]
+		let web = {
+			let http = match config.web.http.listen {
+				Some(addr) => sockets.tcp(crate::handoff::Role::WebHttp, addr)?,
+				None => None,
+			};
+			let https = match config.web.https.listen {
+				Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
+				None => None,
+			};
+			let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
+				.with_shutdown(shutdown.clone())
+				.with_listen(&config.listen.config)?
+				.with_ietf()
+				.with_implementation(implementation)
+				.with_hooks(https_hooks)
+				.with_quic(&config.quic)
+				.with_sessions(sessions.clone())
+				.with_tls_acceptor(tls_acceptor)
+				.build();
+			web.with_bound(http, https)?.bind()?
 		};
-		let https = match config.web.https.listen {
-			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
-			None => None,
-		};
-		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
-			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen.config)?
-			.with_ietf()
-			.with_implementation(implementation)
-			.with_hooks(https_hooks)
-			.with_quic(&config.quic)
-			.with_sessions(sessions.clone())
-			.with_tls_acceptor(tls_acceptor)
-			.build();
-		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
 		// starts them on its first accept.
 		let server = server.bind().await.context("failed to bind listeners")?;
-		let tokio_metrics = match &workers {
-			Some(workers) => workers.metrics().to_vec(),
-			None => server.quic_metrics().into_iter().collect(),
-		};
 		let peers = match peers {
 			Some(peers) => Some(peers.bind().await.context("failed to bind the cluster listener")?),
 			None => None,
@@ -466,32 +480,41 @@ impl Relay {
 		// when unconfigured. Every listener that performs a real accept(2) reports here,
 		// web and stream alike: a stream-only relay has no web listener at all, and the
 		// point is that whichever socket goes quiet is the one a scrape can see.
-		let held = match config.internal.listen {
-			Some(addr) => sockets.tcp(crate::handoff::Role::Internal, addr)?,
-			None => None,
-		};
-		let internal = internal::Internal::new(config.internal, cluster.stats.clone())
-			.with_bound(held)?
-			.with_timeout(handshake_timeout)
-			.with_cluster(&cluster)
-			.with_sessions(sessions.clone())
-			.with_shutdown(peer_shutdown.clone())
-			.with_listeners(web.accept_health())
-			.with_listeners(server.accept_health())
-			.with_tokio(tokio_metrics)
-			.bind()?;
-		let internal = internal
-			.with_certificates(served)
-			.with_certificates(web.https_certificates().map(|certs| ("https", certs)))
-			.with_certificates(peers.as_ref().map(|peers| ("cluster", peers.certificates())));
-		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
-		// Bound but not yet serving: registering here (rather than after the
-		// threads start) is what gives every worker a series from the first
-		// scrape, including one that is about to fail setup.
-		#[cfg(uring)]
-		let internal = match uring.as_ref() {
-			Some(uring) => internal.with_uring(uring.metrics()),
-			None => internal,
+		#[cfg(feature = "web")]
+		let internal = {
+			let held = match config.internal.listen {
+				Some(addr) => sockets.tcp(crate::handoff::Role::Internal, addr)?,
+				None => None,
+			};
+			let internal = internal::Internal::new(config.internal, cluster.stats.clone())
+				.with_bound(held)?
+				.with_timeout(handshake_timeout)
+				.with_cluster(&cluster)
+				.with_sessions(sessions.clone())
+				.with_shutdown(peer_shutdown.clone());
+			#[cfg(feature = "metrics")]
+			let tokio_metrics = match &workers {
+				Some(workers) => workers.metrics().to_vec(),
+				None => server.quic_metrics().into_iter().collect(),
+			};
+			#[cfg(feature = "metrics")]
+			let internal = internal
+				.with_listeners(web.accept_health())
+				.with_listeners(server.accept_health())
+				.with_tokio(tokio_metrics)
+				.with_certificates(served)
+				.with_certificates(web.https_certificates().map(|certs| ("https", certs)))
+				.with_certificates(peers.as_ref().map(|peers| ("cluster", peers.certificates())))
+				.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
+			// Bound but not yet serving: registering here (rather than after the
+			// threads start) is what gives every worker a series from the first
+			// scrape, including one that is about to fail setup.
+			#[cfg(all(uring, feature = "metrics"))]
+			let internal = match uring.as_ref() {
+				Some(uring) => internal.with_uring(uring.metrics()),
+				None => internal,
+			};
+			internal.bind()?
 		};
 
 		// Last, once every listener holds its socket: the handoff socket itself.
@@ -516,13 +539,17 @@ impl Relay {
 			admissions,
 			cluster,
 			driver: Some(driver),
+			#[cfg(feature = "web")]
 			internal,
+			#[cfg(feature = "web")]
 			web,
 			addr,
 			shutdown,
 			shutdown_trigger,
 			signals: true,
+			#[cfg(feature = "web")]
 			web_routes: None,
+			#[cfg(feature = "web")]
 			internal_routes: None,
 			sessions,
 			workers,
@@ -558,6 +585,7 @@ impl Relay {
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.
+	#[cfg(feature = "web")]
 	pub fn web_addrs(&self) -> web::Addrs {
 		self.web.addrs()
 	}
@@ -605,6 +633,7 @@ impl Relay {
 	/// The RTMP and RTMPS connections the public web listeners classify, for the
 	/// embedder to serve; see [`web::Web::rtmp`]. Untaken, they are logged and closed.
 	/// `None` once taken.
+	#[cfg(feature = "web")]
 	pub fn rtmp(&mut self) -> Option<web::rtmp::Incoming> {
 		self.web.rtmp()
 	}
@@ -637,12 +666,14 @@ impl Relay {
 
 	/// The customer-facing web surface. Call [`web::Web::routes`] and hand the
 	/// result of merging your own routes to [`Self::with_web`].
+	#[cfg(feature = "web")]
 	pub fn web(&self) -> &web::Web {
 		&self.web
 	}
 
 	/// The internal (ops) surface: `/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`.
 	/// Call [`internal::Internal::routes`] and hand extras to [`Self::with_internal`].
+	#[cfg(feature = "web")]
 	pub fn internal(&self) -> &internal::Internal {
 		&self.internal
 	}
@@ -661,6 +692,7 @@ impl Relay {
 
 	/// Report embedder-owned listeners at the relay's `/metrics` endpoint.
 	#[must_use = "the relay with the extra listeners is returned"]
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub fn with_listeners(mut self, health: impl IntoIterator<Item = moq_tokio::accept::Health>) -> Self {
 		self.internal = self.internal.with_listeners(health);
 		self
@@ -675,6 +707,7 @@ impl Relay {
 	/// fingerprint, announced, fetch, WebSocket). [`Self::run`] still owns the
 	/// listeners.
 	#[must_use = "the relay with the extra routes is returned"]
+	#[cfg(feature = "web")]
 	pub fn with_web(mut self, routes: Router) -> Self {
 		self.web_routes = Some(routes);
 		self
@@ -687,6 +720,7 @@ impl Relay {
 	/// this replaces the router, so a bare `Router::new()` drops `/metrics`,
 	/// `/health`, `/ready`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
 	#[must_use = "the relay with the extra routes is returned"]
+	#[cfg(feature = "web")]
 	pub fn with_internal(mut self, routes: Router) -> Self {
 		self.internal_routes = Some(routes);
 		self
@@ -717,8 +751,8 @@ impl Relay {
 	/// [`Builder::with_cluster_shutdown`], waits for both drains, keeping the cluster
 	/// running between them.
 	///
-	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
-	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.
+	/// This is also the embedding loop. With `web`, mount extra routes via
+	/// `with_web` or `with_internal` before calling this. Cloned handles outlive it.
 	pub fn run(mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
 		// Held past `run_inner`, so a waiter sees the failure before the close.
 		let ready = self.ready.clone();
@@ -770,12 +804,16 @@ impl Relay {
 			auth,
 			admissions,
 			cluster,
+			#[cfg(feature = "web")]
 			internal,
+			#[cfg(feature = "web")]
 			web,
 			shutdown,
 			shutdown_trigger,
 			signals,
+			#[cfg(feature = "web")]
 			web_routes,
+			#[cfg(feature = "web")]
 			internal_routes,
 			sessions,
 			workers,
@@ -786,7 +824,9 @@ impl Relay {
 			..
 		} = self;
 
+		#[cfg(feature = "web")]
 		let web_routes = web_routes.unwrap_or_else(|| web.routes());
+		#[cfg(feature = "web")]
 		let internal_routes = internal_routes.unwrap_or_else(|| internal.routes());
 
 		// Nobody configured and nobody took over: refuse before binding is
@@ -1029,13 +1069,27 @@ impl Relay {
 		// Box the large serving futures: a debug build copies each one into this poll's
 		// stack frame several times, and an embedder's main thread pays for that frame.
 		let mut running = Box::pin(started.run());
+		#[cfg(feature = "web")]
+		let (serve_web, serve_internal) = (
+			Box::pin(until_stopped(stop_external(), web.serve(web_routes))),
+			Box::pin(until_stopped(
+				handed_set(handed.clone()),
+				internal.serve(internal_routes),
+			)),
+		);
+		#[cfg(not(feature = "web"))]
+		let (serve_web, serve_internal) = (
+			std::future::pending::<anyhow::Result<()>>(),
+			std::future::pending::<anyhow::Result<()>>(),
+		);
+
 		// The other relay takes ownership of our generation's IDs on EOF. Keep the
 		// control stream open until both kinds of QUIC workers have stopped.
 		let mut handoff = Box::pin(handoff);
 		let result = tokio::select! {
 			Err(err) = &mut running => Err(err).context("cluster failed"),
-			Err(err) = Box::pin(until_stopped(stop_external(), web.serve(web_routes))) => Err(err).context("web server failed"),
-			Err(err) = Box::pin(until_stopped(handed_set(handed.clone()), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
+			Err(err) = serve_web => Err(err).context("web server failed"),
+			Err(err) = serve_internal => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
 			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
 			Err(err) = &mut handoff => Err(err).context("handoff failed"),
@@ -1126,6 +1180,7 @@ async fn step<T>(name: &'static str, step: impl Future<Output = T>) -> T {
 
 /// Drop the listener at handoff or the external drain. Already accepted
 /// connections run as tasks of their own.
+#[cfg(feature = "web")]
 async fn until_stopped<T>(
 	stop: impl Future<Output = ()>,
 	serve: impl Future<Output = anyhow::Result<T>>,

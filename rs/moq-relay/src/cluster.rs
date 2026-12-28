@@ -210,11 +210,13 @@ impl Cluster {
 	}
 
 	/// Whether a listener takes links.
+	#[cfg(feature = "web")]
 	pub(crate) fn takes_links(&self) -> bool {
 		self.shared.tunnels.is_some()
 	}
 
 	/// How a listener whose clients may send `window` bytes takes links, if it does.
+	#[cfg(feature = "web")]
 	pub(crate) fn links(&self, window: u64) -> Option<moq_tokio::link::Config> {
 		let tunnels = self.shared.tunnels.as_ref()?;
 		Some(tunnels.listen(window, self.shared.peer_quic.receive_window))

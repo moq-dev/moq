@@ -19,7 +19,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use axum::http;
 use moq_auth::guard::Capabilities;
 use moq_auth::{Bytes, Grant, Request, lease};
 use moq_auth::{Prefix, Prefixes};
@@ -297,6 +296,7 @@ fn session_error(err: &Error) -> moq_net::SessionError {
 	}
 }
 
+#[cfg(feature = "web")]
 impl axum::response::IntoResponse for Error {
 	fn into_response(self) -> axum::response::Response {
 		http::StatusCode::from(self).into_response()
@@ -1167,6 +1167,7 @@ impl Auth {
 	}
 
 	/// Scope trace headers to this read and its lease, even on a shared HTTP connection.
+	#[cfg(feature = "web")]
 	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
 		let mut auth = self.clone();
 		if let Decider::Server { client, .. } = &mut auth.decider {

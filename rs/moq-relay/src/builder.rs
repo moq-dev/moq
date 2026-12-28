@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use moq_tokio::tls;
 
-use crate::{Config, Relay, stats, web};
+#[cfg(feature = "web")]
+use crate::web;
+use crate::{Config, Relay, stats};
 
 /// Assembles a [`Relay`] from its [`Config`] and what only a program can hand it.
 ///
@@ -37,6 +39,7 @@ pub(crate) struct Hooks {
 	pub healthy: Option<std::time::Duration>,
 	pub listen: Listen,
 	pub connect: Connect,
+	#[cfg(feature = "web")]
 	pub https: web::Hooks,
 	pub cluster_provider: Option<moq_tokio::crypto::Provider>,
 	/// Custom connection ID generators for the public listener.
@@ -223,7 +226,7 @@ impl Builder {
 	/// Serve this in-memory certificate on the public listener.
 	///
 	/// LAN discovery advertises its fingerprint for peers to pin. HTTPS does not share it: give
-	/// that listener its own files or [resolver](Self::with_https_resolver).
+	/// that listener its own files or resolver (`with_https_resolver`).
 	pub fn with_listen_identity(mut self, identity: tls::Identity) -> Self {
 		self.hooks.listen.identity = Some(identity);
 		self
@@ -272,6 +275,7 @@ impl Builder {
 
 	/// Override the process-default rustls provider for the HTTPS and WSS listener. Requires
 	/// `web.https.listen`.
+	#[cfg(feature = "web")]
 	pub fn with_https_provider(mut self, provider: moq_tokio::crypto::Provider) -> Self {
 		self.hooks.https.provider = Some(provider);
 		self
@@ -279,6 +283,7 @@ impl Builder {
 
 	/// Consult this resolver first on every HTTPS handshake. Requires `web.https.listen`. See
 	/// [`web::Builder::with_https_resolver`].
+	#[cfg(feature = "web")]
 	pub fn with_https_resolver(mut self, resolver: Arc<dyn rustls::server::ResolvesServerCert>) -> Self {
 		self.hooks.https.resolver = Some(resolver);
 		self
@@ -287,6 +292,7 @@ impl Builder {
 	/// Answer ACME's TLS-ALPN-01 challenge on the HTTPS listener. Requires
 	/// [`with_https_resolver`](Self::with_https_resolver). See
 	/// [`web::Builder::with_acme_tls_alpn01`].
+	#[cfg(feature = "web")]
 	pub fn with_acme_tls_alpn01(mut self) -> Self {
 		self.hooks.https.acme_tls_alpn01 = true;
 		self

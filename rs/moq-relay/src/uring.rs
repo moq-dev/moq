@@ -307,6 +307,7 @@ impl Workers {
 	///
 	/// Available from [`bind`](Self::bind), so a scrape covers a worker that has
 	/// not started (or has died) instead of dropping its series.
+	#[cfg(any(all(feature = "web", feature = "metrics"), feature = "jemalloc"))]
 	pub fn metrics(&self) -> Vec<moq_uring::metrics::Metrics> {
 		self.metrics.clone()
 	}
@@ -725,7 +726,7 @@ async fn accept(
 			// The listener's preference decides, as it does for raw QUIC's ALPN.
 			let offered = &request.request().protocols;
 			let protocol = serve.alpns.iter().find(|alpn| offered.contains(alpn)).cloned();
-			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
+			let mut response = moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}

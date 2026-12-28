@@ -4284,6 +4284,7 @@ dependencies = [
  "futures-util",
  "h2",
  "hex",
+ "http",
  "http-body",
  "hyper",
  "hyper-util",

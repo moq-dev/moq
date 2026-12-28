@@ -26,14 +26,31 @@ pkg-fmt = "zip"
 bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.docs.rs]
-features = []
+features = ["metrics", "toml", "uring", "web"]
 
 [[bin]]
 name = "moq-relay"
 path = "src/main.rs"
 doc = false
+required-features = ["metrics", "toml", "uring", "web"]
 
 [features]
+default = ["metrics", "toml", "uring", "web"]
+# OpenMetrics text on the internal HTTP listener. Stats collection and publishing are always available.
+metrics = ["dep:prometheus-client"]
+toml = ["dep:toml", "moq-tokio/toml"]
+uring = ["dep:moq-uring"]
+# Public HTTP, WebSocket, and internal HTTP listeners.
+web = [
+    "dep:axum",
+    "dep:axum-server",
+    "dep:http-body",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:tower-service",
+]
 # The library side of `[kixel]`: the `kixel` module, `Config::kixel`, `cluster::Options::kixel`,
 # `Cluster::tunnels`, and the fixtures that take links. They run the unpublished `kixel-00-wip`
 # wire, so they are exempt from semver: any release may change or remove them. The binary has its
@@ -42,23 +59,23 @@ _kixel = []
 # A programmatic relay fixture with generated TLS and ephemeral ports, the `sim`
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
-test-support = ["kio/sim", "moq-tokio/test-support"]
-jemalloc = ["moq-tokio/jemalloc", "moq-uring/_probe"]
+test-support = ["kio/sim", "moq-tokio/test-support", "web"]
+jemalloc = ["moq-tokio/jemalloc", "moq-uring?/_probe"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
-axum = { workspace = true }
-axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
+axum = { workspace = true, optional = true }
+axum-server = { workspace = true, features = ["tls-rustls-no-provider"], optional = true }
 bytes = { workspace = true }
 bytesize = "2.4.2"
 futures-channel = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
-hex = { workspace = true }
-http-body = { workspace = true }
+http = "1"
+http-body = { workspace = true, optional = true }
 # Reclaims the socket under a WebSocket upgrade.
-hyper = { workspace = true }
+hyper = { workspace = true, optional = true }
 # `server-auto` serves the web listeners, and reclaims the socket from under a WebSocket upgrade.
-hyper-util = { workspace = true, features = ["server-auto", "service"] }
+hyper-util = { workspace = true, features = ["server-auto", "service"], optional = true }
 kio = { workspace = true, features = ["runtime", "serde"] }
 kixel-net = { workspace = true, features = ["_kixel"] }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
@@ -68,9 +85,9 @@ moq-net = { workspace = true, features = ["_kixel", "_loopback"] }
 # `_relay` for `Publisher::hold`, which a relay beside the one it replaces takes.
 moq-stats = { workspace = true, features = ["_relay"] }
 # `_kixel` runs `[kixel]`, and `_relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "http-cert", "json", "mdns", "toml", "watch"] }
+moq-tokio = { workspace = true, features = ["_kixel", "_relay", "env-filter", "http-cert", "json", "mdns", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
-prometheus-client = "0.26.0"
+prometheus-client = { version = "0.26.0", optional = true }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
@@ -81,11 +98,11 @@ serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["json", "base64"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
 # The upgrade's accept key; qmux runs the frames after it.
-tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
-toml = { workspace = true }
-tower-service = "0.3"
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"], optional = true }
+toml = { workspace = true, optional = true }
+tower-service = { version = "0.3", optional = true }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 usage-rs = { workspace = true, features = ["completions", "config"] }
@@ -93,7 +110,7 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 # Serves QUIC from io_uring workers (`--runtime-io-uring`), on the architectures
 # io-uring ships prebuilt kernel bindings for; build.rs sets `cfg(uring)` to match.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
-moq-uring = { workspace = true, features = ["quic"] }
+moq-uring = { workspace = true, features = ["quic"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The reuseport group and descriptor passing a handoff carries the sockets with.
@@ -112,6 +129,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 futures-util = { workspace = true, features = ["async-await"] }
 # An HTTP/2 client, so the admission bench can hold many requests on one connection.
 h2 = { workspace = true }
+hex = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
 klaw = { workspace = true }

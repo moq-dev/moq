@@ -196,6 +196,7 @@ impl Config {
 
 	/// Collect aggregate totals when an internal listener will serve `/metrics` and
 	/// neither `mode` nor `enabled` chose otherwise, so its counters are not all zero.
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn default_mode(&mut self, internal: bool) {
 		if internal && self.mode.is_none() && !self.enabled() {
 			self.mode = Some(Mode::Aggregate);

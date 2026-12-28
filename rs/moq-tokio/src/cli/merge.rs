@@ -12,6 +12,7 @@ use usage_rs::config::{
 
 #[cfg(doc)]
 use super::Deprecated;
+use super::Origins;
 
 /// Merge CLI, environment, and an optional TOML file with recorded provenance.
 ///
@@ -58,40 +59,13 @@ impl Merge<'_> {
 
 		// Only a file needs the TOML round trip, which refuses non-UTF-8 paths.
 		let Some(source) = self.file else {
-			return Ok((parsed, Origins(Some(resolved))));
+			return Ok((parsed, resolved.into()));
 		};
 		let occupied = occupied_keys(self.registry, &resolved);
 		let mut merged = toml::Value::try_from(&parsed).map_err(|err| err.to_string())?;
 		overlay_unoccupied(&mut merged, source.value, "", &occupied);
 		let config: T = merged.try_into().map_err(|err: toml::de::Error| err.to_string())?;
-		Ok((config, Origins(Some(resolved))))
-	}
-}
-
-/// Provenance from a [`Merge`] without exposing resolved setting values through formatting.
-///
-/// The underlying resolution retains values so the merge can apply precedence, but callers only
-/// need to ask where a setting came from. Keeping that resolution behind this type makes a traced
-/// configuration unable to print URLs, credentials, or other resolved values by accident.
-#[derive(Clone, Default)]
-pub struct Origins(Option<Resolved>);
-
-impl Origins {
-	/// Return the origin of the winning value for a dotted setting key.
-	pub fn origin_key(&self, key: &str) -> Option<&Origin> {
-		self.0.as_ref()?.origin_key(key)
-	}
-}
-
-impl PartialEq for Origins {
-	fn eq(&self, _: &Self) -> bool {
-		true
-	}
-}
-
-impl std::fmt::Debug for Origins {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Origins(..)")
+		Ok((config, resolved.into()))
 	}
 }
 

@@ -353,6 +353,7 @@ impl Observer {
 
 	/// Whether this drain has started, or on a relay with a
 	/// [separate peer drain](crate::Builder::with_cluster_shutdown), the external one.
+	#[cfg(feature = "web")]
 	pub(crate) fn is_draining(&self) -> bool {
 		self.deadline().is_some() || self.clients().deadline().is_some()
 	}
@@ -404,6 +405,7 @@ impl Observer {
 
 	/// Count a public HTTP request until the returned guard drops, so the drain waits for
 	/// its response, though never past the deadline: nothing closes one still running then.
+	#[cfg(feature = "web")]
 	pub(crate) fn serve_http(&self) -> ServingHttp {
 		// Waiters only ask whether any is in flight.
 		self.state.send_if_modified(|state| {
@@ -478,6 +480,7 @@ impl Observer {
 		self.seen
 	}
 
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn draining_count(&self) -> usize {
 		let draining = self.state.borrow().draining;
 		draining
@@ -489,6 +492,7 @@ impl Observer {
 
 	/// The accepted sessions the external drain of a two-phase relay force-closed, by grant
 	/// tier; `None` without a [separate peer drain](crate::Builder::with_cluster_shutdown).
+	#[cfg(all(feature = "web", feature = "metrics"))]
 	pub(crate) fn external_forced(&self) -> Option<HashMap<Tier, usize>> {
 		self.external.as_ref().map(|external| external.forced_by_tier())
 	}
@@ -751,8 +755,10 @@ pub struct Serving {
 
 /// A public HTTP request the drain waits on, from [`Observer::serve_http`].
 #[must_use = "the drain stops waiting for the response once this drops"]
+#[cfg(feature = "web")]
 pub(crate) struct ServingHttp(Observer);
 
+#[cfg(feature = "web")]
 impl Drop for ServingHttp {
 	fn drop(&mut self) {
 		// The drain stopped waiting at its deadline.

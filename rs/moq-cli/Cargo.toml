@@ -106,7 +106,7 @@ moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
 # Cluster, LAN mesh, and inbound `/.cluster` auth.
-moq-relay = { workspace = true }
+moq-relay = { workspace = true, features = ["web"] }
 moq-rtmp = { workspace = true }
 moq-rtsp = { workspace = true }
 moq-srt = { workspace = true }

@@ -449,6 +449,7 @@ impl Tunnels {
 	}
 
 	/// How a listener takes links; see [`Resolved::listen`].
+	#[cfg(feature = "web")]
 	pub(crate) fn listen(&self, client: u64, peer: NonZeroU64) -> moq_tokio::link::Config {
 		self.resolved.listen(client, peer)
 	}

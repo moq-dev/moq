@@ -43,7 +43,3 @@ Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` 
 ## Required
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - settles `moq-net` and `moq-wire`'s final root surface before locking explicit re-export lists
-
-## Related
-
-- [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

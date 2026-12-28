@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use axum::http::StatusCode;
+#[cfg(feature = "web")]
 use axum::response::{IntoResponse, Response};
 use moq_auth::{Peer, Request, Role, Transport};
 use moq_net::Prefix;
@@ -561,9 +561,10 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(feature = "web")]
 impl IntoResponse for Error {
 	fn into_response(self) -> Response {
-		(StatusCode::BAD_REQUEST, self.to_string()).into_response()
+		(http::StatusCode::BAD_REQUEST, self.to_string()).into_response()
 	}
 }
 

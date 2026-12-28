@@ -2,11 +2,13 @@ use anyhow::Context;
 use moq_tokio::tls;
 use serde::{Deserialize, Serialize};
 
-use crate::{auth, builder::Hooks, cache, cluster, internal, stats, web};
+use crate::{auth, builder::Hooks, cache, cluster, stats};
+#[cfg(feature = "web")]
+use crate::{internal, web};
 
 /// Top-level relay configuration, as a composable args group.
 ///
-/// Loadable from CLI arguments, environment variables, or a TOML file.
+/// Loadable from CLI arguments, environment variables, or (with `toml`) a TOML file.
 /// Precedence is CLI > env > file > defaults.
 ///
 /// `usage_rs::Args` rather than `usage_rs::Cli` on purpose: the program-level parts (a
@@ -96,6 +98,7 @@ pub struct Config {
 	pub runtime: crate::runtime::Config,
 
 	/// Optionally run a TCP HTTP/WebSocket server.
+	#[cfg(feature = "web")]
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub web: web::Config,
@@ -114,6 +117,7 @@ pub struct Config {
 
 	/// Internal (ops) listener for `/metrics`, `/health`, `/ready`, and `/nodes`. Disabled unless
 	/// `internal.listen` is set.
+	#[cfg(feature = "web")]
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub internal: internal::Config,
@@ -145,6 +149,7 @@ pub struct Config {
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 
 	/// If provided, load the configuration from this file.
+	#[cfg(feature = "toml")]
 	#[serde(default)]
 	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("toml"))]
 	pub file: Option<String>,
@@ -263,7 +268,7 @@ impl Config {
 	/// Merge CLI, environment, then TOML, then declared defaults.
 	///
 	/// Precedence is CLI > env > file > defaults, declared in
-	/// [`moq_tokio::cli::Merge`]. Presence comes from what the parser and the
+	/// `moq_tokio::cli::Merge` with the `toml` feature. Presence comes from what the parser and the
 	/// environment actually supplied, so a file that sets a list to empty or a
 	/// bool to false survives.
 	///
@@ -356,6 +361,7 @@ impl Config {
 	/// Call once after the embedding CLI's `parse_from_with_settings`; only this relay
 	/// fragment is replaced, so the root's CLI-only fields retain their parsed values.
 	/// [`Self::source`] reports where each merged setting came from.
+	#[cfg(feature = "toml")]
 	pub fn merge(&mut self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
 		let file_path = self.file.clone();
 		let file_body = file_path
@@ -382,10 +388,26 @@ impl Config {
 		self.merge_into(cli, &usage_rs::config::EnvLayer::from_process(), file)
 	}
 
+	/// Record CLI and environment provenance and refuse obsolete settings.
+	/// Without a file, the parser has already populated every value.
+	#[cfg(not(feature = "toml"))]
+	pub fn merge(&mut self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+		use usage_rs::config::{EnvLayer, Layers, resolve};
+
+		let deprecated = self.deprecated();
+		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		let env = EnvLayer::from_process();
+		let resolved =
+			resolve(crate::settings(), Layers::new().then(cli).then(&env)).map_err(|err| anyhow::anyhow!("{err}"))?;
+		self.origins = resolved.into();
+		Ok(())
+	}
+
 	/// Merge CLI, environment, and optional TOML values into this relay fragment.
 	///
 	/// An embedding binary can parse its own flattened CLI once, then merge only
 	/// its `relay` field. Other CLI-only fields remain untouched.
+	#[cfg(feature = "toml")]
 	fn merge_into(
 		&mut self,
 		cli: &usage_rs::config::CliLayer,
@@ -480,7 +502,7 @@ impl Config {
 	/// first because they configure nothing: a relay that booted anyway would be
 	/// serving on defaults, with the deployment's own `--server-bind` and TLS
 	/// material silently absent.
-	pub(crate) fn resolve(mut self, mut hooks: Hooks) -> anyhow::Result<Resolved> {
+	pub(crate) fn resolve(mut self, hooks: Hooks) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
@@ -508,6 +530,7 @@ impl Config {
 		self.check_runtime()?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
+		#[cfg(all(feature = "web", feature = "metrics"))]
 		self.stats.default_mode(self.internal.listen.is_some());
 		self.stats.check(&self.cluster)?;
 		self.stats.check_hooks(&hooks.stats)?;
@@ -534,24 +557,8 @@ impl Config {
 			);
 		}
 		let connect_tls = hooks.connect.resolve(self.connect.tls.clone())?;
-		// Only certificates are shared. Each listener owns its client trust policy.
-		let https = &mut self.web.https;
-		if https.listen.is_some() && hooks.https.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
-			let files = !tls.cert.is_empty() || !tls.key.is_empty();
-			if !files && tls.identity.is_none() && tls.resolver.is_none() && !tls.generate.is_empty() {
-				// Generated here so both listeners serve one certificate; loading each would make two.
-				let identity =
-					moq_tokio::tls::Identity::generate(&tls.generate).context("check --listen-tls-generate")?;
-				hooks.https.generated = Some(identity);
-			} else {
-				anyhow::ensure!(
-					!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
-					"web.https needs --web-https-cert and --web-https-key, a complete listen.tls pair (--listen-tls-cert and --listen-tls-key), or --listen-tls-generate without either file"
-				);
-				https.cert.clone_from(&tls.cert);
-				https.key.clone_from(&tls.key);
-			}
-		}
+		#[cfg(feature = "web")]
+		let https_hooks = self.resolve_https(&tls, hooks.https)?;
 		let peers = &mut self.cluster.listen;
 		if peers.bind.is_some() && peers.cert.is_empty() && peers.key.is_empty() {
 			peers.cert.clone_from(&tls.cert);
@@ -595,8 +602,32 @@ impl Config {
 			listen_cids: hooks.listen_cids,
 			cluster_cids: hooks.cluster_cids,
 			stats: hooks.stats,
-			https: hooks.https,
+			#[cfg(feature = "web")]
+			https_hooks,
 		})
+	}
+
+	#[cfg(feature = "web")]
+	fn resolve_https(&mut self, tls: &tls::Listen, mut hooks: web::Hooks) -> anyhow::Result<web::Hooks> {
+		// Only certificates are shared. Each listener owns its client trust policy.
+		let https = &mut self.web.https;
+		if https.listen.is_some() && hooks.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
+			let files = !tls.cert.is_empty() || !tls.key.is_empty();
+			if !files && tls.identity.is_none() && tls.resolver.is_none() && !tls.generate.is_empty() {
+				// Generated here so both listeners serve one certificate; loading each would make two.
+				let identity =
+					moq_tokio::tls::Identity::generate(&tls.generate).context("check --listen-tls-generate")?;
+				hooks.generated = Some(identity);
+			} else {
+				anyhow::ensure!(
+					!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
+					"web.https needs --web-https-cert and --web-https-key, a complete listen.tls pair (--listen-tls-cert and --listen-tls-key), or --listen-tls-generate without either file"
+				);
+				https.cert.clone_from(&tls.cert);
+				https.key.clone_from(&tls.key);
+			}
+		}
+		Ok(hooks)
 	}
 
 	/// Whether a listener serves the `listen.tls` identity: QUIC, or TCP with TLS.
@@ -636,7 +667,9 @@ impl Config {
 			!io_uring || self.listen.config.bind.is_some(),
 			"runtime.io_uring requires listen.bind"
 		);
-		#[cfg(not(uring))]
+		#[cfg(not(feature = "uring"))]
+		anyhow::ensure!(!io_uring, "runtime.io_uring requires the uring feature");
+		#[cfg(all(feature = "uring", not(uring)))]
 		anyhow::ensure!(
 			!io_uring,
 			"runtime.io_uring needs Linux on x86_64, aarch64, riscv64, loongarch64, or powerpc64"
@@ -749,7 +782,8 @@ pub(crate) struct Resolved {
 	/// Cluster listener CID generators supplied through the builder.
 	pub cluster_cids: Option<moq_tokio::quic::Cids>,
 	pub stats: stats::Hooks,
-	pub https: web::Hooks,
+	#[cfg(feature = "web")]
+	pub https_hooks: web::Hooks,
 }
 
 impl Resolved {
