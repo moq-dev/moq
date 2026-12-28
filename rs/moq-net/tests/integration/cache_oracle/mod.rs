@@ -19,12 +19,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use check::Rule;
 use kio::clock::sim::{Assertions, Replay};
 use proptest::strategy::Strategy;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
-use script::Case;
+use script::{Case, End, Hole, Pace, Point, Read, Step};
 
 /// The seed and cases of a run no sweep sizes, as the merge gate's.
 const SEED: u64 = 6;
@@ -271,4 +272,79 @@ fn written_off_group_evicted_does_not_livelock() {
 		.expect("the written-off case is valid");
 	let result = attempt(&replay, SEED, case, &BTreeSet::from([Rule::Named]));
 	assert!(result.is_ok(), "written-off eviction replay regressed: {result:?}");
+}
+
+/// A group is as old as the wire says, not as the step it came in: the last step alone outlasts
+/// what [`check::judge`] allows a delivery.
+#[test]
+fn a_group_arrives_when_the_wire_carries_it() {
+	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+	let path = PathBuf::from(root)
+		.join(CASES)
+		.join("warm_relay_chain_expired_after_vanish.json");
+	let case: Case = serde_json::from_slice(&std::fs::read(path).expect("the vanished case")).expect("a valid case");
+	let latency = case.latency;
+	let report = kio::clock::sim::run_seeded(SEED, world::run(case));
+	for (hop, arrivals) in report.arrivals.iter().enumerate() {
+		let link = format!("warm relay {hop}");
+		let asked = report.exchanges.iter().filter(|exchange| exchange.link == link);
+		let asked = asked
+			.map(|exchange| exchange.asks[0].at)
+			.min()
+			.expect("a read asked every hop");
+		assert!(!arrivals.is_empty(), "group 0 never reached {link}");
+		for (at, start) in arrivals {
+			assert!(
+				*at >= asked + latency * 2,
+				"{link} was sent group {start} at {at:?}, but asked at {asked:?}"
+			);
+		}
+	}
+}
+
+/// Relays whose publisher vanished answer a new read from the group they hold within its max age,
+/// and ask upstream for it again past that, however short.
+#[test]
+fn a_vanished_track_is_cached_within_its_max_age() {
+	const GAP: Duration = Duration::from_secs(1);
+	// By its start, as a relay may ask upstream where any other bound falls, whatever it holds.
+	let read = Step::Read {
+		hop: 2,
+		read: Read::Fetch {
+			at: Point { group: 0, past: 0 },
+			priority: 0,
+		},
+	};
+	let append = Step::Append {
+		frames: 1,
+		size: 16,
+		end: End::Whole,
+		hole: Hole::Skipped,
+	};
+	// The second read asks two steps after the first, less what group 0 took to reach each relay.
+	for (max_age, asks) in [(Duration::ZERO, true), (GAP * 3 / 2, true), (GAP * 2, false)] {
+		let case = Case {
+			pace: Pace::Racing(GAP),
+			relays: 3,
+			latency: Duration::from_millis(21),
+			max_age: Some(max_age),
+			capacity: None,
+			twin: false,
+			history: false,
+			steps: vec![append.clone(), read.clone(), Step::Vanish, read.clone()],
+		};
+		let report = kio::clock::sim::run_seeded(SEED, world::run(case));
+		for read in &report.reads {
+			let warm = &read.answers[world::Topology::Warm as usize].groups;
+			assert_eq!(warm.len(), 1, "{read} under a max age of {max_age:?}");
+		}
+		let since = report.reads[1].at;
+		for (hop, arrivals) in report.arrivals.iter().enumerate() {
+			let again = arrivals.iter().any(|(at, _)| *at > since);
+			assert_eq!(
+				again, asks,
+				"warm relay {hop} under a max age of {max_age:?}: {arrivals:?}"
+			);
+		}
+	}
 }

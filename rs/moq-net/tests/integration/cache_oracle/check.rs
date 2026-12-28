@@ -1338,6 +1338,30 @@ mod test {
 		assert!(judge(&case, &report).is_empty());
 	}
 
+	/// With nothing after it and its publisher gone, a group's own arrival is all that dates it.
+	#[test]
+	fn a_vanished_group_expires_by_its_own_arrival() {
+		let late = Duration::from_secs(3);
+		for max_age in [Duration::ZERO, Duration::from_secs(1)] {
+			for (past, broke) in [
+				(SETTLE - Duration::from_millis(1), vec![]),
+				(SETTLE, vec![Rule::Expired]),
+			] {
+				let bounded = Subscription::default().with_ranges([Range::ALL.with_end(0)]);
+				let (mut case, mut report) =
+					racing(Request::Subscribe(bounded), [answer(&[]), answer(&[]), answer(&[0])]);
+				case.max_age = Some(max_age);
+				report.max_age = case.max_age;
+				report.truth.groups.remove(&1);
+				report.truth.vanished = Some(Duration::from_millis(4));
+				report.arrivals[0].push((late, 0));
+				report.reads[0].answers[2].groups[0].at = late + max_age + past;
+				let found = rules(judge(&case, &report));
+				assert_eq!(found, broke, "{past:?} past a max age of {max_age:?}");
+			}
+		}
+	}
+
 	/// A relay dates a successor by the copy it holds: a copy dropped between readers takes the
 	/// first arrival with it, and one a reader kept fed does not.
 	#[test]

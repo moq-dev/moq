@@ -1448,6 +1448,15 @@ impl MockSession {
 		self.writes(&self.side.uni_writes.lock().unwrap(), kind)
 	}
 
+	/// The writes behind [`Self::uni_writes`], each with its simulated send instant.
+	pub fn uni_events(&self, kind: u8) -> Vec<Vec<WriteEvent>> {
+		let streams = self.side.uni_writes.lock().unwrap();
+		(streams.iter())
+			.filter(|log| self.is_kind(&bytes(log), kind))
+			.map(payload_events)
+			.collect()
+	}
+
 	/// Say `bytes` on the uni stream of `kind` this side has open, ahead of what its session next
 	/// writes there, as a peer that breaks the protocol.
 	pub fn interject(&self, kind: u8, bytes: &[u8]) {

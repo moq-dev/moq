@@ -135,7 +135,7 @@ pub struct Report {
 	pub ended: Duration,
 }
 
-/// When each group reached a relay: the start of the step it came in.
+/// When each group's header reached a relay, in order.
 pub type Arrivals = Vec<(Duration, u64)>;
 
 struct Pending {
@@ -177,7 +177,6 @@ struct World {
 	holes: Vec<std::ops::Range<u64>>,
 	warm: Vec<Relay>,
 	drained: bool,
-	arrivals: Vec<Arrivals>,
 	reads: Vec<Pending>,
 	nodes: Nodes,
 }
@@ -301,7 +300,6 @@ pub async fn run(case: Case) -> Report {
 		open: BTreeMap::new(),
 		truth: Truth::default(),
 		holes: Vec::new(),
-		arrivals: vec![Vec::new(); warm.len()],
 		warm,
 		drained: false,
 		reads: Vec::new(),
@@ -309,19 +307,15 @@ pub async fn run(case: Case) -> Report {
 		case,
 	};
 	for step in world.case.steps.clone() {
-		let from = world.now();
 		world.step(step).await;
 		kio::clock::sleep(world.case.pace.gap()).await;
-		world.sample(from);
 	}
 	// Whatever is still owed arrives well within this, once the groups left open end: where one
 	// ends may be all that says where a time falls.
-	let from = world.now();
 	for start in world.open.keys().copied().collect::<Vec<_>>() {
 		world.end(start, End::Whole);
 	}
 	kio::clock::sleep(super::script::QUIET * 2).await;
-	world.sample(from);
 	let report = world.report();
 	drop(route);
 	report.trace();
@@ -637,23 +631,13 @@ impl World {
 		}
 	}
 
-	/// Note the groups that reached each warm relay in the step begun at `from`.
-	fn sample(&mut self, from: Duration) {
-		for (relay, arrivals) in self.warm.iter().zip(&mut self.arrivals) {
-			let mut seen: Vec<u64> = relay
-				.up
-				.iter()
-				.flat_map(|pair| wire::groups(&pair.server_transport))
-				.collect();
-			for (_, start) in arrivals.iter() {
-				let at = seen
-					.iter()
-					.position(|seen| seen == start)
-					.expect("a stream stays logged");
-				seen.swap_remove(at);
-			}
-			arrivals.extend(seen.into_iter().map(|start| (from, start)));
-		}
+	/// When each group reached `relay`, by the wire rather than by the step it came in: a step may
+	/// outlast every max age.
+	fn arrivals(&self, relay: &Relay) -> Arrivals {
+		let sent = (relay.up.iter()).flat_map(|pair| wire::groups(&pair.server_transport, self.epoch));
+		let mut arrivals: Arrivals = sent.map(|(at, start)| (at + self.case.latency, start)).collect();
+		arrivals.sort();
+		arrivals
 	}
 
 	fn report(&mut self) -> Report {
@@ -688,7 +672,7 @@ impl World {
 			max_age: self.case.max_age,
 			reads: reads.collect(),
 			truth: std::mem::take(&mut self.truth),
-			arrivals: std::mem::take(&mut self.arrivals),
+			arrivals: self.warm.iter().map(|relay| self.arrivals(relay)).collect(),
 			exchanges,
 			ended,
 		}

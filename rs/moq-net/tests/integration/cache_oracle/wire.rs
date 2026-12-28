@@ -71,15 +71,16 @@ pub enum Verdict {
 	Old(std::ops::Range<u64>, Duration),
 }
 
-pub fn groups(sender: &MockSession) -> Vec<u64> {
-	let streams = sender.uni_writes(GROUP);
-	let starts = streams.iter().filter_map(|stream| {
-		let mut buf = stream.as_slice();
-		let mut header = message(&mut buf)?;
+/// Each group `sender` opened a stream for, by when its header left.
+pub fn groups(sender: &MockSession, epoch: Instant) -> Vec<(Duration, u64)> {
+	let streams = sender.uni_events(GROUP);
+	let sent = streams.iter().filter_map(|stream| {
+		let (at, _, header) = messages(stream, epoch).into_iter().next()?;
+		let mut header = header.as_slice();
 		let _subscribe = varint(&mut header)?;
-		varint(&mut header)
+		Some((at, varint(&mut header)?))
 	});
-	starts.collect()
+	sent.collect()
 }
 
 /// Every subscription `reader` made. Empty or reset replies remain exchanges.

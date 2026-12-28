@@ -83,11 +83,12 @@ to their merged PRs.
     two live readers with 1 s and 3 s `max_age` on a `0 s` track result in the
     3 s reader receiving `SUBSCRIBE_OLD` naming a 1 s `max_age` for groups `0`
     and `2000`.
-12. [warm-relay-chain-expired-after-vanish](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-chain-expired-after-vanish.md)
+12. [warm-relay-chain-expired-after-vanish](https://github.com/moq-dev/moq/pull/14664)
     (`[M]`, `Rule::Expired` of [#14610](https://github.com/moq-dev/moq/issues/14610)):
     on a `0 s` `max_age` track whose publisher vanishes, a bounded read at time
     `5` through three relays still receives group `0`, which a cold relay
-    refuses.
+    refuses. The relays were right: the oracle dated each arrival by the step it
+    came in, not by the wire.
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history
