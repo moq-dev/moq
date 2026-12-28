@@ -253,8 +253,12 @@ impl TrackState {
 		let Some(&shadowed) = shadowed.map(|(key, _)| key) else {
 			return;
 		};
+		// The lower departure in this gap (possibly `key` itself) still bounds every key
+		// below it. From there up to `shadowed`, the next arrival may now be earlier.
+		let below = self.data.eviction.departed.range(..=key).next_back().map(|(&k, _)| k);
 		self.data.eviction.departed.remove(&shadowed);
 		self.cache.record_change(shadowed);
+		self.cache.wakes().landed(below, shadowed);
 	}
 
 	/// The live group gone just above `key` in `servable`, when the cache let it go below

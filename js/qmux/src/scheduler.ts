@@ -13,20 +13,17 @@ import { Ready, type Waiter } from "./ready.ts";
  * On the record-framed drafts, whatever is queued when the sink has room shares
  * one record, still in priority order, saving a WebSocket frame (and its mask and
  * TLS record) for each one. Nothing ever waits for company.
- *
- * The backpressure source is abstracted behind {@link SendSink}: the ponyfill
- * reports its `bufferedAmount` backlog itself, while {@link BacklogSink} counts
- * the backlog of any other writable, such as the native `WebSocketStream`.
  */
 
 /** A write sink over the underlying socket, exposing backpressure. */
 export interface SendSink {
 	/** Resolve once the sink can accept another write without exceeding its
 	 *  high-water mark. Rejects if the socket is closed/errored. */
-	ready(): Promise<void>;
-	/** Hand bytes to the socket, which `ready` then waits on. A failure surfaces
-	 *  there and in `closed`. */
-	write(bytes: Uint8Array): void;
+	ready(): Promise<void> | undefined;
+	/** Recheck a parked writer when new work arrives. */
+	wake?(): void;
+	/** Hand bytes to the socket, or wait for a closing socket's failure. */
+	write(bytes: Uint8Array): void | Promise<void>;
 	/** Synchronous backpressure probe: true when the sink can take a write now
 	 *  without buffering past its high-water mark. Used to drop datagrams the
 	 *  instant the transport starts queuing, rather than letting them pile up
@@ -35,117 +32,6 @@ export interface SendSink {
 	/** Resolve once every accepted write has reached the socket. Rejects if a
 	 *  write failed. */
 	flush(): Promise<void>;
-	/** Settles when the socket's writable closes; rejects once it fails, even
-	 *  after a write it already accepted. */
-	readonly closed: Promise<void>;
-}
-
-/** Sink over a writable whose `desiredSize` already tracks a byte backlog, as
- *  the `WebSocketStream` ponyfill's does from `bufferedAmount` against its
- *  (resizable) high-water mark. Each write resolves once the socket holds it. */
-export class WritableStreamSink implements SendSink {
-	#writer: WritableStreamDefaultWriter<Uint8Array>;
-	// Settles once the socket holds every write so far.
-	#written: Promise<void> = Promise.resolve();
-
-	constructor(writable: WritableStream<Uint8Array>) {
-		this.#writer = writable.getWriter();
-	}
-
-	get closed(): Promise<void> {
-		return this.#writer.closed;
-	}
-
-	ready(): Promise<void> {
-		return this.#writer.ready;
-	}
-
-	write(bytes: Uint8Array): void {
-		this.#written = this.#writer.write(bytes);
-		// Reported by `ready`, `closed`, and `flush`.
-		this.#written.catch(() => {});
-	}
-
-	wantsMore(): boolean {
-		// desiredSize > 0 means below the high-water mark (room to write); 0 or
-		// negative means backpressured; null means the stream errored/closed.
-		const desired = this.#writer.desiredSize;
-		return desired !== null && desired > 0;
-	}
-
-	flush(): Promise<void> {
-		// Writes finish in order, and the socket flushes what it holds before closing.
-		return this.#written;
-	}
-}
-
-/** Sink over a writable whose own backpressure counts writes rather than bytes,
- *  such as the native `WebSocketStream`: its `desiredSize` reaches 0 while any
- *  one write is in flight, however idle the socket. This hands each write over
- *  at once and counts the bytes whose write has yet to complete as the send
- *  backlog, held under a resizable high-water mark. */
-export class BacklogSink implements SendSink {
-	#writer: WritableStreamDefaultWriter<Uint8Array>;
-	#highWaterMark: number;
-	#pending = 0;
-	#error?: Error;
-	// Settles whenever the backlog shrinks or a write fails, then is replaced.
-	#changed = Promise.withResolvers<void>();
-
-	constructor(writable: WritableStream<Uint8Array>, highWaterMark: number) {
-		this.#writer = writable.getWriter();
-		this.#highWaterMark = highWaterMark;
-	}
-
-	get closed(): Promise<void> {
-		return this.#writer.closed;
-	}
-
-	/** Resize the high-water mark (bytes), waking a write parked behind the old one. */
-	setHighWaterMark(bytes: number): void {
-		this.#highWaterMark = bytes;
-		this.#notify();
-	}
-
-	async ready(): Promise<void> {
-		for (;;) {
-			if (this.#error) throw this.#error;
-			if (this.#pending <= this.#highWaterMark) return;
-			await this.#changed.promise;
-		}
-	}
-
-	write(bytes: Uint8Array): void {
-		const size = bytes.byteLength;
-		this.#pending += size;
-		this.#writer.write(bytes).then(
-			() => {
-				this.#pending -= size;
-				this.#notify();
-			},
-			(err) => {
-				this.#error ??= err instanceof Error ? err : new Error(String(err));
-				this.#notify();
-			},
-		);
-	}
-
-	wantsMore(): boolean {
-		return !this.#error && this.#pending <= this.#highWaterMark;
-	}
-
-	async flush(): Promise<void> {
-		for (;;) {
-			if (this.#error) throw this.#error;
-			if (this.#pending === 0) return;
-			await this.#changed.promise;
-		}
-	}
-
-	#notify(): void {
-		this.#changed.resolve();
-		this.#changed = Promise.withResolvers<void>();
-	}
 }
 
 export interface SchedulerOptions {
@@ -188,7 +74,6 @@ export class SendScheduler {
 	#onActivity: () => void;
 	#onFail: (err: Error) => void;
 	#closed?: Error;
-	#failed = false;
 
 	// Control frames preempt all stream data, FIFO among themselves. Lossless and
 	// uncapped, so whatever the peer can trigger here must be bounded by design: a
@@ -233,13 +118,7 @@ export class SendScheduler {
 		this.#pending = options?.pending ?? (() => undefined);
 		this.#maxRecordSize = options?.maxRecordSize ?? (() => 0);
 		// Start the writer loop. It never rejects - failures are captured by #fail.
-		void this.#run(options?.first);
-		// A write the sink already accepted can fail while the loop is parked.
-		sink.closed.catch((err) => {
-			if (this.#closed) return;
-			this.#fail(err instanceof Error ? err : new Error(String(err)));
-			this.#signal();
-		});
+		queueMicrotask(() => void this.#run(options?.first));
 	}
 
 	/** Queue a pre-encoded control frame. Preempts all stream data. */
@@ -340,6 +219,7 @@ export class SendScheduler {
 	}
 
 	#signal(): void {
+		this.#sink.wake?.();
 		const wake = this.#wake;
 		if (wake) {
 			this.#wake = undefined;
@@ -395,9 +275,12 @@ export class SendScheduler {
 	async #run(first?: Uint8Array): Promise<void> {
 		try {
 			if (first) {
-				await this.#sink.ready();
-				this.#sink.write(first);
-				await this.#sink.ready();
+				const ready = this.#sink.ready();
+				if (ready !== undefined) await ready;
+				const written = this.#sink.write(first);
+				if (written !== undefined) await written;
+				const drained = this.#sink.ready();
+				if (drained !== undefined) await drained;
 				this.#onActivity();
 			}
 
@@ -418,15 +301,26 @@ export class SendScheduler {
 
 				// Block until the socket can take a write, THEN pick - so a frame
 				// that arrives during backpressure is considered before we commit.
-				await this.#sink.ready();
+				const ready = this.#sink.ready();
+				if (ready !== undefined) await ready;
 
 				const batch = this.#take();
 				if (batch.frames.length === 0) continue; // dropped, or no update was owed
-				this.#sink.write(join(batch));
-				// Before waiting for room again, so a stream with another write can compete for it.
+				try {
+					const written = this.#sink.write(join(batch));
+					if (written !== undefined) await written;
+				} catch (err) {
+					const error = err instanceof Error ? err : new Error(String(err));
+					for (const waiter of batch.waiters) waiter.reject(error);
+					throw error;
+				}
+				// Let the stream queue its next write while we wait for room. If the
+				// socket still has room, we keep sending queued records synchronously.
 				for (const waiter of batch.waiters) waiter.resolve();
 				// A write stuck behind a dead peer is not activity.
-				await this.#sink.ready();
+				if (this.#closed) break;
+				const drained = this.#sink.ready();
+				if (drained !== undefined) await drained;
 				this.#onActivity();
 			}
 			// Closed: the close frame counts as sent only once the socket holds it.
@@ -439,8 +333,6 @@ export class SendScheduler {
 	}
 
 	#fail(err: Error): void {
-		if (this.#failed) return;
-		this.#failed = true;
 		this.#closed ??= err;
 		this.#ready.clear(err);
 		this.#control.clear();

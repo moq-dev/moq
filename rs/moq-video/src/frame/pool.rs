@@ -56,6 +56,7 @@ impl<A: Alloc> Pool<A> {
 	}
 
 	/// What allocates this pool's buffers.
+	#[cfg(any(test, all(target_os = "linux", feature = "nvidia")))]
 	pub(crate) fn allocator(&self) -> &A {
 		&self.alloc
 	}

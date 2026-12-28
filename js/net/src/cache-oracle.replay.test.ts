@@ -141,7 +141,8 @@ class Publisher {
 		return this.groups.filter((g) => g.end === "Open");
 	}
 
-	// Whether `group` is `budget` past its successor by now, as in check::Report::old_at.
+	// Whether `group` is `budget` past its successor by now, as in check::Report::old_at but for the
+	// largest group an upstream reported, which nothing here records.
 	old(group: Published, budget: Duration) {
 		const live = this.groups.filter((g) => g.end !== "Aborted" && g.end !== "Skipped");
 		const above = live.filter((g) => g.start > group.start);

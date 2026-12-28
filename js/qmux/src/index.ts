@@ -15,11 +15,4 @@ export type {
 	Version,
 } from "./session.ts";
 export { Session, selectSubprotocol } from "./session.ts";
-export type {
-	WebSocketLike,
-	WebSocketStreamCloseEvent,
-	WebSocketStreamCloseInfo,
-	WebSocketStreamData,
-	WebSocketStreamLike,
-	WebSocketStreamOpenEvent,
-} from "./web-socket-stream.ts";
+export type { WebSocketLike } from "./socket.ts";

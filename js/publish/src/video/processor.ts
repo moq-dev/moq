@@ -1,9 +1,11 @@
-import { Duration, Instant, now } from "@moq/clock";
+import { Duration, Instant, now, timeout } from "@moq/clock";
+import type { Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import * as MediaClock from "../media-clock.ts";
 import type { FromWorker, ToWorker } from "./capture-worker.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorker from "./capture-worker.ts?worklet";
+import { DRAIN, NativeReader } from "./native.ts";
 import type { StreamTrack } from "./types.ts";
 
 /**
@@ -11,18 +13,33 @@ import type { StreamTrack } from "./types.ts";
  *
  * Timestamps are rewritten onto our wall clock so audio and video share one epoch, and so they stay
  * consistent when the source changes or the encoder reloads.
+ * Native processors read a private clone so that stopping the original cannot interrupt frame
+ * delivery. In Chromium, applyConstraints() on the original doesn't update an existing clone.
  */
-export function TrackProcessor(track: StreamTrack): ReadableStream<VideoFrame> {
+export function TrackProcessor(track: StreamTrack, enabled?: Signal<boolean>): ReadableStream<VideoFrame> {
+	if (track.readyState === "ended") return new ReadableStream({ start: (controller) => controller.close() });
+
 	// Chrome exposes MediaStreamTrackProcessor on the window, so use it directly.
 	if ("MediaStreamTrackProcessor" in self) {
-		const input: ReadableStream<VideoFrame> = new MediaStreamTrackProcessor({ track }).readable;
-		return rewrite(input);
+		const input = new NativeReader(track.clone());
+		return rewrite(
+			track,
+			enabled,
+			(value) => {
+				input.enabled = value;
+			},
+			async (enabled) => {
+				const frame = await input.read(enabled);
+				return frame && { frame, at: now() };
+			},
+			(reason) => input.stop(reason),
+		);
 	}
 
 	// Safari exposes it only inside a dedicated worker, which means spawning one to find out; Firefox
 	// (157) has none and falls back to a <video>. Defer the choice to the first pull instead of making
 	// every caller await it.
-	return deferred(async () => (await workerProcessor(track)) ?? videoProcessor(track));
+	return deferred(async () => (await workerProcessor(track, enabled)) ?? videoProcessor(track));
 }
 
 // Cached so repeated support checks don't each spawn a worker. Keyed on the assets base, because a
@@ -95,28 +112,75 @@ class Epoch {
 		);
 
 		this.#last = { stamp: timestamp, source: frame.timestamp, instant };
-		const stamped = new VideoFrame(frame, { timestamp });
-		frame.close();
-		return stamped;
+		return new VideoFrame(frame, { timestamp });
 	}
 }
 
-// Stamps frames as they arrive, for pipelines that deliver straight to us.
-function rewrite(source: ReadableStream<VideoFrame>): ReadableStream<VideoFrame> {
+// Follow the caller's track on both native paths. A device loss fires "ended", but stop()
+// doesn't, so also check on both sides of the read.
+function rewrite(
+	track: StreamTrack,
+	sampled: Signal<boolean> | undefined,
+	setEnabled: (enabled: boolean) => void,
+	read: (enabled: boolean) => Promise<{ frame: VideoFrame; at: Instant } | undefined>,
+	release: (reason?: unknown) => Promise<void>,
+): ReadableStream<VideoFrame> {
 	const epoch = new Epoch();
-	const reader = source.getReader();
+	// Capture also samples enabled at repeat deadlines, when a still picture leaves us
+	// blocked in read(). Keep the sample current on pulls so its next change is visible.
+	const dispose = sampled?.subscribe(setEnabled);
+	let stopping: Promise<void> | undefined;
 	let cancelled = false;
+	let end: () => void;
+	const stop = (reason?: unknown) => {
+		dispose?.();
+		track.removeEventListener("ended", end);
+		stopping ??= release(reason);
+		return stopping;
+	};
+	const ended = () => track.readyState === "ended";
 	return new ReadableStream<VideoFrame>(
 		{
-			async pull(controller) {
-				const { value } = await reader.read();
-				if (cancelled) value?.close();
-				else if (value) controller.enqueue(epoch.stamp(value, now()));
-				else controller.close();
+			start(controller) {
+				end = () => {
+					void stop().then(() => {
+						if (!cancelled) controller.close();
+					});
+				};
+				track.addEventListener("ended", end);
+				if (ended()) end();
 			},
-			async cancel(reason) {
+			async pull(controller) {
+				if (stopping !== undefined) return stopping;
+				if (ended()) return end();
+				try {
+					for (;;) {
+						const enabled = track.enabled;
+						if (sampled && sampled.peek() !== enabled) sampled.set(enabled);
+						const result = await read(enabled);
+						if (stopping !== undefined || ended() || !result) {
+							result?.frame.close();
+							if (stopping === undefined) end();
+							return;
+						}
+						try {
+							// If muted mid-read, discard the last unmuted frame and read again disabled.
+							if (enabled && !track.enabled) continue;
+							controller.enqueue(epoch.stamp(result.frame, result.at));
+							return;
+						} finally {
+							result.frame.close();
+						}
+					}
+				} catch (error) {
+					if (stopping !== undefined) return;
+					await stop(error);
+					throw error;
+				}
+			},
+			cancel(reason) {
 				cancelled = true;
-				await reader.cancel(reason);
+				return stop(reason);
 			},
 		},
 		{ highWaterMark: 0 },
@@ -125,11 +189,18 @@ function rewrite(source: ReadableStream<VideoFrame>): ReadableStream<VideoFrame>
 
 // Runs the native MediaStreamTrackProcessor in a worker, returning undefined if the engine doesn't
 // have one (or won't transfer the track), in which case the caller falls back.
-async function workerProcessor(source: StreamTrack): Promise<ReadableStream<VideoFrame> | undefined> {
+async function workerProcessor(
+	source: StreamTrack,
+	enabled?: Signal<boolean>,
+): Promise<ReadableStream<VideoFrame> | undefined> {
 	const worker = await spawn();
 	if (!worker) return undefined;
 
 	// Transfer a clone: the caller keeps its own handle for the preview, settings, and stop().
+	if (source.readyState === "ended") {
+		worker.close();
+		return new ReadableStream({ start: (controller) => controller.close() });
+	}
 	const track = source.clone();
 
 	try {
@@ -142,45 +213,31 @@ async function workerProcessor(source: StreamTrack): Promise<ReadableStream<Vide
 		return undefined;
 	}
 
-	const epoch = new Epoch();
-	let cancelled = false;
-
-	return new ReadableStream<VideoFrame>(
-		{
-			async pull(controller) {
-				worker.post({ type: "pull" });
-
-				const msg = await worker.next();
-				if (cancelled) {
-					if (msg.type === "frame") msg.frame.close();
-					return;
-				}
-				switch (msg.type) {
-					case "frame": {
-						// Anchor on when the worker read the frame, not when we got around to handling
-						// the message, so a busy main thread can't skew video against audio. The worker's
-						// realm has its own origin, so the shared Unix-anchored time origin translates it
-						// onto the host clock.
-						// biome-ignore lint/style/noRestrictedGlobals: a cross-realm origin, not a clock read.
-						const at = Duration.millis(Math.max(msg.at - performance.timeOrigin, 0));
-						controller.enqueue(epoch.stamp(msg.frame, Instant.ZERO.saturatingAdd(at)));
-						return;
-					}
-					case "done":
-						worker.close();
-						controller.close();
-						return;
-					default:
-						worker.close();
-						throw new Error(msg.type === "error" ? msg.message : `unexpected message: ${msg.type}`);
-				}
-			},
-			cancel() {
-				cancelled = true;
-				worker.close();
-			},
+	return rewrite(
+		source,
+		enabled,
+		(enabled) => worker.post({ type: "enabled", enabled }),
+		async (enabled) => {
+			worker.post({ type: "pull", enabled });
+			const msg = await worker.next();
+			if (msg.type === "done") return;
+			if (msg.type !== "frame")
+				throw new Error(msg.type === "error" ? msg.message : `unexpected message: ${msg.type}`);
+			// Anchor on when the worker read the frame. Its Unix-anchored time origin translates
+			// the arrival onto the host clock even when the main thread was busy.
+			// biome-ignore lint/style/noRestrictedGlobals: a cross-realm origin, not a clock read.
+			const at = Duration.millis(Math.max(msg.at - performance.timeOrigin, 0));
+			return { frame: msg.frame, at: Instant.ZERO.saturatingAdd(at) };
 		},
-		{ highWaterMark: 0 },
+		async () => {
+			try {
+				worker.post({ type: "stop" });
+				// Allow the worker its own drain deadline plus a round trip on busy event loops.
+				await timeout(DRAIN.mul(2), worker.stopped).catch(() => {});
+			} finally {
+				worker.close();
+			}
+		},
 	);
 }
 
@@ -188,6 +245,7 @@ async function workerProcessor(source: StreamTrack): Promise<ReadableStream<Vide
 type Handle = {
 	post(msg: ToWorker): void;
 	next(): Promise<FromWorker>;
+	stopped: Promise<void>;
 	close(): void;
 };
 
@@ -221,6 +279,7 @@ async function spawn(): Promise<Handle | undefined> {
 }
 
 function handle(worker: Worker): Handle {
+	const stopped = Promise.withResolvers<void>();
 	// Messages can arrive before anybody asks for them (the initial "ready", or an error), so queue
 	// them rather than dropping them on the floor.
 	const queue: FromWorker[] = [];
@@ -228,6 +287,7 @@ function handle(worker: Worker): Handle {
 	let closed = false;
 
 	const push = (msg: FromWorker) => {
+		if (msg.type === "done" || msg.type === "error") stopped.resolve();
 		// A transferred frame may already be in flight when terminate() runs.
 		if (closed) {
 			if (msg.type === "frame") msg.frame.close();
@@ -245,6 +305,7 @@ function handle(worker: Worker): Handle {
 	worker.onmessageerror = () => push({ type: "error", message: "failed to deserialize message" });
 
 	return {
+		stopped: stopped.promise,
 		post: (msg) => {
 			// The DOM lib omits transferable tracks on browsers with worker capture.
 			const capture = worker as Worker & { postMessage(message: ToWorker, transfer: MediaStreamTrack[]): void };

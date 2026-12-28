@@ -7441,6 +7441,53 @@ async fn a_finished_bounded_feed_ends_only_its_range() {
 	}
 }
 
+/// A lite-07 feed that asked only past the track's end is over once SUBSCRIBE_END arrives, before
+/// any answer names the groups below it. A read of one the copy never heard of still asks upstream:
+/// ending on what the copy heard would tell a relay's viewer the group does not exist.
+#[kio::test]
+async fn a_feed_past_the_end_leaves_the_groups_below_to_ask_for() {
+	let version = Version::Lite07;
+	let end = lite::SubscribeResponse::End(lite::SubscribeEnd { group: 211 });
+	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![encode_responses(version, [end])]);
+	let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+	let serve = TrackServe::test(subscriber, "room", "video");
+	let broadcast = crate::broadcast::Info::new().produce();
+	let serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
+	let copy = serving.serving.clone();
+	// An earlier answer named group 0, the largest this copy ever heard of.
+	copy.report_largest(Position::new(0, 1), true);
+	let _past = copy.subscribe(Subscription::default().with_range(735..736));
+	let mut running = TrackServeRun::test(serve, serving);
+	let waiter = kio::Waiter::noop();
+	let mut asks = || {
+		// Each pass may only queue what the next one sends.
+		for _ in 0..4 {
+			let _ = poll_run(&mut running, &waiter);
+		}
+		let asked = (0..session.log.bi_opens()).map(|stream| sent_subscribe(&sent(&session.log, stream), version).0);
+		asked
+			.flat_map(|msg| msg.ranges)
+			.map(|range| (range.start, range.end))
+			.collect::<Vec<_>>()
+	};
+	assert!(!asks().is_empty());
+	assert_eq!(copy.finished(), Some(Position::group(211)));
+
+	// As a relay reads the group its viewer names.
+	let mut subscription = Subscription::default().with_range(175..176);
+	subscription.placed.insert(0, 175);
+	subscription.session = true;
+	let mut below = copy.subscribe(subscription);
+	assert!(below.poll_recv_group(&waiter).is_pending(), "group 175 may exist");
+	let whole = [175, 176].map(|group| Some(lite::Anchor::Absolute(Position::group(group))));
+	assert!(
+		asks().contains(&(whole[0], whole[1])),
+		"group 175 is asked for: {:?}",
+		asks()
+	);
+	assert!(below.poll_recv_group(&waiter).is_pending(), "its answer is still out");
+}
+
 /// An end declared after an update widened an empty bounded feed says nothing of the range first
 /// asked: the feed is delivering the wider one, whose open groups it never sends again.
 #[kio::test]

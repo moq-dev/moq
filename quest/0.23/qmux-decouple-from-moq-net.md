@@ -26,7 +26,3 @@ Steps:
    - Run `just check`, `just rs features`, and `just api-diff`. Mark the PR title with `!` and document the `qmux` dependency/type move under `## Impact`.
 
 Public API: breaking in `qmux 0.9.0` (drops `moq-net` dependency in favor of `kixel-net`); additive `kixel_net::bandwidth::{Cap, Limit}` in `kixel-net 0.2.0` (re-exported unchanged by `moq-net::bandwidth`). Wire: none.
-
-## Related
-
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - runs cleanly with `qmux` already decoupled from `moq-net`

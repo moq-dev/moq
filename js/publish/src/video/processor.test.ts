@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, expect, mock, onTestFinished, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { type Installed, Instant, now } from "@moq/clock";
+import { Duration, type Installed, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { stubGlobals } from "@moq/common/test";
 import * as MediaClock from "../media-clock.ts";
 import type { FromWorker, ToWorker } from "./capture-worker.ts";
 
+let clock: Manual;
 let installed: Installed;
 beforeEach(() => {
-	installed = new Manual().install();
+	clock = new Manual();
+	installed = clock.install();
 });
 afterEach(() => {
 	installed.close();
@@ -35,6 +38,8 @@ class FakeWorker {
 	terminated = false;
 	pulls = 0;
 	started?: FakeTrack;
+	readonly stop = Promise.withResolvers<void>();
+	holdStop = false;
 
 	#timestamp = 5_000_000; // the camera's own epoch, which the rewrite has to erase
 	#frames = 0;
@@ -51,6 +56,15 @@ class FakeWorker {
 			this.started = msg.track as unknown as FakeTrack;
 			return;
 		}
+		if (msg.type === "stop") {
+			this.stop.resolve();
+			if (!this.holdStop) this.finish();
+			return;
+		}
+		if (msg.type === "enabled") {
+			if (this.started) this.started.enabled = msg.enabled;
+			return;
+		}
 
 		this.pulls++;
 		if (holdPull) {
@@ -65,6 +79,11 @@ class FakeWorker {
 		});
 		this.#timestamp += advance;
 		this.#frames += 1;
+	}
+
+	finish() {
+		this.started?.stop();
+		this.#emit({ type: "done" });
 	}
 
 	// Move the later arrivals by `ms`.
@@ -101,7 +120,9 @@ class FakeVideoFrame {
 	}
 }
 
-class FakeTrack {
+class FakeTrack extends EventTarget {
+	readyState: MediaStreamTrackState = "live";
+	enabled = true;
 	stopped = false;
 	clones = 0;
 
@@ -112,6 +133,7 @@ class FakeTrack {
 
 	stop(): void {
 		this.stopped = true;
+		this.readyState = "ended";
 	}
 }
 
@@ -123,6 +145,155 @@ Object.defineProperty(globalThis, "Worker", { configurable: true, writable: true
 
 const { TrackProcessor, workerSupported } = await import("./processor.ts");
 const { assets } = await import("../assets.ts");
+
+// A reader that can finish even after cancel, so a late native frame can't hide behind the
+// behavior of a JS ReadableStream (which would resolve that read with done immediately).
+function nativeCamera() {
+	const log: string[] = [];
+	const track = new FakeTrack();
+	const clone = new FakeTrack();
+	track.clone = () => clone;
+	clone.stop = () => {
+		log.push("stop");
+		clone.readyState = "ended";
+	};
+	const next = Promise.withResolvers<{ value?: FakeVideoFrame }>();
+	const reading = Promise.withResolvers<void>();
+	const cancel = mock(async () => {
+		log.push("cancel");
+	});
+	const globals = stubGlobals({
+		MediaStreamTrackProcessor: class {
+			constructor({ track }: { track: FakeTrack }) {
+				expect(track).toBe(clone);
+			}
+			readonly readable = {
+				getReader: () => ({
+					read() {
+						log.push(clone.enabled ? "enabled" : "disabled");
+						reading.resolve();
+						return next.promise;
+					},
+					cancel,
+				}),
+			};
+		},
+	});
+	onTestFinished(() => globals[Symbol.dispose]());
+	const frame = new FakeVideoFrame(0);
+	frame.close = () => log.push("close");
+	const open = () => TrackProcessor(track as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	return { log, track, clone, next, reading: reading.promise, cancel, frame, open };
+}
+
+test.each(["cancel", "stop", "ended"])(
+	"native %s closes the in-flight frame before cancelling and stopping",
+	async (action) => {
+		const { log, track, next, reading, frame, open } = nativeCamera();
+		const reader = open();
+		const pending = reader.read();
+		await reading;
+		if (action !== "cancel") track.stop();
+		if (action === "ended") track.dispatchEvent(new Event("ended"));
+		const cancelled = action === "cancel" ? reader.cancel() : undefined;
+		expect(log).toEqual(["enabled"]);
+		next.resolve({ value: frame });
+		await cancelled;
+		expect((await pending).done).toBe(true);
+		expect(log).toEqual(["enabled", "close", "cancel", "stop"]);
+		expect(getEventListeners(track, "ended")).toHaveLength(0);
+	},
+);
+
+test("a wedged camera releases its clone at the deadline and closes a late frame", async () => {
+	const { log, next, reading, frame, open } = nativeCamera();
+	const reader = open();
+	const pending = reader.read();
+	await reading;
+	const cancelled = reader.cancel();
+	await clock.advance(Duration.millis(149));
+	expect(log).toEqual(["enabled"]);
+	await clock.advance(Duration.millis(1));
+	await cancelled;
+	expect((await pending).done).toBe(true);
+	expect(log).toEqual(["enabled", "cancel", "stop"]);
+	next.resolve({ value: frame });
+	await next.promise;
+	expect(log).toEqual(["enabled", "cancel", "stop", "close"]);
+});
+
+test("caller mute is mirrored before reading, and EOF awaits cancellation before stopping", async () => {
+	const { track, log, next, cancel, reading, open } = nativeCamera();
+	const cancelling = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	cancel.mockImplementation(() => {
+		cancelling.resolve();
+		return finish.promise;
+	});
+	const reader = open();
+	track.enabled = false;
+	const pending = reader.read();
+	await reading;
+	next.resolve({});
+	await cancelling.promise;
+	expect(log).toEqual(["disabled"]);
+	finish.resolve();
+	expect((await pending).done).toBe(true);
+	expect(log).toEqual(["disabled", "stop"]);
+	expect(track.stopped).toBe(false);
+});
+
+test("a failed read releases the clone even when cancel rejects", async () => {
+	const { log, next, cancel, reading, open } = nativeCamera();
+	const failure = new Error("device lost");
+	cancel.mockRejectedValue(failure);
+	const pending = open().read();
+	await reading;
+	next.reject(failure);
+	await expect(pending).rejects.toBe(failure);
+	expect(log).toEqual(["enabled", "stop"]);
+});
+
+test("an already stopped track ends without cloning, and stopping between reads skips the next read", async () => {
+	const { track, clone, log, open } = nativeCamera();
+	const reader = open();
+	track.stop();
+	expect((await reader.read()).done).toBe(true);
+	expect(clone.readyState).toBe("ended");
+	expect(log).toEqual(["cancel", "stop"]);
+	track.clone = () => {
+		throw new Error("cloned an ended track");
+	};
+	expect((await open().read()).done).toBe(true);
+});
+
+test("the worker drains its transferred track before acknowledging stop", async () => {
+	const { log, clone, next, frame, reading } = nativeCamera();
+	let send!: (event: { data: ToWorker }) => void;
+	const done = Promise.withResolvers<void>();
+	using _worker = stubGlobals({
+		self: {
+			addEventListener(_type: string, handle: typeof send) {
+				send = handle;
+			},
+			postMessage(msg: FromWorker) {
+				log.push(msg.type);
+				if (msg.type === "done") done.resolve();
+			},
+		},
+	});
+	await import("./capture-worker.ts");
+	send({ data: { type: "start", track: clone as unknown as MediaStreamTrack } });
+	send({ data: { type: "pull", enabled: false } });
+	await reading;
+	send({ data: { type: "enabled", enabled: true } });
+	expect(clone.enabled).toBe(true);
+	send({ data: { type: "stop" } });
+	expect(log).toEqual(["ready", "disabled"]);
+	next.resolve({ value: frame });
+	await done.promise;
+	expect(log).toEqual(["ready", "disabled", "close", "cancel", "stop", "done"]);
+});
 
 test("captures through the worker, transferring a clone", async () => {
 	supported = true;
@@ -167,7 +338,7 @@ test("captures through the worker, transferring a clone", async () => {
 	expect(worker.terminated).toBe(true);
 });
 
-test("closes a frame delivered after the worker is cancelled", async () => {
+test.each(["ack", "timeout"])("worker cancellation closes late frames and waits for %s", async (action) => {
 	supported = true;
 	holdPull = Promise.withResolvers<FakeWorker>();
 	onTestFinished(() => {
@@ -177,7 +348,18 @@ test("closes a frame delivered after the worker is cancelled", async () => {
 	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
 	const pending = reader.read();
 	const worker = await holdPull.promise;
-	await reader.cancel();
+	worker.holdStop = true;
+	const cancelled = reader.cancel();
+	await worker.stop.promise;
+	expect(worker.terminated).toBe(false);
+	const crossing = new FakeVideoFrame(0);
+	worker.deliver(crossing);
+	await clock.advance(Duration.millis(299));
+	expect(crossing.closed).toBe(true);
+	expect(worker.terminated).toBe(false);
+	if (action === "ack") worker.finish();
+	else await clock.advance(Duration.millis(1));
+	await cancelled;
 	const frame = new FakeVideoFrame(0);
 	worker.deliver(frame);
 	expect(frame.closed).toBe(true);

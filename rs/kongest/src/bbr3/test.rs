@@ -458,6 +458,54 @@ fn kbr_holds_a_startup_cut() {
     );
 }
 
+/// The round after Drain delivers what Drain sent slowly. With the RTT up for another reason, as
+/// here on a longer path, that must not read as a capacity drop.
+#[test]
+fn kbr_ignores_drains_slow_round() {
+    let mut sim = Variant::Kbr.sim(link(), Source::Bulk);
+    sim.run(ms(60));
+    sim.link.rtt = ms(120);
+    let ended = sim.time_until(secs(3), |path| !path.cc.needs_dense_acks());
+    assert!(ended.is_some(), "Startup never ended");
+    let found = sim.estimate();
+    let report = sim.run(ms(1500));
+    assert!(
+        report.estimate.min >= found,
+        "fell from {found}: {:?}",
+        report.estimate
+    );
+}
+
+/// The path recovers after a cut in Startup but its RTT stays up, so the cut drains nothing. The
+/// round after Drain is the one that shows it, and lifts the cut.
+#[test]
+fn kbr_lifts_a_startup_cut_after_drain() {
+    const HIGH: u64 = 500_000;
+    const LOW: u64 = 80_000;
+    let deep = Link {
+        buffer: secs(20),
+        ..Link::new(HIGH, ms(20))
+    };
+    let media = Source::Media {
+        packets: 4,
+        every: ms(33),
+    };
+    let mut sim = Variant::Kbr.sim(deep, media);
+    sim.run(secs(9));
+    sim.link.rate = LOW;
+    let cut = sim.time_until(secs(1), |path| path.estimate() <= LOW * 11 / 10);
+    assert!(cut.is_some(), "never cut: {}", sim.estimate());
+    sim.run(ms(400));
+    sim.link.rate = HIGH;
+    sim.link.rtt = ms(80);
+    sim.source = Source::Bulk;
+    let drained = sim.time_until(secs(3), draining);
+    assert!(drained.is_some(), "never drained");
+    assert!(sim.estimate() <= HIGH / 2, "cut gone: {}", sim.estimate());
+    sim.run(ms(1500));
+    assert!(sim.estimate() >= HIGH * 8 / 10, "held {}", sim.estimate());
+}
+
 /// A route change that triples a viewer's RTT delivers its media as fast as it is sent, so it
 /// must not read as a capacity drop.
 #[test]

@@ -18,7 +18,7 @@ Settled decisions (2026-12-19, maintainer, `/quest-plan` on [moq-dev/moq#12557](
 
 Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782), superseding the 2026-12-19 Rust-only carve-out): ✅ retire `quest/0.23/rust2-wasm/`, keep `js/net` hand-written until a measured `rattle2` replacement exists, and restore `js/net` cross-package parity here (rejected: replacing all JS protocol packages with `snek js` now; deferring changes until `rattle2`'s WasmGC spike reports).
 
-Note 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduated `origin-view-and-listing-options-spike` into settled scope here so `origin::View`, listing options, `RouteMeta`, and dynamic `origin::Scope` land together in one coherent `origin` API pass across Rust and JS (rejected: spiking `origin::View` separately after `origin::Scope`).
+Note 2026-12-28 (maintainer, `0.23` audit & roadmap plan + `moq-net` Rattle redesign): ✅ graduated `origin-view-and-listing-options-spike` into settled scope here so `origin::View`, listing options, `RouteMeta`, and dynamic `origin::Scope` land together in one coherent `origin` API pass across Rust and JS (rejected: spiking `origin::View` separately after `origin::Scope`), wired directly over `rattle/route_node`'s monotonic `ScopeView` after `moq-net-redesign` cuts `rs/moq-net` and `js/net` over so dynamic scoping is not built twice.
 
 - **Declarative `origin::View`, listing options, and `RouteMeta` (folded from `origin-view-and-listing-options-spike`)**:
   - Collapse `scope_exact`, `exclude`, `exclude_hidden`, `mount`, and `mount_exact` onto a declarative `origin::View` builder (`producer.view(View)` / `consumer.view(View)`, accepting static `&Prefixes` or dynamic `&origin::Scope` cleanly, while keeping `scope(root, scope)` as the one-line shorthand).
@@ -61,6 +61,11 @@ Implementation guidance:
    - Run `just check` across Rust and JS.
 
 Public API: breaking in `moq-net` and `@moq/net` (`origin::Scope` / `Origin.Scope` added; `origin::Producer::scope` and `origin::Consumer::scope` generalized in place in both Rust and JS). Wire: none.
+
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - cuts `rs/moq-net` onto `rattle/route_node` (`ScopeView`) so dynamic scoping is wired once
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - cuts `js/net` onto the redesigned engine before exposing `Origin.Scope` / `Origin.View`
 
 ## Related
 

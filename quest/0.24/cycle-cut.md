@@ -78,8 +78,8 @@ before executing it.
 - Re-check each changed package's `MIGRATE.md` `<prev> -> <v>` section on the
   candidate, including breaks from the `release`-to-`main` merge and the
   version bump, and compile-check the new-side examples.
-- Confirm the latest `audit-perf.md` run's results (in
-  [release-perf.md](/.github/release-perf.md)) and `vendor-sync/`'s still hold on the
+- Confirm [release-perf.md](/.github/release-perf.md) and the latest
+  `vendor-sync/` results still hold on the
   candidate, alongside the readiness checks in [Releases](/RELEASE.md#releases)
   (wire compatibility, package dry-runs, draft checks, all-language interop,
   smoke clients updated to the APIs being published, the kuic hardware
@@ -109,16 +109,15 @@ one (`0.25`):
    remove its `## Waiting` and `## Required` sections so it unparks as the
    active additive milestone), and `<v+2>` (next holding bucket). `<v+1>`
    already exists and becomes the next breaking milestone.
-2. Sort every leftover quest in `<v+1>`, including recurring audits,
-   `vendor-sync/`, and post-publication proofs:
+2. Sort every leftover quest in `<v+1>`, including `vendor-sync/`,
+   `audit-api.md`, `remove-deprecated-apis.md`, and post-publication proofs:
    - Post-publication proofs whose artifacts `<v>` just shipped (such as
      `c-publish.md`) -> `<v>.0/release/`, dropping their cut `Required`.
    - Patch-safe bug fixes and development velocity -> `<v>.0/`.
-   - Patch-safe additive work, patch-safe recurring audits (`audit-*.md` other
-     than `audit-api.md`), and `vendor-sync/` -> `<v>.x/`. Each follows
-     [Recurring audits](/quest/README.md) when finished: `quest rm` plus a
-     fresh next-run quest in `<v+2>/` gated on `/quest/<v+2>/cycle-cut.md`,
-     never `quest mv`.
+   - Patch-safe additive work and `vendor-sync/` -> `<v>.x/`. `vendor-sync/`
+     follows [Recurring quests](/quest/README.md) when finished: `quest rm`
+     plus a fresh next-run questline in `<v+2>/` gated on
+     `/quest/<v+2>/cycle-cut.md`, never `quest mv`.
    - Breaking API and wire work stays in `<v+1>`, dropping the finished cut's
      `Required` from every quest staying here: breaking-phase recurring quests
      (`audit-api.md`, updating its baseline to the published `<v>.0` cut
@@ -131,7 +130,7 @@ one (`0.25`):
    additive work) into `<v>.0` or `<v>.x` (or `<v+2>` if deferred), so the
    retired patch milestones empty cleanly and never linger ahead of `<v>.0`.
 4. Move the recurring on-demand cut into `<v>.0/release/cut.md`, so `<v>.0` is
-   populated (`<v>.x` holds the moved audits and `vendor-sync/`).
+   populated (`<v>.x` holds the moved `vendor-sync/`).
 5. Rewrite `<v+1>/README.md` for its breaking-milestone role and add the
    successor gates before running `quest rm`:
    - `<v+1>`: a `Maintainer (action):` `## Waiting` item for opening
@@ -139,8 +138,8 @@ one (`0.25`):
      removed by the PR that opens that phase.
    - `<v+2>`: `## Required` on `<v+1>`.
 6. Create the successor cycle cut `/quest/<v+2>/cycle-cut.md`, carrying this
-   procedure forward and directly requiring `/quest/<v+1>/README.md`,
-   `/quest/<v>.x/audit-perf.md`, and `/quest/<v>.x/vendor-sync/README.md`.
+   procedure forward and directly requiring `/quest/<v+1>/README.md` and
+   `/quest/<v>.x/vendor-sync/README.md`.
    Repoint `quest/parked/README.md`'s `## Required` to it in the same PR, so
    `parked` never unblocks when this cut deletes itself.
 7. Update the milestone list in [quest/README.md](/quest/README.md) and the

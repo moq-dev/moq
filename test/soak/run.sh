@@ -5,7 +5,8 @@ cd "$(dirname "$0")/../.."
 source test/lib/harness.sh
 
 if [[ -z ${SOAK_BIN:-} ]]; then
-    cargo build --locked -p moq-relay -p moq-bench --features moq-relay/jemalloc
+    # moq-relay/jemalloc selects the relay's self dev-dependency, which this build omits.
+    cargo build --locked -p moq-relay -p moq-bench --features jemalloc
     SOAK_BIN=$(cargo metadata --no-deps --format-version 1 |
         python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')/debug
 fi

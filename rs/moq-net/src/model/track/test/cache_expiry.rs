@@ -721,6 +721,48 @@ fn a_successor_wakes_an_evicted_group() {
 	assert!(held.poll_expired(&waiter));
 }
 
+/// An out-of-order arrival gives 72 a later deadline than the next cached group would.
+#[test]
+fn forgetting_a_shadowed_departure_wakes_the_expiry_reader() {
+	let budget = Duration::from_millis(200);
+	let producer = track_producer_aged(budget);
+	for key in [18, 72, 162] {
+		write_group(&producer, key);
+	}
+	elapse(&producer, budget / 2);
+	write_group(&producer, 90);
+	evict(&producer, 18);
+	evict(&producer, 90);
+
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+	assert_eq!(subscriber.assert_group().start, 162);
+	let mut held = subscriber.assert_group();
+	assert_eq!(held.start, 72);
+
+	// A handed-out group remembers cached successors. A missing head has no such record.
+	let (woken, waiter) = Flag::waiter();
+	let (head_woken, head_waiter) = Flag::waiter();
+	let head_stale = || {
+		producer
+			.state
+			.read()
+			.poll_head_stale(73, &Servable::ALL, budget, &head_waiter)
+			.is_some()
+	};
+	elapse(&producer, budget * 3 / 4);
+	assert!(!held.poll_expired(&waiter));
+	assert!(!head_stale());
+	assert!(!woken.take() && !head_woken.take());
+
+	// Joining the gaps leaves only departure 18. Both waits now depend on 162, which
+	// arrived 250 ms ago, instead of 90, which arrived only 150 ms ago.
+	evict(&producer, 72);
+	assert!(woken.take());
+	assert!(head_woken.take());
+	assert!(held.poll_expired(&waiter));
+	assert!(head_stale());
+}
+
 /// A handed-out group stays judgeable after the cache evicts it, and its successor too:
 /// under a budget past the cache window, a stream still waiting on it (a FIN never
 /// acknowledged) is convicted once its successor's arrival plus the budget passes, not

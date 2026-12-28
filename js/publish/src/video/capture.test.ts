@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Duration, type Installed, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeVideoFrame as Frame } from "@moq/common/media.test";
+import { stubGlobals } from "@moq/common/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import type { StreamTrack } from "./types.ts";
@@ -31,26 +32,45 @@ function manualAt(ms: number) {
 	return { set, close: () => {}, [Symbol.dispose]: () => {} };
 }
 
+class Track extends EventTarget {
+	readyState: MediaStreamTrackState = "live";
+	enabled = true;
+	clone() {
+		return new Track();
+	}
+	stop() {
+		this.readyState = "ended";
+	}
+	getSettings() {
+		return { width: 1280, height: 720 };
+	}
+}
+
+function camera() {
+	const inputs: { track: Track; controller: ReadableStreamDefaultController<VideoFrame> }[] = [];
+	Frame.all = [];
+	const globals = stubGlobals({
+		VideoFrame: Frame,
+		MediaStreamTrackProcessor: class {
+			readonly readable: ReadableStream<VideoFrame>;
+			constructor({ track }: { track: Track }) {
+				this.readable = new ReadableStream({
+					start(controller) {
+						inputs.push({ track, controller });
+					},
+				});
+			}
+		},
+	});
+	return { ...globals, inputs, track: new Track() as unknown as StreamTrack };
+}
+
 test("capture resamples live scale when frame dimensions stay unchanged", async () => {
-	const processor = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
-	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
-	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const readable = new ReadableStream<VideoFrame>({
-		start: (value) => {
-			controller = value;
-		},
-	});
-	Object.defineProperty(globalThis, "MediaStreamTrackProcessor", {
-		configurable: true,
-		value: class {
-			readonly readable = readable;
-		},
-	});
-	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: Frame });
+	using input = camera();
 	let scale = 2;
 	const capture = new Capture({
 		source: {
-			track: {} as StreamTrack,
+			track: input.track,
 			get scale() {
 				return scale;
 			},
@@ -60,6 +80,7 @@ test("capture resamples live scale when frame dimensions stay unchanged", async 
 	try {
 		await settle();
 		capture.out.frames.peek()?.subscribe(consumer);
+		const { controller } = input.inputs[0];
 		let changed = capture.out.display.changed();
 		controller.enqueue(new Frame() as unknown as VideoFrame);
 		expect(await changed).toMatchObject({ width: 1920, height: 1080, scale: 2 });
@@ -70,10 +91,6 @@ test("capture resamples live scale when frame dimensions stay unchanged", async 
 	} finally {
 		consumer.close();
 		capture.close();
-		if (processor) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", processor);
-		else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
-		if (videoFrame) Object.defineProperty(globalThis, "VideoFrame", videoFrame);
-		else Reflect.deleteProperty(globalThis, "VideoFrame");
 	}
 });
 
@@ -87,30 +104,15 @@ function sized(width: number, height: number, rotation?: number): VideoFrame {
 }
 
 test("rotation follows the live frames, not the track's settings", async () => {
-	const processor = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
-	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
-	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	const readable = new ReadableStream<VideoFrame>({
-		start: (value) => {
-			controller = value;
-		},
-	});
-	Object.defineProperty(globalThis, "MediaStreamTrackProcessor", {
-		configurable: true,
-		value: class {
-			readonly readable = readable;
-		},
-	});
-	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: Frame });
-
 	// Safari reports the requested landscape size until the first frame, then delivers portrait.
-	const track = { getSettings: () => ({ width: 1280, height: 720 }) } as unknown as StreamTrack;
+	using input = camera();
 	const orientation = new Signal(90);
-	const capture = new Capture({ source: track, orientation });
+	const capture = new Capture({ source: input.track, orientation });
 	const consumer = new Effect();
 	try {
 		await settle();
 		capture.out.frames.peek()?.subscribe(consumer);
+		const { controller } = input.inputs[0];
 		const display = capture.out.display.changed();
 		controller.enqueue(sized(720, 1280));
 		expect(await display).toMatchObject({ width: 720, height: 1280 });
@@ -155,10 +157,6 @@ test("rotation follows the live frames, not the track's settings", async () => {
 	} finally {
 		consumer.close();
 		capture.close();
-		if (processor) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", processor);
-		else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
-		if (videoFrame) Object.defineProperty(globalThis, "VideoFrame", videoFrame);
-		else Reflect.deleteProperty(globalThis, "VideoFrame");
 	}
 	expect(capture.out.rotation.peek()).toBe(0);
 });
@@ -725,28 +723,144 @@ test("capture parks after its bootstrap and last reader, and cancels while parke
 	expect(open()).toEqual([]);
 });
 
-test("a stopped track stops repeating its last picture", async () => {
-	const processor = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
-	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
-	let controller!: ReadableStreamDefaultController<VideoFrame>;
-	// Never closed when the track stops, as with the <video> fallback.
-	const readable = new ReadableStream<VideoFrame>({
-		start: (value) => {
-			controller = value;
-		},
-	});
-	Object.defineProperty(globalThis, "MediaStreamTrackProcessor", {
-		configurable: true,
-		value: class {
-			readonly readable = readable;
-		},
-	});
-	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: Frame });
-	Frame.all = [];
+test("losing the preview before the first picture still supplies the encoder dimensions", async () => {
+	using input = camera();
+	const capture = new Capture({ source: input.track });
+	const preview = new Effect();
+	try {
+		const fanout = await capture.out.frames.changed();
+		if (!fanout) throw new Error("no fanout");
+		fanout.subscribe(preview);
+		await flush();
+		preview.close();
+		input.inputs[0].controller.enqueue(sized(640, 480));
+		await flush();
+		expect(capture.out.display.peek()).toMatchObject({ width: 640, height: 480 });
+		expect(input.inputs[0].track.readyState).toBe("ended");
+	} finally {
+		preview.close();
+		capture.close();
+	}
+	expect(open()).toEqual([]);
+});
 
+test("capture releases idle clones, restarts on demand and never reopens a stopped track", async () => {
+	using input = camera();
+	const { track, inputs } = input;
+	const capture = new Capture({ source: track });
+	const effect = new Effect();
+	try {
+		const fanout = await capture.out.frames.changed();
+		if (!fanout) throw new Error("no fanout");
+		inputs[0].controller.enqueue(sized(640, 480));
+		await flush();
+		expect(inputs[0].track.readyState).toBe("ended");
+		expect(track.readyState).toBe("live");
+
+		const first = fanout.subscribe(effect).getReader();
+		(await first.read()).value?.close();
+		await flush();
+		expect(inputs).toHaveLength(2);
+		await first.cancel();
+		const resumed = fanout.subscribe(effect).getReader();
+		(await resumed.read()).value?.close();
+		// The new reader can replay while the old processor drains, but can't open a third clone yet.
+		expect(inputs).toHaveLength(2);
+		const late = sized(800, 600);
+		inputs[1].controller.enqueue(late);
+		await flush();
+		expect((late as unknown as Frame).closed).toBe(true);
+		expect(inputs[1].track.readyState).toBe("ended");
+		expect(inputs).toHaveLength(3);
+		clock.jump(Duration.millis(50));
+		inputs[2].controller.enqueue(sized(1280, 720));
+		const live = (await resumed.read()).value;
+		expect(live?.codedWidth).toBe(1280);
+		live?.close();
+
+		await resumed.cancel();
+		await clock.advance(Duration.millis(150));
+		expect(inputs[2].track.readyState).toBe("ended");
+		track.stop();
+		expect((await fanout.subscribe(effect).getReader().read()).done).toBe(true);
+		expect(inputs).toHaveLength(3);
+	} finally {
+		effect.close();
+		capture.close();
+	}
+	expect(open()).toEqual([]);
+});
+
+test("muting a track mid-read drops its in-flight picture and mirrors enabled on the next pull", async () => {
+	using input = camera();
+	const capture = new Capture({ source: input.track });
+	const effect = new Effect();
+	try {
+		const fanout = await capture.out.frames.changed();
+		if (!fanout) throw new Error("no fanout");
+		const reader = fanout.subscribe(effect).getReader();
+		await flush();
+		const { controller, track } = input.inputs[0];
+		input.track.enabled = false;
+		controller.enqueue(sized(640, 480));
+		await flush();
+		expect(track.enabled).toBe(false);
+		expect(capture.out.display.peek()).toBeUndefined();
+		controller.enqueue(sized(1280, 720));
+		const muted = (await reader.read()).value;
+		expect(muted?.codedWidth).toBe(1280);
+		muted?.close();
+		controller.close();
+	} finally {
+		effect.close();
+		capture.close();
+	}
+	await flush();
+	expect(open()).toEqual([]);
+});
+
+test("a still track follows mute, unmute and stop without another source picture", async () => {
+	using input = camera();
+	const capture = new Capture({ source: input.track });
+	const effect = new Effect();
+	try {
+		const fanout = await capture.out.frames.changed();
+		if (!fanout) throw new Error("no fanout");
+		const reader = fanout.subscribe(effect).getReader();
+		const { controller, track } = input.inputs[0];
+		controller.enqueue(sized(640, 480));
+		(await reader.read()).value?.close();
+		await flush();
+		const before = Frame.all.length;
+		input.track.enabled = false;
+		await clock.advance(Duration.millis(500));
+		expect(track.enabled).toBe(false);
+		expect(Frame.all.length).toBe(before);
+
+		input.track.enabled = true;
+		await clock.advance(Duration.millis(250));
+		expect(track.enabled).toBe(true);
+		const repeat = (await reader.read()).value;
+		expect(repeat?.timestamp).toBe(750_000);
+		repeat?.close();
+
+		input.track.enabled = false;
+		await clock.advance(Duration.millis(250));
+		input.track.stop();
+		await clock.advance(Duration.millis(400));
+		expect(track.readyState).toBe("ended");
+		expect((await reader.read()).done).toBe(true);
+	} finally {
+		effect.close();
+		capture.close();
+	}
+	expect(open()).toEqual([]);
+});
+
+test("a stopped track stops repeating its last picture", async () => {
+	using input = camera();
 	clock.jump(Duration.secs(1));
-	const track = { readyState: "live", getSettings: () => ({ width: 1280, height: 720 }) };
-	const capture = new Capture({ source: track as unknown as StreamTrack });
+	const capture = new Capture({ source: input.track });
 	const effect = new Effect();
 	try {
 		const fanout = capture.out.frames.peek() ?? (await capture.out.frames.changed());
@@ -758,12 +872,12 @@ test("a stopped track stops repeating its last picture", async () => {
 			return frame.timestamp;
 		};
 
-		controller.enqueue(new Frame(undefined, { timestamp: 5 }) as unknown as VideoFrame);
+		input.inputs[0].controller.enqueue(new Frame(undefined, { timestamp: 5 }) as unknown as VideoFrame);
 		expect(await read()).toBe(1_000_000);
 		expect(await read()).toBe(1_250_000);
 
 		// Stopping a track fires no event and, on the fallback, never ends the pending read.
-		track.readyState = "ended";
+		input.track.stop();
 		await flush();
 		const built = Frame.all.length;
 		clock.jump(Duration.secs(10));
@@ -772,10 +886,6 @@ test("a stopped track stops repeating its last picture", async () => {
 	} finally {
 		effect.close();
 		capture.close();
-		if (processor) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", processor);
-		else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
-		if (videoFrame) Object.defineProperty(globalThis, "VideoFrame", videoFrame);
-		else Reflect.deleteProperty(globalThis, "VideoFrame");
 	}
 
 	expect(open()).toEqual([]);

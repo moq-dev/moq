@@ -320,10 +320,13 @@ impl HangUp {
 		// A group starts with every fifth frame.
 		let mut write = |n: u64| {
 			if n.is_multiple_of(5) {
+				let next = frame(n);
 				if let Some(group) = group.take() {
-					group.finish().unwrap();
+					// Declare the span on the group itself. Otherwise a paused reader can
+					// need a separate skip for the gap after the publisher has left.
+					group.finish_at(next.timestamp.value()).unwrap();
 				}
-				group = Some(audio.append_group(frame(n)).unwrap());
+				group = Some(audio.append_group(next).unwrap());
 			} else {
 				group.as_mut().unwrap().write_frame(frame(n)).unwrap();
 			}
@@ -349,7 +352,11 @@ impl HangUp {
 		(last..last + 7).for_each(&mut write);
 		kio::clock::sleep(TRIP * 5).await;
 		if self.whole {
-			group.take().unwrap().finish().unwrap();
+			group
+				.take()
+				.unwrap()
+				.finish_at(frame(last + 7).timestamp.value())
+				.unwrap();
 		}
 		drop(group);
 		drop(audio.finish().unwrap());
@@ -389,11 +396,9 @@ async fn hang_up_as_over_one_session(paused: bool, late: &[Option<u32>]) {
 							during,
 							apart,
 						};
-						let mut want = case.run(false).await;
-						// The silent session's groups leave a gap between them, and by the time the
-						// reader asks what was in it the publisher is gone.
-						if paused && before > 5 {
-							*want.last_mut().unwrap() = "error".into();
+						let want = case.run(false).await;
+						if whole {
+							assert_eq!(want.last().map(String::as_str), Some("end"), "{case:?}");
 						}
 						assert_eq!(groups(case.run(true).await), groups(want), "{case:?}");
 					}

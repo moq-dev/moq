@@ -18,15 +18,15 @@
 		"fallow": "4.0.1",
 		"fallow-type-aware": "4.0.1",
 		"fast-check": "^5.0.1",
-		"playwright": "1.64.1",
+		"playwright": "1.65.2",
 		"publint": "^0.3.25",
 		"typedoc": "^0.28.20"
 	},
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
 		"minimatch": "^11.0.8",
-		"postcss-selector-parser@6": "^7.1.7",
-		"vite@5": "^6.4.5"
+		"postcss-selector-parser@6": "^7.1.8",
+		"vite@5": "^6.4.6"
 	},
 	"private": true,
 	"scripts": {

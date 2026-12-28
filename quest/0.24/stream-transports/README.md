@@ -44,7 +44,7 @@ Facts from the 2026-10-22 audit, so quests don't re-litigate them:
 - WebSocket framing is message-oriented: one Binary message is one qmux
   record (one frame on qmux-00), at most `max_record_size` (16382 by
   default), and Text is a protocol violation. The browser
-  (`js/qmux/src/web-socket-stream.ts`) masks every frame and picks its own
+  (`js/qmux/src/socket.ts`) masks every frame and picks its own
   fragmentation, so a server still unmasks and reassembles continuations.
 
 Measured 2026-10-28 on the 24-core `desktop`, with other agents running

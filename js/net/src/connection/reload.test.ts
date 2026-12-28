@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Session as Qmux, type WebSocketStreamLike } from "@moq/qmux";
+import { Session as Qmux } from "@moq/qmux";
 import { Effect, type Getter, Signal } from "@moq/signals";
 import * as Announce from "../announced.ts";
 import { Viewers } from "../bandwidth.ts";
@@ -24,6 +24,7 @@ import { accept } from "./index.ts";
 import { Connection } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
 import type { Session } from "./session.ts";
+import { socketPair } from "./websocket.test-util.ts";
 
 const manual = useManualClock();
 afterEach(() => mock.restore());
@@ -47,7 +48,7 @@ interface Dial {
 }
 
 /** What each test replaces, put back by the world's disposal. */
-const GLOBALS = ["WebTransport", "WebSocketStream", "window", "document", "navigator"] as const;
+const GLOBALS = ["WebTransport", "WebSocket", "window", "document", "navigator"] as const;
 
 /**
  * One page and the one relay it dials, on the manual clock with full jitter: `answer` scripts each
@@ -919,33 +920,16 @@ test("page: closing removes every listener", () => {
 	expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
 });
 
-/**
- * Serve the page's WebSocket dials over an in-memory `WebSocketStream`, which qmux prefers when the
- * platform has one. The relay takes the first subprotocol offered.
- */
+/** Pair two in-memory sockets. The relay takes the first subprotocol offered. */
 function serveWebSocket(net: ReturnType<typeof world>) {
 	const servers: { transport: WebTransport; session: Promise<Session> }[] = [];
-	net.stub("WebSocketStream", function StubWebSocketStream(target: string, options?: { protocols?: string[] }) {
-		const protocol = options?.protocols?.[0] ?? "";
-		const up = new TransformStream<Uint8Array | string, Uint8Array | string>();
-		const down = new TransformStream<Uint8Array | string, Uint8Array | string>();
-		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-		const close = () => {
-			closed.resolve({ closeCode: 1000, reason: "" });
-			up.writable.abort().catch(() => {});
-			down.writable.abort().catch(() => {});
-		};
-		const end = (from: typeof up, to: typeof up): WebSocketStreamLike => ({
-			url: target,
-			opened: Promise.resolve({ readable: from.readable, writable: to.writable, protocol, extensions: "" }),
-			closed: closed.promise,
-			close,
-		});
-		const transport = Qmux.accept(end(up, down), { protocol }) as unknown as WebTransport;
+	net.stub("WebSocket", function StubWebSocket(_target: string, protocols: string[]) {
+		const { client, server } = socketPair(protocols[0]);
+		const transport: WebTransport = Qmux.accept(server);
 		// The negotiated protocol is known once the socket opens.
 		const session = transport.ready.then(() => accept({ transport, url, publish: net.origin.consume() }));
 		servers.push({ transport, session });
-		return end(down, up);
+		return client;
 	});
 	return servers;
 }

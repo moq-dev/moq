@@ -6,7 +6,7 @@
 	"devDependencies": {
 		"@moq/common": "workspace:*",
 		"esbuild": "0.28.2",
-		"playwright": "1.64.1",
+		"playwright": "1.65.2",
 		"vite": "8.4.6",
 		"webpack": "5.114.4",
 		"webpack-cli": "8.0.0"

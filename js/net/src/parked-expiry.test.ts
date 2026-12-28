@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { randomHop } from "./hop.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
@@ -15,7 +16,9 @@ import { createMockTransportPair } from "./mock.ts";
 import { Producer as Origin } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
+import { withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
+import { Producer as TrackProducer } from "./track.ts";
 
 const protocols = [
 	{ kind: "lite", version: Lite.DRAFT_05, alpn: ALPN_05 },
@@ -253,3 +256,56 @@ for (const protocol of protocols) {
 		}
 	});
 }
+
+test("forgetting a shadowed departure expires parked readers at the earlier successor deadline", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const budget = Duration.millis(1900);
+	const pool = new cache.Pool({ expiry: Duration.secs(1) });
+	const producer = new TrackProducer("test", { maxAge: budget });
+	hooks.poolTrack(producer, pool);
+	const subscriber = producer.subscribe(withMax({ delay: { max: budget } }));
+	const write = (key: bigint) => {
+		hooks.createGroup(producer, { payload: new Uint8Array([1]), timestamp: Timestamp.unscaled(key) }).finish();
+	};
+	try {
+		write(162n);
+		await clock.advance(Duration.millis(300));
+		write(90n);
+		await clock.advance(Duration.millis(200));
+		write(18n);
+		await clock.advance(Duration.millis(400));
+		write(72n);
+
+		// At 1.5 s only 90 has gone. Both 72 and a missing key above it expire at 2.2 s.
+		await clock.advance(Duration.millis(600));
+		pool.sweep();
+		expect(hooks.cachedKeys(subscriber, 0n, 163n)).not.toContain(90n);
+		const expired = new Set<bigint>();
+		const waits = [72n, 73n].map((key) => {
+			const stale = defined(hooks.staleAt(subscriber, key).stale);
+			expect(stale.peek()).toBe(false);
+			return stale.changed(() => expired.add(key));
+		});
+		try {
+			// Losing 18 gives the shared wait a fresh verdict to reuse on the next sweep.
+			await clock.advance(Duration.millis(100));
+			pool.sweep();
+			await clock.advance(Duration.millis(400));
+			expect(expired.size).toBe(0);
+
+			// At 2 s evicting 72 joins the gaps. Departure 18 displaces 90, exposing 162,
+			// whose deadline (1.9 s) already passed.
+			pool.sweep();
+			await clock.advance(Duration.ZERO);
+			expect(hooks.cachedKeys(subscriber, 0n, 163n)).toEqual([162n]);
+			expect(expired).toEqual(new Set([72n, 73n]));
+		} finally {
+			for (const dispose of waits) dispose();
+		}
+	} finally {
+		subscriber.close();
+		producer.close();
+		installed.close();
+	}
+});

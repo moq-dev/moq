@@ -40,6 +40,11 @@ Decided 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduate `orig
 
 Public API: breaking in `moq-net` and `@moq/net` (zero-arg `origin::Producer::create_broadcast()` / `Origin.Producer.createBroadcast()` added; standalone `broadcast::Info::new()`, `Info::produce()`, `Info::default()`, `broadcast::Producer::new()`, and standalone `new Broadcast.Producer()` removed from public API; `broadcast::Info::identity` changed from `Option<Identity>` to `Identity`). Wire: none.
 
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - cuts `rs/moq-net` onto `rattle/route_node` before wiring `create_broadcast()` and route-drop broadcast closing
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - cuts `js/net` onto the redesigned engine before mirroring `createBroadcast()`
+
 ## Related
 
 - [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557) - parent motivation for making `origin` the single authority and ownership boundary

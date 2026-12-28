@@ -219,7 +219,7 @@ where
 			));
 		}
 		let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
-		return Ok(Box::new(output));
+		Ok(Box::new(output))
 	}
 
 	#[cfg(not(target_os = "android"))]

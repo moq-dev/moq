@@ -1,0 +1,92 @@
+# [S] Redesign moq-net and moq-lite-08 in native Rattle for 0.23
+
+## Goal
+
+Replace `0.22`'s `rs/moq-net` (`~218k` non-test LOC) and `js/net` (`~90k` non-test LOC) with a clean-slate, native-Rattle core built around **`moq-lite-08` as king** (`~17–19k` LOC across small, isolated, single-owner `#![never_panics]` `#![total]` sans-IO Rattle crates proven in 64-bit MIR), while keeping the public relative/absolute timestamp subscription API, automatic path migration, permanent `0.22` (`moq-lite-07`) rollout compatibility, and `moq-transport` support for both clients and relay edges.
+
+Once all 11 child quests merge, verify the combined proof, MIR-upload, interop, mixed `0.22 <-> 0.23` cluster rollout, and 64-worker relay performance bar, file an issue in `kixel-ai/rattle2` to retire its superseded `0.22` `moq_*` shadow ports, and delete this epic `README.md` to close [#14627](https://github.com/moq-dev/moq/issues/14627).
+
+Non-goals:
+- Porting `0.22`'s `moq-lite-07` multi-range `SUBSCRIBE` / `Misses` / `Hole::Old` / `resume::Reader` / `Flight` / `Head`-lending state machine into Rattle (retiring `quest/0.24/rattle-sansio-sessions/` in favor of this redesign).
+- Dropping published wire versions (`moq-lite-01..07` and `moq-transport` stay supported via isolated edge adapters; `moq-lite-07` relay routing stays permanent per `AGENTS.md`).
+- Cutting `rs/moq-auth` or `js/auth` over to Rattle (stays in [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md)) or porting `Service::MoqPush` (stays in [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md)).
+
+## Plan
+
+Settled maintainer decisions (2026-12-28, `/quest-plan` redesign spike):
+
+1. **Group identity (`key = start_ts`, `prev: Prev`):**
+   - ✅ Keep `key: u64` = strictly increasing `start_ts` in `Track.timescale` (or `0, 1, 2, ...` when `timescale == 0`) and add explicit predecessor link `Prev::{First, Group(prev_key), Unknown}` (`prev_key < key`) on every group (rejected: switching primary group keys to dense sequential `group_id: u64`, which breaks stateless on-demand transcription / encoding that cannot guess the count of earlier groups).
+   - Preserves 1:1 key compatibility with `0.22` (`moq-lite-07` `Group Start`), proves arbitrary silent gaps empty in 1 varint, fixes `#12885` snapshot/catalog time seeks, and gives a 5-line provable local `Start::Time(t)` cache hit rule.
+2. **Automatic path migration (`Start::Position(group, frame)` in single-writer `TrackBridge`):**
+   - ✅ Move failover out of N readers (`resume::Reader`) into 1 writer (`TrackBridge`) driving one `LiveTrack` per `(Identity, track)`, keeping `Start::Position { group, frame }` on `SUBSCRIBE` and `frame_start` on `GROUP` so long-lived Group `0` catalogs resume on Group `0` and mid-GOP `GOAWAY` avoids retransmitting frame `0` (I-frame), while tagging cold-relay failover slots `first_frame > 0` so `GroupCache` caches only `first_frame == 0` groups (rejected: resuming only at `G + 1`; keeping reader-side `resume::Reader` / `Vec<Copy>`).
+3. **Single-range public `Subscription` + 1x backbone bandwidth:**
+   - ✅ Collapse `Subscription.ranges: Vec<Range>` to a single range (`start`, `end`, `priority`, `order`, `max_delay`), keeping `Start::{Latest, Live, Time, Oldest}` and bounded `End` semantics while guaranteeing 1x backbone bandwidth across concurrent relative and absolute subscribers: `TrackBridge` opens 1 upstream `SUBSCRIBE` per `(Identity, track)`, `GroupCache` clips cached spans first, warm relays normalize relative `LiveBack(D ms)` (converting `D` to `Track.timescale` ticks on timed tracks, or arrival-time on scale-less tracks) into concrete `Time(live_ts - ticks(D))..BeforeKey(live_key)` so relative and absolute requests coalesce identically, and `FetchCoalescer` single-flights and sub-span-clips concurrent misses (including at `capacity = 0`) (rejected: keeping multi-range `Range[]` on `moq-lite-08` and core `Subscription`; allowing relative and absolute fetches to duplicate backbone traffic).
+4. **`moq-transport` (IETF) support for both clients and relay edges via opaque `ext`:**
+   - ✅ Keep core `moq-net` 100% IETF-free (zero `ietf::Version`, sparse object IDs, or `group::state::Relay`/`Wire`), add one optional bounded opaque `ext` field on `TrackInfo` (`<= 4 KiB`) and `Frame` (1 flag bit on `moq-lite-08`/`kixel-00`, 0 wire bytes when unused), and keep an isolated `moq_wire_ietf` adapter (~4.5k LOC, Draft-22/23 primary + basic 18/20) for both clients and relay edges that packs/unpacks MOQT Track/Object Properties (tagged with the source MOQT draft inside the adapter's `TrackInfo.ext` envelope) for safe end-to-end proxying across `kixel-00` relays (rejected: dropping relay-side `moq-transport` property proxying; keeping IETF types embedded in core `moq-net`).
+5. **Target milestone and implementation language:**
+   - ✅ Execute directly in native Rattle (`snek`) for `0.23` rather than patching `0.22`'s Rust/TS engine or deferring to `0.24` (rejected: incremental Rust refactor in `0.23`; deferring redesign to `0.24`).
+6. **Per-track DEFLATE compression in `moq-lite-08` and core `moq-net`:**
+   - ✅ Keep per-track `Compression::Deflate` in `moq-lite-08` (`TrackInfo` flag bit) and core `moq-net` so `catalog.json`, `moq-json`, and `moq-stats` retain wire compression across `0.22` and `0.23` without changing JSON payloads (rejected: dropping transport DEFLATE from `moq-lite-08`; moving compression into `catalog.json` payloads).
+7. **Unbounded group lifetime via live sliding window (no hard 32 MiB group-life ceiling):**
+   - ✅ Keep single-frame size capped at `32 MiB`, but do NOT cap total group lifetime at `32 MiB`: `LiveTrack` maintains a bounded per-group live sliding window (default `32 MiB`, configurable) that drops oldest frames from the front of an open group by advancing `first_frame += 1` (keeping long-lived `moq_json::stream` logs, Group `0` catalogs, and `0.22` `> 32 MiB` groups working seamlessly without re-introducing `Pace`, `Flight`, `Refly`, or `Head` lending, while `GroupCache` caches only intact `first_frame == 0` groups) (rejected: hard 32 MiB group-size ceiling that breaks `moq_json::stream` and `0.22` single-group logs).
+8. **`@moq/net` (`js/net`) runtime floor (`snek js` WasmGC + ESM top-level `await`):**
+   - ✅ Target `snek js` WasmGC (Chrome 119+, Firefox 120+, Safari 18.2+, Node 22+, Bun, `workerd`) + ESM top-level `await load()` as the primary `0.23` `@moq/net` backend, matching `@moq/auth`'s already-settled runtime floor, with a thin pure-TS client as contingency only if `snek js` lags `0.23.0`; both paths unconditionally preserve published `moq-lite-01..07`, `moq-lite-08-wip`, and `moq-transport` (rejected: defaulting to a hand-written pure-TS client; maintaining dual JS entry points; dropping `moq-lite-01..07` in JS).
+9. **Incomplete / dropped group retention in `GroupCache` (`bare FIN`, `end == None`):**
+   - ✅ Retain `first_frame == 0` dropped/aborted incomplete groups in `GroupCache` under normal shard budget and `max_age` eviction while reserving `Incomplete::Declared` (served as a direct hit) strictly for authoritative local writers (`Drop`/`abort()`) and local `FetchHandler`s, and storing EVERY incomplete group received over an upstream session (bare `FIN` / `FETCH_GROUP` End Tag 0) or locally cut short as `Incomplete::Truncated` (so every relay hop asks upstream when reachable and falls back to held `0..k` frames only if upstream fails; neither counts as a proven `GROUP_END` boundary), preserving `group-finish-end.md` and `moq-archive` replay tests and removing the contradictory "serves only complete groups" clause from `AGENTS.md` (rejected: refusing to cache dropped incomplete groups; treating upstream bare `FIN` as an authoritative multi-hop hit).
+
+Standing rules across all child quests:
+- **Implementer routing (maintainer, 2026-12-28):** Every quest in `quest/0.23/moq-net-redesign/` sets `## Role: advice` so `quest next` excludes it from the `astra-opus` A/B split and never puts Codex/Astra on its `models` list; when dispatching from `/quest-run` or `/quest-yolo`, run on **Claude Opus (`claude-opus-5-6`)** (never Codex/Astra; prefer Opus over Neon from the `advice` ladder).
+- **Modular single-owner Rattle crates:** Keep each new Rattle core/wire crate small (`<= ~1,000-1,500` LOC where practical), single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`, bounding every peer-controlled map, queue, and buffer by spent credit or a documented limit well above real use (`AGENTS.md`).
+- **Acyclic layering:** `rattle/kixel_{route,relay,node}` own link/mesh routing primitives with zero dependency on `rattle/moq_*`; core `moq` crates (`live_track`, `group_cache`, `route_node`, `health_monitor`, `track_bridge`, `track_reader`) have zero wire-version or IETF knowledge; wire adapters (`moq_lite08`, `moq_wire_lite07_06`, `moq_wire_ietf`) sit cleanly above core.
+- **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2wasmgc`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
+- **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.2.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
+
+Execution waves (no `## Required` on this `README.md` so `spec-lite08.md` starts immediately in parallel with `moq-auth-rattle`):
+
+- **Wave 1 (Spec & Rattle foundations, parallel):**
+  1. [Specify moq-lite-08 and kixel-00 MoQ split SUBSCRIBE/FETCH wire protocol](/quest/0.23/moq-net-redesign/spec-lite08.md) (`[M]`, ready immediately on any host)
+  2. [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) (`[M]`, requires `moq-auth-rattle/foundation-crates.md`)
+- **Wave 2 (Isolated core Rattle engine crates):**
+  3. [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) (`[M]`, parallel)
+  4. [Implement sharded GroupCache and FetchCoalescer with 1x backbone deduplication in Rattle](/quest/0.23/moq-net-redesign/group-cache.md) (`[M]`, parallel)
+  5. [Implement unified interned RouteNode, ScopeView, and HealthMonitor sidecar in Rattle](/quest/0.23/moq-net-redesign/route-node.md) (`[M]`, parallel)
+  6. [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) (`[M]`, after 3–5)
+- **Wave 3 (Isolated wire protocol adapters, parallel):**
+  7. [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) (`[M]`)
+  8. [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) (`[M]`)
+  9. [Implement isolated moq-transport adapter with opaque ext property proxying](/quest/0.23/moq-net-redesign/wire-ietf.md) (`[M]`)
+- **Wave 4 (Host cutovers & legacy deletion):**
+  10. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
+  11. [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) (`[L]`)
+
+### Closing task (this epic `README.md`, after all 11 children merge)
+
+1. Run full verification on Linux (`x86_64` or `aarch64`): `snek prove --check`, `snek upload --check`, `just ci`, `just test interop --all`, `just test wire-compat`, and mixed `0.22` (`moq-lite-07`) <-> `0.23` (`kixel-00-wip` / `moq-lite-08-wip` / `moq-lite-07`) relay cluster tests.
+2. Run 64-worker (or host-max) relay `chat`, `fanout`, `video`, and `fetch_span` benchmarks AND a single-reader front before/after check against the pre-redesign baseline (`just bench-relay`, `just bench-profile instructions`) plus the `backing` and `evicted` retained-heap benchmarks (`StreamSlab` vs pre-redesign `frame/segment.rs`, explicitly checking lone-live-small-frame slab pinning to close [#13170](https://github.com/moq-dev/moq/issues/13170)) and confirm `GroupCache` sharding + SPMC `LiveTrack` eliminate the multi-worker track-lock contention wall without regressing 1-reader fronts.
+3. Confirm every graduated/new Rattle crate documents its proven-vs-tested trust boundary accurately, file an issue in `kixel-ai/rattle2` to retire its superseded `0.22` `moq_*` shadow ports (`moq_track`, `moq_session`, `moq_front`, `track_resume`, `moq_origin`, `moq_ietf_session`, etc.), and delete this epic `README.md` to close [#14627](https://github.com/moq-dev/moq/issues/14627) and [#13170](https://github.com/moq-dev/moq/issues/13170).
+
+Public API: breaking in `0.23` (`moq-net`, `moq-wire`, `@moq/net`, and workspace callers; settled under `phase = "breaking"`). Wire: redesigned `moq-lite-08-wip` and `kixel-00-wip` (`0x20..0x2F`), preserving `moq-lite-01..07` and `moq-transport` interoperability.
+
+## Role
+
+- advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
+
+## Closes
+
+- [#14627](https://github.com/moq-dev/moq/issues/14627)
+- [#13170](https://github.com/moq-dev/moq/issues/13170)
+
+## Related
+
+- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.23/moq-auth-rattle/README.md) - provides standalone `snek-v0.2.0` and foundation crates (`kio`, `paths`, `kixel_net`)
+- [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on, migrates `moq-transcode` timing, and deletes `#13406` `KNOWN` after cutover
+- [Dynamic origin scoping and broadcast ownership](/quest/0.23/origin-scope/README.md) - public `origin::Scope` / `origin::View` / `moq-relay` auth migration backed by `rattle/route_node`
+- [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - `0.24` Rattle `kixel` link driver and `Service::MoqPush` building on these graduated crates
+- [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - follow-up unboxed egress and slab-pooled `kuic` building on `LiveTrack` SPMC fanout
+
+## Hosts
+
+- linux - final combined `snek prove --check`, MIR upload check, and relay benchmarks run on Linux (`x86_64` or `aarch64`)
+- x86_64
+- aarch64

@@ -1,17 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
-import { BacklogSink, SendScheduler, type SendSink } from "./scheduler.ts";
+import { SendScheduler, type SendSink } from "./scheduler.ts";
 
 /** A sink that starts backpressured; `release()` admits exactly one write. */
 class GatedSink implements SendSink {
 	written: number[] = [];
 	#gate: Promise<void>;
 	#open!: () => void;
+	#reject!: (err: Error) => void;
 	#admits = 0;
 	#onWrite?: () => void;
 
 	constructor() {
-		this.#gate = new Promise((resolve) => {
+		this.#gate = new Promise((resolve, reject) => {
+			this.#reject = reject;
 			this.#open = resolve;
 		});
 	}
@@ -21,18 +23,16 @@ class GatedSink implements SendSink {
 		this.#onWrite = fn;
 	}
 
-	#failed = Promise.withResolvers<void>();
-	readonly closed = this.#failed.promise;
-
 	/** Fail the socket. */
 	fail(err: Error) {
-		this.#failed.reject(err);
+		this.#reject(err);
 	}
 
 	async ready(): Promise<void> {
 		while (this.#admits <= 0) {
 			await this.#gate;
-			this.#gate = new Promise((resolve) => {
+			this.#gate = new Promise((resolve, reject) => {
+				this.#reject = reject;
 				this.#open = resolve;
 			});
 		}
@@ -407,102 +407,16 @@ describe("record batching", () => {
 	});
 
 	test("a record a slow sink still holds is never overwritten by later frames", async () => {
-		const held: { bytes: Uint8Array; resolve: () => void }[] = [];
-		const writable = new WritableStream<Uint8Array>({
-			write: (bytes) => new Promise<void>((resolve) => held.push({ bytes, resolve })),
-		});
-		const sched = new SendScheduler(new BacklogSink(writable, 1 << 20), { maxRecordSize: () => 100 });
-		const seen: number[] = [];
+		const sink = new RecordSink();
+		sink.release(5);
+		const sched = new SendScheduler(sink, { maxRecordSize: () => 100 });
 		for (let round = 0; round < 4; round++) {
-			// Each resolves once the backlog has room, long before its bytes reach the socket.
 			await Promise.all([1, 2, 3].map((id) => sched.enqueueStream(BigInt(id), small(round * 3 + id))));
 		}
-		while (seen.length < 12) {
-			await until(() => held.length > 0);
-			const { bytes, resolve } = held.shift() as (typeof held)[number];
-			for (let i = 0; i < bytes.byteLength; i += 3) {
-				expect(bytes.subarray(i, i + 3)).toEqual(small(bytes[i]));
-				seen.push(bytes[i]);
-			}
-			resolve();
+		expect(sink.records).toHaveLength(4);
+		for (const [i, record] of sink.records.entries()) {
+			const first = 3 * i + 1;
+			expect(record).toEqual(new Uint8Array([...small(first), ...small(first + 1), ...small(first + 2)]));
 		}
-		expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-	});
-});
-
-/** A writable that counts writes like the native `WebSocketStream`, completing each only on `complete()`. */
-function heldWritable() {
-	const written: number[] = [];
-	const held: { resolve: () => void; reject: (err: Error) => void }[] = [];
-	const writable = new WritableStream<Uint8Array>({
-		write: (chunk) =>
-			new Promise<void>((resolve, reject) => {
-				written.push(chunk.byteLength);
-				held.push({ resolve, reject });
-			}),
-	});
-	return { writable, written, held };
-}
-
-describe("BacklogSink", () => {
-	test("only bytes past the mark are backpressure, not a write in flight", async () => {
-		const { writable, held } = heldWritable();
-		const sink = new BacklogSink(writable, 100);
-
-		sink.write(new Uint8Array(60));
-		expect(sink.wantsMore()).toBe(true);
-		// Handed over at once, queued in the writable behind the first.
-		sink.write(new Uint8Array(60));
-		expect(sink.wantsMore()).toBe(false);
-
-		let accepted = false;
-		void sink.ready().then(() => {
-			accepted = true;
-		});
-		await tick(3);
-		expect(accepted).toBe(false);
-		held.shift()?.resolve();
-		await until(() => accepted);
-		expect(sink.wantsMore()).toBe(true);
-	});
-
-	test("raising the mark makes room", async () => {
-		const { writable } = heldWritable();
-		const sink = new BacklogSink(writable, 10);
-		let accepted = false;
-		sink.write(new Uint8Array(20));
-		void sink.ready().then(() => {
-			accepted = true;
-		});
-		await tick(3);
-		expect(accepted).toBe(false);
-		sink.setHighWaterMark(20);
-		await until(() => accepted);
-	});
-
-	test("a failed write fails ready and flush", async () => {
-		const { writable, held } = heldWritable();
-		const sink = new BacklogSink(writable, 100);
-		sink.write(new Uint8Array(1));
-		await until(() => held.length === 1);
-		const flushed = sink.flush();
-		held.shift()?.reject(new Error("socket gone"));
-		await expect(flushed).rejects.toThrow("socket gone");
-		expect(sink.wantsMore()).toBe(false);
-		await expect(sink.ready()).rejects.toThrow("socket gone");
-	});
-
-	test("close resolves only once the close frame's write completes", async () => {
-		const { writable, written, held } = heldWritable();
-		const sched = new SendScheduler(new BacklogSink(writable, 100));
-		let done = false;
-		void sched.close(new Error("closed"), frame(9)).then(() => {
-			done = true;
-		});
-		await until(() => written.length === 1);
-		await tick(3);
-		expect(done).toBe(false);
-		held.shift()?.resolve();
-		await until(() => done);
 	});
 });

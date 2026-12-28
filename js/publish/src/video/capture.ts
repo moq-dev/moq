@@ -3,7 +3,7 @@ import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
 import { TrackProcessor } from "./processor.ts";
-import { normalizeSource, type Source } from "./types.ts";
+import { normalizeSource, type Source, type StreamTrack } from "./types.ts";
 
 /** Signals the capture reads. */
 export type CaptureInput = {
@@ -135,6 +135,8 @@ class Frames extends Distributor<VideoFrame> {
 
 	// Zero parks the source; -1 wakes a parked pull during cancellation.
 	readonly #active: Signal<number>;
+	readonly #track?: StreamTrack;
+	readonly #park: () => void;
 
 	// Copies handed to new readers and not yet read, released on close like the fanout's own queues.
 	readonly #unread = new Set<VideoFrame>();
@@ -143,8 +145,7 @@ class Frames extends Distributor<VideoFrame> {
 		source: Source,
 		state: { display: Signal<CaptureDisplay | undefined>; native: Signal<number | undefined> },
 	) {
-		// Track capture rewrites timestamps onto our epoch; FrameSource already uses that clock.
-		const stream = "frames" in source ? source.frames : TrackProcessor(normalizeSource(source).track);
+		const track = "frames" in source ? undefined : normalizeSource(source).track;
 		// Metadata is sampled only for a frame we pull, before it is held or distributed.
 		const measure = (input: VideoFrame): VideoFrame => {
 			let frame = input;
@@ -177,13 +178,34 @@ class Frames extends Distributor<VideoFrame> {
 		const held: Held = { at: Instant.ZERO, media: 0, replayed: 0 };
 		// A stopped track is no longer live, so its last picture stops repeating. Stopping fires no
 		// event, and the <video> fallback never ends the read it has pending, so check before each repeat.
-		const ended = () => !("frames" in source) && normalizeSource(source).track.readyState === "ended";
+		const ended = () => track?.readyState === "ended";
+		const enabled = new Signal(track?.enabled ?? true);
 		const active = new Signal(0);
-		const reader = stream.getReader();
-		// The first picture supplies dimensions for encoder setup and a replay for still sources.
-		let initial = true;
+		const open = () =>
+			("frames" in source ? source.frames : TrackProcessor(normalizeSource(source).track, enabled)).getReader();
+		let reader: ReadableStreamDefaultReader<VideoFrame> | undefined = open();
 		// A read that lost to a repeat, kept for the next pull so its frame is not lost.
-		let pending: ReturnType<typeof reader.read> | undefined;
+		let pending: ReturnType<ReadableStreamDefaultReader<VideoFrame>["read"]> | undefined;
+		const cancel = (reason?: unknown) => {
+			// A read that won just as demand disappeared may already own a frame.
+			pending?.then(
+				({ value }) => value?.close(),
+				() => {},
+			);
+			pending = undefined;
+			const current = reader;
+			reader = undefined;
+			return current?.cancel(reason);
+		};
+		// A stopped original fires no event to wake a parked pull. Release its clone on the
+		// last detach, even mid-read, and finish draining before opening another. A caller's
+		// FrameSource cannot be reopened, so keep its reader parked as before.
+		let parking: Promise<void> | undefined;
+		const park = () => {
+			// Even if the preview detaches, the encoder needs the first picture's dimensions
+			// before it can subscribe. Only a capture that has that picture can park.
+			if (track && reader && held.frame) parking = cancel()?.catch(() => {});
+		};
 		// Hold `frame` as the newest and pass it on.
 		const deliver = (controller: ReadableStreamDefaultController<VideoFrame>, frame: VideoFrame) => {
 			held.frame?.close();
@@ -195,25 +217,50 @@ class Frames extends Distributor<VideoFrame> {
 		const demand = new ReadableStream<VideoFrame>(
 			{
 				async pull(controller) {
+					let repeatAt = held.at.saturatingAdd(REPEAT);
 					for (;;) {
-						while (!initial && active.peek() === 0) await active.changed();
+						if (held.frame && active.peek() === 0) {
+							park();
+							await active.changed();
+							continue;
+						}
 						if (active.peek() < 0) return;
-						initial = false;
+						if (parking !== undefined) {
+							await parking;
+							parking = undefined;
+							continue;
+						}
+						if (ended()) {
+							held.frame?.close();
+							held.frame = undefined;
+							controller.close();
+							await cancel();
+							return;
+						}
+						reader ??= open();
 						pending ??= reader.read();
 						const read = pending;
 
 						const last = held.frame;
-						if (last && !ended()) {
+						if (last) {
 							const stop = new AbortController();
-							const due = sleepUntil(held.at.saturatingAdd(REPEAT), { signal: stop.signal }).then(
+							const due = sleepUntil(repeatAt, { signal: stop.signal }).then(
 								() => undefined,
 								() => undefined,
 							);
 							const result = await race([read, due]);
 							stop.abort();
+							if (pending !== read) continue;
 							if (!result) {
 								// Every reader left while this waited; park instead of repeating to nobody.
 								if (active.peek() <= 0 || held.frame !== last || ended()) continue;
+								// A still source can stay mid-read across mute and unmute. Keep the
+								// same cadence without replaying the old picture while disabled.
+								if (track) enabled.set(track.enabled);
+								if (!enabled.peek()) {
+									repeatAt = now().saturatingAdd(REPEAT);
+									continue;
+								}
 								// Stamped on the source's own timeline, which can run ahead of the clock, but never
 								// below the clock or a replay: a frame that resolved while capture was parked is held
 								// with its old stamp, and a reader that attached since drops anything not past its own.
@@ -231,9 +278,10 @@ class Frames extends Distributor<VideoFrame> {
 						}
 
 						const { value } = await read;
+						// A detach cancelled this reader. Its replacement starts on fresh demand.
+						if (pending !== read) continue;
 						pending = undefined;
-						if (active.peek() < 0) value?.close();
-						else if (value) {
+						if (value) {
 							let frame = measure(value);
 							// A frame captured before a repeat was stamped would run time backwards, so it goes
 							// just past the repeat instead.
@@ -255,13 +303,7 @@ class Frames extends Distributor<VideoFrame> {
 				},
 				async cancel(reason) {
 					active.set(-1);
-					// A read left open by a repeat or a park may resolve to a frame nobody will pull. Closing
-					// twice is harmless, so this also covers a pull already awaiting it.
-					pending?.then(
-						({ value }) => value?.close(),
-						() => {},
-					);
-					await reader.cancel(reason);
+					await (parking ?? cancel(reason));
 				},
 			},
 			{ highWaterMark: 0 },
@@ -276,11 +318,14 @@ class Frames extends Distributor<VideoFrame> {
 
 		this.#held = held;
 		this.#active = active;
+		this.#track = track;
+		this.#park = park;
 	}
 
 	override subscribe(effect: Effect, queue?: number): ReadableStream<VideoFrame> {
 		const live = super.subscribe(effect, queue);
-		const held = this.#held.frame;
+		const held =
+			this.#track?.readyState === "ended" || this.#track?.enabled === false ? undefined : this.#held.frame;
 
 		// Re-stamped to now. The held frame may be minutes old, and publishing it at its capture time
 		// would deliver it that late, a delay the jitter estimate keeps for the life of the stream.
@@ -299,6 +344,7 @@ class Frames extends Distributor<VideoFrame> {
 			if (attached) {
 				attached = false;
 				if (this.#active.peek() >= 0) this.#active.set(this.#active.peek() - 1);
+				if (this.#active.peek() === 0) this.#park();
 			}
 			if (first && this.#unread.delete(first)) first.close();
 			first = undefined;

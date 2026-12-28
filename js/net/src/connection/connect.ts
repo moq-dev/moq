@@ -716,7 +716,7 @@ async function dialRace(
 		// Promise.any rejects with an empty message; name each transport's failure instead.
 		if (!(err instanceof AggregateError)) throw err;
 		const reasons = err.errors.map((cause: unknown) => {
-			// Keep the message from WebSocketStream intact so its underlying network
+			// Keep the message from WebSocket intact so its underlying network
 			// error and code survive the transport race.
 			if (cause instanceof Error) return cause.message || cause.name;
 			return String(cause);

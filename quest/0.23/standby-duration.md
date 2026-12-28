@@ -22,41 +22,27 @@ Decided 2026-12-21 (maintainer, [moq-dev/moq#12550#issuecomment-7933992680](http
   (rejected: a public field with a fallible `origin::Producer::new`, which its
   150+ call sites would have to handle; a public field that panics on zero).
 
-Rebuild and land this quest through the held PR
-[moq-dev/moq#12550](https://github.com/moq-dev/moq/pull/12550), deleting this
-quest file (`/quest/0.23/standby-duration.md`) in that PR:
+Implement against the redesigned `rattle/health_monitor` + `moq_net::origin::Config` + `moq-relay` + `moq-cli` + `@moq/net` surface (carrying over the settled rules from the held PR [moq-dev/moq#12550](https://github.com/moq-dev/moq/pull/12550), whose legacy `model/rival.rs` and `js/net/src/rival.ts` edits are superseded by [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) and [cutover-js.md](/quest/0.23/moq-net-redesign/cutover-js.md)), deleting this quest file (`/quest/0.23/standby-duration.md`) in that PR:
 
-- **Rebase/rebuild on `standby-deadline.md`:** standby-deadline
-  lands first in `0.22`, and the held branch (`t3/9fd19958`) is rebuilt on top of
-  it. Once the standby timeout is constant for the life of the origin, remove the
-  dynamic budget-change handling (`DEFAULT_BUDGET`, `budget()`, `Feed::update()`,
-  `TrackWeak::poll_budget`, and their JS equivalents) while keeping
-  `standby-deadline.md`'s real-frame-delivery and debt-free deadline logic.
-- **Fixes the held branch still needs:**
-  - **Restore the 2 s minimum wait for a route to answer:** in `rival::setup`
-    (`rs/moq-net/src/model/rival.rs` and `js/net/src/rival.ts`), keep the 2 s
-    floor (`max(timeout * 2, 2s)`). The held branch changed `setup` to
-    `timeout * 2`, so a `100ms` setting allows only `200ms` and skips healthy
-    distant routes.
-  - **Treat zero as an error everywhere:** `moq-relay`/`moq-cli` (`0s`) and
-    `@moq/net` (`<= 0` throws `RangeError`) already reject zero, while Rust
-    `moq-net` reads `Some(Duration::ZERO)` as off in `OriginState::new`. Reject
-    zero in `with_standby` instead.
+- **Wire the constant optional standby duration into `rattle/health_monitor` and `origin::Config`:**
+  - Make `standby` private on `origin::Config`, configured via `with_standby(Duration) -> Result<Self, Error>` (rejecting `Duration::ZERO` everywhere across Rust, `moq-relay`/`moq-cli`, and `@moq/net`) and read via `standby() -> Option<Duration>`, passing the constant duration into `HealthMonitor` with zero dynamic budget-change machinery.
+  - **Preserve the 2 s minimum wait for a route to answer:** in `rattle/health_monitor` (and `@moq/net`), keep the 2 s floor (`max(timeout * 2, 2s)`) so a `100ms` standby setting does not skip healthy distant routes.
   - **Fix the bare `--cluster-standby` flag** in the CLI example at
     `doc/setup/redundancy.md:81` (pass a duration, e.g. `--cluster-standby 2s`).
   - **Fix the JS doc example's missing `Duration` import** in `doc/lib/js/net.md`
     (use `Moq.Clock.Duration.secs(2)` to match `import * as Moq from "@moq/net"`
     and the rest of the page).
-  - **Correct PR #12550's description and metadata:** remove the claim that
-    `standby` is unreleased (it shipped on 2026-12-20 in `moq-net 0.22.4`,
-    `moq-relay 0.22.4`, and `@moq/net 0.22.2`), mark the PR title breaking (`!`)
-    with migration notes, drop the obsolete edit to the deleted
-    `quest/0.22.x/route-health/README.md`, and delete this quest file in that PR.
+  - Mark the PR title breaking (`!`) with migration notes and close/supersede held PR `#12550` cleanly once merged.
 
 Public API: breaking change to `moq_net::origin::Config::standby`,
 `moq_relay::cluster::Config::standby` (`--cluster-standby`, `MOQ_CLUSTER_STANDBY`,
 `cluster.standby`), and `@moq/net` `Origin.ProducerOptions.standby` (from boolean
 to optional duration, unset = off, zero rejected). Wire: none.
+
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - replaces `rival.rs` / `standby.rs` with `rattle/health_monitor` so standby duration lands once
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - lands redesigned `js/net` before wiring `Origin.ProducerOptions.standby`
 
 ## Related
 

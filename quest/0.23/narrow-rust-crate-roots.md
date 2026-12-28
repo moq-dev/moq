@@ -43,7 +43,7 @@ Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` 
 ## Required
 
 - [Move moq_relay programmatic hooks onto Relay::builder and type moq_crypto::tls::{Connect, Listen}](/quest/0.23/relay-programmatic-builder.md) - removes non-serializable hooks from `moq_relay::Config` and `stats::Config`, unlocking `PartialEq`
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - settles `moq-net`'s final root surface before locking its explicit re-export list
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - settles `moq-net` and `moq-wire`'s final root surface before locking explicit re-export lists
 
 ## Related
 

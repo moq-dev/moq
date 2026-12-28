@@ -4,7 +4,7 @@
 
 Retire and remove the published 2.02 MiB FFmpeg-9.0/Emscripten `@moq/libav` package (`js/libav`), `@kixelated/libavjs-webcodecs-polyfill`, and `js/common/vite-plugin-libav.ts` (which duplicates those 2.02 MiB into both `@moq/watch/dist/assets/` and `@moq/publish/dist/assets/`), replacing the WebCodecs audio fallback with tiny pure-Rust `kodecs-opus` + lazy-loaded `kodecs-aac` (covering AAC-LC `mp4a.40.2`, HE-AAC `mp4a.40.5`, HE-AACv2 `mp4a.40.29`, and `mp4a.67` parity) `wasm32` modules shipped once as an external opt-in package (~10x smaller, zero FFmpeg, zero Emscripten).
 
-Non-goals: dropping Opus, AAC-LC, HE-AAC, or HE-AACv2 WebCodecs fallback support; replacing native browser WebCodecs `AudioEncoder`/`AudioDecoder` when present; touching hand-written `js/net` (tracked separately in [audit-cost](/quest/0.24/audit-cost.md) after [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782) retired `rust2-wasm`).
+Non-goals: dropping Opus, AAC-LC, HE-AAC, or HE-AACv2 WebCodecs fallback support; replacing native browser WebCodecs `AudioEncoder`/`AudioDecoder` when present; touching hand-written `js/net` (after [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782) retired `rust2-wasm`).
 
 ## Plan
 
@@ -33,4 +33,3 @@ Public API: breaking in `0.24` (retires published `@moq/libav` package and repla
 ## Related
 
 - [#13582](https://github.com/moq-dev/moq/issues/13582) - `opus.application` / `opus.signal` fallback parity (owned by [opus-polyfill-application](/quest/0.22.0/opus-polyfill-application.md) on `@moq/libav` until this replaces it)
-- [audit-cost](/quest/0.24/audit-cost.md) - tracks overall JS/WASM bundle budgets including `js/net`

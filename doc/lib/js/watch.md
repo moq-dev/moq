@@ -219,3 +219,5 @@ Watch.assets("/moq/");
 ```
 
 For the libav fallback under a strict CSP, also allow `'wasm-unsafe-eval'` in `script-src`.
+
+Even with hosted assets, the WebSocket fallback tries to start a `blob:` worker when the send buffer fills in a hidden tab. If CSP blocks it, socket activity and page timers still wake the sender, but queued messages can take longer to send.

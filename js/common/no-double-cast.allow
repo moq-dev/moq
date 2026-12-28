@@ -56,7 +56,6 @@ js/publish/src/video/processor.test.ts
 js/publish/src/video/types.test.ts
 js/qmux/src/session.test.ts
 js/qmux/src/subprotocol.test.ts
-js/qmux/src/web-socket-stream.test.ts
 js/room/src/metadata.test.ts
 js/room/src/room.test.ts
 js/signals/src/io.test.ts

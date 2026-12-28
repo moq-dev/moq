@@ -22,6 +22,11 @@ Test in each language that a new route and a new claim are neither listed nor re
 
 Public API: breaking in every package above. Wire: none.
 
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - cuts `rs/moq-net` onto `rattle/route_node` before migrating ~1,300 route constructor call sites
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - cuts `js/net` onto the redesigned engine before migrating JS route call sites
+
 ## Closes
 
 - [#12932](https://github.com/moq-dev/moq/issues/12932)

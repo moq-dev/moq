@@ -378,6 +378,9 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		if let Some(acquire) = &mut engine.acquire {
 			acquire.generation += offset;
 		}
+		if !shift.is_zero() {
+			engine.refresh_lag_end();
+		}
 		// Every deadline moved later by the shift, so every frame had that much more to spare.
 		let later = shift.as_secs_f64();
 		engine.margin = engine.margin.map(|(least, closing)| (least + later, closing + later));
@@ -495,6 +498,8 @@ impl Decode {
 	}
 
 	fn as_nanos(self) -> i128 {
+		#[cfg(test)]
+		acquire::DECODES.set(acquire::DECODES.get() + 1);
 		self.0
 	}
 
@@ -892,6 +897,23 @@ struct Clock {
 	resynced: bool,
 }
 
+impl Clock {
+	fn deadline(&self, delay: Duration, decode: Decode) -> Option<Instant> {
+		// Signed, since a frame can decode before the one that anchored the clock.
+		let since = decode.as_nanos() - self.base.as_nanos();
+		offset(
+			self.anchor,
+			since + (since as f64 * self.drift) as i128 + delay.as_nanos() as i128,
+		)
+	}
+
+	fn lag_deadline<T>(&self, delay: Duration, frame: &Arrival<T>) -> Option<Instant> {
+		self.deadline(delay, frame.decode)
+			.max(frame.deadline_floor)
+			.filter(|due| *due >= frame.arrived)
+	}
+}
+
 /// The clock the current generation replaced, kept until that generation's first frame goes out,
 /// so none it queued has gone out yet.
 struct Previous<K> {
@@ -978,6 +1000,10 @@ struct Acquire<K, T> {
 	frames: Vec<(K, Arrival<T>)>,
 	/// Its tracks, and what each holds of its frames.
 	tracks: BTreeMap<K, Held>,
+	/// The least decode for each threshold of read time behind decode. Only Start and Move
+	/// need this index. Lag has a running clock and keeps its earliest deadline directly.
+	ends: BTreeMap<i128, Decode>,
+	lag_end: Instant,
 	/// A track crossed a group boundary while these frames were being read.
 	grouped: bool,
 	opened: Opened<K>,
@@ -992,6 +1018,10 @@ struct Held {
 	/// The source's restart counter at its last frame, and when that frame decodes.
 	restart: u64,
 	decode: Decode,
+	/// When that frame arrived, for a provisional timeline lookup.
+	arrived: Instant,
+	/// The index of this track's freshest frame in [`Acquire::frames`].
+	fresh: usize,
 }
 
 impl<K: Ord, T> Acquire<K, T> {
@@ -1000,21 +1030,12 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// slack, so the track sent latest against its decode time still has the delay.
 	fn fresh(&self) -> (&K, &Arrival<T>) {
 		self.freshest()
-			.into_iter()
 			.max_by_key(|(_, frame)| since(self.since, frame.read) - frame.decode.as_nanos())
 			.expect("an acquisition holds a frame")
 	}
 
-	fn freshest(&self) -> BTreeMap<&K, &Arrival<T>> {
-		let behind = |frame: &Arrival<T>| since(self.since, frame.read) - frame.decode.as_nanos();
-		let mut freshest: BTreeMap<&K, &Arrival<T>> = BTreeMap::new();
-		for (key, frame) in &self.frames {
-			let best = freshest.entry(key).or_insert(frame);
-			if behind(frame) < behind(best) {
-				*best = frame;
-			}
-		}
-		freshest
+	fn freshest(&self) -> impl Iterator<Item = (&K, &Arrival<T>)> {
+		self.tracks.iter().map(|(key, held)| (key, &self.frames[held.fresh].1))
 	}
 
 	/// Whether its frames lag as a source flowing again behind a pause does, judged at `now`:
@@ -1116,16 +1137,36 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// latest.
 	fn end(&self, delay: Duration) -> Instant {
 		let (_, fresh) = self.fresh();
-		let due = |frame: &Arrival<T>| {
-			let ahead = frame.decode.as_nanos() - fresh.decode.as_nanos();
-			offset(fresh.read.saturating_add(delay), ahead)
-		};
-		self.frames
-			.iter()
-			.filter_map(|(_, frame)| due(frame).filter(|due| *due >= frame.read))
-			.chain([self.since.saturating_add(delay)])
-			.min()
-			.expect("a bound")
+		let base = fresh.read.saturating_add(delay);
+		// A frame is on time iff read - decode <= base - fresh.decode, with base already
+		// saturated. The anchor itself qualifies, so the least qualifying decode is no later
+		// than the anchor and its deadline lies between its own read and base. Thus even a
+		// decode outside offset's range cannot displace a representable minimum.
+		let limit = since(self.since, base).saturating_sub(fresh.decode.as_nanos());
+		let (_, decode) = self.ends.range(..=limit).next_back().expect("the anchor qualifies");
+		offset(base, decode.as_nanos() - fresh.decode.as_nanos())
+			.expect("an on-time deadline no later than the anchor")
+			.min(self.since.saturating_add(delay))
+	}
+
+	/// Keep only the points where the least decode decreases as more frames qualify.
+	/// Each frame adds at most one entry, and a displaced entry is removed just once.
+	fn index(&mut self, behind: i128, decode: Decode) {
+		if self
+			.ends
+			.range(..=behind)
+			.next_back()
+			.is_some_and(|(_, best)| *best <= decode)
+		{
+			return;
+		}
+		while let Some((&key, &later)) = self.ends.range(behind..).next() {
+			if later < decode {
+				break;
+			}
+			self.ends.remove(&key);
+		}
+		self.ends.insert(behind, decode);
 	}
 }
 
@@ -1701,10 +1742,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// A track a late frame's acquisition holds steps from the last frame held of it.
 		let (decode, arrived) = (self.acquire.as_ref())
 			.filter(|_| self.provisional())
-			.and_then(|acquire| acquire.frames.iter().rev().find(|(held, _)| held == key))
-			.map_or((track.decode, track.arrived), |(_, frame)| {
-				(frame.decode, frame.arrived)
-			});
+			.and_then(|acquire| acquire.tracks.get(key))
+			.map_or((track.decode, track.arrived), |held| (held.decode, held.arrived));
 		let elapsed = arrival.decode.as_nanos() - decode.as_nanos();
 		let ahead = elapsed - since(arrived, arrival.arrived);
 		let drift = (elapsed.abs() as f64 * MAX_DRIFT) as i128;
@@ -1790,23 +1829,42 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			since: arrival.read,
 			frames: Vec::new(),
 			tracks: BTreeMap::new(),
+			ends: BTreeMap::new(),
+			lag_end: arrival.read.saturating_add(self.delay),
 			grouped: false,
 			opened,
 		});
 		if let (Opened::Lag(from), Some(before)) = (&mut acquire.opened, before) {
 			from.entry(key.clone()).or_insert(before);
 		}
+		let behind = since(acquire.since, arrival.read) - arrival.decode.as_nanos();
+		let index = acquire.frames.len();
 		let held = acquire.tracks.entry(key.clone()).or_insert(Held {
 			mid: false,
 			bytes: 0,
 			restart: arrival.restart,
 			decode: arrival.decode,
+			arrived: arrival.arrived,
+			fresh: index,
 		});
+		if let Some((_, best)) = acquire.frames.get(held.fresh)
+			&& behind < since(acquire.since, best.read) - best.decode.as_nanos()
+		{
+			held.fresh = index;
+		}
 		acquire.grouped |= arrival.sync && held.mid;
 		held.mid |= !arrival.sync;
 		held.bytes += arrival.cost();
 		held.restart = arrival.restart;
 		held.decode = arrival.decode;
+		held.arrived = arrival.arrived;
+		if let (Opened::Lag(_), Some(clock)) = (&acquire.opened, self.clock) {
+			if let Some(due) = clock.lag_deadline(self.delay, &arrival) {
+				acquire.lag_end = acquire.lag_end.min(due);
+			}
+		} else if !self.replay && !self.delay.is_zero() {
+			acquire.index(behind, arrival.decode);
+		}
 		acquire.frames.push((key, arrival));
 		// A live fill must read every track's available frames before choosing the clock.
 		// Otherwise the first track crossing a group boundary anchors on a partial backlog.
@@ -2119,6 +2177,20 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			.saturating_add(lead)
 	}
 
+	/// An on-time sibling can steer during a lag, and a handoff can shift its anchor.
+	/// Reconsider even the frames that were late on the old clock.
+	fn refresh_lag_end(&mut self) {
+		if let (Some(acquire), Some(clock)) = (&mut self.acquire, self.clock)
+			&& matches!(acquire.opened, Opened::Lag(_))
+		{
+			acquire.lag_end = acquire
+				.frames
+				.iter()
+				.filter_map(|(_, frame)| clock.lag_deadline(self.delay, frame))
+				.fold(acquire.since.saturating_add(self.delay), Instant::min);
+		}
+	}
+
 	/// Account for the slack a frame arrived with, and every [`STEER`] of our time step the
 	/// clock's drift toward the source's rate plus a pull back to the delay, as far as
 	/// [`MAX_SLEW`] allows.
@@ -2242,6 +2314,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				base: arrival.decode,
 				..clock
 			});
+			self.refresh_lag_end();
 			return Ok(());
 		};
 		// The phase rises as the source's clock runs fast, so frames arrive ever earlier.
@@ -2281,6 +2354,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			drift,
 			..clock
 		});
+		self.refresh_lag_end();
 
 		// To a hundredth of a ppm, so a source right at the limit is not out by rounding.
 		let out = (slow.abs() * 1e8).round() > (MAX_DRIFT * 1e8).round();
@@ -2421,16 +2495,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 
 	/// When a frame decoding at `decode` goes out on `clock`, if any instant holds it.
 	fn deadline(&self, clock: &Clock, decode: Decode) -> Option<Instant> {
-		// Signed, since a frame can decode before the one that anchored the clock.
-		let since = decode.as_nanos() - clock.base.as_nanos();
-		// Nothing is due at any instant in a merge, whose media may start before any we can name.
 		if self.merges() {
-			return Some(clock.anchor);
+			Some(clock.anchor)
+		} else {
+			clock.deadline(self.delay, decode)
 		}
-		offset(
-			clock.anchor,
-			since + (since as f64 * clock.drift) as i128 + self.delay.as_nanos() as i128,
-		)
 	}
 
 	/// The deadline and track of the frame that goes out next: generation by generation, then
@@ -2506,14 +2575,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// the latest, which a pause in the source outlasts. Ending as a held frame fell due on the
 	/// freshest frame's clock would judge a backlog read in pieces on its stalest part.
 	fn ends(&self, acquire: &Acquire<K, T>) -> Instant {
-		if let (Opened::Lag(_), Some(clock)) = (&acquire.opened, self.clock) {
-			return (acquire.frames.iter())
-				.filter_map(|(_, frame)| {
-					(self.deadline(&clock, frame.decode).max(frame.deadline_floor)).filter(|due| *due >= frame.arrived)
-				})
-				.chain([acquire.since.saturating_add(self.delay)])
-				.min()
-				.expect("an end");
+		if matches!(acquire.opened, Opened::Lag(_)) {
+			return acquire.lag_end;
 		}
 		if self.heard(acquire) {
 			return acquire.end(self.delay);
@@ -3007,6 +3070,10 @@ mod backlog;
 #[cfg(test)]
 #[path = "jitter/leads.rs"]
 mod leads;
+
+#[cfg(test)]
+#[path = "jitter/acquire.rs"]
+mod acquire;
 
 #[cfg(test)]
 #[path = "jitter/opened.rs"]

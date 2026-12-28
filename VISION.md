@@ -17,7 +17,7 @@ Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams
 - **Own packets to pixels**: Real-time QUIC (`kuic`, `kongest` KBR, RFC 10069 multipath, unified QUIC/WebTransport/QMux), verified crypto (`rind`), pure-Rust codecs (`kodecs`), zero-copy GPU, and tiny WASM audio, with no C/FFmpeg tax.
 - **`moq-lite` + `kixel-net` over IETF committees**: Lead with `moq-lite` (timestamps, identities, multi-CDN failover); keep `moq-transport` for interop. Beneath it, `kixel-net` (`kixel-00`) unifies 1:N pull, warm pulls, N:1 push (`LISTEN`/`PUBLISH`), and 1:1 streams/datagrams on a pluggable mesh.
 - **Hardware-floor relays (10x-100x faster)**: Push `moq-relay` to ~2k-3.5k instr/frame via lock-free SPMC fan-out, unboxed zero-copy egress, `io_uring`, and AF_XDP.
-- **Proven, single-source core**: Verify invariants (`klaw`, Verus, Kani, `kio` sim) so agents move fast safely. Graduate protocol, auth, and bindings to one proven Rattle core emitting Rust, TS, and FFI instead of six hand-maintained wrappers.
+- **Proven, single-source stack**: Verify invariants (`klaw`, Verus, Kani, `kio` sim) so agents move fast safely. Graduate protocol, auth, and bindings first, and eventually the entire stack, into proven Rattle emitting Rust, TS, and FFI instead of hand-maintained ports and wrappers.
 - **Win unfair-advantage workloads**: Beat WebRTC and LL-HLS on voice/multimodal AI, interactive worlds, robotics, viewer-side composition, and broadcast TV, proven by open bufferbloat benchmarks.
 
 ## Anti-Goals

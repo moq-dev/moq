@@ -59,8 +59,8 @@ The `0.22.0` cut `925010b252` against the release it replaced, `d9b8f66b6c`.
   [Relay CPU](#relay-cpu-2026-11-16)): contention on the track lock, which
   grows with workers. On 32 cores it read +8.7% and +18.8%. Here, with 64
   shared-runtime workers, it is far larger. `main` and `release` still carry
-  it (they are at parity above). [Writer-side TrackLog and SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md)
-  now owns it (superseding the deleted `relay-track-lock.md`).
+  it (they are at parity above). [Lock-free SPMC LiveTrack and writer-side failover](/quest/0.23/moq-net-redesign/README.md)
+  now owns it (superseding the deleted `relay-track-lock.md` and `spmc-fanout.md`).
 - Nightly [45242597151](https://github.com/moq-dev/moq/actions/runs/45242597151)
   (`628ff8199` to `b29b90be2`): the 11 Rust export regressions (+12 to 28.5%)
   come from [moq-dev/moq#9089](https://github.com/moq-dev/moq/pull/9089). It
@@ -107,7 +107,7 @@ redesigning it.
 - **Accidental cost, deferred.** The shared setup and lock-pass wins found
   while measuring (coalescing `TrackRun::poll_track`'s passes, registering drop
   and miss state lazily, and counting admission once at setup) are superseded by
-  [writer-side TrackLog and SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md),
+  [lock-free SPMC LiveTrack and writer-side failover](/quest/0.23/moq-net-redesign/README.md),
   since every subscription pays them.
 
 Swole sim instructions per group read (round total over viewers times burst),
@@ -341,8 +341,8 @@ At two workers futex work rose in three of five pairs in each workload.
 At 16 it fell by 22% and 31% respectively by median. Single-thread
 `just bench-fanout` used about 5.8% fewer model instructions per group and
 1% fewer through the session at 64 and 512 subscribers.
-[Writer-side TrackLog and SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md)
-supersedes the former track-lock quest and carries the remaining lock and setup work.
+[Lock-free SPMC LiveTrack and writer-side failover](/quest/0.23/moq-net-redesign/README.md)
+supersedes the former track-lock and `spmc-fanout` quests and carries the remaining lock and setup work.
 
 ## Relay CPU (2026-11-16)
 
@@ -664,7 +664,7 @@ Accepted, flat per operation:
 - e2ee `protect` is 1.5x release on grouped frames and 1.21x on datagrams. The
   crypto is unchanged; the rest is the per-group model cost accepted above.
   Both branches expand the AES-GCM key on every frame, about a quarter of
-  `protect`, which the [performance audit](/quest/0.24/audit-perf.md) owns.
+  `protect`.
 - gst `moqsink/eos` is +12% instructions per event, from
   [moq-dev/moq#5512](https://github.com/moq-dev/moq/pull/5512) and the gstreamer-rs 0.25
   bump in [moq-dev/moq#6169](https://github.com/moq-dev/moq/pull/6169).
@@ -676,8 +676,7 @@ Accepted, flat per operation:
   count. The import fixed costs above (`annexb-import`, `cmaf-import` at one
   frame) and the IETF `/fetch` delivery rows also reappear unchanged.
 - The TS export still grows with track count (1.50x at `1x1` to 2.24x at
-  `16x64`). The T-STD schedule scans and sorts every queued unit per PCR slot,
-  which the [performance audit](/quest/0.24/audit-perf.md) owns.
+  `16x64`). The T-STD schedule scans and sorts every queued unit per PCR slot.
 
 Noise: `frame_recv/upfront/size=262144/streams=64` is 3 to 4x in wall time at
 0.96x instructions. Its 1.6M page faults (against 192k) are glibc returning
@@ -702,8 +701,7 @@ Decided 2026-10-25 (maintainer), in
   [dynamic range requests](https://github.com/moq-dev/moq/pull/6171) blocks
   the cut; [moq-dev/moq#6921](https://github.com/moq-dev/moq/pull/6921)
   flattened it.
-- The TS schedule's growth is left to the
-  [performance audit](/quest/0.24/audit-perf.md); it does not block the cut.
+- The TS schedule's growth does not block the cut.
 - ✅ Completed 2026-11-05 (see Final relay pairing): re-run the relay fanout pairing on a
   quiet host, recording `/proc/loadavg`, with
   `BENCH_ARTIFACTS=<scratch> just bench origin/release` (it also re-checks
@@ -837,7 +835,3 @@ live read is accepted, per delivered group through the session (see the
 - The expiry checks of a read blocked before its group's first frame and of a
   group waiting for stream credit, 0.9k: each parks on the next landing so a
   stalled group expires.
-
-## Related
-
-- [Performance audit](/quest/0.24/audit-perf.md) - compares nightly to nightly; this report compares main to release

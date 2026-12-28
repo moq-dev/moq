@@ -4,6 +4,7 @@ import { Session as Qmux } from "@moq/qmux";
 import { Signal } from "@moq/signals";
 import * as fc from "fast-check";
 import { useManualClock } from "./clock.test-util.ts";
+import { socketPair } from "./connection/websocket.test-util.ts";
 import { StreamCode, StreamCredit } from "./error.ts";
 import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
@@ -18,23 +19,10 @@ const never = new Promise<void>(() => {});
 
 // A qmux session pair over an in-memory socket, the server granting `maxStreams`.
 function qmuxPair(maxStreams?: number): { client: WebTransport; server: WebTransport } {
-	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
-		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-		return {
-			url: "",
-			opened: Promise.resolve({ readable, writable, extensions: "", protocol: "qmux-01" }),
-			closed: closed.promise,
-			close: () => closed.resolve({ closeCode: 1000, reason: "" }),
-		};
-	};
-	// Copied, since a sender may reuse its buffer once a write resolves.
-	const pipe = () =>
-		new TransformStream<Uint8Array, Uint8Array>({ transform: (chunk, c) => c.enqueue(chunk.slice()) });
-	const up = pipe();
-	const down = pipe();
+	const sockets = socketPair();
 	const config = { idleTimeout: null };
-	const client = new Qmux(socket(down.readable, up.writable), { config });
-	const server = Qmux.accept(socket(up.readable, down.writable), { config: { ...config, maxStreams } });
+	const client = new Qmux(sockets.client, { config });
+	const server = Qmux.accept(sockets.server, { config: { ...config, maxStreams } });
 	return { client, server };
 }
 

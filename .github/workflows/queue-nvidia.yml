@@ -31,8 +31,6 @@ jobs:
     if: github.repository == 'moq-dev/moq' && ((inputs.affected && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA' && github.actor != 'github-merge-queue[bot]'))
     runs-on: [self-hosted, public-nvidia, nixos]
     timeout-minutes: 60
-    env:
-      NEXTEST_TEST_THREADS: 8
     steps:
       # Actions expressions compare strings case-insensitively, so enforce the
       # exact main ref and workflow before touching the checkout or device.

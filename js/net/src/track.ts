@@ -4116,15 +4116,19 @@ export class Producer {
 	// subscription feeds are such misses, even while the feed's start is unanswered: no start it
 	// resolves to delivers them. A key past that history may yet be produced, which the subscription
 	// the fetch asks for delivers (see #reached). A copy no subscription feeds yet that reached
-	// nothing, such as a cold relay's, holds no such history until it ends. Undefined for a feed
-	// with no ranges, which feeds every group. Mirrors the Rust `TrackState::bounded_misses` for a
-	// fetch, the only reader that judges by it here.
+	// nothing, such as a cold relay's, holds no such history until it ends. One that ended reached its
+	// end, whatever it was told of the groups below it. Undefined for a feed with no ranges, which
+	// feeds every group. Mirrors the Rust `TrackState::bounded_misses` for a fetch, the only reader
+	// that judges by it here.
 	#boundedMisses(end: bigint): BoundedMisses | undefined {
 		if (!this.#copy) return undefined;
 		const wire = this.#wire;
 		const fed = wire ? wire.served?.feed : [];
 		if (fed === undefined) return undefined;
-		let reached = this.#reachedEnd();
+		// Once the copy ended, nothing more is produced below its end, so that is how far its history
+		// reaches: a feed that asked only past the end says nothing of the groups below it.
+		const final = this.#state.end.peek();
+		let reached = final && this.#complete() ? finalKey(final.at) : this.#reachedEnd();
 		if (reached === undefined) {
 			const ended = this.#state.closed.peek() !== undefined || this.#state.end.peek() !== undefined;
 			reached = fed.length === 0 && !ended ? 0n : end;
@@ -4451,7 +4455,13 @@ export class Producer {
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
 		if (at >= departed.length || (above !== undefined && departed[at].start >= above)) return;
-		departed.splice(at, 1);
+		const [shadowed] = departed.splice(at, 1);
+		// A wait above the evicted key can still depend on the forgotten arrival. Invalidate
+		// its cached deadline even when the eviction itself already signalled a change.
+		for (const sink of this.#sinks) {
+			move(sink, shadowed.start);
+			sink.timelineChanged.update((revision) => revision + 1);
+		}
 	}
 
 	// Where group `key` must start and the start above it its frames and end stay below: the

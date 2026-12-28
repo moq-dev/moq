@@ -1,12 +1,12 @@
 /**
- * Sweep uploads over link rate x send buffer size, on the `WebSocket` ponyfill Safari and Firefox
- * use. The socket drains `bufferedAmount` at the link rate, as one behind a bloated uplink does.
- * Reports how fast a backlogged stream uploads, and how long one urgent frame, written
- * mid-upload, takes to leave: raising the buffer is worth its latency only where it fills the link.
+ * Sweep WebSocket uploads over link rate x send buffer size.
+ * The socket drains `bufferedAmount` at the link rate, as one behind a bloated uplink does.
+ * Measure a 300 KB transfer, throughput under sustained load and how long an urgent frame
+ * submitted mid-upload waits behind bytes already committed to the socket.
  */
 import * as Frame from "../src/frame.ts";
 import { Session } from "../src/session.ts";
-import type { WebSocketLike } from "../src/web-socket-stream.ts";
+import type { WebSocketLike } from "../src/socket.ts";
 
 const VERSION = "qmux-02";
 const URGENT = 0xee;
@@ -54,7 +54,10 @@ class Link implements WebSocketLike {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function measure(mbps: number, sendBufferSize: number): Promise<{ speed: number; latency: number }> {
+async function measure(
+	mbps: number,
+	sendBufferSize: number,
+): Promise<{ speed: number; latency: number; frame: number }> {
 	const link = new Link((mbps * 1e6) / 8 / 1000);
 	const session = Session.accept(link, { sendBufferSize, config: { idleTimeout: null } });
 	const unlimited = 1n << 60n;
@@ -68,6 +71,12 @@ async function measure(mbps: number, sendBufferSize: number): Promise<{ speed: n
 	const bulk = (await session.createUnidirectionalStream({ sendOrder: 0 })).getWriter();
 	const urgent = (await session.createUnidirectionalStream({ sendOrder: 1 })).getWriter();
 
+	// Measure completion at the far end of the link, including the last queued record.
+	const sentAt = performance.now();
+	await bulk.write(new Uint8Array(300_000));
+	const frame = link.idleAt - sentAt;
+	await sleep(link.idleAt - performance.now());
+
 	let running = true;
 	const upload = (async () => {
 		const chunk = new Uint8Array(1 << 20);
@@ -78,7 +87,7 @@ async function measure(mbps: number, sendBufferSize: number): Promise<{ speed: n
 	const before = link.sent - link.bufferedAmount;
 	const latencies: number[] = [];
 	for (let i = 0; i < 15; i++) {
-		await sleep(23); // off the ponyfill's poll interval
+		await sleep(23); // off the socket poll interval
 		const at = performance.now();
 		await urgent.write(new Uint8Array(1200).fill(URGENT));
 		latencies.push(link.urgentAt - at);
@@ -90,14 +99,14 @@ async function measure(mbps: number, sendBufferSize: number): Promise<{ speed: n
 	link.close();
 	await upload;
 	latencies.sort((a, b) => a - b);
-	return { speed, latency: latencies[7] };
+	return { speed, latency: latencies[7], frame };
 }
 
-console.log("link_mbps,send_buffer_kib,mib_per_s,urgent_latency_ms");
+console.log("link_mbps,send_buffer_kib,mib_per_s,urgent_latency_ms,frame_300kb_ms");
 for (const mbps of [2, 10, 25, 50, 100, 400]) {
 	for (const kib of [16, 64, 256, 1024]) {
-		const { speed, latency } = await measure(mbps, kib * 1024);
-		console.log(`${mbps},${kib},${speed.toFixed(2)},${latency.toFixed(1)}`);
+		const { speed, latency, frame } = await measure(mbps, kib * 1024);
+		console.log(`${mbps},${kib},${speed.toFixed(2)},${latency.toFixed(1)},${frame.toFixed(1)}`);
 	}
 }
 process.exit(0);

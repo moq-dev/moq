@@ -29,6 +29,11 @@ Guidance:
 
 Public API: breaking change in Rust `moq-net` (`RouteKind::Lost`, moving peer-reported loss off `RouteKind::Offline`); internal-only union update in JS `@moq/net` (`RouteEvent` is `@internal`, public `Event` remains `"present" | "absent"`). Wire: none.
 
+## Required
+
+- [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - cuts `rs/moq-net` onto `rattle/route_node` before wiring `RouteKind::Lost`
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - cuts `js/net` onto the redesigned engine before updating internal `RouteEvent`
+
 ## Closes
 
 - [#11241](https://github.com/moq-dev/moq/issues/11241)

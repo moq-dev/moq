@@ -94,29 +94,30 @@ link to their merged PRs.
     `5` through three relays still receives group `0`, which a cold relay
     refuses. The relays were right: the oracle dated each arrival by the step it
     came in, not by the wire.
-13. [forget-departed-expiry-wakeup](/quest/0.22.0/cache-oracle-sweep-bugs/forget-departed-expiry-wakeup.md)
+13. [forget-departed-expiry-wakeup](https://github.com/moq-dev/moq/pull/14687)
     (`[S]`, closes [#14658](https://github.com/moq-dev/moq/issues/14658)):
-    evicting a group calls `forget_departed_above` without waking readers parked
-    in `expiry::Wakes`, moving the group's max-age deadline without waking the
-    publisher parked on it (`front_untells_copy` lost wakeup on seed
-    `1759502628`).
+    eviction forgot a successor arrival without waking readers whose max-age
+    deadline moved earlier (`front_untells_copy`, seed `1759502628`).
 14. [warm-relay-skipped-open-group-fetch](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-skipped-open-group-fetch.md)
     (`[M]`, closes [#14659](https://github.com/moq-dev/moq/issues/14659)):
     a warm relay on a `0 s` `max_age` track ends a fetch of a group skipped
     while open with `NotFound` instead of `Skip` (`Rule::Ended`).
-15. [warm-relay-fetch-races-finish](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-fetch-races-finish.md)
+15. [warm-relay-fetch-races-finish](https://github.com/moq-dev/moq/pull/14696)
     (`[M]`, closes [#14660](https://github.com/moq-dev/moq/issues/14660)):
-    a warm relay warmed by a bounded-time read fails a fetch of a held group
-    with `NotFound` when the fetch races track `Finish` (`Rule::Owed`).
+    a warm relay warmed by a bounded-time read failed a fetch of a held group
+    with `NotFound` when the fetch raced track `Finish` (`Rule::Owed`). The
+    relay's copy judged its holes only up to the newest group it had heard of,
+    even once its track ended above it, so it never asked for the group.
 16. [zero-capacity-oldest-range-hang](/quest/0.22.0/cache-oracle-sweep-bugs/zero-capacity-oldest-range-hang.md)
     (`[M]`, closes [#14661](https://github.com/moq-dev/moq/issues/14661)):
     bounded `Oldest..=end` reads still hang at warm relays with `capacity: 0`
     across single- and multi-hop chains (`Rule::Owed`).
-17. [aborted-successor-reported-edge-old](/quest/0.22.0/cache-oracle-sweep-bugs/aborted-successor-reported-edge-old.md)
+17. [aborted-successor-reported-edge-old](https://github.com/moq-dev/moq/pull/14695)
     (`[M]`, closes [#14668](https://github.com/moq-dev/moq/issues/14668)):
     cold and warm relays emit `SUBSCRIBE_OLD` for group `0` behind an aborted
-    `reported_largest` successor, matching `moq-lite-07`'s reported-largest
-    expiration rule while `check.rs::old_at` has no term for it (`Rule::Old`).
+    group that upstream reported as its largest (`Rule::Old`). The relays were
+    right: `moq-lite-07` ages a group by the reported largest, which the oracle
+    never read; the product did not change.
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history

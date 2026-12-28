@@ -23,6 +23,5 @@ Public API: breaking removal of the `async` Cargo feature across `kio` (`0.8`), 
 ## Related
 
 - [Make unsafe unconditional in kio, kixel-net, and moq-net](/quest/0.23/drop-unsafe-feature.md) - sibling `0.23` feature-matrix removal
-- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - also updates `moq-net` features and `sh/rs/select.sh`
 - [Delete deprecated kio::log and crossbeam-epoch](/quest/0.23/delete-kio-log.md) - sibling `kio 0.8` cleanup
 - [#13763](https://github.com/moq-dev/moq/issues/13763) - prior `no-async` lint breakage on `main`

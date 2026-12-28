@@ -44,7 +44,7 @@ This README's own work, once every child has merged:
    pointing at a fork. Each one gets a child in the next run, starting from its
    vendored commit. Code whose upstream is gone or frozen is listed in the
    README it lives in and gets no child.
-2. Re-create the questline per [Recurring audits](/quest/README.md): `quest rm`
+2. Re-create the questline per [Recurring quests](/quest/README.md): `quest rm`
    this epic and create a fresh one in the next-cycle holding milestone (such
    as `0.25/vendor-sync/`, never `quest mv`), whose children each require that
    milestone's `cycle-cut.md` (such as `/quest/0.25/cycle-cut.md`), so the next
@@ -76,7 +76,3 @@ which builds pinned upstream libav.js, ffmpeg, and opus releases unmodified.
 
 Public API: none expected; a ported fix that changes one says so. Wire: QUIC
 behavior follows quinn's fixes.
-
-## Related
-
-- [Dependency audit](/quest/0.24/audit-deps.md) - covers crates cargo-deny can see

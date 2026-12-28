@@ -20,6 +20,10 @@ Steps:
 
 Public API: new `@kixel/net` package in `js/kixel-net` and `@moq/net` Kixel service registration APIs in `js/net`. Wire: JS implementation of `kixel-00-wip` matching `drafts/draft-lcurley-kixel.md`.
 
+## Required
+
+- [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) - establishes the redesigned `@moq/net` Kixel service attachment seam so JS Kixel wiring is not built on deleted legacy `js/net`
+
 ## Related
 
 - [moq-dev/moq#13471](https://github.com/moq-dev/moq/pull/13471) - the Rust MoQ service and unified link to interop against
