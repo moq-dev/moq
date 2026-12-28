@@ -98,7 +98,7 @@ link to their merged PRs.
     (`[S]`, closes [#14658](https://github.com/moq-dev/moq/issues/14658)):
     eviction forgot a successor arrival without waking readers whose max-age
     deadline moved earlier (`front_untells_copy`, seed `1759502628`).
-14. [warm-relay-skipped-open-group-fetch](/quest/0.22.0/cache-oracle-sweep-bugs/warm-relay-skipped-open-group-fetch.md)
+14. [warm-relay-skipped-open-group-fetch](https://github.com/moq-dev/moq/pull/14699)
     (`[M]`, closes [#14659](https://github.com/moq-dev/moq/issues/14659)):
     a warm relay on a `0 s` `max_age` track ends a fetch of a group skipped
     while open with `NotFound` instead of `Skip` (`Rule::Ended`).

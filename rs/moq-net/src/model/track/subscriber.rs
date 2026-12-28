@@ -1940,7 +1940,9 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => {
 				let asked = cursor.filter.window.budget();
-				Poll::Ready((cursor.state.read()).next_settled_drop(run, &asked, cursor.judged()))
+				let state = cursor.state.read();
+				let judged = cursor.judged(&state);
+				Poll::Ready(state.next_settled_drop(run, &asked, judged))
 			}
 			Inner::Resume(resume, logical) => resume.next_settled_drop(run, &logical.record.delivered, waiter),
 		}

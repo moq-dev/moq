@@ -8126,10 +8126,12 @@ export class Subscriber {
 				const missable = spans.flatMap((span) => this.#window.missable(span.start, span.end));
 				for (const run of missable.flatMap((span) => this.#missed(span.start, span.end))) {
 					const gone = [...accounted];
-					for (const dropped of givenUp(drops, refused.peek(), run.start, run.end, budget, coverage)) {
-						insertRun(gone, dropped.start, dropped.end);
-						// The track's drop, kept as this reader's own verdict; its own fill's refusal is one already.
-						if (!dropped.own) this.#adopt(dropped.start, dropped.end, dropped);
+					for (const verdict of givenUp(drops, refused.peek(), run.start, run.end, budget, coverage)) {
+						for (const dropped of this.#standing(producer, verdict)) {
+							insertRun(gone, dropped.start, dropped.end);
+							// The track's drop, kept as this reader's own verdict; its own fill's refusal is one already.
+							if (!dropped.own) this.#adopt(dropped.start, dropped.end, dropped);
+						}
 					}
 					// What this reader gave up before, though the track forgot the drop that settled it.
 					for (const verdict of intersectDrops(this.#adopted, run.start, run.end)) {
@@ -8173,8 +8175,13 @@ export class Subscriber {
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
 			for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#driftedAt(run.end - 1n, drift, true)) stale.push({ run, budget });
-					else owed ??= run.start;
+					if (!this.#driftedAt(run.end - 1n, drift, true)) {
+						owed ??= run.start;
+						continue;
+					}
+					const retryable = this.#unfilled(producer, run);
+					for (const old of runGaps(retryable, run.start, run.end)) stale.push({ run: old, budget });
+					for (const waiting of retryable) owed ??= waiting.start;
 				}
 			}
 		}
@@ -8191,6 +8198,25 @@ export class Subscriber {
 			this.#fillsMoved(stale.map((entry) => entry.run));
 		}
 		return owed;
+	}
+
+	// The part of `run` only a fill can settle for this reader. A wire fetch on a received copy has no
+	// max age of its own, so neither the track's nor an upstream verdict reached within one says why a
+	// group the cache lacks is missing: only its own fill's answer does, such as that the group was
+	// skipped since. A group the cache holds still expires here. Mirrors the Rust `Misses::expires`.
+	#unfilled(producer: Producer, run: Run): Run[] {
+		if (!this.#wireFetch || !receivedCopy(producer)) return [];
+		const held = cachedIn(producer, run.start, run.end).filter((key) => cachedHolds(producer, key));
+		const settled = held.map((key) => ({ start: key, end: key + 1n }));
+		return subtractRuns([{ start: run.start, end: run.end }], mergeRuns(settled, this.#state.refused.peek()));
+	}
+
+	// The parts of `verdict` that settle this reader now: one reached within a max age says nothing of
+	// what is still #unfilled, while any other is final whoever asks. Asking and reporting both judge by it, so none is withheld with no fill asked.
+	#standing(producer: Producer | undefined, verdict: DropRun): DropRun[] {
+		if (!producer || verdict.maxAge === undefined) return [verdict];
+		const retryable = this.#unfilled(producer, verdict);
+		return runGaps(retryable, verdict.start, verdict.end).map((run) => ({ ...verdict, ...run }));
 	}
 
 	// The lowest key a fill could still bring this reader (`passed`, beside the `floor` it walked
@@ -8543,16 +8569,22 @@ export class Subscriber {
 		const whole = fillsOf(producer).serving || !ownPublisher(producer);
 		for (const [stretch] of drift.budget.runs(start, end)) {
 			for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-				if (!this.#driftedAt(run.end - 1n, drift)) {
-					this.#askRun(run.start, run.end, asker);
-					continue;
+				const retryable = this.#unfilled(producer, run);
+				for (const retry of retryable) this.#askRun(retry.start, retry.end, asker);
+				for (const open of runGaps(retryable, run.start, run.end)) {
+					if (!this.#driftedAt(open.end - 1n, drift)) {
+						this.#askRun(open.start, open.end, asker);
+						continue;
+					}
+					const hole = staleHole(namedFor(drift, open.start, "budget"));
+					const made = whole ? [open] : produced(producer, open.start, open.end);
+					for (const gone of made) old.push({ ...gone, ...hole });
+					// A wire fetch is answered for what was never produced too: refused, as when a fresh
+					// stale run is judged.
+					if (!this.#wireFetch) continue;
+					for (const never of runGaps(made, open.start, open.end))
+						this.#askRun(never.start, never.end, asker);
 				}
-				const hole = staleHole(namedFor(drift, run.start, "budget"));
-				const made = whole ? [run] : produced(producer, run.start, run.end);
-				for (const gone of made) old.push({ ...gone, ...hole });
-				// A wire fetch is answered for what was never produced too: refused, as when it is fresh.
-				if (!this.#wireFetch) continue;
-				for (const never of runGaps(made, run.start, run.end)) this.#askRun(never.start, never.end, asker);
 			}
 		}
 	}
@@ -10389,7 +10421,7 @@ export class Subscriber {
 			const own = this.#confirmedRefusals(from, to, refusalFeed);
 			// A received stale run that does not settle this reader is unknown to it.
 			for (const run of givenUp(drops, own, from, to, budget, coverage))
-				received.push({ ...run, received: true });
+				for (const part of this.#standing(producer, run)) received.push({ ...part, received: true });
 		}
 		if (full || cuts.length) {
 			const pending = [...this.#pending];

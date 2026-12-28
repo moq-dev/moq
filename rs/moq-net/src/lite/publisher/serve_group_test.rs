@@ -5671,6 +5671,42 @@ async fn lite07_sends_a_declared_skip() {
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
 }
 
+/// History added to a finished track whose last group is still being sent is owed nothing, but
+/// each verdict goes out as what it is: a declared skip is never a plain drop, however many wait
+/// their turn.
+#[kio::test]
+async fn lite07_a_finished_track_names_each_verdict_below_the_group_in_flight() {
+	let mut track = track::Producer::new(
+		Arc::new(broadcast::Info::default()),
+		"test",
+		crate::track::Info::timed().with_max_age(Duration::ZERO),
+	);
+	for key in (0..5000).step_by(1000) {
+		write_group(&mut track, key, key);
+		track.skip_groups(key + 1..key + 1000);
+	}
+	let mut open = track.create_empty(group::Info { start: 5000 }).unwrap();
+	let at = Timestamp::from_millis(5000).unwrap();
+	open.write_frame(Frame::new(at, b"x".as_slice())).unwrap();
+	let last = lite::Range::span(Some(5000), 0, None, None);
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[last]);
+	let _track = track.finish().unwrap();
+	settle_run(&mut run, &mut writer).await;
+	assert!(!run.children.is_empty(), "group 5000 is still being sent");
+	holes(&mut writer, &log).await;
+
+	let history = lite::Range::span(Some(0), 0, Some(4999), None);
+	run.update(edit(0, Order::Descending, vec![], vec![(1, history)], vec![]));
+	settle_run(&mut run, &mut writer).await;
+	let mut named = holes(&mut writer, &log).await;
+	named.sort_by_key(|(_, run)| run.start);
+	let expected: Vec<_> = (0..5000)
+		.step_by(1000)
+		.flat_map(|key| [("drop", key..key + 1), ("skip", key + 1..key + 1000)])
+		.collect();
+	assert_eq!(named, expected);
+}
+
 /// A live join placed at a track's first group names the skip its append declared below it,
 /// though the join's window starts at that group: a reader tells the track's first packet by it.
 #[kio::test]
