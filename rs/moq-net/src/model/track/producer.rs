@@ -1348,8 +1348,14 @@ impl Producer {
 				// What sat here unfed may be long past at the publisher, whatever this feed brings.
 				state.mark_unfed_lapsed();
 			}
+			let bounded_feed = matches!(&fed, Fed::Groups(groups) if !groups.is_empty())
+				&& state
+					.data
+					.newest_produced
+					.is_none_or(|newest| !fed.feeds_from(newest.saturating_add(1)));
 			let upstream = &mut state.data.upstream;
 			upstream.unplaced = unplaced;
+			upstream.bounded_feed_seen |= bounded_feed && matches!(upstream.edge, EdgeSource::FirstGroup { .. });
 			if refed {
 				upstream.fed = fed;
 				upstream.fed_revision += 1;

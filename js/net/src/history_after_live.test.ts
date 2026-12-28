@@ -309,6 +309,22 @@ for (const [name, hops] of [
 	});
 }
 
+test("a latest reader beside a nonempty bounded draft-22 to lite-06 copy gets only the latest group", async () => {
+	const clock = manual();
+	const { remotes, close } = await chain({ hops: [D22, L6], groups: 4 });
+	try {
+		const viewer = defined(remotes.at(-1));
+		const bounded: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }] };
+		const held = viewer.track("video").subscribe(bounded).ordered();
+		expect(await drain(clock, held, false)).toEqual(whole(2));
+		expect(await read(clock, viewer, LATEST)).toEqual(whole(4, 3));
+		expect(await read(clock, viewer, ALL)).toEqual(whole(4));
+		held.close();
+	} finally {
+		close();
+	}
+});
+
 // A publisher's max age clamps an unlimited reader's budget to the one a finite reader asks, so only
 // what each asked tells them apart: the finite one stays behind the live edge's start on a wire whose
 // fills cannot carry a budget. The IETF drafts differ from Rust there, whose copy keeps their declared

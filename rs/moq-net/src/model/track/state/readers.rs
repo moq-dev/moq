@@ -23,9 +23,17 @@ impl TrackState {
 	/// Whether a live join ending at `end` waits for this lite-07 copy's upstream to say which group
 	/// is the latest: nothing it answered so far follows the live edge that far.
 	pub(in crate::model::track) fn awaits_latest(&self, end: Option<u64>) -> bool {
-		matches!(self.data.upstream.edge, EdgeSource::Answer { .. })
+		let answered = matches!(self.data.upstream.edge, EdgeSource::Answer { .. })
 			&& !(self.outcome.is_final() || self.declared().is_some())
-			&& !self.data.upstream.latest.is_some_and(|latest| latest.covers(end))
+			&& !self.data.upstream.latest.is_some_and(|latest| latest.covers(end));
+		// A pre-lite-07 copy learns its edge from the first group. A bounded feed can leave that
+		// group behind the live edge while the copy is still open, so wait for the widened feed
+		// before using its cached largest group as a live join edge.
+		let bounded_first = matches!(self.data.upstream.edge, EdgeSource::FirstGroup { .. })
+			&& self.data.upstream.bounded_feed_seen
+			&& !self.is_complete()
+			&& self.data.newest_produced.is_some();
+		answered || bounded_first
 	}
 
 	/// Whether this copy's source said where the live feed is; see [`Subscriber::knows_edge`].
@@ -363,6 +371,9 @@ impl TrackState {
 	/// copy that ended without going live counts from its newest group, which its cache now
 	/// holds the whole of, and not from where an earlier feed began.
 	pub(in crate::model::track) fn first_live(&self) -> Option<u64> {
+		if self.data.upstream.bounded_feed_seen && self.is_complete() {
+			return self.latest_live();
+		}
 		match self.data.upstream.feed {
 			Feed::Live { first, .. } => first,
 			_ => self.latest_live(),

@@ -1154,7 +1154,10 @@ impl Cursor {
 			// A reader may first read long after it subscribed: its joins start where they were made.
 			let latest = match preferences.session {
 				true => state.latest_live(),
-				false => preferences.edge.or_else(|| state.answered_edge()),
+				false => preferences
+					.edge
+					.or_else(|| state.answered_edge())
+					.filter(|_| !state.awaits_latest(None)),
 			};
 			let window = Window::keyed_placed(
 				preferences.ranges(),
@@ -1250,6 +1253,10 @@ impl Cursor {
 			Joined::Tail(held) => (Some(held), state.latest_live()),
 			Joined::Never | Joined::At(_) => (state.known_edge(), state.known_edge()),
 		};
+		if held.is_none() && state.awaits_latest(None) {
+			self.filter.joined = Joined::Waiting(None);
+			return;
+		}
 		self.filter.joined = match held {
 			Some(held) if state.tail_asks_of(window).next().is_some() => Joined::Tail(held),
 			_ if window.is_pending() || window.is_reaching() => Joined::Waiting(held),

@@ -1313,6 +1313,11 @@ let receivedCopy: (producer: Producer) => boolean;
 // The largest group a received copy's upstream reported, undefined where its keys say nothing of time;
 // assigned in its static block.
 let reportedKey: (producer: Producer) => bigint | undefined;
+// The newest group this producer received from its live feed, excluding fetched history;
+// assigned in its static block.
+let newestProduced: (producer: Producer) => bigint | undefined;
+// Whether another live reader's finite range stops before `key`; assigned in its static block.
+let hasBoundedSink: (producer: Producer, current: TrackState, key: bigint) => boolean;
 // A received copy stays a copy even after cacheTrack detaches its wire.
 let ownPublisher: (producer: Producer) => boolean;
 // The runs of `[start, end)` a publisher's own history settles, even once its cache lets the groups
@@ -2022,6 +2027,9 @@ export class Producer {
 	// `#reportedLargest`, once skipped: never produced, so no live edge, even after the skip is forgotten.
 	// Mirrors the Rust `Upstream::skipped_largest`.
 	#skippedLargest?: bigint;
+	// The newest group received from the live feed, excluding fetched history. Mirrors Rust's
+	// `newest_produced`, which remains an edge witness after the cache evicts the group.
+	#newestProduced?: bigint;
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
@@ -3217,6 +3225,14 @@ export class Producer {
 			producer.#reportedLargest !== producer.#skippedLargest
 				? producer.#reportedLargest
 				: undefined;
+		newestProduced = (producer) => producer.#newestProduced;
+		hasBoundedSink = (producer, current, key) =>
+			[...producer.#sinks].some(
+				(sink) =>
+					sink !== current &&
+					sink.closed.peek() === undefined &&
+					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
+			);
 		ownPublisher = (producer) => !producer.#copy;
 		appended = (producer) => producer.#appended ?? 0n;
 		// `#produced` holds only keys at or above `#appended`, so the runs stay sorted and disjoint.
@@ -4685,6 +4701,7 @@ export class Producer {
 		if (!fetched) sortedRemove(this.#stamps, key);
 		if (!fetched && this.#departed[gone]?.start === key) this.#departed.splice(gone, 1);
 		this.#fills.arrived(group.start);
+		if (!fetched) this.#newestProduced = max(this.#newestProduced ?? group.start, group.start);
 		this.#advance(group.start, !fetched);
 		if (!fetched) {
 			this.#arrive(group.start);
@@ -7645,6 +7662,17 @@ export class Subscriber {
 				const { answersEdge, latest } = anchors;
 				const ended = state.closed.peek() !== undefined || state.end.peek() !== undefined;
 				if (answersEdge && !ended && !(latest && covers(latest, end))) return true;
+				// A pre-lite-07 copy learns its edge from the first group. A bounded feed can leave that
+				// group behind the live edge while the copy is still open, so wait for the widened feed
+				// before using its cached largest group as a live join edge. Mirrors Rust's FirstGroup case.
+				const newest = newestProduced(producer);
+				const boundedFirst =
+					receivedCopy(producer) &&
+					!answersEdge &&
+					!this.#complete() &&
+					newest !== undefined &&
+					hasBoundedSink(producer, state, newest + 1n);
+				if (boundedFirst) return true;
 				return tailAsks(producer).length > 0;
 			},
 			neverProduced: (start, end) => drops.skipsCover(start, end),

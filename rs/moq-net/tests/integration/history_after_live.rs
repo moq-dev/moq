@@ -291,6 +291,24 @@ async fn a_wider_reader_beside_an_empty_bounded_one_gets_the_track() {
 	}
 }
 
+#[kio::test]
+async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_only_the_latest_group() {
+	for hops in [&["moq-transport-22", "moq-lite-06"][..]] {
+		let case = format!("{hops:?}");
+		let chain = Chain::new(hops, 4, false, None).await;
+		let bounded = Subscription::default().with_ranges([keys(0..=FIRST + STEP)]);
+		let mut bounded = chain.subscribe(hops.len(), bounded).await.ordered();
+		assert_eq!(drain(&mut bounded).await, whole(2, 0), "{case}: bounded");
+		let mut live = chain.subscribe(hops.len(), latest()).await.ordered();
+		assert_eq!(drain(&mut live).await, whole(4, 3), "{case}: latest");
+		drop(live);
+		let mut history = chain.subscribe(hops.len(), all()).await.ordered();
+		assert_eq!(drain(&mut history).await, whole(4, 0), "{case}: history");
+		drop(history);
+		drop(bounded);
+	}
+}
+
 /// A bounded reader on an ended track that never held its groups ends too, over an IETF relay that
 /// never learned where the track ends.
 #[kio::test]
