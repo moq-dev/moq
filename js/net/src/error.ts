@@ -5,7 +5,7 @@
  */
 
 import { Duration } from "@moq/clock";
-import { transportOf } from "./connection/transport.ts";
+import { transportOf, type WebTransportLike } from "./connection/transport.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import { TimeoutError } from "./util/timeout.ts";
@@ -718,7 +718,7 @@ export function closeReason(text: string): string {
  *
  * @internal
  */
-export function closeError(quic: WebTransport): Promise<Error> {
+export function closeError(quic: WebTransportLike): Promise<Error> {
 	return quic.closed.then(
 		(info) => fromClose(info) ?? new Session(SessionCode.Cancel, { reason: info.reason }),
 		(err: unknown) => error(err),
@@ -756,7 +756,7 @@ export function sessionClosed(err: unknown): boolean {
  *
  * @internal
  */
-export function peerEnded(quic: WebTransport, err: unknown): boolean {
+export function peerEnded(quic: WebTransportLike, err: unknown): boolean {
 	if (transportOf(quic) !== "webtransport") return false;
 	const raw = err instanceof Stream ? err.cause : err;
 	if (typeof raw !== "object" || raw === null) return false;
@@ -778,7 +778,7 @@ export const SETUP_CLOSE_GRACE = Duration.millis(100);
  *
  * @internal
  */
-export async function sessionCause(quic: WebTransport | undefined, err: unknown): Promise<Error> {
+export async function sessionCause(quic: WebTransportLike | undefined, err: unknown): Promise<Error> {
 	if (quic && sessionClosed(err)) return closeError(quic);
 	return error(err);
 }

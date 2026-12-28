@@ -31,7 +31,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   (unified `@moq/{watch,publish,room}` `Connection`/source, writable `Signal`
   controls, symmetric `Local`/`Member`, unified `@moq/publish` `out.error`,
   required telemetry/DVR fields), `js-022-additive-shims`,
-  `js-net-dom-free-dts-and-engines`, `js-opaque-zod-schemas`,
+  `js-opaque-zod-schemas`,
   `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,
   `json-window-rejoin` (all three JSON consumers +

@@ -11,7 +11,7 @@ import type { Carried, SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, transportStats } from "../connection/stats.ts";
-import { type Transport, transportOf } from "../connection/transport.ts";
+import { type Transport, transportOf, type WebTransportLike } from "../connection/transport.ts";
 import {
 	ConnectTimeout,
 	closeError,
@@ -106,7 +106,7 @@ export class Connection implements Session {
 	#auth: AuthSession;
 
 	// The established WebTransport session.
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 
 	// Whether this side opened the session. Only a server may name a redirect, and only
 	// the dialing side reports a publication its grant does not cover.
@@ -216,7 +216,7 @@ export class Connection implements Session {
 		audience,
 	}: {
 		url: URL;
-		quic: WebTransport;
+		quic: WebTransportLike;
 		/** The pre-read SETUP stream (tests), or omitted to exchange SETUP asynchronously. */
 		control?: Stream;
 		version: IetfVersion;

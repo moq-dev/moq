@@ -9,6 +9,7 @@ import { Edges } from "../cache.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -464,7 +465,7 @@ const sameRun = (x: Run, y: Run) => x.start === y.start && x.end === y.end;
  * @internal
  */
 export class Subscriber {
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 	// Advertisements the peer holds live across every announce stream on this session.
 	#announces: Slots;
 	// Tracks the peer's TRACKS listings hold live across every broadcast on this session.
@@ -566,7 +567,7 @@ export class Subscriber {
 	 * @internal
 	 */
 	constructor(
-		quic: WebTransport,
+		quic: WebTransportLike,
 		version: Version,
 		hop: Hop,
 		probe?: Signal<ProbeStats>,

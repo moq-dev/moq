@@ -38,7 +38,7 @@ import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus }
 import type { Opened, Session as SessionType } from "./session.ts";
 import type { Probe as ProbeType, Sample as SampleType, Stats as StatsType } from "./stats.ts";
 import type { TokenStatus as TokenStatusType } from "./tokens.ts";
-import type { Transport as TransportType } from "./transport.ts";
+import type { Transport as TransportType, WebTransportLike as WebTransportLikeType } from "./transport.ts";
 
 /** How long an unreferenced shared connection lingers before it actually closes. */
 const LINGER = Duration.millis(2000);
@@ -610,6 +610,8 @@ export namespace Connection {
 	export type Sample = SampleType;
 	/** The wire transport a session runs over. @reexport */
 	export type Transport = TransportType;
+	/** The transport {@link Connection.connect} and {@link Connection.accept} can be handed. @reexport */
+	export type WebTransportLike = WebTransportLikeType;
 	/** Tuning for the WebSocket fallback. @reexport */
 	export type WebSocketProps = WebSocketPropsType;
 	/** Whether a session heard from its peer within its transport's stale deadline. @reexport */

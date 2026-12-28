@@ -15,7 +15,7 @@ export namespace Connection {
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Duration | null;
-		transport: WebTransport;
+		transport: Connection.WebTransportLike;
 		url: URL;
 		versions?: readonly string[];
 	}
@@ -28,7 +28,7 @@ export namespace Connection {
 	};
 	export interface CertificateHash {
 		algorithm?: "sha-256";
-		value: BufferSource | string;
+		value: ArrayBuffer | ArrayBufferView<ArrayBuffer> | string;
 	}
 	export interface ConnectProps {
 		auth?: Auth.Handle;
@@ -40,7 +40,7 @@ export namespace Connection {
 		signal?: AbortSignal;
 		timeout?: Duration | null;
 		tokens?: readonly string[];
-		transport?: WebTransport;
+		transport?: Connection.WebTransportLike;
 		url: URL;
 		urlAuth?: boolean;
 		versions?: readonly string[];
@@ -143,9 +143,51 @@ export namespace Connection {
 		streamReceiveWindow?: number;
 		url?: URL;
 	}
-	export interface WebTransportProps extends Omit<WebTransportOptions, "protocols" | "serverCertificateHashes"> {
+	export interface WebTransportLike {
+		close(info?: {
+			closeCode?: number;
+			reason?: string;
+		}): void;
+		readonly closed: Promise<{
+			closeCode?: number;
+			reason?: string;
+		}>;
+		createBidirectionalStream(options?: {
+			sendOrder?: number;
+			waitUntilAvailable?: boolean;
+		}): Promise<{
+			readonly readable: ReadableStream<Uint8Array>;
+			readonly writable: WritableStream<Uint8Array>;
+		}>;
+		createUnidirectionalStream(options?: {
+			sendOrder?: number;
+			waitUntilAvailable?: boolean;
+		}): Promise<WritableStream<Uint8Array>>;
+		readonly datagrams: {
+			createWritable?(options?: {
+				sendOrder?: number;
+			}): WritableStream<Uint8Array> & {
+				sendOrder?: number;
+			};
+			readonly maxDatagramSize: number;
+			readonly readable: ReadableStream<Uint8Array>;
+			readonly writable?: WritableStream<Uint8Array>;
+		};
+		getStats?(): Promise<object>;
+		readonly incomingBidirectionalStreams: ReadableStream<{
+			readonly readable: ReadableStream<Uint8Array>;
+			readonly writable: WritableStream<Uint8Array>;
+		}>;
+		readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
+		readonly protocol?: string;
+		readonly ready: Promise<void>;
+	}
+	export interface WebTransportProps {
+		allowPooling?: boolean;
+		congestionControl?: "default" | "low-latency" | "throughput";
 		enabled?: boolean;
-		serverCertificate?: BufferSource | string;
+		requireUnreliable?: boolean;
+		serverCertificate?: ArrayBuffer | ArrayBufferView<ArrayBuffer> | string;
 		serverCertificateHashes?: Connection.CertificateHash[];
 	}
 }

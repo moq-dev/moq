@@ -3,7 +3,7 @@ import { type Getter, race } from "@moq/signals";
 import { isFirefox } from "./connection/browser.ts";
 import type { Probe, TransportStats } from "./connection/stats.ts";
 import { transportStats } from "./connection/stats.ts";
-import { transportOf } from "./connection/transport.ts";
+import { transportOf, type WebTransportLike } from "./connection/transport.ts";
 import { type Egress, egressOf } from "./egress.ts";
 import { StreamCode, StreamCredit, sessionFailure, toTransport } from "./error.ts";
 
@@ -432,7 +432,7 @@ export interface Lines {
 	/** The dial's shared sample, only while negotiating SETUP. @internal */
 	initial?: Promise<TransportStats | undefined>;
 	uni: Line<SendStream>;
-	bi: Line<WebTransportBidirectionalStream>;
+	bi: Line<Awaited<ReturnType<WebTransportLike["createBidirectionalStream"]>>>;
 	streams: OpenStreams;
 	/** What the send streams still owe, including those finished but not yet delivered. */
 	egress: Egress;
@@ -462,10 +462,10 @@ class CreateOptions {
 	}
 }
 
-const sessions = new WeakMap<WebTransport, Lines>();
+const sessions = new WeakMap<WebTransportLike, Lines>();
 
 /** The lines `quic`'s opens wait in, and its open group streams, shared by everything opening on it. */
-export function lines(quic: WebTransport): Lines {
+export function lines(quic: WebTransportLike): Lines {
 	const lines = sessions.get(quic);
 	if (lines) return lines;
 	const websocket = transportOf(quic) === "websocket";

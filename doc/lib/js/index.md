@@ -64,4 +64,4 @@ Browsers below these floors are unsupported because the packages use `Promise.wi
 
 ## Server-side
 
-`@moq/net` runs in Node 22+, Bun, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.
+`@moq/net` runs in Node 22+, Bun, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). The types of `@moq/net` itself need no `"DOM"` in your `lib`. `@moq/watch` and `@moq/publish` are browser-only.

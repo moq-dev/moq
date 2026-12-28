@@ -13,12 +13,12 @@ import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Opened, Session } from "./session.ts";
-import { protocolOf } from "./transport.ts";
+import { protocolOf, type WebTransportLike } from "./transport.ts";
 
 /** Options for {@link Connection.accept}. */
 export interface AcceptProps {
-	/** The accepted transport. */
-	transport: WebTransport;
+	/** The accepted transport: a native WebTransport session or anything {@link WebTransportLike}. */
+	transport: WebTransportLike;
 	/** The request URL associated with the transport. */
 	url: URL;
 
@@ -100,7 +100,7 @@ export async function accept({ transport, url, ...props }: AcceptProps): Promise
 }
 
 async function acceptInner(
-	transport: WebTransport,
+	transport: WebTransportLike,
 	url: URL,
 	props: Omit<AcceptProps, "transport" | "url">,
 ): Promise<Opened> {
@@ -127,7 +127,7 @@ async function acceptInner(
 
 /** `moql`, or no subprotocol: negotiate moq-lite in SETUP. */
 async function acceptNegotiated(
-	transport: WebTransport,
+	transport: WebTransportLike,
 	url: URL,
 	wiring: SessionProps,
 	accepted?: readonly Lite.Version[],

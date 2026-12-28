@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import type { WebSocket as WsWebSocket } from "ws";
 import { SendScheduler } from "./scheduler.ts";
 import { Session } from "./session.ts";
 import { type WebSocketLike, WebSocketSink } from "./socket.ts";
@@ -58,13 +59,20 @@ beforeEach(() => {
 });
 
 describe("socket types", () => {
-	test("a platform WebSocket is accepted without a cast, and WebSocketLike still forwards any bytes", () => {
-		// Compile-time checks: Deno and the DOM type their sockets as `WebSocket`, and
-		// code holding a `WebSocketLike` may send a plain `Uint8Array`.
+	test("every platform WebSocket and any adapter that takes bytes fit without a cast", () => {
+		// Compile-time checks. This is the DOM's global `WebSocket`, and `js/common/smoke.ts` checks Node's and Bun's.
 		const accept = (ws: WebSocket) => Session.accept(ws, { protocol: "qmux-02.moq-lite-04" });
-		const forward = (ws: WebSocketLike, bytes: Uint8Array) => ws.send(bytes);
-		expect(accept).toBeFunction();
-		expect(forward).toBeFunction();
+		const dial = (ws: WebSocket) => new Session(ws);
+		const dom = (ws: WebSocket): WebSocketLike => ws;
+		const node = (ws: WsWebSocket): WebSocketLike => ws;
+		type Adapter<Data> = Omit<WebSocketLike, "send"> & { send(data: Data): void };
+		const bytes = (ws: Adapter<Uint8Array>): WebSocketLike => ws;
+		const any = (ws: Adapter<string | ArrayBufferLike | ArrayBufferView>): WebSocketLike => ws;
+		// @ts-expect-error A session sends only bytes, so a socket that refuses them is no socket.
+		const text = (ws: Adapter<string>): WebSocketLike => ws;
+		// @ts-expect-error The platform refuses a view over shared memory.
+		const shared = (ws: WebSocketLike, bytes: Uint8Array<SharedArrayBuffer>) => ws.send(bytes);
+		for (const check of [accept, dial, dom, node, bytes, any, text, shared]) expect(check).toBeFunction();
 	});
 });
 

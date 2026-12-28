@@ -9,6 +9,7 @@ import { changes, members } from "../auth_tally.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { statsOf } from "../connection/stats.ts";
+import type { WebTransportLike } from "../connection/transport.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
 import { Counts } from "../cover.ts";
 import type * as datagram from "../datagram.ts";
@@ -434,7 +435,7 @@ type Control =
 	| { kind: "error"; error: Error };
 
 type SubscriptionControlOptions = {
-	quic: WebTransport;
+	quic: WebTransportLike;
 	reader: Reader;
 	writer: Writer;
 	version: Version;
@@ -1070,7 +1071,7 @@ export class Publisher {
 	// own announcements.
 	readonly hop: Hop;
 
-	#quic: WebTransport;
+	#quic: WebTransportLike;
 
 	// Select the transport's current or legacy datagram send API once at setup.
 	#datagramWriter?: ReturnType<typeof DatagramStream.datagramWriter>;
@@ -1135,7 +1136,7 @@ export class Publisher {
 	 * @internal
 	 */
 	constructor(
-		quic: WebTransport,
+		quic: WebTransportLike,
 		version: Version,
 		hop: Hop,
 		publish?: OriginConsumer,

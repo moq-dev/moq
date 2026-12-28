@@ -22,7 +22,3 @@ Steps:
    - Mark the PR title with `!`, document the opaque schema type change under `## Impact`, and run `just check` and `just js smoke`.
 
 Public API: breaking TypeScript type tightening on exported `*Schema` values in `@moq/auth` and `@moq/hang` (opaque `Schema<T>` instead of inferred raw `ZodMini*` ASTs). Wire: none.
-
-## Related
-
-- [Remove DOM-only globals from @moq/net and @moq/qmux .d.ts and declare npm engines](/quest/0.23/js-net-dom-free-dts-and-engines.md) - sibling `0.23` TypeScript declaration hygiene

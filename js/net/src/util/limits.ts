@@ -1,3 +1,4 @@
+import type { WebTransportLike } from "../connection/transport.ts";
 import { Session, SessionCode } from "../error.ts";
 import { MAX_PROVEN_RUNS } from "../proofs.ts";
 
@@ -65,10 +66,10 @@ export const MAX_DISCOVERY_STREAMS = 1024;
 export class Slots {
 	#live = 0;
 	#max: number;
-	#quic?: WebTransport;
+	#quic?: WebTransportLike;
 	#reason: string;
 
-	constructor(max: number, { quic, reason }: { quic?: WebTransport; reason: string }) {
+	constructor(max: number, { quic, reason }: { quic?: WebTransportLike; reason: string }) {
 		this.#max = max;
 		this.#quic = quic;
 		this.#reason = reason;

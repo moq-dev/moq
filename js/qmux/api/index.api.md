@@ -60,8 +60,8 @@ export interface SendStreamStats {
 }
 
 export class Session {
-	constructor(source: URL | WebSocket | WebSocketLike | string, options?: SessionOptions);
-	static accept(socket: WebSocket | WebSocketLike, options?: AcceptOptions): Session;
+	constructor(source: URL | WebSocketLike | string, options?: SessionOptions);
+	static accept(socket: WebSocketLike, options?: AcceptOptions): Session;
 	close(info?: CloseInfo): void;
 	readonly closed: Promise<CloseInfo>;
 	get congestionControl(): "default";
@@ -116,18 +116,26 @@ export interface WebSocketLike {
 	readonly bufferedAmount: number;
 	close(code?: number, reason?: string): void;
 	readonly extensions: string;
-	onclose: ((ev: {
-		code?: number;
-		reason?: string;
-	}) => void) | null;
-	onerror: ((ev: unknown) => void) | null;
-	onmessage: ((ev: {
-		data: unknown;
-	}) => void) | null;
-	onopen: ((ev: unknown) => void) | null;
+	onclose: null | {
+		handle(ev: {
+			code?: number;
+			reason?: string;
+		}): void;
+	}["handle"];
+	onerror: null | {
+		handle(ev: unknown): void;
+	}["handle"];
+	onmessage: null | {
+		handle(ev: {
+			data: unknown;
+		}): void;
+	}["handle"];
+	onopen: null | {
+		handle(ev: unknown): void;
+	}["handle"];
 	readonly protocol: string;
 	readonly readyState: number;
-	send(data: ArrayBufferLike | ArrayBufferView | string): void;
+	send(data: Uint8Array<ArrayBuffer>): void;
 	readonly url?: string;
 }
 

@@ -21,6 +21,9 @@
 	"exports": {
 		".": "./src/index.ts"
 	},
+	"engines": {
+		"node": ">=22.0.0"
+	},
 	"sideEffects": false,
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",

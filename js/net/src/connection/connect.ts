@@ -43,7 +43,7 @@ import * as Liveness from "./liveness.ts";
 import type { Opened, Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
-import { protocolOf, transportOf } from "./transport.ts";
+import { protocolOf, transportOf, type WebTransportLike } from "./transport.ts";
 
 // Default head start for WebTransport before attempting the WebSocket fallback.
 const DEFAULT_WEBSOCKET_DELAY = Duration.millis(200);
@@ -116,19 +116,31 @@ export interface CertificateHash {
 	/** @deprecated SHA-256 is the only algorithm, so this is ignored; omit it. */
 	algorithm?: "sha-256";
 	/** The SHA-256 certificate hash: raw bytes or a hex string. */
-	value: BufferSource | string;
+	value: ArrayBufferView<ArrayBuffer> | ArrayBuffer | string;
 }
 
 /**
- * WebTransport options extended with friendlier certificate pinning (hex hashes or a raw certificate).
+ * The W3C `WebTransportOptions` a dial takes, with friendlier certificate pinning (hex hashes or a raw certificate).
  * The subprotocols come from `versions`, shared with the WebSocket fallback.
  */
-export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
+export interface WebTransportProps {
 	/**
 	 * Race WebTransport where the runtime supports it. Defaults to `true`; `false` dials only the
 	 * WebSocket fallback, which probes its peer and so reports the session's `liveness`.
 	 */
 	enabled?: boolean;
+
+	/** Let the session share a pooled HTTP/3 connection. Defaults to `false`. */
+	allowPooling?: boolean;
+
+	/** What the browser's congestion control should favor. Defaults to `"low-latency"`. */
+	congestionControl?: "default" | "low-latency" | "throughput";
+
+	/**
+	 * Fail the WebTransport dial rather than run it without unreliable delivery, such as over HTTP/2.
+	 * The WebSocket fallback still races.
+	 */
+	requireUnreliable?: boolean;
 
 	/**
 	 * Pin the server to one or more SHA-256 certificate hashes. Each `value` may be raw
@@ -141,7 +153,7 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 	 * computed for you. Accepts a PEM string or raw DER bytes. Use this when you
 	 * have the certificate but not its precomputed fingerprint.
 	 */
-	serverCertificate?: string | BufferSource;
+	serverCertificate?: string | ArrayBufferView<ArrayBuffer> | ArrayBuffer;
 }
 
 // The partial draft-23 port is offered only when named.
@@ -408,7 +420,7 @@ export interface ConnectProps {
 	urlAuth?: boolean;
 
 	/**
-	 * Use a pre-existing WebTransport session instead of connecting; skips the
+	 * Use a pre-existing WebTransport session, or anything {@link WebTransportLike}, instead of connecting; skips the
 	 * WebTransport/WebSocket race. The publisher acquires the session's datagram
 	 * writer lock (`datagrams.writable.getWriter()`) for the session's lifetime,
 	 * so the caller must not hold it. Aborting via `signal`, or
@@ -419,7 +431,7 @@ export interface ConnectProps {
 	 * `webtransport` and `websocket` are ignored with a warning (deprecated; a future
 	 * release rejects them too).
 	 */
-	transport?: WebTransport;
+	transport?: WebTransportLike;
 }
 
 /** The options of a {@link connect} that dials. */
@@ -530,10 +542,10 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
  * @internal
  */
 export class Reached {
-	readonly transport: WebTransport;
+	readonly transport: WebTransportLike;
 	readonly tokens: readonly string[];
 
-	constructor(transport: WebTransport, tokens: readonly string[]) {
+	constructor(transport: WebTransportLike, tokens: readonly string[]) {
 		this.transport = transport;
 		this.tokens = tokens;
 	}
@@ -587,7 +599,7 @@ async function connectInner(
 	props: Omit<ConnectProps, "url">,
 	offered: Offer,
 	abort: Promise<void>,
-	reached?: WebTransport,
+	reached?: WebTransportLike,
 	signed = false,
 	setupDeadline?: { at: Instant; limit: Duration },
 ): Promise<[Opened, Presentation]> {
@@ -641,16 +653,14 @@ async function connectInner(
 		forgetWebSocket(server);
 	}
 
-	const protocol = protocolOf(session as WebTransport);
+	const protocol = protocolOf(session);
 	if (protocol && !offered.alpns.includes(protocol)) {
 		session.close();
 		throw new Error(`server selected an unoffered protocol: ${protocol}`);
 	}
 	// The remaining setup is identical whether the transport was raced or supplied.
 	const won = websocket && fallbackDial ? fallbackDial : dial;
-	const connection = await connectTransport(url, session as WebTransport, wiring(won), offered.setup).catch(
-		refusing(won),
-	);
+	const connection = await connectTransport(url, session, wiring(won), offered.setup).catch(refusing(won));
 	return [connection, won];
 }
 
@@ -677,7 +687,7 @@ async function dialRace(
 	props: Omit<ConnectProps, "url">,
 	offered: Offer,
 	abort: Promise<void>,
-): Promise<WebTransport | Qmux | undefined> {
+): Promise<WebTransportLike | undefined> {
 	// Stop transports after one connects or the caller aborts.
 	const { promise: raced, resolve: done } = Promise.withResolvers<void>();
 	const cancel = Promise.race([raced, abort]);
@@ -760,7 +770,7 @@ function refusing(presented: Presentation): (err: unknown) => never {
 
 async function connectTransport(
 	url: URL,
-	session: WebTransport,
+	session: WebTransportLike,
 	wiring: Omit<SessionProps, "liveness">,
 	setup: Lite.Version[],
 ): Promise<Opened> {
@@ -809,7 +819,7 @@ async function connectTransport(
 // A moq-lite version newer than 02 selected there continues as its ALPN would.
 async function negotiate(
 	url: URL,
-	session: WebTransport,
+	session: WebTransportLike,
 	wiring: SessionProps,
 	setup: Lite.Version[],
 ): Promise<Opened> {
@@ -862,14 +872,16 @@ function pemToDer(pem: string): Uint8Array<ArrayBuffer> {
  * pins. Accepts a PEM string or raw DER bytes. Matches the hex fingerprints a moq
  * server reports, so `Hex.fromBytes(await certificateHash(pem))` round-trips.
  */
-export async function certificateHash(cert: string | BufferSource): Promise<Uint8Array<ArrayBuffer>> {
+export async function certificateHash(
+	cert: string | ArrayBufferView<ArrayBuffer> | ArrayBuffer,
+): Promise<Uint8Array<ArrayBuffer>> {
 	const der = typeof cert === "string" ? pemToDer(cert) : cert;
 	const digest = await crypto.subtle.digest("SHA-256", der);
 	return new Uint8Array(digest);
 }
 
 // Close every transport the race opened other than `winner`.
-function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], winner: unknown): void {
+function closeLosers(contenders: Promise<WebTransportLike | undefined>[], winner: unknown): void {
 	for (const contender of contenders) {
 		void contender.then(
 			(transport) => {
@@ -901,7 +913,7 @@ async function hedgeWebTransport(
 	alpns: string[],
 	options?: WebTransportProps,
 	signal?: AbortSignal,
-): Promise<WebTransport | undefined> {
+): Promise<WebTransportLike | undefined> {
 	// Resolve pins (and fetch an http:// fingerprint) once, before the hedge delay starts, so a slow
 	// fingerprint fetch can't start a second dial and both dials share the one fetch.
 	const target = await resolveWebTransport(url, cancel, alpns, options);
@@ -933,7 +945,10 @@ async function hedgeWebTransport(
  * Wait until hedging is allowed (visible and not offline), or until `first` settles or `cancel`
  * fires first. Cleans up browser event listeners before returning.
  */
-async function waitForHedgeWindow(first: Promise<WebTransport | undefined>, cancel: Promise<void>): Promise<boolean> {
+async function waitForHedgeWindow(
+	first: Promise<WebTransportLike | undefined>,
+	cancel: Promise<void>,
+): Promise<boolean> {
 	if (!hiddenOrOffline()) return true;
 	const doc = globalThis.document;
 	const win = globalThis.window;
@@ -1037,7 +1052,10 @@ async function resolveWebTransport(
 	return { url: finalUrl, options: finalOptions };
 }
 
-async function dialWebTransport(target: WebTransportTarget, cancel: Promise<void>): Promise<WebTransport | undefined> {
+async function dialWebTransport(
+	target: WebTransportTarget,
+	cancel: Promise<void>,
+): Promise<WebTransportLike | undefined> {
 	const quic = new WebTransport(target.url, target.options);
 
 	// Both .ready and .closed reject on failure; catch .closed to avoid an unhandled rejection.
