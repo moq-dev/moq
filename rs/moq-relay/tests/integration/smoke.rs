@@ -175,8 +175,8 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 			.expect("publisher connect timeout")
 			.expect("publisher connect failed");
 	assert_eq!(
-		pub_connection.version(),
-		Some(expected_version),
+		pub_connection.live().unwrap().version,
+		expected_version,
 		"publisher negotiated stale version"
 	);
 
@@ -191,8 +191,8 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 			.expect("subscriber connect timeout")
 			.expect("subscriber connect failed");
 	assert_eq!(
-		sub_connection.version(),
-		Some(expected_version),
+		sub_connection.live().unwrap().version,
+		expected_version,
 		"subscriber negotiated stale version"
 	);
 
@@ -356,7 +356,7 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 		.await
 		.expect("connect timeout")
 		.expect("connect failed");
-		assert_eq!(connection.version(), Some(version));
+		assert_eq!(connection.live().unwrap().version, version);
 		assert_eq!(
 			announced_until(&mut announcements, "visible").await,
 			["visible"],
@@ -502,7 +502,7 @@ async fn relay_websocket_honors_server_version() {
 		.await
 		.expect("allowed client connect timeout")
 		.expect("allowed client connect failed");
-	assert_eq!(session.version(), Some(allowed));
+	assert_eq!(session.live().unwrap().version, allowed);
 
 	drop(session);
 	web_handle.abort();

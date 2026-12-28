@@ -515,8 +515,8 @@ async fn admits_and_reports_the_session() {
 		let connect = script.connected();
 		assert_eq!(connect.node, "test-relay");
 		assert_eq!(connect.transport, reported);
-		assert_eq!(pub_session.transport(), Some(transport));
-		assert_eq!(sub_session.transport(), Some(transport));
+		assert_eq!(pub_session.live().unwrap().transport, transport);
+		assert_eq!(sub_session.live().unwrap().transport, transport);
 		assert_eq!(connect.path, "/room");
 		assert_eq!(connect.query.as_deref(), Some("jwt=token"));
 		assert!(connect.remote.is_some_and(|addr| addr.ip().is_loopback()));

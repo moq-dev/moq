@@ -29,7 +29,7 @@ async fn dual_stack_stream_listeners_accept_ipv4_peers() {
 			request.ok().await.unwrap()
 		};
 		let (connection, _session) = tokio::join!(dial, accept);
-		assert_eq!(connection.transport(), Some(transport));
+		assert_eq!(connection.live().unwrap().transport, transport);
 	}
 }
 

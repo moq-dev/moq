@@ -762,9 +762,10 @@ fn disconnected(phase: &Phase) -> bool {
 /// Wait for a reconnect loop's phase to match `want`, failing with what it reached instead.
 async fn expect_phase(reconnect: &moq_tokio::Connection, want: fn(&Phase) -> bool, who: &str) {
 	let monitor = reconnect.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.watch();
+	let mut seen = watch.current();
 	while !want(&seen.phase) {
-		seen = kio::clock::timeout(TIMEOUT, monitor.state_changed(seen.revision))
+		seen = kio::clock::timeout(TIMEOUT, watch.changed())
 			.await
 			.unwrap_or_else(|_| panic!("{who}: still {:?} after {TIMEOUT:?}", seen.phase))
 			.unwrap_or_else(|err| panic!("{who}: reconnect loop gave up: {err}"));

@@ -603,8 +603,9 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	// ── no GOAWAY cascade to the downstream subscriber ───────────────────
 	assert!(
 		sub_connection
-			.draining()
+			.live()
 			.expect("connected")
+			.draining
 			.poll(&kio::Waiter::noop())
 			.is_pending(),
 		"BOTTOM must not propagate the upstream GOAWAY downstream"
@@ -720,8 +721,8 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 		server_session.poll_closed(&kio::Waiter::noop()).is_pending(),
 		"the only session serving closed"
 	);
-	let monitor = connection.monitor();
-	let state = monitor.state();
+	let mut watch = connection.monitor().watch();
+	let state = watch.current();
 	assert!(
 		matches!(state.phase, moq_tokio::connection::Phase::Migrating { .. }),
 		"{state:?}"
@@ -729,7 +730,7 @@ async fn a_drained_session_outlives_a_replacement_dial_that_hangs_inner() {
 
 	// The peer's own deadline is what ends it.
 	server_session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-	let state = within("the client goes offline", monitor.state_changed(state.revision))
+	let state = within("the client goes offline", watch.changed())
 		.await
 		.expect("the client keeps dialing");
 	assert!(

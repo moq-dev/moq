@@ -143,7 +143,10 @@ async fn fetch_from(
 		// arriving in parallel is never missed if the peer does not yet serve `path`.
 		let mut following = consumer.follow(path, None)?;
 
-		let direct = match connection.as_ref().and_then(|conn| conn.consume_broadcast(path).ok()) {
+		let direct = match connection
+			.as_ref()
+			.and_then(|conn| conn.live()?.consume_broadcast(path).ok())
+		{
 			Some(broadcast) => {
 				let binding = moq_mux::Source::new(consumer.clone(), broadcast).bind(None)?;
 				fetch_group(&binding, &args.track, args.group).await.ok()

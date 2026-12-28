@@ -20,13 +20,13 @@ const MOVED_ANY: SocketAddr = SocketAddr::new(MOVED, 0);
 
 /// The address the server sees `connection` at once it is no longer `before`.
 async fn moved(connection: &Connection, before: SocketAddr) -> SocketAddr {
-	let monitor = connection.monitor();
+	let mut watch = connection.monitor().watch();
+	let mut state = watch.current();
 	loop {
-		let state = observed(connection).await;
-		match state.observed_address {
-			Some(addr) if addr != before => return addr,
-			_ => monitor.state_changed(state.revision).await.unwrap(),
-		};
+		if let Some(addr) = state.observed_address.filter(|addr| *addr != before) {
+			return addr;
+		}
+		state = watch.changed().await.unwrap();
 	}
 }
 

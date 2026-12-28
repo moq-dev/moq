@@ -13,7 +13,7 @@ use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
 
-use moq_tokio::connection::{Monitor, Observation, Phase};
+use moq_tokio::connection::{Monitor, Phase};
 
 use super::MoqSink as Element;
 
@@ -460,10 +460,10 @@ async fn forward_registered(
 		mut recv_bandwidth,
 		monitor,
 	} = reconnect;
-	let mut connection_stats = monitor.clone();
-	// None until the first observation, which reports too: a session may connect before
-	// registration ends.
-	let mut previous = None;
+	let mut watch = monitor.lifecycle();
+	// Report the initial observation too, since a session may connect before registration ends.
+	let mut initial = Some(watch.current());
+	let mut connection_stats = monitor;
 
 	loop {
 		tokio::select! {
@@ -472,9 +472,13 @@ async fn forward_registered(
 			// closed sources for this select while the state wake delivers the terminal reason.
 			biased;
 
-			result = next_state(&monitor, previous) => match result {
+			result = async {
+				match initial.take() {
+					Some(state) => Ok(state),
+					None => watch.changed().await,
+				}
+			} => match result {
 				Ok(observed) if !matches!(observed.phase, Phase::Closed { .. }) => {
-					previous = Some(observed.lifecycle_revision);
 					// A GOAWAY's migration still serves on the old session.
 					let (connection, version) = match &observed.phase {
 						Phase::Connected { version, .. } | Phase::Migrating { version, .. } => {
@@ -495,7 +499,7 @@ async fn forward_registered(
 					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
 					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
 					// the task before the task ends. The loop closes its phase before its channel.
-					let Phase::Closed { failure: Some(err), .. } = monitor.state().phase else {
+					let Phase::Closed { failure: Some(err), .. } = watch.current().phase else {
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became
@@ -540,14 +544,6 @@ impl Watched {
 			recv_bandwidth: connecting.recv_bandwidth(),
 			monitor: connecting.monitor(),
 		}
-	}
-}
-
-/// The connection's state at once the first time, then once it changes from revision `after`.
-async fn next_state(monitor: &Monitor, after: Option<u64>) -> moq_tokio::Result<Observation> {
-	match after {
-		None => Ok(monitor.state()),
-		Some(after) => monitor.lifecycle_changed(after).await,
 	}
 }
 

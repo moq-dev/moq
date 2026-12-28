@@ -738,12 +738,13 @@ mod tests {
 			.await
 			.expect("trusted dial timed out")
 			.expect("trusted dial failed");
-		assert_eq!(session.transport(), Some(crate::Transport::Tls));
+		let live = session.live().unwrap();
+		assert_eq!(live.transport, crate::Transport::Tls);
 		let (_server, _accepted, alpn) = kio::clock::timeout(Duration::from_secs(5), accept)
 			.await
 			.expect("accept timed out")
 			.expect("accept task panicked");
-		let expected = format!("qmux-02.{}", session.version().unwrap().alpn());
+		let expected = format!("qmux-02.{}", live.version.alpn());
 		assert_eq!(alpn, Some(expected));
 	}
 

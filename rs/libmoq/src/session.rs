@@ -455,14 +455,15 @@ impl Session {
 		monitor: &moq_tokio::connection::Monitor,
 	) -> Result<(), Error> {
 		// The loop may have moved before we got here; the untouched initial state says nothing.
-		let mut state = monitor.state();
+		let mut watch = monitor.lifecycle();
+		let mut state = watch.current();
 		let initial = matches!(state.phase, Phase::Connecting { failure: None, .. }) && state.connects == 0;
 		let closed = |state: &moq_tokio::connection::Observation| matches!(state.phase, Phase::Closed { .. });
 		if !initial && !closed(&state) {
 			callback.call(&Lifecycle::observed(state.clone()));
 		}
 		while !closed(&state) {
-			let Ok(next) = monitor.lifecycle_changed(state.lifecycle_revision).await else {
+			let Ok(next) = watch.changed().await else {
 				break;
 			};
 			state = next;

@@ -69,7 +69,9 @@ async fn a_verified_dial_reports_the_server() {
 	] {
 		let connection = dial(&client, url.clone()).await;
 		let identity = connection
-			.peer_identity()
+			.live()
+			.unwrap()
+			.peer_identity
 			.unwrap_or_else(|| panic!("{url}: no server identity"));
 		assert_eq!(identity.fingerprint().as_ref(), Some(&leaf), "{url}");
 		assert_eq!(identity.name().as_deref(), Some("localhost"), "{url}");
@@ -115,8 +117,8 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	insecure.tls.insecure = Some(true);
 	let insecure = insecure.init(Default::default()).unwrap();
 	let connection = dial(&insecure, format!("moqt://127.0.0.1:{quic}/")).await;
-	assert!(connection.transport().is_some());
-	assert!(connection.peer_identity().is_none(), "insecure verified a server");
+	let live = connection.live().unwrap();
+	assert!(live.peer_identity.is_none(), "insecure verified a server");
 
 	// An `http://` dial pins the fingerprint a plaintext fetch returned.
 	tokio::spawn(async move {
@@ -135,9 +137,10 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	bootstrap.websocket.enabled = Some(false);
 	let bootstrap = bootstrap.init(Default::default()).unwrap();
 	let connection = dial(&bootstrap, format!("http://127.0.0.1:{quic}/")).await;
-	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebTransport));
+	let live = connection.live().unwrap();
+	assert_eq!(live.transport, moq_tokio::Transport::WebTransport);
 	assert!(
-		connection.peer_identity().is_none(),
+		live.peer_identity.is_none(),
 		"a fingerprint fetched over plaintext verified a server"
 	);
 
@@ -155,11 +158,8 @@ async fn an_unauthenticated_dial_reports_no_server() {
 	let client = moq_tokio::connect::Config::default().init(Default::default()).unwrap();
 	for url in [format!("tcp://127.0.0.1:{tcp}/"), format!("ws://127.0.0.1:{ws_port}/")] {
 		let connection = dial(&client, url.clone()).await;
-		assert!(connection.transport().is_some(), "{url}");
-		assert!(
-			connection.peer_identity().is_none(),
-			"{url}: plaintext verified a server"
-		);
+		let live = connection.live().unwrap_or_else(|| panic!("{url}"));
+		assert!(live.peer_identity.is_none(), "{url}: plaintext verified a server");
 	}
 }
 

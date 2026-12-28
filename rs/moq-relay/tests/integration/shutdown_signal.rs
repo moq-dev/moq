@@ -157,7 +157,7 @@ async fn sigint_drains_sessions_before_exiting_inner() {
 	let client = client(Vec::new());
 
 	let connection = connect(&client, port).await;
-	let draining = connection.draining().expect("connected");
+	let draining = connection.live().expect("connected").draining;
 	// The one-shot client leaves on the GOAWAY; this peer is what keeps the drain
 	// open for its whole window.
 	let _straggler = straggler(port, &mut shutdown).await;
@@ -186,7 +186,7 @@ async fn a_signal_right_after_ready_drains_inner() {
 	ready.wait().await.expect("relay ready");
 
 	let connection = connect(&client(Vec::new()), port).await;
-	let draining = connection.draining().expect("connected");
+	let draining = connection.live().expect("connected").draining;
 	// SAFETY: raise has no memory-safety preconditions. Nothing else here listens
 	// for SIGTERM, so in a process of its own (nextest) the relay's handler is all
 	// that keeps this from killing the test.
@@ -267,7 +267,7 @@ async fn an_embedder_drains_on_its_trigger_inner() {
 	let client = client(Vec::new());
 
 	let connection = connect(&client, port).await;
-	let draining = connection.draining().expect("connected");
+	let draining = connection.live().expect("connected").draining;
 	let _straggler = straggler(port, &mut shutdown).await;
 
 	// The embedder decides when.
@@ -312,7 +312,7 @@ async fn a_session_arriving_mid_drain_gets_what_is_left_inner() {
 	let client = client(vec!["moq-transport-18".parse().expect("parse version")]);
 
 	let established = connect(&client, port).await;
-	let draining = established.draining().expect("connected");
+	let draining = established.live().expect("connected").draining;
 	// Keeps the relay up for the arrival below once `established` leaves.
 	let _straggler = straggler(port, &mut shutdown).await;
 	trigger.start();
@@ -327,7 +327,7 @@ async fn a_session_arriving_mid_drain_gets_what_is_left_inner() {
 	// Reconnecting, so the GOAWAY that lands with the relay's acceptance leaves the drained
 	// session readable as the predecessor, where a one-shot loop ends on it.
 	let arrival = connect(&client.clone().with_reconnect(true), port).await;
-	let draining = arrival.draining().expect("connected");
+	let draining = arrival.live().expect("connected").draining;
 	let goaway = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("an arrival mid-drain was not sent a GOAWAY")
@@ -431,7 +431,7 @@ async fn a_trigger_before_run_keeps_the_deadline_inner() {
 		.expect("advance to just before the deadline");
 	let arrival = client(vec!["moq-transport-18".parse().expect("parse version")]).with_reconnect(true);
 	let arrival = connect(&arrival, port).await;
-	let draining = arrival.draining().expect("connected");
+	let draining = arrival.live().expect("connected").draining;
 	let goaway = kio::wait(|waiter| draining.poll(waiter))
 		.await
 		.expect("arrival closed without a GOAWAY");
@@ -494,16 +494,14 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 	}
 
 	let monitor = publisher.monitor();
-	let mut state = monitor.state();
+	let mut watch = monitor.watch();
+	let mut state = watch.current();
 	trigger.start();
 	// Let two sessions see GOAWAY, with more than a retry window between them.
 	// Each observation means the reconnect policy has armed its backoff.
 	for connects in 1..=2 {
 		while state.connects < connects || !matches!(state.phase, Phase::Migrating { .. }) {
-			state = monitor
-				.state_changed(state.revision)
-				.await
-				.expect("publisher gave up during drain");
+			state = watch.changed().await.expect("publisher gave up during drain");
 		}
 		clock.advance(DRAIN_TIMEOUT / 2).expect("advance the drain clock");
 		if connects == 1 {
@@ -519,10 +517,7 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 	// sees a refusal. Keep its retry budget frozen until the replacement is bound.
 	dials.next().await.expect("dial after shutdown").present(Vec::new());
 	while monitor.failure().is_none() {
-		state = monitor
-			.state_changed(state.revision)
-			.await
-			.expect("publisher gave up before restart");
+		watch.changed().await.expect("publisher gave up before restart");
 	}
 
 	let mut config = relay_config();

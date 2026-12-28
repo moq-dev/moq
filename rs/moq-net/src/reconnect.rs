@@ -404,7 +404,7 @@ pub enum Action<A, E> {
 	Established(Box<Session>),
 	/// Drop the dial or probe in flight: it ran out its deadline, which already counted as
 	/// its failure, the predecessor's peer redirected while it headed for that peer, or
-	/// [`Reconnect::set_targets`] replaced what it was for.
+	/// [`Reconnect::set_targets`] or [`Reconnect::redial`] superseded it.
 	Abandon,
 	/// The [`predecessor`](Reconnect::predecessor) serves while a replacement is dialed: the
 	/// live session got a GOAWAY or left a fallback and now drains as it, or the replacement
@@ -435,6 +435,7 @@ pub enum Action<A, E> {
 /// [`Error`] a session closes with and the [`Failure`]s the policy decides on.
 pub struct Reconnect<A, E> {
 	core: Policy<A, E>,
+	redial: bool,
 }
 
 type Policy<A, E> = Core<A, E, Watched, dials::Pending<E>, auth::Dial, Runtime<A, E>>;
@@ -807,6 +808,7 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 		};
 		Ok(Self {
 			core: Core::new(config, targets, now, io)?,
+			redial: false,
 		})
 	}
 
@@ -839,6 +841,9 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 
 	/// Advance to `now`, returning what the caller must do next.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Action<A, E> {
+		if std::mem::take(&mut self.redial) {
+			self.core.redial(now);
+		}
 		match self.core.poll(now, waiter) {
 			Step::Dial(dial) => Action::Dial(dial),
 			Step::Probe(probe) => Action::Probe(probe),
@@ -895,6 +900,16 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 	/// to it.
 	pub fn probed(&mut self, now: Instant, result: Result<(), E>) -> bool {
 		self.core.probed(now, result)
+	}
+
+	/// Request a fresh dial, for example after a network or credential change.
+	///
+	/// Poll again immediately. A backoff wakes without extending its retry window, a pending
+	/// dial restarts within that window (drop it on [`Action::Abandon`]), and a serving session hands over under
+	/// the usual pacing and drain rules. The next dial takes fresh credentials and respects
+	/// the peer's redirect. Does nothing in one-shot mode or after [`Action::Done`].
+	pub fn redial(&mut self) {
+		self.redial = true;
 	}
 
 	/// Hand the live session over to a successor, such as to present renewed tokens.
@@ -1344,11 +1359,44 @@ where
 		true
 	}
 
+	fn redial(&mut self, now: Instant) {
+		if self.config.once {
+			return;
+		}
+		let waiter = kio::Waiter::noop();
+		match &mut self.phase {
+			// Expire the wait, keeping the normal retry deadline check in poll.
+			Phase::Backoff { until, .. } => *until = Instant::ZERO,
+			// An answer or GOAWAY might already be waiting to establish this session.
+			// Publish it first and let the peer's redirect take precedence.
+			Phase::Live(live)
+				if live.stage.established()
+					|| self.io.accepted(&live.session, &waiter)
+					|| matches!(self.io.goaway(&live.session, &waiter), Poll::Ready(Ok(_))) =>
+			{
+				self.handover()
+			}
+			// An in-flight walk may finish past the window, but cannot restart.
+			_ if self
+				.config
+				.backoff
+				.timeout
+				.is_some_and(|window| now.saturating_duration_since(self.retry.start) >= window) => {}
+			Phase::Live(live) => {
+				// As for a target update, release the unanswered session's auth before redialing.
+				self.io.timeout(&live.session);
+				self.phase = Phase::Start;
+			}
+			Phase::Signing { .. } | Phase::Dialing(_) => {
+				self.abandon = matches!(self.phase, Phase::Dialing(_));
+				self.walk = None;
+				self.phase = Phase::Start;
+			}
+			Phase::Start | Phase::Next { .. } | Phase::Done => {}
+		}
+	}
+
 	/// Hand the live session over to a successor; see [`Reconnect::handover`].
-	#[cfg_attr(
-		not(any(test, feature = "test-support")),
-		expect(dead_code, reason = "quest/0.24/connection-credential-switch.md calls it")
-	)]
 	fn handover(&mut self) {
 		// Connecting once, there is no successor to dial.
 		if self.config.once {

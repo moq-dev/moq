@@ -1130,6 +1130,74 @@ async fn a_restored_target_fails_back() {
 	assert_eq!(dial(&mut rig.machine).await.target(), &url(FIRST));
 }
 
+#[kio::test]
+async fn redial_wakes_backoff_without_extending_the_retry_window() {
+	let mut machine = established(policy(config(INITIAL, Some(INITIAL)), &[FIRST]));
+	dial(&mut machine).await;
+	machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+	expect(&mut machine, &["retrying"]).await;
+	let now = kio::clock::now();
+	machine.redial();
+	assert_eq!(dial(&mut machine).await.target(), &url(FIRST));
+	assert_eq!(kio::clock::now(), now);
+	machine.failed(now, TestError::Dial, Verdict::Retry);
+	expect(&mut machine, &["retrying"]).await;
+	kio::clock::sleep(INITIAL).await;
+	machine.redial();
+	expect(&mut machine, &["done"]).await;
+	machine.redial();
+	assert!(matches!(
+		machine.poll(kio::clock::now(), &kio::Waiter::noop()),
+		Action::Wait(None)
+	));
+}
+
+#[kio::test]
+async fn redial_leaves_an_in_flight_dial_to_finish_past_the_window() {
+	let mut rig = Rig::new(config(INITIAL, Some(INITIAL)));
+	rig.expect(&["dial"]).await;
+	let deadline = rig.waits();
+	kio::clock::sleep(INITIAL).await;
+	rig.machine.redial();
+	assert_eq!(rig.waits(), deadline);
+	rig.connect().await;
+	rig.expect(&["established"]).await;
+}
+
+#[kio::test]
+async fn redial_honors_a_redirect_before_the_credential_answer() {
+	let mut rig = Rig::new(config(INITIAL, None));
+	rig.expect(&["dial"]).await;
+	let _held = rig
+		.connect_over(Link {
+			withhold: true,
+			..Default::default()
+		})
+		.await;
+	rig.goaway(REDIRECT);
+	let draining = rig.clients[0].draining();
+	kio::wait(|waiter| draining.poll(waiter)).await.unwrap();
+	rig.machine.redial();
+	// The early redirect still pays the normal backoff for a young session.
+	rig.expect(&["established", "migrating", "retrying"]).await;
+	assert!(rig.waits().unwrap() > kio::clock::now());
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT));
+}
+
+#[kio::test]
+async fn redial_restarts_a_redirected_dial_and_keeps_its_predecessor() {
+	let mut rig = serving(config(INITIAL, None), TargetSwitch::Keep, &[FIRST]).await;
+	rig.goaway(REDIRECT);
+	rig.expect(&["migrating", "dial"]).await;
+	rig.machine.redial();
+	rig.machine.redial();
+	rig.expect(&["abandon"]).await;
+	assert_eq!(dial(&mut rig.machine).await.target(), &url(REDIRECT));
+	assert_eq!(rig.machine.predecessor().unwrap().0, &rig.clients[0]);
+	rig.connect().await;
+	rig.expect(&["established", "retired"]).await;
+}
+
 /// Replacing targets during backoff starts the replacement walk without waiting for the old
 /// delay, under a fresh retry window.
 #[kio::test]
@@ -1841,6 +1909,7 @@ async fn connecting_once_never_moves() {
 	kio::clock::sleep(PROBE_MAX * 2).await;
 	assert_eq!(rig.waits(), None, "probed");
 	rig.machine.handover();
+	rig.machine.redial();
 	rig.rests().await;
 }
 

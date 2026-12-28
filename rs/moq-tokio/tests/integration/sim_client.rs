@@ -63,7 +63,7 @@ fn transports() {
 				.await
 				.unwrap_or_else(|_| panic!("{scheme} seed {seed}: the track never finished"));
 				assert_eq!(groups, (0..GROUPS).collect::<Vec<_>>(), "{scheme} seed {seed}");
-				assert_eq!(connection.transport(), Some(transport), "{scheme} seed {seed}");
+				assert_eq!(connection.live().unwrap().transport, transport, "{scheme} seed {seed}");
 			});
 		}
 	}

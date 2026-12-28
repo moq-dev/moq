@@ -49,7 +49,3 @@ Public API: none beyond the accessor under Waiting (CLI behavior improvement, ze
 ## Hosts
 
 - linux - `NETLINK_ROUTE` address watcher and network-namespace integration test are Linux-only
-
-## Related
-
-- [Stateful Monitor watch cursors, atomic Connection::live snapshot, and Connection::redial in moq-tokio](/quest/0.23/tokio-connection-monitor-live.md) - sibling `moq-tokio` reconnect wakeup/handover API

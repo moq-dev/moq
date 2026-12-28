@@ -1231,7 +1231,7 @@ impl Serve {
 ///
 /// Returned by MoQ's `server::Request::peer_identity` when a client presented a
 /// certificate under its [`ClientAuth`], and by MoQ's
-/// `Connection::peer_identity` for the server a dial verified. Built for a
+/// `Connection::live()?.peer_identity` for the server a dial verified. Built for a
 /// listener outside this crate by [`Serve::peer`], and for a dialer by [`Connect::peer`]. Owns the chain (leaf first) so
 /// callers can inspect it, e.g. [`expiry`](Self::expiry).
 #[derive(Debug, Clone)]

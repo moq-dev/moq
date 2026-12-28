@@ -4,6 +4,31 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Watch connection changes and sample one session ([#14761](https://github.com/moq-dev/moq/pull/14761))
+
+Replace `Monitor::state_changed(after)` and `Observation::revision` with a cursor from
+`monitor.watch()`. For lifecycle changes alone, replace `Monitor::lifecycle_changed(after)`
+and `Observation::lifecycle_revision` with `monitor.lifecycle()`. Each cursor starts at the
+current state. Reading it or receiving a change advances only that cursor.
+
+```rust
+let mut watch = connection.monitor().lifecycle();
+let mut state = watch.current();
+while !matches!(state.phase, moq_tokio::connection::Phase::Closed { .. }) {
+    state = watch.changed().await?;
+}
+```
+
+Poll-based code can call `watch.poll_changed(waiter)`. Keep `monitor.state()` for a
+one-off observation. `Client::connect` still returns `Connecting`.
+
+Replace the six session-specific calls on `Connection` with one `connection.live()`.
+Handle `None` once when offline. With `Some(live)`, read `live.version`, `live.transport`,
+`live.observed_address`, `live.peer_identity`, and `live.draining` in place of the methods
+of the same names. The address and identity remain optional. Use `live.consume_broadcast(path)?`
+for a direct read and `live.stats` for statistics from that same session. Take a new snapshot
+after a handover or reconnect. Holding a snapshot leaves the session free to close.
+
 ### `Log::init` returns the level handle ([#14723](https://github.com/moq-dev/moq/pull/14723))
 
 `Log::init` returns `Result<LogHandle>` instead of `Result<()>`, and `Log::init_handle` is removed:

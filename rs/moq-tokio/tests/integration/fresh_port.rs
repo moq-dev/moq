@@ -211,25 +211,25 @@ pub(crate) async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_ne
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	proxy.blocked.lock().unwrap().insert(source);
 	let monitor = connection.monitor();
-	let revision = monitor.state().lifecycle_revision;
+	let mut watch = monitor.lifecycle();
 	drop(session);
-	monitor.lifecycle_changed(revision).await.unwrap();
+	watch.changed().await.unwrap();
 }
 
 /// Wait until `connection` serves on a session again.
 pub(crate) async fn reconnected(connection: &Connection) {
 	let monitor = connection.monitor();
-	let mut state = monitor.state();
+	let mut watch = monitor.lifecycle();
+	let mut state = watch.current();
 	while !matches!(state.phase, moq_tokio::connection::Phase::Connected { .. }) {
-		state = monitor.lifecycle_changed(state.lifecycle_revision).await.unwrap();
+		state = watch.changed().await.unwrap();
 	}
 }
 
 /// Wait until the reconnect loop observes its next failed dial.
 pub(crate) async fn fail(connection: &Connection) {
 	let monitor = connection.monitor();
-	let before = monitor.state().lifecycle_revision;
-	let state = monitor.lifecycle_changed(before).await.unwrap();
+	let state = monitor.lifecycle().changed().await.unwrap();
 	assert!(matches!(
 		state.phase,
 		moq_tokio::connection::Phase::Connecting { failure: Some(_), .. }
@@ -239,9 +239,10 @@ pub(crate) async fn fail(connection: &Connection) {
 
 pub(crate) async fn observed(connection: &Connection) -> moq_tokio::connection::Observation {
 	let monitor = connection.monitor();
-	let mut state = monitor.state();
+	let mut watch = monitor.watch();
+	let mut state = watch.current();
 	while state.observed_address.is_none() {
-		state = monitor.state_changed(state.revision).await.unwrap();
+		state = watch.changed().await.unwrap();
 	}
 	state
 }
@@ -257,17 +258,20 @@ fn a_rebinding_wakes_the_monitor_without_a_redial() {
 		let (before, _session) = sessions.recv().await.unwrap();
 		let initial = observed(&connection).await;
 		assert_eq!(initial.observed_address, Some(before));
-		let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(initial.lifecycle_revision));
+		let mut watch = monitor.watch();
+		let mut lifecycle = monitor.lifecycle();
+		let mut lifecycle = std::pin::pin!(lifecycle.changed());
 		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 		proxy.rebind.store(true, Ordering::Relaxed);
-		let broadcast = connection.consume_broadcast("cam").unwrap();
+		let live = connection.live().unwrap();
+		let broadcast = live.consume_broadcast("cam").unwrap();
 		// Our peer publishes nothing. The request alone exercises the new mapping.
 		assert!(broadcast.track("live").unwrap().subscribe(None).await.is_err());
-		let changed = monitor.state_changed(initial.revision).await.unwrap();
+		let changed = watch.changed().await.unwrap();
 		assert_eq!(changed.connects, initial.connects);
-		assert_eq!(changed.lifecycle_revision, initial.lifecycle_revision);
+		assert_eq!(live.observed_address, Some(before));
 		assert_ne!(changed.observed_address.unwrap(), before);
-		assert_eq!(changed.observed_address, connection.observed_address());
+		assert_eq!(changed.observed_address, connection.live().unwrap().observed_address);
 		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 	});
 }
@@ -286,9 +290,10 @@ fn a_redirect_switches_the_monitors_observed_address() {
 			.goaway(moq_net::goaway::Goaway::redirect(format!("moqt://{peer}/")))
 			.unwrap();
 		let (direct, _second) = sessions.recv().await.unwrap();
-		let mut state = monitor.state();
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
 		while state.connects == 1 || state.observed_address.is_none() {
-			state = monitor.state_changed(state.revision).await.unwrap();
+			state = watch.changed().await.unwrap();
 		}
 		assert_ne!(proxied, direct);
 		assert_eq!(monitor.observed_address(), Some(direct));
@@ -320,7 +325,7 @@ fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
 		let (after, recovered_session) = sessions.recv().await.unwrap();
 		assert_ne!(before, after);
 		assert_eq!(observed(&reconnect).await.observed_address, Some(after));
-		assert_eq!(reconnect.observed_address(), Some(after));
+		assert_eq!(reconnect.live().unwrap().observed_address, Some(after));
 		assert_eq!(healthy.connects(), 1);
 		assert_eq!(reconnect.connects(), 2);
 		assert!(matches!(
@@ -357,9 +362,9 @@ fn a_dropped_session_keeps_its_port() {
 			// Past the healthy bar, so the end is retried rather than ending the loop.
 			kio::clock::sleep(Duration::from_secs(1)).await;
 			let monitor = reconnect.monitor();
-			let revision = monitor.state().revision;
+			let mut watch = monitor.watch();
 			drop(session);
-			monitor.state_changed(revision).await.unwrap();
+			watch.changed().await.unwrap();
 			reconnected(&reconnect).await;
 			(_, session) = sessions.recv().await.unwrap();
 		}
@@ -465,9 +470,9 @@ fn a_failed_socket_allocation_keeps_the_old_port_available_for_redial() {
 			clock.advance(Duration::from_secs(1)).unwrap();
 			blocked.store(true, Ordering::Relaxed);
 			let monitor = reconnect.monitor();
-			let revision = monitor.state().lifecycle_revision;
+			let mut watch = monitor.lifecycle();
 			drop(session);
-			socket_step(&clock, monitor.lifecycle_changed(revision)).await.unwrap();
+			socket_step(&clock, watch.changed()).await.unwrap();
 
 			let mut limit = libc::rlimit {
 				rlim_cur: 0,

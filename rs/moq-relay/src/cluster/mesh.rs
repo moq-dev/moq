@@ -138,12 +138,12 @@ impl Dialer {
 	pub(super) fn connect(self, id: u64, tokens: Vec<moq_net::auth::Token>) -> Leg {
 		let client = self.client.clone().with_credentials(tokens.clone());
 		let connecting = client.connect(self.addrs.clone());
-		let monitor = connecting.monitor();
-		let observation = monitor.state();
+		let mut watch = connecting.monitor().watch();
+		let observation = watch.current();
 		Leg {
 			id,
 			connecting,
-			monitor,
+			watch,
 			observation,
 			granted: tokens,
 			dialer: self,

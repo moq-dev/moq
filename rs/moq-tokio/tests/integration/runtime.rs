@@ -93,7 +93,7 @@ fn sessions_without_a_runtime() {
 				.connect(url.parse::<url::Url>().unwrap())
 				.await
 				.unwrap_or_else(|err| panic!("failed to connect to {url}: {err}"));
-			assert_eq!(connection.version(), Some(newest), "{url}");
+			assert_eq!(connection.live().unwrap().version, newest, "{url}");
 
 			announced.next().await.expect("origin closed");
 			let broadcast = consumer

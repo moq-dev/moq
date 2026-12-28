@@ -33,7 +33,7 @@ async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<I
 			let (_client, connection) = connect_once(client, url)
 				.await
 				.unwrap_or_else(|err| panic!("{scheme} {version} connect failed: {err}"));
-			assert_eq!(connection.version(), Some(version), "{scheme} {version}");
+			assert_eq!(connection.live().unwrap().version, version, "{scheme} {version}");
 			viewer.receive(b"hello").await;
 		});
 	}
@@ -199,7 +199,7 @@ async fn broadcast_websocket_direct_and_fallback() {
 				.unwrap()
 				.with_subscriber(viewer.origin.clone());
 			let (_client, connection) = connect_once(client, url).await.expect("client connect failed");
-			assert_eq!(connection.version(), Some(newest), "{scheme}");
+			assert_eq!(connection.live().unwrap().version, newest, "{scheme}");
 			viewer.receive(b"hello").await;
 			drop(connection);
 		};
@@ -475,8 +475,8 @@ async fn goaway_test(scheme: &str, version: &str, wire_timeout: Option<Duration>
 	let track = viewer.receive(b"pre-goaway").await;
 
 	// Take the drain handle while the session is still up. Honoring a GOAWAY ends a
-	// one-shot connection, so `draining()` is `None` once the notice actually lands.
-	let draining = connection.draining().expect("connected");
+	// one-shot connection, so `live()` is `None` once the notice actually lands.
+	let draining = connection.live().expect("connected").draining;
 	let deadline = Duration::from_secs(5);
 	session
 		.goaway(moq_net::goaway::Goaway::redirect("https://elsewhere.example/").with_timeout(Some(deadline)))

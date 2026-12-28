@@ -36,7 +36,7 @@
 //!     }
 //! });
 //!
-//! // Then wait on `Monitor::lifecycle_changed` for `Transport::WebTransport`.
+//! // Use a cursor from `Monitor::lifecycle` to watch for `Transport::WebTransport`.
 //! # }
 //! ```
 //!

@@ -84,6 +84,28 @@ test("two handles on one URL share a connection and an origin", async () => {
 	second.close();
 });
 
+test("redial hands over the shared session while retry leaves it alone", async () => {
+	const dials = stubTransports();
+	const first = new Connection({ url });
+	const second = new Connection({ url });
+	await advance(1000);
+	const origin = second.origin.peek();
+	first.retry();
+	await advance();
+	expect(dials.count()).toBe(1);
+	first.redial();
+	first.redial();
+	await advance();
+	expect(dials.count()).toBe(2);
+	expect(second.status.peek()).toBe("connected");
+	expect(second.origin.peek()).toBe(origin);
+	first.close();
+	first.redial();
+	await advance(1000);
+	expect(dials.count()).toBe(2);
+	second.close();
+});
+
 test("urlAuth: false is the default carrier, so it shares; true needs a private loop", async () => {
 	const dials = stubTransports();
 

@@ -81,6 +81,9 @@ pub enum Event {
 	Backoff,
 	/// The handover cap expired.
 	Retire,
+	/// The caller asked to restart a dial or wake backoff.
+	#[cfg(feature = "_model")]
+	Redial,
 }
 
 /// The configured addresses a caller may set, in dial order.
@@ -841,6 +844,20 @@ impl Model {
 			) {
 			out.push(Event::Handover);
 		}
+		// A serving session or an answer already latched takes the Handover transition.
+		#[cfg(feature = "_model")]
+		if self.core.io.mode != Mode::Direct
+			&& match &self.core.phase {
+				Phase::Signing { .. } | Phase::Dialing(_) => true,
+				Phase::Live(live) => {
+					let link = self.core.io.links[live.session];
+					!live.stage.established() && !link.accepted && !matches!(link.notice, Notice::Received(_))
+				}
+				Phase::Backoff { until, .. } => *until > now(),
+				_ => false,
+			} {
+			out.push(Event::Redial);
+		}
 		#[cfg(feature = "_model")]
 		if self.updates_left > 0
 			&& self.core.io.mode != Mode::Direct
@@ -1065,6 +1082,15 @@ impl Model {
 			Event::Handover => {
 				core.handover();
 				self.oracle.asked = true;
+			}
+			#[cfg(feature = "_model")]
+			Event::Redial => {
+				// An unanswered session never served. A restart walks the same targets
+				// from the beginning, including a redirect the caller is still following.
+				self.oracle.live = None;
+				self.oracle.walk = None;
+				self.busy &= matches!(core.phase, Phase::Backoff { .. });
+				core.redial(now());
 			}
 			#[cfg(feature = "_model")]
 			Event::SetTargets(list) => {

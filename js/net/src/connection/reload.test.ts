@@ -729,6 +729,27 @@ test("network interface changes hand over a live session, while transport metric
 	expect(net.dials).toHaveLength(2);
 });
 
+test("redial restarts a hanging dial and wakes backoff without extending the retry window", async () => {
+	using net = world({ answer: (dial) => (dial === 1 ? "serve" : "hang") });
+	const reload = net.reload({ backoff: constant(10_000, ms(400)) });
+	await net.until(() => net.dials.length === 1);
+	reload.retry();
+	await net.clock.advance(Duration.ZERO);
+	expect(net.dials).toHaveLength(1);
+	reload.redial();
+	expect(await net.until(() => reload.status.peek() === "connected")).toBe(0);
+	expect(net.dials[0]?.closed).toBe(true);
+
+	await net.drop(reload);
+	await net.clock.advance(ms(100));
+	reload.redial();
+	expect(await net.until(() => net.dials.length === 3)).toBe(0);
+	await net.clock.advance(ms(300));
+	reload.redial();
+	await net.clock.advance(Duration.ZERO);
+	expect(net.dials).toHaveLength(3);
+});
+
 test("network interface changes restart a dial and wake a retry backoff", async () => {
 	using net = world({ answer: (dial) => (dial === 0 ? "hang" : "serve") });
 	const reload = net.reload({ backoff: constant(10_000) });

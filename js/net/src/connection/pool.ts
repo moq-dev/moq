@@ -569,6 +569,19 @@ export class Connection {
 	}
 
 	/**
+	 * Request a fresh dial after a network or credential change. Wakes backoff, restarts a
+	 * pending dial, or hands a live session over to a replacement. Every handle sharing this
+	 * connection moves with it. The retry deadline and handover pacing still apply.
+	 *
+	 * Does nothing while disabled, suspended, closed, without a URL or after giving up.
+	 * Use {@link retry} to recover from an error without disturbing a live session or dial.
+	 */
+	redial(): void {
+		if (this.#closed.peek() !== undefined || !this.enabled.peek() || !this.url.peek()) return;
+		this.#loop.peek()?.redial();
+	}
+
+	/**
 	 * Release this handle. The shared connection drains and closes once its last handle is
 	 * gone and the linger window passes; other handles on the URL are unaffected. Idempotent.
 	 */

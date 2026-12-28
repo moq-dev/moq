@@ -1,6 +1,7 @@
 //! Connect to peers and manage MoQ sessions.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use url::Url;
@@ -518,16 +519,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn binding_revision_ignores_address_reports() {
-		let mut observation =
-			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
-		let initial = MoqConnectionState::from(observation.clone());
-		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
-		observation.revision += 1;
-		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
-	}
-
-	#[test]
 	fn maps_native_auth_connect_errors() {
 		assert!(matches!(
 			map_closed_error(moq_tokio::ConnectError::Unauthorized.into()),
@@ -885,12 +876,12 @@ pub struct MoqConnectionState {
 	pub phase: MoqConnectionPhase,
 }
 
-impl From<moq_tokio::connection::Observation> for MoqConnectionState {
-	fn from(state: moq_tokio::connection::Observation) -> Self {
+impl MoqConnectionState {
+	fn observed(revision: u64, state: moq_tokio::connection::Observation) -> Self {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.lifecycle_revision,
+			revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -911,11 +902,53 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 	}
 }
 
+/// Keep the bindings' single opaque revision local to this session. One cursor advances
+/// under the lock, so simultaneous foreign waiters see the same revision for the same
+/// observation, even when two consecutive failures have identical diagnostics.
+struct Lifecycle {
+	watch: moq_tokio::connection::Watch,
+	latest: moq_tokio::connection::Observation,
+	revision: u64,
+}
+
+impl Lifecycle {
+	fn new(connection: &moq_tokio::Connection) -> Self {
+		let mut watch = connection.monitor().lifecycle();
+		Self {
+			latest: watch.current(),
+			watch,
+			revision: 1,
+		}
+	}
+
+	fn refresh(&mut self, waiter: &kio::Waiter) -> Poll<moq_tokio::Result<()>> {
+		self.watch.poll_changed(waiter).map_ok(|next| {
+			self.latest = next;
+			self.revision += 1;
+		})
+	}
+
+	fn state(&mut self) -> MoqConnectionState {
+		// The last observation stays readable after the cursor reports its terminal error.
+		let _ = self.refresh(&kio::Waiter::noop());
+		MoqConnectionState::observed(self.revision, self.latest.clone())
+	}
+
+	fn poll_changed(&mut self, waiter: &kio::Waiter, after: u64) -> Poll<Result<MoqConnectionState, MoqError>> {
+		if self.revision != after {
+			return Poll::Ready(Ok(self.state()));
+		}
+		self.refresh(waiter)
+			.map_ok(|()| MoqConnectionState::observed(self.revision, self.latest.clone()))
+			.map_err(map_closed_error)
+	}
+}
+
 /// What backs a [`MoqSession`]: a client connection (a loop that may redial), or a
 /// server-accepted session (one transport; the peer redialing yields a fresh `accept()`).
 #[derive(Clone)]
 enum Inner {
-	Connection(moq_tokio::Connection),
+	Connection(moq_tokio::Connection, Arc<std::sync::Mutex<Lifecycle>>),
 	Session(Accepted),
 }
 
@@ -1025,7 +1058,8 @@ impl MoqSession {
 		publish: crate::origin::Origin,
 		subscribe: crate::origin::Origin,
 	) -> Self {
-		Self::build(Inner::Connection(connection), publish, subscribe)
+		let lifecycle = Arc::new(std::sync::Mutex::new(Lifecycle::new(&connection)));
+		Self::build(Inner::Connection(connection, lifecycle), publish, subscribe)
 	}
 
 	/// Wrap a server-accepted session (see `MoqServer::accept`).
@@ -1042,7 +1076,7 @@ impl MoqSession {
 		match inner {
 			// Persistent across reconnects: `None` while disconnected, then a grant
 			// again on the next connection. Reservations survive the gap.
-			Inner::Connection(connection) => connection.allocator(),
+			Inner::Connection(connection, _) => connection.allocator(),
 			Inner::Session(session) => session.allocator(),
 		}
 	}
@@ -1078,7 +1112,7 @@ impl MoqSession {
 	/// Abort the live transport (if any) with `err` and stop any dial or reconnect loop.
 	fn teardown(&self, err: moq_net::Error) {
 		match &self.inner {
-			Inner::Connection(connection) => connection.abort(err),
+			Inner::Connection(connection, _) => connection.abort(err),
 			Inner::Session(session) => session.abort(err),
 		}
 	}
@@ -1103,7 +1137,7 @@ impl MoqSession {
 	/// A client may use a different transport after reconnecting.
 	pub fn transport(&self) -> Option<MoqTransport> {
 		match &self.inner {
-			Inner::Connection(connection) => connection.transport().map(MoqTransport::from),
+			Inner::Connection(connection, _) => connection.live().map(|live| live.transport.into()),
 			Inner::Session(session) => session
 				.poll_closed(&kio::Waiter::noop())
 				.is_pending()
@@ -1124,7 +1158,7 @@ impl MoqSession {
 		let terminal = self
 			.watch(self.closed.run(|inner| async move {
 				match &*inner {
-					Inner::Connection(connection) => connection.closed().await.map_err(map_closed_error),
+					Inner::Connection(connection, _) => connection.closed().await.map_err(map_closed_error),
 					Inner::Session(session) => session.closed().await,
 				}
 			}))
@@ -1152,7 +1186,7 @@ impl MoqSession {
 	pub fn state(&self) -> MoqConnectionState {
 		let _runtime = crate::ffi::enter();
 		match &self.inner {
-			Inner::Connection(connection) => connection.monitor().state().into(),
+			Inner::Connection(_, lifecycle) => lifecycle.lock().recover().state(),
 			Inner::Session(session) => session.state(),
 		}
 	}
@@ -1165,12 +1199,9 @@ impl MoqSession {
 	pub async fn state_changed(&self, after: u64) -> Result<MoqConnectionState, MoqError> {
 		self.watch(Task::new(self.inner.clone()).run(|inner| async move {
 			match &*inner {
-				Inner::Connection(connection) => Ok(connection
-					.monitor()
-					.lifecycle_changed(after)
-					.await
-					.map_err(map_closed_error)?
-					.into()),
+				Inner::Connection(_, lifecycle) => {
+					kio::wait(|waiter| lifecycle.lock().recover().poll_changed(waiter, after)).await
+				}
 				Inner::Session(session) => {
 					let state = session.state();
 					if state.revision != after {
@@ -1241,7 +1272,7 @@ impl MoqSession {
 		let consumer = self.consumer.clone();
 		let task = crate::ffi::spawn(async move {
 			let completed = match inner {
-				Inner::Connection(connection) => connection.close().await.map_err(map_closed_error),
+				Inner::Connection(connection, _) => connection.close().await.map_err(map_closed_error),
 				Inner::Session(session) => session.close().await,
 			};
 			let completed = publisher
@@ -1291,7 +1322,10 @@ impl MoqSession {
 	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let broadcast = match &self.inner {
-			Inner::Connection(connection) => connection.consume_broadcast(path)?,
+			Inner::Connection(connection, _) => connection
+				.live()
+				.ok_or(moq_net::Error::Closed)?
+				.consume_broadcast(path)?,
 			Inner::Session(session) => session.consume_broadcast(path)?,
 		};
 		Ok(Arc::new(MoqBroadcastConsumer::standalone(
@@ -1320,7 +1354,7 @@ impl MoqSession {
 	/// viewer reads `None` while disconnected and resumes on the next connection.
 	pub fn viewers(&self) -> Arc<crate::bandwidth::MoqViewers> {
 		Arc::new(crate::bandwidth::MoqViewers::new(match &self.inner {
-			Inner::Connection(connection) => connection.viewers(),
+			Inner::Connection(connection, _) => connection.viewers(),
 			Inner::Session(session) => session.viewers(),
 		}))
 	}
@@ -1331,7 +1365,7 @@ impl MoqSession {
 	/// reconnect, reading `None` while offline.
 	pub fn grants(&self) -> Arc<MoqGrantConsumer> {
 		Arc::new(MoqGrantConsumer::new(&match &self.inner {
-			Inner::Connection(connection) => connection.auth(),
+			Inner::Connection(connection, _) => connection.auth(),
 			Inner::Session(session) => session.auth(),
 		}))
 	}
@@ -1354,7 +1388,7 @@ impl MoqSession {
 			});
 		}
 		let auth = match &self.inner {
-			Inner::Connection(connection) => connection.auth(),
+			Inner::Connection(connection, _) => connection.auth(),
 			Inner::Session(session) => session.auth(),
 		};
 		Ok(Arc::new(MoqCredential::new(auth.add(token)?)))
@@ -1365,7 +1399,7 @@ impl MoqSession {
 	/// `None` for a server-accepted session, which presents none.
 	pub fn tokens(&self) -> Option<Arc<MoqTokens>> {
 		match &self.inner {
-			Inner::Connection(connection) => Some(Arc::new(MoqTokens {
+			Inner::Connection(connection, _) => Some(Arc::new(MoqTokens {
 				inner: connection.tokens(),
 			})),
 			Inner::Session(_) => None,
@@ -1375,7 +1409,7 @@ impl MoqSession {
 	/// Hold receive-estimate demand until the returned consumer is released.
 	pub fn recv_bandwidth(&self) -> Option<Arc<crate::bandwidth::MoqBandwidthConsumer>> {
 		let consumer = match &self.inner {
-			Inner::Connection(connection) => Some(connection.recv_bandwidth()),
+			Inner::Connection(connection, _) => Some(connection.recv_bandwidth()),
 			Inner::Session(session) => session.recv_bandwidth(),
 		}?;
 		Some(Arc::new(crate::bandwidth::MoqBandwidthConsumer::new(consumer)))
@@ -1391,7 +1425,7 @@ impl MoqSession {
 	pub fn stats(&self) -> MoqConnectionStats {
 		let _guard = crate::ffi::enter();
 		match &self.inner {
-			Inner::Connection(connection) => match connection.monitor().snapshot() {
+			Inner::Connection(connection, _) => match connection.monitor().snapshot() {
 				Some(snapshot) => MoqConnectionStats::new(snapshot.stats, Some(snapshot.version)),
 				None => MoqConnectionStats::new(Default::default(), None),
 			},

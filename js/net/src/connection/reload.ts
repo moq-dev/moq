@@ -1219,28 +1219,25 @@ export class Reload {
 		this.#report();
 	}
 
-	// Restart an in-flight dial after network recovery (`online`), without starting a new
-	// attempt once the retry window has expired.
-	#redial(): void {
-		if (!this.#dialing) return;
-		if (this.#suspended.peek() || this.#sequence?.state !== "running") return;
-		if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
-		this.#delay = undefined;
-		this.#tick.update((prev) => prev + 1);
-	}
-
-	// React to a browser-confirmed network recovery or interface transition. A pending backoff or
-	// dial is woken/restarted, while an established session gets a make-before-break handover.
+	// On a confirmed interface change, don't wait for the previous interface's drain window.
 	#networkChanged(): void {
 		if (this.#suspended.peek()) return;
+		if (this.#draining && this.#draining.connection !== this.established.peek()) this.#endDraining();
+		this.redial();
+	}
+
+	/** Refresh a running connection, preserving its retry deadline. See Connection.redial. */
+	redial(): void {
+		if (this.#closed.peek() !== undefined || this.#suspended.peek() || ended(this.auth)) return;
+		if (!this.enabled.peek() || !this.url.peek() || this.#sequence?.state !== "running") return;
 		if (this.#wake) {
 			this.#delay = undefined;
 			this.#wake();
 		} else if (this.#dialing) {
-			this.#redial();
+			if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
+			this.#delay = undefined;
+			this.#tick.update((prev) => prev + 1);
 		} else if (this.established.peek()) {
-			// Don't wait for a previous interface's drain window before moving again.
-			if (this.#draining && this.#draining.connection !== this.established.peek()) this.#endDraining();
 			this.handover();
 		}
 	}

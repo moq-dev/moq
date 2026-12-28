@@ -445,14 +445,15 @@ async fn migration(io_uring: bool, scheme: &str) {
 
 	// Wait for the server's QUIC address report. No delay or HTTP polling races migration.
 	viewer.rebind("127.0.0.2:0".parse().unwrap()).unwrap();
-	let mut state = monitor.state();
+	let mut watch = monitor.watch();
+	let mut state = watch.current();
 	let moved = loop {
 		if let Some(addr) = state.observed_address
 			&& addr.ip() == std::net::Ipv4Addr::new(127, 0, 0, 2)
 		{
 			break addr;
 		}
-		state = monitor.state_changed(state.revision).await.unwrap();
+		state = watch.changed().await.unwrap();
 	};
 	assert_eq!(connection.connects(), 1);
 	for query in ["", "?remote=127.0.0.2", "?remote=127.0.0.2/31"] {
@@ -580,16 +581,15 @@ async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
 		config.bind = Some("127.0.0.1:0".parse().unwrap());
 		let waiting = config.init(Default::default()).unwrap();
 		let waiting = waiting.with_subscriber(moq_tokio::origin::spawn()).connect(url.clone());
-		let monitor = waiting.monitor();
+		let mut watch = waiting.monitor().lifecycle();
 		let connecting = tokio::spawn(async move { waiting.await });
 		// Two refusals: the second proves a redial.
-		let (mut revision, mut offline) = (0, 0);
+		let mut offline = 0;
 		while offline < 2 {
-			let state = kio::clock::timeout(TIMEOUT, monitor.lifecycle_changed(revision))
+			let state = kio::clock::timeout(TIMEOUT, watch.changed())
 				.await
 				.expect("the refused client stopped redialing")
 				.unwrap();
-			revision = state.lifecycle_revision;
 			let moq_tokio::connection::Phase::Connecting { failure, .. } = state.phase else {
 				panic!("{version}: {:?}", state.phase)
 			};

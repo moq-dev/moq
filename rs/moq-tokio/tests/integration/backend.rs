@@ -534,9 +534,10 @@ async fn quic_client_close_drains_finished_track() {
 /// Wait until a second session replaced `connection`'s first.
 async fn replaced(connection: &moq_tokio::Connection) {
 	let monitor = connection.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.watch();
+	let mut seen = watch.current();
 	while seen.connects < 2 || !matches!(seen.phase, moq_tokio::connection::Phase::Connected { .. }) {
-		seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
+		seen = watch.changed().await.expect("connection stopped");
 	}
 }
 

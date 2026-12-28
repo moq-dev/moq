@@ -25,7 +25,7 @@ pub(super) struct Leg {
 	/// The `conn` id `/nodes` lists it under.
 	pub(super) id: u64,
 	pub(super) connecting: moq_tokio::Connecting,
-	pub(super) monitor: moq_tokio::connection::Monitor,
+	pub(super) watch: moq_tokio::connection::Watch,
 	pub(super) observation: moq_tokio::connection::Observation,
 	/// The tokens it was dialed with, or the newest it was granted since.
 	pub(super) granted: Vec<moq_net::auth::Token>,
@@ -39,7 +39,7 @@ type Answer = futures_util::future::BoxFuture<'static, moq_net::Result<()>>;
 impl Leg {
 	/// Resolve once the observation changes, with an error once the connection ends.
 	pub(super) async fn changed(&mut self) -> moq_tokio::Result<()> {
-		self.observation = self.monitor.state_changed(self.observation.revision).await?;
+		self.observation = self.watch.changed().await?;
 		Ok(())
 	}
 
@@ -117,7 +117,7 @@ impl Leg {
 		if let Err(err) = self.connecting.drain(timeout).await {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
-		dial.observe(self.id, &self.monitor.state());
+		dial.observe(self.id, &self.connecting.monitor().state());
 		dial.retired(self.id);
 	}
 }
@@ -353,7 +353,7 @@ impl Cluster {
 								};
 								let old = std::mem::replace(&mut live, *next);
 								tracing::info!("a session replacing the live one connected; draining the old one");
-								let successor = tunnels.then(|| live.monitor.clone());
+								let successor = tunnels.then(|| live.connecting.monitor());
 								retiring.push(old.retire(successor, dial, shutdown.clients().drain_timeout));
 								retry = Redial::default();
 							}

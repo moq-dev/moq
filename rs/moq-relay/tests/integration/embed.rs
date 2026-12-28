@@ -641,7 +641,7 @@ async fn cluster_listener_outlives_external_drain() {
 		.connect(url.clone())
 		.await
 		.unwrap();
-	let goaway = first.draining().unwrap();
+	let goaway = first.live().unwrap().draining;
 	assert_eq!(external.tally().open, 0, "peer counted against the external cutoff");
 
 	assert_eq!(probe("/ready").await, 200);
@@ -805,7 +805,7 @@ async fn session_routes_hand_sessions_to_the_embedder() {
 		.await
 		.expect("connect timed out")
 		.expect("connect");
-	assert_eq!(connection.transport(), Some(moq_tokio::Transport::WebSocket));
+	assert_eq!(connection.live().unwrap().transport, moq_tokio::Transport::WebSocket);
 	let (path, _session) = kio::clock::timeout(TIMEOUT, accepted.recv())
 		.await
 		.expect("the handler never got the session")

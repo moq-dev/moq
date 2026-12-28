@@ -5,6 +5,7 @@
 //! publishes what it does.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -399,7 +400,7 @@ impl Handover {
 /// The channel closing (all producers dropped) follows [`Lifecycle::Closed`], which
 /// every reader checks first.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct State<S = moq_net::Session, E = Error, I = crate::client::DialInfo> {
+struct State<S = Arc<moq_net::Session>, E = Error, I = crate::client::DialInfo> {
 	/// Advances on every lifecycle update, including identical failed dials.
 	lifecycle_revision: u64,
 	/// Address-only updates also advance the full observation revision.
@@ -441,7 +442,7 @@ enum Lifecycle<S, E, I> {
 	/// No session has connected yet. `failure` is the latest failed dial.
 	Connecting { failure: Option<E> },
 	/// A session serves.
-	Live(Box<Live<S, E, I>>),
+	Live(Box<Serving<S, E, I>>),
 	/// The last session ended and the loop redials. `failure` is why nothing serves: the last
 	/// session's close reason or the latest failed dial.
 	Offline {
@@ -454,7 +455,7 @@ enum Lifecycle<S, E, I> {
 
 /// The session a [`Lifecycle::Live`] loop serves on.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Live<S, E, I> {
+struct Serving<S, E, I> {
 	observed_address: Option<SocketAddr>,
 	/// Read by [`Monitor`] to snapshot live connection stats.
 	session: S,
@@ -482,7 +483,7 @@ struct Draining<S, I> {
 }
 
 impl<S, E, I> Lifecycle<S, E, I> {
-	fn live(&self) -> Option<&Live<S, E, I>> {
+	fn live(&self) -> Option<&Serving<S, E, I>> {
 		match self {
 			Self::Live(live) => Some(live),
 			_ => None,
@@ -541,7 +542,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 		self.lifecycle_revision += 1;
 		self.connects += 1;
 		self.last_connected = Some(now);
-		self.lifecycle = Lifecycle::Live(Box::new(Live {
+		self.lifecycle = Lifecycle::Live(Box::new(Serving {
 			session,
 			info,
 			observed_address,
@@ -551,7 +552,15 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 	}
 
 	/// Returns whether a failed replacement handed back to its predecessor.
-	fn migrating(&mut self, session: &S, deadline: kio::clock::Instant, observed_address: Option<SocketAddr>) -> bool {
+	fn migrating<T: PartialEq>(
+		&mut self,
+		session: &T,
+		deadline: kio::clock::Instant,
+		observed_address: Option<SocketAddr>,
+	) -> bool
+	where
+		S: std::borrow::Borrow<T>,
+	{
 		self.lifecycle_revision += 1;
 		// Only a live session migrates: a GOAWAY or a probe needs one, and so does a
 		// replacement closing on top of a predecessor.
@@ -562,7 +571,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 		match live
 			.predecessor
 			.as_ref()
-			.filter(|predecessor| predecessor.session == *session)
+			.filter(|predecessor| predecessor.session.borrow() == session)
 		{
 			Some(predecessor) => {
 				live.session = predecessor.session.clone();
@@ -572,7 +581,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 			}
 			None => {
 				live.predecessor = Some(Box::new(Draining {
-					session: session.clone(),
+					session: live.session.clone(),
 					deadline,
 					info: live.info.clone(),
 				}));
@@ -693,7 +702,13 @@ impl Shared {
 		let observed_address = info.watch.as_ref().and_then(|watch| watch.observed_address());
 		let _ = self.send_bw.set(session.send_bandwidth().and_then(|bw| bw.peek()));
 		if let Ok(mut state) = self.state.write() {
-			state.connected(session.clone(), info, observed_address, handover, kio::clock::now());
+			state.connected(
+				Arc::new(session.clone()),
+				info,
+				observed_address,
+				handover,
+				kio::clock::now(),
+			);
 		}
 	}
 
@@ -710,7 +725,7 @@ impl Shared {
 			.lifecycle
 			.live()
 			.and_then(|live| live.predecessor.as_ref())
-			.filter(|predecessor| predecessor.session == *session)
+			.filter(|predecessor| *predecessor.session == *session)
 			.and_then(|predecessor| predecessor.info.watch.clone());
 		let observed_address = watch.and_then(|watch| watch.observed_address());
 		let Ok(mut state) = self.state.write() else {
@@ -860,10 +875,6 @@ pub enum Phase {
 pub struct Observation {
 	/// Our address as reported by the serving QUIC peer, if known. The peer may lie.
 	pub observed_address: Option<SocketAddr>,
-	/// An opaque revision to pass back to the next state wait.
-	pub revision: u64,
-	/// Pass to [`Monitor::lifecycle_changed`] to ignore address-only updates.
-	pub lifecycle_revision: u64,
 	/// How many sessions have connected, including replacements.
 	pub connects: u64,
 	/// When a session last connected, retained while offline.
@@ -882,8 +893,6 @@ impl Observation {
 	/// A first session serving over `transport` at `version`, for tests standing in for a dial.
 	pub fn connected(transport: crate::Transport, version: Version) -> Self {
 		Self {
-			revision: 1,
-			lifecycle_revision: 1,
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
@@ -896,8 +905,6 @@ impl Observation {
 	/// Nothing serving once a first session dropped, for tests standing in for a dial.
 	pub fn disconnected() -> Self {
 		Self {
-			revision: 1,
-			lifecycle_revision: 1,
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
@@ -954,8 +961,6 @@ impl State {
 		};
 		Observation {
 			observed_address: self.lifecycle.live().and_then(|live| live.observed_address),
-			revision: self.revision(),
-			lifecycle_revision: self.lifecycle_revision,
 			connects: self.connects,
 			last_connected: self.last_connected,
 			disconnects: self.disconnects,
@@ -977,41 +982,15 @@ impl Monitor {
 		self.state.read().observation()
 	}
 
-	/// Poll for any change since the caller’s last snapshot.
-	fn poll_state(&self, waiter: &kio::Waiter, after: u64) -> Poll<crate::Result<Observation>> {
-		self.poll_change(waiter, after, State::revision)
+	/// Watch lifecycle changes (including repeated dial failures) and observed-address reports.
+	/// The cursor starts at the current state. Read it with [`Watch::current`].
+	pub fn watch(&self) -> Watch {
+		Watch::new(&self.state, State::revision)
 	}
 
-	fn poll_change(
-		&self,
-		waiter: &kio::Waiter,
-		after: u64,
-		revision: fn(&State) -> u64,
-	) -> Poll<crate::Result<Observation>> {
-		match self.state.poll(waiter, |state| {
-			if revision(state) != after {
-				Poll::Ready(Ok(state.observation()))
-			} else if state.lifecycle.is_closed() {
-				Poll::Ready(Err(terminal(state)))
-			} else {
-				Poll::Pending
-			}
-		}) {
-			Poll::Ready(Ok(result)) => Poll::Ready(result),
-			Poll::Ready(Err(state)) => Poll::Ready(Err(terminal(&state))),
-			Poll::Pending => Poll::Pending,
-		}
-	}
-
-	/// Wait for a lifecycle or observed-address change, independently of other observers.
-	pub async fn state_changed(&self, after: u64) -> crate::Result<Observation> {
-		kio::wait(|waiter| self.poll_state(waiter, after)).await
-	}
-
-	/// Wait for a lifecycle change, including repeated failed dials, ignoring address reports.
-	/// Pass the last [`Observation::lifecycle_revision`].
-	pub async fn lifecycle_changed(&self, after: u64) -> crate::Result<Observation> {
-		kio::wait(|waiter| self.poll_change(waiter, after, |state| state.lifecycle_revision)).await
+	/// Like [`Self::watch`], ignoring changes to the observed address alone.
+	pub fn lifecycle(&self) -> Watch {
+		Watch::new(&self.state, |state| state.lifecycle_revision)
 	}
 
 	/// Ready once a session serves and its peer sent all it announces at first, so whatever this
@@ -1059,8 +1038,7 @@ impl Monitor {
 
 	/// Wait until either presence counter moves past what this handle last reported.
 	///
-	/// Unlike [`Self::state_changed`], a connect and disconnect that both land before the caller
-	/// polls are not coalesced away: the counters still moved.
+	/// A connect and disconnect that both land before the caller polls still move the counters.
 	pub async fn presence_changed(&mut self) -> crate::Result<moq_net::stats::Presence> {
 		kio::wait(|waiter| self.poll_presence(waiter)).await
 	}
@@ -1097,13 +1075,67 @@ impl Monitor {
 
 	/// Snapshot statistics, transport and protocol together, or `None` while disconnected.
 	pub fn snapshot(&self) -> Option<Snapshot> {
+		Some(self.state.read().lifecycle.live()?.snapshot())
+	}
+}
+
+/// An independent cursor over a connection's [`Observation`]s. Clones advance independently.
+/// A cursor does not keep the connection alive.
+#[derive(Clone)]
+pub struct Watch {
+	state: kio::Consumer<State>,
+	revision: fn(&State) -> u64,
+	seen: u64,
+}
+
+impl Watch {
+	fn new(state: &kio::Consumer<State>, revision: fn(&State) -> u64) -> Self {
+		Self {
+			state: state.clone(),
+			revision,
+			seen: revision(&state.read()),
+		}
+	}
+
+	/// Read the latest state and mark it seen by this cursor.
+	pub fn current(&mut self) -> Observation {
 		let state = self.state.read();
-		let live = state.lifecycle.live()?;
-		Some(Snapshot {
-			stats: live.session.stats(),
-			transport: live.info.transport,
-			version: live.session.version(),
-		})
+		self.seen = (self.revision)(&state);
+		state.observation()
+	}
+
+	/// Wait for the next change and mark it seen. Changes coalesce into the latest observation.
+	/// Cancelling a pending wait leaves the cursor unchanged. After the [`Phase::Closed`]
+	/// observation, further waits return the terminal error.
+	#[kio::wrapper]
+	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Observation>> {
+		match ready!(self.state.poll(waiter, |state| {
+			let revision = (self.revision)(state);
+			if revision != self.seen {
+				Poll::Ready(Ok((revision, state.observation())))
+			} else if state.lifecycle.is_closed() {
+				Poll::Ready(Err(terminal(state)))
+			} else {
+				Poll::Pending
+			}
+		})) {
+			Ok(Ok((revision, observation))) => {
+				self.seen = revision;
+				Poll::Ready(Ok(observation))
+			}
+			Ok(Err(err)) => Poll::Ready(Err(err)),
+			Err(state) => Poll::Ready(Err(terminal(&state))),
+		}
+	}
+}
+
+impl Serving<Arc<moq_net::Session>, Error, crate::client::DialInfo> {
+	fn snapshot(&self) -> Snapshot {
+		Snapshot {
+			stats: self.session.stats(),
+			transport: self.info.transport,
+			version: self.session.version(),
+		}
 	}
 }
 
@@ -1118,15 +1150,56 @@ pub struct Snapshot {
 	pub version: Version,
 }
 
+/// A snapshot of the session serving at [`Connection::live`], including during handover.
+/// Keeping it neither holds the session open nor follows it to a replacement.
+#[non_exhaustive]
+pub struct Live {
+	/// Protocol negotiated by this session.
+	pub version: Version,
+	/// Network transport carrying this session.
+	pub transport: crate::Transport,
+	/// Our address reported by this QUIC peer, if known. The peer may lie.
+	pub observed_address: Option<SocketAddr>,
+	/// Server certificate chain verified against [`crate::tls::Connect`]'s trust.
+	/// Absent for plaintext, insecure trust or a fingerprint fetched over plaintext.
+	pub peer_identity: Option<crate::tls::PeerIdentity>,
+	/// Transport statistics at the time of the snapshot.
+	pub stats: moq_net::session::Stats,
+	/// The peer's latched GOAWAY, also observable in one-shot mode.
+	pub draining: moq_net::goaway::Consumer,
+	session: Weak<moq_net::Session>,
+}
+
+impl Live {
+	/// Consume directly without prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
+	/// The broadcast ends with this session. Take a fresh snapshot after reconnecting.
+	pub fn consume_broadcast(
+		&self,
+		path: impl TryInto<moq_net::Path, Error: Into<moq_net::Error>>,
+	) -> Result<moq_net::broadcast::Consumer, moq_net::Error> {
+		self.session
+			.upgrade()
+			.ok_or(moq_net::Error::Closed)?
+			.consume_broadcast(path)
+	}
+}
+
+/// Caller updates coalesce until the reconnect task takes them together.
+#[derive(Default)]
+struct Updates {
+	addrs: Option<Addrs>,
+	redial: bool,
+}
+
 /// Handle to a connection maintained by a background task, from an awaited [`Connecting`].
 ///
 /// The first session is established by then. Once it ends, the task (unless reconnecting is
 /// disabled, see [`crate::Client::with_reconnect`]) redials with exponential backoff. The read surface
 /// mirrors [`moq_net::Session`] so a caller can treat it like a session that transparently reconnects:
-/// [`version`](Self::version), [`send_bandwidth`](Self::send_bandwidth),
+/// [`live`](Self::live), [`send_bandwidth`](Self::send_bandwidth),
 /// and [`recv_bandwidth`](Self::recv_bandwidth) track the live session and reset while disconnected.
 /// The extra toggle a plain session doesn't have is the connection lifecycle: [`connected`](Self::connected) reads the current state synchronously,
-/// [`connects`](Self::connects) counts the sessions so far, and [`Monitor::state_changed`] waits for
+/// [`connects`](Self::connects) counts the sessions so far, and [`Watch::changed`] waits for
 /// the next change. [`closed`](Self::closed) waits for the loop to stop. Clones share the loop; it
 /// stops when the last clone drops (or on an explicit [`abort`](Self::abort)).
 #[derive(Clone)]
@@ -1134,8 +1207,7 @@ pub struct Snapshot {
 pub struct Connection {
 	task: std::sync::Arc<Task>,
 	state: kio::Consumer<State>,
-	/// Caller-owned target updates consumed by the reconnect task.
-	addrs: kio::Producer<Addrs>,
+	updates: kio::Shared<Updates>,
 	/// The auth handle every session of the loop is built on.
 	auth: moq_net::auth::Handle,
 	/// The tokens every dial of the loop presents.
@@ -1382,8 +1454,8 @@ impl Connecting {
 
 impl Connection {
 	fn new(mut client: Client, addrs: Addrs) -> Self {
-		let addrs_updates = kio::Producer::new(addrs.clone());
-		let addrs_rx = addrs_updates.consume();
+		let updates = kio::Shared::default();
+		let pending = updates.clone();
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
 		let (fixed, dials) = match &client.credentials {
@@ -1439,7 +1511,7 @@ impl Connection {
 			let reconnect = !client.policy.once;
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
-			let res = crate::panic::isolate(Self::run(shared, client, policy, addrs, addrs_rx))
+			let res = crate::panic::isolate(Self::run(shared, client, policy, pending))
 				.await
 				.unwrap_or(Err(Error::Panic));
 			if let Err(err) = res {
@@ -1461,7 +1533,7 @@ impl Connection {
 				holds: kio::Producer::default(),
 			}),
 			state,
-			addrs: addrs_updates,
+			updates,
 			auth,
 			tokens,
 			send_bandwidth,
@@ -1509,12 +1581,15 @@ impl Connection {
 	/// addresses in the same order, so sort those a resolver returns. Setting the current list
 	/// again does nothing.
 	pub fn set_addrs(&self, addrs: impl Into<Addrs>) {
-		let addrs = addrs.into();
-		if let Ok(mut current) = self.addrs.write()
-			&& *current != addrs
-		{
-			*current = addrs;
-		}
+		self.updates.lock().addrs = Some(addrs.into());
+	}
+
+	/// Request a fresh dial for every clone, for example after a network or credential change.
+	/// Wakes backoff or restarts a pending dial. A serving session hands over to its replacement
+	/// under the normal drain and pacing rules. Calls coalesce until processed. Does nothing
+	/// in one-shot mode or once the loop has stopped.
+	pub fn redial(&self) {
+		self.updates.lock().redial = true;
 	}
 
 	/// Stop the loop for every clone, closing the live session (and any predecessor
@@ -1643,14 +1718,14 @@ impl Connection {
 				CloseState::Closed(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
 			);
 			let state = self.state.read();
-			let session = state.lifecycle.live().map(|live| live.session.clone());
+			let session = state.lifecycle.live().map(|live| (*live.session).clone());
 			let predecessor = state
 				.lifecycle
 				.predecessor()
 				// One that still serves closes as the live session: its handover runs only while a
 				// replacement serves, so its deadline says nothing, and may be past.
-				.filter(|predecessor| session.as_ref() != Some(&predecessor.session))
-				.map(|predecessor| (predecessor.session.clone(), predecessor.deadline));
+				.filter(|predecessor| session.as_ref() != Some(predecessor.session.as_ref()))
+				.map(|predecessor| ((*predecessor.session).clone(), predecessor.deadline));
 			// A published session owns its graceful close. With no session to
 			// drain, issue the transport close before abort drops a pending SETUP.
 			if session.is_none()
@@ -1690,8 +1765,7 @@ impl Connection {
 		shared: &Shared,
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
-		initial_addrs: Addrs,
-		addrs: kio::Consumer<Addrs>,
+		updates: kio::Shared<Updates>,
 	) -> crate::Result<()> {
 		// What failed in the dial in flight, for the error if it runs out its deadline.
 		let record = crate::failover::Record::default();
@@ -1718,25 +1792,32 @@ impl Connection {
 		// Whether a dial failed since the last session, which tells a failed walk from a
 		// session that ended too soon.
 		let mut dial_failed = false;
-		// Keep the constructor's value separate from the producer snapshot. A caller can publish
-		// an update immediately after `connect`, before this task gets its first poll.
-		let mut current_addrs = initial_addrs;
 
 		loop {
 			let action = kio::wait(|waiter| {
 				loop {
-					if let Poll::Ready(Ok(updated)) = addrs.poll(waiter, |value| {
-						if **value != current_addrs {
-							Poll::Ready((**value).clone())
+					if let Poll::Ready(mut pending) = updates.poll(waiter, |updates| {
+						if updates.addrs.is_some() || updates.redial {
+							Poll::Ready(())
 						} else {
 							Poll::Pending
 						}
 					}) {
-						policy
-							.set_targets(updated.as_slice().to_vec())
-							.expect("addresses are never empty");
-						current_addrs = updated;
-						continue;
+						let updates = std::mem::take(&mut *pending);
+						drop(pending);
+						if let Some(addrs) = updates.addrs {
+							policy
+								.set_targets(addrs.as_slice().to_vec())
+								.expect("addresses are never empty");
+						}
+						if updates.redial {
+							policy.redial();
+						}
+						// Abandon a superseded attempt before polling its completion again.
+						match policy.poll(kio::clock::now(), waiter) {
+							Action::Wait(_) => continue,
+							action => return Poll::Ready(action),
+						}
 					}
 					if let Some((_, attempt)) = dial.as_mut()
 						&& let Poll::Ready(res) = waiter.poll_future(attempt.as_mut())
@@ -1911,7 +1992,7 @@ impl Connection {
 
 	/// Whether a session is serving and no GOAWAY is migrating it, as [`Phase::Connected`].
 	///
-	/// [`Monitor::state_changed`] waits for the next change instead.
+	/// [`Watch::changed`] waits for the next change instead.
 	pub fn connected(&self) -> bool {
 		matches!(&self.state.read().lifecycle, Lifecycle::Live(live) if live.migrating.is_none())
 	}
@@ -1937,70 +2018,25 @@ impl Connection {
 		self.peer_node
 	}
 
-	/// The negotiated MoQ version of the live session, or `None` while disconnected.
-	///
-	/// The [`moq_net::Session::version`] counterpart; `Option` because a reconnecting handle can be
-	/// between sessions.
-	pub fn version(&self) -> Option<Version> {
-		self.state.read().lifecycle.live().map(|live| live.session.version())
-	}
-
-	/// Consume a named broadcast directly over the currently live session without waiting
-	/// for prior announcements or discovery. See [`moq_net::Session::consume_broadcast`].
-	/// The broadcast ends with that session. Call again after reconnecting.
-	///
-	/// Fails with [`moq_net::Error::Closed`] while no session is live.
-	pub fn consume_broadcast(
-		&self,
-		path: impl TryInto<moq_net::Path, Error: Into<moq_net::Error>>,
-	) -> Result<moq_net::broadcast::Consumer, moq_net::Error> {
-		let session = self
-			.state
-			.read()
-			.lifecycle
-			.live()
-			.ok_or(moq_net::Error::Closed)?
-			.session
-			.clone();
-		session.consume_broadcast(path)
-	}
-
-	/// What the live session runs on, or `None` while disconnected.
-	///
-	/// Fixed for a session's lifetime; a reconnect may land on a different one.
-	pub fn transport(&self) -> Option<crate::Transport> {
-		self.state.read().lifecycle.live().map(|live| live.info.transport)
-	}
-
-	/// Our address reported by the serving QUIC peer. See [`Monitor::observed_address`].
-	pub fn observed_address(&self) -> Option<SocketAddr> {
-		self.monitor().observed_address()
-	}
-
-	/// The server certificate chain the live session's TLS handshake verified against
-	/// [`crate::tls::Connect`]'s trust, the dial-side counterpart of
-	/// [`crate::server::Request::peer_identity`].
-	///
-	/// `None` while disconnected, and when that trust authenticated nothing: a plaintext
-	/// transport (`tcp://`, `ws://`, `unix://`), [`Insecure`](crate::tls::Trust::Insecure)
-	/// trust, or an `http://` dial pinning a fingerprint fetched over plaintext.
-	/// Fixed for a session's lifetime; a reconnect may reach a different server.
-	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
-		self.state.read().lifecycle.live()?.info.identity.clone()
-	}
-
-	/// Observe a GOAWAY from the peer, or `None` while between sessions.
-	///
-	/// The reconnect loop reads the same GOAWAY to drive migration, reported as
-	/// [`Phase::Migrating`], and a GOAWAY is a latch rather than a queue, so watching
-	/// it here doesn't take it from the loop. Reach for this when you need the message
-	/// itself: its redirect URI and deadline, or (in one-shot mode, where the loop
-	/// ignores GOAWAY entirely) the fact that one arrived at all.
-	///
-	/// Scoped to the current session, since that's what a GOAWAY is about; a redial
-	/// starts a fresh one.
-	pub fn draining(&self) -> Option<moq_net::goaway::Consumer> {
-		self.state.read().lifecycle.live().map(|live| live.session.draining())
+	/// Sample the serving session under one lock, or return `None` while disconnected.
+	/// During migration this is the old session until its replacement serves.
+	pub fn live(&self) -> Option<Live> {
+		let state = self.state.read();
+		let live = state.lifecycle.live()?;
+		let Snapshot {
+			version,
+			transport,
+			stats,
+		} = live.snapshot();
+		Some(Live {
+			version,
+			transport,
+			stats,
+			observed_address: live.observed_address,
+			peer_identity: live.info.identity.clone(),
+			draining: live.session.draining(),
+			session: Arc::downgrade(&live.session),
+		})
 	}
 
 	/// A consumer for the live session's estimated send bitrate, mirroring
@@ -2240,9 +2276,10 @@ mod tests {
 	/// Wait until the connection's phase matches `want`, or the error once the loop stops.
 	async fn reaches(connection: &Connection, want: fn(&Phase) -> bool) -> crate::Result<Phase> {
 		let monitor = connection.monitor();
-		let mut seen = monitor.state();
+		let mut watch = monitor.watch();
+		let mut seen = watch.current();
 		while !want(&seen.phase) {
-			seen = monitor.state_changed(seen.revision).await?;
+			seen = watch.changed().await?;
 		}
 		Ok(seen.phase)
 	}
@@ -2598,7 +2635,7 @@ mod tests {
 	}
 
 	#[test]
-	fn observation_keeps_independent_revisions_and_never_misses_registration() {
+	fn independent_cursors_never_miss_registration() {
 		use std::sync::{
 			Arc,
 			atomic::{AtomicUsize, Ordering},
@@ -2618,46 +2655,45 @@ mod tests {
 			state: shared.state.consume(),
 			last_presence: Default::default(),
 		};
-		let second = first.clone();
-		let initial = first.state();
+		let mut first = first.watch();
+		let mut second = first.clone();
+		let initial = first.current();
 		assert!(matches!(initial.phase, Phase::Connecting { failure: None }));
 		assert_eq!(initial.connects, 0);
 		let failure = Error::ConnectFailed;
-		// The update precedes registration: reading a token must not lose this wake.
+		// The update precedes registration: the cursor must not lose this wake.
 		shared.retrying(&failure);
 		let waiter = kio::Waiter::noop();
-		let Poll::Ready(Ok(next)) = first.poll_state(&waiter, initial.revision) else {
+		let Poll::Ready(Ok(next)) = first.poll_changed(&waiter) else {
 			panic!("missed earlier update")
 		};
 		assert!(matches!(next.phase, Phase::Connecting { failure: Some(_) }));
 		assert!(
-			matches!(second.poll_state(&waiter, initial.revision), Poll::Ready(Ok(_))),
+			matches!(second.poll_changed(&waiter), Poll::Ready(Ok(_))),
 			"independent observer lost its update"
 		);
 		// Register first: even another failure with the same diagnostic must wake it.
 		let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
 		let registered = kio::Waiter::new(Waker::from(wakes.clone()));
-		assert!(first.poll_state(&registered, next.revision).is_pending());
+		assert!(first.poll_changed(&registered).is_pending());
 		shared.retrying(&failure);
 		assert!(wakes.0.load(Ordering::SeqCst) > 0);
-		let Poll::Ready(Ok(repeated)) = first.poll_state(&waiter, next.revision) else {
+		let Poll::Ready(Ok(repeated)) = first.poll_changed(&waiter) else {
 			panic!("identical failed attempt was hidden")
 		};
-		assert_ne!(repeated.revision, next.revision);
+		assert!(matches!(repeated.phase, Phase::Connecting { failure: Some(_) }));
+		assert!(first.poll_changed(&waiter).is_pending());
 		shared.end(Some(failure));
 		drop(shared);
-		let final_state = first.state();
+		let final_state = second.current();
 		assert!(
 			matches!(final_state.phase, Phase::Closed { failure: Some(_) }),
 			"terminal cause must remain observable"
 		);
 		assert!(
-			matches!(first.poll_state(&waiter, repeated.revision), Poll::Ready(Ok(state)) if matches!(state.phase, Phase::Closed { .. }))
+			matches!(first.poll_changed(&waiter), Poll::Ready(Ok(state)) if matches!(state.phase, Phase::Closed { .. }))
 		);
-		assert!(matches!(
-			first.poll_state(&waiter, final_state.revision),
-			Poll::Ready(Err(_))
-		));
+		assert!(matches!(first.poll_changed(&waiter), Poll::Ready(Err(_))));
 	}
 
 	#[tokio::test]
@@ -2667,23 +2703,29 @@ mod tests {
 			state: shared.state.consume(),
 			last_presence: Default::default(),
 		};
-		let revision = monitor.state().revision;
+		let mut watch = monitor.watch();
+		let mut lifecycle = monitor.lifecycle();
 		{
-			let mut abandoned = std::pin::pin!(monitor.state_changed(revision));
+			let mut abandoned = std::pin::pin!(watch.changed());
 			assert!(futures_util::poll!(&mut abandoned).is_pending());
 		}
 		shared.retrying(&Error::ConnectFailed);
-		let first = monitor.state_changed(revision).await.unwrap();
-		let second = monitor.state_changed(revision).await.unwrap();
-		assert_eq!(first.revision, second.revision);
+		let first = watch.changed().await.unwrap();
+		assert!(matches!(first.phase, Phase::Connecting { failure: Some(_) }));
+		assert!(matches!(
+			lifecycle.changed().await.unwrap().phase,
+			Phase::Connecting { failure: Some(_) }
+		));
 
-		let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(first.lifecycle_revision));
+		let mut lifecycle = std::pin::pin!(lifecycle.changed());
 		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 		shared.retrying(&Error::ConnectFailed);
 		let Poll::Ready(Ok(repeated)) = futures_util::poll!(&mut lifecycle) else {
 			panic!("identical failed dial must wake lifecycle observers")
 		};
-		assert_ne!(repeated.lifecycle_revision, first.lifecycle_revision);
+		assert!(matches!(repeated.phase, Phase::Connecting { failure: Some(_) }));
+		watch.current();
+		assert!(watch.poll_changed(&kio::Waiter::noop()).is_pending());
 	}
 
 	/// Records the phase a watcher reads the moment it is woken, as one on another thread could.
@@ -2703,7 +2745,7 @@ mod tests {
 		fn watch(monitor: &Monitor) -> (std::sync::Arc<Self>, kio::Waiter) {
 			let woken = std::sync::Arc::new(Self(monitor.clone(), Default::default()));
 			let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
-			assert!(monitor.poll_state(&waiter, monitor.state().revision).is_pending());
+			assert!(monitor.watch().poll_changed(&waiter).is_pending());
 			(woken, waiter)
 		}
 
@@ -2748,13 +2790,13 @@ mod tests {
 			Addrs::collect([Url::parse("http://127.0.0.1:1").unwrap()]).unwrap(),
 		);
 		let monitor = connection.monitor();
-		let initial = monitor.state();
+		let mut watch = monitor.watch();
 		connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		connection.closed().await.unwrap();
-		let final_state = monitor.state_changed(initial.revision).await.unwrap();
+		let final_state = watch.changed().await.unwrap();
 		assert!(matches!(final_state.phase, Phase::Closed { .. }));
 		assert_eq!(final_state.connects, 0);
-		assert!(monitor.state_changed(final_state.revision).await.is_err());
+		assert!(watch.changed().await.is_err());
 	}
 
 	pub(super) fn shared() -> Shared {
@@ -3374,7 +3416,7 @@ mod tests {
 			.await
 			.expect("never connected")
 			.unwrap();
-		assert_eq!(connection.transport(), Some(crate::Transport::WebTransport));
+		assert_eq!(connection.live().unwrap().transport, crate::Transport::WebTransport);
 		let (transport, _session) = kio::clock::timeout(WAIT, sessions.recv())
 			.await
 			.expect("the server never accepted a session")
@@ -3553,7 +3595,7 @@ mod tests {
 		outlast_fast().await;
 		session_a.goaway(moq_net::goaway::Goaway::new()).unwrap();
 		let session_b = kio::clock::timeout(WAIT, accepted_b.recv()).await.unwrap().unwrap();
-		let state = kio::clock::timeout(WAIT, replaced(&monitor)).await.unwrap();
+		let mut watch = kio::clock::timeout(WAIT, replaced(&monitor)).await.unwrap();
 
 		// The redial after B's drop fails, so no new session can replace the handed-back one
 		// before the checks read it; a failed redial still reports Migrating.
@@ -3561,10 +3603,7 @@ mod tests {
 		let dead = dead.socket_addrs(|| None).unwrap();
 		crate::resolve::hosts::point(HOST, dead);
 		session_b.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		let state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-			.await
-			.unwrap()
-			.unwrap();
+		let state = kio::clock::timeout(WAIT, watch.changed()).await.unwrap().unwrap();
 		assert!(
 			matches!(
 				state.phase,
@@ -3576,11 +3615,9 @@ mod tests {
 			"{:?}",
 			state.phase
 		);
-		assert!(connection.version().is_some(), "the handle dropped the serving session");
+		let live = connection.live().expect("the handle dropped the serving session");
 		assert!(
-			connection
-				.draining()
-				.is_some_and(|goaway| matches!(goaway.poll(&kio::Waiter::noop()), Poll::Ready(Ok(_)))),
+			matches!(live.draining.poll(&kio::Waiter::noop()), Poll::Ready(Ok(_))),
 			"the handle serves on a session other than the drained one"
 		);
 		assert!(monitor.stats().is_some());
@@ -3594,13 +3631,14 @@ mod tests {
 		assert_eq!(g1.start, 1, "the drained session stopped delivering");
 	}
 
-	/// Wait until a second session replaced the first, returning the state that shows it.
-	async fn replaced(monitor: &Monitor) -> Observation {
-		let mut state = monitor.state();
+	/// Wait until a second session replaced the first, returning the cursor that saw it.
+	async fn replaced(monitor: &Monitor) -> Watch {
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
 		while !matches!(state.phase, Phase::Connected { .. }) || state.connects < 2 {
-			state = monitor.state_changed(state.revision).await.unwrap();
+			state = watch.changed().await.unwrap();
 		}
-		state
+		watch
 	}
 
 	/// A subscription to a track `origin` publishes, read through `subscriber`, so the
@@ -3662,12 +3700,10 @@ mod tests {
 		let dead = dead().await;
 		crate::resolve::hosts::point(HOST, dead.socket_addrs(|| None).unwrap());
 		session.goaway(moq_net::goaway::Goaway::new()).unwrap();
-		let mut state = monitor.state();
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
 		while !matches!(state.phase, Phase::Migrating { .. }) {
-			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-				.await
-				.unwrap()
-				.unwrap();
+			state = kio::clock::timeout(WAIT, watch.changed()).await.unwrap().unwrap();
 		}
 
 		let started = kio::clock::now();
@@ -3884,9 +3920,10 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert!(
-			connection
-				.draining()
-				.is_some_and(|goaway| matches!(goaway.poll(&kio::Waiter::noop()), Poll::Ready(Ok(_)))),
+			matches!(
+				connection.live().unwrap().draining.poll(&kio::Waiter::noop()),
+				Poll::Ready(Ok(_))
+			),
 			"the GOAWAY never arrived"
 		);
 		assert!(connection.connected(), "the loop left the session");
@@ -4027,8 +4064,9 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
-		assert_eq!(connection.observed_address(), None);
+		let live = connection.live().unwrap();
+		assert_eq!(live.transport, crate::Transport::WebSocket);
+		assert_eq!(live.observed_address, None);
 		assert!(crate::websocket::won(&url));
 		let (probe, fallback) = sessions.recv().await.unwrap();
 		assert!(!probe);
@@ -4049,7 +4087,7 @@ mod tests {
 
 		// Every probe fails while UDP is blocked, and the link keeps serving on WebSocket.
 		kio::clock::sleep(OUTAGE).await;
-		assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
+		assert_eq!(connection.live().unwrap().transport, crate::Transport::WebSocket);
 		assert_eq!(connection.connects(), 1);
 		assert!(sessions.try_recv().is_err(), "a failed probe connected");
 
@@ -4060,7 +4098,7 @@ mod tests {
 			.unwrap();
 		assert!(probe, "redialed instead of probing");
 		kio::clock::sleep(Duration::from_millis(1)).await;
-		assert_eq!(connection.transport(), Some(crate::Transport::WebTransport));
+		assert_eq!(connection.live().unwrap().transport, crate::Transport::WebTransport);
 		assert_eq!(connection.connects(), 2);
 		assert!(connection.connected(), "the move went through a disconnect");
 		assert!(!crate::websocket::won(&url), "the race still skips QUIC's head start");
@@ -4117,12 +4155,10 @@ mod tests {
 			.unwrap();
 		let (_, server) = sessions.recv().await.unwrap();
 		let monitor = connection.monitor();
-		let mut state = monitor.state();
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
 		while !matches!(state.phase, Phase::Migrating { .. }) {
-			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-				.await
-				.unwrap()
-				.unwrap();
+			state = kio::clock::timeout(WAIT, watch.changed()).await.unwrap().unwrap();
 		}
 		kio::clock::sleep(Duration::from_secs(30)).await;
 		assert!(
@@ -4209,7 +4245,7 @@ mod tests {
 			.await
 			.expect("never connected to the next address")
 			.unwrap();
-		assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
+		assert_eq!(connection.live().unwrap().transport, crate::Transport::WebSocket);
 		assert_eq!(skipped.recv().await, Some(false));
 		assert_eq!(
 			skipped.recv().await,

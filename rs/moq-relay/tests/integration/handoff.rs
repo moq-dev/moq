@@ -149,7 +149,7 @@ fn staying() -> moq_tokio::Client {
 
 /// Wait for the GOAWAY a draining relay sends `connection`.
 async fn drained(connection: &moq_tokio::Connection) {
-	let draining = connection.draining().unwrap();
+	let draining = connection.live().unwrap().draining;
 	let goaway = kio::wait(|waiter| draining.poll(waiter)).await.unwrap();
 	assert_eq!(goaway.uri(), "");
 }
@@ -955,13 +955,14 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
 	let monitor = orphan.monitor();
-	let mut seen = monitor.state();
+	let mut watch = monitor.lifecycle();
+	let mut seen = watch.current();
 	let before = seen.disconnects;
 	new.kill().await.unwrap();
 	// A redial can hide the disconnected phase before kill returns. The drop
 	// still counts, and the idle timeout outlasts the test.
 	while seen.disconnects == before {
-		seen = monitor.lifecycle_changed(seen.lifecycle_revision).await.unwrap();
+		seen = watch.changed().await.unwrap();
 	}
 	// Reap the draining relay before exiting; `kill_on_drop` only signals it without waiting,
 	// which can leave inherited stdio handles open past test exit under nextest.

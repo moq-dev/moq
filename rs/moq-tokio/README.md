@@ -46,6 +46,12 @@ Call `Client::rebind(address)` when the device changes networks: live QUIC sessi
 socket on the new address without a redial, and later dials leave from it. Watching the network
 interfaces belongs to the caller.
 
+To request a fresh session after a network or credential change, call `Connection::redial()`.
+This wakes backoff, restarts a pending dial, or hands the serving session over to a replacement.
+Clones share the change. Use `connection.monitor().lifecycle()` to follow the handover or
+`connection.monitor().watch()` to include address reports. Read `connection.live()` once to
+get the transport, version, peer identity and statistics from the same session.
+
 `listen.tls` and `connect.tls` hold flags and TOML keys. For what they cannot say, set
 `server::Config::tls` or `client::Config::tls` to a policy built in Rust, such as one whose
 `provider` chooses a rustls crypto provider for that listener or dialer. Each QUIC endpoint shares its TLS provider, including after a reconnect.

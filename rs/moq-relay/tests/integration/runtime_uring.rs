@@ -211,7 +211,7 @@ async fn uring_workers_serve_every_configured_version() {
 	let raw = format!("moql://127.0.0.1:{port}/versions");
 	let (version, client) = pinned("moq-transport-22");
 	let publisher = connect(client.with_publisher(&origin), raw.parse().unwrap()).await;
-	assert_eq!(publisher.version(), Some(version), "publisher version");
+	assert_eq!(publisher.live().unwrap().version, version, "publisher version");
 
 	// moq-lite-02 negotiates in the SETUP; moq-transport-22 reads its SETUP off a
 	// uni stream.
@@ -223,7 +223,7 @@ async fn uring_workers_serve_every_configured_version() {
 			let consumer = origin.consume();
 			let mut announced = consumer.routes();
 			let connection = connect(client.with_subscriber(origin), url).await;
-			assert_eq!(connection.version(), Some(version), "{scheme} {name}");
+			assert_eq!(connection.live().unwrap().version, version, "{scheme} {name}");
 
 			let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
 				.await
@@ -374,7 +374,7 @@ async fn uring_workers_drain_on_the_trigger() {
 	});
 	let pending = admissions.next().await.expect("pending admission");
 	trigger.start();
-	let draining = established.draining().expect("connected");
+	let draining = established.live().expect("connected").draining;
 	let goaway = kio::clock::timeout(TIMEOUT, kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("no GOAWAY after the trigger")
@@ -388,7 +388,7 @@ async fn uring_workers_drain_on_the_trigger() {
 	let (_arrival_lease, arrival_consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
 	pending.grant(arrival_consumer);
 	let arrival = arriving.await.expect("arrival task");
-	let draining = arrival.draining().expect("connected");
+	let draining = arrival.live().expect("connected").draining;
 	let goaway = kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("an arrival mid-drain was not sent a GOAWAY")

@@ -230,12 +230,10 @@ async fn the_send_estimate_follows_the_serving_session() {
 
 	let monitor = connection.monitor();
 	let reaches = async |wanted: fn(&Phase) -> bool| {
-		let mut state = monitor.state();
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
 		while !wanted(&state.phase) {
-			state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
-				.await
-				.unwrap()
-				.unwrap();
+			state = kio::clock::timeout(WAIT, watch.changed()).await.unwrap().unwrap();
 		}
 	};
 	reaches(|phase| matches!(phase, Phase::Migrating { .. })).await;
@@ -252,7 +250,7 @@ async fn the_send_estimate_follows_the_serving_session() {
 	second.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	up.store(false, Ordering::SeqCst);
 	reads(3_000_000).await;
-	assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
+	assert_eq!(connection.live().unwrap().transport, crate::Transport::WebSocket);
 }
 
 /// New addresses reach the loop at any point: before its first dial, while a session serves, and
@@ -312,19 +310,17 @@ async fn set_addrs_moves_the_loop() {
 	let (hangs, _) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
 	assert_eq!(hangs, url("hangs"));
 	assert_eq!(connection.connects(), 1);
-	assert!(
-		connection.transport().is_some(),
-		"stopped serving before a replacement did"
-	);
+	assert!(connection.live().is_some(), "stopped serving before a replacement did");
 
 	connection.set_addrs(url("second"));
 	let (second, _second) = kio::clock::timeout(WAIT, dials.recv()).await.unwrap().unwrap();
 	assert_eq!(second, url("second"));
 	kio::clock::timeout(WAIT, async {
 		let monitor = connection.monitor();
-		let mut state = monitor.state();
-		while connection.connects() != 2 {
-			state = monitor.state_changed(state.revision).await.unwrap();
+		let mut watch = monitor.watch();
+		let mut state = watch.current();
+		while state.connects != 2 {
+			state = watch.changed().await.unwrap();
 		}
 	})
 	.await
@@ -920,9 +916,10 @@ async fn retirement_keeps_a_new_fallback() {
 		Box::pin(async move {
 			let result = dialed.await?;
 			if let Some(monitor) = monitor {
-				let mut seen = monitor.state();
+				let mut watch = monitor.watch();
+				let mut seen = watch.current();
 				while !matches!(seen.phase, Phase::Disconnected { .. }) {
-					seen = monitor.state_changed(seen.revision).await?;
+					seen = watch.changed().await?;
 				}
 			}
 			Ok(result)
@@ -935,9 +932,10 @@ async fn retirement_keeps_a_new_fallback() {
 	draining.goaway(moq_net::goaway::Goaway::new()).unwrap();
 	let (_, _second) = sessions.recv().await.unwrap();
 	let monitor = connection.monitor();
-	let mut seen = monitor.state();
-	while connection.connects() == 1 {
-		seen = monitor.state_changed(seen.revision).await.unwrap();
+	let mut watch = monitor.watch();
+	let mut seen = watch.current();
+	while seen.connects == 1 {
+		seen = watch.changed().await.unwrap();
 	}
 	assert!(crate::websocket::won(&url));
 }

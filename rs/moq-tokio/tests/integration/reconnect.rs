@@ -114,13 +114,15 @@ async fn the_monitor_reads_the_peers_implementation() {
 		.expect("serves");
 	assert_eq!(monitor.peer_implementation().as_deref(), Some(moq_net::IMPLEMENTATION));
 
+	let mut watch = monitor.lifecycle();
+	let live = connection.live().unwrap();
 	drop(connection);
-	assert!(matches!(
-		kio::clock::timeout(Duration::from_secs(10), monitor.state_changed(monitor.state().revision))
-			.await
-			.expect("the loop never ended"),
-		Ok(_) | Err(moq_tokio::Error::Stopped)
-	));
+	let state = kio::clock::timeout(Duration::from_secs(10), watch.changed())
+		.await
+		.expect("the loop never ended")
+		.unwrap();
+	assert!(matches!(state.phase, moq_tokio::connection::Phase::Closed { .. }));
+	assert!(live.consume_broadcast("after-close").is_err());
 	assert_eq!(monitor.peer_implementation(), None, "nothing serves anymore");
 }
 
@@ -163,6 +165,42 @@ fn quick_client(redirect: moq_tokio::Redirect) -> moq_tokio::Client {
 	config.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 	config.goaway.redirect = redirect;
 	config.init(Default::default()).expect("failed to init client")
+}
+
+/// The first session keeps serving while the signer replaces a stale credential.
+#[tokio::test]
+async fn redial_replaces_a_live_session_and_restarts_pending_signing() {
+	let (port, mut sessions, _task) = spawn_server().await;
+	let url: url::Url = format!("tcp://localhost:{port}/").parse().unwrap();
+	let dials = moq_tokio::connection::Dials::new();
+	let connecting = quick_client(Default::default())
+		.with_credentials(dials.clone())
+		.connect(url);
+	dials.next().await.unwrap().present(Vec::new());
+	let connection = connecting.await.unwrap();
+	let first = sessions.recv().await.unwrap();
+	let old = connection.live().unwrap();
+	let mut watch = connection.monitor().lifecycle();
+
+	connection.clone().redial();
+	let stale = dials.next().await.unwrap();
+	assert!(matches!(
+		watch.changed().await.unwrap().phase,
+		moq_tokio::connection::Phase::Migrating { .. }
+	));
+	assert!(connection.live().is_some());
+	assert!(first.poll_closed(&kio::Waiter::noop()).is_pending());
+	connection.redial();
+	let fresh = dials.next().await.unwrap();
+	stale.fail(moq_tokio::Error::Stopped);
+	fresh.present(Vec::new());
+	let _second = sessions.recv().await.unwrap();
+	let state = watch.changed().await.unwrap();
+	assert!(matches!(state.phase, moq_tokio::connection::Phase::Connected { .. }));
+	assert_eq!((state.connects, state.disconnects), (2, 0));
+	first.closed().await;
+	assert!(old.consume_broadcast("cam").is_err());
+	assert!(connection.live().unwrap().consume_broadcast("cam").is_ok());
 }
 
 /// The default refuses a peer-selected host change, and the refusal ends the

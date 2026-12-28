@@ -1052,15 +1052,27 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 		Ok(status) => panic!("no transition was pending, got {status:?}"),
 	}
 
+	// Both a parked caller and one starting after the change must see the same revision.
+	let parked = {
+		let cs = cs.clone();
+		let revision = status.revision;
+		spawn_parked(async move { cs.state_changed(revision).await }).await
+	};
+
 	// The transition the abandoned call would have eaten: a disconnect, since the session was
 	// accepted and so redials rather than ends.
 	server_session.cancel(0);
 
-	let status = kio::clock::timeout(TIMEOUT, cs.state_changed(status.revision))
+	let disconnected = kio::clock::timeout(TIMEOUT, parked)
 		.await
 		.expect("the cancelled waiter swallowed the disconnect")
+		.expect("waiter panicked")
 		.expect("status errored");
-	assert!(matches!(status.phase, MoqConnectionPhase::Disconnected { .. }));
+	assert!(matches!(disconnected.phase, MoqConnectionPhase::Disconnected { .. }));
+	assert_ne!(disconnected.revision, status.revision);
+	let late = cs.state_changed(status.revision).await.unwrap();
+	assert_eq!(late.revision, disconnected.revision);
+	assert_eq!(cs.state().revision, late.revision);
 
 	cs.cancel(0);
 	server.cancel();

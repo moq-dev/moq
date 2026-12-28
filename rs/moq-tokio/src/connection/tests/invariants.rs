@@ -20,8 +20,8 @@ impl Scenario for Step {
 		};
 		let (signal, waker) = Signal::new();
 		let waiter = kio::Waiter::new(waker);
-		let mut revision = monitor.state().revision;
-		assert!(monitor.poll_state(&waiter, revision).is_pending());
+		let mut watch = monitor.watch();
+		assert!(watch.poll_changed(&waiter).is_pending());
 		let mut loop_state = Some(shared);
 		let mut ended = false;
 		let error = Error::MoqNet(moq_net::Error::Closed);
@@ -35,13 +35,11 @@ impl Scenario for Step {
 				DropLoop => drop(loop_state.take()),
 				Read => {
 					assert!(signal.take());
-					let Poll::Ready(Ok(next)) = monitor.poll_state(&waiter, revision) else {
+					let Poll::Ready(Ok(next)) = watch.poll_changed(&waiter) else {
 						panic!("lost revision")
 					};
-					assert!(next.revision > revision);
-					revision = next.revision;
 					ended = matches!(next.phase, Phase::Closed { .. });
-					assert_eq!(monitor.poll_state(&waiter, revision).is_ready(), ended);
+					assert_eq!(watch.poll_changed(&waiter).is_ready(), ended);
 				}
 			}
 		}
@@ -60,7 +58,7 @@ impl Scenario for Step {
 		if !ended && signal.take() {
 			enabled.push(Read);
 		}
-		ended && loop_state.is_none() && monitor.state().revision == revision
+		ended && loop_state.is_none() && matches!(watch.poll_changed(&waiter), Poll::Ready(Err(_)))
 	}
 }
 

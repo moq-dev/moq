@@ -155,9 +155,10 @@ pub(crate) fn client(
 /// Wait until the reconnect loop `monitor` follows has closed.
 pub(crate) async fn closed(monitor: &moq_tokio::connection::Monitor) {
 	use moq_tokio::connection::Phase;
-	let mut state = monitor.state();
+	let mut watch = monitor.lifecycle();
+	let mut state = watch.current();
 	while !matches!(state.phase, Phase::Closed { .. }) {
-		match monitor.state_changed(state.revision).await {
+		match watch.changed().await {
 			Ok(next) => state = next,
 			Err(_) => break,
 		}
