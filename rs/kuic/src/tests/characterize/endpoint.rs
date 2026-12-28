@@ -264,6 +264,40 @@ fn zero_rtt_for_unknown_connection_is_dropped() {
 	assert_eq!(answer(&mut endpoint(true), Instant::ZERO, &packet), Answer::Nothing);
 }
 
+/// The filter can steer by a leading 0-RTT packet that the endpoint skips. The following
+/// short header still belongs to its issuing generation until that generation has exited.
+#[test]
+fn handoff_resets_only_stale_generation_ids() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	let _guard = subscribe();
+	let alone = Arc::new(AtomicBool::new(false));
+	let mut local = RandomConnectionIdGenerator::default();
+	local.set_shard(1, 4, Some((2, alone.clone())));
+	let mut other = RandomConnectionIdGenerator::default();
+	other.set_shard(3, 4, None);
+	let cid = other.generate_cid();
+	let mut packet = long(1, Version::V1.wire(), &local.generate_cid(), 100);
+	packet.extend(short(&cid, 100));
+	let mut server = Endpoint::new(
+		crate::endpoint::Config {
+			server: Some(server_config()),
+			cid_generator: Some(Arc::new(local)),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+
+	let now = Instant::ZERO;
+	assert_eq!(answer(&mut server, now, &packet), Answer::Nothing);
+	alone.store(true, Ordering::Release);
+	assert!(answer(&mut server, now, &packet).is_reset_for(&server, cid));
+	alone.store(false, Ordering::Release);
+	let later = now.saturating_add(server.min_reset_interval());
+	assert_eq!(answer(&mut server, later, &packet), Answer::Nothing);
+}
+
 /// An Initial in a datagram under 1200 bytes is dropped before the endpoint derives its keys,
 /// while a client's real Initial is exactly 1200
 #[test]
@@ -365,10 +399,12 @@ fn client_endpoint_sends_stateless_reset() {
 	let mut client = endpoint(false);
 	assert!(answer(&mut client, now, &short(&cid, 100)).is_reset_for(&client, cid));
 
-	let dst_cid = ConnectionId::new(&[0x11; 8]);
-	let packet = long(0, Version::V1.wire(), &dst_cid, 1200);
+	let packet = long(0, Version::V1.wire(), &cid, 1200);
 	let mut client = endpoint(false);
-	assert!(answer(&mut client, now, &packet).is_reset_for(&client, dst_cid));
+	assert!(answer(&mut client, now, &packet).is_reset_for(&client, cid));
+
+	let foreign = long(0, Version::V1.wire(), &[0x11; 8], 1200);
+	assert_eq!(answer(&mut endpoint(false), now, &foreign), Answer::Nothing);
 }
 
 /// A server whose one-byte CID space is three-quarters used

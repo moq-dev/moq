@@ -952,7 +952,7 @@ impl Socket {
 	/// This socket's slot in a steered reuseport group, if it is in one.
 	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub(crate) fn shard(&self) -> Option<kuic_sock::shard::Shard> {
-		self.shared.shard
+		self.shared.shard.clone()
 	}
 
 	/// A received packet, or the socket's terminal error. Queued packets drain before an error

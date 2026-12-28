@@ -838,7 +838,7 @@ async fn each_worker_builds_its_ids_from_the_embedders_generator() {
 		built.sort_by_key(|built| built.worker);
 		assert_eq!(built.len(), usize::from(WORKERS), "one generator per worker");
 		for (worker, built) in (0..WORKERS).zip(&built) {
-			let shard = built.shard.expect("a relay-bound member names its shard");
+			let shard = built.shard.as_ref().expect("a relay-bound member names its shard");
 			assert_eq!(built.worker, worker);
 			assert_eq!(shard.index(), worker, "the first generation serves the first slots");
 			assert_eq!(shard.count(), WORKERS * generations);
@@ -863,7 +863,7 @@ async fn each_worker_builds_its_ids_from_the_embedders_generator() {
 
 		let mut issued = 0;
 		for built in &built {
-			let shard = built.shard.unwrap();
+			let shard = built.shard.as_ref().unwrap();
 			for cid in built.issued() {
 				assert_eq!(
 					u16::from(cid[0]) % shard.count(),

@@ -109,8 +109,7 @@ pub(crate) fn endpoint_config(
 		None => {
 			let mut cids = kuic::RandomConnectionIdGenerator::default();
 			if let Some(shard) = shard {
-				cids.set_shard(shard.index(), shard.count())
-					.set_generations(shard.generations());
+				cids.set_shard(shard.index(), shard.count(), shard.handoff());
 			}
 			Arc::new(cids)
 		}

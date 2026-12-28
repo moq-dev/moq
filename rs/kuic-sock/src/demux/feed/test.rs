@@ -344,7 +344,7 @@ fn a_member_answers_the_flows_it_receives() {
 	let sockets: Vec<_> = shards.iter().map(|_| Arc::<Stub>::default()).collect();
 	// Attached out of order, so the slot decides rather than the position.
 	for at in [2, 0, 3, 1] {
-		listener.attach(sockets[at].clone(), group.addr(), Some(shards[at]));
+		listener.attach(sockets[at].clone(), group.addr(), Some(shards[at].clone()));
 	}
 	let sent = || sockets.iter().map(|socket| socket.sent()).collect::<Vec<_>>();
 

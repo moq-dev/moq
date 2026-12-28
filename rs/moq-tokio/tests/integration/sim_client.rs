@@ -266,7 +266,7 @@ fn listener_uses_embedder_cid_generator() {
 			.expect("server stopped");
 		let built = recorder.built();
 		assert_eq!(built.len(), 1);
-		assert_eq!((built[0].worker, built[0].shard), (0, None));
+		assert_eq!((built[0].worker, &built[0].shard), (0, &None));
 		assert!(built[0].issued().len() >= 2, "server issued too few IDs");
 	});
 }

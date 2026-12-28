@@ -247,10 +247,8 @@ pub(crate) fn counting_cids() -> (moq_relay::Cids, Issued) {
 	let built = issued.clone();
 	let cids = moq_relay::Cids::new(move |worker, shard| {
 		let mut inner = moq_relay::RandomConnectionIdGenerator::default();
-		if let Some(shard) = shard {
-			inner
-				.set_shard(shard.index(), shard.count())
-				.set_generations(shard.generations());
+		if let Some(shard) = &shard {
+			inner.set_shard(shard.index(), shard.count(), shard.handoff());
 		}
 		let mut list = built.lock().unwrap();
 		list.push(((worker, shard), 0));

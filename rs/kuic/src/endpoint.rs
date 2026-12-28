@@ -400,12 +400,6 @@ impl Endpoint {
 			// Unprotected or 0-RTT, sent before the peer could have learned a reset token
 			debug!("ignoring non-initial packet for unknown connection {}", dst_cid);
 			None
-		} else if !self.local_cid_generator.validate(dst_cid) {
-			debug!("dropping packet with invalid CID");
-			None
-		} else if dst_cid.is_empty() {
-			trace!("dropping unrecognized packet without ID");
-			None
 		} else {
 			// If we got this far, we're receiving a seemingly valid packet for an unknown
 			// connection. Send a stateless reset if possible. A Handshake packet draws one too:
@@ -424,6 +418,11 @@ impl Endpoint {
 		dst_cid: ConnectionId,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
+		// This also covers an Initial received by a client-only endpoint.
+		if dst_cid.is_empty() || !self.local_cid_generator.validate(dst_cid) {
+			debug!("dropping packet without a local CID");
+			return None;
+		}
 		if self
 			.resets
 			.limited(addresses.remote.ip(), now, self.config.min_reset_interval)

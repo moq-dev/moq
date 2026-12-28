@@ -28,6 +28,68 @@ fn a_hello_from_before_the_link_offers_none() {
 	assert!(!hello.link);
 }
 
+/// Keep both workers' generators across the real descriptor transfer. Neither may reset
+/// the other's IDs, even before the successor announces that it serves.
+#[tokio::test]
+async fn reset_ownership_follows_the_handoff() {
+	use kuic::{CidGenerator as _, RandomConnectionIdGenerator};
+
+	kio::clock::host_time();
+	let dir = tempfile::tempdir().unwrap();
+	let config = Config {
+		socket: Some(dir.path().join("handoff.sock")),
+		..Default::default()
+	};
+	let start = |mut sockets: Sockets| {
+		let mut group = sockets
+			.group("127.0.0.1:0".parse().unwrap(), 1.try_into().unwrap())
+			.unwrap()
+			.unwrap();
+		let shard = group.member().unwrap().unwrap().shard();
+		let mut cids = RandomConnectionIdGenerator::default();
+		cids.set_shard(shard.index(), shard.count(), shard.handoff());
+		let handoff = sockets.finish().unwrap().unwrap();
+		(handoff, cids, group)
+	};
+	let events = |handed, alone| Events {
+		cluster: cluster(false),
+		handed,
+		alone,
+		drain: Observer::new(crate::DEFAULT_DRAIN_TIMEOUT).0,
+		left: None,
+		window: crate::DEFAULT_DRAIN_TIMEOUT,
+	};
+
+	let (old, old_cids, old_group) = start(Sockets::open(&config).await.unwrap());
+	old.steer_here().unwrap();
+	let old_id = old_cids.generate_cid();
+	let mut stale = old_id;
+	stale[0] ^= 1; // One member in each of two generations.
+	assert!(old_cids.validate(stale));
+	let (handed, mut took) = tokio::sync::watch::channel(false);
+	let (new, new_cids, _new_group) = tokio::select! {
+		result = old.run(events(handed, None)) => panic!("handoff stopped: {result:?}"),
+		new = async {
+			let (mut new, new_cids, group) = start(Sockets::open(&config).await.unwrap());
+			let new_id = new_cids.generate_cid();
+			assert!(!old_cids.validate(new_id));
+			assert!(!new_cids.validate(old_id));
+			new.steer_here().unwrap();
+			new.took(Observer::disabled()).await;
+			took.wait_for(|took| *took).await.unwrap();
+			assert!(!old_cids.validate(new_id));
+			assert!(!new_cids.validate(old_id));
+			(new, new_cids, group)
+		} => new,
+	};
+	drop(old_group);
+	let (alone, exited) = tokio::sync::oneshot::channel();
+	tokio::select! {
+		result = new.run(events(tokio::sync::watch::channel(false).0, Some(alone))) => panic!("handoff stopped: {result:?}"),
+		_ = exited => assert!(new_cids.validate(old_id)),
+	}
+}
+
 /// A link whose descriptor could not be sent costs only the link: the sockets still arrive.
 #[tokio::test]
 async fn a_link_that_could_not_be_sent_leaves_the_sockets() {

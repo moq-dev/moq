@@ -1198,8 +1198,7 @@ impl Server {
 				"encoding the shard in connection IDs"
 			);
 			let mut cids = kuic::RandomConnectionIdGenerator::default();
-			cids.set_shard(shard.index(), shard.count())
-				.set_generations(shard.generations());
+			cids.set_shard(shard.index(), shard.count(), shard.handoff());
 			endpoint_config.cid_generator = Some(Arc::new(cids));
 		} else if let Some(load_balancer) = load_balancer {
 			let server_id = load_balancer.id;

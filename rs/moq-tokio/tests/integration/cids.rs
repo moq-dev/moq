@@ -26,10 +26,8 @@ impl Recorder {
 		let built = self.built.clone();
 		Cids::new(move |worker, shard| {
 			let mut inner = RandomConnectionIdGenerator::default();
-			if let Some(shard) = shard {
-				inner
-					.set_shard(shard.index(), shard.count())
-					.set_generations(shard.generations());
+			if let Some(shard) = &shard {
+				inner.set_shard(shard.index(), shard.count(), shard.handoff());
 			}
 			let issued = Arc::new(Mutex::new(Vec::new()));
 			built.lock().unwrap().push(Built {

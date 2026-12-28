@@ -9,7 +9,8 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `delete-kio-log`, `delete-post-022-rolling-shims`,
   `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
   [QUIC path API](https://github.com/moq-dev/moq/pull/14764) (including
-  `kuic_sock::udp::Transmit`), `kuic-gro-arrival`, `reset-token-owner`,
+  `kuic_sock::udp::Transmit`), `kuic-gro-arrival`,
+  [stateless reset ownership](https://github.com/moq-dev/moq/pull/14807),
   `remove-deprecated-apis`.
 - **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `moq-auth-rattle/*`
   (standalone `snek-v0.2.0` + foundation crates), `moq-net-redesign/*` (clean-slate

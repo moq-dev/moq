@@ -195,11 +195,11 @@ impl Sockets {
 	fn answer(&self, remote: SocketAddr) -> Option<Answer> {
 		let sockets = self.0.lock().unwrap();
 		let any = sockets.iter().find(|answer| !answer.socket.is_released())?;
-		let owner = any.shard.map(|shard| shard.owner(remote));
+		let owner = any.shard.as_ref().map(|shard| shard.owner(remote));
 		let owned = owner.and_then(|owner| {
 			sockets
 				.iter()
-				.find(|answer| answer.shard == Some(owner) && !answer.socket.is_released())
+				.find(|answer| answer.shard.as_ref() == Some(&owner) && !answer.socket.is_released())
 		});
 		Some(owned.unwrap_or(any).clone())
 	}

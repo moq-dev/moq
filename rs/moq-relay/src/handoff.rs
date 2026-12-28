@@ -617,14 +617,14 @@ mod imp {
 			}
 		}
 
-		/// Take every new QUIC handshake from the relay this one replaces, while it
-		/// keeps the connections it holds. A no-op without one.
+		/// Take every new QUIC handshake. On a fresh group this also restores sole
+		/// ownership after copying the sockets for future offers.
 		pub(crate) fn steer_here(&self) -> anyhow::Result<()> {
-			if self.predecessor.is_none() {
-				return Ok(());
-			}
-			self.steer(shard::Steer::Beside)
-				.context("failed to steer new handshakes here")
+			let steer = match self.predecessor {
+				Some(_) => shard::Steer::Beside,
+				None => shard::Steer::Alone,
+			};
+			self.steer(steer).context("failed to steer new handshakes here")
 		}
 
 		/// Tell the relay this one replaces that this one serves, so it stops
@@ -785,6 +785,11 @@ mod imp {
 			hello.link = link.is_some();
 			hello.sockets = self.exports.iter().map(|(entry, _)| entry.clone()).collect();
 			let body = serde_json::to_vec(&hello)?;
+			// The successor can issue IDs as soon as it has the sockets, before TOOK.
+			// A failed offer or the successor's exit restores Steer::Alone.
+			if let Some(steering) = &self.steering {
+				steering.share();
+			}
 			send(&stream, &frame(&body), &[]).await?;
 			let fds: Vec<BorrowedFd<'_>> = self
 				.exports

@@ -380,6 +380,37 @@ mod tests {
 		assert!(!own.validate(kuic::ConnectionId::new(&[])));
 	}
 
+	/// A long header stays here even when the following short header names a different server.
+	#[test]
+	fn a_short_header_after_zero_rtt_still_needs_our_server_id() {
+		use kuic::CidGenerator as _;
+		use kuic::endpoint::{Config, DatagramEvent, Endpoint, Received};
+
+		let own = Arc::new(ServerIdGenerator::new(&[1], 4));
+		let mut config = Config::default();
+		config.cid_generator = Some(own.clone());
+		let mut endpoint = Endpoint::new(config, false).unwrap();
+		let mut answer = |server| {
+			// QUIC v1 0-RTT, our DCID, empty SCID and 32 bytes of ignored payload.
+			let mut data = vec![0xd0, 0, 0, 0, 1, own.cid_len() as u8];
+			data.extend_from_slice(&own.generate_cid());
+			data.extend([0, 32]);
+			data.extend([0; 32]);
+			data.extend(short(server));
+			data.extend([0; 32]);
+			let received = Received {
+				remote: (Ipv4Addr::LOCALHOST, 443).into(),
+				local_ip: None,
+				ecn: None,
+				arrival: None,
+				data: data.as_slice().into(),
+			};
+			endpoint.handle(kio::clock::Instant::ZERO, received, &mut Vec::new())
+		};
+		assert!(answer(2).is_none());
+		assert!(matches!(answer(1), Some(DatagramEvent::Response(_))));
+	}
+
 	/// The server named `id`, forwarding on `socket` under `key`.
 	fn server(id: u8, socket: std::net::UdpSocket, peers: &Peers, key: &[u8; 32]) -> Forward {
 		Forward::new(socket, &[id], peers.clone(), test_key(key), 1200).unwrap()

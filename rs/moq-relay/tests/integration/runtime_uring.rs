@@ -1297,7 +1297,9 @@ async fn uring_workers_use_builder_cids() {
 	let values = issued.lock().unwrap().clone();
 	assert_eq!(values.len(), usize::from(WORKERS));
 	for ((worker, shard), _) in &values {
-		let shard = shard.expect("io_uring worker must receive its reuseport shard");
+		let shard = shard
+			.as_ref()
+			.expect("io_uring worker must receive its reuseport shard");
 		assert_eq!(shard.index(), *worker, "worker callback received the wrong shard");
 		assert_eq!(shard.count(), WORKERS, "worker callback received the wrong group size");
 		assert_eq!(shard.generations(), 1, "ordinary io_uring workers have one generation");

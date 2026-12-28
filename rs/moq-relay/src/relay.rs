@@ -1029,13 +1029,16 @@ impl Relay {
 		// Box the large serving futures: a debug build copies each one into this poll's
 		// stack frame several times, and an embedder's main thread pays for that frame.
 		let mut running = Box::pin(started.run());
+		// The other relay takes ownership of our generation's IDs on EOF. Keep the
+		// control stream open until both kinds of QUIC workers have stopped.
+		let mut handoff = Box::pin(handoff);
 		let result = tokio::select! {
 			Err(err) = &mut running => Err(err).context("cluster failed"),
 			Err(err) = Box::pin(until_stopped(stop_external(), web.serve(web_routes))) => Err(err).context("web server failed"),
 			Err(err) = Box::pin(until_stopped(handed_set(handed.clone()), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
 			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
-			Err(err) = Box::pin(handoff) => Err(err).context("handoff failed"),
+			Err(err) = &mut handoff => Err(err).context("handoff failed"),
 			Err(err) = quic_workers => Err(err).context("QUIC workers failed"),
 			err = uring_failed => Err(err).context("io_uring QUIC workers failed"),
 			Err(err) = jemalloc => Err(err).context("jemalloc profiler failed"),
@@ -1062,6 +1065,7 @@ impl Relay {
 			uring,
 		})
 		.await;
+		drop(handoff);
 
 		result
 	}

@@ -39,8 +39,9 @@ pub struct Config {
 	/// authenticated one keyed by [`reset_secret`](Self::reset_secret)
 	///
 	/// A custom generator lets an application embed information in its connection IDs, e.g. to
-	/// support stateless packet-level load balancers. With a reset secret, it must accept a
-	/// predecessor's IDs for the reset to reach them.
+	/// support stateless packet-level load balancers. With a shared reset secret, its
+	/// [`validate`](CidGenerator::validate) must refuse a predecessor's IDs while the
+	/// predecessor still serves them. Accept them after it exits to reset stale connections.
 	pub cid_generator: Option<Arc<dyn CidGenerator>>,
 
 	/// Maximum UDP payload size accepted from peers, excluding UDP and IP overhead

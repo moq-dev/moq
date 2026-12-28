@@ -70,8 +70,8 @@ pub use kuic_sock::shard::Shard;
 /// member of a reuseport group this process bound or adopted, the [`Shard`] its IDs must name for
 /// the group's steering filter to deliver their packets back to it. To observe every issued ID
 /// without encoding the shard twice, wrap a [`RandomConnectionIdGenerator`] configured with
-/// [`set_shard`](RandomConnectionIdGenerator::set_shard) and
-/// [`set_generations`](RandomConnectionIdGenerator::set_generations) from that shard.
+/// [`set_shard(shard.index(), shard.count(), shard.handoff())`](RandomConnectionIdGenerator::set_shard).
+/// Delegate [`CidGenerator::validate`] too, so a live neighbor's IDs never draw a reset.
 #[derive(Clone)]
 pub struct Cids {
 	build: Arc<dyn Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync>,
@@ -100,7 +100,7 @@ impl Cids {
 
 	/// The generator for worker `worker`, a member of `shard` when the group is steered by shard.
 	pub fn build(&self, worker: u16, shard: Option<Shard>) -> Result<Arc<dyn CidGenerator>, CidsError> {
-		if self.shared && shard.is_some_and(|shard| shard.count() > 1) {
+		if self.shared && shard.as_ref().is_some_and(|shard| shard.count() > 1) {
 			return Err(CidsError::SharedWithShard);
 		}
 		Ok((self.build)(worker, shard))
