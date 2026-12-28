@@ -486,7 +486,10 @@ impl ExportSource {
 	/// Whether this source reads the track `config` names for rendition `name`. A catalog update
 	/// that moves the rendition to another track or broadcast needs a new source.
 	pub(crate) fn reads(&self, source: &crate::Source, name: &str, config: &impl Reference) -> bool {
-		Target::of(source, name, config).is_some_and(|target| target == self.target)
+		config.track(name) == self.target.track
+			&& source
+				.resolve_reference(config.broadcast())
+				.is_some_and(|path| path == self.target.path)
 	}
 
 	/// Carry on from `previous`, the source this rendition read before the catalog moved it to

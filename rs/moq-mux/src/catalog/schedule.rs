@@ -67,7 +67,7 @@ impl<S: Stream, U> Schedule<S, U> {
 		&mut self,
 		timed: bool,
 		waiter: &kio::Waiter,
-		convert: impl Fn(Catalog) -> U,
+		mut convert: impl FnMut(Catalog) -> U,
 	) -> Poll<crate::Result<Option<Update<U>>>> {
 		let Feed::Live(stream) = &mut self.feed else {
 			return Poll::Ready(Ok(None));
@@ -99,7 +99,7 @@ impl<S: Stream, U> Schedule<S, U> {
 		&mut self,
 		timed: bool,
 		waiter: &kio::Waiter,
-		convert: impl Fn(Catalog) -> U,
+		convert: impl FnMut(Catalog) -> U,
 	) -> Poll<crate::Result<Option<Update<U>>>> {
 		if self.queue.is_empty() {
 			match std::task::ready!(self.poll_read(timed, waiter, convert))? {
@@ -121,11 +121,11 @@ impl<S: Stream, U> Schedule<S, U> {
 		&mut self,
 		limit: usize,
 		waiter: &kio::Waiter,
-		convert: impl Fn(Catalog) -> U,
+		mut convert: impl FnMut(Catalog) -> U,
 		merge: impl Fn(&mut U, U) -> Option<U>,
 	) -> Poll<crate::Result<()>> {
 		while self.queue.len() < limit {
-			match self.poll_read(true, waiter, &convert)? {
+			match self.poll_read(true, waiter, &mut convert)? {
 				Poll::Ready(Some(update)) => {
 					let Update { value, at, since } = update;
 					let value = match self.queue.back_mut() {

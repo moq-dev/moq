@@ -1771,3 +1771,133 @@ async fn a_stalled_track_holds_no_more_than_the_buffer() {
 	);
 	assert!(seen[0].is_sorted());
 }
+
+fn measure_flv_frames_and_update(
+	count: usize,
+	name_len: usize,
+	frames: usize,
+) -> (crate::allocation::Usage, crate::allocation::Usage) {
+	use crate::catalog::hang::Wire;
+	use crate::container::{Frame, Kind};
+	use hang::catalog::{AAC, AudioConfig};
+	use moq_net::Timestamp;
+
+	let rt = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.start_paused(true)
+		.build()
+		.unwrap();
+
+	let (mut export, catalog_snapshot, _keep) = rt.block_on(async {
+		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+		let driver = tokio::spawn(moq_net::clock::run(driver));
+		let route = origin
+			.route("alloc-test", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let mut catalog = crate::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		let stream = catalog.consume().unwrap();
+		let reserved = catalog.reserve();
+		let pad = "n".repeat(name_len - 5);
+		let mut tracks = Vec::with_capacity(count);
+		for index in 0..count {
+			let info = catalog.track_info(hang::catalog::PRIORITY.audio);
+			let track = route
+				.broadcast()
+				.create_track(format!("{pad}{index:05}"), info)
+				.unwrap();
+			let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+			config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+			tracks.push(reserved.audio(track, Wire::legacy(Kind::Audio), config).unwrap());
+		}
+		drop(reserved);
+		for index in 0..frames {
+			for track in &mut tracks {
+				let timestamp = Timestamp::from_millis(index as u64 * 20).unwrap();
+				let frame = Frame::new(timestamp, Bytes::from_static(b"audio-frame"));
+				track.write(frame.with_keyframe(index == 0)).unwrap();
+			}
+		}
+		let snapshot = catalog.snapshot();
+		let ended: Vec<_> = tracks.into_iter().map(|track| track.finish().unwrap()).collect();
+		catalog.finish().unwrap();
+		route.announce().unwrap();
+		let resolved = origin.consume().request("alloc-test", None).await.unwrap();
+		let source = crate::Source::new(origin.consume(), resolved);
+		let mut export = Export::new(source, stream).with_multitrack(count > 1);
+		// Emit the FLV header + sequence headers before measuring per-frame and update heap traffic.
+		let header = export.next().await.unwrap().expect("FLV header");
+		assert!(header.starts_with(b"FLV"));
+		(export, snapshot, (ended, catalog, route, origin, driver))
+	});
+
+	let ((), update_usage) = crate::allocation::measure(|| {
+		let _runtime = rt.enter();
+		export.update_catalog_for_test(catalog_snapshot).unwrap();
+	});
+
+	let (emitted, frame_usage) = crate::allocation::measure(|| {
+		rt.block_on(async {
+			let mut tags = 0usize;
+			while export.next().await.unwrap().is_some() {
+				tags += 1;
+			}
+			tags
+		})
+	});
+	assert_eq!(emitted, count * frames);
+	_keep.4.abort();
+	(frame_usage, update_usage)
+}
+
+#[test]
+fn flv_update_and_frame_allocations_do_not_grow_with_rendition_name_length() {
+	// Measure the marginal cost of extra frames so one-time catalog close/update
+	// deserialization cancels out, and measure `update_catalog` directly to verify it
+	// moves the catalog instead of cloning it.
+	let marginal_frames = |count: usize, name_len: usize, extra_frames: usize| {
+		let (base, update) = measure_flv_frames_and_update(count, name_len, 1);
+		let (more, _) = measure_flv_frames_and_update(count, name_len, 1 + extra_frames);
+		(more.allocated.saturating_sub(base.allocated), update.allocated)
+	};
+
+	let (short_frames, short_update) = marginal_frames(1, 16, 32);
+	let (long_frames, long_update) = marginal_frames(1, 900_000, 32);
+	assert!(
+		long_frames <= short_frames + 16 * 1024,
+		"single-track FLV 900 KiB name marginal cost {long_frames} B vs {short_frames} B baseline for frames",
+	);
+	assert!(
+		long_update <= short_update + 16 * 1024,
+		"single-track FLV 900 KiB name allocated {long_update} B vs {short_update} B baseline for catalog update",
+	);
+
+	let (short_multi_frames, short_multi_update) = marginal_frames(32, 16, 4);
+	let (long_multi_frames, long_multi_update) = marginal_frames(32, 25_000, 4);
+	assert!(
+		long_multi_frames <= short_multi_frames + 64 * 1024,
+		"multi-track FLV 32x25 KiB names marginal cost {long_multi_frames} B vs {short_multi_frames} B baseline for frames",
+	);
+	assert!(
+		long_multi_update <= short_multi_update + 64 * 1024,
+		"multi-track FLV 32x25 KiB names allocated {long_multi_update} B vs {short_multi_update} B baseline for catalog update",
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flv_prunes_unreferenced_interned_names_on_catalog_update() {
+	use crate::container::test_util::Live;
+	use hang::catalog::{AAC, AudioConfig};
+	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+	let live = Live::audio(config);
+	let mut export = Export::new(live.source().await, live.catalog_stream().await);
+	let name = live.track.name().to_string();
+	export.update_catalog_for_test(live.catalog.snapshot()).unwrap();
+	assert!(export.has_interned_name(&name));
+
+	export.update_catalog_for_test(hang::Catalog::default()).unwrap();
+	assert!(
+		!export.has_interned_name(&name),
+		"unreferenced name should be pruned from the interning table"
+	);
+}

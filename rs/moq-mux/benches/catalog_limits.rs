@@ -131,6 +131,8 @@ mod frames {
 
 	type Mkv = moq_mux::container::mkv::Export<moq_mux::catalog::Consumer>;
 	type Ts = moq_mux::container::ts::Export<moq_mux::catalog::Consumer>;
+	type Fmp4 = moq_mux::container::fmp4::Export<moq_mux::catalog::Consumer>;
+	type Flv = moq_mux::container::flv::Export<moq_mux::catalog::Consumer>;
 
 	fn mkv_opened(case: Case) -> Opened<Mkv> {
 		let mut published = finished(case);
@@ -179,17 +181,78 @@ mod frames {
 		assert!(bytes > opened.published.case.count * FRAMES * 188);
 		opened.published
 	}
+
+	fn fmp4_opened(case: Case) -> Opened<Fmp4> {
+		let mut published = finished(case);
+		let stream = published.stream.take().unwrap();
+		let export = Fmp4::new(published.source.clone(), stream).with_fragment_duration(std::time::Duration::ZERO);
+		Opened { export, published }
+	}
+
+	#[bench(args = cases(), setup = fmp4_opened, items = |case: Case| case.count * FRAMES)]
+	fn fmp4(mut opened: Opened<Fmp4>) -> Published {
+		let chunks = PAUSED.block_on(async {
+			let mut chunks = 0;
+			while opened.export.next().await.unwrap().is_some() {
+				chunks += 1;
+			}
+			chunks
+		});
+		assert_eq!(chunks, 1 + opened.published.case.count * FRAMES);
+		opened.published
+	}
+
+	fn flv_opened(case: Case) -> Opened<Flv> {
+		let mut published = finished(case);
+		let stream = published.stream.take().unwrap();
+		let export = Flv::new(published.source.clone(), stream).with_multitrack(case.count > 1);
+		Opened { export, published }
+	}
+
+	#[bench(args = cases(), setup = flv_opened, items = |case: Case| case.count * FRAMES)]
+	fn flv(mut opened: Opened<Flv>) -> Published {
+		let chunks = PAUSED.block_on(async {
+			let mut chunks = 0;
+			while opened.export.next().await.unwrap().is_some() {
+				chunks += 1;
+			}
+			chunks
+		});
+		assert_eq!(chunks, 1 + opened.published.case.count * FRAMES);
+		opened.published
+	}
 }
 
-/// A live MKV export taking one catalog update.
-struct Live {
-	export: moq_mux::container::mkv::Export<moq_mux::catalog::Consumer>,
+/// A live export taking one catalog update.
+struct Live<E> {
+	export: E,
 	park: kio::Park,
 	published: Published,
 	bitrate: u64,
 }
 
-impl Live {
+impl<E> Live<E> {
+	fn bump_bitrate(&mut self) {
+		self.bitrate += 1;
+		let bitrate = self.bitrate;
+		self.published
+			.catalog
+			.mutate(
+				|catalog| {
+					let config = catalog.audio.renditions.values_mut().next().unwrap();
+					config.bitrate = Some(bitrate);
+				},
+				None,
+			)
+			.unwrap();
+	}
+}
+
+type LiveMkv = Live<moq_mux::container::mkv::Export<moq_mux::catalog::Consumer>>;
+type LiveFmp4 = Live<moq_mux::container::fmp4::Export<moq_mux::catalog::Consumer>>;
+type LiveFlv = Live<moq_mux::container::flv::Export<moq_mux::catalog::Consumer>>;
+
+impl LiveMkv {
 	fn poll(&mut self) -> Poll<()> {
 		let _runtime = PAUSED.enter();
 		let cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -200,7 +263,29 @@ impl Live {
 	}
 }
 
-fn live(case: Case) -> Live {
+impl LiveFmp4 {
+	fn poll(&mut self) -> Poll<()> {
+		let _runtime = PAUSED.enter();
+		let cx = std::task::Context::from_waker(std::task::Waker::noop());
+		let export = &mut self.export;
+		self.park
+			.poll(&cx, |waiter| export.poll_next(waiter))
+			.map(|chunk| assert!(chunk.unwrap().is_some(), "a live export ended"))
+	}
+}
+
+impl LiveFlv {
+	fn poll(&mut self) -> Poll<()> {
+		let _runtime = PAUSED.enter();
+		let cx = std::task::Context::from_waker(std::task::Waker::noop());
+		let export = &mut self.export;
+		self.park
+			.poll(&cx, |waiter| export.poll_next(waiter))
+			.map(|chunk| assert!(chunk.unwrap().is_some(), "a live export ended"))
+	}
+}
+
+fn live_mkv(case: Case) -> LiveMkv {
 	PAUSED.block_on(async {
 		let mut published = published(case, 1).await;
 		let stream = published.stream.take().unwrap();
@@ -220,20 +305,62 @@ fn live(case: Case) -> Live {
 	})
 }
 
-#[swole::bench(args = cases(), setup = live)]
-fn mkv_catalog_update(live: &mut Live) {
-	live.bitrate += 1;
-	let bitrate = live.bitrate;
-	live.published
-		.catalog
-		.mutate(
-			|catalog| {
-				let config = catalog.audio.renditions.values_mut().next().unwrap();
-				config.bitrate = Some(bitrate);
-			},
-			None,
-		)
-		.unwrap();
+fn live_fmp4(case: Case) -> LiveFmp4 {
+	PAUSED.block_on(async {
+		let mut published = published(case, 1).await;
+		let stream = published.stream.take().unwrap();
+		let export = moq_mux::container::fmp4::Export::new(published.source.clone(), stream);
+		let mut live = Live {
+			export,
+			park: Default::default(),
+			published,
+			bitrate: 0,
+		};
+		let export = &mut live.export;
+		while kio::clock::timeout(Duration::from_millis(10), export.next())
+			.await
+			.is_ok()
+		{}
+		live
+	})
+}
+
+fn live_flv(case: Case) -> LiveFlv {
+	PAUSED.block_on(async {
+		let mut published = published(case, 1).await;
+		let stream = published.stream.take().unwrap();
+		let export =
+			moq_mux::container::flv::Export::new(published.source.clone(), stream).with_multitrack(case.count > 1);
+		let mut live = Live {
+			export,
+			park: Default::default(),
+			published,
+			bitrate: 0,
+		};
+		let export = &mut live.export;
+		while kio::clock::timeout(Duration::from_millis(10), export.next())
+			.await
+			.is_ok()
+		{}
+		live
+	})
+}
+
+#[swole::bench(args = cases(), setup = live_mkv)]
+fn mkv_catalog_update(live: &mut LiveMkv) {
+	live.bump_bitrate();
+	assert!(live.poll().is_pending());
+}
+
+#[swole::bench(args = cases(), setup = live_fmp4)]
+fn fmp4_catalog_update(live: &mut LiveFmp4) {
+	live.bump_bitrate();
+	assert!(live.poll().is_pending());
+}
+
+#[swole::bench(args = cases(), setup = live_flv)]
+fn flv_catalog_update(live: &mut LiveFlv) {
+	live.bump_bitrate();
 	assert!(live.poll().is_pending());
 }
 
