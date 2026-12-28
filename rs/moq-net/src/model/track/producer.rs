@@ -1294,7 +1294,6 @@ impl Producer {
 
 	/// [`Self::set_fed_beside`] with whether the feed contains a live join. A live join that ends
 	/// at a finite group still follows the live edge to that end, so it is not bounded history.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed_beside_with_live(&self, fed: Fed, unplaced: RangeSet<u64>, has_live_join: bool) {
 		// Unchanged wakes nobody: every write wakes the readers.
 		let (refed, replaced) = {
