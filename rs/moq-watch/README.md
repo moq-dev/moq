@@ -24,6 +24,6 @@ while let Some(frame) = frames.next().await {
 
 Pull audio with `player.pcm()` or enable `speaker` for device output. A pure-Rust H.264 decoder
 is built in. Enable `mediacodec`, `nvidia`, `v4l2`, or `vaapi` for hardware decoding,
-`openh264` for faster software H.264, or `vpx` for VP8/VP9 with system libvpx.
+or `vpx` for VP8/VP9 with system libvpx.
 
 [Native playback](https://doc.moq.dev/concept/audio-jitter) · [API reference](https://docs.rs/moq-watch) · [Source](https://github.com/moq-dev/moq/blob/main/rs/moq-watch/src/lib.rs)

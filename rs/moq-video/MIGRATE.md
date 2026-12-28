@@ -4,6 +4,34 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+`kodecs-h264` is the only software H.264 decoder, whether or not the `openh264`
+feature is on. `decode::NAMES` no longer lists `"openh264"`, and
+`decode::Backend::Named("openh264")` fails with `Error::UnknownDecoder`. Name the
+replacement, or let `Backend::Software` pick it:
+
+```rust
+config.backend = decode::Backend::Named("kodecs-h264".into()); // was "openh264"
+```
+
+`Backend::Auto` and `Backend::Software` need no code change, but a build that had
+the feature on decodes in software differently:
+
+- Decoding starts at an open GOP's keyframe rather than waiting for an IDR.
+- An SPS whose level is too low for its picture size, such as 1080p marked level
+  3.1, fails to decode, where OpenH264 only warned. Fix the level at the encoder.
+- A Main or High stream that declares no reorder depth, in its SPS (VUI
+  `max_num_reorder_frames`) or the catalog's `reorder`, is held until the decoded
+  picture buffer fills, up to 16 frames, where OpenH264 held one. Declare the depth
+  in either place, 0 for a stream without B-frames. Picture order count type 2
+  already declares 0.
+- A Baseline stream that declares no depth comes out at once in every build. One
+  that reorders its P pictures must declare its depth, or it loses the late ones.
+
+The `openh264` feature and `encode::Backend::Named("openh264")` still encode. A
+build that enabled the feature only to decode can drop it.
+
 ### Rendering uses wgpu 31 ([#14773](https://github.com/moq-dev/moq/pull/14773))
 
 Update applications that use `moq-video`'s `render` feature and expose wgpu

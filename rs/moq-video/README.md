@@ -227,7 +227,7 @@ The default feature set is empty. Enable `mediacodec`, `nvidia`, `v4l2`, or
 `vulkan-video` for Vulkan Video encoding of external images on Linux.
 Every build includes the pure-Rust `kodecs-h264` software H.264 decoder.
 Software H.264 encoding is opt-in: `openh264` selects the faster vendored C++
-OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
+OpenH264 encoder (enable it wherever a GPU-less host is expected), and
 `kodecs-h264-encode` enables the slower pure-Rust `kodecs-h264` encoder (which
 warns when it encodes slower than real time). `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
@@ -316,7 +316,7 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | NVDEC (feature `nvidia`), V4L2 (feature `v4l2`, on an NVIDIA Jetson) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
@@ -370,7 +370,7 @@ Common feature sets:
 ```bash
 cargo add moq-video                                      # platform codecs on Apple/Windows, software H.264 decode elsewhere
 cargo add moq-video --features nvidia,vaapi              # add selected Linux hardware backends
-cargo add moq-video --features openh264                  # add the faster OpenH264 software fallback
+cargo add moq-video --features openh264                  # add the faster OpenH264 software encoder
 cargo add moq-video --no-default-features --features openh264  # software H.264 only
 cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer

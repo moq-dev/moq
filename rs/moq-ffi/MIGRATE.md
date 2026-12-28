@@ -5,6 +5,13 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+A `MoqVideoDecoderOutput` whose `backend` is `Named { name: "openh264" }` now fails with
+a no-decoder error: use `Software`, or `Named { name: "kodecs-h264" }`. `Software` and
+automatic selection need no code change, though [some streams decode
+differently](../moq-video/MIGRATE.md#022---023). `"openh264"` still names the software encoder.
+
 ### Video encoder input and output records ([#14813](https://github.com/moq-dev/moq/pull/14813))
 
 Regenerate the bindings and rebuild them with the matching native library. Both

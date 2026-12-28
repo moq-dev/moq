@@ -150,7 +150,7 @@ macos-test:
     # and encodes AAC that round-trips through it and symphonia.
     run just rs test -p moq-audio --lib -E 'test(/^decode::/) | test(/^encode::backend::audiotoolbox::/) | test(/^audiotoolbox::/)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
-    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox,
+    # With the bindings' OpenH264 encoder in, automatic selection still opens VideoToolbox,
     # and VideoToolbox and every other decoder return pictures in presentation order.
     run just rs test -p moq-video --no-default-features --features openh264 \
         -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264) | test(=decode::decoder::tests::videotoolbox_streams_come_out_as_they_decode) | test(/^decode::backend::videotoolbox::/) | test(=decode::conformance::b_frames_come_out_in_presentation_order)'

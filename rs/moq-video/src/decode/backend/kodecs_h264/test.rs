@@ -174,7 +174,11 @@ fn a_damaged_unfinished_picture_is_counted_once() {
 /// The B-frame fixture with the VUI cut from its SPS, so nothing in the stream declares the two
 /// pictures it reorders by.
 fn undeclared_b_frames() -> Vec<AccessUnit> {
-	let mut units = b_frames();
+	undeclared(b_frames())
+}
+
+/// `units` with the VUI cut from every SPS.
+fn undeclared(mut units: Vec<AccessUnit>) -> Vec<AccessUnit> {
 	for unit in &mut units {
 		let mut input = unit.payload.as_ref();
 		let mut payload = Vec::new();
@@ -207,7 +211,11 @@ fn decode_with(reorder: Option<u8>, units: &[AccessUnit]) -> Reordered {
 		reorder,
 		..Codec::H264.into()
 	};
-	let mut decoder = KodecsH264::open(&stream, &Config::new()).unwrap();
+	decode_stream(&stream, units)
+}
+
+fn decode_stream(stream: &Stream, units: &[AccessUnit]) -> Reordered {
+	let mut decoder = KodecsH264::open(stream, &Config::new()).unwrap();
 	let micros = |frame: Frame| frame.timestamp.as_micros().unwrap();
 	let mut times = Vec::new();
 	let mut held = 0;
@@ -241,6 +249,29 @@ fn the_catalog_depth_bounds_an_undeclared_stream() {
 	for decoded in [filled, bounded] {
 		assert_eq!(decoded.times, presentation(&units));
 		assert_eq!(decoded.lost, 0);
+	}
+}
+
+/// Baseline rarely reorders, so its pictures come out at once when nothing declares a depth.
+/// A catalog that does declare one is still believed. The fixture's SPS says Main, but it has only
+/// I and P slices.
+#[test]
+fn undeclared_baseline_is_not_held_back() {
+	let [_, pattern] = unreordered();
+	let units = undeclared(pattern);
+	for (h264_profile, reorder, held) in [
+		(Some(66), None, 0),
+		(Some(66), Some(2), 2),
+		(Some(77), None, units.len()),
+	] {
+		let stream = Stream {
+			h264_profile,
+			reorder,
+			..Codec::H264.into()
+		};
+		let decoded = decode_stream(&stream, &units);
+		assert_eq!(decoded.times, presentation(&units));
+		assert_eq!((decoded.held, decoded.lost), (held, 0), "{h264_profile:?} {reorder:?}");
 	}
 }
 
@@ -383,5 +414,65 @@ fn redundant_slices_are_not_another_picture() {
 		assert_eq!(frames[0].timestamp, time);
 	}
 	assert!(decoder.flush_all().unwrap().is_empty());
+	assert_eq!(decoder.lost(), 0);
+}
+
+/// Streams whose SPS rules reordering out, by picture order count type 2 and by a VUI bound of 0.
+fn unreordered() -> [Vec<AccessUnit>; 2] {
+	[
+		split(include_bytes!("../../test_data/main_64x64_yellow_5f.h264")),
+		split(include_bytes!("../../test_data/main_poc0_64x64_pattern_5f.h264")),
+	]
+}
+
+#[test]
+fn a_stream_without_reordering_is_not_held_back() {
+	for units in unreordered() {
+		let mut decoder = KodecsH264::new(None);
+		for unit in units {
+			let frames = decoder.decode_all(unit.payload, unit.timestamp, unit.keyframe).unwrap();
+			let timestamps: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
+			assert_eq!(timestamps, [unit.timestamp]);
+		}
+		assert!(decoder.flush_all().unwrap().is_empty());
+	}
+}
+
+/// A stream may change its sequence, its picture size and whether it reorders without a flush.
+#[test]
+fn a_new_sequence_keeps_every_picture() {
+	let [yellow, pattern] = unreordered();
+	let small = || split(include_bytes!("../../test_data/seq_100x66_pattern_5f.h264"));
+	let micros = |timestamp: Timestamp| timestamp.as_micros().unwrap() as u64;
+	let pixels = |frame: &Frame| (frame.size(), frame.surface.to_i420().unwrap().data().to_vec());
+
+	let mut decoder = KodecsH264::new(None);
+	let (mut got, mut want) = (Vec::new(), Vec::new());
+	let mut offset = 0;
+	for units in [b_frames(), pattern, small(), b_frames(), yellow, small()] {
+		let mut alone = KodecsH264::new(None);
+		let mut expected = Vec::new();
+		for unit in units {
+			expected.extend(
+				alone
+					.decode_all(unit.payload.clone(), unit.timestamp, unit.keyframe)
+					.unwrap(),
+			);
+			let timestamp = Timestamp::from_micros(offset + micros(unit.timestamp)).unwrap();
+			got.extend(decoder.decode_all(unit.payload, timestamp, unit.keyframe).unwrap());
+		}
+		expected.extend(alone.flush_all().unwrap());
+		for frame in &expected {
+			want.push((offset + micros(frame.timestamp), pixels(frame)));
+		}
+		offset += 2_000_000;
+	}
+	got.extend(decoder.flush_all().unwrap());
+	let got: Vec<_> = got
+		.iter()
+		.map(|frame| (micros(frame.timestamp), pixels(frame)))
+		.collect();
+	assert_eq!(got.len(), want.len());
+	assert!(got == want, "a picture changed");
 	assert_eq!(decoder.lost(), 0);
 }

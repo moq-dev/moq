@@ -18,7 +18,7 @@ name = "moq_ffi"
 crate-type = ["staticlib", "cdylib"]
 
 [features]
-# The faster OpenH264 software H.264 fallback (vendored C++) for video. Off for
+# The OpenH264 software H.264 encoder (vendored C++) for video. Off for
 # development and linting; `cargo build-ffi` (.cargo/config.toml), maturin, and
 # CI's tests turn it on. Automatic selection reaches it only when no hardware
 # codec opens, and the Apple simulators have no hardware encoder, so every

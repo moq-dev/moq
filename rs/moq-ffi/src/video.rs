@@ -5,7 +5,7 @@
 //! takes already-encoded frames, this one takes raw pictures and runs the H.264
 //! / H.265 encode inside the FFI boundary (VideoToolbox on macOS and iOS, Media
 //! Foundation on Windows, MediaCodec on Android, NVENC, VAAPI, or V4L2 on Linux, and
-//! openh264 as the software fallback; no ffmpeg).
+//! openh264 as the software fallback; no ffmpeg). Software H.264 decode is kodecs-h264.
 //!
 //! Pixel format, resolution, and framerate are fixed at publish time via
 //! [`MoqVideoEncoderInput`], so each [`MoqVideoFrame`] carries only pixels and a
@@ -157,7 +157,8 @@ impl MoqVideoCodec {
 /// wrong one.
 ///
 /// These bindings compile VideoToolbox (macOS, iOS), Media Foundation (Windows),
-/// MediaCodec (Android), OpenH264 (software), and NVENC/NVDEC, VAAPI, and V4L2 (Linux).
+/// MediaCodec (Android), NVENC/NVDEC, VAAPI, and V4L2 (Linux), and in software OpenH264
+/// to encode and kodecs-h264 to decode.
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqVideoBackend {
 	/// Hardware only; fails if none is available. On Android this means
@@ -165,11 +166,12 @@ pub enum MoqVideoBackend {
 	/// device without hardware for it, such as an emulator. A device with no codec
 	/// for the stream at all fails.
 	Hardware,
-	/// Software only (OpenH264, H.264 only).
+	/// Software only, for H.264 only: OpenH264 to encode, kodecs-h264 to decode.
 	Software,
 	/// A specific backend that moq-ffi compiles: `"videotoolbox"` (macOS, iOS),
 	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"vaapi"` / `"v4l2"` /
-	/// `"nvenc"` for encoding / `"nvdec"` for decoding (Linux), or `"openh264"` (software).
+	/// `"nvenc"` for encoding / `"nvdec"` for decoding (Linux), or in software `"openh264"` for encoding /
+	/// `"kodecs-h264"` for decoding.
 	/// Naming one this build lacks fails with a no-encoder or no-decoder error.
 	Named {
 		/// The backend name to open.
@@ -1235,7 +1237,7 @@ impl MoqVideoProducer {
 pub struct MoqVideoDecoderOutput {
 	/// Ask the decoder to emit frames at this size instead of the stream's
 	/// native one. Best effort: only NVDEC has a built-in scaler and honors it for
-	/// free; VideoToolbox, Media Foundation, MediaCodec, VAAPI, V4L2, and openh264
+	/// free; VideoToolbox, Media Foundation, MediaCodec, VAAPI, V4L2, and kodecs-h264
 	/// ignore it and decode at the stream's native size. Read each frame's own
 	/// dimensions rather than assuming this took. Both dimensions must be even.
 	#[uniffi(default = None)]
@@ -1267,7 +1269,7 @@ pub struct MoqVideoDecoderOutput {
 	pub start: Option<crate::media::MoqDecodeStart>,
 	/// Which decoder to use. `None` prefers a platform hardware decoder, falling
 	/// back to software, and may pick the higher-latency V4L2 decoder on a
-	/// Raspberry Pi 4. Choose software for lower-latency H.264 playback with OpenH264.
+	/// Raspberry Pi 4. Choose software for lower-latency H.264 playback with kodecs-h264.
 	#[uniffi(default = None)]
 	pub backend: Option<MoqVideoBackend>,
 }
@@ -1761,7 +1763,7 @@ mod decode_tests {
 				(Output::Native, videotoolbox.clone())
 			);
 		}
-		for backend in [Backend::Software, Backend::Named("openh264".into())] {
+		for backend in [Backend::Software, Backend::Named("kodecs-h264".into())] {
 			assert!(matches!(
 				decoder_output(true, true, backend.clone()),
 				Err(MoqError::Unsupported)

@@ -4,6 +4,13 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `openh264` no longer decodes sources ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+Without a hardware decoder, H.264 sources now decode through `kodecs-h264` even
+with the `openh264` feature on, which still encodes. If you set `Config::decoder`'s
+backend to `Named("openh264")`, use `Software` or `Named("kodecs-h264")`. Open-GOP
+sources no longer need the decoder named to be transcoded.
+
 ### Hardware codec features are opt-in ([#14740](https://github.com/moq-dev/moq/pull/14740))
 
 The `default` feature set is now empty. Add the backend features your build

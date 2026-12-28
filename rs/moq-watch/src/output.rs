@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub struct Playing {
 	/// The rendition, by its catalog name.
 	pub rendition: String,
-	/// The backend decoding it, such as `openh264`, `vaapi`, or `opus`.
+	/// The backend decoding it, such as `kodecs-h264`, `vaapi`, or `opus`.
 	pub decoder: String,
 }
 

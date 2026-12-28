@@ -20,12 +20,12 @@ features = ["kodecs-h264-encode"]
 # NVIDIA, V4L2, and VAAPI are opt-in, mirroring moq-video. NVIDIA and VAAPI are
 # zero-copy GPU pipelines (NVDEC -> NVENC, or VA decode -> VPP -> VA encode)
 # that dlopen their drivers, and V4L2 checks its bindings in, so none needs
-# anything on the build host. OpenH264, the software H.264 fallback, is vendored
+# anything on the build host. OpenH264, the software H.264 encoder, is vendored
 # C++ and opt-in as well. Release builds select the backends they ship.
 default = []
 # NVENC + NVDEC (Linux, dlopen'd at runtime; a no-op elsewhere).
 nvidia = ["moq-video/nvidia"]
-# Software H.264 encode/decode through moq-video's vendored OpenH264 backend.
+# Software H.264 encode through moq-video's vendored OpenH264 backend.
 # Off by default; enable it in release builds.
 openh264 = ["moq-video/openh264"]
 # Pure-Rust software H.264 encoder through moq-video's `kodecs-h264-encode` feature.

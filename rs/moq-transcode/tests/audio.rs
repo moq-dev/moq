@@ -854,7 +854,7 @@ async fn undecodable_video_keeps_audio_live() {
 	catalog.modify(None).unwrap().video.insert("hevc", video).unwrap();
 	track.append_group(pcm(0, 960)).unwrap().finish_at(20_000).unwrap();
 	let mut config = config();
-	config.decoder.backend = moq_video::decode::Backend::Named("openh264".into());
+	config.decoder.backend = moq_video::decode::Backend::Software;
 	let mut output = Output::new(input.consume(), config);
 	let mut group = output.track().await.fetch_group(0, None).await.unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());

@@ -157,7 +157,7 @@ pub struct Args {
 	pub output_audio_channels: Option<Channels>,
 
 	/// The video decoder: `auto` (hardware first), `hardware`, `software`, or a
-	/// backend name like `nvdec`, `vaapi`, `openh264`, or `kodecs-h264`.
+	/// backend name like `nvdec`, `vaapi`, or `kodecs-h264`.
 	///
 	/// `software` decodes H.264, plus VP8 and VP9 in a build with the `vpx` feature. H.265 and
 	/// AV1 have no software decoder. Software ignores `--vaapi-device` and `--v4l2-decoder`.

@@ -38,7 +38,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `mux-exporter-delay-and-ts-cleanup`, `mux-consumer-subscribe`,
   `webrtc-client-and-demux-feature`, `rtsp-drop-moq-tokio-and-unify-pull`,
   `media-capture-symmetry`, `empty-media-default-features`,
-  `video-remove-openh264-decode`, `wgpu-31`,
+  `wgpu-31`,
   `capture-list`,
   `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
   `ffi-refused-error`,

@@ -929,7 +929,7 @@ fn videotoolbox_sps_declares_the_color_space() {
 }
 
 /// A transcode takes the space from the source's SPS, not from either size.
-/// The decoder (openh264, which reports none) labels its pictures with the
+/// The software decoder, which reports none, labels its pictures with the
 /// signalled space, even where the source's size would guess another: they
 /// convert back to the red they started as. A rung whose size guesses a
 /// different space re-signals the source's, or refuses to mislabel it,

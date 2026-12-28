@@ -21,7 +21,7 @@ features = ["capture", "render", "kodecs-h264-encode", "vulkan-video", "nvidia",
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
 # it turns it on. Nightly runs `just rs features` to cover opt-in features.
-# Hardware codecs and OpenH264 (vendored C++, the software fallback) are opt-in.
+# Hardware codecs and OpenH264 (vendored C++, the software encoder) are opt-in.
 # Development and CI select the backends they exercise, while release builds
 # turn on the backends they ship. The empty default keeps every consumer from
 # compiling device stacks unless it explicitly asks for them.
@@ -82,10 +82,10 @@ nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # precompiled (see encode/backend/vulkan/nv12.wgsl) and the driver is loaded at
 # runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck"]
-# Vendored, statically linked software H.264 encode/decode. Off by default:
+# Vendored, statically linked software H.264 encode. Off by default:
 # release builds and CI's test jobs enable it; other builds have no software
-# H.264 encoder unless `kodecs-h264-encode` is enabled (H.264 decoding still
-# falls back to the pure-Rust `kodecs-h264`).
+# H.264 encoder unless `kodecs-h264-encode` is enabled. Software H.264 decoding
+# is always the pure-Rust `kodecs-h264`.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
 # Pure-Rust software H.264 encoder through `kodecs-h264`. Off by default
 # because it is slower than `openh264` and warns when it falls behind real time;
@@ -120,8 +120,8 @@ vaapi = ["dep:ash", "dep:kodecs-vaapi"]
 # `vaapi` and `nvidia`, and remains a feature as one vendor's hardware path that a
 # consumer can build alone. A host with no M2M codec node fails at open, so
 # automatic backend selection falls through to the next
-# encoder or decoder; `Backend::Named("openh264")` sidesteps it on a board whose
-# driver misbehaves.
+# encoder or decoder; `Backend::Software` sidesteps it on a board whose driver
+# misbehaves.
 v4l2 = ["dep:kodecs-v4l", "dep:libloading"]
 # GPU rendering of decoded frames (the `render` module): a wgpu pipeline that
 # converts a frame to RGBA and hands back a texture the caller presents, and the
@@ -162,8 +162,7 @@ hang = { workspace = true }
 jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
-# whose backend does not, and the SPS openh264's output order relabels;
-# also provides the default pure-Rust software H.264 decoder. Encoding is
+# whose backend does not; also provides the pure-Rust software H.264 decoder. Encoding is
 # opt-in behind the `kodecs-h264-encode` feature.
 kodecs-h264 = { workspace = true, features = ["decode"] }
 kodecs-h265 = { workspace = true }
@@ -172,7 +171,7 @@ kodecs-h265 = { workspace = true }
 libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-# Vendored, statically linked software H.264 fallback (no system dependency),
+# Vendored, statically linked software H.264 encoder (no system dependency),
 # faster than `kodecs-h264-encode`. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }

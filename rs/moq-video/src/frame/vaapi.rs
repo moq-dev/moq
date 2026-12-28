@@ -465,7 +465,7 @@ mod tests {
 	}
 }
 
-// For the encoder backend's tests, which need openh264 to decode.
+// For the encoder backend's tests, which need the openh264 feature.
 #[cfg(all(test, feature = "openh264"))]
 pub(crate) mod testing {
 	use std::os::fd::OwnedFd;

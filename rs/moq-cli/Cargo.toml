@@ -66,10 +66,10 @@ play = ["play-terminal", "moq-video/render", "moq-audio/playback", "moq-watch/sp
 # sound unless `play` adds the speaker. Pure Rust, and it links no system library.
 play-terminal = ["dep:windows", "tokio/signal"]
 # Codec backends for `import capture`, `import raw`, `play`, and transcoding. H.264
-# decoding and encoding fall back to pure-Rust `kodecs-h264` by default; `openh264` (vendored
-# C++) is faster and preferred when built in.
+# decoding and encoding fall back to pure-Rust `kodecs-h264` by default; the `openh264`
+# encoder (vendored C++) is faster and preferred when built in.
 nvidia = ["moq-video/nvidia", "moq-transcode?/nvidia", "moq-watch/nvidia"]
-openh264 = ["moq-video/openh264", "moq-transcode?/openh264", "moq-watch/openh264"]
+openh264 = ["moq-video/openh264", "moq-transcode?/openh264"]
 kodecs-h264-encode = ["moq-video/kodecs-h264-encode", "moq-transcode?/kodecs-h264-encode"]
 vaapi = ["moq-video/vaapi", "moq-transcode?/vaapi", "moq-watch/vaapi"]
 v4l2 = ["moq-video/v4l2", "moq-transcode?/v4l2", "moq-watch/v4l2"]

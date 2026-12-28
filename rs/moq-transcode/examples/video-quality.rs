@@ -98,7 +98,7 @@ struct Transcode {
 	#[usage(long)]
 	backend: String,
 	/// The transcoder's source decoder backend, by name.
-	#[usage(long, default = "openh264")]
+	#[usage(long, default = "kodecs-h264")]
 	decoder: String,
 	/// When a viewer watches the rungs: `steady`, `resubscribe`, or `fetch`.
 	#[usage(long, default = "steady")]

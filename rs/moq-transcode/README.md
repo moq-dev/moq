@@ -38,10 +38,7 @@ The features mirror `moq-video`: the default feature set is empty, so add
 `kodecs-h264` H.264 decoding is always enabled, while software H.264 encoding
 is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
 `--features openh264` on a GPU-less host. A software-only build can use
-`--no-default-features --features openh264`. That feature also makes `openh264`
-the preferred software decoder. It starts only at IDR pictures, so open-GOP
-groups are aborted; set `Config::decoder`'s backend to `Named("kodecs-h264")` to
-transcode them.
+`--no-default-features --features openh264`.
 
 ## Library
 
@@ -72,7 +69,7 @@ catalog that declares no frame rate encodes its uncapped rungs at 30 fps.
 It uses the catalog, H.264 sequence headers and decoder flags to detect fields,
 keeping one frame per input frame at the original timestamp. NVDEC filters before
 scaling. Other decoders that return fields use a CPU filter that keeps the top
-field and interpolates missing rows before sharing the frame. OpenH264 and VA-API cannot
+field and interpolates missing rows before sharing the frame. kodecs-h264 and VA-API cannot
 open sources advertised as interlaced. Use `always` for combed video marked
 progressive or `off` to leave the decoded rows untouched.
 

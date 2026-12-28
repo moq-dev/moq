@@ -28,7 +28,7 @@
 //! stream decodes and plays at a steady 30fps. The decoder holds several
 //! hundred milliseconds of pictures in its own queue, measured at about 690ms
 //! end to end against a software decoder on the same Pi, so a caller that
-//! cares about delay more than CPU may prefer openh264 there. The ioctl
+//! cares about delay more than CPU may prefer kodecs-h264 there. The ioctl
 //! sequence follows the kernel's stateful decoder documentation and an
 //! implementation that also ran on a Pi Zero 2 W and a Pi 3.
 //!

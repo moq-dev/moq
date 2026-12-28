@@ -30,11 +30,10 @@ bench` alone runs each benchmark once, as a check.
 
 ## H.264 software codecs
 
-`moq-video`'s `h264` target compares `kodecs-h264` and `openh264` through the inline
-codecs. Each call opens a codec, processes 30 frames and flushes it. Throughput
-counts output frames. Setup checks both decoders agree byte for byte on moving
-Constrained Baseline clips at 360p, 720p and 1080p and a 720p High profile clip
-with CABAC and B-frames. Encoding uses the same moving I420 input for both
+`moq-video`'s `h264` target decodes through `kodecs-h264` and compares its encoder
+with `openh264`, through the inline codecs. Each call opens a codec, processes 30 frames and flushes it. Throughput
+counts output frames. The decode clips are moving Constrained Baseline at 360p, 720p
+and 1080p, and 720p High profile with CABAC and B-frames. Encoding uses the same moving I420 input for both
 backends with frame drops disabled. At 30 fps the Rust encoder requests one,
 one and two threads respectively, and at 1080p60 it requests four, subject to
 available parallelism. Setup decodes each encoder's output to check all 30 frames.

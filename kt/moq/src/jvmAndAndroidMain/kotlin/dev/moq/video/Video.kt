@@ -24,7 +24,7 @@ typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 /**
  * Selects the decoder and configures what a [Consumer] delivers. On Raspberry Pi 4, automatic
  * selection may pick the higher-latency V4L2 decoder. Set `backend` to [softwareBackend] to use
- * OpenH264 for H.264.
+ * kodecs-h264 for H.264.
  */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
 
@@ -45,14 +45,14 @@ typealias Backend = uniffi.moq.MoqVideoBackend
  */
 val hardwareBackend: Backend = uniffi.moq.MoqVideoBackend.Hardware
 
-/** Software only (OpenH264, H.264 only). */
+/** Software only, for H.264 only: OpenH264 to encode, kodecs-h264 to decode. */
 val softwareBackend: Backend = uniffi.moq.MoqVideoBackend.Software
 
 /**
  * A specific backend these bindings compile: `"videotoolbox"` (macOS, iOS), `"mediafoundation"`
  * (Windows), `"mediacodec"` (Android), `"vaapi"` / `"v4l2"` / `"nvenc"` for encoding / `"nvdec"`
- * for decoding (Linux), or `"openh264"` (software, everywhere). Naming one this build lacks fails
- * with a no-encoder or no-decoder error.
+ * for decoding (Linux), or in software `"openh264"` for encoding / `"kodecs-h264"` for decoding.
+ * Naming one this build lacks fails with a no-encoder or no-decoder error.
  */
 fun namedBackend(name: String): Backend = uniffi.moq.MoqVideoBackend.Named(name)
 

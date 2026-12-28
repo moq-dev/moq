@@ -395,7 +395,7 @@ fn gradient_rgba(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// End-to-end pitch check with no external decoder: encode a spatial gradient
-/// through NVENC, decode it with the in-crate openh264 software decoder, and
+/// through NVENC, decode it with the in-crate software decoder, and
 /// assert the result matches the input. The input buffer's pitch exceeds the
 /// width (e.g. 512 for 300), so a flat copy would shear the image; this guards
 /// the write in [`cuda::Target::upload`]. Uses a width that is not a multiple

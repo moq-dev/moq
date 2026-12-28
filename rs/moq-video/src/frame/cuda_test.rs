@@ -298,11 +298,11 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 		slot = completion.wait().await.expect("completion worker stopped");
 	}
-	assert!(sd_decoded > 0, "openh264 decoded the SD stream");
+	assert!(sd_decoded > 0, "nothing decoded the SD stream");
 
 	// The decoded picture is the uploaded gradient: the registered NVENC input
 	// read the converted buffer at the right pitch and planes.
-	let decoded = decoded.expect("openh264 decoded the NVENC stream");
+	let decoded = decoded.expect("nothing decoded the NVENC stream");
 	let expected = expected.unwrap();
 	eprintln!(
 		"encode roundtrip mae y={} u={} v={}",

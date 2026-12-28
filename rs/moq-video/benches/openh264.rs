@@ -1,5 +1,5 @@
-//! What the codec API costs around the codec: OpenH264 encode and decode of a short
-//! clip, through the inline front ends ([`encode::Encoder`], [`decode::Decoder`]) and
+//! What the codec API costs around the codec: OpenH264 encode and kodecs-h264 decode
+//! of a short clip, through the inline front ends ([`encode::Encoder`], [`decode::Decoder`]) and
 //! the threaded [`encode::Sink`] and [`decode::Sink`], swept over a tiny picture, where
 //! the codec is cheap and the API shows, and a modest one, where the codec dominates.
 //!

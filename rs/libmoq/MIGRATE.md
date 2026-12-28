@@ -2,6 +2,15 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+`moq_decode_video` with `MOQ_VIDEO_DECODER_BACKEND_NAMED` and `decoder = "openh264"` now
+fails: use `MOQ_VIDEO_DECODER_BACKEND_SOFTWARE`, or name `"kodecs-h264"`. The software and
+automatic backends need no code change, though [some streams decode
+differently](../moq-video/MIGRATE.md#022---023). `"openh264"` still names the software encoder.
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
+	/// Software only: kodecs-h264 for H.264, plus libvpx for VP8 and VP9 when its feature is enabled.
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 
@@ -71,7 +71,7 @@ pub struct Config {
 	/// [`Output::Native`] normally hands back whatever the backend decoded into: a
 	/// `CVPixelBuffer` from VideoToolbox, a Direct3D11 texture from Media
 	/// Foundation, a CUDA buffer from NVDEC, a DMA-BUF from VAAPI, CPU I420 from
-	/// OpenH264. A consumer that draws imports those directly (`render::Renderer`),
+	/// kodecs-h264. A consumer that draws imports those directly (`render::Renderer`),
 	/// and a transcoder re-encodes them in place. [`Output::Cpu`] delivers every
 	/// picture as [`Surface::I420`](crate::Surface::I420): a backend that can
 	/// decode straight to system memory does, the rest download each picture.
@@ -704,8 +704,8 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn openh264_round_trip() {
 		let decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
-		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("software decoder");
+		round_trip(h264_software_encoder(gray_size()), decoder, "kodecs-h264");
 	}
 
 	#[test]
@@ -1391,18 +1391,17 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(any(feature = "openh264", all(target_os = "linux", feature = "vaapi")))]
 	fn candidates_check_the_declared_stream_before_device_probing() {
 		let mut catalog = probe_catalog();
 		let progressive = super::Decoder::candidates(&catalog);
 		catalog.interlaced = true;
 		let interlaced = super::Decoder::candidates(&catalog);
-		for name in ["openh264", "vaapi"] {
+		for name in ["kodecs-h264", "vaapi"] {
 			if progressive.contains(&name) {
 				assert!(!interlaced.contains(&name));
 			}
 		}
-		assert!(progressive.contains(&"openh264") || progressive.contains(&"vaapi"));
+		assert!(progressive.contains(&"kodecs-h264"));
 		catalog.interlaced = false;
 		catalog.codec = "avc3.f4001e".parse().unwrap();
 		assert!(!super::Decoder::candidates(&catalog).contains(&"vaapi"));
@@ -1444,7 +1443,7 @@ mod tests {
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
 	}
 
-	/// With the OpenH264 fallback compiled in beside VideoToolbox, automatic
+	/// With the OpenH264 encoder compiled in beside VideoToolbox, automatic
 	/// selection opens VideoToolbox to encode and to decode. rs/moq-android-test
 	/// checks the same of MediaCodec on a device.
 	#[cfg(all(feature = "openh264", apple))]
@@ -1833,7 +1832,7 @@ mod tests {
 		// Back to pixels through the software decoder, so this leans on nothing the
 		// hardware path just did.
 		let mut decoder =
-			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("software decoder");
 		let mut out = Vec::new();
 		for (i, encoded) in reencoded.iter().enumerate() {
 			out.extend(

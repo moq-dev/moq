@@ -13,7 +13,7 @@ Decided 2026-12-26 (maintainer): ✅ add additive `backend_name()` on `MoqVideoC
 Amended 2026-12-27 (maintainer, `/quest-plan` roadmap refocus): ✅ moved to `0.24` and narrowed to active wrappers (`cpp/moq`, `py/moq-rs`, `c/`) while keeping frozen `go/`, `swift/`, and `kt/` compiling.
 
 Verified state on `main`:
-- `rs/moq-video/src/decode/consumer.rs:255-257`: `moq_video::decode::Consumer::name(&self) -> &str` already exposes the resolved backend name from `decode::Sink::open` (e.g. `"videotoolbox"`, `"openh264"`, `"vaapi"`, `"mediafoundation"`, `"mediacodec"`, `"v4l2"`, `"nvdec"`).
+- `rs/moq-video/src/decode/consumer.rs:255-257`: `moq_video::decode::Consumer::name(&self) -> &str` already exposes the resolved backend name from `decode::Sink::open` (e.g. `"videotoolbox"`, `"kodecs-h264"`, `"vaapi"`, `"mediafoundation"`, `"mediacodec"`, `"v4l2"`, `"nvdec"`).
 - `rs/moq-ffi/src/video.rs:1221-1244`: `MoqVideoConsumer` holds only `task: crate::ffi::Task<VideoConsumerInner>`; `MoqVideoConsumer::subscribe` (`rs/moq-ffi/src/video.rs:1307-1360`) receives the constructed `moq_video::decode::Consumer` before wrapping it in `Task::new(...)`.
 - `rs/moq-ffi/src/video.rs:1150-1161` and `1289-1305`: `MoqVideoDecodedFrame::surface()` already distinguishes native `PixelBuffer` frames from CPU `I420` frames (`None`), and `decoder_output` rejects `surface: true` with `MoqError::Unsupported` when native surface output is unavailable.
 - `sh/api-diff/breaks.awk:92-95` and `rs/moq-ffi/AGENTS.md`: adding a method on an existing `uniffi::Object` (`MoqVideoConsumer`) is strictly additive during `phase = "additive"`.
@@ -23,7 +23,7 @@ Steps:
 1. **Expose `backend_name()` in `rs/moq-ffi/src/video.rs`**:
    - Store `backend: String` directly on `MoqVideoConsumer` beside `task`, initialized from `consumer.name().to_owned()` inside `MoqVideoConsumer::subscribe` (`rs/moq-ffi/src/video.rs:1349-1359`) before moving `consumer` into `VideoConsumerInner`.
    - Add `pub fn backend_name(&self) -> String` on `#[uniffi::export] impl MoqVideoConsumer` returning `self.backend.clone()`. Because `backend` is immutable on the outer object, `backend_name()` is synchronous, lock-free, and infallible: it never competes with an awaited `next()` and continues returning the resolved name after `cancel()`.
-   - Add unit tests in `rs/moq-ffi/src/video.rs` (`decode_tests`) verifying `backend_name()` returns the resolved backend (e.g. `"openh264"` when subscribed with `MoqVideoBackend::Software`), succeeds while a `next()` call is parked, and returns the same name after `cancel()`.
+   - Add unit tests in `rs/moq-ffi/src/video.rs` (`decode_tests`) verifying `backend_name()` returns the resolved backend (e.g. `"kodecs-h264"` when subscribed with `MoqVideoBackend::Software`), succeeds while a `next()` call is parked, and returns the same name after `cancel()`.
 2. **Update active UniFFI SDK wrappers (`AGENTS.md` Cross-Package Sync & `quest context uniffi`)**:
    - **C++ (`cpp/moq`)**: generated directly by `uniffi-bindgen-cpp` (`cpp/moq/uniffi.toml` strips `Moq`), exposing `moq::VideoConsumer::backend_name() const -> std::string`. Exercise it in `cpp/moq/test/` (`probe.cpp` or a video decode test).
    - **Python (`py/moq-rs/moq/video.py`)**: regenerate `py/moq-ffi` bindings; add `Consumer.backend_name(self) -> str` returning `self._inner.backend_name()`, with test coverage in `py/moq-rs/tests/`.

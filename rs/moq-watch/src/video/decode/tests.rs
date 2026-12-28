@@ -333,8 +333,6 @@ async fn a_wide_delay_observes_the_whole_tune_in_burst() {
 
 /// A real codec on its own thread queues every picture of a burst. Runs on the host clock: a
 /// paused one auto-advances while the runtime waits on that thread.
-// OpenH264 is the only software H.264 codec, and this test pins both ends to software.
-#[cfg(feature = "openh264")]
 #[tokio::test]
 async fn a_burst_plays_through_a_real_decoder() {
 	let mut config = moq_video::encode::Config::new(64, 64, moq_video::FrameRate::new(30, 1).unwrap());

@@ -2,6 +2,12 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `.named(name: "openh264")` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+Set `Video.DecoderOutput`'s `backend` to `.software` or `.named(name: "kodecs-h264")` instead. `"openh264"` still names the software encoder.
+
 ## 0.5 -> 0.22
 
 ### Requires iOS 16

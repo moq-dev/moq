@@ -30,8 +30,8 @@
 //! | `main_64x64_yellow_5f.h264` | Main | 5 (I P P P I) | 64x64 | CABAC rather than CAVLC entropy coding |
 //! | `seq_100x66_pattern_5f.h264` | Constrained Baseline | 5 (I P P P I) | 100x66 | Non-square and not macroblock-aligned, so the SPS crops 112x80 down and a decoder that ignores that returns the wrong picture |
 //!
-//! `main_poc0_64x64_pattern_5f.h264` is no conformance fixture: the openh264
-//! backend's output-order tests use it. It is kodecs-vaapi's encoder output rather
+//! `main_poc0_64x64_pattern_5f.h264` is no conformance fixture: the
+//! output-order and reorder-depth tests use it. It is kodecs-vaapi's encoder output rather
 //! than libx264's, captured from a VA-API encode of a 64x64 test pattern, and
 //! it is the one fixture whose SPS rules reordering out with picture order
 //! count type 0 and a VUI `max_num_reorder_frames` of 0 rather than with type 2.
@@ -149,7 +149,6 @@ const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE
 /// [`Choice::Named`] selects it by. Platform-gated to what is compiled in; whether
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
-	"openh264",
 	"kodecs-h264",
 	#[cfg(apple)]
 	"videotoolbox",
@@ -183,8 +182,6 @@ fn decoders() -> Vec<&'static str> {
 		open.contains(&"kodecs-h264"),
 		"the software H.264 decoder would not open"
 	);
-	#[cfg(feature = "openh264")]
-	assert!(open.contains(&"openh264"), "the OpenH264 decoder would not open");
 	open
 }
 
@@ -821,7 +818,7 @@ fn check_timestamps(name: &str) {
 	}
 }
 
-#[cfg(all(target_os = "linux", feature = "nvidia", feature = "openh264"))]
+#[cfg(all(target_os = "linux", feature = "nvidia"))]
 mod nvidia {
 	use super::*;
 
@@ -830,7 +827,7 @@ mod nvidia {
 	fn nvdec_matches_h264_references() {
 		for vector in VECTORS {
 			check_pictures("nvdec", vector);
-			check_agreement("nvdec", "openh264", vector, &pictures("openh264", vector));
+			check_agreement("nvdec", "kodecs-h264", vector, &pictures("kodecs-h264", vector));
 		}
 	}
 
@@ -907,17 +904,15 @@ fn places(decoder: &mut dyn Backend, units: &[AccessUnit]) -> Vec<u128> {
 /// A backend able to start at an open GOP loses nothing by starting there: its leading pictures
 /// reference a GOP a new or flushed decoder never held, so they are skipped rather than lost.
 ///
-/// OpenH264 starts only at an IDR, so it loses the whole GOP and says so. A flush leaves
-/// kodecs-h264 its references, so it decodes the leading pictures too.
+/// A flush leaves kodecs-h264 its references, so it decodes the leading pictures too.
 #[test]
-fn an_open_gop_loses_only_what_a_backend_cannot_start_at() {
+fn starting_at_an_open_gop_loses_nothing() {
 	let [first, second] = open_gop();
 	let clean: Vec<u128> = (0..13).collect();
 	let led: Vec<u128> = (13..29).collect();
 	let started: Vec<u128> = (16..29).collect();
 	for name in decoders() {
 		let (new, flushed) = match name {
-			"openh264" => (&[][..], &[][..]),
 			"kodecs-h264" => (&started[..], &led[..]),
 			#[cfg(apple)]
 			"videotoolbox" => (&started[..], &started[..]),
@@ -926,17 +921,13 @@ fn an_open_gop_loses_only_what_a_backend_cannot_start_at() {
 		};
 		let mut decoder = open(name).unwrap();
 		assert_eq!(places(decoder.as_mut(), &second), new, "{name}, new");
-		assert_eq!(decoder.lost(), if new.is_empty() { 16 } else { 0 }, "{name}, new");
+		assert_eq!(decoder.lost(), 0, "{name}, new");
 
 		let mut decoder = open(name).unwrap();
 		assert_eq!(places(decoder.as_mut(), &first), clean, "{name}");
 		assert_eq!(decoder.lost(), 0, "{name}");
 		assert_eq!(places(decoder.as_mut(), &second), flushed, "{name}, flushed");
-		assert_eq!(
-			decoder.lost(),
-			if flushed.is_empty() { 16 } else { 0 },
-			"{name}, flushed"
-		);
+		assert_eq!(decoder.lost(), 0, "{name}, flushed");
 	}
 }
 
@@ -995,7 +986,7 @@ fn check_losses(name: &str) {
 				let lost = decoder.lost();
 				assert!(lost >= before, "{case}: the flush reset the count");
 				// Hardware may conceal the damage and still show the picture.
-				let conceals = !matches!(name, "openh264" | "kodecs-h264" | "videotoolbox");
+				let conceals = !matches!(name, "kodecs-h264" | "videotoolbox");
 				assert!(conceals || out < units.len(), "{case}: nothing was damaged");
 				let undecoded = decoder.undecoded();
 				assert_eq!(out as u64 + refused + lost + undecoded, units.len() as u64, "{case}");

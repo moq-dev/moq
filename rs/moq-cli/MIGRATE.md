@@ -4,6 +4,12 @@ How to update your invocation and config for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `moq play --decoder openh264` is `--decoder kodecs-h264` ([#14783](https://github.com/moq-dev/moq/pull/14783))
+
+`openh264` no longer names a decoder. `--decoder software` and `--decoder auto` need no
+change, though [some streams decode differently](../moq-video/MIGRATE.md#022---023). A build
+with the `openh264` feature still encodes with it.
+
 ### `--metrics` uses one versioned NDJSON envelope ([#13881](https://github.com/moq-dev/moq/issues/13881))
 
 Readers of `moq play`, `moq import`, and `moq export` metrics must read the shared envelope on

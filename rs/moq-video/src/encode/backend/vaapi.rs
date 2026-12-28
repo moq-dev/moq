@@ -40,7 +40,7 @@
 //!
 //! Validated on Intel Meteor Lake with iHD 26.1.5: the tests below encode CPU
 //! frames, VA-API decodes handed over as DMA-BUFs, and packed RGB buffers at
-//! and above the encoder's size, decode each stream with openh264, and compare
+//! and above the encoder's size, decode each stream with kodecs-h264, and compare
 //! pixels. The H.265 case decodes with the VA-API decoder, since there is no
 //! software one, and was validated on Intel Arrow Lake (iHD 26.1.2). All of
 //! them, ignored ones included, also pass on an AMD RX 9070 with radeonsi (Mesa
@@ -407,7 +407,7 @@ fn i420_to_nv12(i420: &I420, out: &mut Vec<u8>) {
 	}
 }
 
-// The round trips decode with openh264, an independent decoder.
+// `openh264` encodes the source stream the DMA-BUF tests decode.
 #[cfg(all(test, feature = "openh264"))]
 mod tests {
 	use moq_net::Timestamp;
@@ -480,10 +480,10 @@ mod tests {
 		Timestamp::from_micros(index * 33_333).unwrap()
 	}
 
-	/// Encodes each frame with `backend` and decodes the stream with openh264,
+	/// Encodes each frame with `backend` and decodes the stream with kodecs-h264,
 	/// an independent decoder.
 	fn round_trip(backend: &mut Vaapi, frames: &[Frame]) -> Vec<Frame> {
-		let mut software = decoder("openh264", Output::Cpu);
+		let mut software = decoder("kodecs-h264", Output::Cpu);
 		let mut decoded = Vec::new();
 		for (index, frame) in frames.iter().enumerate() {
 			for encoded in backend.encode_all(frame, index == 0).expect("encode") {

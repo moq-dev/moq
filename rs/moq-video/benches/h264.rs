@@ -1,9 +1,11 @@
 //! Software H.264 throughput through the inline codecs. Each call opens a codec,
 //! submits 30 pictures, receives after each submission and drains the tail.
 //!
+//! Decoding is kodecs-h264, the only software H.264 decoder. Encoding compares it
+//! with OpenH264.
+//!
 //! Rebuild the closed GOP with FFmpeg 9.0.2 from this directory. Keep CABAC,
-//! B-frames and deblocking, but disable direct prediction. With x264's default
-//! direct mode OpenH264 differs from both FFmpeg and kodecs-h264 on this clip.
+//! B-frames and deblocking, but disable direct prediction.
 //! ```sh
 //! ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -frames:v 30 -c:v libx264 \
 //!   -profile:v high -pix_fmt yuv420p -b:v 2M -bf 2 -g 30 -threads 1 \
@@ -125,9 +127,9 @@ impl Clip {
 		Self { catalog, units }
 	}
 
-	fn decode(&self, backend: &str, mut output: impl FnMut(Frame)) {
+	fn decode(&self, mut output: impl FnMut(Frame)) {
 		let mut config = decode::Config::new();
-		config.backend = decode::Backend::Named(backend.into());
+		config.backend = decode::Backend::Named(KODECS.into());
 		let mut decoder = decode::Decoder::new(&self.catalog, &config).unwrap();
 		let mut received = 0;
 		let mut drain = |decoder: &mut decode::Decoder| {
@@ -142,89 +144,74 @@ impl Clip {
 		}
 		decoder.flush().unwrap();
 		drain(&mut decoder);
-		assert_eq!(decoder.lost(), 0, "{backend}");
-		assert_eq!(received, FRAMES, "{backend}");
+		assert_eq!(decoder.lost(), 0);
+		assert_eq!(received, FRAMES);
 	}
 
-	/// Decode the same bytes twice outside timing. I420 stores all three planes
-	/// packed without padding, so a single byte comparison checks every sample.
-	fn verify(&self, size: Size) {
-		let mut reference = Vec::new();
-		self.decode(OPEN, |frame| reference.push(frame));
-		let mut frames = reference.into_iter().enumerate();
-		self.decode(KODECS, |frame| {
-			let (i, expected) = frames.next().unwrap();
-			assert_eq!(expected.timestamp, timestamp(i, 30));
-			assert_eq!(frame.timestamp, expected.timestamp);
-			assert_eq!(expected.size(), size);
+	/// Decode once outside timing. The conformance tests check the pixels.
+	fn verify(&self, size: Size, fps: u32) {
+		let mut frames = 0..FRAMES;
+		self.decode(|frame| {
+			assert_eq!(frame.timestamp, timestamp(frames.next().unwrap(), fps));
 			assert_eq!(frame.size(), size);
-			let a = expected.surface.to_i420().unwrap();
-			let b = frame.surface.to_i420().unwrap();
-			assert!(a.data() == b.data(), "{size} picture {i} differs");
 		});
 	}
 }
 
 #[derive(Clone, Copy)]
 enum Case {
-	Baseline(&'static str, Size),
-	High(&'static str),
+	Baseline(Size),
+	High,
 	Encode(&'static str, Size, u32),
 }
 
 impl fmt::Display for Case {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		match self {
-			Self::Baseline(backend, size) => write!(f, "decode/{backend}/baseline-{size}"),
-			Self::High(backend) => write!(f, "decode/{backend}/high-1280x720"),
+			Self::Baseline(size) => write!(f, "decode/{KODECS}/baseline-{size}"),
+			Self::High => write!(f, "decode/{KODECS}/high-1280x720"),
 			Self::Encode(backend, size, fps) => write!(f, "encode/{backend}/{size}@{fps}"),
 		}
 	}
 }
 
 fn cases() -> Vec<Case> {
-	let mut cases = Vec::new();
+	let sizes = [Size::new(640, 360), Size::new(1280, 720), Size::new(1920, 1080)];
+	let mut cases = Vec::from(sizes.map(Case::Baseline));
+	cases.push(Case::High);
 	for backend in [KODECS, OPEN] {
-		for size in [Size::new(640, 360), Size::new(1280, 720), Size::new(1920, 1080)] {
-			cases.push(Case::Baseline(backend, size));
-			cases.push(Case::Encode(backend, size, 30));
-		}
-		cases.push(Case::High(backend));
+		cases.extend(sizes.map(|size| Case::Encode(backend, size, 30)));
 		cases.push(Case::Encode(backend, Size::new(1920, 1080), 60));
 	}
 	cases
 }
 
 enum Input {
-	Decode(&'static str, Clip),
+	Decode(Clip),
 	Encode(Pictures),
 }
 
 fn setup(case: Case) -> Input {
 	match case {
-		Case::Baseline(backend, size) => {
+		Case::Baseline(size) => {
 			let clip = Clip::new(Pictures::new(OPEN, size, 30).units());
 			let VideoCodec::H264(avc) = &clip.catalog.codec else {
 				panic!("expected H.264")
 			};
 			assert_eq!(avc.profile, 66);
 			assert_ne!(avc.constraints & 0x40, 0, "expected Constrained Baseline");
-			clip.verify(size);
-			Input::Decode(backend, clip)
+			clip.verify(size, 30);
+			Input::Decode(clip)
 		}
-		Case::High(backend) => {
+		Case::High => {
 			let clip = Clip::new(high());
 			assert!(matches!(&clip.catalog.codec, VideoCodec::H264(avc) if avc.profile == 100));
-			clip.verify(Size::new(1280, 720));
-			Input::Decode(backend, clip)
+			clip.verify(Size::new(1280, 720), 30);
+			Input::Decode(clip)
 		}
 		Case::Encode(backend, size, fps) => {
 			let pictures = Pictures::new(backend, size, fps);
-			let mut expected = pictures.frames.iter();
-			Clip::new(pictures.units()).decode(KODECS, |frame| {
-				assert_eq!(frame.size(), size);
-				assert_eq!(frame.timestamp, expected.next().unwrap().timestamp);
-			});
+			Clip::new(pictures.units()).verify(size, fps);
 			Input::Encode(pictures)
 		}
 	}
@@ -237,7 +224,7 @@ fn consume<T>(output: T) {
 #[swole::bench(args = cases(), setup = setup, items = |_: Case| FRAMES)]
 fn codec(input: &Input) {
 	match input {
-		Input::Decode(backend, clip) => clip.decode(backend, consume),
+		Input::Decode(clip) => clip.decode(consume),
 		Input::Encode(pictures) => pictures.encode(consume),
 	}
 }

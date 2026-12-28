@@ -75,7 +75,10 @@ impl KodecsH264 {
 	}
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
 		Self::configuration(stream)?;
-		Ok(Box::new(Self::new(stream.reorder)))
+		// Without a depth, a picture waits for the buffer to fill. Baseline (66) rarely reorders, having
+		// no B slices, so it skips that delay. One that reorders P pictures must declare its depth.
+		let baseline = (stream.h264_profile == Some(66)).then_some(0);
+		Ok(Box::new(Self::new(stream.reorder.or(baseline))))
 	}
 
 	/// `reorder` is the catalog's depth, for a stream whose SPS declares none.

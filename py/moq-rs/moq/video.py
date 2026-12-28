@@ -127,7 +127,7 @@ class DecoderOutput:
     Set it to ``False`` to hold exactly ``delay.min``.
     ``backend=None`` prefers a platform hardware decoder, falling back to software, and
     may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``Backend.SOFTWARE()`` to choose
-    OpenH264 for H.264.
+    kodecs-h264 for H.264.
     """
 
     resize: Dimensions | None = None
