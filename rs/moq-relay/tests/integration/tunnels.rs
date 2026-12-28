@@ -49,6 +49,7 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 	config.listen.tls.cert = vec![cert];
 	config.listen.tls.key = vec![key];
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.web.ws = true;
 	config.kixel.enabled = true;

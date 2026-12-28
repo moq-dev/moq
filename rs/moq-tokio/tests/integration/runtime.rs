@@ -39,6 +39,7 @@ fn sessions_without_a_runtime() {
 	let mut server = moq_tokio::server::Config::default();
 	server.listen.bind = Some("[::]:0".parse().unwrap());
 	server.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	server.listen.tcp.tls = Some(false);
 	server.listen.unix.bind = Some(socket.clone());
 	server.listen.tls.generate = vec!["localhost".into()];
 	let websocket = block_on(moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse().unwrap()))

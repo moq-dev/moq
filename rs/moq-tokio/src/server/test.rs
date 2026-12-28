@@ -34,10 +34,9 @@ async fn dual_stack_stream_listeners_accept_ipv4_peers() {
 }
 
 #[tokio::test]
-async fn tcp_tls_exposes_its_certificate_without_quic() {
+async fn tcp_tls_defaults_on_with_a_configured_identity() {
 	let mut config = crate::listen::Config::default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.tcp.tls = Some(true);
 	config.tls.generate = vec!["localhost".into()];
 
 	let server = config.init(Default::default()).unwrap();

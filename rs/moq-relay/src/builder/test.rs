@@ -110,6 +110,7 @@ fn a_hook_without_its_listener_is_refused() {
 	for (name, set) in listen {
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.tcp.tls = Some(false);
 		refused(set(config.clone().into()), &[name, "--listen"]);
 		// The same port with TLS serves it.
 		config.listen.tcp.tls = Some(true);

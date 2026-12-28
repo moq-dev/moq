@@ -20,7 +20,9 @@ const PLAINTEXT_WIRE_VERSION: qmux::Version = qmux::Version::QMux01;
 /// In preference order for each application ALPN, including on a shared HTTPS port.
 pub(crate) const TLS_WIRE_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux02, qmux::Version::QMux01];
 
-/// Qmux TCP listener settings, plaintext or TLS (no UDP).
+/// Qmux TCP listener settings, plaintext or TLS (no UDP). When `tls` is unset,
+/// a configured server identity enables TLS automatically. Set it to `false` to
+/// keep a listener plaintext when the server also has a TLS identity.
 ///
 /// Flattened onto [`crate::listen::Config::tcp`]. Plaintext carries no peer
 /// identity and no encryption, so bind it to loopback or a private interface; a
@@ -33,7 +35,8 @@ pub(crate) const TLS_WIRE_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux02, 
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Bind a qmux TCP listener on this address, plaintext unless `--listen-tcp-tls` is set.
+	/// Bind a qmux TCP listener on this address. TLS follows the server identity when
+	/// `--listen-tcp-tls` is unset, and `false` keeps it plaintext.
 	#[usage(
 		long = "listen-tcp-bind",
 		name = "listen-tcp-bind",
@@ -44,8 +47,10 @@ pub struct Config {
 	pub bind: Option<net::SocketAddr>,
 
 	/// Serve TLS on the TCP listener with the listen certificate, for `tls://`
-	/// dials. It asks for a client certificate as the QUIC listener does: optionally
-	/// under CA roots, so a peer on it authenticates with mTLS or a token.
+	/// dials. When unset, this follows a configured server identity. Set it to
+	/// `false` to keep the listener plaintext. TLS asks for a client certificate
+	/// as the QUIC listener does: optionally under CA roots, so a peer on it
+	/// authenticates with mTLS or a token.
 	#[usage(
 		long = "listen-tcp-tls",
 		name = "listen-tcp-tls",
@@ -513,16 +518,32 @@ mod tests {
 		));
 	}
 
-	/// A `tls://` dial carries qmux and the request target over TLS, and a client
-	/// that does not trust the certificate is refused.
+	/// A configured identity makes an unset TCP TLS flag serve `tls://`.
 	#[tokio::test]
-	async fn tls_carries_qmux_and_refuses_an_untrusted_certificate() {
+	async fn tls_defaults_on_with_an_identity() {
 		crate::crypto::install_default();
 		let mut listen = crate::listen::Config::default();
 		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-		listen.tcp.tls = Some(true);
 		listen.tls.generate = vec!["localhost".into()];
 		tls_round_trip(listen).await;
+	}
+
+	/// An explicit false keeps a configured identity off the TCP listener.
+	#[tokio::test]
+	async fn tls_identity_can_be_opted_out_for_plain_tcp() {
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tcp.tls = Some(false);
+		listen.tls.generate = vec!["localhost".into()];
+		plain_round_trip(listen).await;
+	}
+
+	/// A TCP listener without a server identity remains plaintext by default.
+	#[tokio::test]
+	async fn tcp_without_an_identity_stays_plain() {
+		let mut listen = crate::listen::Config::default();
+		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		plain_round_trip(listen).await;
 	}
 
 	/// A provider that can't run QUIC still dials and serves `tls://`, and a QUIC dial names
@@ -746,6 +767,35 @@ mod tests {
 			.expect("accept task panicked");
 		let expected = format!("qmux-02.{}", live.version.alpn());
 		assert_eq!(alpn, Some(expected));
+	}
+
+	async fn plain_round_trip(listen: crate::listen::Config) {
+		kio::clock::host_time(); // real sockets
+		let server = listen.init(Default::default()).unwrap();
+		assert!(server.tls_acceptor().is_none(), "plaintext TCP has no TLS acceptor");
+		let mut server = server.listen().await.unwrap();
+		let port = server.tcp_local_addr().unwrap().port();
+		let url: Url = format!("tcp://127.0.0.1:{port}/room?jwt=credential").parse().unwrap();
+		let accept = tokio::spawn(crate::runtime::boxed(async move {
+			let request = server.accept().await.unwrap();
+			assert_eq!(request.transport(), crate::Transport::Tcp);
+			let session = request.ok().await.unwrap();
+			(server, session)
+		}));
+
+		let client = crate::connect::Config::default()
+			.init(Default::default())
+			.unwrap()
+			.with_reconnect(false);
+		let session = kio::clock::timeout(Duration::from_secs(5), client.connect(url))
+			.await
+			.expect("plain TCP dial timed out")
+			.expect("plain TCP dial failed");
+		assert_eq!(session.live().map(|live| live.transport), Some(crate::Transport::Tcp));
+		let _ = kio::clock::timeout(Duration::from_secs(5), accept)
+			.await
+			.expect("plain TCP accept timed out")
+			.expect("plain TCP accept task panicked");
 	}
 
 	/// End-to-end failover: the preferred candidate blackholes (TEST-NET-1 never

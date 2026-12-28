@@ -368,7 +368,8 @@ impl Config {
 /// Server for accepting MoQ connections.
 ///
 /// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
-/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
+/// with TLS when enabled or when a TLS identity is configured) or plaintext Unix sockets
+/// (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -396,7 +397,7 @@ impl Server {
 	}
 
 	/// [`Config::init`], for a caller that opens only some of the config's listeners.
-	pub(crate) fn build(config: Config, parts: Parts) -> crate::Result<Self> {
+	pub(crate) fn build(mut config: Config, parts: Parts) -> crate::Result<Self> {
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a listener that quietly ignored half of what it was given.
 		let mut deprecated = config.listen.deprecated();
@@ -406,7 +407,15 @@ impl Server {
 		}
 
 		// Resolve here rather than in `init`, so a caller that builds the config by hand
-		// gets the released spellings folded in too.
+		// gets the released spellings folded in too. A TCP bind with an unset TLS flag
+		// follows the configured server identity, while an explicit false remains plaintext.
+		let has_tls_identity = config.tls.is_some()
+			|| !config.listen.tls.cert.is_empty()
+			|| !config.listen.tls.key.is_empty()
+			|| !config.listen.tls.generate.is_empty();
+		if config.listen.tcp.bind.is_some() {
+			config.listen.tcp.tls = Some(config.listen.tcp.tls.unwrap_or(has_tls_identity));
+		}
 		config.listen.validate()?;
 
 		// Build a QUIC backend when `--listen` is set, or when nothing else
@@ -427,7 +436,10 @@ impl Server {
 			if !tcp_tls && !config.listen.tls.root.is_empty() {
 				return Err(Error::MtlsUnsupported);
 			}
-			if !tcp_tls && config.tls.is_some() {
+			if !tcp_tls && config.tls.as_ref().is_some_and(crate::tls::Serve::has_client_auth) {
+				return Err(Error::MtlsUnsupported);
+			}
+			if !tcp_tls && config.tls.is_some() && config.listen.tcp.bind.is_none() {
 				return Err(Error::NoBackend(
 					"server::Config::tls needs a TLS listener (--listen or --listen-tcp-tls)",
 				));
@@ -564,8 +576,8 @@ impl Server {
 	/// Serve `tls://` on connections another listener accepts, such as an HTTPS
 	/// server that shares its port with it (see [`crate::tcp::TlsAcceptor`]).
 	///
-	/// `None` when this server loaded no listen TLS identity, as a stream-only
-	/// server without `--listen-tcp-tls` does not.
+	/// `None` when this server loaded no listen TLS identity, as a plaintext-only
+	/// stream server does not.
 	pub fn tls_acceptor(&self) -> Option<crate::tcp::TlsAcceptor> {
 		let tls = self.tls_stream.as_ref()?;
 		let server = self.moq.clone().with_versions(self.streams.protocols.moq.clone());
@@ -1973,12 +1985,26 @@ mod tests {
 
 	/// A shared identity on a plaintext-only server would be dropped silently.
 	#[tokio::test]
-	async fn a_shared_identity_needs_a_tls_listener() {
+	async fn a_shared_identity_defaults_tcp_to_tls() {
 		let tls = crate::tls::serve();
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.tls = Some(tls);
-		assert!(matches!(config.init(), Err(Error::NoBackend(_))));
+		let server = config.init().expect("a configured identity enables TCP TLS");
+		assert!(server.tls_acceptor().is_some());
+	}
+
+	/// A shared client-certificate policy still needs a TLS listener when TCP opts out.
+	#[test]
+	fn a_plain_tcp_listener_cannot_drop_shared_client_auth() {
+		let mut listen = crate::tls::Listen::try_from(crate::tls::generated()).unwrap();
+		listen.client_auth = crate::tls::ClientAuth::Any { require: true };
+		let tls = listen.load().unwrap();
+		let mut config = Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.tcp.tls = Some(false);
+		config.tls = Some(tls);
+		assert!(matches!(config.init(), Err(Error::MtlsUnsupported)));
 	}
 
 	/// The windows `[quic]` configures, smaller than its defaults.

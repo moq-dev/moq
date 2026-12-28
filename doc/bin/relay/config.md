@@ -33,9 +33,9 @@ bind = "10.0.0.1:4443"
 key = "/etc/moq/forward.key"
 peers = "/etc/moq/peers.toml"        # Map of `"01" = "10.0.0.1:4443"`; reloaded on change.
 
-[listen.tcp]                         # Optional qmux over TCP (plaintext for local workers, or `tls = true` for `tls://`).
+[listen.tcp]                         # Optional qmux over TCP (TLS follows [listen.tls] unless `tls = false`).
 bind = "127.0.0.1:4444"
-# tls = true                         # Serve TLS using [listen.tls] cert/key and client-cert policy.
+tls = false                          # Keep local-worker TCP plaintext when [listen.tls] is configured.
 
 [listen.unix]                        # Optional qmux over a Unix socket, gated by OS peer credentials.
 bind = "/run/moq/internal.sock"

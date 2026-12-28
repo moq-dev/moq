@@ -113,7 +113,8 @@ pub struct Config {
 	#[usage(skip)]
 	pub(crate) listen: Option<String>,
 
-	/// QMux TCP listener (`--listen-tcp-bind`), plaintext unless `--listen-tcp-tls` is set.
+	/// QMux TCP listener (`--listen-tcp-bind`). When unset, TLS follows a configured
+	/// server identity. Set `listen.tcp.tls = false` for plaintext explicitly.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub tcp: crate::tcp::Config,
@@ -522,18 +523,19 @@ impl Config {
 	/// Refuse what only the QUIC listener reads, for a server that has none.
 	pub(crate) fn validate_stream_only(&self) -> crate::Result<()> {
 		let tcp_tls = self.tcp.tls == Some(true);
+		let tcp_plaintext = self.tcp.bind.is_some() && self.tcp.tls == Some(false);
 
 		let refused = [
 			(
-				!tcp_tls && !self.tls.cert.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.cert.is_empty(),
 				"--listen-tls-cert needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
-				!tcp_tls && !self.tls.key.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.key.is_empty(),
 				"--listen-tls-key needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
-				!tcp_tls && !self.tls.generate.is_empty(),
+				!tcp_tls && !tcp_plaintext && !self.tls.generate.is_empty(),
 				"--listen-tls-generate needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
@@ -931,10 +933,7 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 7] = [
-			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
-			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
-			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+		let cases: [(&str, Set); 4] = [
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),
@@ -955,11 +954,17 @@ peers = "peers.toml"
 			config.init_streams().expect("streams beside worker-owned QUIC");
 		}
 
-		// `tls://` serves the certificate.
+		// An unset flag defaults to `tls://` when the listener has an identity.
 		let mut config = stream_only();
-		config.tcp.tls = Some(true);
 		config.tls.generate = vec!["localhost".into()];
-		config.init(Default::default()).expect("a TLS stream listener");
+		config
+			.clone()
+			.init(Default::default())
+			.expect("TLS defaults on for a stream listener");
+
+		// An explicit false keeps the same listener plaintext.
+		config.tcp.tls = Some(false);
+		config.init(Default::default()).expect("explicit plaintext opt-out");
 	}
 
 	/// A Unix allowlist without the Unix listener it gates is refused.

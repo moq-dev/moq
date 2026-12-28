@@ -658,6 +658,7 @@ impl MoqSide {
 				.get_or_insert_with(|| moq_tokio::listen::Bind::Addr("[::]:0".parse().unwrap()));
 			if config.tls.generate.is_empty() && config.tls.cert.is_empty() {
 				config.tls.generate = vec!["moq-cluster-lan".to_string()];
+				config.tcp.tls.get_or_insert(false);
 			}
 		}
 		config

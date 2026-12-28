@@ -55,6 +55,7 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config.listen.tls.cert = vec![cert.to_path_buf()];
 	config.listen.tls.key = vec![key.to_path_buf()];
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());

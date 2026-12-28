@@ -1045,21 +1045,29 @@ fn transcode_thumbnail_is_opt_out() {
 /// one wins, so the mesh shares its port and certificate.
 #[test]
 fn cluster_lan_fills_in_a_listener() {
-	for (flags, lan, bind, generate) in [
-		("--cluster-lan", true, Some("[::]:0"), &["moq-cluster-lan"][..]),
+	for (flags, lan, bind, generate, tcp_tls) in [
+		(
+			"--cluster-lan",
+			true,
+			Some("[::]:0"),
+			&["moq-cluster-lan"][..],
+			Some(false),
+		),
 		(
 			"--cluster-lan --listen [::]:4443 --listen-tls-generate localhost",
 			true,
 			Some("[::]:4443"),
 			&["localhost"],
+			None,
 		),
-		("--connect https://relay", false, None, &[]),
+		("--connect https://relay", false, None, &[], None),
 	] {
 		let moq = parse(&format!("{flags} import ts")).unwrap().moq;
 		let server = moq.server_config();
 		assert_eq!(moq.lan(), lan, "{flags}");
 		assert_eq!(server.bind.map(|bind| bind.to_string()).as_deref(), bind, "{flags}");
 		assert_eq!(server.tls.generate, generate, "{flags}");
+		assert_eq!(server.tcp.tls, tcp_tls, "{flags}");
 	}
 	let app = |flags: &str| parse(&format!("{flags} import ts")).unwrap().moq.cluster.lan.app;
 	assert_eq!(app("--cluster-lan").unwrap_or_default().as_str(), "default");

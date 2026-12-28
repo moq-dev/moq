@@ -522,15 +522,26 @@ impl Config {
 		self.stats.check_hooks(&hooks.stats)?;
 		self.cluster.check_dials()?;
 		self.kixel.check()?;
-		// Refused rather than ignored, as the listener itself refuses unused `listen.tls` flags.
+		let listen_hook = hooks.listen.configured();
+		let tls = hooks.listen.resolve(self.listen.tls.clone())?;
+		// A TCP bind with an unset TLS flag follows a configured server identity,
+		// including one supplied by the embedder. Explicit false stays plaintext.
+		let has_tls_identity = !tls.cert.is_empty()
+			|| !tls.key.is_empty()
+			|| !tls.generate.is_empty()
+			|| tls.identity.is_some()
+			|| tls.resolver.is_some();
+		if self.listen.tcp.bind.is_some() {
+			self.listen.tcp.tls = Some(self.listen.tcp.tls.unwrap_or(has_tls_identity));
+		}
+		// Refused rather than ignored, as the listener itself refuses unused TLS hooks.
 		if !self.serves_tls()
-			&& let Some(hook) = hooks.listen.configured()
+			&& let Some(hook) = listen_hook
 		{
 			anyhow::bail!(
 				"{hook} needs a listener that serves TLS: --listen, or --listen-tcp-bind with --listen-tcp-tls"
 			);
 		}
-		let tls = hooks.listen.resolve(self.listen.tls.clone())?;
 		let connect_tls = hooks.connect.resolve(self.connect.tls.clone())?;
 		// Only certificates are shared. Each listener owns its client trust policy.
 		let https = &mut self.web.https;

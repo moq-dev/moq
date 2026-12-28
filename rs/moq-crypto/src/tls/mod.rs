@@ -1152,6 +1152,11 @@ impl rustls::server::ResolvesServerCert for Serving {
 }
 
 impl Serve {
+	/// Whether this served policy asks clients for a certificate during its TLS handshake.
+	pub fn has_client_auth(&self) -> bool {
+		self.0.verifier.is_some()
+	}
+
 	/// Serves this resolver's current certificate with the listen policy's client
 	/// authentication.
 	///
