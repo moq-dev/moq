@@ -377,3 +377,309 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		"the PMT lists only the audio: {listed:?}"
 	);
 }
+
+/// A same-PID catalog takeover can park the replacement behind the old track's final zero-delay
+/// slot. The old track must be retired, the parked frame muxed, and only then may the export end.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_same_pid_takeover_flushes_the_parked_replacement() {
+	const PID: u16 = 0x101;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut old = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.tracks
+		.insert("a.aac".into(), tscat::Track::new(PID));
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		Duration::ZERO,
+	)
+	.await
+	.unwrap();
+	// The first frame builds the PMT and leaves A's final slot open.
+	write_aac(&mut old, 0);
+	let mut out = poll_frames(&mut export);
+	let _old = old.finish().unwrap();
+
+	let track = broadcast
+		.create_track("b.aac", hang::container::track_info(::hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut new = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.remove("a.aac");
+		let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		config.container = Container::Legacy;
+		snapshot.audio.renditions.insert("b.aac".into(), config);
+		snapshot.ext.mpegts.tracks.remove("a.aac");
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("b.aac".into(), tscat::Track::new(PID));
+	}
+	write_aac(&mut new, 0);
+	let _new = new.finish().unwrap();
+	catalog.finish().unwrap();
+
+	let mut ended = false;
+	for _ in 0..8 {
+		match export.poll_next(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(Some(frame))) => out.push(frame),
+			std::task::Poll::Ready(Ok(None)) => {
+				ended = true;
+				break;
+			}
+			std::task::Poll::Ready(Err(err)) => panic!("the replacement failed: {err}"),
+			std::task::Poll::Pending => panic!("the replacement stalled with a no-op waiter"),
+		}
+	}
+	assert!(ended, "the replacement must end cleanly");
+	let starts = out
+		.iter()
+		.flat_map(|frame| frame.payload.as_chunks::<188>().0)
+		.filter(|packet| {
+			let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
+			pid == PID && packet[1] & 0x40 != 0
+		})
+		.count();
+	assert_eq!(starts, 2, "both same-slot frames must be emitted");
+}
+
+/// Each replacement waits its turn on the reused PID. A single forced flush must therefore let
+/// `settle` retire and unpark the whole chain, rather than ending after the first takeover.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_same_pid_takeover_drains_a_chain() {
+	const PID: u16 = 0x101;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut old = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.tracks
+		.insert("a.aac".into(), tscat::Track::new(PID));
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		Duration::ZERO,
+	)
+	.await
+	.unwrap();
+	write_aac(&mut old, 0);
+	let mut out = poll_frames(&mut export);
+	let _old = old.finish().unwrap();
+
+	let make = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
+		let track = broadcast
+			.create_track(name, hang::container::track_info(::hang::catalog::PRIORITY.audio))
+			.unwrap();
+		Producer::new(track, HangWire::legacy(crate::container::Kind::Data))
+	};
+	let mut middle = make(&mut broadcast, "b.aac");
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.remove("a.aac");
+		let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		config.container = Container::Legacy;
+		snapshot.audio.renditions.insert("b.aac".into(), config);
+		snapshot.ext.mpegts.tracks.remove("a.aac");
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("b.aac".into(), tscat::Track::new(PID));
+	}
+	write_aac(&mut middle, 0);
+	let _middle = middle.finish().unwrap();
+	out.extend(poll_frames(&mut export));
+
+	let mut newest = make(&mut broadcast, "c.aac");
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.remove("b.aac");
+		let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		config.container = Container::Legacy;
+		snapshot.audio.renditions.insert("c.aac".into(), config);
+		snapshot.ext.mpegts.tracks.remove("b.aac");
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("c.aac".into(), tscat::Track::new(PID));
+	}
+	write_aac(&mut newest, 0);
+	let _newest = newest.finish().unwrap();
+	catalog.finish().unwrap();
+
+	let mut ended = false;
+	for _ in 0..12 {
+		match export.poll_next(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(Some(frame))) => out.push(frame),
+			std::task::Poll::Ready(Ok(None)) => {
+				ended = true;
+				break;
+			}
+			std::task::Poll::Ready(Err(err)) => panic!("the replacement chain failed: {err}"),
+			std::task::Poll::Pending => panic!("the replacement chain stalled with a no-op waiter"),
+		}
+	}
+	assert!(ended, "the replacement chain must end cleanly");
+	let starts = out
+		.iter()
+		.flat_map(|frame| frame.payload.as_chunks::<188>().0)
+		.filter(|packet| {
+			let pid = u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2]);
+			pid == PID && packet[1] & 0x40 != 0
+		})
+		.count();
+	assert_eq!(starts, 3, "every same-slot replacement must be emitted");
+}
+
+/// An empty replacement still needs the old tail to flush, but has no parked media that can
+/// prevent the normal SI tail and EOF sequence.
+#[tokio::test(start_paused = true)]
+async fn zero_delay_empty_same_pid_replacement_ends_after_the_old_tail() {
+	const PID: u16 = 0x101;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut old = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.tracks
+		.insert("a.aac".into(), tscat::Track::new(PID));
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		Duration::ZERO,
+	)
+	.await
+	.unwrap();
+	write_aac(&mut old, 0);
+	let mut out = poll_frames(&mut export);
+	let _old = old.finish().unwrap();
+	let track = broadcast
+		.create_track("b.aac", hang::container::track_info(::hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let empty = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.remove("a.aac");
+		let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		config.container = Container::Legacy;
+		snapshot.audio.renditions.insert("b.aac".into(), config);
+		snapshot.ext.mpegts.tracks.remove("a.aac");
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("b.aac".into(), tscat::Track::new(PID));
+	}
+	let _empty = empty.finish().unwrap();
+	catalog.finish().unwrap();
+	let mut ended = false;
+	for _ in 0..8 {
+		match export.poll_next(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(Some(frame))) => out.push(frame),
+			std::task::Poll::Ready(Ok(None)) => {
+				ended = true;
+				break;
+			}
+			std::task::Poll::Ready(Err(err)) => panic!("the empty replacement failed: {err}"),
+			std::task::Poll::Pending => panic!("the empty replacement stalled with a no-op waiter"),
+		}
+	}
+	assert!(ended, "an empty replacement must end cleanly");
+	assert!(!out.is_empty(), "the old tail and SI must still be emitted");
+}
+
+/// A delayed export cannot force the parked takeover out early. It remains pending until its
+/// media clock reaches the old slot, then drains the replacement and ends.
+#[tokio::test(start_paused = true)]
+async fn delayed_same_pid_takeover_waits_for_the_clock() {
+	use std::task::Poll;
+	const PID: u16 = 0x101;
+	let delay = Duration::from_millis(500);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut old = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.tracks
+		.insert("a.aac".into(), tscat::Track::new(PID));
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		delay,
+	)
+	.await
+	.unwrap();
+	write_aac(&mut old, 0);
+	assert!(matches!(export.poll_next(&kio::Waiter::noop()), Poll::Pending));
+	let _old = old.finish().unwrap();
+	let track = broadcast
+		.create_track("b.aac", hang::container::track_info(::hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut new = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.remove("a.aac");
+		let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+		config.container = Container::Legacy;
+		snapshot.audio.renditions.insert("b.aac".into(), config);
+		snapshot.ext.mpegts.tracks.remove("a.aac");
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("b.aac".into(), tscat::Track::new(PID));
+	}
+	write_aac(&mut new, 0);
+	let _new = new.finish().unwrap();
+	catalog.finish().unwrap();
+	assert!(matches!(export.poll_next(&kio::Waiter::noop()), Poll::Pending));
+	let start = kio::clock::now();
+	let first = export.next().await.unwrap().expect("the delayed tail");
+	assert!(
+		start.elapsed() >= delay / 2,
+		"the delayed export emitted before its clock: {first:?}"
+	);
+	while export.next().await.unwrap().is_some() {}
+}

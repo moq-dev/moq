@@ -2700,21 +2700,23 @@ where
 		// independent of the catalog: a retained track finishes while the broadcast stays
 		// live, and holding its tail until the catalog closed would strand it indefinitely.
 		// A program that lost its last stream still owes its final PMT and clock slots.
-		let drained = (self.program.psi.is_some() || !self.program.tracks.is_empty())
-			&& self
-				.program
-				.tracks
-				.values()
-				.all(|t| t.read != Read::Live && t.parked.is_empty())
+		let settled = (self.program.psi.is_some() || !self.program.tracks.is_empty())
+			&& self.program.tracks.values().all(|t| t.read != Read::Live)
 			&& self.jitter.is_empty()
 			&& self.held.is_none();
-		if drained {
+		// A replacement can be parked behind an old track's final slot. Flush that slot once
+		// every source has ended so `settle` can retire the old PID and unpark the replacement.
+		// Parked frames still keep the program alive below, so this cannot emit SI or EOF early.
+		if settled {
 			if self.slot_due().is_none() {
 				self.lay(None)?;
 			}
 			if let Some(out) = ready!(self.poll_output(waiter)?) {
 				return Poll::Ready(Ok(Some(out)));
 			}
+		}
+		let drained = settled && self.program.tracks.values().all(|t| t.parked.is_empty());
+		if drained {
 			if !self.program.schedule.is_empty() {
 				return Poll::Pending;
 			}
