@@ -1175,6 +1175,39 @@ fn test_mesh() -> (Mesh, DialCommands) {
 	(mesh, commands)
 }
 
+/// Replace the file synchronously as the initial read queues its peers, before
+/// the source can wait for changes. No second write can rescue a missed rename.
+#[tokio::test]
+async fn connect_api_file_renamed_during_initial_load() {
+	struct Replace(std::path::PathBuf);
+
+	impl std::task::Wake for Replace {
+		fn wake(self: Arc<Self>) {
+			std::fs::rename(self.0.with_extension("next"), &self.0).unwrap();
+		}
+	}
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("peers.json");
+	std::fs::write(&path, r#"["https://old.example/"]"#).unwrap();
+	std::fs::write(path.with_extension("next"), r#"["https://new.example/"]"#).unwrap();
+
+	let (mut mesh, commands) = test_mesh();
+	let replace = kio::Waiter::new(Arc::new(Replace(path.clone())).into());
+	assert!(commands.poll_pop(&replace).is_pending());
+	let source = Cluster::run_connect_api(path.to_str().unwrap().into(), None, commands.clone(), None);
+	tokio::select! {
+		() = source => panic!("peer-list watcher stopped"),
+		() = async {
+			mesh.apply(commands.pop().await.unwrap());
+			assert!(mesh.dialed.contains(&key("https://old.example/")));
+			mesh.apply(commands.pop().await.unwrap());
+			assert!(mesh.dialed.contains(&key("https://new.example/")));
+			assert!(!mesh.dialed.contains(&key("https://old.example/")));
+		} => {}
+	}
+}
+
 /// A peer source feeds the dial set through the mesh's queue, on the mesh's own
 /// poll, and a source failing ends the mesh with its error.
 #[tokio::test]
