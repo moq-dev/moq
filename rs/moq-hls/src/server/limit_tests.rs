@@ -214,7 +214,7 @@ async fn only_a_playlist_refuses_a_long_query() {
 	let (_, body) = request(&server, &media).await;
 	let segment = body.lines().find(|line| line.starts_with("seg/")).unwrap();
 	let segment = media.replace("media.m3u8", segment);
-	for playlist in ["/room/live/master.m3u8", "/room/live/manifest.mpd", &media] {
+	for playlist in ["/room/live/master.m3u8", &media] {
 		let at = async |query: String| request(&server, &format!("{playlist}?{query}")).await.0;
 		assert_eq!(at(query(8_000)).await, StatusCode::OK, "{playlist}");
 		assert_eq!(at(query(8_001)).await, StatusCode::URI_TOO_LONG, "{playlist}");

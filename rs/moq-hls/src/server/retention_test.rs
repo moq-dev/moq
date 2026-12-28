@@ -32,7 +32,7 @@ async fn a_name_without_a_catalog_is_not_retained() {
 	});
 	let server = Server::spawned(origin.consume(), Config::default());
 
-	for file in ["master.m3u8", "manifest.mpd", "@x/video/x/media.m3u8"] {
+	for file in ["master.m3u8", "@x/video/x/media.m3u8"] {
 		for n in 0..4 {
 			let uri = format!("/live/{n}/{file}");
 			let request = Request::get(&uri).body(Body::empty()).unwrap();

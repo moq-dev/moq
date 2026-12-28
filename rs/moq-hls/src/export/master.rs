@@ -21,8 +21,8 @@ const AUDIO_GROUP: &str = "aud";
 
 /// RFC 3986 unreserved characters, which are safe in one URL path segment.
 ///
-/// The HLS playlists and DASH manifest encode identities and rendition names with this set,
-/// so each stays one segment in both layouts.
+/// HLS playlists encode identities and rendition names with this set,
+/// so each stays one segment in the path.
 pub(crate) const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 /// Whether a rendition name can be addressed as one URL path segment.

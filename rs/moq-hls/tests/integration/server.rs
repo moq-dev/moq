@@ -309,10 +309,10 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 		export.window = Duration::from_secs(64);
 		let mut config = moq_hls::server::Config::from(export);
 		config.low_latency = opted;
-		let app = spawn_server(pair.subscriber.consume(), config).router();
+		let server = spawn_server(pair.subscriber.consume(), config);
+		let app = server.router();
 		let media = media_uri(&app, "live").await;
-		// The manifest lists the grid without reading a segment.
-		listed(&app, "/live/manifest.mpd", "<S t=\"60000\"").await;
+		indexed(&server, "live", 15).await;
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		let before = pair.served();
 
@@ -363,17 +363,15 @@ struct Tail {
 }
 
 impl Tail {
-	fn router(pair: &Pair) -> axum::Router {
+	fn server(pair: &Pair) -> moq_hls::Server {
 		let mut config = moq_hls::export::Config::default();
 		config.window = Duration::from_secs(28);
-		spawn_server(pair.subscriber.consume(), low_latency(config)).router()
+		spawn_server(pair.subscriber.consume(), low_latency(config))
 	}
 
-	async fn load(app: &axum::Router, media: &str) -> Self {
-		// Wait for the grid through the metadata-only manifest. An early HTTP
-		// media playlist would start cutting before segment zero left the horizon.
-		let (path, _) = media.split_once("/@").unwrap();
-		listed(app, &format!("{path}/manifest.mpd"), "<S t=\"24000\"").await;
+	async fn load(server: &moq_hls::Server, path: &str, app: &axum::Router, media: &str) -> Self {
+		// An early HTTP media playlist would start cutting before segment zero left the horizon.
+		indexed(server, path, 6).await;
 		let playlist = String::from_utf8(get(app, media).await.into_body().to_vec()).unwrap();
 		assert!(playlist.contains(".6.m4s"), "{playlist}");
 		let cached = media.replace("media.m3u8", &segment(&playlist, 1));
@@ -405,9 +403,10 @@ async fn serves_its_tail_until_idle(end: End) {
 		video.write(avc_frame(second)).unwrap();
 	}
 
-	let app = Tail::router(&pair);
+	let server = Tail::server(&pair);
+	let app = server.router();
 	let media = media_uri(&app, "live").await;
-	let tail = Tail::load(&app, &media).await;
+	let tail = Tail::load(&server, "live", &app, &media).await;
 
 	let remote = kio::clock::timeout(TIMEOUT, pair.subscriber.consume().request("live", None))
 		.await
@@ -552,9 +551,10 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		media.write(avc_frame(second)).unwrap();
 	}
 
-	let app = Tail::router(&pair);
+	let server = Tail::server(&pair);
+	let app = server.router();
 	let uri = media_uri(&app, "room/live").await;
-	let tail = Tail::load(&app, &uri).await;
+	let tail = Tail::load(&server, "room/live", &app, &uri).await;
 
 	// Waited on rather than requested once: a client only asks about what it watches.
 	let remote_media = kio::clock::timeout(

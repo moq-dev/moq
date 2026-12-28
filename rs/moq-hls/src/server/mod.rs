@@ -1,18 +1,16 @@
-//! HTTP server: serves HLS and DASH for MoQ broadcasts, fetching media on demand.
+//! HTTP server: serves HLS for MoQ broadcasts, fetching media on demand.
 //!
 //! Routes are path-based, so one server can expose many broadcasts:
 //!
 //! ```text
 //! GET /{broadcast}/master.m3u8
-//! GET /{broadcast}/manifest.mpd
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/media.m3u8
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/init.{hash}.mp4
 //! GET /{broadcast}/@{token}/{kind}/{rendition}/seg/{tag}.{segment}.m4s
-//! GET /{broadcast}/@{token}/{kind}/{rendition}/seg/{tag}.t{pts}.m4s
 //! ```
 //!
-//! The master playlist and manifest list the stream serving the broadcast now, and every
-//! URL they list is under that `@{token}`: a 64-bit hash of its identity, which a session
+//! The master playlist lists the stream serving the broadcast now. Every URL it lists is
+//! under that `@{token}`, a 64-bit hash of its identity, which a session
 //! mints for a route whose wire carries none, together with whether it was minted, so a minted
 //! identity and a named one with the same text never share URLs. A publisher that restarts gets
 //! its own URLs, so a playlist URL never resets its media sequence. A replaced identity keeps
@@ -35,9 +33,8 @@
 //! for a URL whose identity no longer serves, on which a player reloads the master.
 //!
 //! `{kind}` is `video` or `audio`, so a video and an audio rendition that share a
-//! name address distinct resources. The two `seg/` forms name the same bytes: HLS
-//! playlists address a segment by its number, the DASH manifest by its
-//! `pts` in milliseconds (`$Time$`). `{hash}` is a hash of the init segment's bytes, so a
+//! name address distinct resources. Playlists address a segment by its number.
+//! `{hash}` is a hash of the init segment's bytes, so a
 //! reconfigured rendition gets a new init URL. A broadcaster given a generation
 //! ([`Broadcaster::set_generation`](crate::export::Broadcaster::set_generation))
 //! prefixes every segment file with it (`seg/{generation}.{tag}.{segment}.m4s`), and
@@ -53,7 +50,7 @@
 //! [`axum`] middleware. It runs before routing, so a rejected request never reaches
 //! the origin, but it also sees the raw request URI rather than the path segments
 //! the server decodes. A broadcast occupies every segment before the `@{token}` (or the
-//! master and manifest), still percent-encoded: `/project/li%76e/master.m3u8` serves the
+//! master playlist), still percent-encoded: `/project/li%76e/master.m3u8` serves the
 //! broadcast `project/live`. Decode each segment before matching it against a policy, or a
 //! name can be encoded past the check.
 //!
@@ -266,7 +263,7 @@ struct Followed {
 }
 
 struct Identities {
-	/// The identity the master playlist and manifest list: the latest to take over, which keeps
+	/// The identity the master playlist lists: the latest to take over, which keeps
 	/// serving cached media once nothing serves the path. A takeover no request has asked for
 	/// is not listed here (see [`Serving::Pending`]).
 	current: Broadcaster,

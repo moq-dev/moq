@@ -635,7 +635,7 @@ pub(super) fn row(
 	if !row.stop && row.duration.as_secs_f64().round() as u64 > rendition.target_duration {
 		rendition.overrun(row.segment, row.duration);
 	}
-	row.discontinuity = rendition.fanout.stamp(&rendition.key(), broken, row.end);
+	row.discontinuity = rendition.fanout.stamp(&rendition.key(), broken);
 	row.broken = broken;
 	row
 }

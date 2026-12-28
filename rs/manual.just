@@ -157,7 +157,7 @@ watch-shaped:
 cli-export *args:
     just rs test -p moq-cli --bin moq --run-ignored only -E 'test(/^integration::export::/)' "$@"
 
-# Probe every segment moq-hls serves with ffprobe against its HLS playlists and DASH manifest.
+# Probe every segment moq-hls serves with ffprobe against its HLS playlists.
 [positional-arguments]
 hls-conformance *args:
     just rs test -p moq-hls --test integration --run-ignored only -E 'test(/^conformance::/)' "$@"

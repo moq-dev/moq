@@ -16,23 +16,6 @@ use crate::Result;
 pub(super) type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 
 impl Rendition {
-	/// Fetch and transmux the segment of the track tagged `tag` at `at`: its number, or
-	/// its start in milliseconds (DASH `$Time$`).
-	pub(super) fn fetch_at(&self, tag: &str, at: segments::At) -> Result<Option<Fetch>> {
-		self.authorize()?;
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		let sequence = match at {
-			segments::At::Sequence(sequence) => sequence,
-			segments::At::Pts(pts) => match self.live.segment_number_at(tag, pts) {
-				Some(sequence) => sequence,
-				None => return Ok(None),
-			},
-		};
-		self.fetch_numbered(tag, sequence)
-	}
-
 	/// Fetch and transmux the segment a [`Resource::Segment`](super::super::Resource::Segment) URL names.
 	///
 	/// Fetches every group the segment holds on this rendition (an audio segment packs many
@@ -48,8 +31,7 @@ impl Rendition {
 	/// [generation](super::super::Broadcaster::set_generation), since a restart reuses segment numbers
 	/// and another run's URL would name different bytes.
 	///
-	/// Concurrent requests for one segment, under either of its names and through either this or
-	/// [`parts`](Self::parts), share one group fetch and one cut.
+	/// Concurrent requests through this method and [`parts`](Self::parts) share one group fetch and one cut.
 	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
 		Ok(self.segment_with_sources(id).await?.map(|(body, _)| body))
 	}
@@ -197,12 +179,10 @@ impl Rendition {
 		if self.generation().as_deref() != id.generation.as_deref() {
 			return Ok(None);
 		}
-		if let Some(fetch) = self.fetch_at(&id.tag, id.at)? {
-			return Ok(Some(fetch));
+		let segments::At::Sequence(segment) = id.at;
+		if let Some(row) = self.live.row(&id.tag, segment) {
+			return Ok(Some(Fetch::new(row)));
 		}
-		let segments::At::Sequence(segment) = id.at else {
-			return Ok(None);
-		};
 		if listed {
 			return Ok(None);
 		}
@@ -210,16 +190,6 @@ impl Rendition {
 			return Ok(Some(Fetch::open(open.tag, open.segment, open.groups)));
 		}
 		Ok(self.live.cut_row(&id.tag, segment).map(Fetch::cut))
-	}
-
-	/// The fetch of the segment numbered `segment` on the track tagged `tag`, whatever the run;
-	/// see [`segment`](Self::segment).
-	pub(super) fn fetch_numbered(&self, tag: &str, segment: u64) -> Result<Option<Fetch>> {
-		self.authorize()?;
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		Ok(self.live.row(tag, segment).map(Fetch::new))
 	}
 }
 

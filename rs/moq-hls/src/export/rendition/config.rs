@@ -27,9 +27,6 @@ fn default_bandwidth(kind: Kind) -> u64 {
 /// The fewest groups one segment request may fetch: see [`Rendition::max_groups`].
 pub(super) const MIN_SEGMENT_GROUPS: u64 = 1024;
 
-/// DASH timelines are in milliseconds.
-pub(super) const TIMESCALE: u32 = 1000;
-
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
 /// [`Muxer`](moq_mux::container::fmp4::Muxer) it builds reads, so a segment URL names the same bytes on every edge, whenever the
 /// edge built the rendition. Fields a publisher edits in place never reach the bytes.
@@ -170,7 +167,6 @@ enum Price {
 /// Catalog hints that can change without replacing the media or its window.
 pub(in crate::export) struct Metadata {
 	price: Price,
-	pub(super) framerate: Option<f64>,
 	enabled: bool,
 	lang: Option<String>,
 	label: Option<String>,
@@ -181,7 +177,6 @@ impl From<&AudioConfig> for Metadata {
 	fn from(config: &AudioConfig) -> Self {
 		Self {
 			price: config.bitrate.map_or(Price::Estimated(None), Price::Declared),
-			framerate: None,
 			enabled: config.enabled,
 			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
@@ -200,7 +195,6 @@ impl From<&VideoConfig> for Metadata {
 				Some(bitrate) => Price::Declared(bitrate),
 				None => Price::Estimated(config.expected_bitrate()),
 			},
-			framerate: config.framerate,
 			enabled: config.enabled,
 			lang: None,
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
@@ -213,8 +207,7 @@ impl Rendition {
 	/// Whether `config` describes the same media this rendition is already serving, i.e. whether
 	/// it decodes and muxes identically from the same track. Fields the publisher revises
 	/// without touching the media (its bitrate, jitter, framerate, a label) are
-	/// ignored here, and the bitrate and framerate are picked up by [`refresh`](Self::refresh)
-	/// instead.
+	/// ignored here. [`refresh`](Self::refresh) picks up the new bitrate and label.
 	pub(crate) fn matches_video(&self, config: &VideoConfig) -> bool {
 		let Config::Video(current) = &self.config else {
 			return false;
@@ -293,9 +286,8 @@ impl Rendition {
 	}
 
 	/// The deterministic segment tag for this rendition, hashing a pinned sibling's non-minted
-	/// identity independent of `Config::named` so HLS open/listed rows and DASH agree, two edges
-	/// bound to different named siblings never collide, and edges over transports that mint
-	/// per-session identities still derive the same URL.
+	/// identity regardless of `Config::named`. Edges bound to different named siblings never
+	/// collide, and edges over transports that mint per-session identities derive the same URL.
 	pub(super) fn segment_tag(&self, identity: Option<&moq_net::Identity>) -> Arc<str> {
 		if !self.media.sibling {
 			return self.tag.clone();
@@ -319,8 +311,8 @@ impl Rendition {
 		self.part_target.lock().expect("part target lock poisoned").get()
 	}
 
-	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
-	/// and the DASH `bandwidth`: the catalog's bitrate, else for video what its coded size typically
+	/// The master playlist's `BANDWIDTH` in bits per second. Use the catalog's bitrate when
+	/// declared, otherwise estimate it for video from what its coded size typically
 	/// costs ([`VideoConfig::expected_bitrate`]), else a per-kind default. An undeclared one never
 	/// advertises less than the peak segment rate this edge served, as HLS defines `BANDWIDTH`, so a
 	/// source sending more than its size's typical cost isn't offered to a player that can't carry it.
@@ -397,8 +389,7 @@ impl Rendition {
 		}
 	}
 
-	/// Whether the catalog enables this rendition, so the master playlist and DASH manifest
-	/// list it. The media playlist serves either way.
+	/// Whether the catalog enables this rendition for the master. The media playlist serves either way.
 	pub(crate) fn is_enabled(&self) -> bool {
 		self.metadata().enabled
 	}
@@ -449,9 +440,8 @@ impl Rendition {
 			claim: kio::Producer::default(),
 			lineage: Mutex::default(),
 			media: Arc::new(media),
-			run: kio::Producer::default(),
+			run: RwLock::default(),
 			building: Building::default(),
-			build: Mutex::new(None),
 			cuts: Mutex::default(),
 			caught_up: Mutex::default(),
 			#[cfg(feature = "server")]
@@ -509,9 +499,8 @@ impl Rendition {
 			claim: kio::Producer::default(),
 			lineage: Mutex::default(),
 			media: Arc::new(media),
-			run: kio::Producer::default(),
+			run: RwLock::default(),
 			building: Building::default(),
-			build: Mutex::new(None),
 			cuts: Mutex::default(),
 			caught_up: Mutex::default(),
 			#[cfg(feature = "server")]

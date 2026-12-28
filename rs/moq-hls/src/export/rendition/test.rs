@@ -37,7 +37,11 @@ impl Rendition {
 	/// Fetch and transmux the segment numbered `segment` on the track tagged `tag`, whatever the
 	/// run.
 	pub(crate) async fn numbered(&self, tag: &str, segment: u64) -> Result<Option<Bytes>> {
-		let Some(mut fetch) = self.fetch_numbered(tag, segment)? else {
+		self.authorize()?;
+		if self.media.is_minted() {
+			return Ok(None);
+		}
+		let Some(mut fetch) = self.live.row(tag, segment).map(Fetch::new) else {
 			return Ok(None);
 		};
 		kio::wait(|waiter| fetch.poll(self, waiter)).await
@@ -65,24 +69,6 @@ impl Rendition {
 			.find(|row| row.segment == segment)
 			.map_or_else(|| self.tag.clone(), |row| row.tag);
 		self.numbered(&tag, segment).await
-	}
-
-	/// Fetch the listed segment starting at `time` milliseconds.
-	pub(crate) async fn listed_segment_at(&self, time: u64) -> Result<Option<Bytes>> {
-		let tag = self
-			.live
-			.window()
-			.segments
-			.into_iter()
-			.find(|row| super::super::span(row.media).as_millis() as u64 == time)
-			.map_or_else(
-				|| self.segment_tag(self.media.source().and_then(|source| source.identity).as_ref()),
-				|row| row.tag,
-			);
-		let Some(mut fetch) = self.fetch_at(&tag, segments::At::Pts(time))? else {
-			return Ok(None);
-		};
-		kio::wait(|waiter| fetch.poll(self, waiter)).await
 	}
 }
 
@@ -513,8 +499,7 @@ fn a_gone_publisher_is_unservable_and_an_ietf_miss_is_not() {
 	assert!(!is_cache_miss(&moq_net::Error::Remote(0)));
 }
 
-// A wait on a rendition's refusal wakes when its media track fails mid-wait, so the manifest's
-// first-video wait drops a video that can no longer be listed.
+// A wait on a rendition's refusal wakes when its media track fails mid-wait.
 #[tokio::test(start_paused = true)]
 async fn a_refusal_wait_wakes_on_a_media_failure() {
 	let origin = moq_tokio::origin::spawn();

@@ -12,8 +12,7 @@ remains the final cross-format verification and the sole owner that closes
 The approved formats remain `vtt`, `ttml`, `utf8`, and `transcript`.
 WebVTT is exported as HLS subtitle segments and `wvtt` in fMP4/MP4. SubRip is
 exported as `S_TEXT/UTF8` in Matroska. Other text cues use the container-native
-path described below. DASH text adaptation sets remain excluded with
-[delete-hls-dash](/quest/0.23/delete-hls-dash.md).
+path described below. DASH text adaptation sets remain excluded.
 
 ## Plan
 

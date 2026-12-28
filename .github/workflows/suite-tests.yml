@@ -39,7 +39,7 @@ jobs:
         # `test hang-fuzz` fuzzes js/hang's binary parsers from a fresh seed; PRs run a fixed 2,000 cases.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
-        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
+        # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists.
         # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
         # captures system and application audio, and a portal session's screencast, from a private PipeWire.
         # `rs audio-sweep` decodes mutated AAC and AC-3 from a fresh seed; PRs run a fixed one, briefly.

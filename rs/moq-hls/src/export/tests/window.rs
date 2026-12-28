@@ -250,47 +250,6 @@ async fn a_recording_keeps_the_configured_window() {
 	}
 }
 
-// The manifest advertises the shortest window its live representations list.
-#[tokio::test(start_paused = true)]
-async fn the_manifest_advertises_the_shortest_window() {
-	let origin = produce_origin();
-	let route = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
-	settle().await;
-	let mut catalog = hls_catalog(&mut route.broadcast().clone());
-	catalog
-		.mutate(
-			|catalog| {
-				for name in ["video0", "video1"] {
-					catalog.video.renditions.insert(name.into(), video_config());
-				}
-			},
-			None,
-		)
-		.unwrap();
-	let mut tracks = [("video0", secs(30)), ("video1", secs(14))]
-		.map(|(name, max_age)| Paced::video(route.broadcast(), name, max_age));
-	let config = Config {
-		window: CONFIGURED,
-		..Config::default()
-	};
-	let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, config);
-	for ms in (0..20_200).step_by(200) {
-		for track in &mut tracks {
-			track.write(ms);
-		}
-		kio::clock::sleep(Duration::from_millis(200)).await;
-	}
-	// The first render starts building the inits.
-	broadcaster.manifest(None).unwrap();
-	kio::clock::sleep(Duration::from_millis(100)).await;
-	let manifest = broadcaster.manifest(None).unwrap().expect("listed");
-	assert!(
-		manifest.contains("id=\"video/video0\"") && manifest.contains("id=\"video/video1\""),
-		"{manifest}"
-	);
-	assert!(manifest.contains(" timeShiftBufferDepth=\"PT12.000S\""), "{manifest}");
-}
-
 // A window longer than the watcher's backlog budget reaches back that far only to join: once live,
 // a group that never ends holds up the playlist no longer than under a short window.
 #[tokio::test(start_paused = true)]
@@ -348,13 +307,12 @@ async fn stuck_group(version: Option<&str>) {
 	}
 }
 
-/// The segment starting at `ms`, by number or by start.
-fn segment_ids(rendition: &Rendition, ms: u64) -> [segments::Id; 2] {
-	[segments::At::Sequence(ms / 2_000), segments::At::Pts(ms)].map(|at| segments::Id {
+fn segment_id(rendition: &Rendition, number: u64) -> segments::Id {
+	segments::Id {
 		generation: None,
 		tag: rendition.tag().to_string(),
-		at,
-	})
+		at: segments::At::Sequence(number),
+	}
 }
 
 // A segment stays served for its duration plus the longest playlist that listed it once it leaves
@@ -377,20 +335,18 @@ async fn a_removed_segment_stays_served() {
 			_ => longest = longest.max(listed.iter().map(|segment| segment.duration).sum()),
 		}
 	}
-	let [sequence, start] = segment_ids(&rendition, 0);
+	let sequence = segment_id(&rendition, 0);
 	let grace = INTERVAL + longest;
 	assert!(grace >= Duration::from_secs(18), "{grace:?}");
 
 	// It left within the last step.
 	kio::clock::sleep(grace - step).await;
-	let body = rendition.segment(&start).await.unwrap();
+	let body = rendition.segment(&sequence).await.unwrap();
 	assert!(body.is_some());
-	assert_eq!(rendition.segment(&sequence).await.unwrap(), body);
 	assert!(rendition.live().holds(&sequence.tag, sequence.at));
 	assert!(!numbers(&rendition.snapshot()).contains(&0));
 
 	kio::clock::sleep(step).await;
-	assert!(rendition.segment(&start).await.unwrap().is_none());
 	assert!(!rendition.live().holds(&sequence.tag, sequence.at));
 	assert_eq!(
 		rendition.segment(&sequence).await.unwrap(),
@@ -424,14 +380,14 @@ async fn segments_before_a_pause_stay_served() {
 		// The oldest's grace is its two seconds and the playlist's sixteen.
 		kio::clock::sleep(Duration::from_secs(17)).await;
 		for segment in &before {
-			for id in segment_ids(&rendition, segment * 2_000) {
-				assert!(rendition.segment(&id).await.unwrap().is_some(), "{max_age:?}: {id:?}");
-			}
+			let id = segment_id(&rendition, *segment);
+			assert!(rendition.live().holds(&id.tag, id.at), "{max_age:?}: {id:?}");
+			assert!(rendition.segment(&id).await.unwrap().is_some(), "{max_age:?}: {id:?}");
 		}
 		kio::clock::sleep(Duration::from_secs(5)).await;
 		for segment in &before {
-			let [_, start] = segment_ids(&rendition, segment * 2_000);
-			assert!(rendition.segment(&start).await.unwrap().is_none(), "{start:?}");
+			let id = segment_id(&rendition, *segment);
+			assert!(!rendition.live().holds(&id.tag, id.at), "{max_age:?}: {id:?}");
 		}
 	}
 }
@@ -443,7 +399,7 @@ async fn a_removed_segment_expires_with_its_track() {
 	let test = Groups::with(&["video0"], &[]);
 	let mut video = Paced::video(&test.broadcast, "video0", secs(30));
 	let rendition = test.rendition("video0");
-	let ids = segment_ids(&rendition, 0);
+	let id = segment_id(&rendition, 0);
 	let mut removed = None;
 	let mut lost = None;
 	for ms in (0..40_000).step_by(200) {
@@ -453,15 +409,8 @@ async fn a_removed_segment_expires_with_its_track() {
 		if removed.is_none() && listed.first().is_some_and(|first| *first > 0) {
 			removed = Some(ms);
 		}
-		if removed.is_some() && lost.is_none() {
-			let [sequence, start] = [
-				rendition.segment(&ids[0]).await.unwrap().is_some(),
-				rendition.segment(&ids[1]).await.unwrap().is_some(),
-			];
-			assert_eq!(sequence, start, "at {ms} ms");
-			if !start {
-				lost = Some(ms);
-			}
+		if removed.is_some() && lost.is_none() && rendition.segment(&id).await.unwrap().is_none() {
+			lost = Some(ms);
 		}
 	}
 	let served = lost.expect("expired") - removed.expect("removed");

@@ -85,7 +85,7 @@ It isn't the right tool for everything:
 | **Infra & NAT** | UDP + TCP 443 straight to the relay. No TURN, but [no L7 HTTP reverse proxy](doc/setup/hosting.md) in front of `moq-relay` either | ICE and STUN, plus TURN on strict networks | Plain HTTPS through any proxy | Dedicated ports | HTTP proxies that allow upgrades |
 | **Browsers** | WebTransport in Chrome, Edge, and Firefox 153+. Safari and iOS [fall back to WebSocket](https://doc.moq.dev/lib/js/#browser-support) (TCP), and need WebCodecs (16.4+, with polyfills before 17.4) or `moq export hls` | Built into every major browser, Safari included | Native on Apple, `hls.js` elsewhere | None | Transport only; bring a player |
 | **Commercial DRM** | No player support | None | FairPlay, Widevine, PlayReady | None | None |
-| **Bridge to MoQ** | n/a | [WHIP in, WHEP out](https://doc.moq.dev/bin/webrtc) | [HLS in, HLS/DASH out](https://doc.moq.dev/bin/hls) | [RTMP](https://doc.moq.dev/bin/rtmp) and [SRT](https://doc.moq.dev/bin/srt), both ways | [`@moq/json`](js/json) for state and events |
+| **Bridge to MoQ** | n/a | [WHIP in, WHEP out](https://doc.moq.dev/bin/webrtc) | [HLS in and out](https://doc.moq.dev/bin/hls) | [RTMP](https://doc.moq.dev/bin/rtmp) and [SRT](https://doc.moq.dev/bin/srt), both ways | [`@moq/json`](js/json) for state and events |
 
 Need DRM or existing TV apps today? Use HLS. Need a 1:1 call and nothing more? WebRTC is already in the browser. The gateways let you move one piece at a time; see the [full comparison](https://doc.moq.dev/concept/use-case/compare).
 
@@ -201,7 +201,7 @@ Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 - **[`moq-relay`](rs/moq-relay)** ([docs](https://doc.moq.dev/bin/relay/)): scalable relay server with RAM caching, JWT auth, multi-region clustering, HTTP/metrics, and zero-downtime upgrades.
 - **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a terminal or window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
 - **Plugins & studio**: [OBS Studio plugin & ingest router](https://github.com/moq-dev/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
-- **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS/DASH](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
+- **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
 
 ### Libraries & Bindings
 

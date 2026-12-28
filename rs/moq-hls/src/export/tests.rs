@@ -651,7 +651,7 @@ async fn an_emptied_set_closes_on_what_it_last_listed() {
 		));
 	}
 	emptied.sync(&upstream, &none);
-	assert!(emptied.is_empty());
+	assert!(listed(&emptied).is_empty());
 	emptied.close();
 	assert_eq!(listed(&emptied), ["video0", "audio0"]);
 	assert!(emptied.get(Kind::Audio, "audio0").is_some());
@@ -676,7 +676,7 @@ async fn an_emptied_set_closes_on_what_it_last_listed() {
 	let cleared = set(&[&both, &none]);
 	cleared.clear();
 	cleared.close();
-	assert!(cleared.is_empty());
+	assert!(listed(&cleared).is_empty());
 }
 
 // A client resolves a `.` or `..` URL segment away and the router refuses an empty one, so
@@ -719,15 +719,11 @@ async fn renditions_named_outside_one_path_segment_are_refused() {
 		.expect("video0 is advertised");
 
 	let master = broadcaster.master_playlist(None);
-	let manifest = broadcaster.manifest(None).unwrap().expect("video0 is listed");
 	assert!(master.contains("/video/video0/media.m3u8"), "{master}");
-	assert!(manifest.contains("id=\"video/video0\""), "{manifest}");
 	for (kind, name) in refused {
 		assert!(broadcaster.rendition(kind, name).is_none(), "{kind:?} {name:?}");
 		let segment = format!("/{}/{name}/", kind.as_str());
 		assert!(!master.contains(&segment), "{master}");
-		let id = format!("id=\"{}/{name}\"", kind.as_str());
-		assert!(!manifest.contains(&id), "{manifest}");
 	}
 }
 
@@ -1076,21 +1072,6 @@ async fn until_listed(rendition: &Rendition, count: usize) {
 	.await;
 }
 
-/// Render the manifest until it lists `video1`.
-async fn listed_in_manifest(broadcaster: &Broadcaster) -> String {
-	kio::clock::timeout(Duration::from_secs(5), async {
-		loop {
-			let manifest = broadcaster.manifest(None).unwrap().unwrap();
-			if manifest.contains("id=\"video/video1\"") {
-				return manifest;
-			}
-			kio::clock::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("video1 is listed once its init is built")
-}
-
 // An inline init bootstraps from a complete group, read from cache, rather than waiting on a
 // newer group the publisher is still writing.
 #[tokio::test(start_paused = true)]
@@ -1106,227 +1087,12 @@ async fn an_init_bootstraps_from_a_complete_group() {
 	let broadcaster = watch(&origin).await;
 	broadcaster.advertised().await;
 	until_listed(&broadcaster.rendition(Kind::Video, "video0").unwrap(), 3).await;
-	listed_in_manifest(&broadcaster).await;
-}
-
-/// [`inline_sibling`] watched, with `video1`'s init build parked on its only cached group, still
-/// open: its earlier ones already left the cache.
-struct Parked {
-	broadcaster: Broadcaster,
-	video0: Gops,
-	video1: moq_net::track::Producer,
-	open: moq_net::group::Producer,
-	catalog: moq_mux::catalog::Producer,
-	_broadcast: moq_net::origin::Route,
-}
-
-async fn parked() -> Parked {
-	let (origin, broadcast, catalog, video0) = inline_sibling().await;
-	let (video1, open) = open_tail(broadcast.broadcast(), "video1", 3);
-	let broadcaster = watch(&origin).await;
-	broadcaster.advertised().await;
-	until_listed(&broadcaster.rendition(Kind::Video, "video0").unwrap(), 3).await;
-	Parked {
-		broadcaster,
-		video0,
-		video1,
-		open,
-		catalog,
-		_broadcast: broadcast,
-	}
-}
-
-// A rendition whose init bootstraps from a still-open group never holds up the manifest: its
-// sibling renders at once, and it joins once the group closes. A render may run on a thread
-// outside the runtime, and still starts the build there.
-#[tokio::test(start_paused = true)]
-async fn a_stuck_init_leaves_the_manifest_to_its_siblings() {
-	let test = parked().await;
-	let broadcaster = &test.broadcaster;
-	kio::clock::timeout(Duration::from_millis(1), broadcaster.video_init())
+	let inline = broadcaster.rendition(Kind::Video, "video1").unwrap();
+	let playlist = within(inline.playlist(None))
 		.await
-		.expect("one video init is enough to render");
-	let render = broadcaster.clone();
-	let manifest = std::thread::spawn(move || render.manifest(None).unwrap().expect("video0 renders"))
-		.join()
-		.expect("the render panicked");
-	assert!(manifest.contains("id=\"video/video0\""), "{manifest}");
-	let stuck = broadcaster.rendition(Kind::Video, "video1").unwrap();
-	assert!(stuck.init_pending(), "the render started no init build");
-
-	// The background build is parked on the open group, and every render stays current.
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	let manifest = broadcaster.manifest(None).unwrap().expect("video0 renders");
-	assert!(!manifest.contains("id=\"video/video1\""), "{manifest}");
-
-	test.open.finish().unwrap();
-	let manifest = listed_in_manifest(broadcaster).await;
-	assert!(manifest.contains("id=\"video/video0\""), "{manifest}");
-}
-
-// A failed rendition answers the manifest only when no sibling can list: one whose init is
-// still building lists later, so until then nothing renders rather than the error.
-#[tokio::test(start_paused = true)]
-async fn a_failed_rendition_waits_for_a_sibling_init() {
-	let test = parked().await;
-	let broadcaster = &test.broadcaster;
-	test.video0.cut();
-	failed(&broadcaster.rendition(Kind::Video, "video0").unwrap()).await;
-	assert!(broadcaster.manifest(None).unwrap().is_none());
-
-	test.open.finish().unwrap();
-	until("video1 is listed once its init is built", || {
-		broadcaster.manifest(None).unwrap().is_some()
-	})
-	.await;
-	let manifest = listed_in_manifest(broadcaster).await;
-	assert!(!manifest.contains("id=\"video/video0\""), "{manifest}");
-	drop(test.video1);
-}
-
-// A build parked on an open group is released by a new generation, so the new run can build its
-// own init, and by dropping the broadcaster, since it never holds its rendition.
-#[tokio::test(start_paused = true)]
-async fn a_stuck_init_build_ends_with_its_run_and_its_rendition() {
-	let test = parked().await;
-	test.broadcaster.set_generation(Some("run1")).unwrap();
-	let stuck = test.broadcaster.rendition(Kind::Video, "video1").unwrap();
-	stuck.start_init();
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	assert!(stuck.init_pending(), "the build is parked on the open group");
-	test.broadcaster.set_generation(Some("run2")).unwrap();
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	assert!(!stuck.init_pending(), "the old run's build still holds the init lock");
-
-	let test = parked().await;
-	let stuck = test.broadcaster.rendition(Kind::Video, "video1").unwrap();
-	stuck.start_init();
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	let weak = Arc::downgrade(&stuck);
-	drop((stuck, test.broadcaster));
-	settle().await;
-	assert!(weak.upgrade().is_none(), "the build kept its rendition alive");
-	drop(test.open);
-}
-
-// An ended broadcast stays dynamic while an enabled rendition's init is still building, so a
-// player keeps refreshing until it is listed instead of loading a static presentation
-// without it.
-#[tokio::test(start_paused = true)]
-async fn an_ended_manifest_stays_dynamic_while_an_init_builds() {
-	let mut test = parked().await;
-	test.video0.finish();
-	let _video1 = test.video1.finish().unwrap();
-	test.catalog.finish().unwrap();
-	until_finished(&test.broadcaster.rendition(Kind::Video, "video0").unwrap()).await;
-
-	let manifest = test.broadcaster.manifest(None).unwrap().expect("video0 renders");
-	assert!(!manifest.contains("id=\"video/video1\""), "{manifest}");
-	assert!(!manifest.contains("type=\"static\""), "{manifest}");
-
-	test.open.finish().unwrap();
-	let manifest = listed_in_manifest(&test.broadcaster).await;
-	assert!(manifest.contains("type=\"static\""), "{manifest}");
-}
-
-// The first manifest waits for a video it can list: not for an init alone, which a sibling
-// with no listed segment has at once, and not only until the catalog closes.
-#[tokio::test(start_paused = true)]
-async fn the_first_video_wait_needs_a_listable_video() {
-	// The inline `video0` lists nothing while its open group holds its segment; `video1`'s init
-	// builds from the catalog alone, but it lists nothing either.
-	let (origin, broadcast, mut catalog, _video1) = inline_pair("video0").await;
-	// Its earlier groups already left the cache, and the open one lists nothing until it ends.
-	let (_media, open) = open_tail(broadcast.broadcast(), "video0", 1);
-
-	let broadcaster = watch(&origin).await;
-	kio::clock::sleep(Duration::from_secs(5)).await;
-	catalog.finish().unwrap();
-	settle().await;
-	let video0 = broadcaster.rendition(Kind::Video, "video0").unwrap();
-	assert!(
-		video0.snapshot().segments.is_empty(),
-		"the open group holds its segment"
-	);
-
-	let mut waiting = std::pin::pin!(broadcaster.video_init());
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), waiting.as_mut())
-			.await
-			.is_err(),
-		"resolved without a listable video"
-	);
-	open.finish().unwrap();
-	kio::clock::timeout(Duration::from_secs(1), waiting)
-		.await
-		.expect("video0 is listable once its init is built");
-}
-
-// An inline video with nothing listed when the wait starts has nothing to build from yet.
-// The wait starts its build once its segments are listed, rather than timing out without video.
-#[tokio::test(start_paused = true)]
-async fn the_first_video_wait_builds_an_init_listed_while_waiting() {
-	let (origin, broadcast, _catalog, _video1) = inline_pair("video0").await;
-	let media = broadcast.broadcast().create_track("video0", timed()).unwrap();
-
-	let broadcaster = watch(&origin).await;
-	while broadcaster.rendition(Kind::Video, "video0").is_none() {
-		kio::clock::sleep(Duration::from_millis(10)).await;
-	}
-	let mut waiting = std::pin::pin!(broadcaster.video_init());
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), waiting.as_mut())
-			.await
-			.is_err(),
-		"resolved without a listable video"
-	);
-
-	for sequence in 0..3 {
-		let group = keyframe_group(&media, sequence);
-		group.finish().unwrap();
-	}
-	kio::clock::timeout(Duration::from_secs(1), waiting)
-		.await
-		.expect("the wait builds video0's init once its segments are listed");
-}
-
-// The manifest leaves a disabled rendition out, so it never fetches media for its init.
-#[tokio::test(start_paused = true)]
-async fn a_disabled_rendition_never_builds_its_init() {
-	let (origin, broadcast, mut catalog, _video0) = inline_sibling().await;
-	catalog
-		.mutate(
-			|catalog| catalog.video.renditions.get_mut("video1").unwrap().enabled = false,
-			None,
-		)
-		.unwrap();
-	let media = broadcast.broadcast().create_track("video1", timed()).unwrap();
-	for sequence in 0..4 {
-		let group = keyframe_group(&media, sequence);
-		group.finish().unwrap();
-	}
-
-	let broadcaster = watch(&origin).await;
-	broadcaster.advertised().await;
-	until_listed(&broadcaster.rendition(Kind::Video, "video0").unwrap(), 3).await;
-	for _ in 0..3 {
-		assert!(broadcaster.manifest(None).unwrap().is_some());
-		kio::clock::sleep(Duration::from_secs(1)).await;
-	}
-	let disabled = broadcaster.rendition(Kind::Video, "video1").unwrap();
-	assert!(!disabled.snapshot().segments.is_empty());
-	assert!(
-		disabled.media_playlist(None).unwrap().is_none(),
-		"no init was built for the disabled rendition"
-	);
-
-	catalog
-		.mutate(
-			|catalog| catalog.video.renditions.get_mut("video1").unwrap().enabled = true,
-			None,
-		)
-		.unwrap();
-	listed_in_manifest(&broadcaster).await;
+		.unwrap()
+		.expect("video1 is playable");
+	assert!(playlist.contains("#EXT-X-MAP:"), "{playlist}");
 }
 
 // A reconfigure that changes the init bytes changes the init URL, so a cache can never hand a
@@ -1457,9 +1223,6 @@ async fn a_generation_versions_segment_urls_and_a_new_one_resets_the_window() {
 		init_hash(&unversioned),
 		"the init needs no generation"
 	);
-	let manifest = broadcaster.manifest(None).unwrap().expect("manifest");
-	let run = broadcaster.token();
-	assert!(manifest.contains(&format!("media=\"@{run}/video/video0/seg/run-1.{tag}.t$Time$.m4s\"")));
 
 	broadcaster.set_generation(Some("run-2")).unwrap();
 	assert!(
@@ -1648,8 +1411,7 @@ async fn serves_playlist_and_segments_from_the_media() {
 }
 
 /// Indexing reads every group of the media, but a stats session on the source's origin counts
-/// only the catalog and what a client fetches. Requests for a segment another is still
-/// fetching, under either of its names, share that fetch and count once.
+/// only the catalog and what a client fetches. Overlapping requests for a segment count once.
 #[tokio::test(start_paused = true)]
 async fn a_metered_source_counts_only_what_clients_fetch() {
 	let (origin, broadcast) = live().await;
@@ -1678,17 +1440,16 @@ async fn a_metered_source_counts_only_what_clients_fetch() {
 	until_listed(&rendition, 5).await;
 	assert_eq!(bytes(), indexed, "indexing every group counts nothing");
 
-	let id = |at| segments::Id {
+	let id = segments::Id {
 		generation: None,
 		tag: rendition.tag().to_string(),
-		at,
+		at: segments::At::Sequence(1),
 	};
-	let (by_number, by_time) = (id(segments::At::Sequence(1)), id(segments::At::Pts(2_000)));
-	let alone = rendition.segment(&by_number).await.unwrap().expect("segment 1");
+	let alone = rendition.segment(&id).await.unwrap().expect("segment 1");
 	let once = bytes() - indexed;
 	assert!(once > 0, "a fetch counts");
-	let mut pending = rendition.start_segment(&by_number).unwrap().expect("listed");
-	let shared = rendition.segment(&by_time).await.unwrap().expect("segment 1");
+	let mut pending = rendition.start_segment(&id).unwrap().expect("listed");
+	let shared = rendition.segment(&id).await.unwrap().expect("segment 1");
 	let whole = kio::wait(|waiter| pending.poll_whole(waiter))
 		.await
 		.unwrap()
@@ -1748,90 +1509,6 @@ async fn a_timed_trailing_sample_keeps_its_duration() {
 	assert_eq!(sample_durations(&segment), [frame, frame]);
 }
 
-// The DASH half of the fetch-on-demand path: the manifest renders from the same segment
-// windows as the HLS playlists (dynamic while live, matching S entries across renditions),
-// and $Time$ addressing resolves a segment's pts to the same bytes its number does.
-#[tokio::test(start_paused = true)]
-async fn serves_dash_manifest_and_time_addressed_segments() {
-	let (origin, broadcast) = live().await;
-	let catalog = hls_catalog(&mut broadcast.broadcast().clone());
-	let mut video = video(&catalog, broadcast.broadcast(), "video0", video_config());
-	let mut audio = audio(&catalog, broadcast.broadcast(), "audio0", opus());
-
-	// Video keyframes every 2s cut the segments; audio contributes one group per cut.
-	let mut audio_write = |micros: u64| {
-		let keyframe = audio.needs_keyframe();
-		audio.write(frame(micros, keyframe)).unwrap();
-		audio.cut(None).unwrap();
-	};
-	video.write(frame(0, true)).unwrap();
-	audio_write(0);
-	video.write(frame(2_000_000, true)).unwrap();
-	audio_write(2_000_000);
-	video.write(frame(4_000_000, true)).unwrap(); // live edge
-	audio_write(4_000_000);
-
-	let broadcaster = watch(&origin).await;
-	within(broadcaster.ready()).await;
-	let video_rendition = broadcaster.rendition(Kind::Video, "video0").expect("video discovered");
-	let audio_rendition = broadcaster.rendition(Kind::Audio, "audio0").expect("audio discovered");
-	within(video_rendition.playable()).await;
-	within(audio_rendition.playable()).await;
-
-	let manifest = broadcaster
-		.manifest(None)
-		.unwrap()
-		.expect("manifest renders once playable");
-	assert!(manifest.contains(" type=\"dynamic\""), "live broadcast is dynamic");
-	assert!(
-		manifest.contains(" availabilityStartTime=\""),
-		"pts 0 is anchored by the catalog root clock"
-	);
-	assert!(manifest.contains("id=\"video/video0\""));
-	assert!(manifest.contains("id=\"audio/audio0\""));
-	let run = broadcaster.token();
-	let video_tag = broadcaster.rendition(Kind::Video, "video0").unwrap().tag().to_string();
-	assert!(manifest.contains(&format!("media=\"@{run}/video/video0/seg/{video_tag}.t$Time$.m4s\"")));
-	// Both renditions cut the same segment spans (the live edge is not listed).
-	assert_eq!(manifest.matches("<S t=\"0\" d=\"2000\"/>").count(), 2, "{manifest}");
-	assert_eq!(manifest.matches("<S t=\"2000\" d=\"2000\"/>").count(), 2);
-	assert!(
-		!manifest.contains("<S t=\"4000\""),
-		"the live-edge segment is not listed"
-	);
-	assert_eq!(manifest.matches("<Period ").count(), 1);
-
-	// A credential rides every child URL, and the init is named by its hash.
-	let signed = broadcaster
-		.manifest(Some("jwt=abc.def"))
-		.unwrap()
-		.expect("manifest renders");
-	let hash = between(
-		&signed,
-		&format!("initialization=\"@{run}/video/video0/init."),
-		".mp4?jwt=abc.def\"",
-	);
-	let init = video_rendition.latest_init().await.unwrap().expect("init segment");
-	assert_eq!(video_rendition.init(hash).await.unwrap(), Some(init));
-	assert!(signed.contains(&format!(
-		"media=\"@{run}/video/video0/seg/{video_tag}.t$Time$.m4s?jwt=abc.def\""
-	)));
-
-	// $Time$ resolves to the same bytes the number does; unknown times miss.
-	let by_time = video_rendition
-		.listed_segment_at(2_000)
-		.await
-		.unwrap()
-		.expect("segment fetched by pts");
-	let by_number = video_rendition
-		.listed_segment(1)
-		.await
-		.unwrap()
-		.expect("segment by number");
-	assert_eq!(by_time, by_number);
-	assert!(video_rendition.listed_segment_at(999).await.unwrap().is_none());
-}
-
 /// The `tfdt` base decode time of a fragment, in its track's timescale.
 fn tfdt(fragment: &bytes::Bytes) -> u64 {
 	use mp4_atom::DecodeMaybe;
@@ -1846,9 +1523,8 @@ fn tfdt(fragment: &bytes::Bytes) -> u64 {
 }
 
 /// A segment whose first keyframe lands past its line, a little late or resuming after a pause
-/// that a long GOP overran, keeps its grid line in HLS but is timed by its media everywhere else:
-/// its DASH `S@t` is its `tfdt`, the `$Time$` URL the manifest advertises fetches it, and its
-/// wall-clock time is its first sample's.
+/// that a long GOP overran, keeps its grid line in HLS. Its `tfdt` and wall-clock time
+/// follow the first sample.
 #[tokio::test(start_paused = true)]
 async fn a_segment_is_timed_by_its_media() {
 	let (origin, broadcast) = live().await;
@@ -1892,36 +1568,16 @@ async fn a_segment_is_timed_by_its_media() {
 		Some(Duration::from_millis(9_300))
 	);
 
-	let manifest = broadcaster.manifest(None).unwrap().expect("manifest renders");
-	for s in [
-		"<S t=\"0\" d=\"2050\"/>",
-		"<S t=\"2050\" d=\"1950\"/>",
-		"<S t=\"4000\" d=\"5300\"/>",
-		"<S t=\"9300\" d=\"700\"/>",
-		"<S t=\"10000\" d=\"2000\"/>",
-	] {
-		assert!(manifest.contains(s), "{s} in {manifest}");
-	}
-
 	let timescale = rendition.muxer().unwrap().timescale().as_u64();
 	for (time, segment) in [(2_050, 1), (9_300, 4)] {
-		let fetched = rendition
-			.listed_segment_at(time)
-			.await
-			.unwrap()
-			.expect("the advertised $Time$ resolves");
-		assert_eq!(fetched, rendition.listed_segment(segment).await.unwrap().unwrap());
-		assert_eq!(tfdt(&fetched), time * timescale / 1_000, "S@t is the tfdt");
+		let fetched = rendition.listed_segment(segment).await.unwrap().expect("listed media");
+		assert_eq!(tfdt(&fetched), time * timescale / 1_000);
 	}
-	assert!(
-		rendition.listed_segment_at(2_000).await.unwrap().is_none(),
-		"the grid line names no media"
-	);
 }
 
-// The catalog root clock times EXT-X-PROGRAM-DATE-TIME and the DASH availabilityStartTime.
+// The catalog root clock times EXT-X-PROGRAM-DATE-TIME.
 #[tokio::test(start_paused = true)]
-async fn root_clock_times_playlists_and_manifest() {
+async fn root_clock_times_playlists() {
 	let (origin, broadcast) = live().await;
 
 	// PTS zero at exactly the moq epoch, so every timestamp maps to a fixed string.
@@ -1946,21 +1602,10 @@ async fn root_clock_times_playlists_and_manifest() {
 		playlist.contains("#EXT-X-PROGRAM-DATE-TIME:2020-01-01T00:00:00.000Z\n"),
 		"pts 0 maps through the root clock: {playlist}"
 	);
-
-	let manifest = broadcaster
-		.manifest(None)
-		.unwrap()
-		.expect("manifest renders once playable");
-	assert!(
-		manifest.contains(" availabilityStartTime=\"2020-01-01T00:00:00.000Z\""),
-		"the manifest anchors at the root clock: {manifest}"
-	);
 }
 
-// Without a catalog clock the DASH manifest still anchors, estimating pts 0 from the first
-// segment's arrival, and playlists simply omit EXT-X-PROGRAM-DATE-TIME.
 #[tokio::test(start_paused = true)]
-async fn manifest_falls_back_to_arrival_anchor_without_a_clock() {
+async fn playlists_omit_program_date_time_without_a_clock() {
 	let (origin, broadcast) = live().await;
 
 	// Write the catalog directly: a moq-mux catalog producer always advertises its clock, as a
@@ -1992,15 +1637,6 @@ async fn manifest_falls_back_to_arrival_anchor_without_a_clock() {
 	assert_eq!(rendition.snapshot().segments[0].program_date_time, None);
 	let playlist = rendition.media_playlist(None).unwrap().expect("playlist renders");
 	assert!(!playlist.contains("PROGRAM-DATE-TIME"), "{playlist}");
-
-	let manifest = broadcaster
-		.manifest(None)
-		.unwrap()
-		.expect("manifest renders once playable");
-	assert!(
-		manifest.contains(" availabilityStartTime=\""),
-		"pts 0 is anchored even without a catalog clock"
-	);
 }
 
 // The playlist copies the root clock when it first sees a rendition, so an fMP4 import must
@@ -2130,10 +1766,6 @@ async fn untimed_export_serves_and_records_every_group(version: &str) {
 		let playlist = rendition.playlist(None).await.unwrap().unwrap();
 		assert!(playlist.contains(&format!("seg/{}.{number}.m4s\n", rendition.tag())));
 		assert_eq!(rendition.listed_segment(number).await.unwrap().unwrap(), fragment);
-		assert_eq!(
-			rendition.listed_segment_at(number * 2000).await.unwrap().unwrap(),
-			fragment
-		);
 		assert_eq!(sample_durations(&fragment).len(), count);
 	}
 	assert!(preserved.next().await.unwrap().is_none());
@@ -2368,42 +2000,6 @@ async fn live_fmp4_segments(version: Option<&str>, late: bool) {
 			.unwrap();
 		assert!(segment.is_some(), "the live cursor has media");
 	}
-}
-
-// A finished broadcast renders a static presentation.
-#[tokio::test(start_paused = true)]
-async fn dash_manifest_turns_static_when_finished() {
-	let (origin, broadcast) = live().await;
-	let mut catalog = hls_catalog(&mut broadcast.broadcast().clone());
-	let mut media = video(&catalog, broadcast.broadcast(), "video0", video_config());
-	media.write(frame(0, true)).unwrap();
-	media.write(frame(2_000_000, true)).unwrap();
-
-	let broadcaster = watch(&origin).await;
-	within(broadcaster.ready()).await;
-	within(broadcaster.represented()).await;
-
-	// A clean finish lists the open segment and ends the playlist.
-	let _media = media.finish().unwrap();
-	catalog.finish().unwrap();
-
-	let deadline = kio::clock::now().saturating_add(Duration::from_secs(5));
-	let manifest = loop {
-		let manifest = broadcaster.manifest(None).unwrap().expect("manifest renders");
-		if manifest.contains(" type=\"static\"") {
-			break manifest;
-		}
-		assert!(kio::clock::now() < deadline, "manifest never turned static");
-		kio::clock::sleep(Duration::from_millis(50)).await;
-	};
-	// The trailing segment runs to the duration marker the finish wrote after its one frame.
-	assert!(manifest.contains("<S t=\"0\" d=\"2000\"/>"), "{manifest}");
-	assert!(
-		manifest.contains("<S t=\"2000\""),
-		"the bounded tail is listed: {manifest}"
-	);
-	assert!(!manifest.contains("presentationTimeOffset"));
-	assert!(!manifest.contains("availabilityStartTime"));
 }
 
 // Dropping the broadcaster must not truncate a recording in progress. A cursor holds its
@@ -2737,7 +2333,7 @@ async fn catalog_init_precedes_the_sibling_binding() {
 	let test = Sibling::new().await;
 	let (_set, rendition) = export(&test.upstream, &test.config);
 	assert!(rendition.poll_resolved(&kio::Waiter::noop()).is_pending());
-	let hash = rendition.representation().unwrap().unwrap().init;
+	let hash = rendition.built_hash();
 	let (_, sources) = rendition.init_with_sources(&hash).await.unwrap().unwrap();
 	assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());
 }
@@ -3304,7 +2900,7 @@ async fn a_failed_catalog_fails_unfinished_segment_windows() {
 		);
 	}
 	// A rendition created after the failure starts failed.
-	assert!(test.renditions.failure().is_some());
+	assert!(test.renditions.fanout().failure().is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3325,7 +2921,7 @@ async fn a_slow_cursor_refuses_evicted_rows_before_its_first_read() {
 // complete: its own listings answer the error, and it leaves the broadcast-wide ones, so new
 // players start on a sibling, which goes on.
 #[tokio::test(start_paused = true)]
-async fn a_failed_rendition_leaves_the_manifest_and_master() {
+async fn a_failed_rendition_leaves_the_master() {
 	let (origin, broadcast) = live().await;
 	let mut catalog = hls_catalog(&mut broadcast.broadcast().clone());
 	let names = ["video0", "video1"];
@@ -3351,23 +2947,18 @@ async fn a_failed_rendition_leaves_the_manifest_and_master() {
 	for rendition in [&healthy, &broken] {
 		until_listed(rendition, 3).await;
 	}
-	let before = broadcaster.manifest(None).unwrap().expect("both renditions are listed");
-	assert!(before.contains("id=\"video/video1\""), "{before}");
 	assert!(broadcaster.master_playlist(None).contains("video/video1/"));
 
 	video1.cut();
 	failed(&broken).await;
-	assert!(broken.media_playlist(None).is_err() && broken.representation().is_err());
+	assert!(broken.media_playlist(None).is_err());
 	assert!(broken.failed_alone());
 	video0.gop(4);
 	until_listed(&healthy, 4).await;
 	assert!(!healthy.snapshot().finished, "the other rendition goes on");
-	let manifest = broadcaster.manifest(None).unwrap().expect("the sibling stays listed");
 	let master = broadcaster.master_playlist(None);
-	for listing in [manifest, master] {
-		assert!(listing.contains("video/video0"), "{listing}");
-		assert!(!listing.contains("video/video1"), "{listing}");
-	}
+	assert!(master.contains("video/video0"), "{master}");
+	assert!(!master.contains("video/video1"), "{master}");
 }
 
 // A playlist request waiting for its first row answers media that fails before one, rather
@@ -3693,7 +3284,7 @@ async fn a_group_cancelled_mid_read_is_fetched_again() {
 	assert_eq!(sample_durations(&media).len(), 2, "each frame once");
 }
 
-// A segment's bytes and its DASH `S@d` never depend on whether its last group's GROUP_END or
+// A segment's bytes never depend on whether its last group's GROUP_END or
 // its successor arrives first: the last sample runs to the declared end either way, so the
 // segment waits for that end to be listed.
 #[tokio::test(start_paused = true)]
@@ -3724,8 +3315,6 @@ async fn a_group_end_times_the_last_sample_whatever_arrives_first() {
 		}
 		test.listed("video0", 0).await;
 		let rendition = test.rendition("video0");
-		let dash = rendition.representation().unwrap().expect("an out-of-band init");
-		assert_eq!(dash.segments, [(0, 2_000)], "end_first={end_first}");
 		let segment = rendition.listed_segment(0).await.unwrap().unwrap();
 		bytes.push(segment);
 	}
@@ -3917,8 +3506,8 @@ fn layouts() -> Vec<Layout> {
 	]
 }
 
-/// Every playlist of a track, classic and low-latency HLS and DASH, lists the same segments on
-/// the one grid, whether it is video or audio, and serves exactly what it lists.
+/// Classic and low-latency HLS list the same segments on the same grid for video and audio,
+/// and serve exactly what they list.
 #[tokio::test(start_paused = true)]
 async fn playlists_list_what_the_media_holds() {
 	for layout in layouts() {
@@ -4002,22 +3591,9 @@ async fn playlists_list_what_the_media_holds() {
 			assert_eq!(segments(&parts), segments(&playlist), "{case}");
 			assert_eq!(parts.contains("#EXT-X-PART-INF"), name == "video0", "{case}: {parts}");
 
-			// DASH names each segment by where its media starts.
-			let dash = rendition
-				.representation()
-				.unwrap()
-				.expect("an out-of-band init")
-				.segments;
-			let served: Vec<_> = rows.iter().filter(|row| !row.2).map(|row| row.0).collect();
-			assert_eq!(dash.len(), served.len(), "{case}");
-			for (&(start, _), &number) in dash.iter().zip(&served) {
+			for &(number, ..) in rows.iter().filter(|row| !row.2) {
 				let segment = rendition.listed_segment(number).await.unwrap().expect("listed media");
 				assert_eq!(&segment[4..8], b"moof", "{case}");
-				assert_eq!(
-					rendition.listed_segment_at(start).await.unwrap(),
-					Some(segment),
-					"{case}"
-				);
 			}
 			for (number, ..) in rows.iter().filter(|row| row.2) {
 				assert!(
@@ -4211,23 +3787,21 @@ async fn a_reconfigure_keeps_serving_its_predecessors_segments() {
 	);
 
 	// Players still reach what the playlist just dropped, its init included, for a grace period.
-	let started = segments::Id {
-		at: segments::At::Pts(4_000),
-		..id(old.tag(), 2)
-	};
+	let previous = id(old.tag(), 2);
 	let init = old.built_hash();
-	assert_eq!(new.segment(&started).await.unwrap(), Some(listed.clone()));
+	assert!(new.start_segment(&previous).unwrap().is_some());
+	assert_eq!(new.segment(&previous).await.unwrap(), Some(listed.clone()));
 	assert!(new.init(&init).await.unwrap().is_some());
 	assert!(Arc::strong_count(&old) > 1, "released with its grace");
 
 	// Past it nothing holds the predecessor, even before a listing releases it.
 	kio::clock::sleep(Duration::from_secs(30)).await;
-	assert!(new.segment(&started).await.unwrap().is_none());
+	assert!(new.start_segment(&previous).unwrap().is_none());
 	assert!(new.init(&init).await.unwrap().is_none());
 	new.snapshot();
 	assert_eq!(Arc::strong_count(&old), 1, "the replacement released its predecessor");
 	assert_eq!(
-		new.segment(&id(old.tag(), 2)).await.unwrap(),
+		new.segment(&previous).await.unwrap(),
 		Some(listed),
 		"the recording still serves what the window listed"
 	);
@@ -4287,45 +3861,6 @@ async fn an_inherited_playlist_needs_no_init_of_its_own() {
 		Some(rendered.as_str()),
 		"its own init is built"
 	);
-}
-
-// The DASH manifest lists only the current identity's segments, so its readiness waits for the
-// replacement's own first segment, even while the HLS playlist serves the predecessor's.
-#[tokio::test(start_paused = true)]
-async fn dash_readiness_waits_for_the_replacements_own_segment() {
-	let mut test = Groups::with(&["video0"], &[]);
-	let mut records = test.publish("video0");
-	for sequence in 0..3 {
-		records.gop(sequence);
-	}
-	test.listed("video0", 1).await;
-	resize(&mut test, 1280);
-	let new = test.rendition("video0");
-	kio::clock::timeout(Duration::from_secs(1), new.playable())
-		.await
-		.expect("the playlist lists the predecessor's segments");
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), new.represented())
-			.await
-			.is_err(),
-		"the replacement lists nothing of its own yet"
-	);
-	assert!(
-		kio::clock::timeout(Duration::from_secs(1), test.renditions.video_init())
-			.await
-			.is_err(),
-		"no manifest lists the replacement yet"
-	);
-
-	records.gop(3);
-	records.gop(4);
-	test.listed("video0", 3).await;
-	kio::clock::timeout(Duration::from_secs(1), new.represented())
-		.await
-		.expect("the replacement lists its own segment");
-	kio::clock::timeout(Duration::from_secs(1), test.renditions.video_init())
-		.await
-		.expect("a manifest lists the replacement");
 }
 
 /// Reconfigure `video0` to `width`.

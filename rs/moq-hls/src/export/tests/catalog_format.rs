@@ -97,7 +97,6 @@ async fn an_msf_broadcast_is_served_from_its_msf_catalog() {
 		.await
 		.expect("an MSF catalog declaring maxGroupDuration is servable");
 	assert!(broadcaster.master_playlist(None).contains("video/video0/media.m3u8"));
-	assert!(broadcaster.manifest(None).unwrap().unwrap().contains("video0"));
 	let playlist = broadcaster
 		.rendition(Kind::Video, "video0")
 		.unwrap()

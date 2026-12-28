@@ -39,7 +39,7 @@ Same protocol, same relay, same broadcast.
 HTTP/3 also puts requests on independent QUIC streams. With MoQ over
 WebTransport, one subscription lets the sender open a stream per group as
 soon as it has data. For HTTP players, the [HLS gateway](/bin/hls#how-export-works)
-serves HLS and DASH once the catalog declares a join interval. It packages
+serves HLS once the catalog declares a join interval. It packages
 the media as CMAF, so the player must support the original codecs.
 
 ## How to build it

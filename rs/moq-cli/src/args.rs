@@ -881,7 +881,7 @@ pub struct Import {
 	///
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
-	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
+	/// wait for a late group). The default suits a segmented egress such as HLS, which may only
 	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
 	/// 30s, this process also caches groups nobody reads for that long, memory permitting. The
 	/// catalog shares the bound so a reader playing behind live still receives its updates.
@@ -1267,7 +1267,7 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
-	/// Serve HLS (LL-HLS with `--low-latency`) and DASH over HTTP.
+	/// Serve HLS over HTTP (LL-HLS with `--low-latency`).
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
 	Rtmp(crate::rtmp::ExportArgs),

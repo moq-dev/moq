@@ -1,4 +1,4 @@
-//! Export: serve a MoQ broadcast as HLS or DASH, fetching media on demand.
+//! Export: serve a MoQ broadcast as HLS, fetching media on demand.
 //!
 //! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track.
 //! Timed legacy, raw and LOC tracks use frame headers and declared group ends for audio
@@ -17,11 +17,11 @@
 //! `grid` module), so every edge and every rendition agree on segment numbers without
 //! coordinating, while each cuts its boundaries at its own keyframes.
 //! An inline-parameter-set codec with no catalog `description` GETs one keyframe
-//! group on the first playlist render (in the background on a manifest render) to build its
+//! group on the first playlist render to build its
 //! init, then caches it.
 //!
 //! The [`Driver`] returned by [`Broadcaster::new`] or [`Server::new`](crate::Server::new)
-//! runs the catalog and media watchers and init builds. Poll it or spawn [`Driver::run`]
+//! runs the catalog and media watchers. Poll it or spawn [`Driver::run`]
 //! wherever the embedder runs tasks.
 //!
 //! The live playlists cover a sliding window. [`Rendition::vod`] renders one over a whole recording
@@ -31,8 +31,8 @@
 //! The same machinery serves two kinds of consumer:
 //!
 //! * the HTTP serve path (pull): [`Route::parse`] names the resource a request path addresses,
-//!   and [`Broadcaster::rendition`] / [`Broadcaster::master_playlist`] /
-//!   [`Broadcaster::manifest`] and [`Rendition::playlist`] / [`Rendition::init`] /
+//!   and [`Broadcaster::rendition`] / [`Broadcaster::master_playlist`] and
+//!   [`Rendition::playlist`] / [`Rendition::init`] /
 //!   [`Rendition::segment`] render or fetch it per request, with or without the `server`
 //!   feature's router; and
 //! * a recorder (push): the [`renditions::Consumer`] and [`segments::Consumer`] cursors, which
@@ -50,7 +50,6 @@ pub(crate) mod include;
 pub(crate) mod limit;
 mod listing;
 pub mod master;
-mod mpd;
 mod playlist;
 mod rendition;
 mod route;
@@ -145,15 +144,12 @@ pub fn token(identity: &moq_net::Identity) -> Arc<str> {
 #[derive(Clone)]
 pub struct Broadcaster {
 	broadcast: moq_net::broadcast::Consumer,
-	/// The [`token`] of the stream served, which every URL the master playlist and manifest list
+	/// The [`token`] of the stream served, which every URL the master playlist lists
 	/// starts with: of its identity, or of one minted for a broadcast that came through no route.
 	token: Arc<str>,
 	/// The current rendition set, reconciled from the catalog by the watcher task.
 	renditions: renditions::Producer,
 	include: Option<include::Producer>,
-	/// The clock it was started on, so a manifest rendered on any thread stamps its publish time
-	/// on that clock rather than on whichever one the rendering thread reads.
-	clock: kio::clock::Clock,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
 	/// Direct callers watch for takeover here. The server already follows the path for routing.
@@ -308,7 +304,6 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
-			clock: kio::clock::Clock::current(),
 			_lease: None,
 		}
 	}
@@ -512,12 +507,6 @@ impl Broadcaster {
 	#[cfg(any(feature = "server", test))]
 	pub(crate) fn replaced(&self) {
 		self._guard.replaced();
-	}
-
-	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg(feature = "server")]
-	pub(crate) fn is_empty(&self) -> bool {
-		self.renditions.is_empty()
 	}
 }
 

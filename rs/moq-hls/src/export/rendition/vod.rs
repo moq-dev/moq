@@ -380,9 +380,7 @@ impl Rendition {
 	/// The recorded segment `id` names beyond the live window, or `None` when the recording holds no
 	/// complete segment by that name.
 	pub(crate) async fn recorded(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
-		let segments::At::Sequence(segment) = id.at else {
-			return Ok(None);
-		};
+		let segments::At::Sequence(segment) = id.at;
 		if self.is_minted() || self.generation().as_deref() != id.generation.as_deref() {
 			return Ok(None);
 		}

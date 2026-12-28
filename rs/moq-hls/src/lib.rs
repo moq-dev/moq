@@ -1,11 +1,11 @@
-//! HLS and DASH <-> MoQ gateway.
+//! HLS <-> MoQ gateway.
 //!
 //! Bridges HLS and [`moq_net`] broadcasts in both directions, mirroring the
 //! WHIP/WHEP split in `moq-webrtc`:
 //!
 //! - [`import`] pulls a remote HLS master/media playlist and publishes its CMAF
 //!   segments into MoQ (an HTTP *client* that *publishes*).
-//! - [`server`] serves HLS playlists, DASH manifests, and CMAF segments over
+//! - [`server`] serves HLS playlists and CMAF segments over
 //!   HTTP for MoQ broadcasts (an HTTP *server*). It indexes timed audio and fixed-geometry
 //!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
 //!   [`export`] for containers that need payloads and when the index probes a group.
@@ -20,7 +20,7 @@
 //!
 //! All CMAF byte handling (import via [`moq_mux::container::fmp4::Import`],
 //! export via [`moq_mux::container::fmp4::Muxer`]) lives in `moq-mux`; this
-//! crate owns the HLS playlist and DASH manifest generation, the segment
+//! crate owns the HLS playlist generation, the segment
 //! grid, and the HTTP surface.
 //!
 //! [`import`] and [`export`] need no Cargo feature; the default `server` feature adds the HTTP server.

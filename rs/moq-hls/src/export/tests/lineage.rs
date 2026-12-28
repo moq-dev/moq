@@ -323,11 +323,12 @@ async fn a_rewind_releases_every_predecessor() {
 		let id = segments::Id {
 			generation: None,
 			tag: old.tag().to_string(),
-			at: segments::At::Pts(0),
+			at: segments::At::Sequence(0),
 		};
+		assert!(new.start_segment(&id).unwrap().is_some());
 		assert!(new.segment(&id).await.unwrap().is_some());
 		new.rewind();
-		assert!(new.segment(&id).await.unwrap().is_none(), "listed {listed}");
+		assert!(new.start_segment(&id).unwrap().is_none(), "listed {listed}");
 		assert_eq!(Arc::strong_count(&old), 1, "listed {listed}");
 	}
 }

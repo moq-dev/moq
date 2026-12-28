@@ -1,5 +1,5 @@
-//! HLS endpoints: pull a remote playlist into MoQ (import), or serve HLS and
-//! DASH over HTTP from MoQ broadcasts (export), fetching media groups on demand.
+//! HLS endpoints: pull a remote playlist into MoQ (import), or serve MoQ broadcasts
+//! over HTTP (export), fetching media groups on demand.
 
 use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
@@ -280,10 +280,9 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 	Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("invalid HLS playlist path: {}", absolute.display()))
 }
 
-/// Serve HLS and DASH over HTTP for exactly the broadcast `name`, reached at
-/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`. No other broadcast is served by request, not
-/// even one beneath `name`, though its catalog may reference or include any broadcast the Origin
-/// reaches, which plays under `name`.
+/// Serve HLS over HTTP for exactly the broadcast `name` at `/<name>/master.m3u8`.
+/// Requests cannot reach any other broadcast, even one beneath `name`. The catalog may
+/// reference or include any broadcast the Origin reaches, which plays under `name`.
 ///
 /// Only one catalog is read: the format `catalog` names, else the one `name`'s suffix picks (Hang
 /// by default). A recording waits for the broadcast to be served, unless `stop` is cancelled first.

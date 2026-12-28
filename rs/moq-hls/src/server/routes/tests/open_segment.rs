@@ -33,17 +33,8 @@ async fn open() -> Edge {
 	write_group(&mut edge.track, &[0, 500, 1_000, 1_500], Some(2_000));
 	write_group(&mut edge.track, &[2_000, 2_500], Some(3_000));
 	write_group(&mut edge.track, &[3_000, 3_200], Some(3_500));
-	// The manifest reads no media, unlike a playlist, whose parts would cut the segment.
-	let manifest = async || {
-		let response = request(&edge.app, "/live/manifest.mpd").await;
-		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-		String::from_utf8_lossy(&body).contains("<S t=\"0\"")
-	};
-	let deadline = kio::clock::now().saturating_add(TIMEOUT);
-	while !manifest().await {
-		assert!(kio::clock::now() < deadline, "segment 0 was never listed");
-		kio::clock::sleep(Duration::from_millis(10)).await;
-	}
+	// The master waits for a playable rendition without cutting any parts.
+	wait_listed(&edge.app, "/live/master.m3u8", "video/video0/media.m3u8").await;
 	kio::clock::sleep(Duration::from_millis(500)).await;
 	edge
 }

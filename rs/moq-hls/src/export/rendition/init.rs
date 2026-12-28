@@ -1,6 +1,6 @@
 //! Building, caching, and serving the init segment of the current publisher run.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::{Poll, ready};
 
 use bytes::Bytes;
@@ -52,16 +52,6 @@ pub(super) struct Building(kio::Shared<bool>);
 struct Built(kio::Shared<bool>);
 
 impl Building {
-	/// Hold it now, unless a build already does.
-	fn try_hold(&self) -> Option<Built> {
-		let mut held = self.0.lock();
-		if *held {
-			return None;
-		}
-		*held = true;
-		Some(Built(self.0.clone()))
-	}
-
 	/// Hold it once no build does.
 	fn poll_hold(&self, waiter: &kio::Waiter) -> Poll<Built> {
 		let mut held = ready!(self.0.poll(waiter, |held| match **held {
@@ -70,10 +60,6 @@ impl Building {
 		}));
 		*held = true;
 		Poll::Ready(Built(self.0.clone()))
-	}
-
-	fn is_held(&self) -> bool {
-		*self.0.read()
 	}
 }
 
@@ -90,24 +76,11 @@ impl Rendition {
 	}
 
 	pub(super) fn run(&self) -> Run {
-		self.run.read().clone()
+		self.run.read().expect("run lock poisoned").clone()
 	}
 
-	pub(super) fn run_mut(&self) -> kio::Mut<'_, Run> {
-		self.run
-			.write()
-			.unwrap_or_else(|_| unreachable!("the run is never closed"))
-	}
-
-	/// Poll until the current run's init is built.
-	pub(crate) fn poll_init(&self, waiter: &kio::Waiter) -> Poll<()> {
-		match self.run.poll_ref(waiter, |run| match run.init {
-			Some(_) => Poll::Ready(()),
-			None => Poll::Pending,
-		}) {
-			Poll::Ready(_) => Poll::Ready(()),
-			Poll::Pending => Poll::Pending,
-		}
+	pub(super) fn run_mut(&self) -> std::sync::RwLockWriteGuard<'_, Run> {
+		self.run.write().expect("run lock poisoned")
 	}
 
 	/// The generation every segment URL currently carries.
@@ -204,53 +177,6 @@ impl Rendition {
 		run.init.get_or_insert_with(|| Arc::new(Init::new(bytes))).clone()
 	}
 
-	/// Build the init in the background unless it is built or a build is already running, so a
-	/// later [`representation`](Self::representation) lists this rendition without any render
-	/// waiting on its media.
-	///
-	/// The build never holds the rendition itself, and ends when the rendition drops, so
-	/// one stuck on an open group cannot keep a torn-down export's state alive.
-	pub(crate) fn start_init(self: &Arc<Self>) {
-		let Ok(binding) = self.authorize() else {
-			return;
-		};
-		if self.media.is_minted() {
-			return;
-		}
-		let run = self.run();
-		if self.built_init(&run).is_some() {
-			return;
-		}
-		// Taken before spawning, so renders never queue tasks behind a build stuck on an open group.
-		let Some(building) = self.building.try_hold() else {
-			return;
-		};
-		let read = match self.muxer().map(|muxer| self.init_read(muxer)) {
-			Ok(Some(read)) => read,
-			Ok(None) => return,
-			Err(err) => {
-				tracing::warn!(rendition = %self.name, %err, "failed to build init segment");
-				return;
-			}
-		};
-		let build = self.fanout.spawn(InitBuild {
-			_building: building,
-			read,
-			media: self.media.clone(),
-			binding,
-			rendition: Arc::downgrade(self),
-			name: self.name.clone(),
-			epoch: run.epoch,
-		});
-		*self.build.lock().expect("build lock poisoned") = Some(build);
-	}
-
-	/// Whether the init is missing while a build of it is running, so a later render may list
-	/// this rendition.
-	pub(crate) fn init_pending(&self) -> bool {
-		self.run().init.is_none() && self.building.is_held()
-	}
-
 	/// The listed groups an inline-codec init is read from, or `None` while none is listed.
 	fn init_read(&self, muxer: Muxer) -> Option<InitRead> {
 		let groups = self.live.init_groups();
@@ -344,37 +270,7 @@ impl Loading {
 	}
 }
 
-/// Builds an init in the background, holding the build until it ends; see
-/// [`Rendition::start_init`].
-struct InitBuild {
-	_building: Built,
-	read: InitRead,
-	media: Arc<Media>,
-	binding: Arc<moq_mux::Binding>,
-	rendition: Weak<Rendition>,
-	name: String,
-	epoch: u64,
-}
-
-impl kio::Task for InitBuild {
-	type Output = ();
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		match ready!(self.read.poll(waiter, &self.media, &self.binding)) {
-			Ok(Some(bytes)) => {
-				if let Some(rendition) = self.rendition.upgrade() {
-					rendition.cache_init(self.epoch, bytes);
-				}
-			}
-			Ok(None) => {}
-			Err(err) => tracing::warn!(rendition = %self.name, %err, "failed to build init segment"),
-		}
-		Poll::Ready(())
-	}
-}
-
-/// An inline-codec init still to be read from media: owned, so a background build waits on it
-/// without holding its rendition.
+/// An inline-codec init still to be read from media.
 pub(super) struct InitRead {
 	muxer: Muxer,
 	/// Groups to try in order (see [`segments::Producer::init_groups`](super::super::segments::Producer::init_groups)): a complete group first,

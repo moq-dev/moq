@@ -1,6 +1,6 @@
 [package]
 name = "moq-hls"
-description = "HLS and DASH gateway for Media over QUIC"
+description = "HLS gateway for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 homepage = "https://moq.dev"
@@ -10,7 +10,7 @@ version = "0.22.12"
 edition = "2024"
 rust-version.workspace = true
 
-keywords = ["hls", "dash", "moq", "media", "cmaf"]
+keywords = ["hls", "moq", "media", "cmaf"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]

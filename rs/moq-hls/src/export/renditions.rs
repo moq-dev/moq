@@ -9,7 +9,6 @@
 //! set as [`Added`](Event::Added) when first consumed, and returning `None` once the catalog
 //! finishes cleanly or another publisher takes over. An incomplete recording returns an error.
 
-use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
@@ -108,11 +107,6 @@ struct Feed {
 	/// Another publisher run replaced this one, so every window ended where it was (see
 	/// [`Producer::cut`]) and no later failure reaches them.
 	cut: bool,
-	/// The estimated wall-clock time of `pts` 0, anchored when the first segment was listed
-	/// (assuming it had just ended). The DASH manifest's `availabilityStartTime` falls back to
-	/// this when the catalog declares no `clock`; set once so reloads see a stable presentation,
-	/// and reset with the publisher run.
-	anchor: Option<Wall>,
 	/// The publisher run every segment URL carries; late-created renditions inherit it.
 	generation: Option<Arc<str>>,
 }
@@ -294,7 +288,6 @@ impl Producer {
 					failed: None,
 					finished: false,
 					cut: false,
-					anchor: None,
 					generation: None,
 				}),
 				spawner,
@@ -373,22 +366,6 @@ impl Producer {
 		}
 	}
 
-	/// The configured window (see [`Config::window`](super::Config::window)).
-	pub fn window(&self) -> Duration {
-		self.fanout.window
-	}
-
-	/// The estimated wall-clock time of `pts` 0 (see [`Feed::anchor`]); `None` until the first
-	/// segment is listed.
-	pub fn anchor(&self) -> Option<Wall> {
-		self.fanout.feed.read().anchor
-	}
-
-	/// Why the catalog failed, if it did.
-	pub fn failure(&self) -> Option<crate::Error> {
-		self.fanout.feed.read().failed.clone()
-	}
-
 	/// A cursor over rendition changes, replaying the current set as [`Event::Added`].
 	pub fn subscribe(&self) -> Consumer {
 		Consumer {
@@ -462,12 +439,6 @@ impl Producer {
 				.map(|rendition| rendition.upgrade().expect("ranked audio is held in the rendition map")),
 		);
 		snapshot
-	}
-
-	/// Whether the current catalog contains no servable renditions (serve path).
-	#[cfg(any(test, feature = "server"))]
-	pub fn is_empty(&self) -> bool {
-		self.state.read().listed().0.is_empty()
 	}
 
 	/// Leave lookups undecided until [`finish`](Self::finish) if no catalog update has listed a
@@ -595,13 +566,9 @@ impl Fanout {
 	}
 
 	/// The discontinuity sequence of rendition `key`'s next segment, which starts a new one when
-	/// `broken` (see [`Discontinuities::stamp`]). Anchors the presentation at a segment ending at
-	/// `end`, if nothing has.
-	pub fn stamp(&self, key: &Key, broken: bool, end: Duration) -> u64 {
+	/// `broken` (see [`Discontinuities::stamp`]).
+	pub fn stamp(&self, key: &Key, broken: bool) -> u64 {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
-		if feed.anchor.is_none() {
-			feed.anchor = Some(kio::clock::wall().checked_sub(end).unwrap_or(Wall::UNIX_EPOCH));
-		}
 		feed.discontinuities.stamp(key, broken)
 	}
 
@@ -625,7 +592,6 @@ impl Fanout {
 		feed.generation = generation.clone();
 		if restart {
 			feed.discontinuities.restart();
-			feed.anchor = None;
 		}
 		let live = feed.live();
 		for rendition in &live {
@@ -769,48 +735,6 @@ impl Producer {
 		}
 	}
 
-	/// Start every enabled video rendition's init build, then be ready once one of them has its
-	/// init and lists a segment of its own, so a manifest lists it, or none is left
-	/// that could be listed: a denied, failed or unannounced one is not waited on. A build that has
-	/// nothing to read from yet starts on the wake that indexes its media.
-	#[cfg_attr(
-		not(any(test, feature = "server")),
-		expect(dead_code, reason = "only the server and export tests wait for video init")
-	)]
-	#[cfg_attr(test, kio::wrapper)]
-	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
-		{
-			let poll = self.state.poll_ref(waiter, |current| {
-				// An ended tail's renditions too, which a first manifest lists just the same.
-				let mut video = current
-					.listed()
-					.0
-					.values()
-					.filter(|rendition| {
-						rendition.kind == Kind::Video && rendition.is_enabled() && rendition.poll_servable(waiter)
-					})
-					.peekable();
-				if video.peek().is_none()
-					|| video.any(|rendition| {
-						// Rerun on every wake: `poll_refused` registered `waiter` on its records, so
-						// the rows a build needs wake this wait to start it.
-						rendition.start_init();
-						rendition.poll_init(waiter).is_ready() && rendition.poll_represented(waiter).is_ready()
-					}) {
-					Poll::Ready(())
-				} else {
-					Poll::Pending
-				}
-			});
-			match poll {
-				Poll::Ready(Ok(())) => Poll::Ready(()),
-				// A closed catalog adds no rendition, but the existing ones' inits keep arriving,
-				// and the predicate registered `waiter` on each of them.
-				Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
-			}
-		}
-	}
-
 	/// Enroll freshly created renditions with what their siblings share, and start following
 	/// their own records.
 	///
@@ -927,7 +851,7 @@ impl Producer {
 	/// renditions are closed (so cursors over them end) before replacements become visible.
 	///
 	/// A disabled rendition stays in the set, serving its window and media playlist, and is only
-	/// left out of the master playlist and the DASH manifest. Closing it would end its playlist
+	/// left out of the master playlist. Closing it would end its playlist
 	/// with `EXT-X-ENDLIST`, which reads as a finished broadcast, and a rendition that
 	/// re-enables keeps its media sequence and history.
 	///
@@ -947,7 +871,7 @@ impl Producer {
 	/// from that same broadcast rather than whatever is at the path by the time it is asked. A
 	/// rendition whose `broadcast` reference escapes above the origin root names no broadcast at
 	/// all, so it is dropped with a warning rather than served. So is a rendition named `""`, `.`, or
-	/// `..`, which no URL path segment can address, so the master playlist, the DASH manifest, and
+	/// `..`, which no URL path segment can address, so the master playlist and
 	/// the router agree on what is served.
 	pub fn sync(&self, source: &moq_mux::Source, catalog: &Catalog) -> bool {
 		let clock = catalog.sync.clock;
@@ -1338,7 +1262,7 @@ mod tests {
 			cursor.next().await,
 			Err(crate::Error::CatalogFailed { source }) if matches!(*source, crate::Error::NoVariants)
 		));
-		assert!(producer.failure().is_some());
+		assert!(producer.fanout.failure().is_some());
 	}
 
 	// A cut ends the set before it cuts the windows. A catalog failure landing in that gap must
@@ -1353,9 +1277,9 @@ mod tests {
 		}
 		producer.close();
 		producer.finish(Err(crate::Error::NoVariants));
-		assert!(producer.failure().is_none(), "the failure reached the windows");
+		assert!(producer.fanout.failure().is_none(), "the failure reached the windows");
 		producer.cut();
 		assert!(cursor.next().await.unwrap().is_none());
-		assert!(producer.failure().is_none());
+		assert!(producer.fanout.failure().is_none());
 	}
 }

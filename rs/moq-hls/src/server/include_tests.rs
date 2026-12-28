@@ -607,8 +607,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert_eq!(status, StatusCode::OK);
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:3"), "{playlist}");
 	assert!(!include.audio.demand().wanted());
-	// Neither the DASH manifest nor the recorder cursor expands the include.
-	assert!(!request(&server, "/room/live/manifest.mpd").await.1.contains("include"));
+	// The recorder cursor does not expand the include.
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let mut recorder = broadcaster.renditions();
 	for _ in 0..2 {
@@ -845,13 +844,11 @@ async fn an_unannounced_reference_holds_nothing_up() {
 	frames(&parent.video, 0);
 	let server = Server::spawned(origin.consume(), Config::default());
 
-	for listing in ["master.m3u8", "manifest.mpd"] {
-		let start = kio::clock::now();
-		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
-		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
-		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
-		assert!(start.elapsed() < READY_TIMEOUT, "{listing} waited for the reference");
-	}
+	let start = kio::clock::now();
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("same") && !body.contains("remote"), "{body}");
+	assert!(start.elapsed() < READY_TIMEOUT, "master waited for the reference");
 
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let remote = broadcaster.rendition(Kind::Video, "remote").unwrap();
@@ -871,11 +868,9 @@ async fn an_unannounced_reference_holds_nothing_up() {
 	// Its ended window is no variant a player could start, even if the broadcast shows up late.
 	let _source = publish(&origin, "room/source", &Identity::random(), &catalog());
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	for listing in ["master.m3u8", "manifest.mpd"] {
-		let (status, body) = request(&server, &format!("/room/live/{listing}")).await;
-		assert_eq!(status, StatusCode::OK, "{listing}: {body}");
-		assert!(body.contains("same") && !body.contains("remote"), "{listing}: {body}");
-	}
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("same") && !body.contains("remote"), "{body}");
 	assert!(!remote.is_advertised());
 	assert!(remote.media_playlist(None).unwrap().is_none());
 }

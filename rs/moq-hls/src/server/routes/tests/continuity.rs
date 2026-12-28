@@ -526,15 +526,12 @@ async fn complete_and_lossy_resize_cuts_never_diverge() {
 	assert_eq!(b_c, b_l, "post-resize segment 2 bytes must match");
 }
 
-/// Sibling tags unify HLS and DASH independent of `Config::named`:
-/// - Non-minted siblings hash their identity into HLS open/listed rows, DASH SegmentTemplate, and
-///   `listed_segment_at`, so two edges bound to different named siblings never share a URL.
-/// - Minted siblings keep the plain tag in both HLS and DASH when `Config::named == false`, so
-///   edges over transports that mint per-session identities agree and DASH never 404s.
-/// - `Config::named == true` refuses minted siblings inside the binding opener before requesting
+/// Named siblings hash their identity into the segment tag. Minted siblings keep the plain
+/// tag so edges over transports that mint per-session identities agree.
+/// `Config::named == true` refuses minted siblings inside the binding opener before requesting
 ///   metadata (during `wait` without `sync.interval`) or media tracks.
 #[tokio::test(start_paused = true)]
-async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time() {
+async fn sibling_tags_and_named_policy_follow_the_bound_identity() {
 	// 1. Default Config::named = false with two distinct named siblings under the same catalog ID.
 	let mut tags = Vec::new();
 	for sibling_id in [
@@ -582,7 +579,6 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 			"named sibling hashes its identity even when named=false"
 		);
 
-		// HLS playlist and DASH MPD advertise the exact same tag and both serve 200 OK.
 		let m3u8 = axum::body::to_bytes(
 			oneshot(app.clone(), &format!("/room/live/@{AT}/video/video0/media.m3u8"))
 				.await
@@ -594,31 +590,18 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 		let m3u8 = String::from_utf8(m3u8.to_vec()).unwrap();
 		assert!(m3u8.contains(&format!("seg/{tag}.0.m4s")), "{m3u8}");
 
-		let mpd = axum::body::to_bytes(
-			oneshot(app.clone(), "/room/live/manifest.mpd").await.into_body(),
-			usize::MAX,
-		)
-		.await
-		.unwrap();
-		let mpd = String::from_utf8(mpd.to_vec()).unwrap();
-		assert!(mpd.contains(&format!("seg/{tag}.t$Time$.m4s")), "{mpd}");
-
 		assert_eq!(
-			oneshot(app.clone(), &format!("/room/live/@{AT}/video/video0/seg/{tag}.t0.m4s"))
+			oneshot(app.clone(), &format!("/room/live/@{AT}/video/video0/seg/{tag}.0.m4s"))
 				.await
 				.status(),
 			StatusCode::OK,
-			"DASH segment URL must serve 200 OK"
-		);
-		assert!(
-			rendition.listed_segment_at(0).await.unwrap().is_some(),
-			"listed_segment_at must resolve named sibling tag"
+			"the named sibling's segment must serve 200 OK"
 		);
 		tags.push(tag);
 	}
 	assert_ne!(tags[0], tags[1], "different named siblings never share a segment tag");
 
-	// 2. Default Config::named = false with minted siblings: HLS and DASH both use the plain tag
+	// 2. With Config::named = false, minted siblings use the plain tag
 	//    so two edges with distinct session-minted identities derive the exact same URL.
 	let mut minted_tags = Vec::new();
 	for _ in 0..2 {
@@ -659,20 +642,12 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 		let tag = rendition.resolved_tag().to_string();
 		assert_eq!(tag, rendition.tag(), "minted sibling keeps plain tag");
 
-		let mpd = axum::body::to_bytes(
-			oneshot(app.clone(), "/room/live/manifest.mpd").await.into_body(),
-			usize::MAX,
-		)
-		.await
-		.unwrap();
-		let mpd = String::from_utf8(mpd.to_vec()).unwrap();
-		assert!(mpd.contains(&format!("seg/{tag}.t$Time$.m4s")), "{mpd}");
 		assert_eq!(
-			oneshot(app.clone(), &format!("/room/live/@{AT}/video/video0/seg/{tag}.t0.m4s"))
+			oneshot(app.clone(), &format!("/room/live/@{AT}/video/video0/seg/{tag}.0.m4s"))
 				.await
 				.status(),
 			StatusCode::OK,
-			"DASH segment URL for minted sibling must not 404"
+			"the minted sibling's segment must serve 200 OK"
 		);
 		minted_tags.push(tag);
 	}
@@ -775,32 +750,6 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 		let resp = oneshot(server.router(), &format!("/room/live/@{AT}/video/video0/media.m3u8")).await;
 		assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 		assert_eq!(header_of(&resp, header::CACHE_CONTROL), Some("no-store"));
-
-		// A sibling refused as minted must not mask another sibling's Unauthorized refusal on the
-		// DASH manifest when no listable rendition exists.
-		let _minted_route = origin
-			.route(
-				"room/minted",
-				moq_net::origin::RouteOptions::default().with_identity(moq_net::fuzz::minted_identity(), 0),
-			)
-			.unwrap();
-		let mut minted_config = video_config();
-		minted_config.broadcast = Some(moq_net::path::Relative::new("./minted").unwrap());
-		catalog
-			.mutate(
-				|c| {
-					c.video.renditions.insert("video1".into(), minted_config);
-				},
-				None,
-			)
-			.unwrap();
-		kio::clock::sleep(Duration::from_millis(50)).await;
-		let broadcaster = server.broadcaster("room/live").await.unwrap();
-		let minted = broadcaster.rendition(Kind::Video, "video1").unwrap();
-		assert!(minted.is_minted(), "video1 must resolve as minted, not unauthorized");
-		let mpd = oneshot(server.router(), "/room/live/manifest.mpd").await;
-		assert_eq!(mpd.status(), StatusCode::FORBIDDEN);
-		assert_eq!(header_of(&mpd, header::CACHE_CONTROL), Some("no-store"));
 	}
 }
 

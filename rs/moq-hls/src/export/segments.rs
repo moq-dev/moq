@@ -27,9 +27,8 @@ use super::Rendition;
 use super::rendition::{Cutting, Fetch, LoadInit};
 use crate::Result;
 
-/// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`, or `t{pts}` in
-/// place of the sequence for the DASH `$Time$` form. Parsed by
-/// [`Route::parse`](super::Route::parse) and answered by [`Rendition::segment`].
+/// A segment as its URL names it: `seg/[{generation}.]{tag}.{sequence}.m4s`.
+/// Parsed by [`Route::parse`](super::Route::parse) and answered by [`Rendition::segment`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Id {
@@ -41,13 +40,11 @@ pub struct Id {
 	pub at: At,
 }
 
-/// Where a segment sits in its track's numbering: two names for the same bytes.
+/// Where a segment sits in its track's numbering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
 	/// The segment's number, as HLS playlists address it.
 	Sequence(u64),
-	/// The segment's start in milliseconds, as the DASH manifest addresses it.
-	Pts(u64),
 }
 
 impl Id {
@@ -58,10 +55,7 @@ impl Id {
 			[generation, tag, at] => (Some(generation.to_string()), tag.to_string(), *at),
 			_ => return None,
 		};
-		let at = match at.strip_prefix('t') {
-			Some(pts) => At::Pts(pts.parse().ok()?),
-			None => At::Sequence(at.parse().ok()?),
-		};
+		let at = At::Sequence(at.parse().ok()?);
 		Some(Self { generation, tag, at })
 	}
 }
@@ -264,8 +258,8 @@ pub(crate) struct Row {
 	pub duration: Duration,
 	/// Where its `EXTINF` starts, after any time covered by the preceding segment.
 	pub pts: moq_net::Timestamp,
-	/// Where its media starts: its first group's first sample, which its CMAF `tfdt` carries, and
-	/// so what its DASH `S@t` and wall-clock time name. For a gap this is its adjusted start.
+	/// Where its media starts, as given by its first sample's CMAF `tfdt` and wall-clock time.
+	/// For a gap this is its adjusted start.
 	pub media: moq_net::Timestamp,
 	/// The segment's ending presentation timestamp (`pts + duration`), for window eviction.
 	pub end: Duration,
@@ -435,12 +429,6 @@ impl State {
 		self.served(now).find(|row| row.segment == segment && &*row.tag == tag)
 	}
 
-	/// The served row of `tag` whose media starts exactly at `time` milliseconds.
-	fn row_at(&self, tag: &str, time: u64, now: Instant) -> Option<&Row> {
-		self.served(now)
-			.find(|row| !row.stop && row.media.as_millis() == Ok(time as u128) && &*row.tag == tag)
-	}
-
 	/// A playlist lasting `span` lists every row.
 	fn list(&mut self, span: Duration) {
 		for listed in &mut self.listed {
@@ -463,9 +451,7 @@ impl State {
 
 	/// Whether segment `at` of `tag` is open, or listed cut short after opening under it.
 	fn serves_open(&self, tag: &str, at: At, now: Instant) -> bool {
-		let At::Sequence(segment) = at else {
-			return false;
-		};
+		let At::Sequence(segment) = at;
 		let open = self
 			.open
 			.as_ref()
@@ -477,14 +463,9 @@ impl State {
 		matches!(self.phase, Phase::Live)
 	}
 
-	/// Whether a row serves segment `at` of the track tagged `tag`, as [`Producer::row`] and
-	/// [`Producer::segment_number_at`] find it.
-	fn holds(&self, tag: &str, at: At, now: Instant) -> bool {
-		match at {
-			At::Sequence(segment) => self.row(tag, segment, now),
-			At::Pts(time) => self.row_at(tag, time, now),
-		}
-		.is_some()
+	/// Whether a row serves segment `at` of the track tagged `tag`.
+	fn holds(&self, tag: &str, At::Sequence(segment): At, now: Instant) -> bool {
+		self.row(tag, segment, now).is_some()
 	}
 
 	/// Append a burst of rows, which readers see only whole.
@@ -832,15 +813,6 @@ impl Producer {
 		}
 	}
 
-	/// The number of the segment whose media starts exactly at `time` milliseconds (DASH `$Time$`
-	/// addressing), or `None` when no [served](Self::row) row starts there. Exact match is safe
-	/// because the rendered `S@t` and this lookup convert the same [`Row::media`] the same way. A
-	/// stop is never rendered, so it never answers, even where content resumes at its pts.
-	pub fn segment_number_at(&self, tag: &str, time: u64) -> Option<u64> {
-		let state = self.state.read();
-		state.row_at(tag, time, kio::clock::now()).map(|row| row.segment)
-	}
-
 	/// The first groups of the newest segments holding media, to bootstrap an inline-parameter-set
 	/// codec's init from (a segment starts at a group, and a group at a keyframe), in the order to
 	/// try them: the newest whose first group is complete, read from cache at once, then the
@@ -877,14 +849,9 @@ impl Producer {
 	#[cfg(feature = "server")]
 	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
 		let now = kio::clock::now();
-		let reached = |row: &Row| match at {
-			// Every tag numbers segments on the one grid, so a later one passed it.
-			At::Sequence(segment) => row.segment > segment || row.segment == segment && &*row.tag == tag,
-			At::Pts(time) => {
-				let media = row.media.as_millis().is_ok_and(|media| media >= u128::from(time));
-				!row.stop && &*row.tag == tag && media
-			}
-		};
+		let At::Sequence(segment) = at;
+		// Every tag numbers segments on the one grid, so a later one passed it.
+		let reached = |row: &Row| row.segment > segment || row.segment == segment && &*row.tag == tag;
 		match self.state.poll_ref(waiter, |state| {
 			let serves = state.holds(tag, at, now) || state.serves_open(tag, at, now);
 			match !state.live() || serves || state.rows.iter().any(reached) {
@@ -1412,23 +1379,6 @@ mod tests {
 			content: None,
 			original: None,
 		}
-	}
-
-	// Content that resumes at the pts it stopped shares a `$Time$` with the stop, which the MPD
-	// omits, so the time names the resumed segment.
-	#[test]
-	fn a_time_names_the_resumed_segment_not_the_stop() {
-		let live = Producer::new(0);
-		let window = Duration::from_secs(30);
-		live.push(row(0, 0, 0, 4_000), window);
-		let mut stop = row(1, 1, 4_000, 0);
-		stop.groups = Default::default();
-		stop.stop = true;
-		live.push(stop, window);
-		live.push(row(2, 1, 4_000, 4_000), window);
-		let tag = tag("video.hls", b"");
-		assert_eq!(live.segment_number_at(&tag, 4_000), Some(2));
-		assert_eq!(live.segment_number_at(&tag, 0), Some(0));
 	}
 
 	#[test]

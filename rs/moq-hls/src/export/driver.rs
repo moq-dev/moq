@@ -47,7 +47,7 @@ impl Driver {
 impl Drop for Driver {
 	fn drop(&mut self) {
 		// Later starts are refused instead of queueing work nothing will run, and queued ones drop
-		// now, releasing what they hold (such as an init build's lock).
+		// now, releasing what they hold.
 		self.inbox.close();
 		while let Ok(Some(_)) = self.inbox.try_pop() {}
 	}

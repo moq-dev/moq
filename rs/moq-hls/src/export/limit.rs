@@ -16,7 +16,7 @@ const BYTES: usize = 2 * 1024 * 1024;
 /// has room for a ladder of 16 renditions.
 const CATALOGS: usize = 16;
 
-/// The longest multivariant playlist or manifest, in bytes. The entries that don't fit are left out.
+/// The longest multivariant playlist, in bytes. The entries that don't fit are left out.
 ///
 /// A full catalog's names are listed once within 4 MiB even percent-encoded, which leaves as much
 /// for the query on each entry.
@@ -106,13 +106,6 @@ impl Room {
 			None => self.refused += 1,
 		}
 		left.is_some()
-	}
-
-	/// Whether `least` bytes fit, or else count an entry that long as refused before it is built.
-	pub fn holds(&mut self, least: usize) -> bool {
-		let holds = least <= self.left;
-		self.refused += usize::from(!holds);
-		holds
 	}
 
 	/// Log the entries that didn't fit, if any.

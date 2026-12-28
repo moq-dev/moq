@@ -35,7 +35,7 @@ pub fn playlist(data: &[u8]) -> bool {
 	moq_mux::fuzz::run(crate::import::fuzz::playlist, data)
 }
 
-/// A publisher's broadcast exported as HLS and DASH while it publishes, then after it ends.
+/// A publisher's broadcast exported as HLS while it publishes, then after it ends.
 ///
 /// The leading byte picks the export: bit 0 numbers segments on a two-second fallback interval
 /// when the catalog declares no join interval, and bits 1 and 2 pick the media tracks' timescale
@@ -49,7 +49,7 @@ pub fn playlist(data: &[u8]) -> bool {
 ///
 /// After each record, and as the clock then runs through the deadlines still armed, a recording
 /// cursor reads each rendition's segments. Where a record asks, and at the live edge and the end,
-/// the master and every media playlist render and parse as HLS and the DASH manifest renders.
+/// the master and every media playlist render and parse as HLS.
 /// The heap stays within `moq_mux::fuzz::run`'s bound.
 pub fn hls_export(data: &[u8]) -> bool {
 	moq_mux::fuzz::run(crate::export::fuzz::hls_export, data)

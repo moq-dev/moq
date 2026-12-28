@@ -1,13 +1,11 @@
-//! Rendering the media playlist and the DASH representation from the listed window.
+//! Rendering the media playlist from the listed window.
 
 use std::sync::Arc;
 use std::task::{Poll, ready};
-use std::time::Duration;
 
 use super::super::playlist::{LowLatency, Segment, Snapshot};
-use super::super::{Sources, mpd, segments};
+use super::super::{Sources, segments};
 use super::Rendition;
-use super::config::{Config, TIMESCALE};
 use super::init::LoadInit;
 use crate::Result;
 
@@ -32,20 +30,6 @@ impl Rendition {
 			return Poll::Ready(());
 		}
 		Poll::Pending
-	}
-
-	/// Ready once the DASH [representation](Self::representation) lists a segment or this
-	/// rendition fails, as [`poll_playable`](Self::poll_playable) does for the media playlist:
-	/// this identity lists a segment of its own (or its media track ended), its media is denied,
-	/// or its window failed. A predecessor's segments don't count: the DASH manifest lists none of
-	/// them.
-	#[cfg_attr(test, kio::wrapper)]
-	pub(crate) fn poll_represented(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.poll_media(waiter);
-		if self.media.refusal().is_some() || self.media.is_minted() {
-			return Poll::Ready(());
-		}
-		self.live.poll_listed(waiter)
 	}
 
 	/// Render this rendition's media playlist from its current window, or `None` when there is
@@ -456,77 +440,6 @@ impl Rendition {
 			&& self.authorize().is_ok()
 			&& self.poll_resolved(&kio::Waiter::noop()) == Poll::Ready(true)
 			&& !self.is_minted()
-	}
-
-	/// This rendition's DASH representation: its master-level metadata plus its segments as
-	/// `(t, d)` pairs in milliseconds (the row values verbatim, so `$Time$` addressing resolves
-	/// exactly). `None` until the init is known, as for [`media_playlist`](Self::media_playlist),
-	/// and failing like it. Also `None` while it lists a time past `u64::MAX` milliseconds, which
-	/// `S@t` cannot carry: a coarse track timescale reaches that far, and HLS still serves it.
-	pub(crate) fn representation(&self) -> Result<Option<mpd::Representation>> {
-		// Read the run before the rows (see `restart`).
-		let run = self.run();
-		self.media.sync(&self.live);
-		if self.media.is_minted() {
-			return Ok(None);
-		}
-		let window = self.live.window();
-		if let Some(err) = self.failure(&window) {
-			return Err(err);
-		}
-		let Some(init) = self.built_init(&run) else {
-			return Ok(None);
-		};
-		let ended = window.ended;
-		let Some(segments) = window
-			.segments
-			.iter()
-			.filter(|row| !row.stop)
-			.map(|row| {
-				// Timed by its media, as its `tfdt` is, from its first sample to where its content
-				// ends: each end in whole milliseconds, so a contiguous next segment's `t` meets it.
-				let t = u64::try_from(super::super::span(row.media).as_millis()).ok()?;
-				let end = u64::try_from(row.content.unwrap_or(row.end).as_millis()).ok()?;
-				Some((t, end.saturating_sub(t)))
-			})
-			// A zero-duration segment cannot be requested by DASH timing.
-			.filter(|segment| segment.is_none_or(|(_, d)| d > 0))
-			.collect::<Option<Vec<_>>>()
-		else {
-			return Ok(None);
-		};
-		let depth = match self.live.shortened() {
-			// It lists less than the window for good, so only what it lists may be sought.
-			true => segments.last().map_or(Duration::ZERO, |(t, d)| {
-				Duration::from_millis(t.saturating_add(*d).saturating_sub(segments[0].0)).min(self.fanout.window)
-			}),
-			false => self.fanout.window,
-		};
-		let (framerate, sample_rate, channel_count) = match &self.config {
-			Config::Video(_) => (self.metadata().framerate, None, None),
-			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
-		};
-		let tag = self
-			.segment_tag(self.media.source().and_then(|source| source.identity).as_ref())
-			.to_string();
-		Ok(Some(mpd::Representation {
-			name: self.name.clone(),
-			kind: self.kind,
-			bandwidth: self.bandwidth(),
-			codec: self.codec.clone(),
-			width: self.width,
-			height: self.height,
-			framerate,
-			sample_rate,
-			channel_count,
-			timescale: TIMESCALE,
-			segments,
-			ended,
-			depth,
-			tag,
-			init: init.hash.clone(),
-			generation: run.generation.clone(),
-		}))
 	}
 }
 

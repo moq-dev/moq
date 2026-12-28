@@ -1,18 +1,17 @@
-//! Segment conformance: what the HLS playlists and the DASH manifest advertise, against the media
-//! served as ffprobe decodes it.
+//! Check the HLS playlists against the served media as ffprobe decodes it.
 //!
 //! ffmpeg encodes a ladder whose renditions disagree on keyframes: `video0` has a 2s GOP with
 //! B-frames, `video1` a 3s one that overruns the declared 2s join interval and changes resolution
 //! halfway (a reconfigure, so a new rendition identity), and AAC audio packs into the grid. Every
 //! rendition numbers its segments on the one grid while cutting at its own keyframes. The
-//! transport stream is imported and served across a moq-net session while every playlist and the
-//! manifest are polled. Each segment is fetched while listed, until a short window evicts it, and
+//! transport stream is imported and served across a moq-net session while every playlist is
+//! polled. Each segment is fetched while listed, until a short window evicts it, and
 //! refetched on later reloads, one right after a catalog estimate update; the segment cursors
 //! record it too. Once the broadcast finishes, ffprobe decodes every segment against its init.
 //!
 //! Ignored by default since it runs ffmpeg and ffprobe; `just rs hls-conformance` runs it nightly.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,15 +36,14 @@ const DURATION: Duration = Duration::from_secs(2);
 /// The playlist window, short enough to evict most of a run's segments.
 const WINDOW: Duration = Duration::from_secs(6);
 
-/// How far a decoded start or duration may sit from what a playlist or manifest advertises: the
-/// DASH timeline carries milliseconds, so one for each end of a span, plus ffprobe's microsecond
-/// rounding.
+/// Allow for timestamp rounding at both ends of a segment when comparing the media's
+/// presentation times with the playlist's `EXTINF` durations.
 const TOLERANCE: f64 = 0.0025;
 
 /// How many pieces the transport stream is imported in, polling after each.
 const CHUNKS: usize = 96;
 
-/// How long a poll waits on a held playlist or manifest request before moving on.
+/// How long a poll waits on a held playlist request before moving on.
 const HOLD: Duration = Duration::from_secs(1);
 
 /// Every how many polls each listed segment is refetched, besides right after the catalog
@@ -77,7 +75,7 @@ pub(super) fn publish(
 
 #[tokio::test(start_paused = true)]
 #[ignore = "runs ffmpeg and ffprobe; `just rs hls-conformance` runs it"]
-async fn segments_match_their_manifests() {
+async fn segments_match_their_playlists() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let ts = encode(dir.path(), SECONDS, &[], &[], &[]).await;
 
@@ -357,24 +355,14 @@ struct Listed {
 	gap: bool,
 }
 
-/// One segment as the DASH manifest lists it.
-#[derive(Clone, Debug, PartialEq)]
-struct Timed {
-	uri: String,
-	init: String,
-	/// `S@t` and `S@d`, in seconds.
-	start: f64,
-	duration: f64,
-}
-
 /// How far one poll got, least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Polled {
-	/// A playlist or the manifest was held waiting for media.
+	/// A playlist was held waiting for media.
 	Held,
 	/// Everything rendered, and the broadcast is live.
 	Live,
-	/// Everything rendered, and every playlist and the manifest ended.
+	/// Everything rendered, and every playlist ended.
 	Ended,
 }
 
@@ -389,8 +377,6 @@ struct Seen {
 	part_targets: BTreeMap<String, String>,
 	/// The rendition name each media playlist serves.
 	names: BTreeMap<String, String>,
-	/// Each DASH representation's segments by `S@t`, as first listed.
-	timelines: BTreeMap<String, BTreeMap<u64, Timed>>,
 	/// Every segment and init URL fetched, with its bytes from the first fetch.
 	bodies: BTreeMap<String, Bytes>,
 	/// Whether any playlist evicted a segment.
@@ -399,12 +385,10 @@ struct Seen {
 	reload: bool,
 	/// Fetches that failed while their segment was listed.
 	failures: Vec<String>,
-	/// Whether each DASH adaptation set advertised `startWithSAP="1"`, by representation id.
-	sap: BTreeMap<String, bool>,
 }
 
 impl Seen {
-	/// Reload the master playlist, every media playlist, and the manifest, fetching every listed
+	/// Reload the master playlist and every media playlist, fetching every listed
 	/// segment: new ones for the first time, the rest again on a [`reload`](Self::reload).
 	async fn poll(&mut self, app: &axum::Router) -> Polled {
 		// The master holds a request until a rendition is playable, which needs more media.
@@ -426,7 +410,7 @@ impl Seen {
 		for uri in uris {
 			polled = polled.min(self.media(app, &uri).await);
 		}
-		polled.min(self.manifest(app).await)
+		polled
 	}
 
 	async fn media(&mut self, app: &axum::Router, uri: &str) -> Polled {
@@ -534,67 +518,6 @@ impl Seen {
 		}
 	}
 
-	async fn manifest(&mut self, app: &axum::Router) -> Polled {
-		let Some(body) = render(app, "/live/manifest.mpd").await else {
-			return Polled::Held;
-		};
-		assert!(
-			!body.contains("segmentAlignment"),
-			"the manifest claims alignment for an unaligned ladder:\n{body}"
-		);
-
-		let mut sap = None;
-		let mut id = None;
-		let mut template = None;
-		let mut entries = Vec::new();
-		for element in body.split('<').map(|element| element.trim_end()) {
-			if element.starts_with("AdaptationSet ") {
-				sap = Some(attribute(element, "startWithSAP") == Some("1"));
-			} else if element.starts_with("Representation ") {
-				let representation = attribute(element, "id").expect("an id").to_string();
-				self.sap
-					.insert(representation.clone(), sap.expect("inside an adaptation set"));
-				id = Some(representation);
-			} else if element.starts_with("SegmentTemplate ") {
-				let timescale: f64 = attribute(element, "timescale").expect("a timescale").parse().unwrap();
-				let init = unescape(attribute(element, "initialization").expect("an init"));
-				let media = unescape(attribute(element, "media").expect("a media template"));
-				template = Some((timescale, format!("/live/{init}"), format!("/live/{media}")));
-			} else if element.starts_with("S ") {
-				let (timescale, init, media) = template.clone().expect("inside a template");
-				let t: u64 = attribute(element, "t").expect("an explicit t").parse().unwrap();
-				let d: u64 = attribute(element, "d").expect("a d").parse().unwrap();
-				assert!(attribute(element, "r").is_none(), "an S repeats: {element}");
-				let segment = Timed {
-					uri: media.replace("$Time$", &t.to_string()),
-					init,
-					start: t as f64 / timescale,
-					duration: d as f64 / timescale,
-				};
-				entries.push((id.clone().expect("inside a representation"), t, segment));
-			}
-		}
-
-		for (id, t, segment) in entries {
-			let first = self
-				.timelines
-				.entry(id.clone())
-				.or_default()
-				.entry(t)
-				.or_insert_with(|| segment.clone());
-			assert_eq!(*first, segment, "{id} relisted t={t} differently");
-			for resource in [&segment.init, &segment.uri] {
-				if let Err(err) = fetch(app, &mut self.bodies, resource, self.reload).await {
-					self.failures.push(format!("{id} t={t}: {err} while listed"));
-				}
-			}
-		}
-		match body.contains(r#"type="static""#) {
-			true => Polled::Ended,
-			false => Polled::Live,
-		}
-	}
-
 	/// The newest segment each rendition's playlist listed with media, by rendition name.
 	fn newest(&self) -> BTreeMap<&str, u64> {
 		let mut newest = BTreeMap::new();
@@ -607,52 +530,14 @@ impl Seen {
 		newest
 	}
 
-	/// The segments of `name` the DASH manifest may never list: the trailing ones of an identity a
-	/// reconfigure retired, after the last of its segments a timeline did list. The manifest lists
-	/// only the current identity, and a retired one keeps listing what it had read before the
-	/// reconfigure reached the export (/quest/0.23/delete-hls-dash.md removes the manifest).
-	fn retired(&self, name: &str) -> BTreeSet<u64> {
-		let timed: Vec<&Bytes> = self
-			.timelines
-			.iter()
-			.filter(|(id, _)| id.split_once('/').is_some_and(|(_, id)| id == name))
-			.flat_map(|(_, timeline)| timeline.values())
-			.filter_map(|segment| self.bodies.get(&segment.uri))
-			.collect();
-		let mut retired = BTreeSet::new();
-		for (uri, playlist) in &self.playlists {
-			if self.names[uri] != name {
-				continue;
-			}
-			let media: Vec<_> = playlist.iter().filter(|(_, segment)| !segment.gap).collect();
-			let Some((_, current)) = media.last() else {
-				continue;
-			};
-			let mut trailing = Vec::new();
-			for &(number, segment) in &media {
-				if segment.init == current.init {
-					break;
-				}
-				match self.bodies.get(&segment.uri).is_some_and(|body| timed.contains(&body)) {
-					true => trailing.clear(),
-					false => trailing.push(*number),
-				}
-			}
-			retired.extend(trailing);
-		}
-		retired
-	}
-
 	/// Probe everything fetched, and compare it with what was advertised and recorded.
 	async fn check(&self, recorded: &Recorded) {
 		assert!(self.evicted, "no playlist evicted a segment");
 		assert_eq!(self.playlists.len(), RENDITIONS, "{:?}", self.playlists.keys());
-		assert_eq!(self.timelines.len(), RENDITIONS, "{:?}", self.timelines.keys());
 
 		// Every disagreement, so one run reports them all.
 		let mut failures = [self.failures.clone(), recorded.failures.clone()].concat();
 		let mut fail = |failure: String| failures.push(failure);
-		let mut probes = Probes::default();
 		let mut overran = false;
 		let mut reconfigured = false;
 		let grid = DURATION.as_secs_f64();
@@ -675,7 +560,7 @@ impl Seen {
 					timeline = timeline.map(|time| time + segment.duration);
 					continue;
 				}
-				let Some(probe) = probes.get(&self.bodies, &segment.init, &segment.uri, &mut fail).await else {
+				let Some(probe) = self.decode(segment, &mut fail).await else {
 					timeline = None;
 					continue;
 				};
@@ -749,59 +634,6 @@ impl Seen {
 		if !reconfigured {
 			fail("no rendition was reconfigured".to_string());
 		}
-
-		for (id, timeline) in &self.timelines {
-			// The ladder has no intra refresh, so every adaptation set advertises a SAP.
-			if !self.sap[id] {
-				fail(format!("{id} doesn't advertise startWithSAP=\"1\""));
-			}
-			// The two forms name the same bytes, so the timeline lists what the cursors recorded.
-			let (_, name) = id.split_once('/').expect("a {kind}/{name} id");
-			let mut timed: Vec<&Bytes> = timeline
-				.values()
-				.filter_map(|segment| self.bodies.get(&segment.uri))
-				.collect();
-			let recording = recorded.segments.get(name).cloned().unwrap_or_default();
-			// Except that the manifest lists only the current identity, so the last segment of one
-			// a reconfigure retires may never be listed (/quest/0.23/delete-hls-dash.md).
-			let retired = self.retired(name);
-			let missing: Vec<u64> = recording
-				.iter()
-				.filter(|(number, bytes)| !timed.contains(bytes) && !retired.contains(number))
-				.map(|(number, _)| *number)
-				.collect();
-			timed.retain(|bytes| !recording.values().any(|recorded| recorded == *bytes));
-			if !missing.is_empty() || !timed.is_empty() {
-				fail(format!(
-					"{id}: the timeline misses recorded segments {missing:?} and lists {} unrecorded",
-					timed.len()
-				));
-			}
-			for (t, segment) in timeline {
-				let Some(probe) = probes.get(&self.bodies, &segment.init, &segment.uri, &mut fail).await else {
-					continue;
-				};
-				let at = format!("{id} t={t}");
-				probe.check_sync(&at, &mut fail);
-				if (probe.start - segment.start).abs() > TOLERANCE {
-					fail(format!(
-						"{at}: S@t is {} but decodes from {:.6}",
-						segment.start, probe.start
-					));
-				}
-				// As in the playlist, an overrunning segment's duration runs only to the next line.
-				let short = probe.duration() - segment.duration;
-				let next = timeline.range(t + 1..).next().map(|(_, next)| next.start);
-				let overrun = next.is_some_and(|next| next > segment.start + segment.duration + TOLERANCE);
-				if short.abs() > TOLERANCE && !(overrun && short > 0.0) {
-					fail(format!(
-						"{at}: S@d is {} but decodes {:.6}",
-						segment.duration,
-						probe.duration()
-					));
-				}
-			}
-		}
 		assert!(
 			failures.is_empty(),
 			"{} failures:\n{}",
@@ -811,7 +643,7 @@ impl Seen {
 	}
 }
 
-/// GET the playlist or manifest at `uri`, or `None` while the export holds the request waiting for
+/// GET the playlist at `uri`, or `None` while the export holds the request waiting for
 /// media that only later chunks bring.
 async fn render(app: &axum::Router, uri: &str) -> Option<String> {
 	let response = kio::clock::timeout(HOLD, get(app, uri)).await.ok()?;
@@ -843,7 +675,7 @@ async fn fetch(
 	Ok(())
 }
 
-/// The value of `name="..."` in an XML element or an HLS attribute list.
+/// The value of `name="..."` in an HLS attribute list.
 fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
 	let needle = format!("{name}=\"");
 	let start = element
@@ -853,17 +685,8 @@ fn attribute<'a>(element: &'a str, name: &str) -> Option<&'a str> {
 	element[start + needle.len()..].split('"').next()
 }
 
-fn unescape(value: &str) -> String {
-	value
-		.replace("&quot;", "\"")
-		.replace("&apos;", "'")
-		.replace("&lt;", "<")
-		.replace("&gt;", ">")
-		.replace("&amp;", "&")
-}
-
 /// What ffprobe decoded from one init and segment.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Probe {
 	/// The earliest presentation time, in seconds.
 	start: f64,
@@ -890,27 +713,14 @@ impl Probe {
 	}
 }
 
-/// ffprobe results by the init and segment they decoded.
-#[derive(Default)]
-struct Probes(HashMap<(String, String), Option<Probe>>);
-
-impl Probes {
-	/// Probe `segment` against `init`, unless either failed to fetch or ffprobe failed on it.
-	async fn get(
-		&mut self,
-		bodies: &BTreeMap<String, Bytes>,
-		init: &str,
-		segment: &str,
-		fail: &mut impl FnMut(String),
-	) -> Option<Probe> {
-		let key = (init.to_string(), segment.to_string());
-		if let Some(probe) = self.0.get(&key) {
-			return probe.clone();
-		}
-		let (init, segment) = (bodies.get(init)?, bodies.get(segment)?);
+impl Seen {
+	/// Decode one listed segment against its init, unless either failed to fetch.
+	async fn decode(&self, listed: &Listed, fail: &mut impl FnMut(String)) -> Option<Probe> {
+		let init = self.bodies.get(&listed.init)?;
+		let segment = self.bodies.get(&listed.uri)?;
 		let mut input = init.to_vec();
 		input.extend_from_slice(segment);
-		let probe = match probe(&input).await {
+		match probe(&input).await {
 			Ok(mut probe) => {
 				let shift = reorder(init, segment);
 				probe.start -= shift;
@@ -920,15 +730,13 @@ impl Probes {
 			Err(err) => {
 				fail(format!(
 					"{} against {}: {}",
-					key.1,
-					key.0,
+					listed.uri,
+					listed.init,
 					err.lines().next().unwrap_or_default()
 				));
 				None
 			}
-		};
-		self.0.insert(key, probe.clone());
-		probe
+		}
 	}
 }
 

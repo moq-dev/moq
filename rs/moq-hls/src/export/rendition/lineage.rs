@@ -392,9 +392,6 @@ impl Rendition {
 	/// The rows go first: renders read the run before the rows, so one that sees the new label
 	/// never lists the old run's segments under it.
 	pub(crate) fn restart(&self, generation: Option<Arc<str>>) {
-		// A build parked on the old run's open group would hold `building`, so the new run could
-		// never start its own.
-		self.build.lock().expect("build lock poisoned").take();
 		self.live.clear();
 		// A closed window keeps its rows, so it keeps their parts too: nothing would index them again.
 		#[cfg(feature = "server")]

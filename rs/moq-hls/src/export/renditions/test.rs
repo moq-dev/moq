@@ -20,7 +20,7 @@ fn a_rendition_drops_while_the_feed_is_held() {
 	assert_eq!(Arc::strong_count(&rendition), 1, "only the test holds it");
 
 	let feed = producer.fanout.feed.write().ok().expect("the feed is open");
-	assert_eq!(producer.window(), window);
+	assert_eq!(producer.fanout.window, window);
 	drop(rendition);
 	drop(feed);
 }

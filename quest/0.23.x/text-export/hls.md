@@ -19,9 +19,7 @@ semver-additive in `0.23.x` (`just api-diff --deny` passes).
 Add regressions for discontinuity and reset on a forward text-horizon jump and
 for resetting the text-watch index on `set_generation` or `restart`. Add the
 HLS `Cut` boundary regression required by the core cue contract. Drop all DASH
-manifest and text changes when porting, whether
-[delete-hls-dash](/quest/0.23/delete-hls-dash.md) lands before or after this
-child.
+manifest and text changes when porting.
 
 The 2026-12-15 security scan found these in the removed code, so the restored
 version must hold them:

@@ -1104,7 +1104,7 @@ async fn capture(
 	let mut ending = catalog.clone();
 	// Each enabled medium publishes its own track onto the shared
 	// broadcast + catalog. Both stamp frames on the catalog's
-	// advertised clock, so HLS/DASH wall times match the mapping on
+	// advertised clock, so HLS wall times match the mapping on
 	// the wire. In demand mode, video captures only while
 	// subscribed and audio retains raw PCM until then.
 	// Built on the heap: see `crate::boxed`.

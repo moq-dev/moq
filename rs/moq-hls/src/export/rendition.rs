@@ -24,7 +24,6 @@ use std::time::Duration;
 
 use hang::catalog::Clock;
 
-use super::driver::Owner;
 use super::{renditions, segments};
 
 pub(super) use config::Metadata;
@@ -143,19 +142,16 @@ pub struct Rendition {
 	/// Each is released once it lists none, or by a restart.
 	lineage: Mutex<Lineage>,
 	/// The broadcast serving this rendition's media. A sibling is bound when the rendition is
-	/// created, and ends the rendition when it ends. Shared with a background init build.
+	/// created, and ends the rendition when it ends.
 	media: Arc<Media>,
 	/// The current publisher run: the embedder's label every segment URL carries (see
 	/// [`Broadcaster::set_generation`](super::Broadcaster::set_generation)) and the init, built
 	/// on first request. A catalog reconfigure rebuilds the whole rendition, while a new
 	/// generation drops the init, since a restarted inline-codec publisher may carry new
-	/// parameter sets under the same catalog. Shared state so a render can wait for the init.
-	run: kio::Producer<Run>,
-	/// Serializes init builds, so concurrent first requests fetch the keyframe group once. A
-	/// background build (see [`start_init`](Self::start_init)) holds it for its whole run.
+	/// parameter sets under the same catalog.
+	run: RwLock<Run>,
+	/// Serializes init builds, so concurrent first requests fetch the keyframe group once.
 	building: Building,
-	/// The background init build; ends when the rendition drops.
-	build: Mutex<Option<Owner>>,
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,

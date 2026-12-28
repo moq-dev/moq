@@ -4,7 +4,7 @@
 
 In `moq-hls`, mark `export::master::{VideoVariant, AudioVariant}` and `export::rendition::Kind` `#[non_exhaustive]`, replace positional arguments on `export::master::render(...)` with a `#[non_exhaustive]` `master::Playlist` input struct, and delete the temporary `LiveAudio` / workaround shims so subsequent additions (such as WebVTT subtitle renditions in [text-export/hls](/quest/0.23.x/text-export/hls.md)) stay 100% semver-additive in `0.23.x`.
 
-Non-goals: re-landing HLS WebVTT text export itself (lives additively in `/quest/0.23.x/text-export/hls.md`) or deleting DASH export (owned by `/quest/0.23/delete-hls-dash.md`).
+Non-goals: re-landing HLS WebVTT text export itself (lives additively in `/quest/0.23.x/text-export/hls.md`).
 
 ## Plan
 
@@ -26,4 +26,3 @@ Public API: breaking in `moq-hls` (`#[non_exhaustive]` on `master::{VideoVariant
 ## Related
 
 - [Restore HLS WebVTT text export](/quest/0.23.x/text-export/hls.md) - builds additively on `#[non_exhaustive]` `Kind` and `master::Playlist` in `0.23.x`
-- [Delete MPEG-DASH MPD export from moq-hls](/quest/0.23/delete-hls-dash.md) - sibling `0.23` `moq-hls` breaking cleanup

@@ -41,8 +41,6 @@ pub struct Include {
 pub enum Resource {
 	/// `master.m3u8`: the HLS multivariant playlist of the identity serving the broadcast now.
 	Master,
-	/// `manifest.mpd`: the DASH manifest of the identity serving the broadcast now.
-	Manifest,
 	/// `@{token}/{kind}/{rendition}/media.m3u8`: a rendition's HLS media playlist.
 	#[non_exhaustive]
 	Media {
@@ -86,7 +84,7 @@ impl Route {
 	/// when it addresses nothing, including a broadcast that is no valid [`moq_net::Path`].
 	///
 	/// The broadcast occupies every segment before the resource suffix, which for every
-	/// resource but the master and manifest starts with the `@{token}` segment. Each segment is
+	/// resource but the master starts with the `@{token}` segment. Each segment is
 	/// percent-decoded. A broadcast segment's decoded bytes are one path segment's content, so an
 	/// encoded `/` is escaped into its segment rather than splitting it, and cannot smuggle a
 	/// different broadcast past a policy check on [`broadcast`](Self::broadcast).
@@ -108,9 +106,9 @@ impl Route {
 		// Put the child identity after the rendition: this suffix cannot also be an
 		// ordinary rendition URL for a longer broadcast path. The kind would occupy
 		// that URL's @identity slot, so the two grammars are disjoint.
-		// A playlist names no rendition, so the whole path before it is the broadcast.
+		// The master playlist names no rendition, so the whole path before it is the broadcast.
 		let tail = match parts.as_slice() {
-			[.., file] if file == "master.m3u8" || file == "manifest.mpd" => 0,
+			[.., file] if file == "master.m3u8" => 0,
 			[.., directory, _] if directory == "seg" => 2,
 			[.., file] if file == "media.m3u8" || init_hash(file).is_some() => 1,
 			_ => 0,
@@ -142,7 +140,6 @@ impl Route {
 
 		let (broadcast, resource) = match parts.as_slice() {
 			[broadcast @ .., file] if file == "master.m3u8" => (broadcast, Resource::Master),
-			[broadcast @ .., file] if file == "manifest.mpd" => (broadcast, Resource::Manifest),
 			[broadcast @ .., identity, kind, rendition, file] if file == "media.m3u8" => (
 				broadcast,
 				Resource::Media {
