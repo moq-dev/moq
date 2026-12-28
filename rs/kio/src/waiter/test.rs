@@ -49,7 +49,8 @@ fn the_list_stays_small() {
 	let mutexes = 2 * std::mem::size_of::<std::sync::Mutex<()>>().saturating_sub(8);
 	// The lock-order checker's construction site, which only debug builds keep.
 	let site = std::mem::size_of::<crate::order::Site>();
-	assert!(state <= 200 + mutexes + site, "Channel<()> grew to {state} B");
+	// The pointer to the waiters by level is 8 B more on every channel, for the few that have any.
+	assert!(state <= 208 + mutexes + site, "Channel<()> grew to {state} B");
 }
 
 struct Count(std::sync::atomic::AtomicUsize);

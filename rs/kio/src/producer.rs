@@ -64,8 +64,12 @@ impl<T> Producer<T> {
 	/// Create a new producer with the given initial value.
 	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
+		Self::from_channel(Channel::new(value))
+	}
+
+	pub(crate) fn from_channel(channel: Channel<T>) -> Self {
 		Self {
-			state: Arc::new(Channel::new(value)),
+			state: Arc::new(channel),
 			counts: Arc::new(Counts::default()),
 		}
 	}

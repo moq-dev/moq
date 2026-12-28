@@ -32,7 +32,8 @@ use std::{
 };
 
 use crate::{
-	order,
+	Closed, order,
+	token::{self, Held, Keyed, Target, WaitKey, WaitToken},
 	waiter::{Waiter, WaiterList},
 };
 
@@ -49,6 +50,8 @@ pub(crate) struct Channel<T> {
 	/// changes, so a poll can tell its waiter is still parked without that lock.
 	value_tag: AtomicU64,
 	waiters: Mutex<Waiters>,
+	/// Waiters for a level of the value, on a channel that projects one.
+	keyed: Option<Box<Keyed<T>>>,
 	/// Part of the value lock's class for the debug lock-order checker.
 	site: order::Site,
 }
@@ -81,6 +84,7 @@ handle_traits!(Channel {
 	version,
 	value_tag,
 	waiters,
+	keyed,
 	site
 });
 
@@ -107,7 +111,18 @@ impl<T> Channel<T> {
 			version: AtomicU64::new(0),
 			value_tag: AtomicU64::new(0),
 			waiters: Mutex::default(),
+			keyed: None,
 			site: order::Site::caller(std::any::type_name::<T>()),
+		}
+	}
+
+	/// A channel whose waiters can wait for a level of the value.
+	#[cfg_attr(debug_assertions, track_caller)]
+	pub fn with_level(value: T, level: fn(&T) -> u64) -> Self {
+		let keyed = Keyed::new(&value, level);
+		Self {
+			keyed: Some(Box::new(keyed)),
+			..Self::new(value)
 		}
 	}
 
@@ -159,21 +174,58 @@ impl<T> Channel<T> {
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
 	{
+		let polled = self.poll_token(f);
+		if let token::Poll::Pending(token) = &polled {
+			*judged = Some(token.seen);
+		}
+		token::park(polled, waiter)
+	}
+
+	/// Judge `f` and say what to wait for, registering nothing.
+	#[inline(always)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
+	pub fn poll_token<F, R>(&self, f: F) -> token::Poll<Result<R, Ref<'_, T>>, WaitToken<Wake<'_, T>>>
+	where
+		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
+	{
 		let guard = self.read();
 		if let Poll::Ready(res) = f(&guard) {
-			return crate::coop::ready(Ok(res));
+			return token::Poll::Ready(Ok(res));
 		}
 
 		// Read under the lock, so it is the version of the value `f` just judged.
 		let seen = self.version();
 		if seen & CLOSED != 0 {
-			return crate::coop::ready(Err(guard));
+			return token::Poll::Ready(Err(guard));
 		}
 
 		drop(guard);
-		*judged = Some(seen);
-		self.park_value(waiter, seen);
-		Poll::Pending
+		token::Poll::Pending(WaitToken {
+			target: Wake(self),
+			seen,
+			key: WaitKey::Changed,
+		})
+	}
+
+	/// Compare the level with `level`, taking no lock and judging no predicate.
+	#[inline]
+	pub fn poll_level(&self, level: u64) -> token::Poll<Result<u64, Closed>, WaitToken<Wake<'_, T>>> {
+		let keyed = self.keyed.as_ref().expect("the channel projects a level");
+		let reached = keyed.reached();
+		if reached >= level {
+			return token::Poll::Ready(Ok(reached));
+		}
+		let seen = self.version();
+		if seen & CLOSED != 0 {
+			// The last write may have reached it since.
+			let reached = keyed.reached();
+			return token::Poll::Ready(if reached >= level { Ok(reached) } else { Err(Closed) });
+		}
+		token::Poll::Pending(WaitToken {
+			target: Wake(self),
+			seen,
+			key: WaitKey::AtLeast(level),
+		})
 	}
 
 	/// Park `waiter` again without the value lock, if nothing published since `judged`,
@@ -254,9 +306,18 @@ impl<T> Channel<T> {
 		Poll::Pending
 	}
 
+	/// Record the level of `value`, on a channel that projects one, before
+	/// [`publish`](Self::publish) and from the same holder of the value's lock.
+	#[inline]
+	pub(crate) fn publish_level(&self, value: &T) {
+		if let Some(keyed) = &self.keyed {
+			keyed.publish(value);
+		}
+	}
+
 	/// Count a write, closing the channel too when `close`. Call it holding the value's
 	/// lock, before [`wake`](Self::wake).
-	fn publish(&self, close: bool) {
+	pub(crate) fn publish(&self, close: bool) {
 		#[cfg(feature = "sim")]
 		crate::clock::sim::event();
 		// A Shared guard can close more than once. Set the bit idempotently.
@@ -272,6 +333,9 @@ impl<T> Channel<T> {
 	/// Wake the value waiters after a publish, and every waiter when it closed the channel.
 	/// Call it once the value's lock is released.
 	pub fn wake(&self, closed: bool) {
+		if let Some(keyed) = &self.keyed {
+			keyed.wake(closed);
+		}
 		let mut lists = {
 			let mut waiters = self.waiters();
 			if !closed && waiters.value.is_empty() {
@@ -298,10 +362,51 @@ impl<T> Channel<T> {
 		}
 	}
 
+	/// What a [`WaitKey`] may read. Not a snapshot: a writer may land between two fields,
+	/// each of which only moves toward meeting a key.
+	#[cfg(test)]
+	pub fn facts(&self) -> token::Facts {
+		let generation = self.version();
+		token::Facts {
+			generation,
+			level: self.keyed.as_ref().map_or(0, |keyed| keyed.reached()),
+			closed: generation & CLOSED != 0,
+			..token::Facts::default()
+		}
+	}
+
 	/// Wake the consumer-count waiters, after the count moved.
 	pub fn wake_consumer(&self) {
 		let mut list = self.waiters().consumer.take();
 		list.wake();
+	}
+}
+
+impl<T> Target for Channel<T> {
+	#[inline(always)]
+	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
+		Wake(self).park(key, seen, waiter, held)
+	}
+}
+
+/// A borrowed [`Channel`] as a token's target.
+pub(crate) struct Wake<'a, T>(&'a Channel<T>);
+
+impl<T> Target for Wake<'_, T> {
+	#[inline(always)]
+	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, held: Option<Held>) -> Option<Held> {
+		match key {
+			WaitKey::Changed => self.0.park_value(waiter, seen),
+			WaitKey::AtLeast(level) => {
+				let keyed = self.0.keyed.as_ref().expect("the channel projects a level");
+				return keyed.park(level, waiter, held, || self.0.is_closed());
+			}
+			// Nothing in the types stops a token from asking a channel for a queue's key.
+			WaitKey::NonEmpty | WaitKey::HasSpace | WaitKey::Closed => {
+				unreachable!("a channel cannot decide {key:?}")
+			}
+		}
+		None
 	}
 }
 
@@ -379,6 +484,9 @@ impl<T> Drop for Mut<'_, T> {
 			return;
 		}
 
+		if let Some(value) = &value {
+			self.channel.publish_level(value);
+		}
 		self.channel.publish(self.closing);
 		// Release the value's lock before waking, so a woken reader doesn't block on it.
 		drop(value);

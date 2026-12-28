@@ -271,7 +271,7 @@ fn lost_bit(tag: u64) -> u32 {
 
 /// A serial for a list tag, unique for the life of the process. Handed out in
 /// per-thread blocks so lists created on many threads don't share a cache line.
-fn serial() -> u64 {
+pub(crate) fn serial() -> u64 {
 	use std::cell::Cell;
 
 	const BLOCK: u64 = 1024;

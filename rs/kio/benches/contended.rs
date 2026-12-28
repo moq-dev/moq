@@ -385,6 +385,50 @@ fn contended_repoll_watch(contended: &Contended<u64>, iterations: Iterations) ->
 	elapsed
 }
 
+/// How a re-poll hands its registration over; see `rs/kio/src/token.rs`.
+fn repoll_token<W: kio::token::Wait>(
+	case: Case,
+	poll: impl Fn(&Consumer<u64>, u64) -> kio::token::Poll<(), W> + Copy + Send + 'static,
+) -> Contended<u64> {
+	Contended::new(case, Producer::new(0u64), move |set| -> Work {
+		Box::new(move || {
+			for reader in &set {
+				let kio::token::Poll::Pending(token) = poll(&reader.consumer, reader.seen) else {
+					panic!("nothing was written");
+				};
+				token.park(&reader.waiter, None);
+			}
+		})
+	})
+}
+
+fn repoll_owned(case: Case) -> Contended<u64> {
+	repoll_token(case, |consumer, seen| {
+		match kio::token::poll_erased(consumer, |state| {
+			if **state != seen {
+				Poll::Ready(())
+			} else {
+				Poll::Pending
+			}
+		}) {
+			kio::token::Poll::Ready(_) => kio::token::Poll::Ready(()),
+			kio::token::Poll::Pending(token) => kio::token::Poll::Pending(token),
+		}
+	})
+}
+
+/// `contended_repoll` through a token that owns its channel, whose refcount every reader
+/// moves. That bench is the borrowed one: `Consumer::poll` parks a borrowed token.
+#[bench(args = cases(), setup = repoll_owned, items = |case: Case| case.consumers)]
+fn contended_repoll_owned(contended: &Contended<u64>, iterations: Iterations) -> Duration {
+	contended.crew.wake();
+	let start = Instant::now();
+	contended.crew.run(iterations.get());
+	let elapsed = start.elapsed();
+	contended.crew.rest();
+	elapsed
+}
+
 /// A frame payload. Like `Bytes`, cloning it bumps a refcount shared by every reader.
 type Frame = Arc<u64>;
 

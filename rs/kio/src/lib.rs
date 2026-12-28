@@ -75,6 +75,8 @@ mod producer;
 mod queue;
 mod shared;
 mod task;
+#[doc(hidden)]
+pub mod token;
 mod watch;
 mod weak;
 

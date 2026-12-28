@@ -3177,6 +3177,7 @@ dependencies = [
  "futures-util",
  "kio",
  "kio-macros",
+ "klaw",
  "libc",
  "parking_lot 0.13.0",
  "rand 0.10.5",

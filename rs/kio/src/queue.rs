@@ -1,8 +1,13 @@
 use std::{collections::VecDeque, fmt, task::Poll};
 
+use std::task::Waker;
+
+use smallvec::SmallVec;
+
 use crate::{
 	Closed,
 	lock::Lock,
+	token::{self, Facts, Held, Target, WaitKey, WaitToken, tickets::Tickets},
 	waiter::{Waiter, WaiterList},
 };
 
@@ -55,9 +60,39 @@ struct State<T> {
 	waiters_pop: WaiterList,
 	/// Parked pushes, woken by a pop or close. Always empty when unbounded.
 	waiters_push: WaiterList,
+	/// Parked [`token::Pop`]s, woken one per item.
+	tickets: Tickets<Waker>,
+}
+
+/// Tickets woken by one change, to wake once the queue is unlocked.
+type Woken = SmallVec<[Waker; 1]>;
+
+fn wake_all(woken: Woken) {
+	for waker in woken {
+		// Honors an open `Hold`, as a list's wake does.
+		crate::wake(waker);
+	}
 }
 
 impl<T> State<T> {
+	/// Wake a ticket for each item one hasn't been woken for, or all of them once closed.
+	fn settle(&mut self) -> Woken {
+		let mut woken = Woken::new();
+		let items = if self.closed { usize::MAX } else { self.queue.len() };
+		self.tickets.settle(items, |waker| woken.push(waker));
+		woken
+	}
+
+	/// What a [`WaitKey`] may read.
+	fn facts(&self) -> Facts {
+		Facts {
+			len: self.queue.len(),
+			space: self.has_space(),
+			closed: self.closed,
+			..Facts::default()
+		}
+	}
+
 	fn has_space(&self) -> bool {
 		self.capacity.is_none_or(|capacity| self.queue.len() < capacity)
 	}
@@ -102,13 +137,14 @@ impl<T> Queue<T> {
 				closed: false,
 				waiters_pop: WaiterList::new(),
 				waiters_push: WaiterList::new(),
+				tickets: Tickets::default(),
 			}),
 		}
 	}
 
 	/// Push without waiting, or hand the item back when closed or (if bounded) full.
 	pub fn try_push(&self, item: T) -> Result<(), PushError<T>> {
-		let mut waiters = {
+		let (mut waiters, woken) = {
 			let mut state = self.state.lock();
 			if state.closed {
 				return Err(PushError::Closed(item));
@@ -117,9 +153,10 @@ impl<T> Queue<T> {
 				return Err(PushError::Full(item));
 			}
 			state.queue.push_back(item);
-			state.waiters_pop.take()
+			(state.waiters_pop.take(), state.settle())
 		};
 		waiters.wake();
+		wake_all(woken);
 		Ok(())
 	}
 
@@ -133,21 +170,80 @@ impl<T> Queue<T> {
 	/// Registers `waiter` while full; a pop or close re-polls it.
 	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_push_with<F: FnOnce() -> T>(&self, waiter: &Waiter, make: F) -> Poll<Result<(), Closed>> {
-		let mut waiters = {
+		token::park(self.push_token(make), waiter)
+	}
+
+	/// Push, or say what to wait for, registering nothing.
+	#[inline(always)]
+	fn push_token<F: FnOnce() -> T>(&self, make: F) -> token::Poll<Result<(), Closed>, WaitToken<Wake<'_, T>>> {
+		let (mut waiters, woken) = {
 			let mut state = self.state.lock();
 			if state.closed {
-				return crate::coop::ready(Err(Closed));
+				return token::Poll::Ready(Err(Closed));
 			}
 			if !state.has_space() {
-				waiter.register(&mut state.waiters_push);
-				return Poll::Pending;
+				return token::Poll::Pending(self.token(WaitKey::HasSpace));
 			}
 			let item = make();
 			state.queue.push_back(item);
-			state.waiters_pop.take()
+			(state.waiters_pop.take(), state.settle())
 		};
 		waiters.wake();
-		crate::coop::ready(Ok(()))
+		wake_all(woken);
+		token::Poll::Ready(Ok(()))
+	}
+
+	/// Pop, or say what to wait for, registering nothing.
+	#[inline(always)]
+	pub(crate) fn pop_token(&self) -> token::Poll<Result<T, Closed>, WaitToken<Wake<'_, T>>> {
+		match self.try_pop() {
+			Ok(Some(item)) => token::Poll::Ready(Ok(item)),
+			Ok(None) => token::Poll::Pending(self.token(WaitKey::NonEmpty)),
+			Err(Closed) => token::Poll::Ready(Err(Closed)),
+		}
+	}
+
+	fn token(&self, key: WaitKey) -> WaitToken<Wake<'_, T>> {
+		// No generation: both keys are decided from the queue itself.
+		WaitToken {
+			target: Wake(self),
+			seen: 0,
+			key,
+		}
+	}
+
+	/// Pop for the [`token::Pop`] holding `ticket`, waiting for an item of its own.
+	pub(crate) fn poll_ticket(&self, ticket: &mut Option<u64>, waker: &Waker) -> Poll<Result<T, Closed>> {
+		let (res, mut waiters, woken) = {
+			let mut state = self.state.lock();
+			if let Some(id) = ticket.take() {
+				state.tickets.leave(id);
+			}
+			let (res, waiters) = match state.queue.pop_front() {
+				Some(item) => (Ok(item), state.waiters_push.take()),
+				None if state.closed => (Err(Closed), WaiterList::new()),
+				None => {
+					*ticket = Some(state.tickets.wait(waker.clone()));
+					return Poll::Pending;
+				}
+			};
+			// The rule still holds if this ticket was woken for the item it took. One polled
+			// early took another's, which then finds nothing and waits again.
+			(res, waiters, state.settle())
+		};
+		waiters.wake();
+		wake_all(woken);
+		crate::coop::ready(res)
+	}
+
+	/// Give up `ticket`, passing on the item it may have been woken for.
+	pub(crate) fn leave(&self, ticket: u64) {
+		let woken = {
+			let mut state = self.state.lock();
+			state.tickets.leave(ticket);
+			state.settle()
+		};
+		wake_all(woken);
 	}
 
 	/// Push, waiting for room while a bounded queue is full.
@@ -185,36 +281,25 @@ impl<T> Queue<T> {
 	#[kio_macros::wrapper]
 	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_pop(&self, waiter: &Waiter) -> Poll<Result<T, Closed>> {
-		let (item, mut waiters) = {
-			let mut state = self.state.lock();
-			match state.queue.pop_front() {
-				Some(item) => (item, state.waiters_push.take()),
-				None if state.closed => return crate::coop::ready(Err(Closed)),
-				None => {
-					waiter.register(&mut state.waiters_pop);
-					return Poll::Pending;
-				}
-			}
-		};
-		waiters.wake();
-		crate::coop::ready(Ok(item))
+		token::park(self.pop_token(), waiter)
 	}
 
 	/// Close the queue: pushes fail from here on, pops drain what's queued and then
 	/// report [`Closed`]. Idempotent.
 	pub fn close(&self) {
-		let mut waiters = {
+		let (mut waiters, woken) = {
 			let mut state = self.state.lock();
 			if state.closed {
 				return;
 			}
 			state.closed = true;
 			// Every waiter reacts to closure; wake both sides after unlocking.
-			[state.waiters_pop.take(), state.waiters_push.take()]
+			([state.waiters_pop.take(), state.waiters_push.take()], state.settle())
 		};
 		for list in &mut waiters {
 			list.wake();
 		}
+		wake_all(woken);
 	}
 
 	/// Whether [`close`](Self::close) has been called. Items may still be queued.
@@ -240,6 +325,36 @@ impl<T> Queue<T> {
 	/// Returns `true` if both handles share the same underlying queue.
 	pub fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
+	}
+}
+
+/// A borrowed [`Queue`] as a token's target; see the channel's.
+pub(crate) struct Wake<'a, T>(&'a Queue<T>);
+
+impl<T> Target for Wake<'_, T> {
+	#[inline(always)]
+	fn park(&self, key: WaitKey, seen: u64, waiter: &Waiter, _: Option<Held>) -> Option<Held> {
+		let met = {
+			let mut state = self.0.state.lock();
+			// Judged again: the poll let go of the lock, and a push since woke a list
+			// without this waiter.
+			let met = key.met(seen, &state.facts());
+			if !met {
+				let list = match key {
+					WaitKey::NonEmpty => &mut state.waiters_pop,
+					WaitKey::HasSpace => &mut state.waiters_push,
+					WaitKey::Changed | WaitKey::AtLeast(_) | WaitKey::Closed => {
+						unreachable!("a queue cannot decide {key:?}")
+					}
+				};
+				waiter.register(list);
+			}
+			met
+		};
+		if met {
+			waiter.waker().wake_by_ref();
+		}
+		None
 	}
 }
 
