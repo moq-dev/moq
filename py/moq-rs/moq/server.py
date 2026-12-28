@@ -6,10 +6,10 @@ import asyncio
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from moq_ffi import MoqRequest, MoqServer, MoqServerConfig, MoqServerTls, MoqTransport
+from moq_ffi import MoqRequest, MoqServer, MoqServerConfig, MoqServerTls, MoqSessionOrigins, MoqTransport
 
 from ._records import QuicConfig, _implementation, _strs
-from .origin import OriginProducer
+from .client import SessionOrigins
 from .session import Session
 
 # The network transport carrying a session.
@@ -65,7 +65,11 @@ class Request:
         """The network transport carrying this session."""
         return self._inner.transport()
 
-    async def accept(self, *, publish: OriginProducer | None = None, consume: OriginProducer | None = None) -> Session:
+    async def accept(
+        self,
+        *,
+        origins: MoqSessionOrigins | None = None,
+    ) -> Session:
         """Complete the MoQ handshake and return the established session.
 
         None inherits the server's origin, or gives this session its own when the
@@ -75,12 +79,7 @@ class Request:
         alive; dropping it closes the session. Raises `Error.AlreadyResponded`
         if `accept()` or `reject()` has already been called.
         """
-        return Session(
-            await self._inner.accept(
-                publish=publish._inner if publish is not None else None,
-                consume=consume._inner if consume is not None else None,
-            )
-        )
+        return Session(await self._inner.accept(origins or SessionOrigins.SEPARATE()))
 
     async def reject(self, code: int) -> None:
         """Reject the session with an application error code, sent verbatim.
@@ -111,7 +110,11 @@ class Server:
     every session::
 
         origin = OriginProducer()
-        async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
+        async with Server(
+            "127.0.0.1:4443",
+            tls_generate=["localhost"],
+            origins=SessionOrigins.SEPARATE(publish=origin),
+        ) as server:
             route = origin.route("live")
             await server.serve()
 
@@ -128,8 +131,8 @@ class Server:
     connection, and releases the listening socket so the address can be bound
     again immediately.
 
-    Pass the same ``OriginProducer(proxy=True)`` as ``publish`` and ``consume`` to
-    relay what one session publishes to every other.
+    Pass ``SessionOrigins.SHARED(OriginProducer(proxy=True))`` to relay what one
+    session publishes to every other.
 
     ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
     ``implementation`` names the application to the peer, such as ``"my-app/1.2"``: its product
@@ -146,8 +149,7 @@ class Server:
         versions: Sequence[str] = (),
         quic: QuicConfig | None = None,
         implementation: str | None = None,
-        publish: OriginProducer | None = None,
-        consume: OriginProducer | None = None,
+        origins: MoqSessionOrigins | None = None,
     ) -> None:
         # With neither origin given, moq-ffi gives each accepted session its own.
         self._config = MoqServerConfig(
@@ -160,8 +162,7 @@ class Server:
             ),
             quic=(quic or QuicConfig())._ffi(),
             implementation=_implementation(implementation),
-            publish=None if publish is None else publish._inner,
-            consume=None if consume is None else consume._inner,
+            origins=origins or SessionOrigins.SEPARATE(),
         )
 
         # Binding while a bare MoqServer, until exit.

@@ -14,10 +14,86 @@ use crate::ffi::{Poisonable, Task};
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
 use crate::server::MoqTransport;
 
+/// The origins a MoQ session uses for its two directions.
+///
+/// `Separate` keeps publishing and consuming isolated. Missing sides are materialized as
+/// distinct fresh origins. `Shared` intentionally wires both directions to one origin.
+#[derive(Clone, uniffi::Enum)]
+pub enum MoqSessionOrigins {
+	/// Use one origin for each direction, creating a fresh origin for missing sides.
+	Separate {
+		/// The origin whose broadcasts are published to the peer.
+		#[uniffi(default = None)]
+		publish: Option<Arc<MoqOriginProducer>>,
+		/// The origin that receives broadcasts consumed from the peer.
+		#[uniffi(default = None)]
+		consume: Option<Arc<MoqOriginProducer>>,
+	},
+	/// Use one origin for both publishing and consuming.
+	Shared {
+		/// The origin shared by both directions.
+		origin: Arc<MoqOriginProducer>,
+	},
+}
+
+impl Default for MoqSessionOrigins {
+	fn default() -> Self {
+		Self::Separate {
+			publish: None,
+			consume: None,
+		}
+	}
+}
+
+impl MoqSessionOrigins {
+	/// Fill missing per-direction origins from a server's configured origins.
+	pub(crate) fn inherit(self, fallback: &Self) -> Self {
+		match self {
+			Self::Shared { .. } => self,
+			Self::Separate { publish, consume } => {
+				let (fallback_publish, fallback_consume) = match fallback {
+					Self::Shared { origin } => (Some(origin.clone()), Some(origin.clone())),
+					Self::Separate { publish, consume } => (publish.clone(), consume.clone()),
+				};
+				Self::Separate {
+					publish: publish.or(fallback_publish),
+					consume: consume.or(fallback_consume),
+				}
+			}
+		}
+	}
+}
+
+/// A duration bound that uses the native default, a value, or no bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqBound {
+	/// Use the native default.
+	#[default]
+	Default,
+	/// Use this duration as the bound.
+	Duration {
+		/// The duration to use.
+		value: Duration,
+	},
+	/// Disable the bound.
+	Unlimited,
+}
+
+impl MoqBound {
+	pub(crate) fn resolve(self) -> Option<moq_tokio::cli::Bound> {
+		match self {
+			Self::Default => None,
+			Self::Duration { value } => Some(value.into()),
+			Self::Unlimited => Some(moq_tokio::cli::Bound::NONE),
+		}
+	}
+}
+
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
 ///
-/// Every field except `mode` has a default, so set `mode` explicitly and change only what you
-/// need; [`moq_client_defaults`] reports the native defaults.
+/// The generated binding constructor requires `timeout`, `quic`, `mode`, and `origins`.
+/// Use [`moq_client_defaults`] for a complete native configuration, then change only what you
+/// need.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqClientConfig {
 	/// Local UDP address to bind, e.g. `0.0.0.0:0`. Null binds an ephemeral dual-stack port.
@@ -33,12 +109,9 @@ pub struct MoqClientConfig {
 	/// Replace a session's tokens through [`MoqSession::tokens`].
 	#[uniffi(default = [])]
 	pub tokens: Vec<String>,
-	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
-	#[uniffi(default = None)]
-	pub timeout: Option<Duration>,
-	/// Wait forever for a connect instead. Refused with `timeout` set.
-	#[uniffi(default = false)]
-	pub timeout_unlimited: bool,
+	/// How long one connect may take, dial and handshake together. `Default` uses the native
+	/// default, `Duration` sets a value (zero is refused), and `Unlimited` removes the local bound.
+	pub timeout: MoqBound,
 	/// Happy Eyeballs: how long before the next resolved address is also dialed. 0 dials
 	/// every address at once.
 	#[uniffi(default = None)]
@@ -50,7 +123,6 @@ pub struct MoqClientConfig {
 	#[uniffi(default)]
 	pub tls: MoqClientTls,
 	/// QUIC transport tuning.
-	#[uniffi(default)]
 	pub quic: MoqQuicConfig,
 	/// The WebSocket fallback, raced against QUIC for networks that block UDP.
 	#[uniffi(default)]
@@ -66,16 +138,8 @@ pub struct MoqClientConfig {
 	/// moq-ffi's: `my-app/1.0` advertises `my-app/1.0 moq-ffi/0.4.12 moq-net-rs/0.3.10`.
 	#[uniffi(default = None)]
 	pub implementation: Option<String>,
-	/// The origin whose broadcasts are published to the remote.
-	///
-	/// With neither `publish` nor `consume` set, each session's two sides share one fresh
-	/// origin, so a broadcast announced on it is also discoverable through it. Setting either
-	/// opts out of that and gives the other side its own fresh origin.
-	#[uniffi(default = None)]
-	pub publish: Option<Arc<MoqOriginProducer>>,
-	/// The origin that receives broadcasts consumed from the remote. See `publish`.
-	#[uniffi(default = None)]
-	pub consume: Option<Arc<MoqOriginProducer>>,
+	/// The origins used to publish and consume broadcasts.
+	pub origins: MoqSessionOrigins,
 }
 
 /// How a client handles a session ending or a peer's GOAWAY.
@@ -169,10 +233,11 @@ pub struct MoqClientTls {
 }
 
 /// QUIC transport tuning, mirroring moq-tokio's QUIC config. The WebSocket fallback takes only
-/// `max_streams`, `idle_timeout`, `idle_timeout_unlimited`, and `ping_interval`.
+/// `max_streams`, `idle_timeout`, and `ping_interval`.
 ///
-/// Null fields use the library default, which [`moq_client_defaults`] reports where there is
-/// one; `gso` and `mtu_discovery` leave the choice to the backend.
+/// `Default` bounds use each transport's native default, which [`moq_idle_timeout_defaults`]
+/// reports; `Duration` sets one value for both transports and `Unlimited` removes the local
+/// bound. `gso` and `mtu_discovery` leave the choice to the backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqQuicConfig {
 	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint, and on those
@@ -182,15 +247,10 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped; 0 is refused. Null keeps each
-	/// transport's own default, which [`moq_idle_timeout_defaults`] reports; set, it governs the
-	/// WebSocket fallback too.
-	#[uniffi(default = None)]
-	pub idle_timeout: Option<Duration>,
-	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
-	/// with `idle_timeout` set.
-	#[uniffi(default = false)]
-	pub idle_timeout_unlimited: bool,
+	/// How long an idle connection survives before it is dropped. `Default` keeps each transport's
+	/// own default, which [`moq_idle_timeout_defaults`] reports. `Duration` governs the WebSocket
+	/// fallback too, and `Unlimited` removes the local bound. Zero is refused.
+	pub idle_timeout: MoqBound,
 	/// PING interval; 0 is refused. Null derives it from the effective idle timeout.
 	#[uniffi(default = None)]
 	pub ping_interval: Option<Duration>,
@@ -256,7 +316,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
 		// moq-tokio refuses a zero idle timeout or PING interval itself.
-		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
+		quic.idle_timeout = config.idle_timeout.resolve();
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
@@ -267,18 +327,6 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 			.filter(|enabled| *enabled)
 			.map(|_| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
 		Ok(quic)
-	}
-}
-
-/// A duration `unlimited` turns off, as moq-tokio's `Bound`; setting both is refused.
-fn bound(value: Option<Duration>, unlimited: bool, name: &str) -> Result<Option<moq_tokio::cli::Bound>, MoqError> {
-	match (value, unlimited) {
-		(Some(_), true) => Err(MoqError::Config {
-			reason: format!("{name} and {name}_unlimited are exclusive"),
-		}),
-		(Some(value), false) => Ok(Some(value.into())),
-		(None, true) => Ok(Some(moq_tokio::cli::Bound::NONE)),
-		(None, false) => Ok(None),
 	}
 }
 
@@ -315,12 +363,8 @@ pub struct MoqBackoff {
 	/// Multiplier applied to the delay after each failure. 0 or 1 keeps it constant.
 	#[uniffi(default = None)]
 	pub multiplier: Option<u32>,
-	/// Maximum delay between reconnect attempts. Null uses 5s, and 0 retries at once.
-	#[uniffi(default = None)]
-	pub max: Option<Duration>,
-	/// Lift the cap on the delay, which then grows without bound. Refused with `max` set.
-	#[uniffi(default = false)]
-	pub max_unlimited: bool,
+	/// Maximum delay between reconnect attempts. The default uses 5s, and zero retries at once.
+	pub max: MoqBound,
 	/// Time spent retrying before giving up. Null never gives up, and 0 gives up at the
 	/// first failure.
 	#[uniffi(default = None)]
@@ -336,7 +380,7 @@ impl MoqBackoff {
 		if let Some(multiplier) = self.multiplier {
 			backoff.multiplier = multiplier;
 		}
-		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
+		backoff.max = self.max.resolve();
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
 	}
@@ -385,15 +429,16 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 	let quic = moq_tokio::quic::Config::default().resolve();
 
 	MoqClientConfig {
-		timeout: resolved.timeout,
-		timeout_unlimited: resolved.timeout.is_none(),
+		timeout: resolved
+			.timeout
+			.map(|value| MoqBound::Duration { value })
+			.unwrap_or(MoqBound::Unlimited),
 		race: Some(resolved.race),
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
 			// Unset: QUIC and the WebSocket fallback each keep their own default.
-			idle_timeout: None,
-			idle_timeout_unlimited: false,
+			idle_timeout: MoqBound::Default,
 			// Unset: derived from the idle timeout the peers negotiate.
 			ping_interval: quic.ping_interval,
 			..Default::default()
@@ -406,8 +451,10 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			backoff: MoqBackoff {
 				initial: Some(backoff.initial()),
 				multiplier: Some(backoff.multiplier),
-				max: backoff.max(),
-				max_unlimited: backoff.max().is_none(),
+				max: backoff
+					.max()
+					.map(|value| MoqBound::Duration { value })
+					.unwrap_or(MoqBound::Unlimited),
 				timeout: backoff.timeout(),
 			},
 			goaway: MoqHandover {
@@ -473,8 +520,7 @@ fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqErr
 /// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
 struct Client {
 	client: moq_tokio::Client,
-	publish: Option<Arc<MoqOriginProducer>>,
-	consume: Option<Arc<MoqOriginProducer>>,
+	origins: MoqSessionOrigins,
 }
 
 impl Client {
@@ -492,7 +538,7 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		let tokens = parse_tokens(config.tokens)?;
-		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
+		connect.timeout = config.timeout.resolve();
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 
@@ -543,8 +589,7 @@ impl Client {
 
 		Ok(Self {
 			client,
-			publish: config.publish,
-			consume: config.consume,
+			origins: config.origins,
 		})
 	}
 
@@ -552,7 +597,7 @@ impl Client {
 	fn dial(&self, url: Url) -> Dialing {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
-		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
+		let (publish, subscribe) = crate::origin::resolve_pair(&self.origins);
 
 		let connecting = self
 			.client

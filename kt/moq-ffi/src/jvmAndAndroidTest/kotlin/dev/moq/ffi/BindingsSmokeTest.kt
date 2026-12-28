@@ -4,12 +4,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.runTest
+import uniffi.moq.MoqBound
 import uniffi.moq.MoqClient
 import uniffi.moq.MoqClientConfig
 import uniffi.moq.MoqException
 import uniffi.moq.MoqOriginConfig
 import uniffi.moq.MoqOriginProducer
+import uniffi.moq.MoqQuicConfig
 import uniffi.moq.MoqReconnectMode
+import uniffi.moq.MoqSessionOrigins
 
 /**
  * Validates the native lib loads and the raw UniFFI surface is usable, with no dependency on the
@@ -18,12 +21,20 @@ import uniffi.moq.MoqReconnectMode
 class BindingsSmokeTest {
     @Test
     fun `client constructs and connect fails fast on a bad url`() = runTest {
-        MoqClient(MoqClientConfig(mode = MoqReconnectMode.Once)).use { client ->
-            client.cancel()
-            assertFailsWith<MoqException> {
-                client.connect("https://localhost:0/test")
+        MoqClient(
+                MoqClientConfig(
+                    mode = MoqReconnectMode.Once,
+                    timeout = MoqBound.Default,
+                    quic = MoqQuicConfig(idleTimeout = MoqBound.Default),
+                    origins = MoqSessionOrigins.Separate(),
+                )
+            )
+            .use { client ->
+                client.cancel()
+                assertFailsWith<MoqException> {
+                    client.connect("https://localhost:0/test")
+                }
             }
-        }
     }
 
     @Test

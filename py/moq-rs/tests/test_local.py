@@ -824,10 +824,10 @@ def test_default_subscription_skips_superseded_groups_at_once():
 
 
 def test_backoff_keeps_its_positional_timeout():
-    """``max_unlimited`` is keyword-only, so the fourth positional argument is still ``timeout``."""
+    """The fourth positional argument remains ``timeout`` and max uses a bound enum."""
     backoff = moq.Backoff(None, None, None, timedelta(seconds=3))._ffi()
-    assert (backoff.timeout, backoff.max_unlimited) == (timedelta(seconds=3), False)
-    assert moq.Backoff(max_unlimited=True)._ffi().max_unlimited
+    assert (backoff.timeout, backoff.max) == (timedelta(seconds=3), moq.Bound.DEFAULT())
+    assert moq.Backoff(max=moq.Bound.UNLIMITED())._ffi().max == moq.Bound.UNLIMITED()
 
 
 def test_string_sequences_refuse_a_bare_string():

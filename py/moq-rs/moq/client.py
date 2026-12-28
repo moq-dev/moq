@@ -7,6 +7,7 @@ from datetime import timedelta
 from typing import NamedTuple, cast
 
 from moq_ffi import (
+    MoqBound,
     MoqClient,
     MoqClientConfig,
     MoqCongestionControl,
@@ -15,11 +16,12 @@ from moq_ffi import (
     MoqReconnectMode,
     MoqRedirect,
     MoqRestart,
+    MoqSessionOrigins,
     moq_idle_timeout_defaults,
     moq_versions,
 )
 
-from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _implementation, _strs
+from ._records import Backoff, ClientTls, QuicConfig, WebSocketConfig, _bound, _implementation, _strs
 from .origin import AnnounceConsumer, Following, OriginConsumer, OriginProducer, Route
 from .session import Session
 from .subscribe import BroadcastConsumer
@@ -30,6 +32,27 @@ IdleTimeouts = MoqIdleTimeouts
 Redirect = MoqRedirect
 Handover = MoqHandover
 Restart = MoqRestart
+
+
+class SessionOrigins:
+    """Constructors for the publishing and consuming origin topology."""
+
+    @staticmethod
+    def SEPARATE(
+        publish: OriginProducer | None = None,
+        consume: OriginProducer | None = None,
+    ) -> MoqSessionOrigins:
+        return cast(
+            MoqSessionOrigins,
+            MoqSessionOrigins.SEPARATE(
+                publish=None if publish is None else publish._inner,
+                consume=None if consume is None else consume._inner,
+            ),
+        )
+
+    @staticmethod
+    def SHARED(origin: OriginProducer) -> MoqSessionOrigins:
+        return cast(MoqSessionOrigins, MoqSessionOrigins.SHARED(origin._inner))
 
 
 class ReconnectMode:
@@ -81,8 +104,7 @@ def idle_timeout_defaults() -> IdleTimeouts:
 class Client:
     """High-level MoQ client with automatic origin wiring.
 
-    In simple mode (no origin provided), both sides share one origin, so a broadcast
-    announced here is also discoverable here:
+    In simple mode (no origin provided), publishing and consuming use isolated origins:
 
         async with Client("https://relay.example.com") as client:
             async for event in client.announced():
@@ -91,7 +113,7 @@ class Client:
     In advanced mode, provide your own origin for full control:
 
         origin = OriginProducer()
-        client = Client("https://relay.example.com", publish=origin, consume=origin)
+        client = Client("https://relay.example.com", origins=SessionOrigins.SHARED(origin))
 
     The WebSocket fallback races QUIC for ``http(s)`` URLs after a 200 ms head start.
     Pass ``websocket=WebSocketConfig(enabled=False)`` against a QUIC-only relay, or a
@@ -124,7 +146,7 @@ class Client:
     every token rides AUTH. Replace them before they expire through :meth:`tokens`.
 
     ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
-    ``timeout_unlimited=True`` waits forever instead.
+    ``timeout=Bound.UNLIMITED()`` waits forever instead.
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
@@ -140,8 +162,7 @@ class Client:
         bind: str | None = None,
         versions: Sequence[str] = (),
         tokens: Sequence[str] = (),
-        timeout: timedelta | None = None,
-        timeout_unlimited: bool = False,
+        timeout: timedelta | MoqBound | None = None,
         race: timedelta | None = None,
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
@@ -150,18 +171,14 @@ class Client:
         mode: MoqReconnectMode | None = None,
         healthy: timedelta | None = None,
         implementation: str | None = None,
-        publish: OriginProducer | None = None,
-        consume: OriginProducer | None = None,
+        origins: MoqSessionOrigins | None = None,
     ) -> None:
         self._url = url
-        # With neither side given, moq-ffi wires one shared origin to both, so a broadcast
-        # announced here is discoverable via announced() (loopback).
         self._config = MoqClientConfig(
             bind=bind,
             versions=_strs(versions, "versions"),
             tokens=_strs(tokens, "tokens"),
-            timeout=timeout,
-            timeout_unlimited=timeout_unlimited,
+            timeout=_bound(timeout),
             race=race,
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
@@ -170,8 +187,7 @@ class Client:
             mode=mode or ReconnectMode.REDIAL(),
             healthy=healthy,
             implementation=_implementation(implementation),
-            publish=None if publish is None else publish._inner,
-            consume=None if consume is None else consume._inner,
+            origins=origins or SessionOrigins.SEPARATE(),
         )
 
         # Connecting while a bare MoqClient, until exit.
@@ -258,8 +274,7 @@ def connect(
     bind: str | None = None,
     versions: Sequence[str] = (),
     tokens: Sequence[str] = (),
-    timeout: timedelta | None = None,
-    timeout_unlimited: bool = False,
+    timeout: timedelta | MoqBound | None = None,
     race: timedelta | None = None,
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
@@ -268,8 +283,7 @@ def connect(
     mode: MoqReconnectMode | None = None,
     healthy: timedelta | None = None,
     implementation: str | None = None,
-    publish: OriginProducer | None = None,
-    consume: OriginProducer | None = None,
+    origins: MoqSessionOrigins | None = None,
 ) -> Client:
     """Shorthand for constructing a :class:`Client`.
 
@@ -284,7 +298,6 @@ def connect(
         versions=versions,
         tokens=tokens,
         timeout=timeout,
-        timeout_unlimited=timeout_unlimited,
         race=race,
         resolution_delay=resolution_delay,
         tls=tls,
@@ -293,6 +306,5 @@ def connect(
         mode=mode,
         healthy=healthy,
         implementation=implementation,
-        publish=publish,
-        consume=consume,
+        origins=origins,
     )

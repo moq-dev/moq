@@ -7,8 +7,9 @@ fn fast_backoff() -> MoqBackoff {
 	MoqBackoff {
 		initial: Some(Duration::from_millis(50)),
 		multiplier: Some(2),
-		max: Some(Duration::from_millis(200)),
-		max_unlimited: false,
+		max: MoqBound::Duration {
+			value: Duration::from_millis(200),
+		},
 		timeout: None,
 	}
 }
@@ -43,7 +44,10 @@ async fn server_client_run_end(version: &str) {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -65,7 +69,10 @@ async fn server_client_run_end(version: &str) {
 		assert_eq!(request.query().as_deref(), Some("foo=bar"));
 		let core = format!("moq-ffi/{} {}", env!("CARGO_PKG_VERSION"), moq_net::IMPLEMENTATION);
 		assert_eq!(request.peer_implementation(), Some(format!("app/1 wrapper/2 {core}")));
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	// Client side: connect, subscribe via a consume origin.
@@ -74,7 +81,10 @@ async fn server_client_run_end(version: &str) {
 		versions: vec![version.into()],
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		implementation: Some("app/1 wrapper/2".into()),
 		..Default::default()
 	})
@@ -248,8 +258,7 @@ async fn a_proxy_origin_relays_between_sessions() {
 		versions: vec![LITE_07.into()],
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(relay.clone()),
-		consume: Some(relay.clone()),
+		origins: MoqSessionOrigins::Shared { origin: relay.clone() },
 		..Default::default()
 	})
 	.unwrap();
@@ -268,7 +277,12 @@ async fn a_proxy_origin_relays_between_sessions() {
 				.await
 				.expect("accept errored")
 				.expect("accept returned None");
-			sessions.push(request.accept(None, None).await.expect("handshake failed"));
+			sessions.push(
+				request
+					.accept(MoqSessionOrigins::default())
+					.await
+					.expect("handshake failed"),
+			);
 		}
 		sessions
 	});
@@ -278,8 +292,7 @@ async fn a_proxy_origin_relays_between_sessions() {
 			versions: vec![LITE_07.into()],
 			tls: insecure_tls(),
 			bind: Some("127.0.0.1:0".into()),
-			publish,
-			consume,
+			origins: MoqSessionOrigins::Separate { publish, consume },
 			..Default::default()
 		})
 		.unwrap()
@@ -335,11 +348,9 @@ async fn server_client_roundtrip_auto_origin() {
 	// Same shape as `server_client_roundtrip` but the client config omits
 	// origins: the auto-created origin sides on
 	// `MoqClientSession` are what drive publishing and subscribing.
-	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
 		..Default::default()
 	})
 	.unwrap();
@@ -357,7 +368,10 @@ async fn server_client_roundtrip_auto_origin() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	// No configured origins, so this uses the auto-origin path.
@@ -372,7 +386,6 @@ async fn server_client_roundtrip_auto_origin() {
 		.expect("connect timed out")
 		.expect("connect failed");
 
-	let publisher = cs.publish();
 	let consumer = cs.consume();
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
@@ -380,8 +393,9 @@ async fn server_client_roundtrip_auto_origin() {
 		.expect("server accept timed out")
 		.expect("server accept task panicked");
 
-	// Server publishes; client receives via the auto consumer.
-	let broadcast = create_announced(&server_origin, "hello");
+	// The server's default accepted-session origins are separate. Its publish side still reaches
+	// the client over the session, while the server's own consumer cannot see it as a loopback.
+	let broadcast = create_announced(&server_session.publish(), "hello");
 	let init = opus_head();
 	let media = MoqMediaTrackProducer::audio(
 		&broadcast,
@@ -394,17 +408,28 @@ async fn server_client_roundtrip_auto_origin() {
 	let announcement = next_announced(&announced).await;
 	assert_eq!(announcement.prefix, "hello");
 
-	// With neither side wired, both share one origin, so a broadcast announced on this
-	// session's publisher is discoverable through its own consumer.
-	let local_broadcast = create_announced(&publisher, "local-only");
-	// Visibility is asynchronous, so wait for the announcement rather than requesting.
-	let local_announced = consumer.follow("local-only".into(), None).unwrap();
-	kio::clock::timeout(TIMEOUT, local_announced.available())
-		.await
-		.expect("timed out waiting for the loopback broadcast")
-		.expect("an auto-origin session should discover its own announcement")
-		.unwrap();
-	local_broadcast.close().unwrap();
+	// The default session topology is isolated in both directions. A local route on the
+	// client or accepted server session must not become visible through that session's consumer.
+	let client_local = create_announced(&cs.publish(), "client-only");
+	let client_follow = consumer.follow("client-only".into(), None).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(100), client_follow.available())
+			.await
+			.is_err(),
+		"the default client origins must not loop back"
+	);
+	client_local.close().unwrap();
+
+	let server_consumer = server_session.consume();
+	let server_local = create_announced(&server_session.publish(), "server-only");
+	let server_follow = server_consumer.follow("server-only".into(), None).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(100), server_follow.available())
+			.await
+			.is_err(),
+		"the default accepted-session origins must not loop back"
+	);
+	server_local.close().unwrap();
 
 	media.finish().unwrap();
 	broadcast.close().unwrap();
@@ -438,12 +463,17 @@ async fn client_connects_with_every_knob_set() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client = MoqClient::new(MoqClientConfig {
 		bind: Some("127.0.0.1:0".into()),
-		timeout: Some(Duration::from_secs(5)),
+		timeout: MoqBound::Duration {
+			value: Duration::from_secs(5),
+		},
 		race: Some(Duration::ZERO),
 		resolution_delay: Some(Duration::ZERO),
 		tls: MoqClientTls {
@@ -453,8 +483,9 @@ async fn client_connects_with_every_knob_set() {
 		},
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
-			idle_timeout: Some(Duration::from_secs(5)),
-			idle_timeout_unlimited: false,
+			idle_timeout: MoqBound::Duration {
+				value: Duration::from_secs(5),
+			},
 			ping_interval: None,
 			gso: Some(false),
 			mtu_discovery: Some(true),
@@ -513,7 +544,7 @@ async fn connect_names_a_failing_first_dial() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		timeout: Some(DIAL),
+		timeout: MoqBound::Duration { value: DIAL },
 		websocket: MoqWebSocketConfig {
 			enabled: Some(false),
 			..Default::default()
@@ -576,7 +607,7 @@ async fn a_pending_connect_blocks_no_other_on_its_client() {
 		.expect("the second dial waited on the first")
 		.unwrap()
 		.unwrap();
-	let _accepted = kio::clock::timeout(TIMEOUT, request.accept(None, None))
+	let _accepted = kio::clock::timeout(TIMEOUT, request.accept(MoqSessionOrigins::default()))
 		.await
 		.unwrap()
 		.unwrap();
@@ -661,7 +692,7 @@ async fn session_state_reports_an_accepted_session() {
 		.unwrap()
 		.unwrap()
 		.unwrap();
-	let accepted = kio::clock::timeout(TIMEOUT, request.accept(None, None))
+	let accepted = kio::clock::timeout(TIMEOUT, request.accept(MoqSessionOrigins::default()))
 		.await
 		.unwrap()
 		.unwrap();
@@ -730,7 +761,10 @@ async fn client_reconnects_and_resumes_announcements() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -754,7 +788,10 @@ async fn client_reconnects_and_resumes_announcements() {
 			.await
 			.expect("first accept errored")
 			.expect("first accept returned None");
-		let first = first.accept(None, None).await.expect("first handshake failed");
+		let first = first
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("first handshake failed");
 		if first_tx.send(first).is_err() {
 			panic!("test body gone");
 		}
@@ -765,14 +802,20 @@ async fn client_reconnects_and_resumes_announcements() {
 			.await
 			.expect("second accept errored")
 			.expect("second accept returned None");
-		second.accept(None, None).await.expect("second handshake failed")
+		second
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("second handshake failed")
 	});
 
 	let client_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		// Fast retries so the test doesn't wait out the default backoff.
 		mode: crate::session::redial_mode(fast_backoff()),
 		..Default::default()
@@ -879,7 +922,10 @@ async fn one_shot_client_close_surfaces_through_closed() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client = MoqClient::new(MoqClientConfig {
@@ -1010,7 +1056,10 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client = MoqClient::new(MoqClientConfig {
@@ -1098,7 +1147,10 @@ async fn one_shot_peers() -> (Arc<MoqSession>, Arc<MoqSession>, Arc<MoqServer>) 
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client = MoqClient::new(MoqClientConfig {

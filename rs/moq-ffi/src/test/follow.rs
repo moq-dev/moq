@@ -36,7 +36,10 @@ async fn follow_follows_a_minted_replacement() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -49,7 +52,12 @@ async fn follow_follows_a_minted_replacement() {
 	let accept = tokio::spawn(async move {
 		let mut sessions = Vec::new();
 		while let Ok(Some(request)) = accepting.accept().await {
-			sessions.push(request.accept(None, None).await.expect("handshake failed"));
+			sessions.push(
+				request
+					.accept(MoqSessionOrigins::default())
+					.await
+					.expect("handshake failed"),
+			);
 		}
 		sessions
 	});
@@ -67,7 +75,10 @@ async fn follow_follows_a_minted_replacement() {
 		let client = MoqClient::new(MoqClientConfig {
 			tls: insecure_tls(),
 			bind: Some("127.0.0.1:0".into()),
-			consume: Some(viewer.clone()),
+			origins: MoqSessionOrigins::Separate {
+				publish: None,
+				consume: Some(viewer.clone()),
+			},
 			versions: vec!["moq-lite-06".into()],
 			..Default::default()
 		})
@@ -311,7 +322,10 @@ async fn a_minted_identity_pins_request_and_follow() {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		versions: versions.clone(),
-		publish: Some(server_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -322,7 +336,10 @@ async fn a_minted_identity_pins_request_and_follow() {
 	let accepting = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accepting.accept().await.unwrap().expect("a session");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 	let broadcast = create_announced(&server_origin, "live");
 
@@ -331,7 +348,10 @@ async fn a_minted_identity_pins_request_and_follow() {
 		tls: insecure_tls(),
 		versions,
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(viewer.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(viewer.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();

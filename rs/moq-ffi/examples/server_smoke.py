@@ -26,7 +26,14 @@ import moq
 
 
 async def main() -> int:
-    server = moq.MoqServer(moq.MoqServerConfig(bind="127.0.0.1:0", tls=moq.MoqServerTls(generate=["localhost"])))
+    server = moq.MoqServer(
+        moq.MoqServerConfig(
+            bind="127.0.0.1:0",
+            tls=moq.MoqServerTls(generate=["localhost"]),
+            quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
+            origins=moq.MoqSessionOrigins.SEPARATE(),
+        )
+    )
 
     addr = await server.listen()
     print(f"server bound on {addr}")
@@ -34,7 +41,7 @@ async def main() -> int:
     async def accept_one() -> moq.MoqSession:
         request = await server.accept()
         assert request is not None, "server.accept() returned None"
-        return await request.accept()
+        return await request.accept(moq.MoqSessionOrigins.SEPARATE())
 
     accept_task = asyncio.create_task(accept_one())
 
@@ -42,7 +49,10 @@ async def main() -> int:
         moq.MoqClientConfig(
             bind="127.0.0.1:0",
             tls=moq.MoqClientTls(insecure=True),
+            timeout=moq.MoqBound.DEFAULT(),
+            quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
             mode=moq.MoqReconnectMode.ONCE(),
+            origins=moq.MoqSessionOrigins.SEPARATE(),
         )
     )
 

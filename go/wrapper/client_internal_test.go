@@ -19,10 +19,14 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	// The wrapper supplies its own product token and the native default redial policy.
 	if !reflect.DeepEqual(got, ffi.MoqClientConfig{
 		Implementation: &implementation,
+		Timeout:        ffi.MoqBoundDefault{},
+		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
 		Mode: ffi.MoqReconnectModeRedial{
+			Backoff: ffi.MoqBackoff{Max: ffi.MoqBoundDefault{}},
 			Goaway:  ffi.MoqHandover{Redirect: ffi.MoqRedirectSameHost},
 			Restart: ffi.MoqRestartRedial,
 		},
+		Origins: ffi.MoqSessionOriginsSeparate{},
 	}) {
 		t.Errorf("ClientConfig{}.ffi() = %+v, want the native defaults", got)
 	}
@@ -31,7 +35,7 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ffi() failed: %v", err)
 	}
-	if got.Timeout == nil || *got.Timeout != 0 || got.Quic.PingInterval == nil || *got.Quic.PingInterval != 0 {
+	if got.Timeout != (ffi.MoqBoundDuration{Value: 0}) || got.Quic.PingInterval == nil || *got.Quic.PingInterval != 0 {
 		t.Errorf("an explicit zero duration was dropped: timeout %v, ping interval %v", got.Timeout, got.Quic.PingInterval)
 	}
 
@@ -45,7 +49,11 @@ func TestServerConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerConfig{}.ffi() failed: %v", err)
 	}
-	if !reflect.DeepEqual(got, ffi.MoqServerConfig{Implementation: &implementation}) {
+	if !reflect.DeepEqual(got, ffi.MoqServerConfig{
+		Implementation: &implementation,
+		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
+		Origins:        ffi.MoqSessionOriginsSeparate{},
+	}) {
 		t.Errorf("ServerConfig{}.ffi() = %+v, want the native defaults", got)
 	}
 }

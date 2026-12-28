@@ -2,6 +2,7 @@ package moq
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -33,6 +34,42 @@ func productTokens(prefix string) *string {
 		tokens = prefix + " " + implementation
 	}
 	return &tokens
+}
+
+// bound converts the frozen Go wrapper's duration plus unlimited pair to the
+// enum used by the current FFI. Keeping the pair here preserves source
+// compatibility for the wrapper while ensuring the native API sees one value.
+func bound(value *time.Duration, unlimited bool, name string) (ffi.MoqBound, error) {
+	if err := bridge.NonNegative(value, name); err != nil {
+		return nil, err
+	}
+	if value != nil && unlimited {
+		return nil, ffi.NewMoqErrorConfig(fmt.Sprintf("%s and %s_unlimited are mutually exclusive", name, name))
+	}
+	if unlimited {
+		return ffi.MoqBoundUnlimited{}, nil
+	}
+	if value != nil {
+		return ffi.MoqBoundDuration{Value: *value}, nil
+	}
+	return ffi.MoqBoundDefault{}, nil
+}
+
+func sessionOrigins(publish, consume *OriginProducer) ffi.MoqSessionOrigins {
+	if publish != nil && consume != nil && publish.inner == consume.inner {
+		return ffi.MoqSessionOriginsShared{Origin: publish.inner}
+	}
+	return ffi.MoqSessionOriginsSeparate{
+		Publish: optionalOrigin(publish),
+		Consume: optionalOrigin(consume),
+	}
+}
+
+func optionalOrigin(origin *OriginProducer) **ffi.MoqOriginProducer {
+	if origin == nil {
+		return nil
+	}
+	return &origin.inner
 }
 
 // ClientConfig configures a client created with Dial, mirroring moq-ffi's
@@ -77,8 +114,8 @@ type ClientConfig struct {
 	// Backoff paces the automatic reconnect.
 	Backoff Backoff
 	// Publish is the origin whose broadcasts are published to the remote.
-	// With neither Publish nor Consume set, both sides share one fresh origin,
-	// so a broadcast announced here is also discoverable here.
+	// Publish and Consume are retained for source compatibility. With neither
+	// set, the directions are isolated and each gets its own native origin.
 	Publish *OriginProducer
 	// Consume is the origin that receives broadcasts consumed from the remote.
 	Consume *OriginProducer
@@ -140,8 +177,8 @@ type QUICConfig struct {
 }
 
 func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
-	// The generated converter panics on a negative duration.
-	if err := bridge.NonNegative(q.IdleTimeout, "QUIC idle timeout"); err != nil {
+	idle, err := bound(q.IdleTimeout, q.IdleTimeoutUnlimited, "QUIC idle timeout")
+	if err != nil {
 		return ffi.MoqQuicConfig{}, err
 	}
 	if err := bridge.NonNegative(q.PingInterval, "QUIC ping interval"); err != nil {
@@ -150,12 +187,11 @@ func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
 	// The native side refuses zero streams and an empty qlog directory, and reads a null
 	// keylog as off, so Go's zero values map to null.
 	cfg := ffi.MoqQuicConfig{
-		IdleTimeout:          q.IdleTimeout,
-		IdleTimeoutUnlimited: q.IdleTimeoutUnlimited,
-		PingInterval:         q.PingInterval,
-		Gso:                  q.GSO,
-		MtuDiscovery:         q.MTUDiscovery,
-		CongestionControl:    optional(q.CongestionControl),
+		IdleTimeout:       idle,
+		PingInterval:      q.PingInterval,
+		Gso:               q.GSO,
+		MtuDiscovery:      q.MTUDiscovery,
+		CongestionControl: optional(q.CongestionControl),
 	}
 	if q.MaxStreams != 0 {
 		cfg.MaxStreams = &q.MaxStreams
@@ -189,7 +225,6 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		name  string
 		value *time.Duration
 	}{
-		{"connect timeout", c.Timeout},
 		{"race", c.Race},
 		{"resolution delay", c.ResolutionDelay},
 		{"websocket delay", c.WebSocket.Delay},
@@ -197,6 +232,10 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		if err := bridge.NonNegative(d.value, d.name); err != nil {
 			return ffi.MoqClientConfig{}, err
 		}
+	}
+	timeout, err := bound(c.Timeout, c.TimeoutUnlimited, "connect timeout")
+	if err != nil {
+		return ffi.MoqClientConfig{}, err
 	}
 	// Go's empty string is the native null: none of these fields accepts "".
 	str := func(s string) *string {
@@ -218,13 +257,12 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		mode = ffi.MoqReconnectModeOnce{}
 	}
 	cfg := ffi.MoqClientConfig{
-		Bind:             str(c.Bind),
-		Versions:         c.Versions,
-		Tokens:           c.Tokens,
-		Timeout:          c.Timeout,
-		TimeoutUnlimited: c.TimeoutUnlimited,
-		Race:             c.Race,
-		ResolutionDelay:  c.ResolutionDelay,
+		Bind:            str(c.Bind),
+		Versions:        c.Versions,
+		Tokens:          c.Tokens,
+		Timeout:         timeout,
+		Race:            c.Race,
+		ResolutionDelay: c.ResolutionDelay,
 		Tls: ffi.MoqClientTls{
 			Insecure:     c.TLS.Insecure,
 			Roots:        c.TLS.Roots,
@@ -238,12 +276,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
 		Mode:           mode,
 		Implementation: productTokens(c.Implementation),
-	}
-	if c.Publish != nil {
-		cfg.Publish = &c.Publish.inner
-	}
-	if c.Consume != nil {
-		cfg.Consume = &c.Consume.inner
+		Origins:        sessionOrigins(c.Publish, c.Consume),
 	}
 	return cfg, nil
 }
@@ -268,14 +301,18 @@ type Backoff struct {
 
 // ffi refuses a negative duration, which the generated converter would panic on.
 func (b Backoff) ffi() (ffi.MoqBackoff, error) {
-	out := ffi.MoqBackoff{Initial: b.Initial, Max: b.Max, MaxUnlimited: b.MaxUnlimited, Timeout: b.Timeout}
+	max, err := bound(b.Max, b.MaxUnlimited, "backoff max")
+	if err != nil {
+		return ffi.MoqBackoff{}, err
+	}
+	out := ffi.MoqBackoff{Initial: b.Initial, Max: max, Timeout: b.Timeout}
 	if b.Multiplier != 0 {
 		out.Multiplier = &b.Multiplier
 	}
 	for _, d := range []struct {
 		name  string
 		value *time.Duration
-	}{{"backoff initial", b.Initial}, {"backoff max", b.Max}, {"backoff timeout", b.Timeout}} {
+	}{{"backoff initial", b.Initial}, {"backoff timeout", b.Timeout}} {
 		if err := bridge.NonNegative(d.value, d.name); err != nil {
 			return out, err
 		}
@@ -284,8 +321,7 @@ func (b Backoff) ffi() (ffi.MoqBackoff, error) {
 }
 
 // Client is a connected MoQ client with automatic origin wiring. When no origin
-// is configured, both sides share one origin, so a broadcast announced here is
-// also discoverable here.
+// is configured, publishing and consuming use isolated origins.
 type Client struct {
 	inner     *ffi.MoqClient
 	publisher *OriginProducer

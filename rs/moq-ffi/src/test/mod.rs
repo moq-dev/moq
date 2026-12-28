@@ -17,8 +17,8 @@ use crate::json::{
 };
 use crate::media::*;
 use crate::session::{
-	MoqBackoff, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqWebSocketConfig, moq_client_defaults,
-	moq_versions,
+	MoqBackoff, MoqBound, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqSessionOrigins,
+	MoqWebSocketConfig, moq_client_defaults, moq_versions,
 };
 use crate::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use moq_net::frame::Frame;
@@ -609,7 +609,7 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 			.await
 			.unwrap()
 			.unwrap()
-			.accept(None, None)
+			.accept(MoqSessionOrigins::default())
 			.await
 			.unwrap()
 	});

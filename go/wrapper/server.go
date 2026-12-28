@@ -64,17 +64,12 @@ func (r *Request) Transport() Transport {
 
 // Accept completes the handshake, inheriting the server's origins wherever an argument is nil
 // (a fresh one per session when the server has none). Hold the session to keep the connection
-// alive.
+// alive. The pair remains for source compatibility and is lowered to the FFI's
+// SessionOrigins enum.
 func (r *Request) Accept(ctx context.Context, publish, consume *OriginProducer) (*Session, error) {
-	var ffiPublish, ffiConsume **ffi.MoqOriginProducer
-	if publish != nil {
-		ffiPublish = &publish.inner
-	}
-	if consume != nil {
-		ffiConsume = &consume.inner
-	}
+	origins := sessionOrigins(publish, consume)
 	inner, err := bridge.CallHandle(ctx, r.inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
-		return r.inner.Accept(ctx, ffiPublish, ffiConsume)
+		return r.inner.Accept(ctx, origins)
 	})
 	if err != nil {
 		return nil, err
@@ -120,8 +115,8 @@ type ServerConfig struct {
 	// advertised ahead of this module's, as ClientConfig.Implementation is.
 	Implementation string
 	// Publish is the origin whose broadcasts are served to every incoming
-	// session: create routes on it to publish. With neither Publish nor Consume
-	// set, each session gets its own fresh origin.
+	// session: create routes on it to publish. Publish and Consume are retained
+	// for source compatibility. With neither set, directions are isolated.
 	Publish *OriginProducer
 	// Consume is the origin that receives broadcasts published by incoming
 	// sessions. Pass the publish origin here too, created with OriginConfig.Proxy,
@@ -154,16 +149,11 @@ func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
 		},
 		Quic:           quic,
 		Implementation: productTokens(c.Implementation),
+		Origins:        sessionOrigins(c.Publish, c.Consume),
 	}
 	// Go's empty string is the native null, which binds the default address.
 	if c.Bind != "" {
 		cfg.Bind = &c.Bind
-	}
-	if c.Publish != nil {
-		cfg.Publish = &c.Publish.inner
-	}
-	if c.Consume != nil {
-		cfg.Consume = &c.Consume.inner
 	}
 	return cfg, nil
 }

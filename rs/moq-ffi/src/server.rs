@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use crate::error::MoqError;
 use crate::ffi::{OneShot, Poisonable, Task};
-use crate::origin::MoqOriginProducer;
-use crate::session::{MoqQuicConfig, MoqSession};
+use crate::session::{MoqQuicConfig, MoqSession, MoqSessionOrigins};
 
 /// Configuration for [`MoqServer::new`], mirroring moq-tokio's server config.
 ///
-/// Every field has a default, so set only what you need. The TLS identity needs one of
-/// `tls.generate` or a `tls.cert`/`tls.key` pair.
+/// The generated binding constructor requires `quic` and `origins`, while the other fields have
+/// defaults. The TLS identity needs one of `tls.generate` or a `tls.cert`/`tls.key` pair.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqServerConfig {
 	/// Address to bind, e.g. `127.0.0.1:4443`, `[::]:443`, or `localhost:0`. Null binds `[::]:443`.
@@ -26,21 +25,13 @@ pub struct MoqServerConfig {
 	#[uniffi(default)]
 	pub tls: MoqServerTls,
 	/// QUIC transport tuning.
-	#[uniffi(default)]
 	pub quic: MoqQuicConfig,
 	/// Your own `name/version` product tokens, space-separated, advertised in SETUP ahead of
 	/// moq-ffi's, as [`MoqClientConfig::implementation`](crate::session::MoqClientConfig::implementation) does.
 	#[uniffi(default = None)]
 	pub implementation: Option<String>,
-	/// The origin whose broadcasts are served to incoming sessions.
-	///
-	/// With neither `publish` nor `consume` set, each session's two sides share one fresh
-	/// origin. A [`MoqRequest`] can override either side in [`accept`](MoqRequest::accept).
-	#[uniffi(default = None)]
-	pub publish: Option<Arc<MoqOriginProducer>>,
-	/// The origin that receives broadcasts published by incoming sessions. See `publish`.
-	#[uniffi(default = None)]
-	pub consume: Option<Arc<MoqOriginProducer>>,
+	/// The origins used to serve and receive broadcasts for incoming sessions.
+	pub origins: MoqSessionOrigins,
 }
 
 /// The served TLS identity for a [`MoqServerConfig`].
@@ -66,13 +57,6 @@ struct Settings {
 	quic: moq_tokio::quic::Config,
 }
 
-/// The origins served to incoming sessions, held until the server is cancelled.
-#[derive(Clone)]
-struct Origins {
-	publish: Option<Arc<MoqOriginProducer>>,
-	consume: Option<Arc<MoqOriginProducer>>,
-}
-
 /// Where a server is in its lifecycle.
 enum Phase {
 	/// Nothing bound yet, or the last listen failed or was cancelled.
@@ -88,13 +72,13 @@ enum Phase {
 
 /// A server with no accept loop of its own.
 struct Idle {
-	origins: Origins,
+	origins: MoqSessionOrigins,
 	/// The loop a dropped `listen` started, stopped but maybe still releasing its sockets.
 	stopping: Option<Stopping>,
 }
 
 impl Idle {
-	fn new(origins: Origins) -> Self {
+	fn new(origins: MoqSessionOrigins) -> Self {
 		Self {
 			origins,
 			stopping: None,
@@ -135,7 +119,7 @@ struct Listening {
 	/// The requests the loop accepted, read by one `accept` at a time.
 	queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<moq_tokio::server::Request>>>,
 	certificates: moq_tokio::tls::Certificates,
-	origins: Origins,
+	origins: MoqSessionOrigins,
 }
 
 impl Listening {
@@ -241,7 +225,7 @@ async fn serve(
 }
 
 impl Settings {
-	fn new(config: MoqServerConfig) -> Result<(Self, Origins), MoqError> {
+	fn new(config: MoqServerConfig) -> Result<(Self, MoqSessionOrigins), MoqError> {
 		let mut listen = moq_tokio::listen::Config::default();
 		let implementation = crate::session::implementation(config.implementation.as_deref())?;
 		if let Some(bind) = config.bind {
@@ -261,10 +245,7 @@ impl Settings {
 			reason: err.to_string(),
 		})?;
 
-		let origins = Origins {
-			publish: config.publish,
-			consume: config.consume,
-		};
+		let origins = config.origins;
 		let settings = Self {
 			listen,
 			implementation,
@@ -301,7 +282,7 @@ impl MoqServer {
 	fn start(
 		&self,
 		phase: &mut Phase,
-		origins: Origins,
+		origins: MoqSessionOrigins,
 	) -> Result<
 		(
 			tokio::sync::oneshot::Receiver<Result<String, MoqError>>,
@@ -458,7 +439,7 @@ impl MoqServer {
 			Err(driver) => return cancelled(driver).await,
 		};
 		match request? {
-			Some(request) => Ok(Some(MoqRequest::new(request, origins.publish, origins.consume))),
+			Some(request) => Ok(Some(MoqRequest::new(request, origins))),
 			None => {
 				driver.finished().await?;
 				Ok(None)
@@ -504,8 +485,7 @@ impl MoqServer {
 
 struct RequestState {
 	request: OneShot<moq_tokio::server::Request>,
-	publish: Option<Arc<MoqOriginProducer>>,
-	consume: Option<Arc<MoqOriginProducer>>,
+	origins: MoqSessionOrigins,
 }
 
 /// The network transport carrying a session.
@@ -577,11 +557,7 @@ pub struct MoqRequest {
 }
 
 impl MoqRequest {
-	fn new(
-		request: moq_tokio::server::Request,
-		publish: Option<Arc<MoqOriginProducer>>,
-		consume: Option<Arc<MoqOriginProducer>>,
-	) -> Arc<Self> {
+	fn new(request: moq_tokio::server::Request, origins: MoqSessionOrigins) -> Arc<Self> {
 		let transport = request.transport().into();
 		let url = request.url().map(|u| u.to_string());
 		let path = request.path().to_string();
@@ -590,8 +566,7 @@ impl MoqRequest {
 		Arc::new(Self {
 			task: Task::new(RequestState {
 				request: OneShot::new(request),
-				publish,
-				consume,
+				origins,
 			}),
 			transport,
 			url,
@@ -666,16 +641,12 @@ impl MoqRequest {
 
 	/// Complete the MoQ handshake and return the established session.
 	///
-	/// A null origin inherits the server's configured origin; a supplied origin replaces it.
-	/// Pass a fresh origin for isolation, or the same fresh origin on both sides to share it.
+	/// Missing sides inherit the server's configured origins, or become distinct fresh origins
+	/// when the server has no origin configured. Pass a fresh origin for isolation, or the same
+	/// fresh origin on both sides with [`MoqSessionOrigins::Shared`] to share it.
 	/// Returns `AlreadyResponded` after a response, the response's error if it failed, and
 	/// `Cancelled` after cancellation.
-	#[uniffi::method(default(publish = None, consume = None))]
-	pub async fn accept(
-		&self,
-		publish: Option<Arc<MoqOriginProducer>>,
-		consume: Option<Arc<MoqOriginProducer>>,
-	) -> Result<Arc<MoqSession>, MoqError> {
+	pub async fn accept(&self, origins: MoqSessionOrigins) -> Result<Arc<MoqSession>, MoqError> {
 		let transport = self.transport;
 		// Foreign runtime threads can have a 512 KiB stack. Keep the transport
 		// handshake out of the nested Task::run futures polled on that stack.
@@ -685,10 +656,8 @@ impl MoqRequest {
 					let (request, answering) = state.request.take()?;
 					// Materialize both origin sides so the session can publish/subscribe and the
 					// FFI can hand back a publisher/consumer.
-					let (publish, subscribe) = crate::origin::resolve_pair(
-						publish.as_ref().or(state.publish.as_ref()),
-						consume.as_ref().or(state.consume.as_ref()),
-					);
+					let origins = origins.inherit(&state.origins);
+					let (publish, subscribe) = crate::origin::resolve_pair(&origins);
 					let session = request
 						.with_publisher(&publish.inner)
 						.with_subscriber(subscribe.inner.clone())

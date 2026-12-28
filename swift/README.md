@@ -30,9 +30,9 @@ let client = try Client()
 let session = try await client.connect(to: "https://relay.example.com")
 
 // session.publish and session.consume are always populated: by whatever
-// origin you passed as Client(publish:consume:), or by a fresh
-// auto-created one. The duplex no-config path (the typical client) shares one
-// origin between both sides.
+// origins you passed as Client(publish:consume:), or by two fresh
+// auto-created origins. Pass the same origin to both arguments when the
+// duplex session should share one origin.
 let announced = try session.consume.announced(prefix: "demos")
 for try await event in announced {
     // The listing reports each path once while it stays present, even as its publisher

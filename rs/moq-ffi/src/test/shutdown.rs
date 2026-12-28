@@ -51,7 +51,10 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(server_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: Some(server_origin.clone()),
+			consume: None,
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -63,13 +66,19 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	let accept_server = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accept_server.accept().await.unwrap().expect("accept returned None");
-		request.accept(None, None).await.expect("handshake failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("handshake failed")
 	});
 
 	let client_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -554,7 +563,10 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 			.await
 			.expect("accept errored")
 			.expect("accept returned None");
-		request.accept(None, None).await.expect("accept failed")
+		request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("accept failed")
 	});
 	let session = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await

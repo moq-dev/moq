@@ -382,7 +382,8 @@ static void minted_identity(void)
 	server_config.versions.len = 1;
 	server_config.tls.generate.data = generate;
 	server_config.tls.generate.len = 1;
-	server_config.publish = origin;
+	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	server_config.origins.separate.publish = origin;
 	moq_server *server = NULL;
 	ok(moq_server_new(&server_config, &server), "lite-06 server new");
 	result listening = {0};
@@ -408,7 +409,9 @@ static void minted_identity(void)
 	moq_request *request = await(&accepting, "lite-06 accept");
 	CHECK(request);
 	result serving = {0};
-	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
+	moq_session_origins request_origins = {0};
+	request_origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	moq_task *serve_task = moq_request_accept(request, &request_origins, on_session, &serving);
 	moq_session *served = await(&serving, "lite-06 request accept");
 	moq_session *session = await(&connecting, "lite-06 connect");
 	moq_task_free(accept_task);
@@ -635,7 +638,8 @@ int main(int argc, char **argv)
 	server_config.versions.len = 1;
 	server_config.tls.generate.data = generate;
 	server_config.tls.generate.len = 1;
-	server_config.publish = origin;
+	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	server_config.origins.separate.publish = origin;
 	moq_server *server = NULL;
 	ok(moq_server_new(&server_config, &server), "server new");
 	result listening = {0};
@@ -667,7 +671,9 @@ int main(int argc, char **argv)
 	CHECK(implementation && strncmp(implementation, "moq-c/", 6) == 0);
 	moq_string_free(implementation);
 	result serving = {0};
-	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
+	moq_session_origins request_origins = {0};
+	request_origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
+	moq_task *serve_task = moq_request_accept(request, &request_origins, on_session, &serving);
 	moq_session *served = await(&serving, "request accept");
 	moq_session *session = await(&connecting, "connect");
 	moq_task_free(accept_task);
@@ -784,8 +790,8 @@ int main(int argc, char **argv)
 	/* A first dial that fails ends the connect with its error rather than retrying; the server
      * is gone, so the dial fails. */
 	moq_client_config retry_config = moq_client_config_default();
-	retry_config.timeout.has_value = true;
-	retry_config.timeout.value = 100000000; /* 100ms */
+	retry_config.timeout.tag = MOQ_BOUND_DURATION;
+	retry_config.timeout.duration.value = 100000000; /* 100ms */
 	retry_config.websocket.enabled.has_value = true;
 	retry_config.websocket.enabled.value = false;
 	moq_client *retrying = NULL;

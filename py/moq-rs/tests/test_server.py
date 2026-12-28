@@ -39,7 +39,10 @@ async def test_server_client_roundtrip():
     """Server publishes a broadcast; a client connects and receives a frame."""
     origin = moq.OriginProducer()
     async with moq.Server(
-        "127.0.0.1:0", versions=["moq-lite-07"], tls_generate=["localhost"], publish=origin
+        "127.0.0.1:0",
+        versions=["moq-lite-07"],
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         # Publish a broadcast on the server side.
         published = origin.route("hello", hidden=True)
@@ -110,7 +113,11 @@ async def test_client_reconnects_and_resumes_announcements():
     published only after the server kills the first session still reaches the
     client's announcements; the old one-shot session stalled silently forever."""
     origin = moq.OriginProducer()
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+    async with moq.Server(
+        "127.0.0.1:0",
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
+    ) as server:
         sessions: list = []
         accepted = asyncio.Event()
         # Gate the redial. status() reports the current status rather than every
@@ -348,6 +355,9 @@ async def test_server_request_close():
                 moq_ffi.MoqClientConfig(
                     bind="127.0.0.1:0",
                     tls=moq_ffi.MoqClientTls(insecure=True),
+                    timeout=cast(Any, moq_ffi.MoqBound.DEFAULT()),
+                    quic=moq_ffi.MoqQuicConfig(idle_timeout=cast(Any, moq_ffi.MoqBound.DEFAULT())),
+                    origins=cast(Any, moq_ffi.MoqSessionOrigins.SEPARATE()),
                     mode=cast(Any, moq_ffi.MoqReconnectMode.ONCE()),
                 )
             )
@@ -502,7 +512,11 @@ async def test_request_double_accept_returns_already_responded():
 async def test_serve_helper_accepts_clients():
     """Server.serve() accepts incoming sessions and holds them automatically."""
     origin = moq.OriginProducer()
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+    async with moq.Server(
+        "127.0.0.1:0",
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
+    ) as server:
         published = origin.route("via-serve")
         broadcast = published.broadcast
 
@@ -528,7 +542,11 @@ async def test_serve_helper_accepts_clients():
 async def test_broadcast_route_over_wire():
     """A route received over the wire exposes its cost and identity."""
     origin = moq.OriginProducer()
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+    async with moq.Server(
+        "127.0.0.1:0",
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
+    ) as server:
         published = origin.route("with-route")
         broadcast = published.broadcast
 
@@ -559,7 +577,12 @@ async def test_a_minted_identity_pins_request_and_follow():
     """Over a wire that carries no identity, the announced one is minted and pins as is."""
     versions = ["moq-lite-06"]
     origin = moq.OriginProducer()
-    async with moq.Server("127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=origin) as server:
+    async with moq.Server(
+        "127.0.0.1:0",
+        versions=versions,
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
+    ) as server:
         published = origin.route("live")
         serve_task = asyncio.create_task(server.serve())
         try:
@@ -800,7 +823,10 @@ async def test_proxy_origin_relays_between_sessions():
     versions = ["moq-lite-07"]
     relay = moq.OriginProducer(proxy=True)
     async with moq.Server(
-        "127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=relay, consume=relay
+        "127.0.0.1:0",
+        versions=versions,
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SHARED(relay),
     ) as server:
         serve_task = asyncio.create_task(server.serve())
         url = f"https://{server.local_addr}"

@@ -1,3 +1,4 @@
+import Foundation
 import MoqFFI
 
 // Plain data types (records + enums) and small objects (e.g. `Audio.Codec`)
@@ -65,13 +66,41 @@ public typealias Compression = MoqFFI.MoqCompression
 /// counters). Fields are `nil` when the transport backend doesn't report them.
 public typealias ConnectionStats = MoqFFI.MoqConnectionStats
 
-/// Retry pacing for the automatic reconnect; see `Client(backoff:)`. A `nil`
-/// field keeps its default, zero means zero (retry at once, or give up at the
-/// first failure), and `maxUnlimited` lifts the ceiling. It paces redials of an
-/// established session, and of a first connect the relay closed with
-/// `TOO_MANY_REQUESTS`: any other first connect throws its error rather than
-/// retrying.
+/// A duration bound used by client, QUIC, and reconnect configuration.
+public typealias Bound = MoqFFI.MoqBound
+
+/// The two origins a session uses for publishing and consuming.
+public typealias SessionOrigins = MoqFFI.MoqSessionOrigins
+
+func makeSessionOrigins(publish: OriginProducer?, consume: OriginProducer?) -> MoqSessionOrigins {
+    if let publish, let consume, publish.ffi === consume.ffi {
+        return .shared(origin: publish.ffi)
+    }
+    return .separate(publish: publish?.ffi, consume: consume?.ffi)
+}
+
+/// Retry pacing for the automatic reconnect; see `Client(backoff:)`.
+///
+/// This compatibility initializer accepts the former duration and
+/// `maxUnlimited` pair and lowers it to `MoqBound` for the current FFI.
+/// If both are set, unlimited wins.
 public typealias Backoff = MoqFFI.MoqBackoff
+
+extension MoqFFI.MoqBackoff {
+    public init(
+        initial: TimeInterval? = nil,
+        multiplier: UInt32? = nil,
+        max: TimeInterval? = nil,
+        maxUnlimited: Bool = false,
+        timeout: TimeInterval? = nil
+    ) {
+        let bound: MoqFFI.MoqBound =
+            maxUnlimited
+            ? .unlimited
+            : max.map { .duration(value: $0) } ?? .default
+        self.init(initial: initial, multiplier: multiplier, max: bound, timeout: timeout)
+    }
+}
 
 /// Certificate trust and the mTLS identity for a `Client`.
 public typealias ClientTls = MoqFFI.MoqClientTls
@@ -79,8 +108,38 @@ public typealias ClientTls = MoqFFI.MoqClientTls
 /// The served TLS identity for a `Server`: PEM files or generated hostnames.
 public typealias ServerTls = MoqFFI.MoqServerTls
 
-/// QUIC transport tuning, such as the peer's inbound stream cap.
+/// QUIC transport tuning, such as the peer's inbound stream cap. The compatibility
+/// `idleTimeout` and `idleTimeoutUnlimited` pair gives unlimited precedence when both are set.
 public typealias QuicConfig = MoqFFI.MoqQuicConfig
+
+extension MoqFFI.MoqQuicConfig {
+    public init(
+        maxStreams: UInt64? = nil,
+        idleTimeout: TimeInterval? = nil,
+        idleTimeoutUnlimited: Bool = false,
+        pingInterval: TimeInterval? = nil,
+        gso: Bool? = nil,
+        mtuDiscovery: Bool? = nil,
+        congestionControl: MoqFFI.MoqCongestionControl? = nil,
+        qlog: String? = nil,
+        keylog: Bool? = nil
+    ) {
+        let bound: MoqFFI.MoqBound =
+            idleTimeoutUnlimited
+            ? .unlimited
+            : idleTimeout.map { .duration(value: $0) } ?? .default
+        self.init(
+            maxStreams: maxStreams,
+            idleTimeout: bound,
+            pingInterval: pingInterval,
+            gso: gso,
+            mtuDiscovery: mtuDiscovery,
+            congestionControl: congestionControl,
+            qlog: qlog,
+            keylog: keylog
+        )
+    }
+}
 
 /// The idle timeout each transport uses while `QuicConfig.idleTimeout` is nil.
 public typealias IdleTimeouts = MoqFFI.MoqIdleTimeouts

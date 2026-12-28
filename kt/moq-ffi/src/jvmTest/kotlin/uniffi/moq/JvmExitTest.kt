@@ -128,6 +128,8 @@ internal object ExitDuringContinuation {
                     MoqServerConfig(
                         bind = "127.0.0.1:0",
                         tls = MoqServerTls(generate = listOf("localhost")),
+                        quic = MoqQuicConfig(idleTimeout = MoqBound.Default),
+                        origins = MoqSessionOrigins.Separate(),
                     )
                 )
             }
@@ -156,6 +158,9 @@ internal object ExitDuringContinuation {
                         bind = "127.0.0.1:0",
                         tls = MoqClientTls(insecure = true),
                         mode = MoqReconnectMode.Once,
+                        timeout = MoqBound.Default,
+                        quic = MoqQuicConfig(idleTimeout = MoqBound.Default),
+                        origins = MoqSessionOrigins.Separate(),
                     )
                 )
             }

@@ -18,6 +18,7 @@ from .client import (
     ReconnectMode,
     Redirect,
     Restart,
+    SessionOrigins,
     connect,
     idle_timeout_defaults,
     versions,
@@ -72,6 +73,7 @@ from .subscribe import (
 )
 from .types import (
     Backoff,
+    Bound,
     ClientTls,
     Compression,
     ConnectionPhase,
@@ -114,6 +116,7 @@ __all__ = [
     "AnnounceEventPresent",
     "AnnounceEventUnknown",
     "Backoff",
+    "Bound",
     "BandwidthConsumer",
     "BroadcastConsumer",
     "BroadcastRequests",
@@ -172,6 +175,7 @@ __all__ = [
     "StableIdentity",
     "Server",
     "Session",
+    "SessionOrigins",
     "Subscription",
     "Timestamp",
     "TokenStatus",

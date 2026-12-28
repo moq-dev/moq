@@ -9,12 +9,14 @@ characters.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from importlib import metadata
+from typing import cast
 
 from moq_ffi import (
     MoqBackoff,
+    MoqBound,
     MoqClientTls,
     MoqCompression,
     MoqCongestionControl,
@@ -38,6 +40,30 @@ from moq_ffi import (
 )
 
 _MICROSECOND = timedelta(microseconds=1)
+
+
+class Bound:
+    """Constructors for duration bounds used by client and reconnect settings."""
+
+    @staticmethod
+    def DEFAULT() -> MoqBound:
+        return cast(MoqBound, MoqBound.DEFAULT())
+
+    @staticmethod
+    def DURATION(*, value: timedelta) -> MoqBound:
+        return cast(MoqBound, MoqBound.DURATION(value=value))
+
+    @staticmethod
+    def UNLIMITED() -> MoqBound:
+        return cast(MoqBound, MoqBound.UNLIMITED())
+
+
+def _bound(value: timedelta | MoqBound | None) -> MoqBound:
+    if value is None:
+        return cast(MoqBound, MoqBound.DEFAULT())
+    if isinstance(value, timedelta):
+        return cast(MoqBound, MoqBound.DURATION(value=value))
+    return value
 
 
 def _implementation(prefix: str | None) -> str:
@@ -348,7 +374,7 @@ class Backoff:
     ``TOO_MANY_REQUESTS``: any other first connect raises its error rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
-    attempt, and caps at ``max``; ``max_unlimited=True`` lifts the cap instead. After
+    attempt, and caps at ``max``. Use ``Bound.UNLIMITED()`` to lift the cap. After
     ``timeout`` of consecutive failures the connection gives up. ``None`` keeps each
     default: 200ms, x2, 5s, and no give-up. Zero means zero: ``timedelta(0)`` retries
     at once as ``initial`` or ``max``, and gives up at the first failure as ``timeout``.
@@ -356,16 +382,14 @@ class Backoff:
 
     initial: timedelta | None = None
     multiplier: int | None = None
-    max: timedelta | None = None
-    max_unlimited: bool = field(default=False, kw_only=True)
+    max: timedelta | MoqBound | None = None
     timeout: timedelta | None = None
 
     def _ffi(self) -> MoqBackoff:
         return MoqBackoff(
             initial=self.initial,
             multiplier=self.multiplier,
-            max=self.max,
-            max_unlimited=self.max_unlimited,
+            max=_bound(self.max),
             timeout=self.timeout,
         )
 
@@ -407,16 +431,14 @@ class ClientTls:
 class QuicConfig:
     """QUIC transport tuning for a :class:`Client` or :class:`Server`.
 
-    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, ``idle_timeout_unlimited``,
-    and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
-    ``idle_timeout_unlimited`` is false.
+    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, and ``ping_interval``.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint, and
     those this endpoint opens (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
     raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
     own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
     too), and
-    ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
+    ``Bound.UNLIMITED()`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs KBR. ``qlog`` is a
@@ -427,20 +449,18 @@ class QuicConfig:
     """
 
     max_streams: int | None = None
-    idle_timeout: timedelta | None = None
+    idle_timeout: timedelta | MoqBound | None = None
     ping_interval: timedelta | None = None
     gso: bool | None = None
     mtu_discovery: bool | None = None
     congestion_control: MoqCongestionControl | None = None
     qlog: str | None = None
     keylog: bool = False
-    idle_timeout_unlimited: bool = field(default=False, kw_only=True)
 
     def _ffi(self) -> MoqQuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
-            idle_timeout=self.idle_timeout,
-            idle_timeout_unlimited=self.idle_timeout_unlimited,
+            idle_timeout=_bound(self.idle_timeout),
             ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,

@@ -151,9 +151,8 @@ internal constructor(
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side
          * cannot use throws `MoqException.Config`.
          *
-         * With neither [ClientConfig.publish] nor [ClientConfig.consume] set, both sides share one
-         * origin, so a broadcast announced on this connection is discoverable via its own
-         * [announced] (loopback). Wiring either side opts out and isolates the two directions.
+         * With neither [ClientConfig.publish] nor [ClientConfig.consume] set, publishing and
+         * consuming use isolated origins. Pass the same origin on both sides to opt into sharing.
          */
         suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
             // The session owns its reconnects once established, so the client is released as

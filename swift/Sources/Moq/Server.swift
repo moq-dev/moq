@@ -36,8 +36,7 @@ public final class Server: Sendable {
                 tls: tls,
                 quic: quic,
                 implementation: implementationTokens(implementation),
-                publish: publish?.ffi,
-                consume: consume?.ffi
+                origins: makeSessionOrigins(publish: publish, consume: consume)
             ))
     }
 
@@ -104,7 +103,7 @@ public final class Request: Sendable {
 
     /// Complete the handshake, inheriting server origins wherever an argument is nil.
     public func accept(publish: OriginProducer? = nil, consume: OriginProducer? = nil) async throws -> Session {
-        Session(try await ffi.accept(publish: publish?.ffi, consume: consume?.ffi))
+        Session(try await ffi.accept(origins: makeSessionOrigins(publish: publish, consume: consume)))
     }
 
     /// Reject the session with an application error code, sent verbatim.

@@ -120,7 +120,7 @@ internal constructor(
          */
         suspend fun listen(config: ServerConfig): Server {
             val server =
-                MoqServer(config.copy(implementation = implementation(config.implementation)))
+                MoqServer(config.copy(implementation = implementation(config.implementation)).ffi())
             try {
                 return Server(server, server.listen())
             } catch (e: Throwable) {

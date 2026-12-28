@@ -9,7 +9,7 @@
 // most programs never need to import the ffi package directly.
 //
 // A typical full-duplex client wires a single origin as both publish source
-// and consume sink; Dial does this automatically when no origin is supplied.
+// and consume sink. Without one, Dial keeps the two directions isolated.
 // See the package README for a runnable example.
 //
 // # Cancellation

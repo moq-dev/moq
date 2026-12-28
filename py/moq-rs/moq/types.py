@@ -51,6 +51,7 @@ from moq_ffi import MoqTokenVerdict as TokenVerdict
 
 from ._records import (
     Backoff,
+    Bound,
     ClientTls,
     ConnectionStats,
     Datagram,
@@ -70,6 +71,7 @@ from ._records import (
 
 __all__ = [
     "Backoff",
+    "Bound",
     "ClientTls",
     "Compression",
     "ConnectionStats",

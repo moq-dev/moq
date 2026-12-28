@@ -810,7 +810,10 @@ fn without_runtime() {
 
 		let client = MoqClient::new(MoqClientConfig {
 			tls: insecure_tls(),
-			consume: Some(origin),
+			origins: MoqSessionOrigins::Separate {
+				publish: None,
+				consume: Some(origin),
+			},
 			..Default::default()
 		})
 		.unwrap();

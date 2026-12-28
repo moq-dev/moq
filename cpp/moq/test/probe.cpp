@@ -32,6 +32,16 @@ using namespace std::chrono_literals;
 
 namespace {
 
+moq::SessionOrigins default_origins()
+{
+	return moq::default_origins();
+}
+
+moq::ServerConfig default_server_config()
+{
+	return moq::server_defaults();
+}
+
 [[noreturn]] void fail(const char *what, const moq::Error &error)
 {
 	std::fprintf(stderr, "%s failed: %s\n", what, error.to_string().c_str());
@@ -399,11 +409,11 @@ void minted_identity()
 	auto origin = moq::OriginProducer::init({});
 	auto route = ok(origin->route("live", {}), "minted route");
 
-	moq::ServerConfig server_config;
+	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-06"};
 	server_config.tls.generate = {"localhost"};
-	server_config.publish = origin;
+	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
 	auto server = ok(moq::Server::init(server_config), "lite-06 server init");
 	auto addr = ok(server->listen().get(), "lite-06 listen");
 
@@ -417,7 +427,7 @@ void minted_identity()
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
 	// Connect resolves only once the server accepts, so accept before waiting on it.
-	auto serving = request->accept(nullptr, nullptr);
+	auto serving = request->accept(moq::SessionOrigins(moq::SessionOrigins::kSeparate{nullptr, nullptr}));
 	auto session = ok(connecting.get(), "lite-06 connect");
 	auto served = ok(serving.get(), "lite-06 request accept");
 
@@ -519,7 +529,7 @@ int main(int argc, char **argv)
 	CHECK(!finished_catalog->finish());
 
 	// A synchronous error is a returned value, not an exception.
-	auto unbound = ok(moq::Server::init({}), "server init");
+	auto unbound = ok(moq::Server::init(default_server_config()), "server init");
 	auto fingerprints = unbound->cert_fingerprints();
 	CHECK(!fingerprints);
 	CHECK(std::holds_alternative<moq::Error::kBind>(fingerprints.error().get_variant()));
@@ -551,11 +561,11 @@ int main(int argc, char **argv)
 	CHECK(!reannounced);
 	CHECK(std::holds_alternative<moq::Error::kClosed>(reannounced.error().get_variant()));
 
-	moq::ServerConfig server_config;
+	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-07"};
 	server_config.tls.generate = {"localhost"};
-	server_config.publish = origin;
+	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
 	auto server = ok(moq::Server::init(server_config), "server init");
 	auto addr = ok(server->listen().get(), "listen");
 
@@ -575,7 +585,7 @@ int main(int argc, char **argv)
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
 	// Connect resolves only once the server accepts, so accept before waiting on it.
-	auto serving = request->accept(nullptr, nullptr);
+	auto serving = request->accept(default_origins());
 	auto session = ok(connecting.get(), "connect");
 	auto served = ok(serving.get(), "request accept");
 	CHECK(session->transport() == moq::Transport::kWebTransport);

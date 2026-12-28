@@ -295,25 +295,23 @@ impl MoqOriginConsumer {
 
 /// Resolve the (publish, subscribe) origin pair backing a session.
 ///
-/// With neither side wired, both sides share ONE origin, so a broadcast announced on a session
-/// is discoverable through that same session's consumer. Wiring either side opts out of the
-/// loopback and gives the other side a fresh origin, keeping the two directions isolated.
-pub(crate) fn resolve_pair(
-	publish: Option<&Arc<MoqOriginProducer>>,
-	consume: Option<&Arc<MoqOriginProducer>>,
-) -> (Origin, Origin) {
-	if publish.is_none() && consume.is_none() {
-		// Clones of a Producer share the underlying origin, so this is one origin, not two.
-		let shared = spawn(moq_net::origin::Config::default());
-		return (shared.clone(), shared);
-	}
-
+/// Separate origins remain separate even when both are absent. Loopback only occurs when the
+/// caller explicitly selects `Shared` or supplies the same producer on both sides.
+pub(crate) fn resolve_pair(origins: &crate::session::MoqSessionOrigins) -> (Origin, Origin) {
 	let resolve = |origin: Option<&Arc<MoqOriginProducer>>| {
 		origin
 			.map(|o| o.inner().clone())
 			.unwrap_or_else(|| spawn(moq_net::origin::Config::default()))
 	};
-	(resolve(publish), resolve(consume))
+	match origins {
+		crate::session::MoqSessionOrigins::Separate { publish, consume } => {
+			(resolve(publish.as_ref()), resolve(consume.as_ref()))
+		}
+		crate::session::MoqSessionOrigins::Shared { origin } => {
+			let shared = origin.inner().clone();
+			(shared.clone(), shared)
+		}
+	}
 }
 
 #[uniffi::export]

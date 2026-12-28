@@ -92,7 +92,11 @@ import moq
 async def main():
     # Serve every session from one origin; without one, each session gets its own.
     origin = moq.OriginProducer()
-    async with moq.Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
+    async with moq.Server(
+        "127.0.0.1:4443",
+        tls_generate=["localhost"],
+        origins=moq.SessionOrigins.SEPARATE(publish=origin),
+    ) as server:
         route = origin.route("hello", hidden=True)
         track = route.broadcast.publish_track("events")
         route.announce()
@@ -121,8 +125,7 @@ import moq
 origin = moq.OriginProducer()
 client = moq.Client(
     "https://cdn.moq.dev/anon",
-    publish=origin,
-    consume=origin,
+    origins=moq.SessionOrigins.SHARED(origin),
 )
 ```
 
@@ -130,10 +133,10 @@ client = moq.Client(
 
 ### Connection
 
-- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, mode=None, healthy=None, implementation=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
+- **`connect(url, *, bind=None, versions=(), timeout=None, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, mode=None, healthy=None, implementation=None, origins=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
 - **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it, unless the relay is out of capacity (`TOO_MANY_REQUESTS`).
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
-  - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout_unlimited=True` waits forever) and pace Happy Eyeballs.
+  - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout=moq.Bound.UNLIMITED()` waits forever) and pace Happy Eyeballs.
   - `tls=ClientTls(...)`. Certificate trust and the mTLS identity:
     - `insecure`. Skip certificate verification (local development only).
     - `roots`. PEM root certificate file path(s) to trust instead of the system roots.
@@ -141,19 +144,19 @@ client = moq.Client(
     - `fingerprints`. Hex SHA-256 fingerprint(s) to pin the peer's certificate to, the native equivalent of `serverCertificateHashes`. Accepts the values a server reports via `cert_fingerprints()`, so you can trust a self-signed certificate without `insecure=True`.
     - `cert`, `key`. Paired PEM certificate chain and private key paths for mTLS.
     - `host_name`. Verify the certificate against this name (SNI) instead of the URL's host.
-  - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`idle_timeout_unlimited=True` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.kbr()`, `.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
+  - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`moq.Bound.UNLIMITED()` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.kbr()`, `.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
   - `websocket=WebSocketConfig(...)`. The fallback raced against QUIC: `enabled=False` turns it off, and `delay` is QUIC's head start.
   - `mode`, `healthy`. Use `moq.ReconnectMode.ONCE()` for a one-shot dial, or `moq.ReconnectMode.REDIAL(backoff=moq.Backoff(...), goaway=moq.Handover(...), restart=moq.Restart.REDIAL)` to redial. `healthy` controls how long a session must stay up before retry pacing resets on protocols without credential answers.
   - `implementation`. The application's product tokens, such as `"my-app/1.2"`, advertised to the peer ahead of this package's own.
   - `.session`. The established `Session` (or `None` before entering / after exit).
-- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
+- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, origins=None)`**. Async context manager + async iterator of incoming `Request`s.
   - `quic=QuicConfig(...)`, `implementation`. QUIC tuning and product tokens, as for `Client`.
-  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer(proxy=True)` to both to relay between sessions, and register routes on it with `origin.route(...)`.
+  - `origins`. The origins every session serves from and publishes into. With none, each session gets its own isolated origins. Use `SessionOrigins.SEPARATE(publish=origin)` to serve routes from one origin, or `SessionOrigins.SHARED(OriginProducer(proxy=True))` to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).
   - `.cert_fingerprints()`. SHA-256 fingerprints of the configured TLS certificates, for `serverCertificateHashes` browser cert pinning.
 - **`Request`**. An incoming session, yielded by `async for request in server`.
   - `.url`, `.path`, `.query`, `.transport`. The query-free path is uniform across transports; the root or missing path is `""`. The encoded query may contain credentials.
-  - `await .accept(*, publish=None, consume=None) → Session`. Origins are captured when accept starts; None inherits the server's origin (or the session's own when the server has none) and a supplied origin replaces it. A second response raises `AlreadyResponded`; calls after cancel raise `Cancelled`. Complete the handshake (hold the result to keep the connection alive).
+  - `await .accept(*, origins=None) → Session`. Origins are captured when accept starts; `None` inherits the server's origins (or creates isolated session origins when the server has none). A second response raises `AlreadyResponded`; calls after cancel raise `Cancelled`. Complete the handshake (hold the result to keep the connection alive).
   - `await .reject(code)`. Reject with an application error code, sent verbatim.
   - `await .reject_unauthorized()`. Reject as unauthorized: the credentials don't grant what the session asked for.
   - `.cancel()`. Cancel an in-flight `accept()`/`reject()` call.

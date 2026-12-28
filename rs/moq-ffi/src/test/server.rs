@@ -188,8 +188,7 @@ async fn server_cancel_releases_its_origins() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
-		publish: Some(origin.clone()),
-		consume: Some(origin.clone()),
+		origins: MoqSessionOrigins::Shared { origin: origin.clone() },
 		..Default::default()
 	})
 	.unwrap();
@@ -289,7 +288,10 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 		.expect("the cancelled accept took the session")
 		.expect("accept errored")
 		.expect("accept returned None");
-	let server_session = request.accept(None, None).await.expect("accept the session");
+	let server_session = request
+		.accept(MoqSessionOrigins::default())
+		.await
+		.expect("accept the session");
 	let _client_session = kio::clock::timeout(TIMEOUT, connect)
 		.await
 		.expect("connect timed out")
@@ -354,8 +356,11 @@ async fn request_double_respond_returns_already_responded() {
 			.expect("accept returned None");
 
 		// Accept once, then try a second response. It must error.
-		let session = request.accept(None, None).await.expect("first ok succeeds");
-		let second_ok = request.accept(None, None).await;
+		let session = request
+			.accept(MoqSessionOrigins::default())
+			.await
+			.expect("first ok succeeds");
+		let second_ok = request.accept(MoqSessionOrigins::default()).await;
 		assert!(
 			matches!(second_ok, Err(MoqError::AlreadyResponded)),
 			"second ok() must fail"
@@ -414,7 +419,10 @@ async fn request_per_session_publish_override() {
 			.expect("accept returned None");
 		// Override publish on a per-request basis.
 		request
-			.accept(Some(override_for_task), None)
+			.accept(MoqSessionOrigins::Separate {
+				publish: Some(override_for_task),
+				consume: None,
+			})
 			.await
 			.expect("ok succeeds")
 	});
@@ -423,7 +431,10 @@ async fn request_per_session_publish_override() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		consume: Some(client_origin.clone()),
+		origins: MoqSessionOrigins::Separate {
+			publish: None,
+			consume: Some(client_origin.clone()),
+		},
 		..Default::default()
 	})
 	.unwrap();
@@ -500,8 +511,10 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		let server = MoqServer::new(MoqServerConfig {
 			bind: Some("127.0.0.1:0".into()),
 			tls: localhost_tls(),
-			publish: Some(default_publish),
-			consume: Some(default_consume),
+			origins: MoqSessionOrigins::Separate {
+				publish: Some(default_publish),
+				consume: Some(default_consume),
+			},
 			..Default::default()
 		})
 		.unwrap();
@@ -533,7 +546,8 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		});
 		kio::clock::timeout(TIMEOUT, held_rx).await.unwrap().unwrap();
 		let accepting = request.clone();
-		let accept = spawn_parked(async move { accepting.accept(publish, consume).await }).await;
+		let accept =
+			spawn_parked(async move { accepting.accept(MoqSessionOrigins::Separate { publish, consume }).await }).await;
 		drop(fresh);
 		if override_publish || override_consume {
 			assert!(
@@ -563,7 +577,7 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 			assert_eq!(next_announced(&shared).await.prefix, "incoming");
 		}
 		assert!(matches!(
-			request.accept(None, None).await,
+			request.accept(MoqSessionOrigins::default()).await,
 			Err(MoqError::AlreadyResponded)
 		));
 		broadcast.close().unwrap();
@@ -616,11 +630,22 @@ async fn request_accept_cancelled_after_cancel() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let captured = Arc::downgrade(&origin);
 	let accepting = request.clone();
-	let accept = spawn_parked(async move { accepting.accept(Some(origin), None).await }).await;
+	let accept = spawn_parked(async move {
+		accepting
+			.accept(MoqSessionOrigins::Separate {
+				publish: Some(origin),
+				consume: None,
+			})
+			.await
+	})
+	.await;
 	assert!(captured.upgrade().is_some());
 
 	request.cancel();
-	assert!(matches!(request.accept(None, None).await, Err(MoqError::Cancelled)));
+	assert!(matches!(
+		request.accept(MoqSessionOrigins::default()).await,
+		Err(MoqError::Cancelled)
+	));
 	assert!(matches!(request.reject(403).await, Err(MoqError::Cancelled)));
 
 	let result = kio::clock::timeout(TIMEOUT, accept).await.unwrap().unwrap();

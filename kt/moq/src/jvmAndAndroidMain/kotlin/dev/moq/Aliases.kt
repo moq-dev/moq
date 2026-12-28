@@ -55,19 +55,18 @@ data class ClientConfig(
             bind = bind,
             versions = versions,
             tokens = tokens,
-            timeout = timeout,
-            timeoutUnlimited = timeoutUnlimited,
+            timeout = timeoutBound(timeout, timeoutUnlimited),
             race = race,
             resolutionDelay = resolutionDelay,
             tls = tls,
-            quic = quic,
+            quic = quic.ffi(),
             websocket = websocket,
             mode =
                 if (once) {
                     uniffi.moq.MoqReconnectMode.Once
                 } else {
                     uniffi.moq.MoqReconnectMode.Redial(
-                        backoff = backoff,
+                        backoff = backoff.ffi(),
                         goaway =
                             uniffi.moq.MoqHandover(
                                 redirect = uniffi.moq.MoqRedirect.SAME_HOST,
@@ -78,10 +77,28 @@ data class ClientConfig(
                 },
             healthy = null,
             implementation = implementation,
-            publish = publish,
-            consume = consume,
+            origins = sessionOrigins(publish, consume),
         )
 }
+
+// The frozen API keeps the old pair. When both are supplied, unlimited wins as it did
+// for the compatibility wrappers after lowering to the enum.
+private fun timeoutBound(value: java.time.Duration?, unlimited: Boolean): uniffi.moq.MoqBound =
+    when {
+        unlimited -> uniffi.moq.MoqBound.Unlimited
+        value != null -> uniffi.moq.MoqBound.Duration(value)
+        else -> uniffi.moq.MoqBound.Default
+    }
+
+private fun sessionOrigins(
+    publish: OriginProducer?,
+    consume: OriginProducer?,
+): uniffi.moq.MoqSessionOrigins =
+    if (publish != null && consume != null && publish === consume) {
+        uniffi.moq.MoqSessionOrigins.Shared(publish)
+    } else {
+        uniffi.moq.MoqSessionOrigins.Separate(publish, consume)
+    }
 
 /** The credentials a [Client] presents, replaceable while it runs. */
 typealias Tokens = uniffi.moq.MoqTokens
@@ -118,13 +135,53 @@ typealias Credential = uniffi.moq.MoqCredential
 typealias ClientTls = uniffi.moq.MoqClientTls
 
 /** Server configuration: bind address, versions, TLS identity, QUIC, and origins. */
-typealias ServerConfig = uniffi.moq.MoqServerConfig
+data class ServerConfig(
+    var bind: String? = null,
+    var versions: List<String> = emptyList(),
+    var tls: ServerTls = ServerTls(),
+    var quic: QuicConfig = QuicConfig(),
+    var implementation: String? = null,
+    var publish: OriginProducer? = null,
+    var consume: OriginProducer? = null,
+) {
+    internal fun ffi(): uniffi.moq.MoqServerConfig =
+        uniffi.moq.MoqServerConfig(
+            bind = bind,
+            versions = versions,
+            tls = tls,
+            quic = quic.ffi(),
+            implementation = implementation,
+            origins = sessionOrigins(publish, consume),
+        )
+}
 
 /** The served TLS identity for a [ServerConfig]: PEM files or generated hostnames. */
 typealias ServerTls = uniffi.moq.MoqServerTls
 
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
-typealias QuicConfig = uniffi.moq.MoqQuicConfig
+data class QuicConfig(
+    var maxStreams: ULong? = null,
+    var idleTimeout: java.time.Duration? = null,
+    var idleTimeoutUnlimited: Boolean = false,
+    var pingInterval: java.time.Duration? = null,
+    var gso: Boolean? = null,
+    var mtuDiscovery: Boolean? = null,
+    var congestionControl: CongestionControl? = null,
+    var qlog: String? = null,
+    var keylog: Boolean? = null,
+) {
+    internal fun ffi(): uniffi.moq.MoqQuicConfig =
+        uniffi.moq.MoqQuicConfig(
+            maxStreams = maxStreams,
+            idleTimeout = timeoutBound(idleTimeout, idleTimeoutUnlimited),
+            pingInterval = pingInterval,
+            gso = gso,
+            mtuDiscovery = mtuDiscovery,
+            congestionControl = congestionControl,
+            qlog = qlog,
+            keylog = keylog,
+        )
+}
 
 /** The idle timeout each transport uses while [QuicConfig.idleTimeout] is null. */
 typealias IdleTimeouts = uniffi.moq.MoqIdleTimeouts
@@ -146,6 +203,12 @@ typealias Session = uniffi.moq.MoqSession
 
 /** An incoming session awaiting a decision: accept it to handshake, or reject it. */
 typealias Request = uniffi.moq.MoqRequest
+
+/** Compatibility overload lowers the former optional origin pair to SessionOrigins. */
+suspend fun uniffi.moq.MoqRequest.accept(
+    publish: OriginProducer? = null,
+    consume: OriginProducer? = null,
+): uniffi.moq.MoqSession = accept(sessionOrigins(publish, consume))
 
 /** The network transport carrying a session. */
 typealias Transport = uniffi.moq.MoqTransport
@@ -450,7 +513,27 @@ typealias ConnectionState = uniffi.moq.MoqConnectionState
  * connect the relay closed with `TOO_MANY_REQUESTS`: any other first connect throws its error
  * rather than retrying.
  */
-typealias Backoff = uniffi.moq.MoqBackoff
+data class Backoff(
+    var initial: java.time.Duration? = null,
+    var multiplier: UInt? = null,
+    var max: java.time.Duration? = null,
+    var maxUnlimited: Boolean = false,
+    var timeout: java.time.Duration? = null,
+) {
+    internal fun ffi(): uniffi.moq.MoqBackoff =
+        uniffi.moq.MoqBackoff(
+            initial = initial,
+            multiplier = multiplier,
+            max = timeoutBound(max, maxUnlimited),
+            timeout = timeout,
+        )
+}
+
+/** A duration bound used by client, QUIC, and reconnect configuration. */
+typealias Bound = uniffi.moq.MoqBound
+
+/** The two origins a session uses for publishing and consuming. */
+typealias SessionOrigins = uniffi.moq.MoqSessionOrigins
 
 /** Whether a protocol code is from the session or stream registry. */
 typealias ErrorScope = uniffi.moq.MoqErrorScope

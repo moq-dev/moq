@@ -17,6 +17,7 @@ import dev.moq.ServerTls
 import dev.moq.Subscription
 import dev.moq.Timestamp
 import dev.moq.TrackInfo
+import dev.moq.accept
 import dev.moq.media.CatalogConsumer
 import dev.moq.media.CatalogProducer
 import dev.moq.unscaled

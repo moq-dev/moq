@@ -58,7 +58,13 @@ async fn shaped_uplink_disables_and_resumes() {
 	})
 	.unwrap();
 	let (publisher, receiver) = tokio::join!(client.connect(format!("https://{}/", shaper.addr())), async {
-		server.accept().await.unwrap().unwrap().accept(None, None).await
+		server
+			.accept()
+			.await
+			.unwrap()
+			.unwrap()
+			.accept(MoqSessionOrigins::default())
+			.await
 	});
 	let publisher = publisher.unwrap();
 	let receiver = receiver.unwrap();

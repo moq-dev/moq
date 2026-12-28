@@ -390,10 +390,10 @@ class SmokeTest {
         val defaults = uniffi.moq.moqClientDefaults()
         assertNotNull(defaults.quic.maxStreams)
         // Unset, so each transport keeps its own idle timeout, which the library reports apart.
-        assertNull(defaults.quic.idleTimeout)
+        assertEquals(uniffi.moq.MoqBound.Default, defaults.quic.idleTimeout)
         val idle = idleTimeoutDefaults()
         assertTrue(idle.qmux > idle.quic)
-        assertNotNull(defaults.timeout)
+        assertTrue(defaults.timeout is uniffi.moq.MoqBound.Duration)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
         val congestion: CongestionControl = CongestionControl.kbr()
