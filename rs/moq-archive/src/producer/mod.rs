@@ -18,12 +18,20 @@
 //! stops recording a broadcast that stays live, and leaves the prefix exactly as one whose
 //! broadcast ended.
 //!
+//! The [`Summary`] a run returns says where each track ended, so a host handing a live broadcast
+//! to a successor under a fresh prefix starts it there with [`Config::with_starts`].
+//!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
 //! use object_store::memory::InMemory;
 //!
 //! let store = moq_archive::Store::new(InMemory::new(), "recordings/demo");
-//! moq_archive::Producer::new(store, broadcast, Default::default()).run().await?;
+//! let config = moq_archive::producer::Config::default();
+//! let summary = moq_archive::Producer::new(store, broadcast, config.clone()).run().await?;
+//!
+//! // Where a successor picks up each track that ended cleanly.
+//! let config = config.with_starts(&summary);
+//! # let _ = config;
 //! # Ok(())
 //! # }
 //! ```
@@ -38,7 +46,7 @@ mod backends;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -164,6 +172,26 @@ impl Config {
 		self
 	}
 
+	/// Start each track where the run `summary` describes cleanly ended it, as a successor
+	/// recording the same live broadcast under a fresh prefix does (see [`starts`](Self::starts)).
+	///
+	/// A track that ended between groups starts at the next one, repeating nothing. One that ended
+	/// mid-group, as a [`Finisher`] can leave it, starts at that group, recording it again whole,
+	/// since a reader can't play a group without its first frame. [`Summary::end`] tells the two apart. A track
+	/// without a clean end keeps the start this config already has, if any.
+	///
+	/// This only moves a start this config already has forward, so passing on a config a run used keeps
+	/// the start of a track that run ended before storing any of it.
+	pub fn with_starts(mut self, summary: &Summary) -> Self {
+		for (track, end) in summary.tracks() {
+			if let Some(end) = end {
+				let start = self.starts.entry(track.to_string()).or_default();
+				*start = end.group.max(*start);
+			}
+		}
+		self
+	}
+
 	/// Override the binary object version this producer writes (test-only until v3 becomes default).
 	#[cfg(test)]
 	pub(crate) fn with_version(mut self, version: u64) -> Self {
@@ -197,6 +225,30 @@ impl Dvr {
 	/// Delete each superseded object `window + grace` after it was superseded.
 	pub fn new(window: Duration, grace: Duration) -> Self {
 		Self { window, grace }
+	}
+}
+
+/// What a [`Producer::run`] left in its prefix: every track it holds and where each ended.
+///
+/// It covers the whole prefix, including tracks only an earlier run recorded, but not one whose
+/// `.info` expired, which no reader serves.
+#[derive(Clone, Debug)]
+pub struct Summary {
+	/// Each held track's clean end.
+	ends: BTreeMap<String, Option<Position>>,
+}
+
+impl Summary {
+	/// The exclusive position `track` cleanly ended at, as its `end` stores it. A nonzero frame
+	/// means it ended mid-group, where the publisher declared or a [`Finisher`] stopped it. `None`
+	/// if the prefix does not hold the track, or it stopped without a clean end.
+	pub fn end(&self, track: &str) -> Option<Position> {
+		self.ends.get(track).copied().flatten()
+	}
+
+	/// Every track the prefix holds, with its clean [`end`](Self::end) if it has one.
+	pub fn tracks(&self) -> impl Iterator<Item = (&str, Option<Position>)> {
+		self.ends.iter().map(|(name, end)| (name.as_str(), *end))
 	}
 }
 
@@ -256,6 +308,8 @@ struct Recorded {
 	name: String,
 	/// The track as stored, or `None` when the prefix holds nothing of it.
 	held: Option<Held>,
+	/// The `end` an earlier run stored that this one left in place.
+	stored: Option<End>,
 	/// Why the store refused the track, which stopped it.
 	refused: Option<object_store::Error>,
 }
@@ -290,15 +344,17 @@ impl<S: ObjectStore> Producer<S> {
 	}
 
 	/// Record until the broadcast ends, or a [`Finisher`] asks, then write track ends and the
-	/// broadcast's `.end`. An empty prefix stays empty: this returns `Ok` when there was
+	/// broadcast's `.end`. Returns a [`Summary`] of every track the prefix holds and where each
+	/// ended. An empty prefix stays empty: this returns an empty summary when there was
 	/// nothing to record, or the first refusal, such as [`Error::Store`], if the store refused any.
 	///
 	/// Before restarting, ensure LIST sees the previous run's media, or use a fresh prefix when
 	/// you cannot (see the crate docs). A finish infers the position from visible objects. A different end hidden from LIST causes
 	/// [`Error::Conflict`] in create-only mode. Restart once the marker is visible.
 	///
-	/// Fails at once with [`Error::InfoRefresh`] when [`Config::info_refresh`] is zero. Returns at
-	/// once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
+	/// Fails at once with [`Error::InfoRefresh`] when [`Config::info_refresh`] is zero. When the
+	/// prefix already holds `.end`, records nothing and returns the summary it stores, so retrying a
+	/// finished producer still reports its ends. A refused TRACKS
 	/// listing (including not found) fails the recording unless a finish was requested first,
 	/// in which case the producer seals the stored tracks. A store refusal while recording or
 	/// sealing a track is logged and stops just that track without writing its end, even on a
@@ -307,13 +363,14 @@ impl<S: ObjectStore> Producer<S> {
 	/// timeout or reset, so this sends a failed one once more. Resume failures, conflicting
 	/// content, changed properties and failure to write the broadcast marker fail the recording.
 	/// Dropping the future stops recording without markers, so the archive reads as still growing.
-	pub async fn run(self) -> Result<()> {
+	pub async fn run(self) -> Result<Summary> {
 		let shared = self.shared;
 		if shared.config.info_refresh == Some(Duration::ZERO) {
 			return Err(Error::InfoRefresh);
 		}
-		let Some(mut stored) = resume::load(&shared.store, shared.config.dvr.is_some()).await? else {
-			return Ok(());
+		let mut stored = match resume::load(&shared.store, shared.config.dvr.is_some()).await? {
+			resume::Prefix::Open(stored) => stored,
+			resume::Prefix::Complete(ends) => return Ok(Summary { ends }),
 		};
 
 		// A finish asked already seals what is stored, even once the broadcast is gone.
@@ -324,7 +381,7 @@ impl<S: ObjectStore> Producer<S> {
 		};
 		let mut queues: HashMap<String, kio::Queue<moq_net::track::Info>> = HashMap::new();
 		let mut recorders: FuturesUnordered<BoxFuture<'static, Result<Recorded>>> = FuturesUnordered::new();
-		let mut held: Vec<(String, Held)> = Vec::new();
+		let mut held: Vec<(String, Held, Option<End>)> = Vec::new();
 		let mut first_refusal = None;
 		let mut finishing = false;
 
@@ -396,7 +453,7 @@ impl<S: ObjectStore> Producer<S> {
 					let recorded = recorded?;
 					first_refusal = first_refusal.or(recorded.refused);
 					if let Some(track) = recorded.held {
-						held.push((recorded.name, track));
+						held.push((recorded.name, track, recorded.stored));
 					}
 				}
 				Event::Done => break,
@@ -409,6 +466,7 @@ impl<S: ObjectStore> Producer<S> {
 		let mut complete = true;
 		// Whether the prefix holds any track, so a finish has something to seal.
 		let mut holds = !held.is_empty();
+		let mut ends = BTreeMap::new();
 		for (name, resumed) in stored {
 			let resume::Resumed::Held(track) = resumed else {
 				// An expired track holds nothing a reader serves, so it neither gets an end nor
@@ -418,7 +476,9 @@ impl<S: ObjectStore> Producer<S> {
 			holds = true;
 			match seal(finished, track.end) {
 				// An end an earlier run stored stays as it is.
-				Seal::Preserve => {}
+				Seal::Preserve => {
+					ends.insert(name, track.end.map(End::position));
+				}
 				// The host declared the archive done, so a track that may have dropped mid-run ends
 				// where it stopped, as a recorder that never ran leaves it.
 				Seal::Finish => {
@@ -426,34 +486,38 @@ impl<S: ObjectStore> Producer<S> {
 					queue.close();
 					let recorded =
 						track::record(shared.clone(), name, queue, Some(resume::Resumed::Held(track))).await?;
-					held.extend(recorded.held.map(|track| (recorded.name, track)));
+					held.extend(recorded.held.map(|track| (recorded.name, track, recorded.stored)));
 				}
 				// A stored track never listed again may still grow: without an `end`, it may have
 				// dropped or its recorder may have stopped mid-run.
-				Seal::Wait => complete = false,
+				Seal::Wait => {
+					complete = false;
+					ends.insert(name, None);
+				}
 			}
 		}
 
 		if !holds {
 			// An empty prefix stays empty: a reader refuses one anyway. A refusal makes that a
 			// failure, unlike a broadcast that had nothing to record.
-			return first_refusal.map_or(Ok(()), |err| Err(err.into()));
+			return first_refusal.map_or(Ok(Summary { ends }), |err| Err(err.into()));
 		}
-		for (name, track) in &held {
+		for (name, track, mut stored_end) in held {
 			if let Some((end, mode)) = track.marker(finished, &shared.config) {
-				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
+				let path = push(&layout::track_dir(store.prefix(), &name)?, layout::TRACK_END)?;
 				match store.write(&path, &end.encode()?, mode).await {
 					Ok(Some(stored)) if End::decode(&stored)? != end => return Err(Error::Conflict(path.to_string())),
-					Ok(_) => {}
-					Err(stop) => drop(stop.report(name)?),
+					Ok(_) => stored_end = Some(end),
+					Err(stop) => drop(stop.report(&name)?),
 				}
 			}
+			ends.insert(name, stored_end.map(End::position));
 		}
 		if complete {
 			let path = push(store.prefix(), layout::BROADCAST_END)?;
 			store.inner().put(&path, PutPayload::new()).await?;
 		}
-		Ok(())
+		Ok(Summary { ends })
 	}
 }
 

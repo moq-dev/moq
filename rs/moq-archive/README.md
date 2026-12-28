@@ -16,6 +16,10 @@ A restarted producer resumes each track where it stopped, and an optional DVR
 window prunes old objects. The host picks the prefix and runs one producer per
 broadcast.
 
+`Producer::run` returns a `Summary` of where each track ended. To hand a live
+broadcast to a successor under a fresh prefix, start it there with
+`producer::Config::with_starts`.
+
 `Consumer` serves a stored prefix back as an ordinary broadcast: every track,
 the archived catalog included, with its original groups, frames, timescale,
 and priority. Each track is live from its newest stored group, older groups

@@ -139,7 +139,7 @@ struct Recording {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_json::snapshot::Producer<hang::Catalog>,
 	sources: HashMap<String, Source>,
-	recorder: tokio::task::JoinHandle<moq_archive::Result<()>>,
+	recorder: tokio::task::JoinHandle<moq_archive::Result<moq_archive::producer::Summary>>,
 }
 
 impl Recording {

@@ -45,7 +45,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `srt-drop-deprecated-program`, `rtmp-export-source-delay`,
   `media-capture-symmetry`, `empty-media-default-features`,
   `video-remove-openh264-decode`, `vulkan-slot-unsafe`, `wgpu-31`,
-  `capture-list`, `transcode-warm-pool`, `archive-producer-summary`,
+  `capture-list`, `transcode-warm-pool`,
   `archive-write-v3`, `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
   `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
   `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,

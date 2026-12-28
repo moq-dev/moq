@@ -1,16 +1,17 @@
 //! What a prefix already holds, so a restarted producer continues each track after its last
 //! stored frame.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
 use moq_net::track::Position;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 
 use crate::layout::{self, End, Name, Object, SkipRecord, Start};
-use crate::{Error, Info, Result, Store};
+use crate::{Error, ID_MAX, Info, Result, Store};
 
 /// One skip-only record loaded on resume for DVR retention tracking.
 pub(super) struct StoredSkip {
@@ -53,8 +54,16 @@ pub(super) struct Stored {
 	pub end: Option<End>,
 }
 
-/// Every track directory by name, or `None` when the broadcast's `.end` says it is complete.
-pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<Option<HashMap<String, Resumed>>> {
+/// A prefix as found.
+pub(super) enum Prefix {
+	/// Every track directory by name, to continue.
+	Open(HashMap<String, Resumed>),
+	/// The broadcast's `.end` says nothing more is recorded: each readable track's clean end.
+	Complete(BTreeMap<String, Option<Position>>),
+}
+
+/// Read what the prefix holds.
+pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<Prefix> {
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
 	let listed = store.inner().list_with_delimiter(scope).await?;
@@ -68,7 +77,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 		}
 	}
 	if ended {
-		return Ok(None);
+		return Ok(Prefix::Complete(load_ends(store, listed.common_prefixes).await?));
 	}
 
 	let mut skips_dir = None;
@@ -138,7 +147,49 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 		}
 	}
 
-	Ok(Some(tracks))
+	Ok(Prefix::Open(tracks))
+}
+
+/// The clean end of each track directory of a complete prefix, skipping one whose `.info` expired.
+/// Nothing is recorded on top, so no object is read or checked.
+async fn load_ends<S: ObjectStore>(store: &Store<S>, dirs: Vec<Path>) -> Result<BTreeMap<String, Option<Position>>> {
+	let mut ends = BTreeMap::new();
+	for dir in dirs {
+		let segment = dir.filename().ok_or_else(|| Error::Path(dir.to_string()))?;
+		if segment == layout::SKIPS_DIR {
+			continue;
+		}
+		let name = layout::parse_track(segment)?;
+		// Listed first, as on resume: a store may refuse a GET of a key it does not hold. `.info`
+		// sorts before every object and `end` after, so a store that lists in order, as S3 does,
+		// skips the objects between.
+		let info_path = crate::path::push(&dir, layout::TRACK_INFO)?;
+		if !lists(store.inner().list(Some(&dir)), &info_path).await? {
+			continue;
+		}
+		let last = Start {
+			group: ID_MAX,
+			frame: ID_MAX,
+		};
+		let last = crate::path::push(&dir, &last.name()?)?;
+		let end_path = crate::path::push(&dir, layout::TRACK_END)?;
+		let end = match lists(store.inner().list_with_offset(Some(&dir), &last), &end_path).await? {
+			true => Some(End::decode(&store.inner().get(&end_path).await?.bytes().await?)?.position()),
+			false => None,
+		};
+		ends.insert(name, end);
+	}
+	Ok(ends)
+}
+
+/// Whether a listing names `path`, reading no further once it does.
+async fn lists(mut listing: BoxStream<'_, object_store::Result<ObjectMeta>>, path: &Path) -> Result<bool> {
+	while let Some(entry) = listing.try_next().await? {
+		if entry.location == *path {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 pub(super) fn next_skip(records: &[u64]) -> Result<u64> {

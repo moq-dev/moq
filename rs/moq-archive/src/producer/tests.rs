@@ -26,7 +26,7 @@ fn config() -> Config {
 	Config::default().with_duration(2 * SECOND).with_flush(100 * SECOND)
 }
 
-fn spawn(store: &Store<Mock>, broadcast: &broadcast::Producer, config: Config) -> JoinHandle<Result<()>> {
+fn spawn(store: &Store<Mock>, broadcast: &broadcast::Producer, config: Config) -> JoinHandle<Result<Summary>> {
 	tokio::spawn(Producer::new(store.clone(), broadcast.consume(), config).run())
 }
 
@@ -66,12 +66,12 @@ async fn subscribed(track: &track::Producer) {
 	}
 }
 
-async fn finished(task: JoinHandle<Result<()>>) {
+async fn finished(task: JoinHandle<Result<Summary>>) -> Summary {
 	kio::clock::timeout(Duration::from_secs(1000), task)
 		.await
 		.expect("the producer ends with its broadcast")
 		.unwrap()
-		.expect("the producer succeeds");
+		.expect("the producer succeeds")
 }
 
 /// Every stored key under the prefix, relative to it.
@@ -1885,7 +1885,7 @@ fn spawn_finishable(
 	store: &Store<Mock>,
 	broadcast: &broadcast::Producer,
 	config: Config,
-) -> (Finisher, JoinHandle<Result<()>>) {
+) -> (Finisher, JoinHandle<Result<Summary>>) {
 	let producer = Producer::new(store.clone(), broadcast.consume(), config);
 	let finisher = producer.finisher();
 	(finisher, tokio::spawn(producer.run()))
@@ -2577,4 +2577,210 @@ async fn matching_hidden_end_is_an_idempotent_finish() {
 	finish.finish();
 	finished(task).await;
 	assert!(complete(&store).await);
+}
+
+/// Every track a summary covers, with its clean end.
+fn ends(summary: &Summary) -> Vec<(&str, Option<Position>)> {
+	summary.tracks().collect()
+}
+
+/// Append a group whose end is declared, so storage reaches past it rather than its last frame.
+fn whole_group(track: &track::Producer, pts: u64, payload: &str) {
+	let group = track.append_group(Frame::new(ms(pts), payload.to_string())).unwrap();
+	let _group = group.finish_at(pts + 1000).unwrap();
+}
+
+/// A broadcast's end reports each track's own, and none for a track dropped unfinished. A retry
+/// of the finished producer reports the same from the store, omitting a track whose `.info`
+/// expired and reading no object.
+#[tokio::test(start_paused = true)]
+async fn a_summary_reports_each_end_and_survives_a_retry() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video/hd", timed()).unwrap();
+	let audio = broadcast.create_track("audio", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	subscribed(&audio).await;
+	whole_group(&video, 0, "v");
+	group(&audio, &[(0, "a")]);
+	settle().await;
+	let _video = video.finish().unwrap();
+	drop(audio);
+	settle().await;
+	broadcast.close();
+	let summary = finished(task).await;
+
+	let expected = [("audio", None), ("video/hd", Some(Position::group(1)))];
+	assert_eq!(ends(&summary), expected);
+	assert_eq!(summary.end("video/hd"), Some(Position::group(1)));
+	assert_eq!(summary.end("audio"), None);
+	assert_eq!(summary.end("missing"), None);
+	assert!(complete(&store).await);
+
+	store.inner().take();
+	let retried = finished(spawn(&store, &broadcast, config())).await;
+	assert_eq!(ends(&retried), expected);
+	let gets: Vec<_> = (store.inner().take().into_iter())
+		.filter(|op| matches!(op, crate::mock::Op::Get(_)))
+		.collect();
+	assert_eq!(gets, [crate::mock::Op::Get("rec/video%2Fhd/end".into())]);
+
+	// Nor does it rely on the order a store lists in.
+	store.inner().unordered();
+	let retried = finished(spawn(&store, &broadcast, config())).await;
+	assert_eq!(ends(&retried), expected);
+
+	let info = object_store::path::Path::parse("rec/video%2Fhd/.info").unwrap();
+	store.inner().delete(&info).await.unwrap();
+	let retried = finished(spawn(&store, &broadcast, config())).await;
+	assert_eq!(ends(&retried), [("audio", None)]);
+}
+
+/// A run covers stored tracks its broadcast never lists: one with an `end` keeps it, and one
+/// without has none, until a finish seals it where storage reached.
+#[tokio::test(start_paused = true)]
+async fn a_summary_covers_tracks_the_listing_never_names() {
+	let store = store();
+	unsealed(&store, config()).await;
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+
+	let producer = Producer::new(store.clone(), broadcast.consume(), config());
+	producer.finisher().finish();
+	let sealed = finished(tokio::spawn(producer.run())).await;
+	assert_eq!(
+		ends(&sealed),
+		[
+			("chat", Some(Position::group(50))),
+			("video", Some(Position::new(0, 2)))
+		]
+	);
+
+	let store = self::store();
+	unsealed(&store, config()).await;
+	let broadcast = broadcast::Info::new().produce();
+	let task = spawn(&store, &broadcast, config());
+	settle().await;
+	broadcast.close();
+	assert_eq!(
+		ends(&finished(task).await),
+		[("chat", Some(Position::group(50))), ("video", None)]
+	);
+}
+
+/// A track whose `end` the store refused reports none, since nothing in the prefix says so.
+#[tokio::test(start_paused = true)]
+async fn a_summary_omits_an_end_the_store_refused() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config());
+	subscribed(&video).await;
+	whole_group(&video, 0, "v");
+	settle().await;
+	store.inner().fail_puts("video/end");
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	assert_eq!(ends(&finished(task).await), [("video", None)]);
+}
+
+/// A resumed track the store refuses before its earlier `end` is deleted recorded nothing past
+/// it, so it reports that `end`, as a retry of the sealed prefix does.
+#[tokio::test(start_paused = true)]
+async fn a_summary_keeps_an_end_the_store_would_not_delete() {
+	let store = store();
+	unsealed(&store, config()).await;
+	store.inner().fail_deletes("chat/end");
+	let broadcast = broadcast::Info::new().produce();
+	let chat = broadcast.create_track("chat", timed()).unwrap();
+	whole_group(&chat, 60_000, "y");
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config());
+	settle().await;
+	finisher.finish();
+	let expected = [
+		("chat", Some(Position::group(50))),
+		("video", Some(Position::new(0, 2))),
+	];
+	assert_eq!(ends(&finished(task).await), expected);
+	assert_eq!(stored_frames(&store, "chat").await, ["0/x"]);
+	assert!(complete(&store).await);
+	assert_eq!(ends(&finished(spawn(&store, &broadcast, config())).await), expected);
+}
+
+/// Nothing stored, nothing summarized.
+#[tokio::test(start_paused = true)]
+async fn an_empty_prefix_has_an_empty_summary() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+	let producer = Producer::new(store.clone(), broadcast.consume(), config());
+	producer.finisher().finish();
+	assert!(ends(&finished(tokio::spawn(producer.run())).await).is_empty());
+}
+
+/// A recorder finished while its broadcast stays live hands each track to a successor on a fresh
+/// prefix. A track sealed between groups repeats nothing, though its start falls within the last
+/// recorded group's time, and one sealed mid-group is recorded
+/// again from that group's first frame, so neither recording leaves a gap.
+#[tokio::test(start_paused = true)]
+async fn a_successor_starts_where_the_summary_ends() {
+	let first = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let chat = broadcast.create_track("chat", timed()).unwrap();
+	let (finisher, task) = spawn_finishable(&first, &broadcast, config());
+	subscribed(&video).await;
+	subscribed(&chat).await;
+	whole_group(&video, 0, "a");
+	whole_group(&video, 1000, "b");
+	whole_group(&chat, 0, "x");
+	let mut open = chat.append_group(Frame::new(ms(1000), "y")).unwrap();
+	settle().await;
+	finisher.finish();
+	let summary = finished(task).await;
+	assert_eq!(
+		ends(&summary),
+		[
+			("chat", Some(Position::new(1000, 1))),
+			("video", Some(Position::group(1001)))
+		]
+	);
+
+	let second = Store::new(Mock::memory(), "rec");
+	let task = spawn(&second, &broadcast, config().with_starts(&summary));
+	settle().await;
+	open.write_frame(Frame::new(ms(1100), "z")).unwrap();
+	let _open = open.finish_at(2000).unwrap();
+	whole_group(&video, 2000, "c");
+	settle().await;
+	let (_video, _chat) = (video.finish().unwrap(), chat.finish().unwrap());
+	broadcast.close();
+	finished(task).await;
+
+	assert_eq!(stored_frames(&first, "video").await, ["0/a", "1000/b"]);
+	assert_eq!(stored_frames(&second, "video").await, ["2000/c"]);
+	assert_eq!(stored_frames(&first, "chat").await, ["0/x", "1000/y"]);
+	assert_eq!(stored_frames(&second, "chat").await, ["1000/y", "1100/z"]);
+}
+
+/// A successor finished before its track produced anything leaves the start it was given, so the
+/// next one does not go back to groups an earlier archive holds.
+#[tokio::test(start_paused = true)]
+async fn an_idle_handoff_keeps_its_start() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	whole_group(&video, 0, "a");
+	let config = config().with_start("video", 1000).with_start("audio", 7);
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config.clone());
+	subscribed(&video).await;
+	settle().await;
+	finisher.finish();
+	let summary = finished(task).await;
+	assert_eq!(ends(&summary), [("video", Some(Position::group(0)))]);
+
+	let next = config.with_starts(&summary);
+	assert_eq!(next.starts["video"], 1000);
+	assert_eq!(next.starts["audio"], 7, "a track the run never held keeps its start");
 }

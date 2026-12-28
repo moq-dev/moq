@@ -143,7 +143,7 @@ struct Archives {
 	served: Vec<(moq_net::origin::Route, tokio::task::JoinHandle<moq_archive::Result<()>>)>,
 }
 
-type Recorder = tokio::task::JoinHandle<moq_archive::Result<()>>;
+type Recorder = tokio::task::JoinHandle<moq_archive::Result<moq_archive::producer::Summary>>;
 
 impl Archives {
 	async fn new() -> Self {

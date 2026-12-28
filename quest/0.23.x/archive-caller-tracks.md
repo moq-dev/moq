@@ -26,7 +26,7 @@ Implementation:
    - Update `Track::run` on refused `subscribe`: call `self.properties(info).await?` only when `info` is `Some(info)`. When `info` is `None`, skip writing `.info` and return `Ok(self.end)` so an unstored track stays absent (`held: None`) and a resumed track keeps its stored `.info` and `end`.
 3. **Broadcast lifecycle and `Finisher` parity (`rs/moq-archive/src/producer/mod.rs`):**
    - When `producer.tracks()` was called, `Producer::run` never calls `shared.broadcast.tracks()`.
-   - At `Producer::run` startup, if `shared.broadcast.is_closed()`: when `shared.finishing()` is true, seal stored tracks and return `Ok(())` (matching the existing refused-listing finish path in `Producer::run`); otherwise return `Err(Error::Source(...))` instead of writing `.end` on an already-closed broadcast.
+   - At `Producer::run` startup, if `shared.broadcast.is_closed()`: when `shared.finishing()` is true, seal stored tracks and return their `Summary` (matching the existing refused-listing finish path in `Producer::run`); otherwise return `Err(Error::Source(...))` instead of writing `.end` on an already-closed broadcast.
    - While running with caller-supplied tracks, poll `shared.broadcast.poll_closed(waiter)` after draining pending `Tracks` events: when the broadcast closes, end the listing just like `broadcast.tracks()` returning `Ok(None)` so `Producer::run` drains active recorders and writes markers without hanging if the caller still holds `Tracks`.
    - `Finisher::finish()` behaves identically to `broadcast.tracks()` (stops the listing, stops active recorders cleanly, seals stored/resumed tracks, and writes `.end` unless the prefix is empty).
 4. **Docs:** Update module docs in `rs/moq-archive/src/producer/mod.rs`, `rs/moq-archive/README.md`, and `doc/concept/archives.md` to note caller-supplied tracks for publishers without `TRACKS`. Keep `moq-archive` free of any catalog crate dependency (`hang`, `moq-msf`).
@@ -37,11 +37,7 @@ Implementation:
    - Sealing and lifecycle: static track list (`add` then `close()` / drop) drains active tracks to completion and writes `<track>/end` and `.end`; `broadcast.close()` while `Tracks` is held drains and seals without hanging; `Finisher::finish()` mid-group, on an empty prefix, and on an already-closed broadcast with resumed tracks seals identically to `broadcast.tracks()`.
 6. Verify with `quest gate just ci origin/main`.
 
-Public API: additive (`moq_archive::producer::Tracks` and `moq_archive::Producer::tracks`; scheduled in `0.23` alongside `/quest/0.23/archive-producer-summary.md` since both modify `Producer::run()`). Wire: none.
-
-## Related
-
-- [Return an opaque Summary of track end positions from moq_archive::Producer::run](/quest/0.23/archive-producer-summary.md) - both edit `Producer::run()` in `rs/moq-archive/src/producer/mod.rs`
+Public API: additive (`moq_archive::producer::Tracks` and `moq_archive::Producer::tracks`). Wire: none.
 
 ## Closes
 

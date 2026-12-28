@@ -162,6 +162,13 @@ impl End {
 		Ok(end)
 	}
 
+	/// The exclusive position the track ended at.
+	pub(crate) fn position(self) -> Position {
+		match self {
+			Self::Finish(At { group, frame }) => Position::new(group, frame),
+		}
+	}
+
 	/// A finish within the IDs, or just past the last group an ID names.
 	fn validate(&self) -> Result<()> {
 		match *self {

@@ -2,6 +2,18 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.0.33 -> 0.0.34
+
+### `Producer::run` returns a `Summary` ([#14722](https://github.com/moq-dev/moq/pull/14722))
+
+`Producer::run` returns `Result<producer::Summary>` instead of `Result<()>`. A caller that needs only success drops the value: `producer.run().await?;` compiles unchanged as a statement, while a tail expression or a stored `JoinHandle<Result<()>>` needs the new type or `.map(drop)`.
+Read where each track cleanly ended with `Summary::end(track)` or `Summary::tracks()` instead of parsing the prefix's `end` objects. To hand a live broadcast to a successor under a fresh prefix, start it with `Config::with_starts(&summary)`.
+
+```rust
+let summary = moq_archive::Producer::new(store, broadcast, config.clone()).run().await?;
+let successor = config.with_starts(&summary);
+```
+
 ## 0.0.25 -> 0.0.26
 
 ### Record with `Producer` and serve with `Consumer` ([#6160](https://github.com/moq-dev/moq/pull/6160), [#6262](https://github.com/moq-dev/moq/pull/6262), [#6517](https://github.com/moq-dev/moq/pull/6517))
