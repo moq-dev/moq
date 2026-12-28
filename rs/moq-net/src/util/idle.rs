@@ -130,8 +130,6 @@ impl<K: Copy + Eq> Idle<K> {
 	}
 }
 
-// Only sessions, which need `async`, gate whole halves of a driver.
-#[cfg(feature = "async")]
 impl Idle {
 	/// Run `read` for `task`, or answer `Pending` at once while it is parked with nothing woken.
 	///

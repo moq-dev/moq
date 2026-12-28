@@ -1490,7 +1490,6 @@ pub struct SubscribeOld {
 	pub max_age: std::time::Duration,
 }
 
-#[cfg(feature = "async")]
 impl SubscribeResponse {
 	/// The message naming `groups` given up as `hole`. Lite-07 skips what was never produced,
 	/// names a stale verdict under the finite budget it was judged under, and an `OLD` with no

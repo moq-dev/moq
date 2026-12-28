@@ -30,7 +30,7 @@ against `--help`. Say what you couldn't verify.
 
 ## Avoid common mistakes
 
-- In 0.22.x, use `--features async` for async wrappers in `moq-net`, `hang`, `moq-json`, and `moq-mux`. `moq-tokio` enables `moq-net/async` itself and has no `async` feature.
+- In 0.22.x only, use `--features async` for async wrappers in `moq-net`, `hang`, `moq-json`, and `moq-mux`; 0.23 removes the feature and always includes them. `moq-tokio` enables `moq-net/async` itself and has no `async` feature.
 - The session reads local broadcasts via Rust `with_publisher(&origin)` or JS `publish: origin.consume()`. It writes remote broadcasts via `with_subscriber(origin)` or `consume: origin`.
 - Create routes with `RouteOptions::hidden()` or `{ hidden: true }`, add tracks, then call `route.announce()`. Keep the `Route` while publishing, `track::Finished` while listing a finished track, and each accepted `Session` until `closed()` resolves.
 - Call `group.finish_at(next_start)` before opening the next group. Default `max_age = 0` is live-only. For replay, retain history and request it. `Range::ALL` asks newest first (descending). Use `.ordered()` for in-order reads.

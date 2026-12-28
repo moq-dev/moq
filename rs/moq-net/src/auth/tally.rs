@@ -76,18 +76,15 @@ impl Members {
 		self.0.keys().cloned().collect()
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn paths(&self) -> impl Iterator<Item = crate::Path> + '_ {
 		self.0.keys().filter_map(|p| crate::Path::new(p.as_str()).ok())
 	}
 
 	/// Initial intersection before a reader starts applying edits.
-	#[cfg(feature = "async")]
 	pub(crate) fn intersect(&self, other: &Self) -> Self {
 		Self(self.0.keys().flat_map(|prefix| other.clip(prefix)).cloned().collect())
 	}
 
-	#[cfg(feature = "async")]
 	fn clip<'a>(&'a self, prefix: &'a Prefix) -> impl Iterator<Item = &'a Prefix> {
 		let covered = self.covers(prefix);
 		covered
@@ -116,12 +113,10 @@ impl Members {
 		Prefix::try_from(head).is_ok_and(|prefix| self.covers(&prefix))
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn overlaps(&self, path: &str) -> bool {
 		self.matches(path) || Prefix::try_from(path).is_ok_and(|p| self.beneath(&p).next().is_some())
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn beneath<'a>(&'a self, prefix: &'a Prefix) -> impl Iterator<Item = &'a Prefix> {
 		self.0
 			.range_from(prefix)
@@ -129,7 +124,6 @@ impl Members {
 			.take_while(|p| prefix.matches(p.as_str()))
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn apply(&mut self, delta: &Delta) {
 		for p in &delta.gone {
 			self.0.remove(p);
@@ -178,7 +172,6 @@ impl Delta {
 		}
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn between(before: &Members, after: &Members) -> Self {
 		Self {
 			gone: difference(before.0.keys(), after.0.keys()).cloned().collect(),
@@ -188,7 +181,6 @@ impl Delta {
 
 	/// Append a change through a second, unchanged constraint. Intersections that
 	/// survive a parent changing to a child cancel, as do opposite edits in one poll.
-	#[cfg(feature = "async")]
 	pub(crate) fn intersect(&mut self, change: &Self, other: &Members) {
 		for (set, edit) in [
 			(&change.gone, Self::removed as fn(&mut Self, Prefix)),
@@ -204,7 +196,6 @@ impl Delta {
 
 	/// Follow with `next`, a change from where this one leaves the set: opposite changes cancel,
 	/// so the result is the exact change across both.
-	#[cfg(feature = "async")]
 	pub(crate) fn then(&mut self, next: &Self) {
 		for p in &next.gone {
 			self.removed(p.clone());
@@ -294,7 +285,6 @@ impl Counts {
 		true
 	}
 
-	#[cfg(feature = "async")]
 	pub(super) fn since(&self, seen: &mut Option<u64>, before: &Members) -> Delta {
 		let Some(epoch) = seen.replace(self.epoch).filter(|epoch| *epoch >= self.base_epoch) else {
 			// First observation, or stalled past a discarded tombstone.

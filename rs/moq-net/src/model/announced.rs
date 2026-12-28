@@ -46,7 +46,6 @@ impl AnnounceConsumer {
 	///
 	/// Returns None once the origin closes. The consumer is also a [`futures_util::Stream`]
 	/// of the same events.
-	#[cfg(feature = "async")]
 	pub async fn next(&mut self) -> Option<AnnounceEvent> {
 		kio::wait(|waiter| self.poll_next(waiter)).await
 	}
@@ -107,7 +106,6 @@ impl AnnounceConsumer {
 	}
 }
 
-#[cfg(feature = "async")]
 impl futures_util::Stream for AnnounceConsumer {
 	type Item = AnnounceEvent;
 
@@ -127,5 +125,5 @@ impl futures_util::Stream for AnnounceConsumer {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

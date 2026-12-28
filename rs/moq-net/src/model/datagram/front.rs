@@ -694,7 +694,6 @@ impl Reading {
 
 	/// The relays the track comes through on whichever source serves it, waking `waiter` once
 	/// another does.
-	#[cfg(feature = "async")]
 	pub(crate) fn via(&self, waiter: &kio::Waiter) -> Option<crate::model::via::Via> {
 		let mut track = None;
 		let _ = self.slot.poll(waiter, |state| {
@@ -906,5 +905,5 @@ impl Drop for Reader {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod test;

@@ -144,7 +144,7 @@ case "$1" in
         export NEXTEST_PROFILE=bench NEXTEST_TEST_THREADS=1
         nextest just rs bench-tests --no-fail-fast --run-ignored only \
             -p moq-bench -p kongest -p kuic -p kixel-net -p moq-net -p moq-tokio -p moq-uring \
-            --features moq-net/async,kongest/lab --lib --bin moq-bench --test integration \
+            --features kongest/lab --lib --bin moq-bench --test integration \
             -E 'test(benchmark_observation_contention) | test(benchmark_readiness_establishment) | test(benchmark_per_packet) | test(benchmark_feed_fetch_wakes) | test(=mesh_sweep::benchmark_route_mesh) | test(benchmark_route_changes) | test(benchmark_route_churn) | test(benchmark_receive_credit) | test(benchmark_receive_windows) | test(benchmark_join_lag) | test(benchmark_datagram_delivery) | test(benchmark_socket_queues)'
         ;;
     rust-test-apps)

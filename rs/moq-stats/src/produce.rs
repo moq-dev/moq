@@ -405,7 +405,6 @@ impl Publisher {
 
 	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	/// See [`Self::poll_run`].
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
 		kio::wait(|waiter| self.poll_run(waiter)).await
 	}

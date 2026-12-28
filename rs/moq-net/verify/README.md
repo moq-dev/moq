@@ -9,7 +9,7 @@ Each `.tla` header states its model and scope, each rule and `.cfg` comment says
 Run the Rust `klaw` searches with the session driver enabled.
 
 ```sh
-quest gate just rs test -p moq-net --lib --features async -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'
+quest gate just rs test -p moq-net --lib -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'
 ```
 
 - [Publisher accounting](../src/lite/publisher/accounting_model.rs) checks the wire, replays retained bytes through the group reader, and once the track ends requires every owed start, gaps included, to be covered by a header, a delivered `GROUP_END` span, or a verdict. Overlapping live joins check the policy and `Max Age` the publisher actually picks as a group ages. [Record pressure](../src/model/record/pressure_model.rs) checks compaction. [Subscriber tails](../src/lite/subscriber/tests/tail_model.rs) race verdicts against a stalled real group stream, unsubscribe, and abort, checking that its writer and receive credit are released.
@@ -22,7 +22,7 @@ Both credit models run in Rust. For receive credit, see [kuic's invariant checks
 Run the [send-credit checks](../src/transport/open/model.rs) with the async session driver enabled.
 
 ```sh
-quest gate just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
+quest gate just rs test -p moq-net --lib -E 'test(transport::open) | test(serve_group_test)'
 ```
 
 The five `send_credit*` tests run the queue and cursor through exhaustive search. Every
@@ -41,7 +41,7 @@ streams under the lock and returning displaced groups unread.
 One reader of a logical track, served across route switches, gets each group once, ends cleanly only when complete, and leaks no copies. Run it after changing switch boundaries, copy caps, backfill, copy retention, skips, or track-end ordering.
 
 ```sh
-quest gate just rs test -p moq-net --lib --features async -E 'test(reader_model) | test(release_model) | test(resume_model)'
+quest gate just rs test -p moq-net --lib -E 'test(reader_model) | test(release_model) | test(resume_model)'
 quest gate just test resume-reader
 ```
 
@@ -63,7 +63,7 @@ A new field the reader can observe belongs in `Seen`, the key histories merge on
 A copy's too-old (`OLD`) verdict ends a reader's group only when the reader's own request upstream would be answered the same. Run it after changing `Recover`, how a route's asked budgets or `OLD` drops are recorded, or how a fill lands.
 
 ```sh
-quest gate just rs test -p moq-net --lib --features async -E 'test(stale_model) | test(judging_model)'
+quest gate just rs test -p moq-net --lib -E 'test(stale_model) | test(judging_model)'
 ```
 
 - [`stale_model`](../src/model/resume/test/stale_model.rs) replays every history of one group across two routes on the real tracks, fills and reader, for a reader no wider than any budget its route asked, a wider one, and a wider one whose live copy lacks its head. `AnswersAsUpstream` is the rule above, `AsksOnlyWhenWider` spends no request a verdict already answered, `BoundedRequests` asks the serving route alone and at most twice, and `NoStrandedRead` leaves no read waiting on nothing. Its header lists what is left out.

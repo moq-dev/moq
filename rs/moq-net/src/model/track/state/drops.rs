@@ -127,7 +127,6 @@ impl TrackState {
 	/// [watched](Drops::watch_skips) since `revision`: only its first skip counts, since a skip is final.
 	/// Otherwise a run says only when it last changed, so one that grew since counts whole, and once any
 	/// skip recorded since is forgotten, so does every key below the highest one forgotten.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn skipped_since(&self, key: u64, revision: u64) -> bool {
 		self.data.drops.skipped_since(key, revision)
 	}

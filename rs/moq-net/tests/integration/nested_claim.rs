@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A broadcast nested under another's path is reached through its own claim, whichever
 //! publisher's node id sorts first.
 //!

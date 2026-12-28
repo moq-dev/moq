@@ -206,7 +206,6 @@ async fn viewer_lag_close_precedes_late_acks_and_the_next_report() {
 	assert_eq!(counters.publisher.snapshot().lag, at_close);
 }
 
-#[cfg(feature = "async")]
 #[kio::test]
 async fn viewer_lag_counts_a_fill_past_the_live_edge() {
 	let (registry, track, _sub) = viewer(track::Info::timed());
@@ -239,7 +238,6 @@ async fn viewer_lag_an_empty_streamed_frame_moves_the_edge_without_weight() {
 	assert_eq!(report(&registry).lag.buckets()[5], 5);
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn viewer_lag_excludes_filled_history() {
 	for info in [

@@ -25,7 +25,6 @@ fn accepted_fill_resolves_its_fetch() {
 /// reads what the handler accepts, and what it refuses is named dropped only once the
 /// feed gives up on it too, since it may still arrive late.
 #[test]
-#[cfg(feature = "async")]
 fn a_miss_below_the_start_is_filled() {
 	let (producer, dynamic, mut subscriber) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -58,7 +57,6 @@ fn a_miss_below_the_start_is_filled() {
 /// publisher resolved from that budget, and names nothing there dropped: what a wider
 /// budget reaches comes through the feed's re-offer, which a reader takes as it arrives.
 #[test]
-#[cfg(feature = "async")]
 fn no_fill_below_a_start_resolved_from_the_budget() {
 	let write = |producer: &Producer, key| {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
@@ -91,7 +89,6 @@ fn no_fill_below_a_start_resolved_from_the_budget() {
 /// reaches: an update may have crossed the start, so the copy cannot tell which budget
 /// skipped those groups, and a fill that finds none ends empty.
 #[test]
-#[cfg(feature = "async")]
 fn below_a_resolved_start_a_reader_asks() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -111,7 +108,6 @@ fn below_a_resolved_start_a_reader_asks() {
 /// A received copy's start the publisher later resolves from a budget, at the same group,
 /// turns the history below it from unasked into fillable: a history reader asks for it then.
 #[test]
-#[cfg(feature = "async")]
 fn a_start_resolved_in_place_asks_the_history_below_it() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -136,7 +132,6 @@ fn a_start_resolved_in_place_asks_the_history_below_it() {
 /// A copy serving groups 3.. of a track, none landed yet, as a session feeds one whose fills
 /// cannot carry a reader's budget: a pre-lite-07 wire resolves its start from the budget
 /// (`fills`), a bare-keyed IETF one declares it.
-#[cfg(feature = "async")]
 fn joined_at_the_live_edge(fills: bool) -> (Producer, Requests) {
 	let mut producer = received_producer(fills.then(Info::timed));
 	if fills {
@@ -152,7 +147,6 @@ fn joined_at_the_live_edge(fills: bool) -> (Producer, Requests) {
 }
 
 /// [`joined_at_the_live_edge`] with its final group landed, still open.
-#[cfg(feature = "async")]
 fn fed_from_the_live_edge(fills: bool) -> (Producer, Requests, group::Producer) {
 	let (producer, requests) = joined_at_the_live_edge(fills);
 	let mut last = producer.create_empty(group::Info { start: 3 }).unwrap();
@@ -161,7 +155,6 @@ fn fed_from_the_live_edge(fills: bool) -> (Producer, Requests, group::Producer) 
 }
 
 /// The time of the group starting at `key` on [`fed_from_the_live_edge`]'s track.
-#[cfg(feature = "async")]
 fn fed_time(fills: bool, key: u64) -> Timestamp {
 	match fills {
 		true => Timestamp::from_millis(key).unwrap(),
@@ -170,7 +163,6 @@ fn fed_time(fills: bool, key: u64) -> Timestamp {
 }
 
 /// The groups the one fill asked for now spans, or `None`.
-#[cfg(feature = "async")]
 fn asked_fill(requests: &Requests) -> Option<(u64, u64)> {
 	match requests.poll_requested_fill(&kio::Waiter::noop()) {
 		Poll::Ready(Ok(Some(fill))) => Some((fill.start().group, fill.end())),
@@ -182,7 +174,6 @@ fn asked_fill(requests: &Requests) -> Option<(u64, u64)> {
 /// track's end, even with a final group still in flight, an unlimited reader asks a fill for the
 /// history below its start, whether it arrived before the end or after.
 #[test]
-#[cfg(feature = "async")]
 fn an_unlimited_reader_fills_below_an_ended_feeds_start() {
 	for fills in [false, true] {
 		for early in [false, true] {
@@ -212,7 +203,6 @@ fn an_unlimited_reader_fills_below_an_ended_feeds_start() {
 /// fills cannot carry it, so it asks nothing there, alone or beside an unlimited range that asks
 /// its own groups.
 #[test]
-#[cfg(feature = "async")]
 fn a_finite_reader_fills_nothing_below_an_ended_feeds_start() {
 	let live = Range::from(Start::live(Some(Duration::from_secs(30))));
 	for (ranges, asked) in [(vec![live], None), (vec![Range::ALL.with_end(1), live], Some((0, 2)))] {
@@ -229,7 +219,6 @@ fn a_finite_reader_fills_nothing_below_an_ended_feeds_start() {
 /// An ordered reader waits for the history it asks below an ended feed's start before anything
 /// else lands, rather than passing it for the group it holds.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_reader_waits_for_history_below_an_ended_feeds_start() {
 	for fills in [false, true] {
 		let (mut producer, requests, _open) = fed_from_the_live_edge(fills);
@@ -257,7 +246,6 @@ fn an_ordered_reader_waits_for_history_below_an_ended_feeds_start() {
 /// A bounded unlimited read below an ended feed's start asks for its groups with nothing landed on
 /// the copy yet, and a front is told so before the ask. While the feed runs it asks nothing.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_read_below_an_ended_feeds_start_asks_before_anything_lands() {
 	for fills in [false, true] {
 		for ended in [false, true] {
@@ -278,7 +266,6 @@ fn a_bounded_read_below_an_ended_feeds_start_asks_before_anything_lands() {
 /// History a fill refuses below an ended feed's start is given up at once, though a final group
 /// is still in flight: the feed re-offers nothing, so no grace is waited out.
 #[test]
-#[cfg(feature = "async")]
 fn refused_history_below_an_ended_feeds_start_settles_at_once() {
 	let (mut producer, requests, _open) = fed_from_the_live_edge(true);
 	producer.finish_at(Position::group(5)).unwrap();
@@ -301,7 +288,6 @@ fn refused_history_below_an_ended_feeds_start_settles_at_once() {
 /// A reader arriving after another's fill cached the groups under the start reads them
 /// from the cache: the arrival walk never reaches a backfill, and no fill is asked again.
 #[test]
-#[cfg(feature = "async")]
 fn a_newcomer_reads_the_backfill_another_fill_cached() {
 	let (producer, dynamic, mut first) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -326,7 +312,6 @@ fn a_newcomer_reads_the_backfill_another_fill_cached() {
 /// Groups a fill answered before the reader came back are handed out in the reader's
 /// order, so a warm cache keeps a descending reader newest first.
 #[test]
-#[cfg(feature = "async")]
 fn filled_groups_are_read_in_the_readers_order() {
 	for order in [Order::Descending, Order::Ascending] {
 		let mut producer = track_producer("test", Info::timed());
@@ -355,14 +340,12 @@ fn filled_groups_are_read_in_the_readers_order() {
 /// An ordered reader waiting on a stalled fill gives up the groups it owes once they are
 /// stale under its budget, as it skips a stale cached group, and reads on.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_fill_goes_stale_under_the_readers_budget() {
 	for shed in [true, false] {
 		stalled_fill_goes_stale(shed);
 	}
 }
 
-#[cfg(feature = "async")]
 fn stalled_fill_goes_stale(shed: bool) {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -398,7 +381,6 @@ fn stalled_fill_goes_stale(shed: bool) {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn lite07_publisher_max_age_drops_unfilled_history() {
 	use crate::lite::{SubscribeResponse, Version};
 
@@ -434,7 +416,6 @@ fn lite07_publisher_max_age_drops_unfilled_history() {
 /// its own successor: a fresh late group keeps the groups below it owed while the stretches
 /// around it go stale.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_fresh_group_keeps_its_stretch_of_a_stalled_fill() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -474,7 +455,6 @@ fn a_late_fresh_group_keeps_its_stretch_of_a_stalled_fill() {
 /// A fetched group aborted once its readers left is a hole, not an arrival: the fill asked
 /// to replace it keeps it wanted.
 #[test]
-#[cfg(feature = "async")]
 fn an_aborted_fetched_group_stays_wanted_by_its_replacement_fill() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -502,7 +482,6 @@ fn an_aborted_fetched_group_stays_wanted_by_its_replacement_fill() {
 /// not found, fails the readers waiting on it without naming it dropped, so a later reader of
 /// the whole group still gets a fill.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_group_is_asked_again_by_a_later_reader() {
 	for bulk in [true, false] {
 		let producer = track_producer("test", Info::timed());
@@ -542,7 +521,6 @@ fn a_refused_group_is_asked_again_by_a_later_reader() {
 /// A backfill cached before its fill publishes the answer is not a live arrival: the reader
 /// keeps it owed, so the answer still reaches it.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_cached_before_its_answer_stays_owed() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -569,7 +547,6 @@ fn a_backfill_cached_before_its_answer_stays_owed() {
 /// An ordered reader taking a filled group leaves the fill at once, so a reader that drops
 /// the group without reading on stops holding the fill's source.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_reader_leaves_a_filled_group_it_takes() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -640,7 +617,6 @@ fn fill_wanted_changed_follows_the_group_owed() {
 /// The owed group arriving through the live feed wakes a parked
 /// [`FillGroups::poll_wanted_changed`]: the cache answers it, so the fill no longer owes it.
 #[test]
-#[cfg(feature = "async")]
 fn fill_wanted_changed_follows_a_live_arrival() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -668,7 +644,6 @@ fn fill_wanted_changed_follows_a_live_arrival() {
 }
 
 /// A reader of `end` and below, newest first, so it narrows with its end, which settles at once.
-#[cfg(feature = "async")]
 fn below(end: impl Into<Option<u64>>) -> Subscription {
 	let groups = match end.into() {
 		Some(end) => Range::groups(0..end),
@@ -678,7 +653,6 @@ fn below(end: impl Into<Option<u64>>) -> Subscription {
 }
 
 /// A track starting at group 10, whose reader took it and is asking the fill below.
-#[cfg(feature = "async")]
 fn filling_below() -> ((Producer, Requests), Subscriber, FillGroups) {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -694,7 +668,6 @@ fn filling_below() -> ((Producer, Requests), Subscriber, FillGroups) {
 /// handler is not asked for it, a fetch of it in flight is cancelled, and neither a bulk
 /// refusal nor dropping the fill names it dropped.
 #[test]
-#[cfg(feature = "async")]
 fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
 	let ((producer, _dynamic), mut subscriber, fill) = filling_below();
 	let waiter = kio::Waiter::noop();
@@ -725,7 +698,6 @@ fn a_narrowed_reader_leaves_the_rest_of_its_fill() {
 /// A filled group given back once the ranges moved off it is owed nowhere: the read never
 /// hands it out again.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_given_back_outside_the_ranges_is_not_offered_again() {
 	let (_producer, mut subscriber, fill) = filling_below();
 	write_filled(fill.accept(9, None), 9);
@@ -741,7 +713,6 @@ fn a_group_given_back_outside_the_ranges_is_not_offered_again() {
 /// A session still writing an accepted group stops once every reader narrowed past it,
 /// though the fill still owes them later groups.
 #[test]
-#[cfg(feature = "async")]
 fn an_accepted_groups_readers_leave_before_its_fill() {
 	let (_producer, mut subscriber, fill) = filling_below();
 	let waiter = kio::Waiter::noop();
@@ -763,7 +734,6 @@ fn an_accepted_groups_readers_leave_before_its_fill() {
 /// the fill is answered, so its source keeps writing it meanwhile; narrowing past it
 /// before then leaves it.
 #[test]
-#[cfg(feature = "async")]
 fn a_filled_group_is_wanted_until_taken() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();

@@ -1092,7 +1092,7 @@ pub struct Consumer {
 
 impl Consumer {
 	/// The next rendition change, or `None` after a clean catalog end or publisher takeover.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		let Some(event) = std::task::ready!(self.poll_event(waiter))? else {
 			return Poll::Ready(Ok(None));

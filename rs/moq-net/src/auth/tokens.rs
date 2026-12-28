@@ -44,7 +44,6 @@ pub(crate) struct Dial {
 	signed: Option<Vec<Token>>,
 }
 
-#[cfg(any(feature = "async", test))]
 impl Dial {
 	pub(crate) fn extras(&self) -> Option<Vec<Token>> {
 		let mut extras = dedup(self.signed.as_ref()?);
@@ -55,7 +54,6 @@ impl Dial {
 
 impl Tokens {
 	/// Once a signer owns the set, only a dial can replace it.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn drive(&self) {
 		let mut state = self.handle.state.lock();
 		let configured = state.configured.as_mut().expect("built by Tokens::new");
@@ -114,7 +112,7 @@ impl Tokens {
 	///
 	/// The peer's refusal of a token as [`Error::Session`], [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the
 	/// session cannot carry an in-band token, or the connection's end, such as a refused dial.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_answered(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		let answer = |state: &State| {
 			state
@@ -199,7 +197,6 @@ impl Tokens {
 	/// The session the latest [`commit`](Self::commit)ted dial built on [`handle`](Self::handle), once it
 	/// connected, whose own answer to the connection credential then counts. A session built
 	/// on another handle answers nothing here.
-	#[cfg(feature = "async")]
 	pub(crate) fn connected(&self, session: &crate::Session) {
 		if session.auth().state.is_clone(&self.handle.state) {
 			self.connect(session.tokens().id(), session.credential());
@@ -224,7 +221,6 @@ impl Tokens {
 
 	/// The peer refused the latest [`commit`](Self::commit)ted dial with `err` before it built a
 	/// session, such as with HTTP 401, which answers the connection credential it carried.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn refused(&self, err: Error) {
 		let mut state = self.handle.state.lock();
 		state.configured.as_mut().expect("built by Tokens::new").session = Some(Connected::Refused(err));
@@ -666,7 +662,7 @@ impl TokenWatch {
 	/// # Errors
 	///
 	/// The handle's end, once nothing will change the status again.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<TokenStatus>> {
 		let (token, last) = (&self.token, &self.last);
 		let state = match self.handle.state.poll(waiter, |state| {
@@ -748,7 +744,6 @@ fn credential(url: &Url, tokens: &[Token]) -> (Option<String>, Option<String>) {
 /// `url` for a dial offering `versions` that presents `credential`. The URL is fixed before
 /// the version is negotiated, so it carries the credential whenever a version that may be
 /// picked could not carry it in SETUP.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) fn locate(url: &Url, credential: &str, versions: &crate::Versions) -> Url {
 	match versions.iter().all(crate::Version::has_setup_token) {
 		true => url.clone(),
@@ -776,7 +771,6 @@ pub(crate) fn jwt(url: &Url) -> Option<String> {
 }
 
 /// `url` with `jwt` appended to its request target's query.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 fn with_jwt(url: &Url, jwt: &str) -> Url {
 	let mut url = url.clone();
 	if url.scheme() != "unix" {

@@ -17,8 +17,7 @@
 //! when something else already owns the track, such as a `moq_mux::container::Producer` also
 //! managing a timeline and a catalog estimate.
 //!
-//! The `poll_*` methods are always available. Enable the `async` feature for their generated
-//! async wrappers (`next`, `latest`, and `refresh`); it is off by default.
+//! Each `poll_*` method has an `async fn` that awaits it, such as `next`, `latest`, and `refresh`.
 
 #![warn(missing_docs)]
 #![cfg_attr(

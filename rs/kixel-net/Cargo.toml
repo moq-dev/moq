@@ -13,17 +13,11 @@ rust-version.workspace = true
 keywords = ["quic", "networking", "routing", "mesh", "transport"]
 categories = ["network-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# Runtime-backed driver helpers and async wrappers for poll methods. Off by default:
-# the sans-IO router, poll transport traits, and data types stay available without it.
-async = ["kio/async", "kio/runtime"]
 
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
-_fuzz = ["_kixel", "async", "kio/sim"]
+_fuzz = ["_kixel", "kio/sim"]
 
 # The `link`, `stream`, and `datagram` modules and `ALPN`, over the unpublished `kixel-00-wip` wire. Exempt
 # from semver for outside users, but a change must keep released moq crates building, which find
@@ -40,7 +34,7 @@ test-support = []
 [dependencies]
 arrayvec = "0.7"
 bytes = { workspace = true }
-kio = { workspace = true, features = ["macros"] }
+kio = { workspace = true, features = ["runtime"] }
 rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -60,12 +54,6 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
-
-# Runs whole networks on the simulated clock.
-[[test]]
-name = "stream"
-path = "tests/stream/main.rs"
-required-features = ["async"]
 
 # Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
 [lints.rust]

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Lite-07 removes FETCH (bidi 0x3) and serves all single-group fetches, frame slices,
 //! and misses via bounded SUBSCRIBE (one-shot SUBSCRIBE + immediate FIN, or deduplicated
 //! onto an active SUBSCRIBE).

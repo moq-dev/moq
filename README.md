@@ -128,7 +128,7 @@ See the [latency and relay benchmarks](https://doc.moq.dev/benchmarks) for setup
 **Rust**: publish any live data with [`moq-net`](rs/moq-net) and [`moq-tokio`](rs/moq-tokio).
 
 ```sh
-cargo add moq-net --features async
+cargo add moq-net
 cargo add tokio --features macros,rt-multi-thread
 cargo add moq-tokio anyhow url
 ```

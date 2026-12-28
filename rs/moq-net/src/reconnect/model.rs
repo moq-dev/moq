@@ -1348,5 +1348,5 @@ impl Model {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

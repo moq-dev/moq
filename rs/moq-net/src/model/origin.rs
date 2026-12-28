@@ -1,7 +1,5 @@
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 #[path = "origin/limited.rs"]
 mod limited;
-#[cfg(feature = "async")]
 pub(crate) use limited::{Affected, Hold, Limited};
 
 #[path = "origin/announce.rs"]
@@ -13,7 +11,6 @@ mod bench;
 mod consumer;
 #[path = "origin/driver.rs"]
 mod driver;
-#[cfg(feature = "async")]
 #[path = "origin/feed.rs"]
 mod feed;
 #[path = "origin/front.rs"]
@@ -65,33 +62,29 @@ use crate::{
 };
 
 // Re-export every public, crate-internal, and model-internal item at its original path.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) use announce::AnnounceProducer;
 pub use announce::{Claim, Route};
 
 #[cfg(test)]
 pub(crate) use bench::ProduceTest;
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) use bench::TestSelection;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use bench::{RivalBench, VerdictBench};
 
-#[cfg(feature = "async")]
-pub(crate) use consumer::Admission;
 pub use consumer::Consumer;
-pub(crate) use consumer::{Binding, Bindings};
+pub(crate) use consumer::{Admission, Binding, Bindings};
 
 pub use driver::Driver;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use driver::Footprint;
 #[cfg(feature = "_relay")]
 pub use driver::{Inspection, Provenance};
-#[cfg(feature = "async")]
 pub(crate) use feed::{Feed, FeedKey, Feeds};
 
 pub use producer::{Announce, Producer, RouteEvent, RouteKind};
 
-#[cfg(feature = "async")]
 pub(crate) use request::Lookup;
 pub(super) use request::Moved;
 pub use request::{Consume, ListedClaim, Request, Requester, Requesting, Unlisted, UnlistedClaim};
@@ -102,14 +95,11 @@ pub(crate) use route_info::{Hop, Hops, InvalidHop, Lane};
 pub use routes::Routes;
 
 pub use scope::Link;
-#[cfg(all(feature = "async", test))]
+#[cfg(test)]
 pub(crate) use scope::filed;
-#[cfg(feature = "async")]
 pub(crate) use scope::{DirectParams, Mounted, NodeFilter, validate_direct_path};
 
-pub(crate) use table::Selection;
-#[cfg(feature = "async")]
-pub(crate) use table::{InterestChange, Interests, Landing, Owed, Snapshot};
+pub(crate) use table::{InterestChange, Interests, Landing, Owed, Selection, Snapshot};
 
 // Private sibling items shared across submodules and `origin/tests.rs`.
 use announce::*;

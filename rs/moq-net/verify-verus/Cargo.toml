@@ -21,12 +21,14 @@ path = "../src/lib.rs"
 arrayvec = "0.7"
 bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
-kio = { path = "../../kio", features = ["macros"] }
+kio = { path = "../../kio", features = ["runtime"] }
 kixel-net = { path = "../../kixel-net", features = ["_kixel", "_wire"] }
 rand = "0.10.1"
 rangemap = "1.10"
 serde = { version = "1", features = ["derive"] }
+slab = "0.4.12"
 thiserror = "2"
 tracing = "0.1"
 url = "2"
@@ -37,7 +39,7 @@ vstd = "=0.0.0-2026-11-22-0344"
 # `kani`, which only `cargo kani` sets but moq-net's sources name.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(feature, values("_archive", "_relay", "_fuzz", "_model", "async", "test-support"))',
+    'cfg(feature, values("_archive", "_relay", "_fuzz", "_model", "test-support"))',
     "cfg(kani)",
     "cfg(verus_only)",
     "cfg(verus_keep_ghost)",

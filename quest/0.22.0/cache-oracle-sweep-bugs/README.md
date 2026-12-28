@@ -160,9 +160,9 @@ issues only after every pinned vector passes together on the same head.
 2. Verify `found_bugs_stay_fixed` passes twice in fresh processes with all
    pinned vectors from this epic present and no `KNOWN` exemptions added for
    them:
-   - `env -u KIO_SIM_SEED -u KIO_SIM_SCHEDULE -u KIO_SIM_PROBE just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
-   - `KIO_SIM_SEED=1759502628 KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1 just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
-   - `KIO_SIM_SEED=206 KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1 just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
+   - `env -u KIO_SIM_SEED -u KIO_SIM_SCHEDULE -u KIO_SIM_PROBE just rs test -P sweep --success-output final -p moq-net --release --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
+   - `KIO_SIM_SEED=1759502628 KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1 just rs test -P sweep --success-output final -p moq-net --release --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
+   - `KIO_SIM_SEED=206 KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1 just rs test -P sweep --success-output final -p moq-net --release --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
 3. Run JS replays (`just js fast net cache-oracle.replay`) and verify all pinned
    vectors pass.
 4. Run multi-seed cache-oracle sweeps once per seed (`MOQ_CACHE_SEED` parses a

@@ -13,26 +13,19 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
-# poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
-# methods and explicit-time model drivers stay available without it.
-async = ["dep:futures-util", "dep:slab", "kio/async", "kio/runtime", "kixel-net/async"]
 
 # Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
-_fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
+_fuzz = ["kio/sim", "kixel-net/_fuzz"]
 
 # Object-store cache deadlines private to moq-archive.
 _archive = []
 
-# With async, the `link` module and `Session::link`, which run MoQ over the unpublished
+# The `link` module and `Session::link`, which run MoQ over the unpublished
 # `kixel-00-wip` wire. Exempt from semver for outside users, but a change must keep released
 # moq-tokio and moq-relay building. Off by default and left out of docs.rs.
 _kixel = []
@@ -47,18 +40,18 @@ _relay = []
 
 # `transport::web`, which sorts a WebTransport peer's streams by their HTTP/3 headers: private
 # to moq-tokio and moq-uring. Off by default and left out of docs.rs.
-_web = ["async"]
+_web = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit, and `track::Producer::evict`, which evicts an open or finished
-# group as the cache pool does. With async, also expose the reconnect model and hashable
+# group as the cache pool does. Also exposes the reconnect model and hashable
 # policy inputs for joint lifecycle checks. Meant for dev-dependencies. Off by default and
 # left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
 # The reconnect model's inputs newer than the published `Event`, which is exhaustive, so a
 # variant without this feature would break it. Private to moq-tokio's lifecycle checks.
-_model = ["async", "test-support"]
+_model = ["test-support"]
 
 [dependencies]
 arrayvec = "0.7"
@@ -66,14 +59,14 @@ bytes = { workspace = true }
 # zlib-rs, not the default miniz_oxide: miniz_oxide 0.9.1 can return from a sync flush with output
 # space left but the flush unfinished, silently truncating the frame.
 flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
-futures-util = { workspace = true, optional = true }
+futures-util = { workspace = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
-kio = { workspace = true, features = ["macros"] }
+kio = { workspace = true, features = ["runtime"] }
 kixel-net = { workspace = true, features = ["_kixel", "_wire"] }
 rand = { workspace = true }
 rangemap = { workspace = true }
 serde = { workspace = true }
-slab = { workspace = true, optional = true }
+slab = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
@@ -204,12 +197,10 @@ required-features = ["_fuzz"]
 [[bench]]
 name = "track"
 harness = false
-required-features = ["async"]
 
 [[bench]]
 name = "contended"
 harness = false
-required-features = ["async"]
 
 [[bench]]
 name = "tracks"
@@ -233,13 +224,11 @@ required-features = ["_fuzz"]
 [[bench]]
 name = "priority"
 harness = false
-required-features = ["async"]
 
 # Compiles kuic's send scheduler from source to compare it with the priority queue.
 [[bench]]
 name = "schedule"
 harness = false
-required-features = ["async"]
 
 [[bench]]
 name = "stats"
@@ -276,12 +265,10 @@ required-features = ["_fuzz"]
 [[bench]]
 name = "auth"
 harness = false
-required-features = ["async"]
 
 [[bench]]
 name = "memory"
 harness = false
-required-features = ["async"]
 
 [[bench]]
 name = "prefixes"

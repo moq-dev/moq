@@ -487,7 +487,6 @@ impl Ranked {
 	}
 
 	/// The widest budget covering this group, if the policy reads it.
-	#[cfg(feature = "async")]
 	pub fn at(&self, key: u64) -> Option<Duration> {
 		if self.history.contains(key) {
 			return Some(Duration::MAX);
@@ -826,7 +825,6 @@ impl Window {
 	}
 
 	/// Highest priority first, newest before oldest on a tie.
-	#[cfg(feature = "async")]
 	pub fn ranked(&self) -> impl Iterator<Item = (&Policy, &Ranked)> {
 		self.ranked.iter().rev()
 	}
@@ -834,7 +832,6 @@ impl Window {
 	/// The policy group `key` goes out at: the first it is not `stale` under, judged by each
 	/// one's budget, or the widest one's once past the rest. `None` when no range reads it.
 	/// Asks `stale` only of a budget a later policy outlasts, since only that one can take over.
-	#[cfg(feature = "async")]
 	pub fn policy_at(&self, key: u64, mut stale: impl FnMut(Policy, Duration) -> bool) -> Option<Policy> {
 		let mut read = (self.ranked()).filter_map(|(&policy, layer)| Some((policy, layer.at(key)?)));
 		let mut top = read.next()?;
@@ -851,7 +848,6 @@ impl Window {
 	}
 
 	/// Changes whenever [`Self::ranked`] does.
-	#[cfg(feature = "async")]
 	pub fn rankings(&self) -> u64 {
 		self.rankings
 	}
@@ -904,7 +900,7 @@ impl Window {
 	/// Each range, the policy and budget it ranks by, and the groups it reads, as
 	/// [`Self::coverage`] counts them: a placed span's run, or every group up to its end for a
 	/// range not placed yet.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub fn reads(&self) -> impl Iterator<Item = (&Range, (Policy, Duration), ops::RangeInclusive<u64>)> + '_ {
 		let placed = (self.spans.iter())
 			.filter_map(|(id, span)| Some((self.ranges.get(id)?, self.ranks(*id), span.groups.clone()?)));
@@ -917,7 +913,6 @@ impl Window {
 
 	/// Look up each requested range once for all streaming groups. A pending join
 	/// provisionally covers everything through its end until its placement arrives.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn coverage<'a>(
 		&self,
 		ids: impl Iterator<Item = u64>,
@@ -943,7 +938,6 @@ impl Window {
 
 	/// Changes whenever a span is placed or placed anew, by an edit or as what it waited on
 	/// arrives, so it changes whenever [`Self::coverage`] may report other groups.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn revision(&self) -> u64 {
 		self.revision
 	}
@@ -1228,7 +1222,6 @@ impl Window {
 
 	/// The range keyed `key` while its time start waits on the groups held to place it: that
 	/// time, and the exclusive end it resolved to, `None` while it stays open.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn waiting_key(&self, key: u64) -> Option<(u64, Option<u64>)> {
 		let span = self.spans.get(&key)?;
 		span.waits_on().map(|time| (time, span.end))

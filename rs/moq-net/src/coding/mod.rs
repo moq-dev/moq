@@ -1,30 +1,22 @@
 //! Contains encoding and decoding helpers.
 
-#[cfg(feature = "async")]
 mod codes;
 mod decode;
 mod encode;
-#[cfg(feature = "async")]
 mod reader;
-#[cfg(feature = "async")]
 mod stream;
 pub mod varint;
 mod version;
-#[cfg(feature = "async")]
 mod writer;
 
-#[cfg(feature = "async")]
 pub use codes::*;
 pub use decode::*;
 pub use encode::*;
-#[cfg(feature = "async")]
 pub use reader::*;
-#[cfg(feature = "async")]
 pub use stream::*;
 pub use varint::BoundsExceeded;
 pub(crate) use varint::Form;
 pub use version::*;
-#[cfg(feature = "async")]
 pub use writer::*;
 
 /// Decode from the front of a test buffer with `decode`, advancing it past what was read.
@@ -57,7 +49,6 @@ pub(crate) fn decode_from<'a, V: Into<Form> + Copy, T>(
 
 /// Decode one varint from the front of a test buffer, advancing it past what was read.
 #[cfg(test)]
-#[cfg(feature = "async")]
 pub(crate) fn decode_varint<B: bytes::Buf, V: Into<Form> + Copy>(buf: &mut B, version: V) -> Result<u64, DecodeError> {
 	decode_buf(buf, version, |r, _| r.varint())
 }

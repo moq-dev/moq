@@ -845,7 +845,7 @@ Semantic loss also has paused-clock wire checks in `export_test/` and
 | Disjoint A/V outages with different decode reserves | Padded continuing-clock holes carry no flag | `disjoint_outages_across_both_tracks_keep_the_clock` |
 | Same-identity route handoff after a gap | Only a clock jump flags the PCR, with no program change | `a_follower_continues_through_a_same_identity_handoff_after_a_gap` |
 
-These run in `just rs test -p moq-mux --features async --lib --test ts` and the selected Rust CI gate.
+These run in `just rs test -p moq-mux --lib --test ts` and the selected Rust CI gate.
 The raw lane retains the unchanged-packet loss contract below.
 
 ## SRT (`--srt`)

@@ -4,20 +4,10 @@
 //!
 //! You should not use this module directly; see [crate] for the high-level API.
 
-#![cfg_attr(
-	not(feature = "async"),
-	expect(
-		dead_code,
-		unused_imports,
-		reason = "private codec entry points remain testable when their session callers are absent"
-	)
-)]
-
 #[macro_use]
 mod parameters;
 pub mod active_count;
 pub mod cluster;
-#[cfg(feature = "async")]
 mod control;
 mod datagram;
 pub(crate) mod error;
@@ -36,25 +26,20 @@ mod priority;
 pub(crate) mod properties;
 mod publish;
 mod publish_namespace;
-#[cfg(feature = "async")]
 mod publisher;
 mod request;
-#[cfg(feature = "async")]
 mod request_stream;
 mod request_update;
-#[cfg(feature = "async")]
 mod session;
 pub mod solicit;
 mod subscribe;
 mod subscribe_namespace;
 mod subscribe_tracks;
-#[cfg(feature = "async")]
 mod subscriber;
 pub(crate) mod token;
 mod track;
 mod version;
 
-#[cfg(feature = "async")]
 use control::Control;
 pub use datagram::*;
 pub use fetch::*;
@@ -67,20 +52,17 @@ pub use parameters::*;
 pub use properties::Properties;
 pub use publish::*;
 pub use publish_namespace::*;
-#[cfg(feature = "async")]
 use publisher::*;
 pub use request::*;
-#[cfg(feature = "async")]
 pub use session::*;
 pub use subscribe::*;
 pub use subscribe_namespace::*;
 pub use subscribe_tracks::*;
-#[cfg(feature = "async")]
 use subscriber::*;
 // The fuzz harness drives a subgroup stream's ingest directly.
 pub use track::*;
 pub use version::Version;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use {
 	request_stream::{Framed, NamespaceUpdate, Next, Update},
 	subscriber::GroupIngest,

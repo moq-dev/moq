@@ -991,7 +991,7 @@ impl PoolWeak {
 	///
 	/// Waits without keeping the pool alive, so a background resizer can wake on the pool's
 	/// growth and still stop with it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_charged(&self, waiter: &kio::Waiter, at: u64) -> Poll<Option<u64>> {
 		let Some(inner) = self.inner.upgrade() else {
 			return Poll::Ready(None);
@@ -1193,7 +1193,7 @@ impl Edges {
 	}
 
 	/// Whether a reclaim holds the session's reclaim lock now.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn reclaiming(&self) -> bool {
 		self.budget
 			.as_ref()
@@ -1201,7 +1201,7 @@ impl Edges {
 	}
 
 	/// Run `hook` once the next reclaim's whole-edge pass starts.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn on_pass(&self, hook: impl FnOnce() + Send + 'static) {
 		if let Some(inner) = &self.budget {
 			*inner.started.lock().unwrap() = Some(Box::new(hook));
@@ -1855,7 +1855,7 @@ impl Track {
 	}
 
 	/// A standalone account for tests and benchmarks.
-	#[cfg(any(test, all(feature = "async", feature = "_fuzz")))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(super) fn new(
 		pool: Pool,
 		frames: super::frame::Budget,
@@ -2140,13 +2140,13 @@ impl Track {
 	}
 
 	/// Whether the session lists this track as having taken frames to shed.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn listed(&self) -> bool {
 		self.taken.load(Ordering::SeqCst)
 	}
 
 	/// How many times the live edge moved.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn moves(&self) -> u64 {
 		self.moves.load(Ordering::Relaxed)
 	}

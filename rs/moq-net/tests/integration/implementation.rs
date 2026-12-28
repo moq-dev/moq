@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Each side advertises its implementation in SETUP and reads the peer's.
 //!
 //! Deterministic: paused time over the mock transport.

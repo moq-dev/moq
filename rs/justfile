@@ -173,16 +173,6 @@ capture *args:
 capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
-# Isolate the poll-only model, including dev edges. Nightly's `features` runs it.
-no-async:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    bash sh/local.sh bash sh/rs/net-tree.sh
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p kio -p kixel-net -p moq-net --lib --tests
-    if [[ -n "${CI_STRICT:-}" ]]; then
-        RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio -p kixel-net -p moq-net --no-deps
-    fi
-
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 # Nightly's `features` runs it.
@@ -280,10 +270,14 @@ features *shards:
     for shard in "${shards[@]}"; do
         case $shard in
             isolated)
-                run just rs coroutines
+                run bash sh/local.sh bash sh/rs/net-tree.sh
+                # Each library alone, since a sibling or a test can supply a feature it needs.
+                for crate in kio kixel-net moq-net moq-json hang moq-stats moq-mux moq-auth moq-hls; do
+                    run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/local.sh cargo check --locked --manifest-path "rs/$crate/Cargo.toml" --no-default-features --lib
+                    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --manifest-path "rs/$crate/Cargo.toml" --no-deps
+                done
                 run just rs quic-features --all
                 run just rs crypto-features --all
-                run just rs no-async
                 run just rs net-fuzz
                 run just rs wasm
                 ;;
@@ -298,8 +292,6 @@ features *shards:
                 run just rs test -p moq-cli -E 'test(/^integration::testsrc::/) | test(/^play::args::/)'
                 run just rs test -p moq-cli --no-default-features --features capture -E 'test(a_captured_window_is_picked_or_named)'
                 run just rs test -p moq-cli --no-default-features --features capture,pipewire -E 'test(a_captured_window_is_picked_or_named)'
-                # Alone, since the workspace's `kio/sim` dev-dependencies would unify `kio/async` back in.
-                run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
                 run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
                 ;;
             doc)
@@ -310,36 +302,6 @@ features *shards:
                 run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac
-    done
-    finish
-
-# Prove the poll-only library builds compile no coroutines and document cleanly, and
-# that each library's own `async` builds alone, without a sibling's features.
-coroutines:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    source sh/checks.sh
-    run bash sh/rs/coroutines.sh kio -- --features macros,runtime,manual,serde
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kio --no-deps --features macros,runtime,manual,serde
-    run bash sh/rs/coroutines.sh kixel-net
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p kixel-net --no-deps
-    run bash sh/rs/coroutines.sh moq-net
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-net --no-deps
-    run bash sh/rs/coroutines.sh moq-json -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-json --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh hang -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p hang --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-mux -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-mux --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-hls -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-hls --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-stats -- --no-default-features
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-stats --no-deps --no-default-features
-    run bash sh/rs/coroutines.sh moq-crypto -- --no-default-features --features provider
-    run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked -p moq-crypto --no-deps --no-default-features --features provider
-    run bash sh/rs/coroutines.sh rs/moq-auth/Cargo.toml -- --no-default-features
-    for crate in moq-json hang moq-stats moq-mux; do
-        run bash sh/local.sh cargo check --locked --lib -p "$crate" --no-default-features --features async
     done
     finish
 
@@ -427,7 +389,7 @@ fast crate filter="":
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/jq.sh
-    workspace_features='moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support moq-net/async'
+    workspace_features='moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support'
     metadata=$(cargo metadata --locked --format-version 1 --no-deps)
     package=$(jq --binary -r --arg name "{{ crate }}" '.packages[] | select(.name == $name and .source == null) | .id' <<<"$metadata" | head -n1)
     [[ -n "$package" ]] || { echo "unknown workspace crate: {{ crate }}" >&2; exit 2; }

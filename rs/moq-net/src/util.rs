@@ -5,7 +5,6 @@ use std::{collections::VecDeque, task::Poll};
 mod by_id;
 mod cell;
 mod idle;
-#[cfg(feature = "async")]
 mod later;
 mod shrink;
 mod wake;
@@ -13,7 +12,6 @@ mod window;
 pub(crate) use by_id::ById;
 pub(crate) use cell::SendCell;
 pub(crate) use idle::Idle;
-#[cfg(feature = "async")]
 pub(crate) use later::{Later, Learning};
 pub(crate) use shrink::shrink;
 pub(crate) use wake::QueueWake;
@@ -53,7 +51,6 @@ impl Tasks {
 	///
 	/// A task submitted after the set is gone is dropped: the driver has torn down,
 	/// so the task would have been cancelled anyway.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn push(&self, mut task: impl kio::Task<Output = ()> + Send + 'static) {
 		let mut state = self.state.lock();
 		if !state.closed {
@@ -148,7 +145,6 @@ impl TaskSet {
 	}
 
 	/// Queue a task for polling by this set.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn push(&mut self, mut task: impl kio::Task<Output = ()> + Send + 'static) {
 		self.active
 			.push(Box::new(move |waiter: &kio::Waiter| task.poll(waiter)));
@@ -198,7 +194,7 @@ impl TaskSet {
 	}
 
 	/// The children queued or running.
-	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub fn len(&self) -> usize {
 		self.state.read().queued.len() + self.active.len()
 	}
@@ -207,7 +203,6 @@ impl TaskSet {
 	/// active children finish. The async form of [`Self::poll`], for callers with
 	/// nothing else to poll.
 	#[cfg(test)]
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
 		kio::wait(|waiter| self.poll(waiter)).await
 	}
@@ -228,7 +223,6 @@ impl Drop for TaskSet {
 }
 
 /// Ready once nothing wants the track, or it closed; otherwise arm `waiter` for a change.
-#[cfg(feature = "async")]
 pub(crate) fn poll_unwanted(demand: &mut crate::track::Demand, waiter: &kio::Waiter) -> Poll<()> {
 	// Drain the changes so the waiter stays registered, then read where demand settled.
 	while let Poll::Ready(Ok(true)) = demand.poll_wanted_changed(waiter) {}
@@ -238,5 +232,5 @@ pub(crate) fn poll_unwanted(demand: &mut crate::track::Demand, waiter: &kio::Wai
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

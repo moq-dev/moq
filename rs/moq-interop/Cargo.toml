@@ -60,11 +60,11 @@ path = "../../test/interop/clients/rust/echo.rs"
 anyhow = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
-hang = { workspace = true, features = ["async"] }
+hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-audio = { workspace = true }
-moq-json = { workspace = true, features = ["async"] }
-moq-mux = { workspace = true, features = ["async"] }
+moq-json = { workspace = true }
+moq-mux = { workspace = true }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true }
 serde_json = { workspace = true }

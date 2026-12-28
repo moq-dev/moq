@@ -24,7 +24,6 @@ fn max_hops_caps_at_the_wire_bound() {
 		);
 	}
 }
-#[cfg(feature = "async")]
 use crate::test_tracing::count_drop_warnings;
 use futures_util::FutureExt;
 use std::sync::atomic::AtomicBool;
@@ -150,7 +149,6 @@ fn an_errored_copy_serves_history_before_its_outcome() {
 /// Ending a logical track must finish its metadata producer as well as its routes,
 /// without losing the source's final group or warning about an unfinished writer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_logical_track_does_not_warn() {
 	let warns = count_drop_warnings("track::Producer dropped without finish", || {
 		let broadcast = Arc::new(broadcast::Info::default());
@@ -199,7 +197,6 @@ async fn a_finished_logical_track_does_not_warn() {
 /// A torn-down origin ends the logical tracks its fronts were serving, rather than warn about
 /// producers dropped unfinished.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn teardown_ends_the_logical_tracks() {
 	let (producer, mut driver) = Producer::new(Config::from(origin(1)));
 	let consumer = producer.consume();
@@ -257,7 +254,6 @@ async fn random_hops_fit_legacy_lite_clients() {
 
 /// Yield to the driver until `check` passes, bounded so a bug fails instead
 /// of hanging.
-#[cfg(feature = "async")]
 async fn settle(mut check: impl FnMut() -> bool) {
 	for _ in 0..100 {
 		if check() {
@@ -269,7 +265,6 @@ async fn settle(mut check: impl FnMut() -> bool) {
 }
 
 /// Yield to the driver until the server's front watcher delivers a request.
-#[cfg(feature = "async")]
 async fn queued(server: &Claim) -> Request {
 	let mut request = None;
 	settle(|| match server.poll_requested(&kio::Waiter::noop()) {
@@ -284,7 +279,6 @@ async fn queued(server: &Claim) -> Request {
 }
 
 /// Yield to the driver until the subscription has its next group or its end.
-#[cfg(feature = "async")]
 async fn next_group(subscription: &mut crate::track::Subscriber) -> Result<Option<crate::group::Consumer>, Error> {
 	let mut next = None;
 	settle(|| match subscription.poll_recv_group(&kio::Waiter::noop()) {
@@ -555,7 +549,6 @@ async fn hidden_routes_need_an_opt_in() {
 
 /// Hiding narrows discovery only: an exact request resolves without an opt-in.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn hidden_broadcast_resolves_by_path() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -570,7 +563,6 @@ async fn hidden_broadcast_resolves_by_path() {
 /// An excluded subtree is neither discovered nor resolved, even under a route
 /// covering it, while its hidden siblings and the covering route still show.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn exclude_hides_and_refuses_the_subtree() {
 	let producer = origin(1).produce();
 	let _claim = producer.announce("p1", RouteInfo::new()).unwrap();
@@ -654,7 +646,6 @@ fn mounted(producer: &Producer, pid: &str, prefixes: &[&str]) -> Consumer {
 /// A request through a mount is a request for the target path: it joins the
 /// one front there, so the fleet-wide claim is asked once for both readers.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_resolves_on_the_target_front() {
 	let producer = origin(1).produce();
 	let server = producer.forward(".svc", RouteInfo::new()).unwrap();
@@ -679,7 +670,6 @@ async fn mount_resolves_on_the_target_front() {
 /// Routes under the target, and the claim covering it, present under the
 /// mount; what the origin holds at the mounted path itself does not.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_presents_target_routes_under_the_mount() {
 	let producer = origin(1).produce();
 	let _claim = producer.announce(".svc", RouteInfo::new()).unwrap();
@@ -725,7 +715,6 @@ async fn mount_presents_target_routes_under_the_mount() {
 /// The handle's own patterns authorize a path through the mount, named as the
 /// handle names it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_authorizes_the_named_path() {
 	let producer = origin(1).produce();
 	let _foo = producer.route(".svc/p1/foo", RouteOptions::default()).unwrap();
@@ -760,7 +749,6 @@ async fn mount_authorizes_the_named_path() {
 /// A target at the maximum depth still presents its exact path: nothing a scope
 /// covers beneath it fits there.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_keeps_a_max_depth_target() {
 	let producer = origin(1).produce();
 	let deep = vec!["d"; Path::MAX_PARTS].join("/");
@@ -846,7 +834,6 @@ async fn mount_is_read_only() {
 
 /// A claim serves its own subtree less the handle's mounts, whether whole or exact.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_claim_serves_no_path_inside_a_mount() {
 	for exact in [false, true] {
 		let producer = origin(1).produce();
@@ -883,7 +870,6 @@ async fn a_claim_serves_no_path_inside_a_mount() {
 /// Whatever limits a handle, a claim it makes serves exactly the paths beneath the claim that
 /// the handle could publish itself.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_claim_serves_what_its_handle_publishes() {
 	let names = ["a", "b", ".c"];
 	let mut paths: Vec<String> = names.iter().map(|name| name.to_string()).collect();
@@ -968,7 +954,6 @@ async fn mount_never_widens_a_scope() {
 /// A mount never reads a subtree the handle was excluded from: not the target
 /// itself, nor one above or beneath it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_never_reaches_an_excluded_subtree() {
 	let producer = origin(1).produce();
 	let _secret = producer.route(".stats/node", RouteOptions::default()).unwrap();
@@ -1000,7 +985,6 @@ async fn mount_never_reaches_an_excluded_subtree() {
 /// Egress through a mount counts under the path the reader named, so it
 /// attributes to the reader's root rather than the fleet-wide target.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_egress_counts_under_the_named_path() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce();
@@ -1028,7 +1012,6 @@ async fn mount_egress_counts_under_the_named_path() {
 }
 
 /// The paths `registry` holds a stats row for.
-#[cfg(feature = "async")]
 fn stats_rows(registry: &stats::Registry) -> Vec<String> {
 	let mut report = stats::Report::default();
 	registry.report(&mut report, crate::clock::Instant::now());
@@ -1038,7 +1021,6 @@ fn stats_rows(registry: &stats::Registry) -> Vec<String> {
 /// A request opens a stats row only once it is served: none for one out of scope, without a
 /// route, waiting on its claim, or refused by it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_counts_only_once_it_is_served() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce();
@@ -1081,7 +1063,6 @@ async fn a_request_counts_only_once_it_is_served() {
 /// Reads through an unmetered track handle count toward no session, while the metered
 /// handle on the same broadcast still counts the same group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unmetered_track_counts_nothing() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce();
@@ -1135,7 +1116,6 @@ async fn an_unmetered_track_counts_nothing() {
 /// A billed subscriber counts nothing it reads, whether read whole or in chunks, and
 /// counts each frame its reader delivers.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_billed_track_counts_only_what_its_reader_delivers() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce();
@@ -1191,7 +1171,6 @@ async fn a_billed_track_counts_only_what_its_reader_delivers() {
 /// A group a fill answers is ingress like a group the publisher writes live: a relay
 /// writes what a FETCH brings back through its track's requests.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_group_counts_as_ingress() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce().with_stats(
@@ -1254,7 +1233,6 @@ async fn a_fetched_group_counts_as_ingress() {
 /// Dropping a track at its declared end ends the publisher's session too, whether a reader
 /// still wants the track or only holds it: the reader keeps the groups, not the session.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dropped_finishing_track_releases_its_session() {
 	for wanted in [true, false] {
 		let registry = stats::Registry::new(stats::Config::new());
@@ -1318,7 +1296,6 @@ async fn a_replayed_route_retracted_before_delivery_cancels() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hidden_route_announces_its_own_path() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -1644,7 +1621,6 @@ async fn identical_reannounce_restarts_under_another_identity() {
 
 /// A re-price of the winning route is an update in place, never a restart.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_reprice_is_an_update() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -1664,7 +1640,6 @@ async fn a_reprice_is_an_update() {
 /// Swapping a route's auth is an update in place carrying the new auth, so the session
 /// advertising it can renew its request.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_auth_swap_is_an_update() {
 	let handle = crate::auth::Link::ietf();
 	let first = handle.present(bytes::Bytes::from_static(b"first"), false).unwrap();
@@ -1689,7 +1664,6 @@ async fn an_auth_swap_is_an_update() {
 /// An unread update keeps no replaced credential presented: once the route lets go of
 /// it, the token withdraws, though the consumer has yet to read the update replacing it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unread_update_keeps_no_replaced_credential() {
 	let handle = crate::auth::Link::ietf();
 	let first = handle.present(bytes::Bytes::from_static(b"first"), false).unwrap();
@@ -1708,7 +1682,6 @@ async fn an_unread_update_keeps_no_replaced_credential() {
 /// A change to a closed route fails and keeps nothing, so the route holds no
 /// credential it was refused.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_closed_route_keeps_no_refused_change() {
 	let handle = crate::auth::Link::ietf();
 	let token = handle.present(bytes::Bytes::from_static(b"token"), false).unwrap();
@@ -1732,7 +1705,6 @@ async fn a_closed_route_keeps_no_refused_change() {
 /// requests stay on the old route until it is withdrawn, then consumers restart and a
 /// re-request lands on the replacement. Every node ranks peer routes alike.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_equal_cost_peer_replacement_waits_for_the_old_route() {
 	// Pinned in `spread_hash_matches_js`: identity `a` hashes below `b` for this path.
 	// Restarts are delivered at once: the hold is not what this checks.
@@ -1770,7 +1742,6 @@ async fn an_equal_cost_peer_replacement_waits_for_the_old_route() {
 /// It takes over only when the route in use leaves or ranks worse, and keeps the tie
 /// when that one recovers.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_equal_route_keeps_the_one_in_use() {
 	for minted in [true, false] {
 		let named = identity();
@@ -1825,7 +1796,6 @@ async fn an_equal_route_keeps_the_one_in_use() {
 /// first keeps a path beneath both, whichever filing it has, and one announced again
 /// ranks as newly arrived, as `js/net`'s `compareTie` has it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_equal_claim_filed_elsewhere_keeps_the_one_in_use() {
 	let named = identity();
 	let route = |hop: u64, above: u8| {
@@ -1870,7 +1840,6 @@ async fn an_equal_claim_filed_elsewhere_keeps_the_one_in_use() {
 /// a new first hop. The restart takes over at once whichever chain hashes lower, so new
 /// requests never wait on the old session.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_equal_cost_local_replacement_takes_over_at_once() {
 	for (old_hop, new_hop) in [(11, 10), (10, 11)] {
 		let producer = unheld(1);
@@ -1897,7 +1866,6 @@ async fn an_equal_cost_local_replacement_takes_over_at_once() {
 
 /// An origin delivering restarts at once, and a way to claim `prefix` with a
 /// producer scoped to `scope`, from `hop` at `cost`.
-#[cfg(feature = "async")]
 fn scoped_pool() -> (Producer, impl Fn(&str, &str, u64, u64) -> Claim) {
 	let producer = unheld(1);
 	let claims = producer.clone();
@@ -1913,7 +1881,6 @@ fn scoped_pool() -> (Producer, impl Fn(&str, &str, u64, u64) -> Claim) {
 
 /// Request `path` from `consumer` and have `server` answer it: the answer, and
 /// the requester's broadcast.
-#[cfg(feature = "async")]
 async fn hold(consumer: &Consumer, path: &str, server: &Claim) -> (broadcast::Producer, broadcast::Consumer) {
 	let pending = consumer.request(path, None);
 	let answer = broadcast::Info::new().produce();
@@ -1922,7 +1889,6 @@ async fn hold(consumer: &Consumer, path: &str, server: &Claim) -> (broadcast::Pr
 }
 
 /// Let every spawned front react to what just changed.
-#[cfg(feature = "async")]
 async fn settled() {
 	for _ in 0..10 {
 		kio::clock::sim::yield_now().await;
@@ -1930,7 +1896,6 @@ async fn settled() {
 }
 
 /// How a pending request settles.
-#[cfg(feature = "async")]
 async fn resolution<F: Future + Unpin>(pending: &mut F) -> F::Output {
 	let mut result = None;
 	settle(|| {
@@ -1956,7 +1921,6 @@ fn via(identity: crate::Identity, path: &[u64]) -> RouteInfo {
 }
 
 /// Let the fronts react, then expect nothing more on `announced`.
-#[cfg(feature = "async")]
 async fn quiet(announced: &mut Routes) {
 	for _ in 0..20 {
 		kio::clock::sim::yield_now().await;
@@ -1967,7 +1931,6 @@ async fn quiet(announced: &mut Routes) {
 /// A route from before the request repricing to win both the prefix and the held
 /// path restarts the prefix once: the cursor's own switch covers the move.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_repriced_route_taking_a_held_path_restarts_once() {
 	let (producer, claim) = scoped_pool();
 	let consumer = producer.consume();
@@ -2045,7 +2008,6 @@ async fn a_lite07_claims_carried_chain_does_not_rank_it() {
 /// demoted one, and to any of them over a draining route, even on a preferred link against a
 /// demoted one: whatever the costs say.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_avoids_a_lesser_route_even_when_cheaper() {
 	let cheap = RouteInfo::new().with_cost(1);
 	for (lesser, lesser_link, link) in [
@@ -2075,7 +2037,6 @@ async fn a_request_avoids_a_lesser_route_even_when_cheaper() {
 /// A lite-07 route ranks by the lowest priority of any link on its path, so one that
 /// crossed a demoted link further on loses to a dearer one that crossed none.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn request_avoids_a_path_through_a_demoted_link_even_when_cheaper() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -2107,7 +2068,6 @@ async fn request_avoids_a_path_through_a_demoted_link_even_when_cheaper() {
 /// `src/a/b` is deeper in the table than one for `src/a` shown at its own prefix, yet
 /// broader, so it must not take the request the more specific claim's publisher serves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn request_prefers_the_more_specific_claim_whichever_prefix_shows_it() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -2138,7 +2098,6 @@ async fn request_prefers_the_more_specific_claim_whichever_prefix_shows_it() {
 /// claim shown at the same prefix: the broadcast refuses the request, and the request goes
 /// no further than that refusal.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_broadcast_here_shadows_a_broader_claim_shown_at_its_prefix() {
 	let producer = origin(1).produce();
 	let _broad = producer
@@ -2169,7 +2128,6 @@ async fn a_broadcast_here_shadows_a_broader_claim_shown_at_its_prefix() {
 /// higher epoch on a claim above the prefix is another claim's, so the announce stream
 /// advertises what a request resolves to, the broadcast here.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_broader_claim_at_a_higher_epoch_does_not_supersede_the_exact_one() {
 	// Updates are delivered at once: the hold is not what this checks.
 	let producer = unheld(1);
@@ -2218,7 +2176,6 @@ async fn a_broader_claim_at_a_higher_epoch_does_not_supersede_the_exact_one() {
 /// supersedes it, and so does a live claim of another identity outrank it while it drains,
 /// for a request and for an announce stream rooted beneath both.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_claim_filed_deeper_ranks_against_the_claim_of_its_prefix() {
 	let route = |identity: &crate::Identity, epoch, node, above, draining| {
 		RouteInfo::new()
@@ -2262,7 +2219,6 @@ async fn a_claim_filed_deeper_ranks_against_the_claim_of_its_prefix() {
 /// A follower of a path ranks a claim filed deeper against the claim of its prefix as a
 /// request does, so a better claim of the tier filed shallower takes over.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_follower_takes_the_claim_a_request_resolves() {
 	let route = |identity: &crate::Identity, node, above, draining| {
 		via(identity.clone(), &[node])
@@ -2299,7 +2255,6 @@ async fn a_follower_takes_the_claim_a_request_resolves() {
 }
 
 /// The identity a follower of `follow`'s path settles on, once it goes quiet.
-#[cfg(feature = "async")]
 async fn settled_on(follow: &mut Follow) -> Option<crate::Identity> {
 	let mut serving = None;
 	while let Ok(event) = kio::clock::timeout(Duration::from_secs(1), follow.next()).await {
@@ -2312,7 +2267,6 @@ async fn settled_on(follow: &mut Follow) -> Option<crate::Identity> {
 	serving
 }
 
-#[cfg(feature = "async")]
 fn claim_route(identity: &crate::Identity, node: u64, above: u8, cost: u64) -> RouteInfo {
 	via(identity.clone(), &[node])
 		.with_node(Some(node_id(node)))
@@ -2326,7 +2280,6 @@ fn claim_route(identity: &crate::Identity, node: u64, above: u8, cost: u64) -> R
 /// A claim whose producer may not serve the path never wins a follower of it, however cheap,
 /// as it never wins a request.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_follower_skips_a_claim_excluded_from_the_path() {
 	let producer = unheld(1);
 	let consumer = producer.consume();
@@ -2343,7 +2296,6 @@ async fn a_follower_skips_a_claim_excluded_from_the_path() {
 /// A broadcast published at a prefix serves only its own path, so a follower of a path beneath
 /// it settles on the claim of the same tier that serves, as a request does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_follower_skips_a_broadcast_that_cannot_serve_the_path() {
 	let producer = unheld(1);
 	let consumer = producer.consume();
@@ -2361,7 +2313,6 @@ async fn a_follower_skips_a_broadcast_that_cannot_serve_the_path() {
 /// A request pinned to an identity follows that identity's own routes, so a better claim of
 /// another identity arriving with it, while discovery syncs, never ends the request.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 	let producer = unheld(1);
 	let consumer = producer.consume();
@@ -2387,7 +2338,6 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 }
 
 /// Drive `pending` while `claim` hears its path and serves it, returning what it resolves.
-#[cfg(feature = "async")]
 async fn serve_through(
 	claim: &Claim,
 	path: &str,
@@ -2407,7 +2357,6 @@ async fn serve_through(
 
 /// A pin can use its own route even while a peer is still announcing alternatives.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_pinned_request_resolves_before_its_peers_sync() {
 	let producer = origin(1).produce();
 	let _snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
@@ -2421,7 +2370,6 @@ async fn a_pinned_request_resolves_before_its_peers_sync() {
 /// With no session still delivering its initial set, a request asks the claim covering it from
 /// creation, before anything polls it: on an origin with no session, and once a session synced.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_synced_request_asks_at_creation() {
 	for session in [false, true] {
 		let producer = origin(1).produce();
@@ -2440,7 +2388,6 @@ async fn a_synced_request_asks_at_creation() {
 /// A request whose only route is a local claim waits out a covering session's initial set,
 /// then asks that claim and resolves through it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_local_only_request_resolves_once_its_peers_sync() {
 	let producer = origin(1).produce();
 	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
@@ -2454,7 +2401,6 @@ async fn a_local_only_request_resolves_once_its_peers_sync() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn follow_ranks_claims_after_sync() {
 	for cheaper in [false, true] {
 		let producer = origin(1).produce();
@@ -2496,7 +2442,6 @@ async fn follow_ranks_claims_after_sync() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn follow_only_waits_for_initial_unpinned_sync() {
 	let producer = origin(1).produce();
 	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
@@ -2717,7 +2662,6 @@ fn a_row_ranks_a_serving_route_alike_synced_or_replayed() {
 /// A draining route still reaches its origin, so it outranks one held unavailable,
 /// however cheap: the held route may serve nothing.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_draining_route_outranks_an_unavailable_one() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -2792,7 +2736,6 @@ fn the_route_node_learns_a_bridged_routes_priority_and_drain() {
 /// its live replacement while the replacement's closest way moves to another session:
 /// the old way is demoted before the session taking over serves the new one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dead_identity_never_outranks_a_live_one_between_its_ways() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3028,7 +2971,6 @@ async fn a_broader_route_taking_over_a_lost_one_restarts() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn restart_coalesced_keeps_the_lost_identity_offline() {
 	let producer = origin(1).produce();
 	let lost = producer.forward("room/alice", RouteInfo::new()).unwrap();
@@ -3046,7 +2988,6 @@ async fn restart_coalesced_keeps_the_lost_identity_offline() {
 /// A broader route taking over from a lost one, then withdrawn before the next poll,
 /// retracts the identity the consumer holds as lost, not ended.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_broader_takeover_withdrawn_before_the_poll_keeps_the_lost_route_offline() {
 	let producer = origin(1).produce();
 	let broad = producer.announce("room", RouteInfo::new()).unwrap();
@@ -3073,7 +3014,6 @@ async fn a_broader_takeover_withdrawn_before_the_poll_keeps_the_lost_route_offli
 /// An identity already present taking over from a lost one, then withdrawn before the
 /// next poll, retracts the identity the consumer holds as lost, not ended.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_present_takeover_withdrawn_before_the_poll_keeps_the_lost_identity_offline() {
 	let producer = origin(1).produce();
 	let lost = producer
@@ -3100,7 +3040,6 @@ async fn a_present_takeover_withdrawn_before_the_poll_keeps_the_lost_identity_of
 /// A cheaper route outranking the held one, then both lost before the next poll, retracts
 /// the held identity as lost: neither publisher withdrew.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_outranked_route_lost_with_its_replacement_goes_offline() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -3125,7 +3064,6 @@ async fn an_outranked_route_lost_with_its_replacement_goes_offline() {
 /// A restart onto another identity and back before the next poll leaves the identity
 /// the consumer holds: an update, never a restart to the same identity.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn restart_away_and_back_is_an_update() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -3149,7 +3087,6 @@ async fn restart_away_and_back_is_an_update() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn follow_resolves_once_announced() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3175,7 +3112,6 @@ async fn follow_resolves_once_announced() {
 /// A local broadcast competes on its announced cost: a cheaper route at the
 /// same path wins, for cursors and requests alike.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn cheaper_remote_route_beats_a_local_broadcast() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3207,7 +3143,6 @@ async fn cheaper_remote_route_beats_a_local_broadcast() {
 /// A resolved broadcast names the identity of the route it came through: a stable
 /// one, or the one its publication minted.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_resolved_broadcast_carries_its_route_identity() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3228,7 +3163,6 @@ async fn a_resolved_broadcast_carries_its_route_identity() {
 /// A cheaper route that appears after a front was minted takes the front over: it
 /// carries the same identity, so a newcomer joins the front.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn cheaper_route_after_a_front_takes_it_over() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3253,7 +3187,6 @@ async fn cheaper_route_after_a_front_takes_it_over() {
 }
 
 /// The next event, a datagram track's name prefixed `d:`.
-#[cfg(feature = "async")]
 async fn listed(tracks: &mut broadcast::Tracks) -> String {
 	let named = |kind: broadcast::Kind, name: Arc<str>| match kind {
 		broadcast::Kind::Track => name.to_string(),
@@ -3271,7 +3204,6 @@ async fn listed(tracks: &mut broadcast::Tracks) -> String {
 
 /// A front lists what its serving source lists, as it changes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_lists_its_source() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3302,7 +3234,6 @@ async fn a_front_lists_its_source() {
 /// A source closing right after its tracks finished, held or not, ends the front's
 /// listing after those finishes, never ahead of them.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_forwards_the_finishes_before_its_source_closed() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3330,14 +3261,12 @@ async fn a_front_forwards_the_finishes_before_its_source_closed() {
 /// its peer's FIN before any retraction, ends the front's listing only once the source
 /// closes and the front ends with it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_ends_its_listing_with_its_sources() {
 	for failure in [None, Some(Error::Stream(crate::StreamError::Unroutable))] {
 		listing_withdrawal(failure).await;
 	}
 }
 
-#[cfg(feature = "async")]
 async fn listing_withdrawal(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3369,7 +3298,6 @@ async fn listing_withdrawal(failure: Option<Error>) {
 /// peer's FIN ahead of the retraction, hands its readers to a same-identity standby
 /// like any takeover: they see what differs, never the end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
 	for failure in [
 		None,
@@ -3380,7 +3308,6 @@ async fn a_front_reconciles_a_failover_after_its_source_listing_ended() {
 	}
 }
 
-#[cfg(feature = "async")]
 async fn listing_failover(failure: Option<Error>) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3435,7 +3362,6 @@ async fn listing_failover(failure: Option<Error>) {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_forwards_terminal_listing_errors() {
 	let producer = origin(1).produce();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3452,7 +3378,6 @@ async fn a_front_forwards_terminal_listing_errors() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_retries_a_listing_when_the_same_route_still_wins() {
 	let producer = origin(1).produce();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3489,7 +3414,6 @@ async fn a_front_retries_a_listing_when_the_same_route_still_wins() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_stream_reset_retries_once_even_before_listing_sync() {
 	let producer = origin(1).produce();
 	let source = producer.route("room/alice", RouteOptions::default()).unwrap();
@@ -3521,7 +3445,6 @@ async fn a_stream_reset_retries_once_even_before_listing_sync() {
 /// A same-identity route taking the front over lists the same tracks: readers see
 /// only what differs, once the new source's listing synced.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_reconciles_a_takeover() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3557,7 +3480,6 @@ async fn a_front_reconciles_a_takeover() {
 /// the path it serves, but still names no broadcast there. A claim a prefix scope clips to a path
 /// beneath it is filed at that path, as a route there, and lists what it serves there.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_lists_only_through_a_route_at_its_path() {
 	let nothing = format!("error: {}", Error::Stream(crate::StreamError::NotFound));
 	let exact: [(&[&str], &str); 3] = [
@@ -3594,7 +3516,6 @@ async fn a_front_lists_only_through_a_route_at_its_path() {
 /// own, such as a later claim on this origin: locality is the tie-break after
 /// cost, not the newest entry.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn local_broadcast_wins_a_tie_with_a_hopless_route() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3941,7 +3862,6 @@ fn the_route_node_wakes_its_streams_unlocked() {
 
 /// At equal cost the local broadcast wins.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn local_broadcast_wins_a_cost_tie() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3970,7 +3890,6 @@ async fn local_broadcast_wins_a_cost_tie() {
 /// Unannouncing ends the front the origin served from the broadcast and
 /// refuses new requests at once, even before the front acts on it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn unannounce_ends_the_front() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -3999,7 +3918,6 @@ async fn unannounce_ends_the_front() {
 /// Ending a publication leaves a subscriber waiting on its track info in flight:
 /// the source can still answer and finish the copy it already handed out.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn ending_a_publication_keeps_a_track_awaiting_its_info() {
 	for close in [false, true] {
 		for replacement in [false, true] {
@@ -4060,7 +3978,6 @@ async fn ending_a_publication_keeps_a_track_awaiting_its_info() {
 
 /// A front resolved through a served route, as a relay's upstream session serves
 /// one: the upstream broadcast's track requests arrive on the returned handle.
-#[cfg(feature = "async")]
 async fn served_front() -> (Claim, broadcast::Producer, broadcast::Requests, broadcast::Consumer) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4079,7 +3996,6 @@ async fn served_front() -> (Claim, broadcast::Producer, broadcast::Requests, bro
 /// linger after, then leaves the broadcast so it stops pinning its cache: the next
 /// reader asks the source afresh.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn finished_track_is_forgotten_after_the_linger() {
 	let (_server, _upstream, mut dynamic, resolved) = served_front().await;
 
@@ -4133,7 +4049,6 @@ async fn finished_track_is_forgotten_after_the_linger() {
 /// they all share the plain front instead of each minting one that outlives them
 /// for as long as the route stands (#4799). Its tracks still go with the linger.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn viewer_sessions_share_the_plain_front() {
 	let producer = origin(1).produce();
 	// A prefix route, which resolves any path beneath it optimistically.
@@ -4186,7 +4101,6 @@ async fn viewer_sessions_share_the_plain_front() {
 /// of its own. Decided per request: a peer whose hop joins a chain after it joined
 /// the plain front gets the filtered one on its next request.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hop_in_a_chain_gets_its_own_front() {
 	let producer = origin(1).produce();
 	let _incumbent = producer
@@ -4212,7 +4126,6 @@ async fn a_hop_in_a_chain_gets_its_own_front() {
 /// A front ends once nothing reads it for the linger and nothing holds its
 /// broadcast, rather than for as long as its route stands, and lets go of its source.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unread_front_ends_after_the_linger() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4248,7 +4161,6 @@ async fn an_unread_front_ends_after_the_linger() {
 /// A request racing a front's retirement never joins it as it ends: one that holds
 /// the front before its driver looks keeps it, and one after mints a fresh front.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_racing_a_front_retiring_never_joins_it_ending() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4273,7 +4185,6 @@ async fn a_request_racing_a_front_retiring_never_joins_it_ending() {
 /// holding it: the front sees it go unread once and lets it linger, rather than
 /// keeping it read forever or spinning on it while it lingers ended and unread.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_ending_while_read_lets_its_front_retire() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4302,7 +4213,6 @@ async fn a_track_ending_while_read_lets_its_front_retire() {
 /// The filtered front a peer session gets for a chain through it goes once the peer
 /// stops reading it, leaving the plain front its viewers share.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_peers_filtered_front_ends_once_unread() {
 	let producer = origin(1).produce();
 	let server = producer
@@ -4340,7 +4250,6 @@ async fn a_peers_filtered_front_ends_once_unread() {
 /// plain front when the only route left runs through it gets that route, but its own
 /// view withdraws the path, so it stops serving the path back to us.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hairpin_through_the_plain_front_is_withdrawn() {
 	let producer = origin(1).produce();
 	let peer = producer.consume().excluding(origin(7));
@@ -4371,14 +4280,12 @@ async fn a_hairpin_through_the_plain_front_is_withdrawn() {
 /// (a cheaper route preempting it). A reader joining mid-outage gets it too, and the
 /// reader already mid-group is not handed it a second time.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_takeover_serves_the_open_group_head_to_later_readers() {
 	for dies_first in [true, false] {
 		takeover_keeps_the_open_group_head(dies_first).await;
 	}
 }
 
-#[cfg(feature = "async")]
 async fn takeover_keeps_the_open_group_head(dies_first: bool) {
 	let producer = origin(1).produce();
 	let first_server = producer
@@ -4390,7 +4297,6 @@ async fn takeover_keeps_the_open_group_head(dies_first: bool) {
 	queued(&first_server).await.serve(&upstream);
 	let resolved = pending.await.unwrap();
 
-	#[cfg(feature = "async")]
 	async fn read(group: &mut crate::group::Consumer) -> Vec<u8> {
 		let frame = kio::clock::timeout(Duration::from_secs(1), group.read_frame())
 			.await
@@ -4539,7 +4445,6 @@ async fn takeover_keeps_the_open_group_head(dies_first: bool) {
 /// The same holds for a reader returning to a parked track: its warm cache
 /// does not stand in for the copy it is waiting on.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn unannounce_keeps_a_returning_reader_awaiting_its_info() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4666,7 +4571,6 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 /// A re-announce that lands before the front acts on the retraction reuses
 /// the same route entry, so the front carries on.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn reannounce_before_the_front_acts_keeps_it() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4685,7 +4589,6 @@ async fn reannounce_before_the_front_acts_keeps_it() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn local_broadcast_resolves_once_announced() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4742,7 +4645,6 @@ async fn route_accepts_a_path_at_the_wire_limits() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn duplicate_routes_aggregate_until_the_last_leaves() {
 	let producer = origin(1).produce();
 	let first = producer.forward("live", RouteInfo::new().with_cost(3)).unwrap();
@@ -4787,7 +4689,6 @@ async fn dynamic_may_cover_a_scope_but_disjoint_prefixes_are_refused() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn forward_keeps_its_producer_scope() {
 	let producer = origin(1).produce();
 	let scoped = producer.scope("", &scopes(&["room/chat"])).unwrap();
@@ -4840,7 +4741,6 @@ async fn scoped_cursor_selects_among_the_routes_it_can_see() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn route_changes_preserve_each_cursors_visible_winner() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -4891,7 +4791,6 @@ async fn route_changes_preserve_each_cursors_visible_winner() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn root_cursor_keeps_the_more_specific_covering_route() {
 	let producer = origin(1).produce();
 	let broad = producer.forward("room", RouteInfo::new().with_cost(1)).unwrap();
@@ -4913,7 +4812,6 @@ async fn root_cursor_keeps_the_more_specific_covering_route() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dynamic_accepts_a_max_depth_prefix() {
 	let producer = origin(1).produce();
 	let path = (0..Path::MAX_PARTS)
@@ -4946,7 +4844,6 @@ async fn dynamic_exclusion_skips_routes_through_the_subscriber() {
 
 /// The consumer is a `Stream` of the same updates as `next`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn announce_consumer_is_a_stream() {
 	use futures_util::StreamExt;
 	let producer = origin(1).produce();
@@ -5002,7 +4899,6 @@ async fn local_broadcast_is_invisible_until_announced() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn served_route_materializes_on_demand() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5029,7 +4925,6 @@ async fn served_route_materializes_on_demand() {
 /// claim asked is a broadcast published here above it, `Unroutable` when no route covers the
 /// path or another identity answers for it. A claim serves on demand, so it is asked first.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_peer_miss_is_not_found_only_beneath_its_own_broadcast() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5091,7 +4986,6 @@ async fn a_peer_miss_is_not_found_only_beneath_its_own_broadcast() {
 
 /// A local follower beneath a broadcast waits for its own path to appear there.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_follower_beneath_a_broadcast_waits_for_its_path() {
 	let producer = origin(1).produce();
 	let source = producer.route("cam.hang", RouteOptions::default()).unwrap();
@@ -5114,7 +5008,6 @@ async fn a_follower_beneath_a_broadcast_waits_for_its_path() {
 /// An excluded producer can neither publish into the excluded subtree nor serve
 /// a request there through a covering prefix route.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn excluded_subtree_is_never_published_or_served() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5142,7 +5035,6 @@ async fn excluded_subtree_is_never_published_or_served() {
 /// paths there, but neither publishes nor serves a hidden one, even through a claim
 /// covering it, while paths outside the prefix stay its own.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn hidden_paths_are_never_published_or_served_beneath_an_excluded_prefix() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5170,7 +5062,6 @@ async fn hidden_paths_are_never_published_or_served_beneath_an_excluded_prefix()
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn served_requests_coalesce() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5192,7 +5083,6 @@ async fn served_requests_coalesce() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn retract_rejects_pending_requests() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5215,7 +5105,6 @@ async fn retract_rejects_pending_requests() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn follow_survives_serving_route_retraction() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5336,10 +5225,8 @@ async fn routes_report_where_they_entered() {
 /// hold passes. Nothing else wakes the idle driver, so the hold's own timer
 /// must, or the origin's clock never reaches the deadline.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn try_next_delivers_a_held_update() {
 	// Let paused time pass and every task woken by it run.
-	#[cfg(feature = "async")]
 	async fn step(by: Duration) {
 		kio::clock::sim::advance(by).await;
 		settled().await;
@@ -5443,7 +5330,6 @@ fn a_withdrawal_wave_costs_k_log_k_steps() {
 /// each session minted its own identity for, since the wire carries none: it is
 /// delivered as a restart, once. One onto another publisher goes at once.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_changed_route_waits_out_the_hold() {
 	for minted in [false, true] {
 		let producer = origin(1).produce();
@@ -5513,7 +5399,6 @@ async fn a_changed_route_waits_out_the_hold() {
 /// quarantine, under its identity or, for a hop chain, any identity a session
 /// minted. An anonymous route names no publisher, so one after it is not held.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_retraction_quarantines_a_named_publisher() {
 	for minted in [false, true] {
 		let producer = origin(1).produce();
@@ -5791,7 +5676,6 @@ async fn withdrawn_route_no_longer_covers_requests() {
 /// from a peer instead of a client is a different fact for the consumer. Under one
 /// identity it is an update.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn source_change_is_an_update() {
 	let producer = origin(1).produce();
 	let peer = producer.clone().with_link(Link::Peer);
@@ -5934,7 +5818,6 @@ async fn upstream_view_hides_upstream_routes() {
 /// gives the requester that answer; the front must not re-ask the same route
 /// forever, which would spin the origin driver.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn handler_rejection_is_final() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5960,7 +5843,6 @@ async fn handler_rejection_is_final() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn claim_answer_is_hidden_until_published() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -5988,7 +5870,6 @@ async fn claim_answer_is_hidden_until_published() {
 
 /// A hidden job's route is listed by no cursor until it announces, under its identity.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hidden_job_route_is_listed_only_once_announced() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -6018,7 +5899,6 @@ async fn a_hidden_job_route_is_listed_only_once_announced() {
 /// Route clones share announcement control, while a fill handle on its broadcast
 /// keeps the broadcast alive but not the route.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn route_clones_share_control_and_fill_handles_do_not_retain_it() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6050,7 +5930,6 @@ async fn route_clones_share_control_and_fill_handles_do_not_retain_it() {
 
 /// A withdrawn stale publication cannot remove a replacement identity's route.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn stale_publication_control_cannot_withdraw_a_replacement() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6079,7 +5958,6 @@ async fn stale_publication_control_cannot_withdraw_a_replacement() {
 
 /// A refused answer keeps its announcer withheld, so a clone cannot announce it later.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refused_prepared_answer_cannot_announce_later() {
 	let producer = origin(1).produce();
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
@@ -6096,7 +5974,6 @@ async fn a_refused_prepared_answer_cannot_announce_later() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_a_prepared_claim_answer_refuses_the_request() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6111,7 +5988,6 @@ async fn dropping_a_prepared_claim_answer_refuses_the_request() {
 }
 
 /// Whether a held request reports nobody waits on it, without waiting.
-#[cfg(feature = "async")]
 fn unwanted(request: &Request) -> bool {
 	request.poll_unwanted(&kio::Waiter::noop()).is_ready()
 }
@@ -6119,7 +5995,6 @@ fn unwanted(request: &Request) -> bool {
 /// A held request is unwanted once its only requester leaves, and stays so: a new
 /// requester gets a new request rather than reviving the skipped one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_is_unwanted_once_its_requester_leaves() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6142,7 +6017,6 @@ async fn a_request_is_unwanted_once_its_requester_leaves() {
 
 /// Coalesced requesters share one request: it is unwanted only once the last leaves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_coalesced_request_is_unwanted_once_the_last_requester_leaves() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6166,7 +6040,6 @@ async fn a_coalesced_request_is_unwanted_once_the_last_requester_leaves() {
 /// A front moving to a cheaper route leaves the request it held unwanted, while its
 /// requester resolves through the new route.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_is_unwanted_once_its_front_moves_to_another_route() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6187,7 +6060,6 @@ async fn a_request_is_unwanted_once_its_front_moves_to_another_route() {
 /// A front moving to a route that serves at once, such as a local broadcast, also
 /// leaves the request it held unwanted.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_is_unwanted_once_a_direct_route_takes_over() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6205,7 +6077,6 @@ async fn a_request_is_unwanted_once_a_direct_route_takes_over() {
 /// A front that gives up a switch without asking anew, because its serving route is
 /// the best again, leaves the switch's request unwanted.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_is_unwanted_once_its_front_gives_up_the_switch() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6227,7 +6098,6 @@ async fn a_request_is_unwanted_once_its_front_gives_up_the_switch() {
 /// Withdrawing a prefix route releases its pending requests, so a hidden job route
 /// prepared for one is refused rather than announced, and the requester is refused.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_job_route_for_a_withdrawn_prefix_is_never_announced() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -6258,7 +6128,6 @@ async fn a_job_route_for_a_withdrawn_prefix_is_never_announced() {
 
 /// An answer prepared before the claim changed identity is refused, never announced.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_prepared_answer_for_a_released_request_is_never_announced() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -6281,7 +6150,6 @@ async fn a_prepared_answer_for_a_released_request_is_never_announced() {
 /// A published job must stop answering through its claim when its exact route leaves,
 /// even while its fill handle and readers keep the broadcast alive.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_withdrawn_publication_is_not_a_cached_claim_answer() {
 	let producer = origin(1).produce();
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
@@ -6304,7 +6172,6 @@ async fn a_withdrawn_publication_is_not_a_cached_claim_answer() {
 /// A job's route carries its own identity, and its end leaves the claim's as it is: the
 /// claim announces nothing new, and its sibling jobs and later answers are untouched.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_jobs_end_leaves_the_claims_identity() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6350,7 +6217,6 @@ async fn a_jobs_end_leaves_the_claims_identity() {
 /// the path through the claim, is answered for a sibling path whatever other jobs beneath the
 /// claim have ended meanwhile: their ends never move the claim off the identity it pinned.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_pinned_to_the_claim_survives_a_sibling_jobs_end() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6376,7 +6242,6 @@ async fn a_request_pinned_to_the_claim_survives_a_sibling_jobs_end() {
 /// identity, while one pinned to the claim's is refused, and a later one pinned to it is
 /// refused without asking the claim's handler for a second job.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_pinned_to_the_claim_is_refused_once_its_job_announces() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6415,7 +6280,6 @@ async fn a_request_pinned_to_the_claim_is_refused_once_its_job_announces() {
 /// that answer out again, as it refuses before ever answering. The same goes for a fresh pin to a
 /// broader claim that a narrower one outranks, while an earlier pin still holds its answer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_claims_held_answer_is_refused_once_this_origin_publishes_its_path() {
 	for outranked in [false, true] {
 		let producer = origin(1).produce();
@@ -6443,7 +6307,6 @@ async fn a_claims_held_answer_is_refused_once_this_origin_publishes_its_path() {
 /// wins the path origin-wide, as the claim's handler judges it: a local view that hides a
 /// cheaper peer route still asks the claim, which answers.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_local_pin_to_a_claim_is_asked_while_a_peer_route_wins_origin_wide() {
 	let producer = origin(1).produce();
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
@@ -6467,7 +6330,6 @@ async fn a_local_pin_to_a_claim_is_asked_while_a_peer_route_wins_origin_wide() {
 /// A pin to an application claim refused because this origin publishes the path is the
 /// claim's verdict: a pinned follower gets it at once rather than wait for the routes to move.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_pinned_follower_is_refused_at_once_while_this_origin_publishes_its_path() {
 	let producer = origin(1).produce();
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
@@ -6490,7 +6352,6 @@ async fn a_pinned_follower_is_refused_at_once_while_this_origin_publishes_its_pa
 /// requesters, and so is re-pricing either past the other. A job beneath a broader claim
 /// is more specific and costs what it likes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_job_never_costs_more_than_its_claim_at_the_claims_path() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6588,7 +6449,6 @@ async fn a_job_never_costs_more_than_its_claim_at_the_claims_path() {
 /// Once a job ends, a request pinned to its identity is refused without asking the
 /// claim, which serves another stream, while an unpinned one starts the next job.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_pinned_to_an_ended_job_is_refused() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6618,7 +6478,6 @@ async fn a_request_pinned_to_an_ended_job_is_refused() {
 /// A claim and its job end independently: a job outliving its claim keeps its stream,
 /// and the claim's end touches nothing the job serves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_claim_and_its_job_end_independently() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6638,7 +6497,6 @@ async fn a_claim_and_its_job_end_independently() {
 
 /// Named identities stay as named: a claim's, whatever its jobs do, and a job's.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn named_identities_stay_named() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6662,7 +6520,6 @@ async fn named_identities_stay_named() {
 /// A request pinned to an identity resolves only through the answer published under
 /// it, never by asking the claim, which serves another identity.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_pinned_request_resolves_only_through_the_published_identity() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6690,7 +6547,6 @@ async fn a_pinned_request_resolves_only_through_the_published_identity() {
 /// A refusal from the longest prefix is the answer: neither a costlier advertiser of
 /// that prefix nor a catch-all is asked instead.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn refusal_never_falls_through() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6719,7 +6575,6 @@ async fn refusal_never_falls_through() {
 /// the local broadcast that superseded it, or asks the more specific remote route that won,
 /// instead of ending.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn superseded_refusal_does_not_end_the_request() {
 	for local in [true, false] {
 		let producer = origin(1).produce();
@@ -6750,7 +6605,6 @@ async fn superseded_refusal_does_not_end_the_request() {
 
 /// Teardown rejects the parked request with the origin's own terminal cause.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn follow_reports_teardown_as_closed() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let consumer = producer.consume();
@@ -6774,7 +6628,6 @@ async fn follow_reports_teardown_as_closed() {
 /// A datagram track a published broadcast creates reaches a reader through the origin:
 /// the front looks it up on the source it serves from.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_serves_its_sources_datagram_tracks() {
 	let producer = origin(1).produce();
 	let publication = producer.route("room", RouteOptions::default()).unwrap();
@@ -6799,7 +6652,6 @@ async fn a_front_serves_its_sources_datagram_tracks() {
 /// A front's datagram reader follows each route that takes over, holding the front by itself as
 /// a relay's does, and lets it retire once it leaves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_datagram_reader_follows_route_replacements() {
 	use crate::datagram::{Datagram, Info};
 
@@ -6849,7 +6701,6 @@ async fn a_datagram_reader_follows_route_replacements() {
 /// A broadcast that finished its datagram track and went offline ends the reader cleanly, once it
 /// read what was left, while one whose route died waits for the next and ends with the path.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_datagram_reader_ends_with_its_path() {
 	use crate::datagram::{Datagram, Info};
 
@@ -6891,7 +6742,6 @@ async fn a_datagram_reader_ends_with_its_path() {
 /// A track first subscribed after the front is already serving another still
 /// replays what its source holds, like the first track did.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn late_track_on_a_served_front_replays() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6930,7 +6780,6 @@ async fn late_track_on_a_served_front_replays() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn most_specific_prefix_shadows() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6955,7 +6804,6 @@ async fn most_specific_prefix_shadows() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn root_dynamic_serves_any_path() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -6991,7 +6839,6 @@ async fn root_dynamic_serves_any_path() {
 /// routing can send a request to the handler. A `Request` carries only a path,
 /// so the handler cannot tell who asked.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn out_of_scope_request_never_reaches_the_dynamic_handler() {
 	let producer = origin(1).produce();
 	let dynamic = producer.forward("", RouteInfo::new()).unwrap();
@@ -7013,7 +6860,6 @@ async fn out_of_scope_request_never_reaches_the_dynamic_handler() {
 }
 
 /// The route a follower's first event starts on.
-#[cfg(feature = "async")]
 fn started(event: Option<RouteEvent>) -> RouteInfo {
 	match event.expect("routed") {
 		RouteEvent {
@@ -7026,7 +6872,6 @@ fn started(event: Option<RouteEvent>) -> RouteInfo {
 
 /// A path's routes wait for one covering it, which a deeper route does not.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn routes_wait_for_coverage() {
 	for at in ["room", "room/alice"] {
 		let producer = origin(1).produce();
@@ -7047,7 +6892,6 @@ async fn routes_wait_for_coverage() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn routes_accept_a_max_depth_path() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7069,7 +6913,6 @@ async fn routes_accept_a_max_depth_path() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn teardown_ends_everything() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let consumer = producer.consume();
@@ -7108,7 +6951,6 @@ async fn teardown_ends_everything() {
 
 /// A teardown with a snapshot in flight still owes what the cursor has not read.
 #[test]
-#[cfg(feature = "async")]
 fn teardown_owes_what_a_snapshot_held() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let snapshot = producer.snapshot("room");
@@ -7189,7 +7031,6 @@ fn refusing_route_requests_wakes_after_unlocking() {
 
 /// One live subscription reading a track through a remote front, plus the
 /// bookkeeping to kill and replace its serving route.
-#[cfg(feature = "async")]
 struct ResumeRig {
 	producer: Producer,
 	resolved: broadcast::Consumer,
@@ -7199,11 +7040,9 @@ struct ResumeRig {
 	incumbent_track: track::Producer,
 }
 
-#[cfg(feature = "async")]
 impl ResumeRig {
 	/// Announce a served route with `first` as its first hop, materialize
 	/// "room/alice" through it with a one-group "before" track, and subscribe.
-	#[cfg(feature = "async")]
 	async fn new(first: &[u64]) -> (Self, Claim, broadcast::Producer) {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
@@ -7267,7 +7106,6 @@ impl ResumeRig {
 /// content stream (the delivered group plus its successor) and prove the
 /// rig's subscription resumes onto it: the successor group is delivered on
 /// the same subscription, at the group boundary.
-#[cfg(feature = "async")]
 async fn assert_resumes(rig: &mut ResumeRig, server: &Claim) {
 	let request = queued(server).await;
 	let replacement = broadcast::Info::new().produce();
@@ -7298,7 +7136,6 @@ async fn assert_resumes(rig: &mut ResumeRig, server: &Claim) {
 /// continues across the epoch change without a seam, since the identity's keys
 /// continue. A new request joins the same broadcast.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_higher_epoch_supersedes_a_cheaper_route_and_the_reader_continues() {
 	let (mut rig, _incumbent, _source) = ResumeRig::new(&[10]).await;
 	let newer = rig
@@ -7321,7 +7158,6 @@ async fn a_higher_epoch_supersedes_a_cheaper_route_and_the_reader_continues() {
 
 /// A claim of `src`'s identity at `epoch`, through relay `node`, shown `above` levels
 /// beneath its prefix.
-#[cfg(feature = "async")]
 fn epoch_claim(epoch: u64, node: u64, above: u8) -> RouteInfo {
 	RouteInfo::new()
 		.with_identity(identity(), epoch)
@@ -7338,7 +7174,6 @@ fn epoch_claim(epoch: u64, node: u64, above: u8) -> RouteInfo {
 /// winning and turned unavailable before it answers, the request waits on that epoch
 /// and fails with its refusal.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_superseded_epoch_never_answers_a_fresh_request() {
 	let producer = unheld(1);
 	let consumer = producer.consume();
@@ -7383,7 +7218,6 @@ async fn a_superseded_epoch_never_answers_a_fresh_request() {
 /// The closed source's claim still wins for a newcomer. Only the held front has
 /// ruled it out and asked the older epoch to take over.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_front_between_epochs_never_admits_a_fresh_request() {
 	let producer = unheld(1);
 	let consumer = producer.consume();
@@ -7420,7 +7254,6 @@ async fn a_front_between_epochs_never_admits_a_fresh_request() {
 /// asks the newer epoch, or the other identity that superseding left winning, whose refusal is
 /// the request's answer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_older_epochs_answer_never_resolves_a_request_the_newer_one_won() {
 	for (left, other_wins) in [(false, false), (true, false), (true, true)] {
 		let producer = unheld(1);
@@ -7457,7 +7290,6 @@ async fn an_older_epochs_answer_never_resolves_a_request_the_newer_one_won() {
 /// identity, so its broadcast ends and `follow` yields the other host's. A path the
 /// other host won stays where it is.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_full_pool_host_withdraws_its_paths() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7488,7 +7320,6 @@ async fn a_full_pool_host_withdraws_its_paths() {
 /// the path: the follower neither asks its host again nor hands the same identity out
 /// again. Its identity withdrawing later still hands out the next one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7529,7 +7360,6 @@ async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 }
 
 /// Write one single-frame group and read it back through `subscription`.
-#[cfg(feature = "async")]
 async fn deliver(track: &track::Producer, subscription: &mut track::Subscriber, payload: &'static [u8]) {
 	let mut group = track.append_next().unwrap();
 	group.put(payload);
@@ -7541,7 +7371,6 @@ async fn deliver(track: &track::Producer, subscription: &mut track::Subscriber, 
 /// Another identity is another stream: a better route under one does not move the
 /// subscription, and when its own route goes it ends rather than resuming elsewhere.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn another_identity_never_resumes_the_subscription() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7578,7 +7407,6 @@ async fn another_identity_never_resumes_the_subscription() {
 /// Another identity winning the path takes new requests, while the subscriptions on
 /// the old one stay with it until its route goes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn another_identity_leaves_the_broadcast_in_flight() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7632,7 +7460,6 @@ async fn another_identity_leaves_the_broadcast_in_flight() {
 /// the old front: its watcher has not noticed the replacement yet, but the
 /// request mints a front on the new identity instead of joining the replaced one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_racing_a_new_identity_skips_the_old_front() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7682,7 +7509,6 @@ async fn a_request_racing_a_new_identity_skips_the_old_front() {
 /// Another identity winning while the front's first request is in flight beats that
 /// route: its late answer is not what requesters resolve to.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_answer_racing_a_new_identity_resolves_the_winner() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7717,7 +7543,6 @@ async fn an_answer_racing_a_new_identity_resolves_the_winner() {
 /// neither served under the new identity nor cached for the next request, and a request
 /// pinned to the old identity is refused. `answer_first` lands the old answer just
 /// before the change instead of after, before the front takes it.
-#[cfg(feature = "async")]
 async fn held_request_across_an_identity_change(answer_first: bool) {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7764,7 +7589,6 @@ async fn held_request_across_an_identity_change(answer_first: bool) {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_identity_change_asks_a_held_request_again() {
 	for answer_first in [false, true] {
 		held_request_across_an_identity_change(answer_first).await;
@@ -7774,7 +7598,6 @@ async fn an_identity_change_asks_a_held_request_again() {
 /// A refusal that lands just before an identity change, before the front takes it,
 /// was the old identity's answer: the request is asked again, not ended.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refusal_before_an_identity_change_is_asked_again() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7802,7 +7625,6 @@ async fn a_refusal_before_an_identity_change_is_asked_again() {
 /// A release is not undone by the identity coming back before the front looks: a
 /// request held across A to B to A is asked again, not refused.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_held_across_an_identity_round_trip_is_asked_again() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7835,7 +7657,6 @@ async fn a_request_held_across_an_identity_round_trip_is_asked_again() {
 /// Announce cursors follow an identity's newest epoch over a cheaper older one, and
 /// deliver the change as an update: the same stream, continued.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn the_newest_epoch_is_announced_in_place() {
 	let producer = origin(1).produce();
 	let mut announced = producer.consume().routes();
@@ -7867,7 +7688,6 @@ async fn the_newest_epoch_is_announced_in_place() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_resolution_matches_its_route_incarnation() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7900,7 +7720,6 @@ async fn a_resolution_matches_its_route_incarnation() {
 
 /// A peer naming one publisher identity is never handed another.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_for_another_identity_is_refused() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -7921,7 +7740,6 @@ async fn a_request_for_another_identity_is_refused() {
 /// The driver's completion contract: it resolves once every producer handle
 /// drops, however many read handles remain.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn driver_resolves_with_live_consumers() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let consumer = producer.consume();
@@ -7937,7 +7755,6 @@ async fn driver_resolves_with_live_consumers() {
 /// the successor is refused instead of the subscriber's samples being read on
 /// a different grid, and the verdict outlives the aborted logical track.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn incompatible_successor_is_refused() {
 	for replacement in [
 		track::Info::default().with_timescale(crate::Timescale::MICRO),
@@ -7983,7 +7800,6 @@ async fn incompatible_successor_is_refused() {
 }
 
 /// Write group `start` of `track`, holding `payload` alone.
-#[cfg(feature = "async")]
 fn write_group(track: &track::Producer, start: u64, payload: &'static [u8]) {
 	let mut group = track.create_empty(crate::group::Info { start }).unwrap();
 	group.put(payload);
@@ -7991,7 +7807,6 @@ fn write_group(track: &track::Producer, start: u64, payload: &'static [u8]) {
 }
 
 /// Read the next group of `subscription` within `patience`, as its start and only frame.
-#[cfg(feature = "async")]
 async fn read_group(subscription: &mut track::Subscriber, patience: Duration) -> Result<(u64, Vec<u8>), Error> {
 	let mut group = kio::clock::timeout(patience, subscription.recv_group())
 		.await
@@ -8003,7 +7818,6 @@ async fn read_group(subscription: &mut track::Subscriber, patience: Duration) ->
 
 /// Announce a route of the shared identity at `cost` that serves every request from `source`,
 /// until the returned task is dropped.
-#[cfg(feature = "async")]
 fn serve_route(producer: &Producer, cost: u64, source: &broadcast::Producer) -> impl Sized + use<> {
 	let claim = producer
 		.forward("room", RouteInfo::new().with_identity(identity(), 0).with_cost(cost))
@@ -8018,7 +7832,6 @@ fn serve_route(producer: &Producer, cost: u64, source: &broadcast::Producer) -> 
 
 /// A track that a standby moved off its stalled route and that a better route then takes over,
 /// answering the first request for it with `refuse`.
-#[cfg(feature = "async")]
 struct Beaten<R> {
 	producer: Producer,
 	subscription: track::Subscriber,
@@ -8029,7 +7842,6 @@ struct Beaten<R> {
 	_held: (broadcast::Consumer, track::Producer, Vec<broadcast::Producer>, Vec<R>),
 }
 
-#[cfg(feature = "async")]
 async fn beaten(refuse: crate::StreamError) -> Beaten<impl Sized> {
 	let producer = Config {
 		update_hold: Duration::ZERO,
@@ -8077,7 +7889,6 @@ async fn beaten(refuse: crate::StreamError) -> Beaten<impl Sized> {
 /// A better route refuses the track, and the alternate it stays on then fails and refuses it too:
 /// the reader ends with the refusal rather than wait forever.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refused_takeover_ends_the_reader_once_its_alternate_fails() {
 	let mut rig = beaten(crate::StreamError::NotSupported).await;
 	rig.alternate.abort(Error::Dropped).unwrap();
@@ -8091,7 +7902,6 @@ async fn a_refused_takeover_ends_the_reader_once_its_alternate_fails() {
 /// A better route loses the track once, then serves it when the table moves: when it stalls, its
 /// standby still moves the track.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_takeover_serving_on_retry_still_yields_to_a_standby() {
 	let mut rig = beaten(crate::StreamError::Unroutable).await;
 	// A costlier route coming moves the table, with the better one still winning.
@@ -8118,7 +7928,6 @@ async fn a_takeover_serving_on_retry_still_yields_to_a_standby() {
 /// subscription resumes through another with that identity, whatever its first hop,
 /// or with none at all.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn any_route_at_the_path_resumes_the_subscription() {
 	let cases = [
 		(&[10][..], &[10, 20][..]),
@@ -8139,7 +7948,6 @@ async fn any_route_at_the_path_resumes_the_subscription() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_replacement_query_carries_the_readers_resume_floor() {
 	let (mut rig, incumbent, source) = ResumeRig::new(&[10]).await;
 	let mut group = rig
@@ -8168,7 +7976,6 @@ async fn a_replacement_query_carries_the_readers_resume_floor() {
 /// A route updated in place to a new first hop still serves the same broadcast:
 /// the subscription carries on through it, and a new request joins the front.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_first_hop_update_keeps_serving() {
 	for first in [&[][..], &[0][..], &[10][..]] {
 		let (mut rig, server, _source) = ResumeRig::new(first).await;
@@ -8198,7 +8005,6 @@ async fn a_first_hop_update_keeps_serving() {
 /// front never resumes onto a route through that peer, even one from the same
 /// publisher. A reader that can see the route resumes there.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn resume_never_routes_through_the_requester() {
 	for peer in [Some(origin(7)), None] {
 		let producer = origin(1).produce();
@@ -8264,7 +8070,6 @@ async fn resume_never_routes_through_the_requester() {
 /// The front closes with its last source, so the newcomer attaches a fresh
 /// one and the subscriber resolves it without parking.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn anonymous_handoff_serves_the_newcomer_immediately() {
 	let producer = origin(1).produce();
 
@@ -8361,7 +8166,6 @@ async fn anonymous_handoff_serves_the_newcomer_immediately() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn reprice_is_invisible_to_the_subscription() {
 	let (rig, incumbent, source) = ResumeRig::new(&[10]).await;
 
@@ -8393,7 +8197,6 @@ async fn reprice_is_invisible_to_the_subscription() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drain_migrates_before_the_session_dies() {
 	let (mut rig, incumbent, source) = ResumeRig::new(&[10]).await;
 	let standby_server = rig.standby(&[10, 20]);
@@ -8413,7 +8216,6 @@ async fn a_drain_migrates_before_the_session_dies() {
 /// A second broadcast at the path under another identity is another identity: new
 /// requests resolve it on a fresh front, rather than join the first one's.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_newer_local_source_gets_a_fresh_front() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8440,7 +8242,6 @@ async fn a_newer_local_source_gets_a_fresh_front() {
 /// requester: it may already hold the beaten identity's source, and would hand it to a
 /// request that saw it lose, which no later announcement corrects.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_skips_a_front_resolving_a_beaten_identity() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8462,7 +8263,6 @@ async fn a_request_skips_a_front_resolving_a_beaten_identity() {
 /// A front that moved to the new winner before resolving takes requesters for it, so
 /// they share it rather than each minting a front on the winner.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_request_joins_a_front_resolving_the_winner() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8497,7 +8297,6 @@ async fn a_request_joins_a_front_resolving_the_winner() {
 /// The runtime is single-threaded and the publisher's whole ending has no await in
 /// it, so the outcome does not depend on timing.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_broadcast_concludes_in_flight_subscriptions() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8539,7 +8338,6 @@ async fn a_finished_broadcast_concludes_in_flight_subscriptions() {
 /// A peer starts reading before its own route arrives. Losing the direct route must
 /// drain the publisher's open group without ever asking the reader for it back.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_late_echo_cannot_replace_a_draining_publisher() {
 	for link in [Link::Peer, Link::Upstream] {
 		let producer = origin(1).produce();
@@ -8585,7 +8383,6 @@ async fn a_late_echo_cannot_replace_a_draining_publisher() {
 /// disturb subscriptions already in flight, which conclude normally with
 /// SUBSCRIBE_END."
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_retracted_route_concludes_in_flight_subscriptions() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8634,7 +8431,6 @@ async fn a_retracted_route_concludes_in_flight_subscriptions() {
 /// A standing route outlives the source it produced: the front ends instead of
 /// asking that route for the broadcast that just closed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_closed_source_is_not_requested_again_from_its_standing_route() {
 	let producer = origin(1).produce();
 	let server = producer
@@ -8658,7 +8454,6 @@ async fn a_closed_source_is_not_requested_again_from_its_standing_route() {
 /// Cached groups stay on the front for the linger; a returning reader
 /// replays them and asks the source again for groups past that edge.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn origin_front_drops_the_source_when_unused() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -8724,7 +8519,6 @@ async fn origin_front_drops_the_source_when_unused() {
 /// of the group: parking the track reads no new group, but the upstream stays
 /// subscribed until the held one ends.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_held_group_continues_after_its_track_goes_unread() {
 	let producer = origin(1).produce();
 	let server = producer
@@ -8765,7 +8559,6 @@ async fn a_held_group_continues_after_its_track_goes_unread() {
 /// the reader too, rather than leaving it waiting for a route change that never
 /// comes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_group_the_source_aborts_ends_while_the_track_lives() {
 	let producer = origin(1).produce();
 	let broadcast = producer.route("live", RouteOptions::default()).unwrap();
@@ -8804,7 +8597,6 @@ async fn a_group_the_source_aborts_ends_while_the_track_lives() {
 /// so the publisher's demand goes unwanted far below `track::IDLE_LINGER` through
 /// the whole chain, and a returning reader reaches the publisher's cache afresh.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn chained_front_drops_the_source_when_unused() {
 	let leaf = origin(1).produce();
 	let leaf_consumer = leaf.consume();
@@ -8905,7 +8697,6 @@ async fn chained_front_drops_the_source_when_unused() {
 /// incumbent leaves. When both withdraw and the front ends instead, the track in flight carries
 /// on with the incumbent, never the refused copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn incompatible_local_source_keeps_the_incumbent() {
 	for withdrawn in [false, true] {
 		let producer = origin(1).produce();
@@ -8963,7 +8754,6 @@ async fn incompatible_local_source_keeps_the_incumbent() {
 
 /// A remote front serving "room/alice" with one read track, "video", whose first
 /// group was delivered. Returns the producer, the incumbent's track, and the reader.
-#[cfg(feature = "async")]
 async fn remote_front() -> (Producer, Claim, broadcast::Producer, track::Producer, track::Subscriber) {
 	let producer = origin(1).produce();
 	let server = producer.forward("room", via(identity(), &[10])).unwrap();
@@ -8985,7 +8775,6 @@ async fn remote_front() -> (Producer, Claim, broadcast::Producer, track::Produce
 /// the claim, whose copy holds only what the track already read, as one of a silent session does: the
 /// withdrawn copy is read until that one delivers, or until it fails.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_withdrawn_copy_is_read_until_the_fallback_delivers() {
 	for fails in [false, true] {
 		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
@@ -9032,7 +8821,6 @@ async fn a_withdrawn_copy_is_read_until_the_fallback_delivers() {
 
 /// As above, but the withdrawn copy finishes the track, which ends it whatever the claim holds.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_withdrawn_copy_ends_the_track_past_its_fallback() {
 	let (producer, _server, _upstream, _old, mut subscription) = remote_front().await;
 	let newcomer = producer
@@ -9060,7 +8848,6 @@ async fn a_withdrawn_copy_ends_the_track_past_its_fallback() {
 
 /// As above, but both copies hold the same open group, and the claim only writes on in it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_withdrawn_copy_is_read_until_the_fallback_extends_its_group() {
 	let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
 	let newcomer = producer
@@ -9099,7 +8886,6 @@ async fn a_withdrawn_copy_is_read_until_the_fallback_extends_its_group() {
 /// delivered, as a subscription that loses the proof for its groups every time does. A replay is
 /// no progress, so the route is asked once more and the track ends rather than being asked forever.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_route_that_keeps_cancelling_a_replay_ends_the_track() {
 	let (_producer, _server, upstream, old, mut subscription) = remote_front().await;
 	let mut handler = upstream.requests();
@@ -9133,7 +8919,6 @@ async fn a_route_that_keeps_cancelling_a_replay_ends_the_track() {
 /// drains the incumbent. The reader leaves: the incumbent's copy is dropped at once,
 /// like any unread track's, not held until the linger.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unread_draining_track_releases_the_old_source() {
 	let (producer, _server, _upstream, old, subscription) = remote_front().await;
 
@@ -9158,7 +8943,6 @@ async fn an_unread_draining_track_releases_the_old_source() {
 /// has the track nor takes requests: refused at the lookup itself, that concludes the
 /// track as a refused query would, so the fetch fails rather than wait out its budget.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_tracks_fetch_fails_when_the_replacement_lacks_the_track() {
 	let producer = origin(1).produce();
 	let server = producer.forward("room", via(identity(), &[10])).unwrap();
@@ -9208,7 +8992,6 @@ async fn a_finished_tracks_fetch_fails_when_the_replacement_lacks_the_track() {
 /// route is still asked for it, for a read that has to move off a dying route. Once
 /// nothing holds it, it lingers and is forgotten as before.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_held_finished_track_outlives_its_linger() {
 	let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
 	drop(old.finish().unwrap());
@@ -9250,7 +9033,6 @@ async fn a_held_finished_track_outlives_its_linger() {
 /// finished. Each is a refusal, so the incumbent keeps serving and its clean end is the
 /// track's, not the newcomer's error.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
 	for timing in ["unread", "read", "finished"] {
 		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
@@ -9307,7 +9089,6 @@ async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
 /// next route for the same publisher no longer has the broadcast: its refusal must not
 /// end the track, which takes the incumbent's remaining groups and clean end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refused_replacement_keeps_a_withdrawn_incumbent_open() {
 	// The incumbent arrives from relay 2, a stale standby from relay 3, both for
 	// publisher 9, so withdrawing relay 2 leaves the standby standing.
@@ -9361,7 +9142,6 @@ async fn a_refused_replacement_keeps_a_withdrawn_incumbent_open() {
 /// range starts past the last group, which contains its start, and one joining while the
 /// newcomer is awaited, each read that group and end cleanly.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn readers_owed_nothing_below_the_incumbents_end_end_cleanly() {
 	let (producer, _server, _upstream, old, _subscription) = remote_front().await;
 	let resolved = producer.consume().request("room/alice", None).await.unwrap();
@@ -9406,7 +9186,6 @@ async fn readers_owed_nothing_below_the_incumbents_end_end_cleanly() {
 /// A fetch must move to the replacement even when its query asks for no groups,
 /// both after the last subscriber leaves and while a bounded reader stays subscribed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_replacement_with_no_groups_requested_takes_over_fetches() {
 	for bounded in [false, true] {
 		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
@@ -9454,7 +9233,6 @@ async fn a_replacement_with_no_groups_requested_takes_over_fetches() {
 /// While the front waits for the newcomer's first group, a reader changing its
 /// preferences reaches the newcomer's copy, which may otherwise never send that group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_awaited_replacement_follows_the_readers_demand() {
 	let (producer, _server, _upstream, _old, mut subscription) = remote_front().await;
 
@@ -9486,7 +9264,6 @@ async fn an_awaited_replacement_follows_the_readers_demand() {
 /// metadata and then finishes without a group: a deliberate end of the broadcast's
 /// track, so the track ends rather than the front waiting on a group that never comes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_replacement_finished_without_a_group_ends_the_track() {
 	let producer = origin(1).produce();
 	let server = producer.forward("room", via(identity(), &[10])).unwrap();
@@ -9518,7 +9295,6 @@ async fn a_replacement_finished_without_a_group_ends_the_track() {
 /// subscription. A live reader joining while the front waits on its first group
 /// subscribes it, or that group may never come.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_awaited_replacement_asked_without_readers_subscribes_when_one_joins() {
 	let (producer, _server, _upstream, _old, subscription) = remote_front().await;
 	let resolved = producer.consume().request("room/alice", None).await.unwrap();
@@ -9553,7 +9329,6 @@ async fn an_awaited_replacement_asked_without_readers_subscribes_when_one_joins(
 /// takes over, and the reader returns: it gets an outcome rather than waiting on the
 /// dropped copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_returning_reader_is_not_stranded_on_a_dropped_copy() {
 	let (producer, _server, upstream, old, mut subscription) = remote_front().await;
 	let resolved = producer.consume().request("room/alice", None).await.unwrap();
@@ -9607,7 +9382,6 @@ async fn a_returning_reader_is_not_stranded_on_a_dropped_copy() {
 /// caches answers at once, without the front serving the copy again; an open group
 /// still waits on the front, and is served once the copy is back.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_track_serves_whole_groups_from_its_copy() {
 	let (producer, _server, _upstream, old, subscription) = remote_front().await;
 	let resolved = producer.consume().request("room/alice", None).await.unwrap();
@@ -9640,7 +9414,6 @@ async fn a_parked_track_serves_whole_groups_from_its_copy() {
 /// A new source takes over a parked track: a whole group its old copy caches is no
 /// longer served from that copy, but asked of the new route, which lacks it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_new_source_unparks_the_old_copy() {
 	let (producer, _server, _upstream, old, subscription) = remote_front().await;
 	let resolved = producer.consume().request("room/alice", None).await.unwrap();
@@ -9674,7 +9447,6 @@ async fn a_new_source_unparks_the_old_copy() {
 /// withdraw and the front ends: the track carries on with the incumbent's copy rather
 /// than the unanswered one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn the_end_keeps_the_copy_still_serving() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -9837,7 +9609,6 @@ async fn a_route_node_never_keeps_the_driver_running() {
 /// A handler holding only its `Route` keeps serving once every producer
 /// handle drops, and the driver finishes once the handler is gone too.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dynamic_keeps_the_driver_running() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let run = kio::clock::sim::spawn(crate::clock::run(driver));
@@ -9865,7 +9636,6 @@ async fn a_dynamic_keeps_the_driver_running() {
 /// the driver from finishing once nothing owns the origin. A subscriber that asked before the
 /// retraction but was not polled yet still finds the copy after that.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_retracted_reader_never_holds_the_driver() {
 	let (producer, driver) = Producer::new(Config::from(origin(1)));
 	let run = kio::clock::sim::spawn(crate::clock::run(driver));
@@ -9899,7 +9669,6 @@ async fn a_retracted_reader_never_holds_the_driver() {
 /// A track whose last reader leaves as its broadcast ends, before the front parks it,
 /// lets go of its copy: the source is not kept subscribed for nobody.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_unread_as_its_broadcast_ends_releases_its_source() {
 	let producer = origin(1).produce();
 	let consumer = producer.consume();
@@ -10316,7 +10085,6 @@ async fn announced_matches_mounted_names_and_keeps_exclusions() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn announced_requests_covering_routes_and_preserves_shared_fronts_and_stats() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let producer = origin(1).produce();
@@ -10416,7 +10184,6 @@ async fn cost_charge_saturates() {
 }
 
 /// Mint an origin whose pool reclaims idle content after `expiry`.
-#[cfg(feature = "async")]
 fn expiring_origin(expiry: Duration) -> Producer {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(expiry));
 	Config {
@@ -10430,7 +10197,6 @@ fn expiring_origin(expiry: Duration) -> Producer {
 /// track's own write-driven expiry never fires and a reader parked in that group
 /// is never told. The driver's wall-clock sweep is the bound.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn stalled_publisher_open_group_is_reclaimed() {
 	let expiry = Duration::from_secs(1);
 	let origin = expiring_origin(expiry);
@@ -10463,7 +10229,6 @@ async fn stalled_publisher_open_group_is_reclaimed() {
 /// Reclamation is the pool's policy, not the origin's: a pool with no expiry
 /// window keeps idle content until byte pressure takes it, sweep or no sweep.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn sweep_respects_a_disabled_expiry() {
 	let origin = Config {
 		pool: cache::Pool::unbounded(),
@@ -11347,7 +11112,6 @@ fn permits(consumer: &Consumer, path: &'static str) -> bool {
 /// An exact scope lists and resolves its paths, but nothing beneath them, while its grant and
 /// what it asks peers about stay prefixes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
 	let producer = origin(1).produce();
 	let _room = producer.route("t/room", RouteOptions::default()).unwrap();
@@ -11389,7 +11153,6 @@ async fn scope_exact_reaches_its_paths_but_nothing_beneath() {
 /// A route covering an exact path still serves it, and is listed by a covering reader; a
 /// claim beneath it is not.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_is_served_by_a_covering_claim() {
 	let producer = origin(1).produce();
 	let server = producer.forward("", RouteInfo::new()).unwrap();
@@ -11411,7 +11174,6 @@ async fn scope_exact_is_served_by_a_covering_claim() {
 
 /// A covering root keeps a claim above a prefix scope when it serves one of its exact paths.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_covering_root_keeps_claim_above_reader() {
 	let producer = origin(1).produce();
 	let _claim = producer.forward("room", RouteInfo::new()).unwrap();
@@ -11427,7 +11189,6 @@ async fn scope_exact_covering_root_keeps_claim_above_reader() {
 /// A broadcast from a handle limited to exact `room` shadows nothing beneath it: a request for
 /// `room/x` falls through to a broader claim, as it does past a claim from that handle.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_broadcast_lets_paths_beneath_it_fall_through() {
 	let producer = origin(1).produce();
 	let server = producer.forward("", RouteInfo::new()).unwrap();
@@ -11456,7 +11217,6 @@ async fn scope_exact_broadcast_lets_paths_beneath_it_fall_through() {
 /// A broadcast serves only its own path, so it shadows none of its handle's other exact paths
 /// either: a request for one beneath it falls through to a broader claim.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_broadcast_lets_nested_exact_paths_fall_through() {
 	let producer = origin(1).produce();
 	let server = producer.forward("", RouteInfo::new()).unwrap();
@@ -11594,7 +11354,6 @@ async fn scope_exact_claims_are_listed_where_requests_reach_them() {
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_publishes_and_serves_only_its_paths() {
 	let producer = origin(1).produce();
 	let exact = producer.scope_exact("t", &exact_paths(&["room"])).unwrap();
@@ -11722,7 +11481,6 @@ fn scope_exact_only_narrows() {
 /// An exact mount presents and resolves its target at its point, never what lies beneath
 /// either, and is read-only like any mount.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_exact_reads_only_the_target_itself() {
 	let producer = origin(1).produce();
 	let _target = producer.route("src/room", RouteOptions::default()).unwrap();
@@ -11784,7 +11542,6 @@ async fn mount_exact_reads_only_the_target_itself() {
 
 /// A claim covering an exact mount's target serves a request for its point.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn mount_exact_is_served_by_a_covering_claim() {
 	let producer = origin(1).produce();
 	let server = producer.forward("src", RouteInfo::new()).unwrap();
@@ -11980,7 +11737,6 @@ async fn scope_exact_lists_only_its_paths_between_nested_ones() {
 /// A claim between two nested exact paths is filed at the exact path beneath it, so other
 /// readers list it where it serves, rather than at a path the exact limit hides.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
 	let producer = origin(1).produce();
 	let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
@@ -12581,7 +12337,6 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 /// again at once, and one reset before a move asks once the table moves. Its track has no
 /// subscription whose own loss would re-splice the copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_group_lost_after_the_table_moved_asks_its_route_again() {
 	for after in [true, false] {
 		let producer = origin(1).produce();
@@ -12651,7 +12406,6 @@ async fn a_fetched_group_lost_after_the_table_moved_asks_its_route_again() {
 /// wins asks that route again at once, as a fetched group it withdrew does; its track has no
 /// subscription whose loss would re-splice the copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
 	let producer = origin(1).produce();
 	let server = producer.forward("room", via(identity(), &[10])).unwrap();
@@ -12888,7 +12642,6 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by() {
 /// A listing forgets what it worked out for a claim from an exact handle once the claim is gone,
 /// so a claim made and dropped again and again does not pile up in every listing.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_claim_that_leaves_is_forgotten_by_each_listing() {
 	let producer = origin(1).produce();
 	let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
@@ -13114,7 +12867,6 @@ async fn scope_exact_listing_skips_a_claim_the_reader_excludes() {
 /// hand its handler the same path again. A peer's claim on an exact path still serves those
 /// beneath it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
 	let layouts: [(&[&'static str], &str, &str); 4] = [
 		(&["r", "r/a"], "", "r/a"),
@@ -13184,7 +12936,6 @@ async fn scope_exact_files_a_peer_announcement_at_its_own_exact_path() {
 	}
 }
 
-#[cfg(feature = "async")]
 #[kio::test]
 async fn unlisted_selections_keep_their_identity_source_and_bill() {
 	let producer = origin(1).produce();
@@ -13257,7 +13008,6 @@ async fn unlisted_selections_keep_their_identity_source_and_bill() {
 
 /// A handler's selection opens a stats row only when the request takes it, which it does after
 /// its own grant covers the selected source, and a handler's refusal opens none.
-#[cfg(feature = "async")]
 #[test]
 fn an_unlisted_request_counts_only_once_it_is_admitted() {
 	let producer = origin(1).produce();
@@ -13303,7 +13053,6 @@ fn an_unlisted_request_counts_only_once_it_is_admitted() {
 	drop(claim);
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn unlisted_waiters_share_one_claim_until_cancelled_or_closed() {
 	let producer = origin(1).produce();
@@ -13345,7 +13094,6 @@ fn unlisted_waiters_share_one_claim_until_cancelled_or_closed() {
 	assert!(matches!(joined.poll_select(waiter), Poll::Ready(Ok(()))));
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
 	let producer = origin(1).produce();
@@ -13383,7 +13131,6 @@ fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
 /// layer forwards unchanged; a request pinned to the identity still resolves it. It holds only
 /// while the identity proven live has an available route there, and lifts once either leaves the
 /// path.
-#[cfg(feature = "async")]
 #[kio::test]
 async fn a_demotion_replaces_the_silent_identity() {
 	let producer = origin(1).produce();
@@ -13454,7 +13201,6 @@ async fn a_demotion_replaces_the_silent_identity() {
 /// A chain of verdicts, `A` for `B` and `B` for `C`, holds `C` while `B` cannot reach the path:
 /// each applies through the furthest replacement down the chain in reach. `B` returning changes
 /// nothing, and `B` leaving collapses the chain to `A` for `C`.
-#[cfg(feature = "async")]
 #[kio::test]
 async fn a_chain_of_verdicts_holds_past_an_unreachable_replacement() {
 	let producer = origin(1).produce();

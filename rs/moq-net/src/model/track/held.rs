@@ -198,7 +198,7 @@ impl Holds {
 	}
 
 	/// Every held key, with the fills holding it.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub fn held(&self) -> impl Iterator<Item = (u64, &[u64])> {
 		self.held.iter().map(|(key, holders)| (*key, holders.as_slice()))
 	}

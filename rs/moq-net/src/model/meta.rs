@@ -107,14 +107,14 @@ impl Subscriber {
 	}
 
 	/// Receive the next group, as [`track::Subscriber::poll_recv_group`] does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Group>>> {
 		let group = ready!(self.inner.poll_recv_group(waiter))?;
 		Poll::Ready(Ok(group.map(Group::new)))
 	}
 
 	/// The track's declared end, as [`track::Subscriber::poll_finished`] reports it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<track::Position>> {
 		self.inner.poll_finished(waiter)
 	}
@@ -158,7 +158,7 @@ pub enum Item {
 
 impl Ordered {
 	/// The next group in key order, passing over gaps as [`track::Ordered::poll_next_group`] does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Group>>> {
 		self.inner.poll_next_group(waiter).map_ok(|group| group.map(Group::new))
 	}
@@ -169,7 +169,7 @@ impl Ordered {
 	}
 
 	/// The next declared skip, independent of group and gap reads. See [`track::Ordered::poll_next_skip`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<std::ops::Range<u64>>> {
 		self.inner.poll_next_skip(waiter)
 	}
@@ -196,7 +196,7 @@ impl Ordered {
 
 	/// The next group with a higher key than any previously returned, or a gap this reader
 	/// gave up on, as [`track::Ordered::poll_next_item`] returns them.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
 		let item = ready!(self.inner.poll_next_item(waiter))?;
 		Poll::Ready(Ok(item.map(|item| match item {
@@ -206,13 +206,13 @@ impl Ordered {
 	}
 
 	/// The track's declared end, as [`track::Ordered::poll_finished`] reports it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<track::Position>> {
 		self.inner.poll_finished(waiter)
 	}
 
 	/// The track's largest location, as [`track::Ordered::poll_largest`] reports it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<track::Position>> {
 		self.inner.poll_largest(waiter)
 	}
@@ -262,7 +262,7 @@ impl Group {
 	}
 
 	/// This reader's next frame index once the group ends, without consuming any headers.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
 		if self.finishing.is_none() && (!self.inner.resumes() || self.inner.end().is_some()) {
 			return self.inner.poll_finished(waiter);
@@ -283,7 +283,7 @@ impl Group {
 	/// The next frame's header: its timestamp and declared plain size, without its payload.
 	///
 	/// Returns `None` once the group ends. A real empty frame reads as size 0.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_header(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Info>>> {
 		self.inner.poll_next_header(waiter).map_ok(|header| {
 			header.map(|header| frame::Info {

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Races the lite-07 route layer: a publisher, a relay, and readers over mock sessions,
 //! with every task run in a seeded order.
 //!

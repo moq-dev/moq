@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay copy that a bounded subscription sealed never saw the track's tail, though the
 //! publisher declared its end: a viewer joining live starts at the track's final group, as on
 //! a relay holding nothing, not at the newest group the copy happens to hold.

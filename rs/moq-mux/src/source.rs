@@ -293,7 +293,6 @@ impl Source {
 
 	/// Resolves once the catalog broadcast closes for good, following it onto another identity
 	/// first while it is held provisionally (see [`Binding::poll_closed`]).
-	#[cfg(feature = "async")]
 	pub async fn closed(&self) {
 		let binding = self.request_catalog();
 		kio::wait(|waiter| binding.poll_closed(waiter)).await
@@ -304,7 +303,6 @@ impl Source {
 	/// The stream rejects a catalog carrying a `broadcast` reference that walks above the root
 	/// (see [`Error::EscapingBroadcast`](crate::Error::EscapingBroadcast)), so every snapshot a
 	/// consumer sees is one whose references all name a broadcast it may reach.
-	#[cfg(feature = "async")]
 	pub async fn catalog<E: crate::catalog::hang::CatalogExt>(
 		&self,
 		format: crate::catalog::CatalogFormat,
@@ -321,7 +319,6 @@ impl Source {
 	///
 	/// Hand it to an export without a max delay, which writes each track for as long as the catalog
 	/// listed it. Otherwise as [`Self::catalog`].
-	#[cfg(feature = "async")]
 	pub async fn catalog_history<E: crate::catalog::hang::CatalogExt>(
 		&self,
 		format: crate::catalog::CatalogFormat,
@@ -445,7 +442,6 @@ impl Source {
 	/// A reference that escapes above the origin root is
 	/// [`Error::EscapingBroadcast`](crate::Error::EscapingBroadcast): the rendition names
 	/// no broadcast, so there is nothing to resolve.
-	#[cfg(feature = "async")]
 	pub async fn resolve(&self, rel: Option<&moq_net::path::Relative>) -> crate::Result<moq_net::broadcast::Consumer> {
 		let binding = self.bind(rel)?;
 		kio::wait(|waiter| binding.poll_broadcast(waiter)).await
@@ -483,7 +479,6 @@ impl Source {
 	/// This is the async counterpart to the poll-driven container exporters: consumers
 	/// that wrap a raw [`moq_net::track::Subscriber`] themselves
 	/// use it to honor cross-broadcast renditions without reimplementing the path math.
-	#[cfg(feature = "async")]
 	pub async fn subscribe_track(
 		&self,
 		rel: Option<&moq_net::path::Relative>,
@@ -614,7 +609,7 @@ impl Binding {
 	/// Concurrent reads and cancelled waits retain the same request and result. Reading it holds
 	/// nothing: while the pin is provisional, a later read may answer another identity that took
 	/// the path over, so a reader opening tracks uses [`open`](Self::open) and its kin instead.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_broadcast(&self, waiter: &kio::Waiter) -> Poll<crate::Result<moq_net::broadcast::Consumer>> {
 		match ready!(self.poll_status(waiter)) {
 			Status::Resolved(broadcast) => Poll::Ready(Ok(broadcast)),
@@ -626,7 +621,7 @@ impl Binding {
 	/// How the bound broadcast stands, pending while discovery has yet to answer.
 	///
 	/// [`Status::Unannounced`] also registers `waiter` for the announcement that ends it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_status(&self, waiter: &kio::Waiter) -> Poll<Status> {
 		match &self.bound {
 			Bound::Ready(broadcast) => Poll::Ready(Status::Resolved(broadcast.clone())),
@@ -683,7 +678,7 @@ impl Binding {
 	/// does when its job announces: another identity serving it is followed and held for good, and
 	/// the same one or none settles the closed broadcast. Clones share that request, and cancelled
 	/// waits keep it. A pin another reader moves is followed too.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let pinned = match &self.bound {
 			Bound::Ready(broadcast) => return broadcast.poll_closed(waiter),

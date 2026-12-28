@@ -137,7 +137,7 @@ impl Messages {
 	}
 
 	/// The next complete frame, skipping any GOAWAY without ending the request.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next<R: crate::transport::poll::RecvStream>(
 		&mut self,
 		reader: &mut crate::coding::Reader<R, Version>,
@@ -155,7 +155,7 @@ impl Messages {
 	}
 
 	/// The next complete frame, where the request stream ending first breaks the protocol.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_message<R: crate::transport::poll::RecvStream>(
 		&mut self,
 		reader: &mut crate::coding::Reader<R, Version>,

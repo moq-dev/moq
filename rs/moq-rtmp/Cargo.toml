@@ -16,7 +16,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 [features]
 # Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz` module. Off
 # by default.
-_fuzz = ["kio/sim", "moq-mux/_fuzz", "moq-net/async"]
+_fuzz = ["kio/sim", "moq-mux/_fuzz"]
 
 # Pure library: the RTMP <-> MoQ gateway. The CLI lives in `moq-cli` (the `rtmp`
 # subcommand); a relay can also embed `moq_rtmp::Server` against its own origin.
@@ -30,7 +30,7 @@ kio = { workspace = true, features = ["runtime"] }
 # librtmp / ffmpeg. RTMP carries FLV, demuxed by moq-mux.
 kodecs-rtmp = { workspace = true }
 kuic-sock = { workspace = true }
-moq-mux = { workspace = true, features = ["async"] }
+moq-mux = { workspace = true }
 moq-net = { workspace = true }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
@@ -52,8 +52,6 @@ futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["sim"] }
 # The fuzz module's heap bound, which its tests replay.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
-# The benches await the broadcasts they check.
-moq-net = { path = "../moq-net", features = ["async"] }
 # The RTMPS test borrows moq-tokio's self-signed cert generation to build a
 # `rustls::ServerConfig`.
 moq-tokio = { path = "../moq-tokio" }

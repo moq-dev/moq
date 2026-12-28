@@ -184,7 +184,6 @@ proptest::proptest! {
 // These helpers are test-only compatibility seams shared by the retained integration fixtures.
 // Keep one focused smoke test here so the async test build remains warning-free after the
 // larger duplicate suites are consolidated.
-#[cfg(feature = "async")]
 #[test]
 fn retained_ietf_helpers_cover_compatibility_fixtures() {
 	let mut bytes = &[42u8][..];
@@ -205,7 +204,6 @@ fn retained_ietf_helpers_cover_compatibility_fixtures() {
 	}
 }
 
-#[cfg(feature = "async")]
 #[kio::test]
 async fn retained_ietf_helpers_keep_grant_and_fill_accessors_live() {
 	let runtime = crate::clock::sim();

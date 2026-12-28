@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Lite-07 routes by their path, on real sessions with time paused.
 //!
 //! A route names every relay it crossed and the session each learned it on. A relay that

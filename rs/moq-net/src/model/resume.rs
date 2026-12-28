@@ -656,7 +656,6 @@ impl Consumer {
 
 	/// Wait until a copy serves the track, or it ended and none will. A track nobody read lets
 	/// go of its copy but keeps its info, so a returning reader has the info before a copy.
-	#[cfg(feature = "async")]
 	pub(super) fn poll_served(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let served = self.state.poll(waiter, |route| {
 			match route.answering().is_some() || route.phase.terminal() {

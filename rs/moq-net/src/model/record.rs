@@ -195,7 +195,6 @@ impl Record {
 }
 
 /// What a publisher told the wire about a reader's keys.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Record {
 	/// Retain delivered and reported runs when ranges move, as a wire publisher must.
 	pub(crate) fn retain_wire_history(&mut self) {
@@ -1161,5 +1160,5 @@ fn count_runs(span: &Range<u64>, limit: usize, next: impl Fn(u64) -> Option<(u64
 #[cfg(test)]
 mod test;
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod pressure_model;

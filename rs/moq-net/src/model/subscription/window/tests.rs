@@ -1183,7 +1183,6 @@ fn a_placement_leaves_unrelated_waiters_asleep() {
 
 /// Compare the widest covering budget against a scan, including duplicate
 /// intervals and aligned blocks at both ends of the key space.
-#[cfg(feature = "async")]
 #[test]
 fn ranked_budgets_follow_overlaps_and_removals() {
 	let mut layer = Ranked::default();

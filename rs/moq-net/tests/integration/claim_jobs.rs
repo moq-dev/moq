@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A worker claiming a prefix answers each request by publishing the exact path, a job with
 //! an identity of its own. The claim keeps its identity whatever its jobs do, so a job's end
 //! moves nothing but its own path, and a restarted job is another stream. A reader that

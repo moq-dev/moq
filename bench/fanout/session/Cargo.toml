@@ -13,7 +13,7 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt", "time"] }
 kio = { path = "../../../rs/kio" }
-moq-net = { path = "../../../rs/moq-net", features = ["async"] }
+moq-net = { path = "../../../rs/moq-net" }
 
 # `bench/fanout.py rewrite` turns one on for a revision whose moq-net predates one-`Frame`
 # writes, so the harness still measures it.

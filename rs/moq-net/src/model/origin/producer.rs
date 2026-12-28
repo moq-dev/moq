@@ -199,7 +199,6 @@ impl Producer {
 
 	/// Count the snapshots this handle (and any handle derived from it) takes on `landing`,
 	/// so its session can tell once its peer's initial announcements are all in.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_landing(mut self, landing: Landing) -> Self {
 		self.landing = landing;
 		self
@@ -207,14 +206,12 @@ impl Producer {
 
 	/// Keep the session from reading as holding its peer's initial announcements until the guard
 	/// drops, for what it has yet to hear besides an answer to a request.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn owe(&self) -> Owed {
 		self.landing.owe()
 	}
 
 	/// The session's peer is leaving or the session failed, so the session never again reads as
 	/// holding its initial announcements, whatever is released.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsync(&self) {
 		self.landing.add();
 	}
@@ -271,32 +268,27 @@ impl Producer {
 	}
 
 	/// Whether this origin forwards what it learns; see [`Config::proxy`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn proxy(&self) -> bool {
 		self.proxy
 	}
 
 	/// The rank of the link this handle is given to; see [`Self::with_priority`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn priority(&self) -> Priority {
 		self.priority
 	}
 
 	/// The link this handle's routes arrive on; see [`Self::with_link`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn link(&self) -> Link {
 		self.link
 	}
 
 	/// Whether the prefixes it may reach alone confine this handle.
-	#[cfg(feature = "async")]
 	pub(crate) fn plain(&self) -> bool {
 		self.scope.plain()
 	}
 
 	/// `attach`, taking from the peer what this handle could publish, but for the prefixes a grant
 	/// says. `None` for a handle limited to exact paths, as for [`Consumer::attach`].
-	#[cfg(feature = "async")]
 	pub(crate) fn attach(&self, attach: kixel_net::link::Attach) -> Option<kixel_net::link::Attach> {
 		if !self.scope.exact.is_whole() {
 			return None;
@@ -306,14 +298,12 @@ impl Producer {
 	}
 
 	/// Whether `consumer` reads the origin this handle writes to.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn feeds(&self, consumer: &Consumer) -> bool {
 		self.shared.is_clone(&consumer.shared)
 	}
 
 	/// The route layer node every lite-07 session on this origin shares; see
 	/// [`Consumer::route_node`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn route_node(&self) -> crate::route::Node {
 		self.consume().route_node()
 	}
@@ -336,7 +326,6 @@ impl Producer {
 
 	/// Extract this origin's cache, budget, and stats settings for direct single-session
 	/// broadcast consumption without pinning the origin.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn direct_params(&self) -> DirectParams {
 		DirectParams {
 			pool: self.pool.clone(),
@@ -360,7 +349,6 @@ impl Producer {
 	}
 
 	// Sessions enforce the policy configured once on the origin.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn max_hops(&self) -> NonZeroUsize {
 		self.max_hops
 	}
@@ -381,7 +369,6 @@ impl Producer {
 	/// A producer on an origin of its own that may publish nowhere and advertises no subscribe
 	/// interest (its `allowed()` is empty, so the subscriber issues no ANNOUNCE_PLEASE). Used to
 	/// fill an unset session half so both the publisher and subscriber loops still run.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn detached() -> Self {
 		// No allowed prefixes means no broadcast is ever created, so nothing will
 		// ever be queued on the detached submission handle.
@@ -445,13 +432,11 @@ impl Producer {
 	/// Whether this handle could publish a route at the absolute `full` prefix: the name
 	/// is one a broadcast may have, its scope overlaps the subtree (as a forwarded claim is admitted, a covering prefix
 	/// serving the permitted descendants), and no mount or excluded subtree covers it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn publishable(&self, full: &Path) -> bool {
 		publish_path(full).is_ok() && self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
 	}
 
 	/// How many places [`Self::forward`] files a route at `prefix` at: none it would refuse.
-	#[cfg(feature = "async")]
 	pub(crate) fn places(&self, prefix: &Path) -> usize {
 		Announcing::new(self, prefix, false).map_or(0, |announcing| announcing.prefixes.len())
 	}
@@ -547,7 +532,6 @@ impl Producer {
 	/// a prefix route's requests with one of these; the requester already holds
 	/// the request's result channel, so the table never needs to resolve it.
 	/// The source takes new tracks only while `validity` holds.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(
 		&self,
@@ -597,7 +581,6 @@ impl Producer {
 	/// Start a [`Snapshot`] under `prefix`: the announce consumers it overlaps are not
 	/// synced until the returned guard drops. Taken before the request goes out, so
 	/// nothing reads as synced in between.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn snapshot(&self, prefix: impl TryInto<Path, Error: std::fmt::Debug>) -> Snapshot {
 		let prefix = self
 			.root
@@ -611,7 +594,6 @@ impl Producer {
 	/// Hear what this handle's session should ask its peer about: the broadest
 	/// prefixes readers of the origin want discovered, mapped onto this handle's
 	/// scope, starting with the current ones.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn interests(&self) -> Interests {
 		let queue = kio::Queue::new();
 		let mut state = self.shared.lock();
@@ -657,7 +639,6 @@ impl Producer {
 
 	/// Whether routes arrive here on a link between relays ([`Link::Peer`] or
 	/// [`Link::Upstream`]), whose sessions discover everything they may.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn relays(&self) -> bool {
 		self.link != Link::Local
 	}
@@ -698,7 +679,6 @@ impl Producer {
 	/// its claim was made at ([`Lane::above`]) serves only the path it is filed at
 	/// ([`RouteEntry::serves_only_its_prefix`]), since such a claim is filed at every exact path
 	/// it covers (see [`Self::filed_exact`]); an update moving Above across zero moves that too.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn forward(
 		&self,
 		prefix: impl TryInto<Path, Error: Into<Error>>,
@@ -974,7 +954,6 @@ impl Producer {
 	/// one that `covers` admits with how many segments beneath `path` it lies (see
 	/// [`Exact::filed`]), or `None` when no exact path limits it. With `spread`, for a claim
 	/// shown beneath the prefix it was made at, at every exact path at or beneath `path`.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn filed_exact(
 		&self,
 		path: &Path,

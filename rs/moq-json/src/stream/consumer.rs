@@ -65,7 +65,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	}
 
 	/// Get the next record and its exact frame timestamp, or `None` once the track ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		loop {
 			let group = match &mut self.log {

@@ -3,7 +3,6 @@
 use super::*;
 
 /// Errors by which a fill says serving it failed, rather than that its groups are gone.
-#[cfg(feature = "async")]
 fn failed_recoveries() -> [Error; 5] {
 	[
 		Error::Stream(StreamError::Cancel),
@@ -16,7 +15,6 @@ fn failed_recoveries() -> [Error; 5] {
 }
 
 /// [`started_late`] with its live groups taken, and the fill asked for the two below them.
-#[cfg(feature = "async")]
 fn owed_history() -> (Producer, Requests, Subscriber, FillGroups) {
 	let (producer, dynamic, mut reader) = started_late();
 	assert_eq!(drain_groups(&mut reader), [3, 2]);
@@ -28,7 +26,6 @@ fn owed_history() -> (Producer, Requests, Subscriber, FillGroups) {
 /// A finished track's history a fill failed to bring back is no clean end for the reader owed
 /// it, whichever came first: nothing says those groups are gone.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_track_fails_a_reader_its_recovery_failed() {
 	for err in failed_recoveries() {
 		for refused_first in [false, true] {
@@ -71,7 +68,6 @@ fn a_finished_track_fails_a_reader_its_recovery_failed() {
 /// A reader in key order is handed what the track holds past the history a fill failed to bring
 /// back, then fails too.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_track_fails_an_ordered_reader_its_recovery_failed() {
 	for err in failed_recoveries() {
 		let (mut producer, dynamic, reader) = started_late();
@@ -88,7 +84,6 @@ fn a_finished_track_fails_an_ordered_reader_its_recovery_failed() {
 /// A group a finished copy's fill was still writing as its session died is owed the reader yet to
 /// take it, though no fill holds it any more.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_track_fails_a_reader_its_recovery_was_cut() {
 	for polled in [false, true] {
 		let (mut producer, dynamic, mut reader, fill) = owed_history();
@@ -117,7 +112,6 @@ fn a_finished_track_fails_a_reader_its_recovery_was_cut() {
 
 /// A reader whose ranges leave the history a fill failed to bring back is owed none of it.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_that_left_the_history_its_recovery_failed_ends_cleanly() {
 	let (mut producer, dynamic, mut reader, fill) = owed_history();
 	let waiter = kio::Waiter::noop();
@@ -141,7 +135,6 @@ fn a_reader_that_left_the_history_its_recovery_failed_ends_cleanly() {
 /// A source answering that a finished track's history is gone leaves a gap, as does a handler
 /// dropping its fill: the read ends cleanly past it.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_tracks_lost_history_is_a_gap() {
 	for answer in ["not found", "not supported", "drop groups", "drop fill"] {
 		let (mut producer, _dynamic, mut reader, fill) = owed_history();
@@ -161,7 +154,6 @@ fn a_finished_tracks_lost_history_is_a_gap() {
 /// Of two groups refused while the feed might still deliver them, only the one whose recovery
 /// failed fails the read as the track finishes: the other is a gap, named to the reader.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_track_tells_a_lost_group_from_a_failed_one() {
 	let (mut producer, _dynamic, mut reader, fill) = owed_history();
 	let waiter = kio::Waiter::noop();
@@ -179,7 +171,6 @@ fn a_finished_track_tells_a_lost_group_from_a_failed_one() {
 /// A live track passes over history a fill failed to bring back, once its feed gives up on it
 /// too, and finishing later does not bring the failure back.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_tracks_failed_recovery_is_a_gap() {
 	for err in failed_recoveries() {
 		let (mut producer, _dynamic, mut reader, fill) = owed_history();
@@ -196,7 +187,6 @@ fn a_live_tracks_failed_recovery_is_a_gap() {
 /// Keys no fill was asked for are no history a finished copy owes once its session dies: a
 /// publisher may number its groups sparsely.
 #[test]
-#[cfg(feature = "async")]
 fn an_aborted_finished_copys_sparse_keys_end_cleanly() {
 	for ordered in [false, true] {
 		let mut producer = received_producer(Info::timed());
@@ -229,7 +219,6 @@ fn an_aborted_finished_copys_sparse_keys_end_cleanly() {
 /// A refused miss is named dropped as soon as the feed ends, since nothing more arrives,
 /// and the read ends with it.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_miss_is_dropped_once_the_feed_ends() {
 	let (producer, dynamic, mut subscriber) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -249,7 +238,6 @@ fn a_refused_miss_is_dropped_once_the_feed_ends() {
 /// An end declared ahead of the live edge does not end the feed yet: a group missing
 /// below the edge may still arrive, so it is not named dropped.
 #[test]
-#[cfg(feature = "async")]
 fn an_end_ahead_of_the_edge_keeps_a_late_group() {
 	let mut producer = track_producer("test", Info::timed());
 	// A received copy, whose missing groups may still arrive.
@@ -268,7 +256,6 @@ fn an_end_ahead_of_the_edge_keeps_a_late_group() {
 
 /// With no handler to fill it, a miss is named dropped once the feed gives up on it.
 #[test]
-#[cfg(feature = "async")]
 fn a_miss_with_no_handler_is_named_dropped() {
 	let (producer, dynamic, mut subscriber) = started_late();
 	drop(dynamic);
@@ -288,7 +275,6 @@ fn a_miss_with_no_handler_is_named_dropped() {
 /// feed far past the reader's floor makes the miss wide, and walking it group by group
 /// would never finish.
 #[test]
-#[cfg(feature = "async")]
 fn a_wide_fill_its_handler_left_settles_by_run() {
 	const WIDE: u64 = 1 << 40;
 	let mut producer = track_producer("test", Info::timed());
@@ -312,7 +298,6 @@ fn a_wide_fill_its_handler_left_settles_by_run() {
 /// advances after each refusal and coalesces the resolved run, forgetting consumed answers.
 /// `track_fill_refusal` benchmarks the cost over refusals and readers.
 #[test]
-#[cfg(feature = "async")]
 fn a_fill_refused_group_by_group_stays_linear() {
 	const WIDE: u64 = 1 << 40;
 	const REFUSED: u64 = 32;
@@ -364,7 +349,6 @@ fn a_descending_reader_turns_a_queued_fill_newest_first() {
 /// it, across the runs that answered groups split the fill into, and leaves that group
 /// to [`FillGroups::next_run`] once nothing else is owed.
 #[test]
-#[cfg(feature = "async")]
 fn a_run_passes_over_a_skipped_group() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -397,7 +381,6 @@ fn a_run_passes_over_a_skipped_group() {
 /// or taken, so the handler serves the rest under the new values, even ones lower than
 /// it was asked with.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_update_reaches_its_fill() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -436,7 +419,6 @@ fn a_reader_update_reaches_its_fill() {
 /// range's time falls, asks that range as a miss once the handler closes the lookup
 /// unanswered, and its priority update reaches every one of them.
 #[test]
-#[cfg(feature = "async")]
 fn an_update_reaches_every_lookup_and_miss_below_the_start() {
 	const RUNS: u64 = 16;
 	let mut producer = track_producer("test", Info::timed());
@@ -473,7 +455,6 @@ fn an_update_reaches_every_lookup_and_miss_below_the_start() {
 /// A reader with many disjoint ranges below the feed's start reads every group the handler
 /// fills for them, once it closes each range's time lookup unanswered.
 #[test]
-#[cfg(feature = "async")]
 fn many_ranges_below_the_start_read_every_filled_group() {
 	const RANGES: u64 = 16;
 	let mut producer = track_producer("test", Info::timed());
@@ -505,7 +486,6 @@ fn many_ranges_below_the_start_read_every_filled_group() {
 
 /// An ordered reader waits on a fill for its miss rather than skipping past it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_waits_on_a_fill() {
 	let (_producer, dynamic, mut subscriber) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -527,7 +507,6 @@ fn an_ordered_read_waits_on_a_fill() {
 /// A fill nobody waits on any more is withdrawn: it names nothing dropped, so a later
 /// reader can still ask for the same history.
 #[test]
-#[cfg(feature = "async")]
 fn a_withdrawn_fill_names_nothing_dropped() {
 	let (producer, dynamic, mut subscriber) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -559,7 +538,6 @@ fn drop_through_fill(producer: &Producer, dynamic: &Requests, drop_all: bool) ->
 /// fresh, even where another range still wants the stale one: otherwise that range's lower
 /// rank stands for the group the urgent range would send.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_ranked_range_looks_past_its_stale_group_another_range_holds() {
 	let producer = track_producer("test", Info::timed());
 	let live = Range::from(Start::live(Some(Duration::from_secs(1)))).with_priority(9);
@@ -622,7 +600,6 @@ async fn fill_dropped_unanswered_names_the_rest_dropped() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_aborts_with_track() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();

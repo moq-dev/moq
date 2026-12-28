@@ -57,7 +57,7 @@ class Fanout(unittest.TestCase):
             'name = "fanout-model"\n'
             "[dependencies]\n"
             'kio = { git = "https://github.com/kixel-ai/kio", rev = "oldrev" }\n'
-            'moq-net = { path = "../../../rs/moq-net", features = ["async"] }\n'
+            'moq-net = { path = "../../../rs/moq-net" }\n'
         )
         cases = [
             (
@@ -86,8 +86,28 @@ class Fanout(unittest.TestCase):
                 self.assertEqual(parsed["dependencies"]["kio"], expected(checkout))
                 self.assertEqual(
                     parsed["dependencies"]["moq-net"],
-                    {"path": str((checkout / "rs/moq-net").resolve()), "features": ["async"]},
+                    {"path": str((checkout / "rs/moq-net").resolve())},
                 )
+
+    def test_rewrite_manifest_enables_async_where_a_checkout_makes_it_opt_in(self):
+        root = Path(__file__).resolve().parents[1]
+        cases = [("[features]\nasync = []\n", ["async"]), ("[features]\n_fuzz = []\n", None), ("", None)]
+        for name in ("model", "session"):
+            harness = (root / f"bench/fanout/{name}/Cargo.toml").read_text()
+            for features, expected in cases:
+                with (
+                    self.subTest(name=name, features=features),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    checkout = Path(directory) / "checkout"
+                    (checkout / "rs/moq-net").mkdir(parents=True)
+                    (checkout / "rs/moq-net/Cargo.toml").write_text(features)
+                    (checkout / "Cargo.toml").write_text('[workspace.dependencies]\nkio = "0.7.0"\n')
+                    manifest = Path(directory) / "Cargo.toml"
+                    manifest.write_text(harness)
+                    fanout.rewrite_manifest(manifest, checkout)
+                    moq_net = tomllib.loads(manifest.read_text())["dependencies"]["moq-net"]
+                    self.assertEqual(moq_net.get("features"), expected)
 
     def test_rewrite_manifest_selects_each_checkouts_write_api(self):
         cases = [

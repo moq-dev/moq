@@ -5,8 +5,8 @@
 A lean, coherent `0.23.0` breaking cut covering semver-breaking public API,
 CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 
-- **Wave 0 (Foundations & Crate Graph)**: `drop-no-async-feature`,
-  `drop-unsafe-feature`, `delete-kio-log`, `delete-post-022-rolling-shims`,
+- **Wave 0 (Foundations & Crate Graph)**: `drop-unsafe-feature`,
+  `delete-kio-log`, `delete-post-022-rolling-shims`,
   `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
   `kongest-020-cleanup`, `quic-multipath/path-api` (including
   `kuic_sock::udp::Transmit`), `kuic-gro-arrival`, `reset-token-owner`,

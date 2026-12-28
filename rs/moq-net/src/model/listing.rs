@@ -137,7 +137,6 @@ pub(crate) enum TracksUpdate {
 
 impl Owner {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new() -> Self {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -600,7 +599,7 @@ pub struct Tracks {
 impl Tracks {
 	/// The next event: `None` once the broadcast ended, or the error that ended
 	/// the listing, such as an upstream refusing it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
 		loop {
 			let synced = self.synced_once;
@@ -617,7 +616,7 @@ impl Tracks {
 	///
 	/// This is an internal recovery reader. Public readers use [`Self::poll_next`].
 	/// Only hops negotiating track resync can report a loss upstream of them.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksUpdate>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
@@ -656,7 +655,6 @@ impl Consumer {
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
 	/// `Error::Stream(StreamError::Cancel)`.
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
 		self.list(Some(owner))
 	}

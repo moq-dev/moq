@@ -104,7 +104,6 @@ fn a_range_cap_is_not_the_groups_end() {
 
 /// A fetched group keeps its track wanted after the fetch resolved, while it is read.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_group_keeps_its_track_wanted() {
 	let producer = track_producer("test", Info::timed());
 	let mut writing = producer.append_next().unwrap();
@@ -328,7 +327,6 @@ fn concurrent_refreshes_resolve_once_the_request_is_sent() {
 
 /// A resolved refresh wakes its caller.
 #[test]
-#[cfg(feature = "async")]
 fn a_sent_refresh_wakes_its_caller() {
 	let (producer, subscriber) = interval_track();
 	let refresh = subscriber.refresh();

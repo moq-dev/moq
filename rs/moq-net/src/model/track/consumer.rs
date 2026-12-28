@@ -250,7 +250,7 @@ impl Consumer {
 	}
 
 	/// The first frame of group `key` this copy owes, for a test of the session that feeds it.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn lacking(&self, key: u64) -> Option<u64> {
 		let mut lacking = None;
 		self.debts(&kio::Waiter::noop(), &mut |debt_of| {
@@ -428,7 +428,6 @@ impl Consumer {
 	/// source that never declares one). Parks while a lite-06+ session still owes its
 	/// SUBSCRIBE_START (see [`Producer::request_start`]); a closed track is ready with
 	/// whatever it last declared, since nothing will resolve it anymore.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn poll_state_start(state: &kio::Consumer<TrackState>, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let res = state.poll(waiter, |state| match state.data.upstream.start {
 			FeedStart::Pending(_) if state.outcome.aborted().is_none() => Poll::Pending,
@@ -478,7 +477,6 @@ impl Consumer {
 	}
 
 	/// The upstream publisher's Largest Object, independently of which groups are cached.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reported_object(&self) -> Option<(u64, u64)> {
 		if let Some(serving) = self.serving() {
 			return serving.reported_object();
@@ -487,7 +485,6 @@ impl Consumer {
 	}
 
 	/// The source's reported Largest in frame ordinals, independent of cached writes.
-	#[cfg(feature = "async")]
 	pub(crate) fn reported_frame(&self) -> Option<Position> {
 		if let Some(serving) = self.serving() {
 			return serving.reported_frame();
@@ -496,7 +493,6 @@ impl Consumer {
 	}
 
 	/// Whether this copy can request history across a gap in its cache.
-	#[cfg(feature = "async")]
 	pub(crate) fn has_range_source(&self) -> bool {
 		if let Some(serving) = self.serving() {
 			return serving.has_range_source();
@@ -511,7 +507,6 @@ impl Consumer {
 	}
 
 	/// Whether the serving copy received this track directly over moq-transport.
-	#[cfg(feature = "async")]
 	pub(crate) fn is_moq_transport_upstream(&self) -> bool {
 		if let Some(serving) = self.serving() {
 			return serving.is_moq_transport_upstream();
@@ -522,7 +517,6 @@ impl Consumer {
 	/// The newest group, when it is already cached: resolved synchronously, without
 	/// counting as a fetch or a delivery. The IETF publisher snapshots its frame count to
 	/// resolve Largest Object; a group that is not immediately available reads as no edge.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn peek_latest(&self) -> Option<group::Consumer> {
 		if let Some(serving) = self.serving() {
 			return serving.peek_latest();
@@ -580,7 +574,6 @@ impl Consumer {
 
 	/// The live arrivals of the track this handle reads now, without joining its demand.
 	// This batch view avoids per-fetch ledger copies and locks in the session.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn arrivals(&self) -> Option<Arrivals> {
 		self.with_state(|state| state.map(|state| Arrivals { state: state.clone() }))
 	}
@@ -668,7 +661,6 @@ impl Consumer {
 
 	/// The hand-off of the frames held of group `key` from its first: those of the copy cached, or
 	/// lent for one still to arrive.
-	#[cfg(feature = "async")]
 	fn held_head(&self, key: u64) -> Option<(u64, Arc<group::Handoff>)> {
 		let held = |handoff: Arc<group::Handoff>| Some((handoff.extent()?.frames_from_first()?, handoff));
 		(self.peek_group(key).and_then(|group| held(group.handoff())))
@@ -676,7 +668,6 @@ impl Consumer {
 	}
 
 	/// How many frames of group `key` it holds from the first, or was lent for one still to arrive.
-	#[cfg(feature = "async")]
 	pub(crate) fn head_frames(&self, key: u64) -> Option<u64> {
 		self.held_head(key).map(|(frames, _)| frames)
 	}
@@ -684,7 +675,6 @@ impl Consumer {
 	/// Take the head `from`, another copy of the track, holds of group `key` for one that arrives
 	/// here past its first frame, returning how many frames wait for it: `None` when `from` holds
 	/// none, or this copy needs none or has no room.
-	#[cfg(feature = "async")]
 	pub(crate) fn borrow_head(&self, key: u64, from: &Self) -> Option<u64> {
 		let (_, head) = from.held_head(key)?;
 		self.lend_head(key, &head);
@@ -692,13 +682,12 @@ impl Consumer {
 	}
 
 	/// How many frames of group `key` wait here for a copy that starts past its first to take.
-	#[cfg(feature = "async")]
 	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
 		self.with_state(|state| state?.read().peek_lent(key)?.extent.frames_from_first())
 	}
 
 	/// The frames of group `key` that wait here for a copy that starts among them to take.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(in super::super) fn lent_run(&self, key: u64) -> Option<std::ops::Range<u64>> {
 		self.with_state(|state| Some(state?.read().peek_lent(key)?.extent.frames()))
 	}
@@ -881,7 +870,6 @@ impl Consumer {
 	/// Wait until this handle has a copy to judge the track by: at once for one read directly,
 	/// and once a route serves it for a front's logical track. Its reader must hold the track
 	/// wanted meanwhile, as [`Resolving`] does, or no route is asked.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_served(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.routes() {
 			Some(routes) => routes.poll_served(waiter),
@@ -899,7 +887,6 @@ impl Consumer {
 	}
 
 	/// Ask the identity this handle reads for a new group; see [`Subscriber::ask`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn ask(&self, ask: Ask) {
 		if let Some(serving) = self.serving() {
 			return serving.ask(ask);
@@ -918,7 +905,6 @@ impl Consumer {
 
 	/// Whether the cache is fed live, so the newest object it holds is the track's largest.
 	/// Fetch-only, closed, and parked copies are not, even once they learn the end.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_live(&self) -> bool {
 		if let Some(serving) = self.serving() {
 			return serving.is_live();
@@ -934,7 +920,6 @@ impl Consumer {
 
 	/// Wait until what this handle reads says where the live feed is, so its newest group is the
 	/// track's; see [`super::Subscriber::knows_edge`].
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_knows_edge(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Some(routes) = self.routes() {
 			// Another copy can take over while this waits on the one serving.
@@ -1249,7 +1234,6 @@ impl Consumer {
 	}
 
 	/// The first key cached at or past `key`, evicted or not.
-	#[cfg(feature = "async")]
 	pub(crate) fn key_from(&self, key: u64) -> Option<u64> {
 		if let Some(serving) = self.serving() {
 			return serving.key_from(key);
@@ -1315,7 +1299,7 @@ impl Consumer {
 
 	/// The track's largest location, its newest group at the newest frame (0 while empty):
 	/// the current one, then each newer one, and `None` once the track ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		let mut seen = self.largest;
 		let next = self.poll_largest_after(&mut seen, Bounds::default(), waiter);
@@ -1391,7 +1375,6 @@ impl Consumer {
 	}
 
 	/// See [`TrackState::skipped_below`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
 		if let Some(routes) = self.routes() {
 			let serving = routes.serving().map_or(0, |serving| serving.skipped_below(key));
@@ -1471,7 +1454,6 @@ impl Consumer {
 
 	/// Where a live join placed at `placed` starts for a reader within `budget`, on the copy
 	/// this handle reads; see [`TrackState::join_start`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
 		if let Some(serving) = self.serving() {
 			return serving.join_start(placed, budget);
@@ -1481,7 +1463,6 @@ impl Consumer {
 
 	/// The first group held from `placed` up that `budget` leaves fresh, on the copy this handle
 	/// reads; see [`TrackState::fresh_start`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
 		if let Some(serving) = self.serving() {
 			return serving.fresh_start(placed, budget, cap);
@@ -1490,7 +1471,6 @@ impl Consumer {
 	}
 
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn final_key(&self) -> Option<u64> {
 		if let Some(serving) = self.serving() {
 			return serving.final_key();
@@ -1597,7 +1577,6 @@ impl Subscribing {
 	}
 
 	/// Follows the relays the track comes through, for as long as the subscription lasts.
-	#[cfg(feature = "async")]
 	pub(crate) fn via(&self) -> Via {
 		self.joined().0.passive().via()
 	}
@@ -1709,7 +1688,6 @@ impl Subscribing {
 	}
 
 	/// Why the track was refused or aborted, if it was.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn refusal(&self) -> Option<Refusal> {
 		dispatch!(self.joined().0, |channel| channel.read().outcome.refusal().cloned())
 	}
@@ -2011,7 +1989,6 @@ impl kio::Task for Fetching {
 
 impl Fetching {
 	/// Follows the relays the group comes through while it is fetched.
-	#[cfg(feature = "async")]
 	pub(crate) fn via(&self) -> Via {
 		match &self.backend {
 			Backend::Cached(fetch) => Via::copy(fetch.state.read().cache.via.told()),
@@ -2252,7 +2229,6 @@ impl CachedFetch {
 }
 
 /// What a publisher knows of where its delivery can start; see [`Subscriber::delivery_start`].
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Opening<'a, V> {
 	/// The first group going out.
 	pub first: u64,

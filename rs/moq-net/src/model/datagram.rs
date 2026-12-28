@@ -46,9 +46,7 @@ use bytes::Bytes;
 use crate::{Error, Result, Timescale, Timestamp, broadcast, clock::Instant, stats};
 
 mod front;
-#[cfg(feature = "async")]
-pub(crate) use front::Reading;
-pub(crate) use front::{Front, Source};
+pub(crate) use front::{Front, Reading, Source};
 
 /// Hard ceiling on a datagram payload, matching the QUIC DATAGRAM frame limit.
 ///
@@ -199,7 +197,6 @@ struct State {
 	// The broadcast's listing of a track its producer created, withdrawn once the track ends.
 	listed: Option<broadcast::Unlist>,
 	// The relays the track comes through, on one a session feeds.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	via: super::via::Slot,
 }
 
@@ -466,7 +463,6 @@ impl Producer {
 
 	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
 	/// kind of peer can send that key again.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn write_wire(&mut self, datagram: Datagram, wire: u64) -> Result<()> {
 		self.push(datagram, Some(wire))
 	}
@@ -518,7 +514,7 @@ impl Producer {
 
 	/// [`priority`](Self::priority) once it differs from what this handle last returned:
 	/// immediately on the first call, then on each change.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_priority_changed(&mut self, waiter: &kio::Waiter) -> Poll<Option<i8>> {
 		let priority = match self.prev {
 			None => self.priority(),
@@ -538,7 +534,6 @@ impl Producer {
 	}
 
 	/// Ready once the track has no consumer; see [`Self::close_unused`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unused(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let _state = ready!(self.state.poll(waiter, |state| match state.priorities.is_empty() {
 			true => Poll::Ready(()),
@@ -552,7 +547,6 @@ impl Producer {
 	/// Atomic with a consumer joining, so a session letting an unread track go never strands
 	/// a reader that arrived meanwhile: that reader either keeps the track or finds it ended
 	/// and asks for it again.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn close_unused(&self) -> bool {
 		let mut state = self.state.lock();
 		if !state.priorities.is_empty() {
@@ -565,7 +559,6 @@ impl Producer {
 	}
 
 	/// Whether this is the same track as `other`.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
 	}
@@ -654,19 +647,16 @@ impl Request {
 	}
 
 	/// What the track's upstream says of the relays it comes through.
-	#[cfg(feature = "async")]
 	pub(crate) fn told(&self) -> super::via::Told {
 		self.producer.state.read().via.told()
 	}
 
 	/// [`Producer::poll_unused`] for a request.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unused(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.producer.poll_unused(waiter)
 	}
 
 	/// [`Producer::close_unused`] for a request nobody waits for any more.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn close_unused(&self) -> bool {
 		self.producer.close_unused()
 	}
@@ -749,7 +739,6 @@ impl Track {
 	}
 
 	/// Follows the relays the track comes through.
-	#[cfg(feature = "async")]
 	fn via(self) -> super::via::Via {
 		match self {
 			Self::Direct(track) => super::via::Via::copy(track.state.read().via.told()),
@@ -832,7 +821,6 @@ impl Consumer {
 	}
 
 	/// Follows the relays the track comes through.
-	#[cfg(feature = "async")]
 	pub(crate) fn via(&self) -> super::via::Via {
 		self.track().via()
 	}
@@ -846,7 +834,7 @@ impl Consumer {
 	}
 
 	/// The track's properties, once its publisher accepted it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
 		match &self.0 {
 			Inner::Direct(direct) => direct.weak().poll_info(waiter),
@@ -858,7 +846,7 @@ impl Consumer {
 	/// buffered. An aborted track errors at once.
 	///
 	/// A consumer that fell behind skips the datagrams the track no longer holds.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Datagram>>> {
 		let next = ready!(self.poll_recv_wire(waiter))?;
 		Poll::Ready(Ok(next.map(|(datagram, _)| datagram)))
@@ -898,7 +886,6 @@ impl Consumer {
 	}
 
 	/// Another consumer at the same position that adds no demand, until its priority is set.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn observe(&self) -> Self {
 		match &self.0 {
 			Inner::Direct(direct) => self.position().open(direct.stats.clone(), None, false),
@@ -907,7 +894,6 @@ impl Consumer {
 	}
 
 	/// Whether this reads the same track as `other`.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_clone(&self, other: &Self) -> bool {
 		self.track().is_clone(&other.track())
 	}

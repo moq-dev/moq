@@ -65,7 +65,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// A group that fails, whatever with, or holds a frame that fails to decode (logging a
 	/// warning), is read past from the next group's checkpoint. Only the track's own error, or a
 	/// record that fails to deserialize as `T`, ends the reader.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<Event<T>>>>> {
 		loop {
 			// Drain what the last frame produced before reading more, so every queued event is that

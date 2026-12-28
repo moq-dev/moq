@@ -82,7 +82,6 @@ impl TrackState {
 	}
 
 	/// The loan standing for group `key`, whose head its pool may have reclaimed.
-	#[cfg(feature = "async")]
 	pub(in crate::model::track) fn loan(&self, key: u64) -> Option<Arc<group::Handoff>> {
 		let lent = self.data.copies.lent.lock().unwrap_or_else(PoisonError::into_inner);
 		lent.loans.get(&key).cloned()
@@ -568,7 +567,6 @@ impl TrackState {
 	/// whether the track cached it there. With no other copy left serving the key, the group is
 	/// lost to the cache as when the pool's debt evicts it, so a reader yet to take it asks for
 	/// it again or is told it was given up, rather than reading past it.
-	#[cfg(feature = "async")]
 	pub(in crate::model) fn evict_received(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
 		let Ok(mut state) = Self::modify(producer) else {
 			return false;

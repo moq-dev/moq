@@ -2,8 +2,7 @@
 # Prove the session driver Send, its Sync check settled, moq-tokio's spawned
 # session future Send, and native downstream futures Send at the default
 # recursion limit on the flake's pinned nightly, so only a pin bump changes the
-# compiler it checks. `async` is off by default, and without it the lib has no
-# driver and the `send` test compiles to nothing.
+# compiler it checks.
 #
 # Usage: sh/rs/send-depth.sh [CRATE...]
 #   Names pick the crates to prove, all of them by default.
@@ -69,15 +68,15 @@ cargo --version
 proofs=()
 for crate in "${crates[@]}"; do
     case "$crate" in
-        moq-net) proofs+=("moq-net -p moq-net --features async --lib --test send") ;;
+        moq-net) proofs+=("moq-net -p moq-net --lib --test send") ;;
         # It spawns the session future, which must prove Send at the same limit.
         moq-tokio) proofs+=("moq-tokio -p moq-tokio --lib") ;;
         # The relay spawns cluster dials and accepted sessions, which nest the deepest futures.
         moq-relay) proofs+=("moq-relay -p moq-relay --lib") ;;
-        # HLS spawns include followers with async alone and path followers with the default server.
+        # HLS spawns include followers without the server and path followers with it.
         moq-hls)
             proofs+=(
-                "moq-hls-minimal -p moq-hls --lib --no-default-features --features async"
+                "moq-hls-minimal -p moq-hls --lib --no-default-features"
                 "moq-hls -p moq-hls --lib"
             )
             ;;

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A live join reaches back to the oldest group its max age still delivers, through relays that
 //! hold nothing yet, and through a relay copy that holds less than it reaches back for: the copy
 //! asks its upstream, whose one answer places every such join. One with a max age of zero starts

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A peer granting few streams still gets everything asked of it, on each protocol: opens
 //! wait their turn for credit rather than failing. Lite-07 alone gives a subscription up once
 //! that credit stops returning, since its TRACK, held until the SUBSCRIBE answers, can take

@@ -5,9 +5,7 @@
 //! type selects. We advertise no `MAX_AUTH_TOKEN_CACHE_SIZE`, so its default of 0 means
 //! no alias is ever registered and every token arrives by value.
 
-#[cfg(feature = "async")]
 use crate::coding::Stream;
-#[cfg(feature = "async")]
 use crate::driver::Transport;
 
 use crate::{
@@ -107,7 +105,6 @@ pub(super) fn reason(err: &DecodeError) -> &'static str {
 /// its stream.
 ///
 /// Section 8.9 rejects the message rather than the session.
-#[cfg(feature = "async")]
 pub(super) fn rejection(
 	mut stream: Stream<Transport, Version>,
 	kind: request::Kind,

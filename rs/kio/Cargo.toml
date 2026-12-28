@@ -16,28 +16,22 @@ categories = ["asynchronous", "concurrency", "date-and-time", "development-tools
 include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md", "/MIGRATE.md", "/LICENSE-*"]
 
 [package.metadata.docs.rs]
-features = ["async", "runtime", "manual", "sim", "model", "serde", "macros"]
+features = ["runtime", "manual", "sim", "model", "serde"]
 
 # Compile-fail fixtures are loaded by trybuild.
 [package.metadata.cargo-shear]
 ignored-paths = ["macros/tests/ui/*.rs"]
 
 [features]
-# Lean by default: without `runtime`, the clock compiles no host timer backend, and
-# without `async`, no coroutines.
+# Lean by default: without `runtime`, the clock compiles no host timer backend.
 default = []
-# The `async fn` that `#[kio::wrapper]` generates beside most `poll_*` methods, and the
-# few written by hand around a poll that takes a closure or a `Context` (`Queue::push`,
-# the `wait` predicates, `Interval::tick`) or has none (`clock::drive`). Off by
-# default: enable it where you `.await`.
-async = ["macros"]
 # Native host timers on tokio's clock. WebAssembly uses the embedding's deadline queue.
 runtime = ["dep:tokio"]
 # The deterministic single-threaded executor, `#[kio::test]`, and per-task Ready
 # poll accounting. Meant for dev-dependencies, so production builds never compile it.
 # serde carries `sim::Replay`'s cases and outputs to the processes that run them.
 # tempfile holds a case's files, kept when it fails.
-sim = ["async", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tempfile"]
+sim = ["dep:futures-util", "dep:serde", "dep:serde_json", "dep:tempfile"]
 # `clock::Manual::install`: a clock that only a test moves, as one tokio runtime's
 # ambient clock. Meant for test builds, so production builds never compile it.
 manual = ["runtime"]
@@ -46,16 +40,15 @@ manual = ["runtime"]
 model = []
 # Numeric Unix-second JSON adapters for public wall times.
 serde = ["dep:serde", "dep:serde_with"]
-# `#[kio::machine]`, which writes a `poll_*` state machine from straight-line code, and
-# `#[kio::wrapper]`, which writes the `async fn` that awaits one.
-macros = ["dep:kio-macros"]
+# Does nothing: `#[kio::machine]` and `#[kio::wrapper]` are always available.
+macros = []
 
 [dependencies]
 # Frees a log's evicted segments once no read that could reach them is running.
 crossbeam-epoch = "0.9.21"
 # `std` catches a task's panic.
 futures-util = { workspace = true, features = ["std"], optional = true }
-kio-macros = { workspace = true, optional = true }
+kio-macros = { workspace = true }
 # Inline mutexes and cloneable locks without platform allocations or poisoning.
 parking_lot = { workspace = true }
 rand = { workspace = true }
@@ -78,9 +71,9 @@ tokio = { workspace = true, features = ["rt", "time"], optional = true }
 # Bench-only: the FuturesUnordered comparison in benches/tasks.rs.
 futures-channel = { workspace = true }
 futures-util = { workspace = true }
-# Enable the async wrappers, the simulator, the installed manual clock, and the model
-# checker so the tests that use them run in the merge gate.
-kio = { path = ".", features = ["async", "manual", "model", "sim", "serde"] }
+# Enable the simulator, the installed manual clock, and the model checker so the tests
+# that use them run in the merge gate.
+kio = { path = ".", features = ["manual", "model", "sim", "serde"] }
 swole = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

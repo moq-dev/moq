@@ -349,7 +349,6 @@ impl RequestSize {
 	}
 
 	/// Stop counting an Add of `prefix`, counted before.
-	#[cfg(feature = "async")]
 	pub fn remove(&mut self, prefix: &Path) {
 		self.count -= 1;
 		self.bytes -= add_size(prefix, self.version);
@@ -967,5 +966,5 @@ impl<'a> Message<'a> for AnnounceOk {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod chain_tests;

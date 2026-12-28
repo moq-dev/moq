@@ -160,13 +160,12 @@ jobs:
           exec nix develop --command just gate
 
       # `main` leaves these isolated shapes to Nightly's Features, which never
-      # runs on a backport. `no-async` is moq-net as crates.io users build it by
-      # default, and the gate's builds all turn `async` on.
+      # runs on a backport.
       - name: Isolated features
         if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release'
         env:
           CI_STRICT: "1"
-        run: exec nix develop --command just rs::no-async rs::net-fuzz rs::media-defaults
+        run: exec nix develop --command just rs::net-fuzz rs::media-defaults
 
       # A backport or release-plz PR ships as a patch, so it must keep every
       # published API. `release`'s queue lands each PR as a merge commit, so the

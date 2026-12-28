@@ -319,7 +319,6 @@ impl From<Frame> for Cached {
 }
 
 /// A frame with the relay metadata its group keeps beside it, read only by wire egress.
-#[cfg(feature = "async")]
 #[derive(Clone, Debug)]
 pub(crate) struct Object {
 	pub frame: Cached,
@@ -329,7 +328,6 @@ pub(crate) struct Object {
 	pub inflated: Option<u64>,
 }
 
-#[cfg(feature = "async")]
 impl std::ops::Deref for Object {
 	type Target = Cached;
 	fn deref(&self) -> &Self::Target {
@@ -396,7 +394,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// How many frames a single fill can hold.
-	#[cfg(feature = "async")]
 	pub const fn capacity(&self) -> usize {
 		N
 	}
@@ -407,13 +404,11 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// Whether the buffer holds no frames.
-	#[cfg(feature = "async")]
 	pub fn is_empty(&self) -> bool {
 		self.0.is_empty()
 	}
 
 	/// Whether the buffer is at capacity, so [`Self::push`] would refuse.
-	#[cfg(feature = "async")]
 	pub(crate) fn is_full(&self) -> bool {
 		self.0.is_full()
 	}
@@ -424,7 +419,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// The frames from the most recent fill, mutably, for the batch a read hands back.
-	#[cfg(feature = "async")]
 	pub(crate) fn filled_mut(&mut self) -> &mut [Frame] {
 		&mut self.0
 	}
@@ -446,7 +440,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// Drop the current batch, leaving the buffer empty.
-	#[cfg(feature = "async")]
 	pub fn clear(&mut self) {
 		self.0.clear();
 	}
@@ -1187,13 +1180,11 @@ impl Producer {
 
 	/// Bytes still needed to seal the segment being written, which for a frame within one
 	/// segment is the rest of the frame.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed(&self) -> usize {
 		self.unsealed_after(0)
 	}
 
 	/// [`Self::unsealed`] once `more` bytes are written.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed_after(&self, more: usize) -> usize {
 		let written = self.buf.written(Ordering::Acquire) + more;
 		let end = (written / SEGMENT + 1).saturating_mul(SEGMENT).min(self.buf.size());
@@ -1237,7 +1228,6 @@ impl Producer {
 
 	/// Poll until the group's writer may take more of this frame from upstream, at most
 	/// `window` bytes past its fastest reader; see [`group::Producer::poll_paced`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_ready(&self, waiter: &kio::Waiter, window: u64) -> Poll<()> {
 		self.group()
 			.poll_paced(waiter, self.buf.written(Ordering::Acquire) as u64, window)
@@ -1246,7 +1236,6 @@ impl Producer {
 	/// How many more bytes of this frame the group's writer may take before
 	/// [`Self::poll_ready`] holds it at `window`, or `None` while nothing would, once `more`
 	/// bytes are written.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, window: u64, more: usize) -> Option<u64> {
 		self.group()
 			.room((self.buf.written(Ordering::Acquire) + more) as u64, window)
@@ -1301,7 +1290,6 @@ impl Producer {
 
 	/// Give the frame and its group up as the transport evicted its stream here mid-frame:
 	/// lost to the cache, as [`crate::group::Handle::evict_received`] says.
-	#[cfg(feature = "async")]
 	pub(crate) fn evict(mut self) {
 		self.group
 			.as_mut()
@@ -1314,7 +1302,6 @@ impl Producer {
 	/// Abort with the error the peer reset the stream with, as the group's
 	/// [`abort_received`](crate::group::Producer) does: a policy code there is the upstream's,
 	/// not this node's.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_received(mut self, err: Error) {
 		self.group
 			.as_mut()
@@ -1723,7 +1710,7 @@ impl Consumer {
 	/// The next chunk of bytes since the last read.
 	///
 	/// Returns `None` once the frame is finished and all bytes have been consumed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_chunk(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		if matches!(self.resume, Resume::None) {
 			return self.poll_read_chunk_once(waiter);
@@ -1786,7 +1773,7 @@ impl Consumer {
 	}
 
 	/// Return all remaining bytes once the frame is finished.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_all(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes>> {
 		if matches!(self.resume, Resume::None) {
 			return self.poll_read_all_once(waiter);

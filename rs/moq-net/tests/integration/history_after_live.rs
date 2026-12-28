@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! An independent history read after a finished live-edge read gets every retained group, whatever
 //! wire each hop speaks: the feed that served the live edge has ended, so only a fill brings what
 //! it left out. Mirrors `js/net/src/history_after_live.test.ts`.

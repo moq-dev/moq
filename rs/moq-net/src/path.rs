@@ -21,10 +21,8 @@ impl Rejoin for Path {
 }
 
 /// Formats `root/path` for logs without allocating the joined path.
-#[cfg(feature = "async")]
 pub(crate) struct Rooted<'a>(pub &'a Path, pub &'a Path);
 
-#[cfg(feature = "async")]
 impl std::fmt::Display for Rooted<'_> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match (self.0.is_empty(), self.1.is_empty()) {

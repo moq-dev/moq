@@ -19,7 +19,6 @@ fn an_explicit_drop_does_not_wait_for_an_arrival_gap() {
 /// A received group reordered behind its successor is still delivered in order: the
 /// subscription owes it, so the reader waits for it within its budget.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_waits_for_an_owed_group() {
 	let producer = received_producer(None);
 	let mut consumer = producer
@@ -35,7 +34,6 @@ fn next_group_waits_for_an_owed_group() {
 /// A gap's first owed group speaks for the rest only under its own budget: one a finite
 /// live join alone covers going stale leaves one an unlimited join covers still owed.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_judges_each_budget_of_a_gap_on_its_own() {
 	let budget = Duration::from_millis(50);
 	let mut both =
@@ -61,7 +59,6 @@ fn an_ordered_read_judges_each_budget_of_a_gap_on_its_own() {
 /// A group handed out going stale under its budget says nothing of a gap below it under a
 /// wider one: the gap stays owed, so the group landing late is still handed out.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_group_forgets_no_gap_a_wider_budget_owes() {
 	let budget = Duration::from_millis(50);
 	let mut both = Subscription::default().with_ranges([
@@ -85,7 +82,6 @@ fn a_stale_group_forgets_no_gap_a_wider_budget_owes() {
 /// A track's own publisher may still create a key it never produced, so an ordered read
 /// waits on it, as a relayed one does, until the producer skips it.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_waits_on_a_local_gap_until_skipped() {
 	let producer = track_producer("test", None);
 	// Held, so the publisher may still create a key below its newest group.
@@ -107,7 +103,6 @@ fn next_group_waits_on_a_local_gap_until_skipped() {
 /// is a recorded miss. A handler leaving before its fill leaves no one to create those keys,
 /// so the fill ending skips them, and a late create of one is refused.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_ordered_reader_ends_its_wait_however_a_handler_answers() {
 	for answer in ["refuse", "drop fill", "drop handler"] {
 		let producer = track_producer("test", None);
@@ -149,7 +144,6 @@ fn a_local_ordered_reader_ends_its_wait_however_a_handler_answers() {
 /// on group 1 a budget after its successor arrived, waking the parked reader exactly then,
 /// and nothing after waits on it again.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_passes_an_owed_group_at_the_budget() {
 	let budget = Duration::from_millis(50);
 	let producer = received_producer(None);
@@ -175,7 +169,6 @@ fn next_group_passes_an_owed_group_at_the_budget() {
 /// On a timed track, media time gives up on an owed group too: once the edge is a full
 /// budget past where its successor starts, and not a frame before.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_passes_an_owed_group_past_the_media_deadline() {
 	let producer = received_producer(Info::timed());
 	let mut consumer = producer
@@ -200,7 +193,6 @@ fn next_group_passes_an_owed_group_past_the_media_deadline() {
 /// A group landing between the owed one and the candidate wakes the reader: it can
 /// convict the owed group sooner, and is then read without waiting.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_rejudges_an_owed_group_when_a_lower_successor_lands() {
 	let producer = received_producer(Info::timed());
 	let mut consumer = producer
@@ -222,7 +214,6 @@ fn next_group_rejudges_an_owed_group_when_a_lower_successor_lands() {
 /// Once a renewal's producer goes past where its predecessor stopped, the resume follows it,
 /// even after the group it left at the live edge is reclaimed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_renewal_past_the_handoff_resumes_past_it() {
 	let at = |millis| Timestamp::from_millis(millis).unwrap();
 	let producer = broadcast::Info::new().produce();
@@ -249,7 +240,6 @@ async fn a_renewal_past_the_handoff_resumes_past_it() {
 /// A renewal its handler drops unanswered ends the track as its producer's drop would have,
 /// so the live edge it held for the next producer joins the eviction order.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unanswered_renewal_releases_the_live_edge() {
 	let producer = broadcast::Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -277,7 +267,6 @@ async fn an_unanswered_renewal_releases_the_live_edge() {
 /// The arrival ledger giving up on a gap wakes the reader, even when the owed group's
 /// successor now is a later arrival whose own budget runs longer.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_passes_an_owed_group_when_its_gap_folds() {
 	let budget = Duration::from_millis(50);
 	let producer = received_producer(None);
@@ -302,7 +291,6 @@ fn next_group_passes_an_owed_group_when_its_gap_folds() {
 /// What the track knows will never land is passed at once: a drop, an aborted group
 /// whose slot was reclaimed, or a group from below where the feed starts.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_passes_what_is_not_owed() {
 	let subscription = Subscription::default().with_max(Duration::from_secs(30));
 	let producer = received_producer(None);
@@ -346,7 +334,6 @@ fn next_group_passes_what_is_not_owed() {
 /// A group the track gives up on comes back as a gap, in key order among the groups, with
 /// why; a group already returned is no gap, nor is a key the publisher skipped.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_reports_what_it_gives_up() {
 	let producer = track_producer("test", None);
 	let mut ordered = producer.subscribe(replay()).ordered();
@@ -374,7 +361,6 @@ fn an_ordered_read_reports_what_it_gives_up() {
 /// A gap waits behind a group the read still owes below it, and goes out once nothing is
 /// owed, or the end comes: every gap below the end is returned before the track ends.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_waits_behind_what_is_owed_below_it() {
 	let producer = received_producer(None);
 	let mut ordered = producer.subscribe(Subscription::default().with_max(None)).ordered();
@@ -412,7 +398,6 @@ fn a_gap_waits_behind_what_is_owed_below_it() {
 /// A publisher's own drop and end never cross: an end at or below a group it dropped is
 /// refused, as is a drop naming a group at or past its end, and neither records anything.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_drop_and_end_never_cross() {
 	let producer = track_producer("test", None);
 	let requests = producer.requests();
@@ -472,7 +457,6 @@ fn a_local_drop_and_end_never_cross() {
 /// fill answers, which may still raise the largest, and an arrival reader and the largest end
 /// once it has.
 #[test]
-#[cfg(feature = "async")]
 fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
 	let producer = track_producer("test", None);
 	let dynamic = producer.requests();
@@ -506,7 +490,6 @@ fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
 /// skipping the keys up to it the publisher never produced, so readers end while its
 /// `Requests` handle is still held. A fill's miss there moves nothing.
 #[test]
-#[cfg(feature = "async")]
 fn finish_ends_past_its_own_drops() {
 	let every = || Subscription::default().with_max(None);
 	type Case = (
@@ -606,7 +589,6 @@ fn finish_ends_past_its_own_drops() {
 /// A gap returned is final: a group the publisher creates there afterwards, whether the
 /// gap went out alone or below a group the read holds, is never returned after it.
 #[test]
-#[cfg(feature = "async")]
 fn no_group_follows_its_gap() {
 	let producer = track_producer("test", None);
 	let mut ordered = producer.subscribe(replay()).ordered();
@@ -638,7 +620,6 @@ fn no_group_follows_its_gap() {
 /// A gap returned is told once: a later drop of the same keys, even a final one that would
 /// replace a stale report on the wire, is no second gap.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_is_returned_once() {
 	let producer = received_producer(None);
 	let budget = Duration::from_millis(50);
@@ -656,7 +637,6 @@ fn a_gap_is_returned_once() {
 
 /// Media-time expiry of an owed group is reported as an old gap before its successor.
 #[test]
-#[cfg(feature = "async")]
 fn a_media_time_gap_is_returned_before_its_successor() {
 	let producer = received_producer(Info::timed().with_max_age(Duration::from_millis(500)));
 	let mut ordered = producer
@@ -672,7 +652,6 @@ fn a_media_time_gap_is_returned_before_its_successor() {
 /// Media-time expiry reports every owed run it passes, however many keys each spans: here a
 /// run of 2^40 keys, a group convicted above it, and a second run past that group.
 #[test]
-#[cfg(feature = "async")]
 fn every_owed_run_passed_on_media_time_is_one_gap() {
 	let producer = received_producer(Info::timed());
 	let mut ordered = producer
@@ -704,7 +683,6 @@ fn every_owed_run_passed_on_media_time_is_one_gap() {
 /// widened budget owes the groups again, the read waits for them rather than report them old,
 /// and one landing in the convicted run is no part of the gap the conviction would report.
 #[test]
-#[cfg(feature = "async")]
 fn a_widened_budget_takes_back_an_uncommitted_owed_conviction() {
 	let budget = Duration::from_millis(50);
 	let ranges = |max| {
@@ -739,7 +717,6 @@ fn a_widened_budget_takes_back_an_uncommitted_owed_conviction() {
 /// and a skip leaves the waiting one: every drop is final, and the wire carries no skip over
 /// one.
 #[test]
-#[cfg(feature = "async")]
 fn a_lower_drop_found_late_goes_before_a_buffered_gap() {
 	for skipped in [false, true] {
 		let producer = received_producer(None);
@@ -761,7 +738,6 @@ fn a_lower_drop_found_late_goes_before_a_buffered_gap() {
 /// A group landing after the read passed its key is given up as old, since the read never
 /// goes back; the group it was passed for is no gap.
 #[test]
-#[cfg(feature = "async")]
 fn a_cached_group_the_seek_passes_as_stale_is_a_gap() {
 	let producer = received_producer(None);
 	put(&producer, 0, None);
@@ -776,7 +752,6 @@ fn a_cached_group_the_seek_passes_as_stale_is_a_gap() {
 /// An ordered read whose bounded window runs out past a group it stepped over as stale
 /// reports that gap before its end, and counts it: passing the end gives the group up.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_ended_past_a_stale_group_reports_it_first() {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(50)));
 	elapse(&producer, Duration::ZERO);
@@ -795,7 +770,6 @@ fn an_ordered_read_ended_past_a_stale_group_reports_it_first() {
 /// A gap says when the latest group it gives up landed: one the read passed as stale, and
 /// none for keys that never came.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_reports_when_what_it_gives_up_landed() {
 	fn landed(ordered: &mut Ordered) -> Vec<(String, Option<crate::clock::Instant>)> {
 		let mut items = Vec::new();
@@ -836,7 +810,6 @@ fn a_gap_reports_when_what_it_gives_up_landed() {
 /// A final drop replaces the part of a stale gap it covers while that gap still waits, so
 /// the buffered gaps never overlap: the stale run keeps what lies either side of it.
 #[test]
-#[cfg(feature = "async")]
 fn a_buffered_gap_gives_way_to_what_replaces_it() {
 	let producer = received_producer(None);
 	let mut ordered = producer.subscribe(replay()).ordered();
@@ -853,7 +826,6 @@ fn a_buffered_gap_gives_way_to_what_replaces_it() {
 /// held group it excludes comes back once it widens, or is passed by a raised floor, and a
 /// waiting gap returns the part it covers, the rest staying for it to widen over.
 #[test]
-#[cfg(feature = "async")]
 fn a_range_moved_after_a_gap_applies_to_what_is_buffered() {
 	use std::ops::Bound::{Excluded, Included, Unbounded};
 	type Bounds = (std::ops::Bound<u64>, std::ops::Bound<u64>);
@@ -901,7 +873,6 @@ fn a_range_moved_after_a_gap_applies_to_what_is_buffered() {
 
 /// A gap is clipped to what the reader asked for.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_is_clipped_to_the_reader_range() {
 	let producer = track_producer("test", None);
 	let mut ordered = producer.subscribe(replay()).ordered().with_range(2..4);
@@ -913,7 +884,6 @@ fn a_gap_is_clipped_to_the_reader_range() {
 /// `next_group` passes over every gap `next_item` reports, trailing ones included, and ends
 /// where it does.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_passes_the_gaps_next_item_reports() {
 	let mut producer = track_producer("test", None);
 	let mut every = producer.subscribe(replay()).ordered();
@@ -944,7 +914,6 @@ fn next_group_passes_the_gaps_next_item_reports() {
 /// The wait follows the reader's budget: a zero budget waits for nothing, a budget
 /// narrowed mid-wait ends it, and an unbounded one waits until the hole resolves.
 #[test]
-#[cfg(feature = "async")]
 fn next_group_waits_on_an_owed_group_within_the_budget() {
 	let producer = received_producer(None);
 	let mut consumer = producer.subscribe(Subscription::default()).ordered();
@@ -1083,7 +1052,6 @@ fn ordered_next_skip_clips_to_ranges_and_wakes_on_widening() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_next_skip_alone_resolves_time_start_via_fill() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -1125,7 +1093,6 @@ fn ordered_next_skip_alone_resolves_time_start_via_fill() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 	enum Place {
 		Frame,
@@ -1171,7 +1138,6 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fronts() {
 	let inner_routes = super::super::super::resume::Producer::new();
 	let inner =

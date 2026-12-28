@@ -15,8 +15,7 @@ let server = moq_hls::Server::new(origin, Default::default());
 let app = axum::Router::new().nest("/media", server.router());
 ```
 
-Add access control before exposing the router. The default `server` feature enables
-`async` and includes the HTTP server. For import and export without axum, disable
-default features and enable only `async`.
+Add access control before exposing the router. The default `server` feature includes
+the HTTP server. For import and export without axum, disable default features.
 
 [HLS and DASH](https://doc.moq.dev/bin/hls) · [API reference](https://docs.rs/moq-hls) · [Source](https://github.com/moq-dev/moq/blob/main/rs/moq-hls/src/lib.rs)

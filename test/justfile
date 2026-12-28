@@ -352,7 +352,7 @@ js-peers:
 # Cross-language subscription termination over in-memory transports.
 bare-fin:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-net --features async --lib bare_fin_interop owed_tail_death_interop --run-ignored all
+    just rs test -p moq-net --lib bare_fin_interop owed_tail_death_interop --run-ignored all
 
 # Compare the native and browser jitter estimator, ring and time stretch.
 audio-properties:

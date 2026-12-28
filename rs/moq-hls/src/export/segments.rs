@@ -1040,7 +1040,7 @@ impl Parts {
 
 	/// The next part, or `None` once every part was read, so the segment is whole. Fails with
 	/// [`SegmentUnavailable`](crate::Error::SegmentUnavailable) once no more of it will be served.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Part>>> {
 		Poll::Ready(match ready!(self.poll_cut(waiter))? {
 			Cutting::Part(part) => Ok(Some(part)),
@@ -1211,7 +1211,7 @@ impl Consumer {
 	/// so nothing is held while the caller waits, and `next` reads them again. `None` once the
 	/// rendition ends cleanly. Skips and fails as `next` would on a missing segment, and otherwise
 	/// never advances the cursor.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Info>>> {
 		if self.fetch.as_ref().is_some_and(|fetch| !fetch.sizes()) {
 			self.fetch = None;
@@ -1267,7 +1267,7 @@ impl Consumer {
 	/// Unavailable media fails with [`SegmentUnavailable`](crate::Error::SegmentUnavailable).
 	/// Fetch and transmux errors leave the cursor in place for retry. A bound identity's retained
 	/// media drains after End or Restart. A replacement's media is never read under the old rows.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
 		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
 			self.fetch = None;

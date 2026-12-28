@@ -107,7 +107,7 @@ enum OutcomeState {
 }
 impl OutcomeConsumer {
 	/// Read the next outcome in group and frame order, or none at the end.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Outcome>>> {
 		loop {
 			match &mut self.state {
@@ -163,7 +163,7 @@ pub struct TotalsConsumer {
 
 impl TotalsConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TotalsFrame>>> {
 		self.inner.poll_latest(waiter)
 	}
@@ -176,7 +176,7 @@ pub struct PresenceConsumer {
 
 impl PresenceConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<PresenceFrame>>> {
 		self.inner.poll_latest(waiter)
 	}
@@ -192,7 +192,7 @@ impl PrefixConsumer {
 	/// Fails with
 	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<PrefixFrame>>> {
 		self.inner.poll_latest(waiter)
 	}
@@ -220,7 +220,7 @@ enum BucketState {
 impl BucketConsumer {
 	/// Drain the active run before following the next listing or reporting a listing error once.
 	/// A subscription or decoding error ends just that run. Returns `None` after the listing ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
 		use broadcast::{Listed, TracksEvent};
 

@@ -195,7 +195,7 @@ impl<T> ProducerPassive<T> {
 	}
 
 	/// Resolves once the channel is closed.
-	#[cfg_attr(feature = "async", kio_macros::wrapper)]
+	#[kio_macros::wrapper]
 	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<()> {
 		self.state.poll_closed(waiter)
@@ -297,7 +297,7 @@ impl<T> ConsumerPassive<T> {
 	}
 
 	/// Resolves once the channel is closed.
-	#[cfg_attr(feature = "async", kio_macros::wrapper)]
+	#[kio_macros::wrapper]
 	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<()> {
 		self.state.poll_closed(waiter)

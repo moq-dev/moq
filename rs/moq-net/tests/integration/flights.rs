@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A late joiner of a live group far past its 32 MiB tail replays it from frame 0 through
 //! a flight: each relay in the chain asks the hop above for the group from the frame it
 //! shed, and the origin's handler serves it. The joiner hands over to the live copy once it

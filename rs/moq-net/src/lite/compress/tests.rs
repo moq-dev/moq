@@ -229,7 +229,6 @@ fn lite06_assigns_ids_without_bases() {
 /// this hex too.
 const GOLDEN: &str = "001600000a726f6f6d2f612f63616d01610000000000ff00000f0102036d696301610000000000ff0002070000000000ff0001020100000d0201016201610000000000ff00";
 
-#[cfg(feature = "async")]
 fn golden() -> Vec<crate::fuzz::Announced> {
 	use crate::fuzz::Announced;
 	// No relay announced these again, so their chains are empty.
@@ -243,7 +242,6 @@ fn golden() -> Vec<crate::fuzz::Announced> {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn golden_stream_is_pinned() {
 	let encoded = crate::fuzz::encode_announces(&golden(), true);
 	let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
@@ -255,7 +253,6 @@ fn golden_stream_is_pinned() {
 /// `js/net/src/lite/announce.test.ts` decodes this hex too.
 const GOLDEN_ESCAPED: &str = "001b00000f726f6f6d2f615c2f622f63616d2d3101610000000000ff00001701010b635c5c2f642f63616d2d3101610000000000ff00001102020563616d2d3201610000000000ff00000d0202016501610000000000ff00";
 
-#[cfg(feature = "async")]
 fn golden_escaped() -> Vec<crate::fuzz::Announced> {
 	use crate::fuzz::Announced;
 	vec![
@@ -267,7 +264,6 @@ fn golden_escaped() -> Vec<crate::fuzz::Announced> {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn golden_escaped_stream_is_pinned() {
 	let encoded = crate::fuzz::encode_announces(&golden_escaped(), true);
 	let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
@@ -280,7 +276,6 @@ fn golden_escaped_stream_is_pinned() {
 const JS_LITERAL: &str = "001600000a726f6f6d2f612f63616d01610000000000ff00001600000a726f6f6d2f612f6d696301610000000000ff0002070000000000ff00010201000012000006726f6f6d2f6201610000000000ff00";
 
 #[test]
-#[cfg(feature = "async")]
 fn js_literal_stream_decodes() {
 	let bytes: Vec<u8> = (0..JS_LITERAL.len())
 		.step_by(2)
@@ -294,7 +289,6 @@ fn js_literal_stream_decodes() {
 const BOM_LITE06: &str = "00150aefbbbf636f6e636572740000ffffffffffffffff";
 
 #[test]
-#[cfg(feature = "async")]
 fn a_leading_bom_is_part_of_the_path() {
 	let announced = vec![crate::fuzz::Announced::Start(
 		Path::from_static("\u{feff}concert"),

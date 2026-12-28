@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A read of a whole subscription failing with SKIP, one group's verdict, names no other group
 //! skipped: a relay sharing its upstream subscription between viewers keeps serving the rest.
 

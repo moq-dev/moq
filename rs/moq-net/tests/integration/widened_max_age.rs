@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay a narrow reader warmed serves a newcomer with a wider max age the groups a cold
 //! relay would: the widened SUBSCRIBE_UPDATE has the publisher re-offer the cached groups
 //! it skipped as stale, below where the copy started.

@@ -2456,7 +2456,7 @@ where
 	/// delay or no adjacent slot, a slot goes out whole.
 	/// Returns `None` when the broadcast ends. `duration` is always `None`: the
 	/// muxer has no use for it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		let poll = self.poll_frame(waiter);
 		if poll.is_pending() {

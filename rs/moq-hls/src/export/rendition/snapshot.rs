@@ -16,7 +16,7 @@ impl Rendition {
 	/// [`media_playlist`](Self::media_playlist) would return `Some` or an error: it lists a
 	/// segment, or its media track ended, its media is denied, or its window failed. Bounding the
 	/// wait is the caller's policy (the serve path wraps this in its own timeout).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_playable(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.poll_media(waiter);
 		if self.media.refusal().is_some() || self.media.is_minted() {

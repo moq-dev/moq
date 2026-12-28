@@ -18,7 +18,7 @@ export TMPDIR
 # One failure does not hide the rest: every replay and the sweep run before this fails.
 failed=0
 oracle() {
-    just rs test -P sweep --success-output final -p moq-net --release --features async --test integration -E "$1" || failed=1
+    just rs test -P sweep --success-output final -p moq-net --release --test integration -E "$1" || failed=1
 }
 # Under these two seeds the random schedule hit bugs that FIFO, all the merge gate runs, does not.
 for seed in 206 1759502628 "$MOQ_CACHE_SEED"; do

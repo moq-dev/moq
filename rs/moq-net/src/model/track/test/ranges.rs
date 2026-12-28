@@ -65,7 +65,6 @@ fn a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later() {
 /// lookup finds, though the reader's budget folded that gap before any range held it: the
 /// window moves when the answer lands, not when the ranges change.
 #[test]
-#[cfg(feature = "async")]
 fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -180,7 +179,6 @@ fn ranges_added_behind_a_live_read_hand_out_every_late_group_they_hold() {
 /// Ranges edited one key at a time resolve and cover what the same ranges given whole do,
 /// so an edit leaves the subscriber as a fresh subscription to the ranges it keeps would be.
 #[test]
-#[cfg(feature = "async")]
 fn edited_ranges_match_the_same_ranges_given_whole() {
 	use rand::{RngExt, SeedableRng};
 	let mut rng = rand::rngs::StdRng::seed_from_u64(0x65646974);
@@ -302,7 +300,6 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 }
 
 /// A track whose newest group is `newest`, every group fresh to [`replay`].
-#[cfg(feature = "async")]
 fn quiet_track(newest: u64) -> Producer {
 	let mut producer = track_producer("test", Info::timed());
 	for millis in 0..=newest {
@@ -315,7 +312,6 @@ fn quiet_track(newest: u64) -> Producer {
 /// group, and the aggregate keeps both rather than flooring the live one at the higher
 /// start. The later start is a time the newest group contains, so both read it.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_range_merged_with_one_above_the_live_edge_gets_the_newest_group() {
 	let mut producer = quiet_track(3);
 	let mut ahead = producer.subscribe(replay().with_range(4..));
@@ -334,7 +330,6 @@ fn a_live_range_merged_with_one_above_the_live_edge_gets_the_newest_group() {
 
 /// A live range on a track with no groups yet starts at the first one to arrive.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_range_on_an_empty_track_starts_at_the_first_group() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut live = producer.subscribe(live_join());
@@ -348,7 +343,6 @@ fn a_live_range_on_an_empty_track_starts_at_the_first_group() {
 /// A received copy's fetched backfill past the newest group its feed delivered moves no
 /// live join, whether the copy had a group at subscribe or not.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_range_ignores_a_fetched_group_past_the_newest_group() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -367,7 +361,6 @@ async fn a_live_range_ignores_a_fetched_group_past_the_newest_group() {
 /// A live join on an empty track starts at the first group to arrive, even once that group
 /// is evicted before the subscriber reads.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_join_on_an_empty_track_survives_its_first_group_leaving() {
 	let producer = untimed_producer();
 	let mut behind = producer.subscribe(live_join());
@@ -388,7 +381,6 @@ fn a_live_join_on_an_empty_track_survives_its_first_group_leaving() {
 /// edge merged beside it asks for: that one reads from the newest group, which contains its
 /// start.
 #[test]
-#[cfg(feature = "async")]
 fn a_buffering_join_merged_with_one_above_the_live_edge_keeps_its_backlog() {
 	let mut producer = quiet_track(5);
 	let mut ahead = producer.subscribe(replay().with_range(8..));
@@ -407,7 +399,6 @@ fn a_buffering_join_merged_with_one_above_the_live_edge_keeps_its_backlog() {
 /// A join on an untimed track reaching back past every group replays only what the wall
 /// clock hasn't made stale.
 #[test]
-#[cfg(feature = "async")]
 fn an_untimed_join_reaching_back_replays_what_is_still_fresh() {
 	let mut producer = untimed_producer();
 	for _ in 0..5 {
@@ -431,7 +422,6 @@ fn a_replaced_newest_group_is_the_live_edge() {
 }
 
 /// A cold lite-07 copy whose upstream starts it at group 0.
-#[cfg(feature = "async")]
 fn cold_copy() -> Producer {
 	let mut producer = received_producer(Info::timed());
 	producer.anchored();
@@ -443,7 +433,6 @@ fn cold_copy() -> Producer {
 /// The largest group upstream reported convicts a group by its own end before anything lands
 /// above it, waking a reader that already holds it.
 #[test]
-#[cfg(feature = "async")]
 fn a_reported_largest_expires_a_held_group() {
 	let producer = cold_copy();
 	let mut subscriber = producer.subscribe(as_session(within(Duration::from_millis(1500), None)));
@@ -462,7 +451,6 @@ fn a_reported_largest_expires_a_held_group() {
 
 /// A group's end landing after the report expires it the same, waking a reader that waits on nothing else.
 #[test]
-#[cfg(feature = "async")]
 fn an_end_expires_a_held_group_behind_a_reported_largest() {
 	let producer = cold_copy();
 	let mut subscriber = producer.subscribe(as_session(within(Duration::from_millis(1500), None)));
@@ -482,7 +470,6 @@ fn an_end_expires_a_held_group_behind_a_reported_largest() {
 /// A reported largest judges nothing where keys say nothing of time, outside a bounded range, or
 /// once skipped, and never proves a group fresh.
 #[test]
-#[cfg(feature = "async")]
 fn a_reported_largest_judges_only_by_time_within_the_window() {
 	let budget = Duration::from_millis(1500);
 	let stale = |producer: &Producer, servable: &Servable, budget: Duration| {
@@ -523,7 +510,6 @@ fn a_reported_largest_judges_only_by_time_within_the_window() {
 /// A group that does not say where it ends is delivered at once while the edge is only reported: one
 /// slightly past the budget beats a wait. What already proves it stale still gives it up.
 #[test]
-#[cfg(feature = "async")]
 fn an_unended_group_waits_on_no_reported_edge() {
 	let open = |budget: u64| {
 		let producer = cold_copy();
@@ -565,7 +551,6 @@ fn an_unended_group_waits_on_no_reported_edge() {
 /// A live join on a copy with groups cached takes none of them until upstream answers where the live
 /// edge is, whose report then gives up the ones past the budget.
 #[test]
-#[cfg(feature = "async")]
 fn cached_groups_wait_for_the_live_subscription() {
 	let mut producer = received_producer(Info::timed());
 	producer.anchored();
@@ -590,7 +575,6 @@ fn cached_groups_wait_for_the_live_subscription() {
 /// A group below one held waits on the reader's own fill between them, as it does without a reported
 /// edge: whatever the fill brings may bound it sooner.
 #[test]
-#[cfg(feature = "async")]
 fn a_fill_below_a_held_group_is_waited_on_behind_a_reported_edge() {
 	let mut producer = received_producer(Info::timed());
 	producer.anchored();
@@ -622,7 +606,6 @@ fn a_fill_below_a_held_group_is_waited_on_behind_a_reported_edge() {
 
 /// A fetched copy's start neither displaces the live departure above it nor outlives a skip.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_start_yields_to_a_live_departure_and_a_skip() {
 	let stale = |producer: &Producer, key: u64, budget: u64| {
 		let state = producer.state.read();
@@ -659,7 +642,6 @@ fn a_fetched_start_yields_to_a_live_departure_and_a_skip() {
 /// A live group leaving the cache above an abandoned fetch keeps both starts: the fetch's still bounds
 /// the group below it, and the departed one's the keys between them.
 #[test]
-#[cfg(feature = "async")]
 fn a_departure_keeps_a_lower_fetched_bound() {
 	let producer = track_producer("test", Info::timed());
 	for key in [0, 500_000, 1_000_000] {
@@ -704,7 +686,6 @@ fn an_untimed_track_takes_groups_in_any_order() {
 /// A subscriber reads only its own ranges, whatever another subscriber's widen the
 /// aggregate to, in arrival order and in key order alike.
 #[test]
-#[cfg(feature = "async")]
 fn a_subscriber_reads_only_its_own_ranges() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut everything = producer.subscribe(replay());
@@ -722,7 +703,6 @@ fn a_subscriber_reads_only_its_own_ranges() {
 /// Replacing the ranges re-offers what the old ones held back, and a live join starts at
 /// the latest group as of the update, not the subscribe.
 #[test]
-#[cfg(feature = "async")]
 fn replaced_ranges_resolve_again() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..2));
@@ -841,7 +821,6 @@ fn a_moving_cap_owes_what_it_newly_admits() {
 /// nothing for them, however many arrive, and widening its ranges still serves the
 /// ones the cache holds in the new span, newest first and once each.
 #[test]
-#[cfg(feature = "async")]
 fn a_narrow_reader_holds_nothing_for_excluded_groups() {
 	let producer = track_producer("test", Info::timed());
 	let _wide = producer.subscribe(replay());
@@ -870,7 +849,6 @@ fn a_narrow_reader_holds_nothing_for_excluded_groups() {
 /// Lowering the floor re-offers the cached groups the arrival walk passed below it,
 /// as widening any range does.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_floor_reoffers_what_arrived_below_it() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..6 {
@@ -901,7 +879,6 @@ fn a_lowered_floor_reoffers_what_arrived_below_it() {
 /// Lowering a reader's local floor offers the cached groups below the old one that it
 /// passed over, in its order, and never a group twice.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_range_reoffers_the_unread_cached_groups() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..6 {
@@ -922,7 +899,6 @@ fn a_lowered_range_reoffers_the_unread_cached_groups() {
 
 /// Only the keys a subscriber asked for are named dropped to it.
 #[test]
-#[cfg(feature = "async")]
 fn drops_are_named_only_within_the_ranges() {
 	let producer = track_producer("test", Info::timed());
 	// Held, so each range's time start names its own group.
@@ -944,7 +920,6 @@ fn drops_are_named_only_within_the_ranges() {
 /// judged under, wherever its range ends; any other reader, history or one a local cap keeps
 /// from the groups above included, treats it as unknown. A skip settles every reader.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_stale_drop_settles_only_the_readers_it_covers() {
 	let producer = track_producer("test", Info::timed());
 	// A received copy's serving session keeps a handler, so an unsettled run is asked
@@ -996,7 +971,6 @@ fn a_received_stale_drop_settles_only_the_readers_it_covers() {
 /// still convict. A reader capped elsewhere may see other groups above the run. One whose
 /// range merely ends there is judged against every group, so it needs no match. Mirrors JS.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_stale_drop_settles_a_reader_capped_where_the_upstream_judged_it() {
 	let producer = track_producer("test", Info::timed());
 	let _dynamic = producer.requests();
@@ -1031,7 +1005,6 @@ fn a_received_stale_drop_settles_a_reader_capped_where_the_upstream_judged_it() 
 /// A received stale run in a reader's live range settles it only once a group arriving places its
 /// joins: until then the reader has started nowhere, so the run may lie outside what it reads.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_run_settles_once_the_joins_are_placed() {
 	let producer = track_producer("test", Info::timed());
 	// An unsettled run is asked of a handler rather than given up as unfillable.
@@ -1052,7 +1025,6 @@ fn a_stale_run_settles_once_the_joins_are_placed() {
 /// A run asked of a fill before the track's stale drop settles it is no longer owed once the
 /// drop is reported: the fill's late answer is not handed out after it.
 #[test]
-#[cfg(feature = "async")]
 fn a_reported_stale_run_is_not_filled_later() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1074,7 +1046,6 @@ fn a_reported_stale_run_is_not_filled_later() {
 /// Lifting only the cap can settle a drop that landed before, so the fill asked under it is
 /// withdrawn as the drop is reported.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_run_a_lifted_cap_settles_is_not_filled_later() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1140,7 +1111,6 @@ fn a_parked_drop_scan_still_probes_and_hears_a_fill() {
 /// A queue-only poll, which judges no drift, still reports the received stale runs the
 /// last probing poll found settled, rather than forgetting them until the next probe.
 #[test]
-#[cfg(feature = "async")]
 fn a_queued_drop_poll_keeps_the_last_drift() {
 	let producer = track_producer("test", Info::timed());
 	let budget = Duration::from_millis(500);
@@ -1180,7 +1150,6 @@ fn recovery_waits_for_a_successors_first_frame() {
 /// A finished group that landed since the reader joined waits on no successor's first frame: a
 /// default reader gets it however many newer ones overtook it.
 #[test]
-#[cfg(feature = "async")]
 fn a_landed_group_waits_on_no_successors_first_frame() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1200,7 +1169,6 @@ fn a_landed_group_waits_on_no_successors_first_frame() {
 /// the one it was judged under: the wider reader asks a fill for it, as one that was
 /// always that wide does.
 #[test]
-#[cfg(feature = "async")]
 fn a_widened_budget_asks_a_fill_for_a_stale_run() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1229,7 +1197,6 @@ fn a_widened_budget_asks_a_fill_for_a_stale_run() {
 /// forgotten, as a new upstream subscription or the drop set's expiry window forgets one, a
 /// reader asks again. Mirrors JS.
 #[test]
-#[cfg(feature = "async")]
 #[expect(clippy::single_range_in_vec_init, reason = "the forgotten runs are a set, here one")]
 fn a_fills_old_answer_under_the_max_age_is_held_until_forgotten() {
 	let max_age = Duration::from_secs(10);
@@ -1288,7 +1255,6 @@ fn a_fills_old_answer_under_the_max_age_is_held_until_forgotten() {
 /// instead, since the subscription that dropped it never delivers it. Group 3 is received,
 /// so the readers have a newest group to judge against. Mirrors JS.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_stale_run_settles_only_a_reader_that_sees_everything_above_it() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1331,7 +1297,6 @@ fn a_received_stale_run_settles_only_a_reader_that_sees_everything_above_it() {
 /// inside a later range: that piece is reported, while the keys in the hole are none of the
 /// reader's. Mirrors JS.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1357,7 +1322,6 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 /// A received stale run over history and a live join settles the part under the join's budget:
 /// that part is reported and asked of no fill, while the history is still asked. Mirrors JS.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_run_settles_a_live_join_beside_history() {
 	// The history ends short of the join, or meets it.
 	for (last, asked) in [(1, None), (3, Some(2..4))] {
@@ -1393,7 +1357,6 @@ fn a_stale_run_settles_a_live_join_beside_history() {
 /// A wider coverage settling a received stale run wholly below a reader's floor owes
 /// nothing, rather than a run read backwards from the floor.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_run_below_the_floor_settles_nothing() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1422,7 +1385,6 @@ fn a_stale_run_below_the_floor_settles_nothing() {
 /// reader that asks afterwards joins it while it runs, and reads its groups from the cache
 /// once it is done.
 #[test]
-#[cfg(feature = "async")]
 fn a_taken_fill_answers_an_unsettled_stale_run_after_its_handler_closes() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();

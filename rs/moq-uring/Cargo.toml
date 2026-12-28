@@ -41,14 +41,14 @@ bytes = { workspace = true }
 http = "1"
 io-uring = { workspace = true }
 # The worker is a kio clock backend: its turn's instant is the ambient clock.
-kio = { workspace = true, features = ["async", "runtime"] }
+kio = { workspace = true, features = ["runtime"] }
 kongest = { workspace = true, optional = true }
 kuic = { workspace = true, features = ["_quiesce"], optional = true }
 kuic-sock = { workspace = true }
 libc = { workspace = true }
 # The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
-moq-net = { workspace = true, features = ["_web", "async"] }
+moq-net = { workspace = true, features = ["_web"] }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 # Runtime thread checks for the session moq-transport's `Send` drivers capture.

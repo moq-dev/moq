@@ -26,10 +26,6 @@
 //! any `push` and `listen`, stay bare.
 //! Each role is an [`Access`]: its prefixes, and optionally a bitrate cap, a [`Rate`]. A
 //! [`Grant`]'s publish role is a [`Publish`], which may also withhold hidden paths.
-//!
-//! The lease `poll_*` methods are always available. Enable the `async` feature for their
-//! generated async wrappers (`changed`, `closed`, and `revalidate_requested`) and
-//! `lease::Consumer::reported`; `client` and `serve` enable it.
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), warn(clippy::panic))]
@@ -56,7 +52,6 @@ mod set;
 mod token_id;
 mod wire;
 
-#[cfg(feature = "async")]
 pub mod guard;
 pub mod lease;
 pub mod refusal;

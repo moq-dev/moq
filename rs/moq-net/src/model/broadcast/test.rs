@@ -506,7 +506,6 @@ macro_rules! subscribe_pending {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn insert() {
 	let mut producer = Info::new().produce();
 
@@ -532,7 +531,6 @@ async fn insert() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn closed() {
 	let mut producer = Info::new().produce();
 	let dynamic = producer.requests();
@@ -561,7 +559,6 @@ async fn closed() {
 
 /// `close()` ends the broadcast for every clone at once, and a second close is a no-op.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_ends_every_clone() {
 	let producer = Info::new().produce();
 	let clone = producer.clone();
@@ -584,7 +581,6 @@ async fn close_ends_every_clone() {
 
 /// Dropping the last producer ends the broadcast exactly like `close()`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn drop_ends_like_close() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -597,7 +593,6 @@ async fn drop_ends_like_close() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn requests() {
 	let mut producer = Info::new().produce().requests();
 
@@ -638,7 +633,6 @@ async fn requests() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn stale_producer() {
 	let mut broadcast = Info::new().produce().requests();
 	let consumer = broadcast.consume();
@@ -757,7 +751,6 @@ fn a_kept_track_is_forgotten_once_its_groups_expire() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn requested_unused() {
 	let mut broadcast = Info::new().produce().requests();
 	let bc = broadcast.consume();
@@ -811,7 +804,6 @@ async fn requested_unused() {
 /// the name exists the moment the track does, so the queue entry could
 /// never be served under it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn create_track_fulfills_queued_request() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -885,7 +877,6 @@ fn close_unheld_yields_to_holders() {
 /// `Unroutable` for a name asked about after this point, so whoever asked earlier gets
 /// the same answer instead of waiting on info that can never arrive.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_resolves_a_reserved_name() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -903,7 +894,6 @@ async fn close_resolves_a_reserved_name() {
 /// A request still queued for a handler is the same parking case reached from the
 /// consumer side, so it ends the same way.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_resolves_a_queued_request() {
 	let producer = Info::new().produce();
 	let dynamic = producer.requests();
@@ -922,7 +912,6 @@ async fn close_resolves_a_queued_request() {
 /// A queued request answers the same when the broadcast ends by its last handle
 /// dropping, even when that handle is the `Requests` that would have served it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_the_last_handle_resolves_a_queued_request() {
 	let dynamic = Info::new().produce().requests();
 	let consumer = dynamic.consume();
@@ -940,7 +929,6 @@ async fn dropping_the_last_handle_resolves_a_queued_request() {
 /// from a handler that checks nothing: its request stream ends and every later request
 /// answers `Unroutable`, while the track it accepted earlier runs on.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_lapsed_source_refuses_new_tracks() {
 	let route = kio::Producer::new(());
 	let producer = Info::new()
@@ -972,7 +960,6 @@ async fn a_lapsed_source_refuses_new_tracks() {
 /// With a producer still alive, losing the last handler is not the broadcast ending:
 /// the queued request fails as `Dropped`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_the_last_handler_resolves_a_queued_request_dropped() {
 	let producer = Info::new().produce();
 	let dynamic = producer.requests();
@@ -989,7 +976,6 @@ async fn dropping_the_last_handler_resolves_a_queued_request_dropped() {
 /// to a peer, and a retraction does not disturb subscriptions already in flight.
 /// Whatever the handler decides still reaches the consumer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_leaves_a_claimed_request_to_its_handler() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1022,7 +1008,6 @@ async fn close_leaves_a_claimed_request_to_its_handler() {
 /// must still reject that name so an arrival-order subscriber does not park on
 /// backfill that is deliberately absent from its queue.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_resolves_an_unaccepted_track_with_fetched_info() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1053,7 +1038,6 @@ async fn close_resolves_an_unaccepted_track_with_fetched_info() {
 /// A staged track resolves no subscriber until it commits, and then with what was
 /// written meanwhile.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_staged_track_resolves_subscribers_at_commit() {
 	let producer = Info::new().produce();
 	let request = producer.reserve_track("track1").unwrap();
@@ -1076,7 +1060,6 @@ async fn a_staged_track_resolves_subscribers_at_commit() {
 /// Dropping a staged track uncommitted rejects the request, so its subscribers fail
 /// rather than wait on a track nobody will publish.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_a_staged_track_rejects_the_request() {
 	let producer = Info::new().produce();
 	let request = producer.reserve_track("track1").unwrap();
@@ -1094,7 +1077,6 @@ async fn dropping_a_staged_track_rejects_the_request() {
 /// Dropping a staged track uncommitted aborts a group still being written through it, so
 /// its writer fails rather than fill a track nobody will read.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_a_staged_track_aborts_its_open_groups() {
 	let producer = Info::new().produce();
 	let request = producer.reserve_track("track1").unwrap();
@@ -1108,7 +1090,6 @@ async fn dropping_a_staged_track_aborts_its_open_groups() {
 /// Ending the broadcast doesn't cascade into a track someone is publishing: it keeps
 /// its cache and its publisher decides when it ends. Only a new lookup is refused.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_spares_a_served_track() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1131,7 +1112,6 @@ async fn close_spares_a_served_track() {
 /// just gave up on. Accepting it afterwards must not resurrect the track, or a
 /// subscriber that was told `Unroutable` could be contradicted by a later one.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn close_leaves_a_stale_reservation_inert() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1159,7 +1139,6 @@ async fn close_leaves_a_stale_reservation_inert() {
 /// `Dropped` (a handler lost to a crashed publisher or a dead transport), never as
 /// `NotFound`. Only an explicit rejection may claim the track is absent.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_a_reserved_request_resolves_dropped() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1175,7 +1154,6 @@ async fn dropping_a_reserved_request_resolves_dropped() {
 /// `track::Request::reject` carries its reason the same way, which is what lets a
 /// subscriber tell "no such track" from "the publisher went away".
 #[kio::test]
-#[cfg(feature = "async")]
 async fn rejecting_a_reserved_request_carries_the_reason() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1229,7 +1207,6 @@ fn a_not_found_rejection_reads_as_absent() {
 /// really does commit, the cancelled track is kept for the group it holds: a later viewer
 /// drains it, then ends as the teardown left the track.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_idle_teardown_yields_to_a_returning_viewer() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1271,7 +1248,6 @@ async fn an_idle_teardown_yields_to_a_returning_viewer() {
 /// serve its name anew: a late live reader drains it, then ends as the producer left it, cleanly
 /// once finished and dropped otherwise, while a read reaching nothing it holds finds nothing.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_late_live_reader_drains_a_kept_track_to_its_end() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1308,7 +1284,6 @@ async fn a_late_live_reader_drains_a_kept_track_to_its_end() {
 /// key inside it, as a subscriber recovering skipped keys before lite-07 asks, which reads from
 /// that key on.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_late_time_start_inside_a_kept_group_s_span_drains_it() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1340,7 +1315,6 @@ async fn a_late_time_start_inside_a_kept_group_s_span_drains_it() {
 /// rather than failing it. A lookup handle made before the drop reads the replacement on
 /// its next request too.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drop_hands_a_joining_reader_to_the_next_producer() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1378,7 +1352,6 @@ async fn a_drop_hands_a_joining_reader_to_the_next_producer() {
 /// A renewal accepted with an info its reader doesn't hold aborts the track with `MalformedTrack`,
 /// for the reader and the producer alike, and a later lookup asks for the track afresh.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_renewal_with_another_info_aborts_the_track() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1404,7 +1377,6 @@ async fn a_renewal_with_another_info_aborts_the_track() {
 /// replaces it: the reader ends as a conflicting accept ends it, and later ones read the new
 /// track at once.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn creating_over_a_queued_renewal_with_another_info_replaces_it() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1431,7 +1403,6 @@ async fn creating_over_a_queued_renewal_with_another_info_replaces_it() {
 /// A conflicting renewal also ends the unfinished groups its request filled before the
 /// accept, so their readers read `MalformedTrack` instead of waiting on a writer nobody serves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_conflicting_renewal_aborts_the_groups_its_request_filled() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1464,7 +1435,6 @@ async fn a_conflicting_renewal_aborts_the_groups_its_request_filled() {
 /// `create_track` with the info a queued renewal's reader holds fulfils it, so the reader
 /// reads on.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn create_track_fulfils_a_renewal_with_the_same_info() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1483,7 +1453,6 @@ async fn create_track_fulfils_a_renewal_with_the_same_info() {
 /// fill meant for the next producer, and its writes no longer land. A fetch it never took
 /// stays queued for the next producer's handler.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_renewal_retires_the_outgoing_fill_handler() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1535,7 +1504,6 @@ async fn a_renewal_retires_the_outgoing_fill_handler() {
 /// A fill handler taken from a request ends with the request's rejection, rather than keeping
 /// its track open and its loop waiting.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_rejected_request_ends_its_fill_handler() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1555,7 +1523,6 @@ async fn a_rejected_request_ends_its_fill_handler() {
 /// A request dropped unanswered ends its waiting reader and the fill handler taken from it,
 /// rather than leaving the track open for as long as the handler lives.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unanswered_request_ends_its_fill_handler() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1573,7 +1540,6 @@ async fn an_unanswered_request_ends_its_fill_handler() {
 /// while read, it ends its readers as dropped rather than asking the handler again, even once
 /// another reader refilled the renewal budget.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_created_track_answering_a_renewal_is_not_renewed() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1601,7 +1567,6 @@ async fn a_created_track_answering_a_renewal_is_not_renewed() {
 /// `create_track` wakes a renewed track's reader once the broadcast unlocks, so an inline
 /// executor can look the broadcast up again from the wake.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn create_track_wakes_a_renewed_reader_after_unlocking() {
 	struct Reenter {
 		consumer: Consumer,
@@ -1635,7 +1600,6 @@ async fn create_track_wakes_a_renewed_reader_after_unlocking() {
 /// `unique_track` minting a name a consumer already requested fulfils that request, and
 /// wakes its subscriber only once the broadcast unlocks.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn unique_track_wakes_a_queued_subscriber_after_unlocking() {
 	struct Reenter {
 		consumer: Consumer,
@@ -1667,7 +1631,6 @@ async fn unique_track_wakes_a_queued_subscriber_after_unlocking() {
 /// A reader that joined in the race and holds the group the producer left open reads that
 /// group's end as superseded, as past a group gone old, then the next producer's group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_joining_reader_moves_past_the_group_a_drop_left_open() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1699,7 +1662,6 @@ async fn a_joining_reader_moves_past_the_group_a_drop_left_open() {
 /// takes the drop for a declared end; holding nothing, it ends cleanly, with no `Dropped` for
 /// a handle still watching.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unwanted_drop_ends_dropped_only_while_kept() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1734,7 +1696,6 @@ async fn an_unwanted_drop_ends_dropped_only_while_kept() {
 }
 
 /// A group `key` holding one frame, on a track whose groups are named by their key.
-#[cfg(feature = "async")]
 fn keyed(key: u64) -> Frame {
 	Frame::new(crate::Timestamp::unscaled(key), &b"a"[..])
 }
@@ -1743,7 +1704,6 @@ fn keyed(key: u64) -> Frame {
 /// it was cut reads its cache or asks the handler, one past it finds nothing, and once the
 /// handler leaves only what the cache holds is left to read.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dropped_track_serves_history_below_its_edge() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1771,7 +1731,6 @@ async fn a_dropped_track_serves_history_below_its_edge() {
 /// A released track's handler answers fills below the cut, but its other writes are refused.
 /// Mirrored by the JS "a released track takes fills below its cut but no other writes from its handler".
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_released_track_takes_fills_but_no_other_writes() {
 	for finished in [false, true] {
 		let producer = Info::new().produce();
@@ -1808,7 +1767,6 @@ async fn a_released_track_takes_fills_but_no_other_writes() {
 /// for the history below the cut, so a store answering key by key never walks the rest, and
 /// the read ends as the track did once that history is served.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_history_fill_stops_at_the_cut() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1840,7 +1798,6 @@ async fn a_history_fill_stops_at_the_cut() {
 /// A fill asked past the newest group while the track was live, as a store still recording
 /// may answer, wants nothing at or past the edge its producer froze once it leaves.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fill_asked_live_stops_wanting_past_the_cut() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1867,14 +1824,12 @@ async fn a_fill_asked_live_stops_wanting_past_the_cut() {
 }
 
 /// A track whose superseded groups stay fresh, so its history stays readable.
-#[cfg(feature = "async")]
 fn kept_info() -> crate::track::Info {
 	crate::track::Info::default().with_max_age(None)
 }
 
 /// A dropped track's fill handler stops serving its history once the broadcast closes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_history_handler_exits_once_its_broadcast_closes() {
 	let producer = Info::new().produce();
 	let track = producer.create_track("video", kept_info()).unwrap();
@@ -1889,7 +1844,6 @@ async fn a_history_handler_exits_once_its_broadcast_closes() {
 /// A fetch of a dropped track's history, waiting on a fill its handler took, ends once the
 /// broadcast closes, though the handler still holds the fill it can no longer write.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_on_a_taken_history_fill_ends_with_its_broadcast() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1915,7 +1869,6 @@ async fn a_fetch_on_a_taken_history_fill_ends_with_its_broadcast() {
 /// what it holds and then learns it was dropped, while a read bounded below where it was cut
 /// ends cleanly.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_kept_track_ends_bounded_reads_cleanly_and_live_ones_dropped() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -1942,7 +1895,6 @@ async fn a_kept_track_ends_bounded_reads_cleanly_and_live_ones_dropped() {
 /// With a handler serving the broadcast, a live read of a dropped track asks it for the track
 /// anew, while a read bounded below where it was cut is still answered from what was kept.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_read_of_a_kept_track_asks_the_handler() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -1963,7 +1915,6 @@ async fn a_live_read_of_a_kept_track_asks_the_handler() {
 }
 
 /// An exact bounded read naming every group it reads, as a lite-07 fetch does.
-#[cfg(feature = "async")]
 fn exact(start: u64, end: u64) -> crate::track::Subscription {
 	let mut subscription = crate::track::Subscription::default().with_range(start..=end);
 	subscription.placed.insert(0, start);
@@ -1974,7 +1925,6 @@ fn exact(start: u64, end: u64) -> crate::track::Subscription {
 /// whole, as a downstream relay's lite-07 fetch of them. It proves no gap, so a read reaching
 /// a group it lacks, below where it was cut or past it, is upstream's, which the handler asks.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_received_copy_answers_only_reads_it_holds_whole() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -2011,7 +1961,6 @@ async fn a_received_copy_answers_only_reads_it_holds_whole() {
 /// A lookup that found the track live joins it only while it stays so: one that closed in
 /// between is looked up again, to be judged as a kept track for that read.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_racing_a_close_looks_the_track_up_again() {
 	let producer = Info::new().produce();
 	let track = producer.create_track("video", kept_info()).unwrap();
@@ -2025,7 +1974,6 @@ fn a_join_racing_a_close_looks_the_track_up_again() {
 /// A track created under the name of one whose handler still serves its history replaces it,
 /// and that history still ends with the broadcast.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_replaced_history_ends_with_its_broadcast() {
 	let producer = Info::new().produce();
 	let track = producer.create_track("video", kept_info()).unwrap();
@@ -2041,7 +1989,6 @@ async fn a_replaced_history_ends_with_its_broadcast() {
 
 /// Creating a track under the name of one kept only for its history replaces it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn creating_a_track_replaces_a_kept_one() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -2059,7 +2006,6 @@ async fn creating_a_track_replaces_a_kept_one() {
 /// A track the producer created upfront is never asked for again, even with a handler alive:
 /// a reader still holding it when it drops reads `Dropped`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_created_track_dropped_while_read_is_not_requested_again() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -2075,7 +2021,6 @@ async fn a_created_track_dropped_while_read_is_not_requested_again() {
 /// A track created over a consumer's queued request fulfils it, yet is still upfront: dropping
 /// it while read never asks the handler again.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_created_track_fulfilling_a_request_is_not_requested_again() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -2092,7 +2037,6 @@ async fn a_created_track_fulfilling_a_request_is_not_requested_again() {
 /// A track a handler served is asked for again when it drops while read, and the reader reads
 /// on from the next producer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_served_track_dropped_while_read_is_requested_again() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -2110,7 +2054,6 @@ async fn a_served_track_dropped_while_read_is_requested_again() {
 /// An unfinished track dropped after its broadcast closed sends a reader still holding it to
 /// another route with `Unroutable`; one nobody reads closes cleanly.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_dropped_after_its_broadcast_closed_is_unroutable() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -2158,7 +2101,6 @@ fn a_dropped_datagram_track_is_dropped() {
 /// With no handler to ask, a reader still holding a dropped track reads `Dropped`, as before,
 /// and so does one holding only the group the producer left open.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drop_nothing_can_request_again_fails_its_reader() {
 	let producer = Info::new().produce();
 	let consumer = producer.consume();
@@ -2177,7 +2119,6 @@ async fn a_drop_nothing_can_request_again_fails_its_reader() {
 /// A drop nothing can request again keeps the position its teardown found, so a replacement
 /// route continues the group the producer left open rather than skip past it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refused_renewal_resumes_where_the_producer_stopped() {
 	let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
 	let producer = Info::new().produce();
@@ -2198,7 +2139,6 @@ async fn a_refused_renewal_resumes_where_the_producer_stopped() {
 /// A renewal queued for a handler that then refuses it still resumes where the producer
 /// stopped, though the group it stopped in is gone.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_queued_renewal_refused_later_resumes_where_the_producer_stopped() {
 	let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
 	let producer = Info::new().produce();
@@ -2227,7 +2167,6 @@ async fn a_queued_renewal_refused_later_resumes_where_the_producer_stopped() {
 /// instead of asking again, so a handler failing each time cannot loop. Another reader joining
 /// refills the budget for one more renewal.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_renewal_is_asked_for_again_only_after_a_reader_joins() {
 	let producer = Info::new().produce();
 	let mut dynamic = producer.requests();
@@ -2267,7 +2206,6 @@ async fn a_renewal_is_asked_for_again_only_after_a_reader_joins() {
 /// A renewal's producer replaying fewer frames of the group its predecessor left open does
 /// not move the resume back, before or after it drops.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_renewal_replaying_fewer_frames_keeps_the_resume() {
 	let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
 	let producer = Info::new().produce();
@@ -2624,7 +2562,6 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 }
 
 /// A broadcast whose handler serves metadata copies apart, with its handler.
-#[cfg(feature = "async")]
 fn separate() -> (Producer, Requests) {
 	let broadcast = Info::new().produce();
 	broadcast.serve_meta();
@@ -2633,13 +2570,11 @@ fn separate() -> (Producer, Requests) {
 }
 
 /// A timed track whose superseded groups stay fresh.
-#[cfg(feature = "async")]
 fn timed() -> track::Info {
 	kept_info().with_timescale(crate::Timescale::MILLI)
 }
 
 /// Write a group at `at` of one frame as large as `at`, so a header names its group.
-#[cfg(feature = "async")]
 fn write_at(track: &track::Producer, at: u64) {
 	track
 		.append_group(Frame::new(
@@ -2651,7 +2586,6 @@ fn write_at(track: &track::Producer, at: u64) {
 		.unwrap();
 }
 
-#[cfg(feature = "async")]
 fn at(ms: u64) -> crate::frame::Info {
 	crate::frame::Info {
 		timestamp: crate::Timestamp::from_millis(ms).unwrap(),
@@ -2660,7 +2594,6 @@ fn at(ms: u64) -> crate::frame::Info {
 }
 
 /// The start of the next group and its first frame's size, as a metadata reader reads them.
-#[cfg(feature = "async")]
 async fn header(reader: &mut crate::meta::Subscriber) -> (u64, u64) {
 	let mut group = reader.recv_group().await.unwrap().unwrap();
 	let frame = group.next_header().await.unwrap().unwrap();
@@ -2668,13 +2601,11 @@ async fn header(reader: &mut crate::meta::Subscriber) -> (u64, u64) {
 }
 
 /// The history from `start` through `end`.
-#[cfg(feature = "async")]
 fn between(start: u64, end: u64) -> track::Subscription {
 	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(start)).with_end(end)])
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_created_track_shares_its_payload_with_metadata_readers() {
 	let (broadcast, mut requests) = separate();
 	let unique = broadcast.unique_track(".video", timed());
@@ -2694,7 +2625,6 @@ async fn a_created_track_shares_its_payload_with_metadata_readers() {
 
 /// A metadata reader in key order learns how far the track reaches before reading up to there.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_ordered_metadata_reader_reports_the_largest_location() {
 	let broadcast = Info::new().produce();
 	let track = broadcast.create_track("video", timed()).unwrap();
@@ -2714,7 +2644,6 @@ async fn an_ordered_metadata_reader_reports_the_largest_location() {
 
 /// Without a handler, a created track still answers metadata readers and any other name is absent.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_created_track_serves_metadata_without_a_handler() {
 	let broadcast = Info::new().produce();
 	broadcast.serve_meta();
@@ -2739,7 +2668,6 @@ async fn a_created_track_serves_metadata_without_a_handler() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn metadata_readers_wait_for_a_reservation() {
 	for listed in [true, false] {
 		let (broadcast, mut requests) = separate();
@@ -2761,7 +2689,6 @@ async fn metadata_readers_wait_for_a_reservation() {
 /// A handle picks its copy on each use, so one from before the track exists shares it, and one from
 /// while it lived asks the handler once it is gone.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_lazy_metadata_handle_follows_the_track() {
 	let (broadcast, mut requests) = separate();
 	let lazy = broadcast.consume().meta("video").unwrap();
@@ -2777,7 +2704,6 @@ async fn a_lazy_metadata_handle_follows_the_track() {
 /// Creating a track serves every metadata reader whose request no handler took, whether or not a
 /// payload reader waits beside them.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn creating_a_track_takes_over_queued_metadata_requests() {
 	for beside in [false, true] {
 		let (broadcast, mut requests) = separate();
@@ -2820,7 +2746,6 @@ async fn creating_a_track_takes_over_queued_metadata_requests() {
 
 /// A reader woken by the hand-over reads the track, rather than an error.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_metadata_reader_wakes_on_the_created_track() {
 	let (broadcast, _requests) = separate();
 	let consumer = broadcast.consume();
@@ -2840,7 +2765,6 @@ async fn a_parked_metadata_reader_wakes_on_the_created_track() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_payload_track_leaves_metadata_to_its_handler() {
 	let (broadcast, mut requests) = separate();
 	let consumer = broadcast.consume();
@@ -2859,7 +2783,6 @@ async fn a_live_payload_track_leaves_metadata_to_its_handler() {
 
 /// A name served on request keeps its copies apart, also once its producers are renewed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_requested_track_keeps_its_metadata_apart() {
 	let (broadcast, mut requests) = separate();
 	let _created = broadcast.create_track("audio", timed()).unwrap();
@@ -2892,7 +2815,6 @@ async fn a_requested_track_keeps_its_metadata_apart() {
 
 /// A track created over a queued payload renewal is a created one, though its entry was the handler's.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_created_over_a_renewal_shares_its_payload() {
 	let (broadcast, mut requests) = separate();
 	let consumer = broadcast.consume();
@@ -2912,7 +2834,6 @@ async fn a_track_created_over_a_renewal_shares_its_payload() {
 /// A metadata copy waiting for renewal holds groups of headers alone, so its readers end rather
 /// than read the created track's payload into them, and ask again.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn creating_a_track_ends_a_queued_metadata_renewal() {
 	for beside in [false, true] {
 		let (broadcast, mut requests) = separate();
@@ -2937,7 +2858,6 @@ async fn creating_a_track_ends_a_queued_metadata_renewal() {
 /// A finished track still held serves every metadata read, and a dropped one those it answers
 /// payload readers, leaving the rest to the handler.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dropped_created_track_answers_metadata_as_payload() {
 	for finished in [true, false] {
 		let (broadcast, mut requests) = separate();
@@ -2973,7 +2893,6 @@ async fn a_dropped_created_track_answers_metadata_as_payload() {
 /// The payload readers left before the track was created: the metadata reader still waiting is its
 /// demand at once, and learns that an empty track dropped unfinished.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_metadata_reader_outlives_the_payload_request_beside_it() {
 	let (broadcast, _requests) = separate();
 	let consumer = broadcast.consume();

@@ -69,7 +69,6 @@ pub struct Provenance {
 impl Inspection {
 	// A fresh handle per accepted connection, shared by its two origin directions and
 	// the session. Announcements can precede the embedder registering supervision.
-	#[cfg(feature = "async")]
 	pub(crate) fn connection(
 		publish: Option<&Consumer>,
 		subscribe: Option<&Producer>,
@@ -183,7 +182,7 @@ impl crate::clock::Driver for Driver {
 
 /// What an origin holds on behalf of its sessions and readers, for the session fuzz target's
 /// leak check.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Footprint {
 	tasks: usize,
@@ -193,7 +192,7 @@ pub(crate) struct Footprint {
 	withdrawn: usize,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl Driver {
 	/// Count what this origin holds; see [`Footprint`].
 	pub(crate) fn footprint(&self) -> Footprint {

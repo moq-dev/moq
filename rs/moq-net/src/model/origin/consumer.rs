@@ -71,7 +71,6 @@ pub struct Consumer {
 #[derive(Default)]
 pub(crate) struct Bindings(std::sync::Mutex<HashMap<Path, std::sync::Weak<Binding>>>);
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "session answers are async-only"))]
 pub(crate) struct Binding {
 	session: crate::auth::Link,
 	path: Path,
@@ -79,7 +78,6 @@ pub(crate) struct Binding {
 	answer: kio::Consumer<Reply>,
 }
 
-#[cfg(feature = "async")]
 impl Binding {
 	fn acquire(requester: &Requester, path: &Path) -> (Arc<Self>, Option<kio::Producer<Reply>>) {
 		let session = &requester.auth;
@@ -127,7 +125,6 @@ impl Drop for Binding {
 	}
 }
 
-#[cfg(feature = "async")]
 struct Miss {
 	path: Path,
 	binding: Option<Arc<Binding>>,
@@ -138,14 +135,12 @@ struct Miss {
 }
 
 /// A handler's answer, which the request's own grant may still refuse.
-#[cfg(feature = "async")]
 struct Pick {
 	broadcast: broadcast::Consumer,
 	identity: Identity,
 	egress: Egress,
 }
 
-#[cfg(feature = "async")]
 enum Source {
 	Table,
 	Miss(Box<Miss>),
@@ -154,13 +149,11 @@ enum Source {
 
 /// A session request retains its own authority, never shared with other
 /// requests for the same path. A joining FETCH inherits the source gate and binding.
-#[cfg(feature = "async")]
 pub(crate) struct Admission {
 	pub auth: crate::auth::Gate,
 	source: Source,
 }
 
-#[cfg(feature = "async")]
 impl Admission {
 	pub fn table(gate: crate::auth::Gate) -> Self {
 		Self {
@@ -259,7 +252,6 @@ impl Consumer {
 		self
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn request_gate(&self, auth: &crate::auth::Link, path: &Path, identity: Option<&Identity>) -> Admission {
 		let gate = crate::auth::Gate::new(auth.clone(), path.clone(), crate::auth::Direction::Publish);
 		let mut admission = Admission::table(gate);
@@ -346,7 +338,6 @@ impl Consumer {
 	/// nobody, so the announcing session's assigned identity is what keeps an
 	/// anonymous route from echoing back. Pass [`Hop::UNKNOWN`] for an anonymous
 	/// peer.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn excluding(mut self, peer: Hop) -> Self {
 		self.horizon.exclude = Some(peer);
 		self
@@ -357,7 +348,6 @@ impl Consumer {
 	/// forwards, the application linked the session to a cluster peer, and neither handle
 	/// confines the peer to part of the tree, nor this one to the local view. `None` for
 	/// every other session, which exchanges claims and no routes.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn node_id(&self, subscribe: &Producer) -> Option<crate::route::NodeName> {
 		let whole = |root: &Path, scope: &OriginScope| root.is_empty() && scope.allowed.matches("") && scope.plain();
 		let routing = self.proxy
@@ -371,7 +361,6 @@ impl Consumer {
 
 	/// `attach`, showing the peer what this handle does of its root, but for the prefixes a grant
 	/// says. `None` for a handle limited to exact paths, which a link cannot tell apart.
-	#[cfg(feature = "async")]
 	pub(crate) fn attach(&self, mut attach: kixel_net::link::Attach) -> Option<kixel_net::link::Attach> {
 		if !self.scope.exact.is_whole() {
 			return None;
@@ -388,7 +377,6 @@ impl Consumer {
 	/// itself: everything in the table the route layer did not select. It is caught up
 	/// with the table on every call, so a stream registered next presents what the
 	/// table holds now, not what the driver last fed it.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn route_node(&self) -> crate::route::Node {
 		let existing = self.shared.lock().route_node.clone();
 		let (node, own) = existing.unwrap_or_else(|| self.create_route_node());
@@ -475,27 +463,23 @@ impl Consumer {
 
 	/// Whether this origin carries its peer's traffic to other origins; see
 	/// [`Config::proxy`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn proxy(&self) -> bool {
 		self.proxy
 	}
 
 	/// Whether this handle sees only the local view; see [`Self::local`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn local_view(&self) -> bool {
 		self.horizon.local
 	}
 
 	/// The link the producer this handle was taken from is given to; see
 	/// [`Producer::with_link`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn link(&self) -> Link {
 		self.link
 	}
 
 	/// Whether the reader of this handle is an upstream peer, which is never sent a
 	/// route learned from another upstream.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn upstream(&self) -> bool {
 		self.horizon.upstream
 	}
@@ -505,7 +489,6 @@ impl Consumer {
 	/// not in an excluded subtree, and it covers an exact path the handle is limited to.
 	/// Beneath a mount, `path` names the target's claim there, never one the origin holds
 	/// at `path` itself (see [`Self::mounted`]).
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reaches(&self, path: &Path) -> bool {
 		self.scope.allowed.overlaps(path.as_str())
 			&& !self.scope.excluded.iter().any(|excluded| path.has_prefix(excluded))
@@ -515,14 +498,12 @@ impl Consumer {
 
 	/// Whether the absolute `path` lies beneath one of this handle's mounts, where the
 	/// origin's own claims at that path are hidden from it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn shadows(&self, path: &Path) -> bool {
 		self.scope.mount(path).is_some()
 	}
 
 	/// The mounts a reader of the absolute `prefix` sees through this handle: each one
 	/// at or beneath it, or the one it lies beneath, unless excluded.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn mounted(&self, prefix: &Path) -> Vec<Mounted> {
 		(self.scope.mounts.iter())
 			.filter(|mount| self.scope.through(mount).is_some())
@@ -536,7 +517,6 @@ impl Consumer {
 	}
 
 	/// Whether this handle reaches every path at or beneath the absolute `prefix`.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn covers(&self, prefix: &Path) -> bool {
 		let overlaps = |other: &Path| other.has_prefix(prefix) || prefix.has_prefix(other);
 		self.scope.allowed.matches(prefix.as_str())
@@ -556,7 +536,6 @@ impl Consumer {
 	///
 	/// Reads only that identity's routes at each node covering `path`, however many others share
 	/// them.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> Option<bool> {
 		let mounted;
 		let (allowed, exact, holes) = match through {
@@ -591,7 +570,6 @@ impl Consumer {
 	/// Whether the origin still holds the claim of `identity` made `above` segments above `path`,
 	/// where the origin holds it, wherever it is filed: not once its publisher ended it, which the
 	/// route node tells only later.
-	#[cfg(feature = "async")]
 	pub(crate) fn holds(&self, path: &Path, identity: &Identity, above: u64) -> bool {
 		let depth = path.parts().count() as u64;
 		let state = self.shared.lock();
@@ -601,14 +579,12 @@ impl Consumer {
 
 	/// The changes from here on to what [`Self::serves`] answers: each moves only claims of its
 	/// identity at or beneath its prefix.
-	#[cfg(feature = "async")]
 	pub(crate) fn limited(&self) -> Limited {
 		self.shared.lock().routes.limited.subscribe()
 	}
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,
 	/// if any. `None` when it does not fit the wire limits there.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn resolve(&self, path: &Path) -> Option<Path> {
 		self.scope.resolve(&self.root.join(path).ok()?)
 	}
@@ -616,7 +592,6 @@ impl Consumer {
 	/// A clone that sees only the routes `node` admits: a request naming an origin
 	/// node resolves only through that node's routes, and the route layer's own
 	/// claims are the routes this node serves itself.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_node(mut self, node: NodeFilter) -> Self {
 		self.horizon.node = node;
 		self
@@ -625,7 +600,6 @@ impl Consumer {
 	/// A clone whose announcements skip the routes this origin cannot forward: a
 	/// chain already at [`Config::max_hops`] has no room for our hop. Sessions whose
 	/// wire carries the hop path apply this to the routes they advertise.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn forwardable(mut self) -> Self {
 		self.horizon.max_hops = Some(self.max_hops);
 		self
@@ -651,7 +625,6 @@ impl Consumer {
 	/// local reader's, so they never make a session ask its own peer about them.
 	/// It is [`covering`](Self::covering), since the peer routes requests through
 	/// what we announce.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn serving(mut self) -> Self {
 		self.interested = false;
 		self.covering = true;
@@ -692,7 +665,6 @@ impl Consumer {
 	}
 
 	/// Set wire discovery visibility relative to this consumer's requested root.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn discovery(mut self, hidden: bool) -> Self {
 		self.hidden.include = hidden;
 		self.hidden.from = Some(self.root.clone());
@@ -700,7 +672,6 @@ impl Consumer {
 	}
 
 	/// Whether [`announced`](Self::announced) reports hidden routes too.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn includes_hidden(&self) -> bool {
 		self.hidden.include
 	}
@@ -732,7 +703,6 @@ impl Consumer {
 	/// [`announced`](Self::announced) yields nothing. Used to answer a peer's
 	/// announce-interest for a prefix outside our scope by announcing nothing,
 	/// rather than tearing the stream down.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn empty(&self) -> Self {
 		Self {
 			scope: OriginScope::empty(),
@@ -1152,7 +1122,6 @@ impl Consumer {
 	/// Fails with `NotFound`, which the peer never asks again, when the claim it asked is a
 	/// broadcast published here above `path` and nothing nearer serves `path`. Any other miss is
 	/// `Unroutable`, so the peer resolves the path anew once its routes move.
-	#[cfg(any(test, feature = "async"))]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		self.lookup_inner(path, identity, true)
 	}

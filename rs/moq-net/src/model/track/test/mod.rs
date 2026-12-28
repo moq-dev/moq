@@ -8,48 +8,38 @@ mod bounded_reads;
 mod bounded_records;
 mod budgets;
 mod cache_expiry;
-#[cfg(feature = "async")]
 mod canonical_content;
 mod demand;
 mod endings;
-#[cfg(feature = "async")]
 mod failed_copies;
 mod fetches;
 mod fill_max_delay;
 mod fill_refusals;
 mod fills;
 mod flights;
-#[cfg(feature = "async")]
 mod fresh_history;
 mod gaps;
 mod heads;
 mod kept;
-#[cfg(feature = "async")]
 mod lapses;
 mod live_edge;
 mod live_joins;
-#[cfg(feature = "async")]
 mod lookups;
 mod ordered_frames;
 mod pool_model;
 mod pool_pressure;
-#[cfg(feature = "async")]
 mod range_caps;
 mod ranges;
-#[cfg(feature = "async")]
 mod ranked;
 mod read_order;
 mod refills;
 mod refreshes;
 mod routes;
-#[cfg(feature = "async")]
 mod sealed_copies;
 mod skips;
 mod time_anchors;
 mod timestamps;
-#[cfg(feature = "async")]
 mod unheld;
-#[cfg(feature = "async")]
 mod widened_budgets;
 mod writes;
 
@@ -71,7 +61,6 @@ fn as_session(subscription: Subscription) -> Subscription {
 }
 
 /// [`as_session`] of the default subscription.
-#[cfg(feature = "async")]
 fn session() -> Subscription {
 	as_session(Subscription::default())
 }
@@ -166,7 +155,6 @@ fn framed(producer: &Producer, key: u64, frames: usize) -> group::Producer {
 
 /// Every group a reader hands out with the frame indices it reads, until one would block.
 /// What an ordered read returns until it ends, as `group 2` or `gap 1..2 (error)`.
-#[cfg(feature = "async")]
 fn items(ordered: &mut Ordered) -> Vec<String> {
 	let mut items = Vec::new();
 	while let Some(next) = ordered.next_item().now_or_never() {
@@ -322,7 +310,6 @@ fn append_frozen(producer: &mut Producer) -> u64 {
 }
 
 /// Every group the subscriber can read right now, in delivery order.
-#[cfg(feature = "async")]
 fn drain(subscriber: &mut Subscriber) -> Vec<u64> {
 	let mut keys = Vec::new();
 	while let Some(Ok(Some(group))) = subscriber.recv_group().now_or_never() {
@@ -332,13 +319,11 @@ fn drain(subscriber: &mut Subscriber) -> Vec<u64> {
 }
 
 /// A frame presenting at second `at`.
-#[cfg(feature = "async")]
 fn second(at: u64) -> Frame {
 	Frame::new(Timestamp::from_secs(at).unwrap(), bytes::Bytes::from_static(b"x"))
 }
 
 /// Every group `reader` hands out before it waits or ends, lowest first.
-#[cfg(feature = "async")]
 fn read_all(reader: &mut Subscriber, ordered: bool) -> Vec<u64> {
 	let mut got: Vec<_> = std::iter::from_fn(|| read_now(reader, ordered).flatten()).collect();
 	if !ordered {
@@ -348,7 +333,6 @@ fn read_all(reader: &mut Subscriber, ordered: bool) -> Vec<u64> {
 }
 
 /// The ordered read's next item now: a group's start, a gap's range, or `None` while it waits.
-#[cfg(feature = "async")]
 fn held_next(ordered: &mut Ordered) -> Option<std::result::Result<u64, ops::Range<u64>>> {
 	match ordered.next_item().now_or_never() {
 		None => None,
@@ -359,7 +343,6 @@ fn held_next(ordered: &mut Ordered) -> Option<std::result::Result<u64, ops::Rang
 }
 
 /// A lite-07 copy holding groups 0 and 2000, with the session's handler that recovers groups.
-#[cfg(feature = "async")]
 fn short() -> (Producer, Requests) {
 	let producer = track_producer("test", Info::timed().with_max_age(None));
 	producer.received();
@@ -373,7 +356,6 @@ fn short() -> (Producer, Requests) {
 }
 
 /// A waiter that counts its wakes.
-#[cfg(feature = "async")]
 fn counted() -> (Arc<std::sync::atomic::AtomicUsize>, kio::Waiter) {
 	struct Count(Arc<std::sync::atomic::AtomicUsize>);
 	impl std::task::Wake for Count {
@@ -391,7 +373,6 @@ fn untimed_producer() -> Producer {
 }
 
 /// A group of untimed frames.
-#[cfg(feature = "async")]
 fn append_untimed(producer: &mut Producer) -> u64 {
 	let mut group = producer.append_next().unwrap();
 	group.put_unscaled("x");
@@ -400,7 +381,6 @@ fn append_untimed(producer: &mut Producer) -> u64 {
 }
 
 /// Every group the ordered cursor can read right now, in key order.
-#[cfg(feature = "async")]
 fn drain_ordered(subscriber: &mut Ordered) -> Vec<u64> {
 	let mut keys = Vec::new();
 	while let Some(Ok(Some(group))) = subscriber.next_group().now_or_never() {
@@ -410,7 +390,6 @@ fn drain_ordered(subscriber: &mut Ordered) -> Vec<u64> {
 }
 
 /// A received copy, as a session's subscription feeds it, on a pinned wall clock.
-#[cfg(feature = "async")]
 fn received_producer(info: impl Into<Option<Info>>) -> Producer {
 	let producer = track_producer("test", info);
 	producer.received();
@@ -419,7 +398,6 @@ fn received_producer(info: impl Into<Option<Info>>) -> Producer {
 }
 
 /// Create and finish group `key`, with one frame at `millis` on a timed track.
-#[cfg(feature = "async")]
 fn put(producer: &Producer, key: u64, millis: Option<u64>) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 	if let Some(millis) = millis {
@@ -458,7 +436,6 @@ fn finished_group(producer: &mut Producer, size: usize) -> u64 {
 
 /// A broadcast ingested by a session whose live edges may hold `limit` bytes, caching into
 /// `pool`.
-#[cfg(feature = "async")]
 fn session_broadcast(pool: &cache::Pool, limit: Option<u64>) -> Arc<broadcast::Info> {
 	Arc::new(broadcast::Info {
 		pool: pool.clone(),
@@ -500,7 +477,6 @@ fn sent(refresh: &mut Refreshing) -> bool {
 }
 
 /// A feed declared to start at group 2, with groups 2 and 3 written, read from group 0.
-#[cfg(feature = "async")]
 fn started_late() -> (Producer, Requests, Subscriber) {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -518,7 +494,6 @@ fn write_filled(group: Result<Option<group::Producer>>, millis: u64) {
 	group.finish().unwrap();
 }
 
-#[cfg(feature = "async")]
 fn drained_drops(subscriber: &mut Subscriber) -> Vec<(u64, u64)> {
 	let mut dropped = Vec::new();
 	while let Poll::Ready((range, _)) = subscriber.poll_drop(&kio::Waiter::noop()) {
@@ -528,7 +503,6 @@ fn drained_drops(subscriber: &mut Subscriber) -> Vec<(u64, u64)> {
 }
 
 /// Write `key` as one group of `size` bytes.
-#[cfg(feature = "async")]
 fn write_sized(group: Result<Option<group::Producer>>, key: u64, size: usize) {
 	let mut group = group.unwrap().expect("a fresh group");
 	group.put_at(key, vec![0u8; size]);
@@ -537,7 +511,6 @@ fn write_sized(group: Result<Option<group::Producer>>, key: u64, size: usize) {
 
 /// Serve every fill `requests` has queued or taken, writing each group it asks for as
 /// `size` bytes, until none asks for more. Returns how many groups it wrote.
-#[cfg(feature = "async")]
 fn serve_fills(requests: &Requests, fills: &mut Vec<FillGroups>, size: usize) -> u64 {
 	let waiter = kio::Waiter::noop();
 	while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) {
@@ -559,7 +532,6 @@ fn serve_fills(requests: &Requests, fills: &mut Vec<FillGroups>, size: usize) ->
 	wrote
 }
 
-#[cfg(feature = "async")]
 const GROUPS: u64 = 40;
 
 fn drops(producer: &Producer) -> Vec<ops::Range<u64>> {
@@ -609,7 +581,6 @@ fn evict(producer: &Producer, key: u64) {
 }
 
 /// Cache a history handler's copy of group `key`, starting there.
-#[cfg(feature = "async")]
 fn fetch_group(producer: &Producer, key: u64) -> group::Producer {
 	let mut group = (producer.modify().unwrap())
 		.insert_group_request(key, group::Bounds::default(), None)
@@ -620,7 +591,6 @@ fn fetch_group(producer: &Producer, key: u64) -> group::Producer {
 }
 
 /// A subscription whose budget outlasts any run, so it would wait on a forgotten one.
-#[cfg(feature = "async")]
 fn patient() -> Subscription {
 	Subscription::default()
 		.with_range(0..)
@@ -628,7 +598,6 @@ fn patient() -> Subscription {
 }
 
 /// The next fill asked of `requests`, if any.
-#[cfg(feature = "async")]
 fn asked(requests: &Requests) -> Option<FillGroups> {
 	match requests.poll_requested_fill(&kio::Waiter::noop()) {
 		Poll::Ready(fill) => Some(fill.unwrap().expect("a live track")),
@@ -646,7 +615,6 @@ fn read_now(subscriber: &mut Subscriber, ordered: bool) -> Option<Option<u64>> {
 }
 
 /// Land group `key` whole, a frame long.
-#[cfg(feature = "async")]
 fn land(producer: &Producer, key: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 	group.put_at(key, "x");

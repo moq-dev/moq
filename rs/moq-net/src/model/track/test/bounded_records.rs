@@ -173,7 +173,6 @@ fn a_group_written_off_at_the_bound_keeps_a_fresh_lower_one_owed() {
 /// A scale-less group's end is a bare number, no time, so a group finished whole ages only
 /// once a successor arrives, as any other group does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_scale_less_whole_group_ages_only_once_superseded() {
 	let producer = track_producer("test", Info::default().with_max_age(Duration::ZERO));
 	elapse(&producer, Duration::ZERO);
@@ -288,7 +287,6 @@ fn wall_time_batches_aborted_gaps_without_forgetting_a_fresh_successor() {
 /// A fetched group at a gap's top, ended by its own end and written off for good, judges no
 /// key below it: their wall clock starts at 40 and their media bound is 60.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap() {
 	let budget = Duration::from_millis(200);
 	let producer = track_producer("test", Info::timed().with_max_age(budget));
@@ -319,7 +317,6 @@ async fn a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap() {
 /// leading frames may start before that end: copies received from past their first frame,
 /// never checked against their neighbors.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
 	let budget = Duration::from_millis(100);
 	let producer = track_producer("test", Info::timed().with_max_age(budget));
@@ -464,7 +461,6 @@ fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
 /// A cached group a fill's stretch ends at judges only itself: a finished one whose own end is
 /// past the budget does not stand for the keys above it, whose successor keeps them fresh.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -494,7 +490,6 @@ fn a_stalled_fill_judges_the_gap_after_a_finished_group_by_its_own_successor() {
 /// clock moving, budgets moving, and the cache expiring groups, is only keys stale by their own
 /// successor then: a key a fill still owes is never given up fresh.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_fill_is_given_up_only_for_keys_stale_by_their_own_successor() {
 	use rand::{RngExt, SeedableRng};
 	const KEYS: u64 = 60;
@@ -599,7 +594,6 @@ fn an_untimed_sparse_feed_keeps_its_gaps() {
 /// pooled ones about twice that. `LIMIT` sits just above the healthy peak, so a leak of one
 /// run every eight groups still fails.
 #[test]
-#[cfg(feature = "async")]
 fn a_sparse_live_track_keeps_a_bounded_record() {
 	#[derive(Clone, Copy, Debug)]
 	enum Reader {
@@ -715,7 +709,6 @@ fn a_sparse_live_track_keeps_a_bounded_record() {
 /// marked delivered: both an arrival-order subscriber and a key-order reader that has not
 /// passed it still deliver the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
 	let oldest = || Subscription::default().with_ranges([Range::from(Start::Oldest)]);
 	for ordered_mode in [false, true] {
@@ -776,7 +769,6 @@ fn a_late_whole_group_after_a_reported_drop_is_still_delivered() {
 /// keeps a bounded record, and a `Receive`-only reader with an unbounded budget keeps a
 /// bounded record even when `GROUP_END` skips land after the next group opens.
 #[test]
-#[cfg(feature = "async")]
 fn lagging_stale_drops_and_late_group_end_keep_a_bounded_record() {
 	const GROUPS: u64 = 2000;
 	const SPACING: u64 = 17;
@@ -825,7 +817,6 @@ fn lagging_stale_drops_and_late_group_end_keep_a_bounded_record() {
 /// unreported skips on hand-out, so `Record::fold` cannot mark them `Final` before
 /// `poll_drop` emits `SUBSCRIBE_SKIP`.
 #[test]
-#[cfg(feature = "async")]
 fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 	let from_zero = || Subscription::default().with_ranges([Range::from(Start::Time(0))]);
 	// Tracks opened in an inert pool, so the shrink below is paid on hand-out: a shrink
@@ -907,7 +898,6 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 /// Evicting a delivered group must preserve a skip or final drop its reader has yet
 /// to report, whatever the pin budget. The reader never asks for those keys again.
 #[test]
-#[cfg(feature = "async")]
 fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
 	for pins in [None, Some(0)] {
 		for skip in [true, false] {
@@ -954,7 +944,6 @@ fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
 /// The publisher reads every group but falls behind reporting the skips between them.
 /// Evicting the groups leaves every skip owed, then the reports let its debt fold again.
 #[test]
-#[cfg(feature = "async")]
 fn a_pool_shrink_keeps_a_backlog_of_unreported_skips() {
 	let (producer, pool) = pooled_producer(1 << 20);
 	producer.received();
@@ -1077,7 +1066,6 @@ fn publisher_skip_boundary_is_independent_of_pinned_groups() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_respects_finite_max_age() {
 	let producer = track_producer_aged(Duration::from_secs(3600));
 	for key in (0..=2 * (MAX_FINAL_RUNS as u64 + 1)).step_by(2) {
@@ -1089,7 +1077,6 @@ fn publisher_skip_boundary_respects_finite_max_age() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_preserves_fresh_writes_after_idle_expiry() {
 	let producer = track_producer_aged(Duration::from_secs(3600));
 	let requests = producer.requests();
@@ -1110,7 +1097,6 @@ fn publisher_skip_boundary_preserves_fresh_writes_after_idle_expiry() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_keeps_drops_writable_and_refuses_skipped_fills() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -1130,7 +1116,6 @@ fn publisher_skip_boundary_keeps_drops_writable_and_refuses_skipped_fills() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_bounds_archive_replay_above_zero() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -1152,7 +1137,6 @@ fn publisher_skip_boundary_bounds_archive_replay_above_zero() {
 
 /// A handler must be able to answer the oldest miss even at the run limit.
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_refills_a_full_window() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	for key in (0..=2 * (MAX_FINAL_RUNS as u64 + 1)).step_by(2) {
@@ -1178,7 +1162,6 @@ fn publisher_skip_boundary_refills_a_full_window() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_restores_ancient_groups_and_answers() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	let requests = producer.requests();
@@ -1208,7 +1191,6 @@ fn publisher_skip_boundary_restores_ancient_groups_and_answers() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_keeps_every_answer_of_one_fill() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	let requests = producer.requests();
@@ -1239,7 +1221,6 @@ fn publisher_skip_boundary_keeps_every_answer_of_one_fill() {
 
 /// A fill's drop at capacity spares the skips it answered earlier until its reader takes them.
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_keeps_a_fill_drop_and_its_earlier_skips() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	let requests = producer.requests();
@@ -1273,7 +1254,6 @@ fn publisher_skip_boundary_keeps_a_fill_drop_and_its_earlier_skips() {
 
 /// A drop the publisher later calls a skip is a fresh skip, even below its last append.
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_protects_a_drop_corrected_to_a_skip() {
 	let producer = track_producer_aged(Duration::from_secs(3600));
 	let requests = producer.requests();
@@ -1292,7 +1272,6 @@ fn publisher_skip_boundary_protects_a_drop_corrected_to_a_skip() {
 /// Once the last handler leaves, the skips the read window retired for it go back to readers,
 /// whether they retired before or after it left.
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_restores_retired_skips_when_the_handler_leaves() {
 	for release_first in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -1313,7 +1292,6 @@ fn publisher_skip_boundary_restores_retired_skips_when_the_handler_leaves() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn publisher_skip_boundary_protects_a_retraction_at_capacity() {
 	let producer = track_producer_aged(Duration::from_secs(3600));
 	for key in (0..=2048).step_by(2) {
@@ -1512,7 +1490,6 @@ fn a_reader_hopping_back_gets_the_gaps_it_left() {
 /// reader takes it, each a gap of its own. Its unanswered asks stay within its allowance,
 /// so neither they nor its record grow however long the feed runs.
 #[test]
-#[cfg(feature = "async")]
 fn an_upstream_that_never_answers_keeps_a_bounded_record() {
 	const GROUPS: u64 = 400;
 	for order in [Order::Ascending, Order::Descending] {
@@ -1546,13 +1523,11 @@ fn an_upstream_that_never_answers_keeps_a_bounded_record() {
 
 /// A relay's copy of a track whose starts are sparse, as when each is a timestamp: a group at every
 /// `STEP`th key, the starts between them declared skipped, and all but the newest expired here.
-#[cfg(feature = "async")]
 const STEP: u64 = 3;
 
 /// Read `subscriber` until it owes nothing, answering each request its fills make as an upstream
 /// holding only `upstream` would. Returns what it handed out, what it named dropped, and how many
 /// requests that took.
-#[cfg(feature = "async")]
 fn recover(
 	subscriber: &mut Subscriber,
 	dynamic: &Requests,
@@ -1598,7 +1573,6 @@ fn recover(
 /// however many there are: the declared skips between them need no answer. Asked one by one, each
 /// a round trip, a viewer of a long broadcast never reaches the media still held.
 #[test]
-#[cfg(feature = "async")]
 fn expired_groups_between_skips_are_asked_together() {
 	// The last more than the track remembers skips and drops for.
 	for groups in [4, MAX_FINAL_RUNS as u64 / 2 + 100] {
@@ -1629,7 +1603,6 @@ fn expired_groups_between_skips_are_asked_together() {
 /// A fill stays one run however many of its groups are answered: the skips it was asked across
 /// outlive the track's record of them, which the answers overflow.
 #[test]
-#[cfg(feature = "async")]
 fn a_fill_across_skips_stays_one_run_as_it_is_answered() {
 	let (producer, _pool) = pooled_producer(1 << 30);
 	producer.received();
@@ -1658,7 +1631,6 @@ fn a_fill_across_skips_stays_one_run_as_it_is_answered() {
 	assert_eq!(fill.next_run(), Some(0..left - STEP + 1));
 }
 
-#[cfg(feature = "async")]
 proptest::proptest! {
 	/// Whatever a relay holds, lost, or can still get upstream, a viewer of its history gets every
 	/// group either has and hears of each one neither does, in no more requests than there are
@@ -1704,7 +1676,6 @@ proptest::proptest! {
 /// by groups arriving late at every other key inside it: the fragments past the reader's
 /// allowance go back to waiting unasked, so the record stays bounded as the arrivals split it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ask_split_by_late_arrivals_keeps_a_bounded_record() {
 	const GROUPS: u64 = 400;
 	let (mut producer, _pool) = pooled_producer(0);
@@ -1729,13 +1700,11 @@ fn an_ask_split_by_late_arrivals_keeps_a_bounded_record() {
 /// The gap limit these tests give a reader in place of [`MAX_GAPS`](super::super::super::record::MAX_GAPS),
 /// which takes thousands of groups to pass. `resume`'s
 /// `unnamed_gaps_past_the_limit_end_a_front_reader` passes the real one.
-#[cfg(feature = "async")]
 const FEW_GAPS: u64 = 256;
 
 /// Read and report every group of a received feed whose groups sit two starts apart, naming the
 /// start between each two when `named`, until the reader fails. Returns how many it read, the most
 /// runs its record billed, and why it ended.
-#[cfg(feature = "async")]
 fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>) {
 	let (producer, pool) = pooled_producer(1 << 14);
 	producer.received();
@@ -1766,7 +1735,6 @@ fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>)
 /// retryable error once it remembers more such gaps than its limit, so its record stays
 /// bounded; one whose publisher names them reads on.
 #[test]
-#[cfg(feature = "async")]
 fn unnamed_gaps_past_the_limit_end_a_reader() {
 	let limit = FEW_GAPS;
 	let (read, most, err) = read_every_other_start(2 * limit, false);
@@ -1784,7 +1752,6 @@ fn unnamed_gaps_past_the_limit_end_a_reader() {
 /// either order, whether or not the reader reports drops or an upstream has yet to answer its fills: the cache accounts for each group still
 /// unread, and the track for each skip it forgot.
 #[test]
-#[cfg(feature = "async")]
 fn a_long_backlog_leaves_no_open_gap() {
 	// Past the skips the track retains, by more than the limit and what a count may lag it.
 	let groups = MAX_FINAL_RUNS as u64 + 2 * FEW_GAPS;
@@ -1832,7 +1799,6 @@ fn a_long_backlog_leaves_no_open_gap() {
 /// A backlog of groups with nothing named between them ends its reader too, whether or not its
 /// upstream ever answers a fill for them.
 #[test]
-#[cfg(feature = "async")]
 fn unnamed_gaps_in_a_backlog_end_its_reader() {
 	let groups = 3 * FEW_GAPS;
 	let (mut producer, _pool) = pooled_producer(1 << 40);
@@ -1865,7 +1831,6 @@ fn unnamed_gaps_in_a_backlog_end_its_reader() {
 /// The track accounts for a gap only once nothing there is still owed: a group evicted unread, or
 /// one its subscription alone dropped, is asked for again, and a verdict it holds is reported.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_is_given_only_once_nothing_there_is_owed() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.received();

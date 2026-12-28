@@ -183,7 +183,7 @@ pub struct TotalsConsumer {
 impl TotalsConsumer {
 	/// The next merged frame, or `None` once the announce stream ends (the
 	/// source origin went away).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<TotalsFrame>>> {
 		self.inner.poll_next(waiter)
 	}
@@ -198,7 +198,7 @@ pub struct BucketConsumer {
 impl BucketConsumer {
 	/// The next merged frame, each tier's [`Bucket`] keyed by tier label as in
 	/// [`BucketFrame::tiers`], or `None` once the announce stream ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<BTreeMap<String, Bucket>>>> {
 		self.inner.poll_next(waiter)
 	}
@@ -212,7 +212,7 @@ pub struct PresenceConsumer {
 
 impl PresenceConsumer {
 	/// The next merged frame, or `None` once the announce stream ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<PresenceFrame>>> {
 		self.inner.poll_next(waiter)
 	}
@@ -226,7 +226,7 @@ pub struct PrefixConsumer {
 
 impl PrefixConsumer {
 	/// The next merged frame, or `None` once the announce stream ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Result<Option<PrefixFrame>>> {
 		self.inner.poll_next(waiter)
 	}

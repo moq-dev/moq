@@ -198,7 +198,7 @@ impl Flow {
 	}
 
 	/// The next datagram, or `None` once the far end is done with the flow.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>, Error>> {
 		let mut buffer = ready!(self.recv.0.poll(waiter, |buffer| {
 			match buffer.held.is_empty() && buffer.end.is_none() {

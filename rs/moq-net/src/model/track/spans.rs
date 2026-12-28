@@ -21,7 +21,6 @@ pub(in crate::model) enum Rule {
 	/// receiving the group. `moq-cli` 0.22.0-0.22.4 closed each video group with an empty frame
 	/// at the next group's start, so a received group's later frames may reach the start above,
 	/// and a received group may start at the latest frame below, whichever arrives first.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Received,
 }
 

@@ -136,7 +136,7 @@ drop rule or `accounting_model.rs`:
   and key `0` (after `Drain`) on `max_age = 0 s` tracks, plus `klaw`
   `accounting_model` verification.
 - Verify:
-  - `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
+  - `just rs test -p moq-net --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
     under both default FIFO and `KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1` (twice
     in fresh processes).
   - `MOQ_CACHE_SEED=42 MOQ_CACHE_CASES=250`, `MOQ_CACHE_SEED=6 MOQ_CACHE_CASES=250`,

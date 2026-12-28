@@ -8,8 +8,7 @@
 //! - **Tracks**: Audio or video, supporting one or more renditions.
 //! - **Thumbnails**: Optional still images, read on demand with [thumbnail::Consumer].
 //!
-//! **0.22.x**. Install with `cargo add hang --features async` for `.await` on catalog
-//! and thumbnail reads. The feature is off by default.
+//! Install with `cargo add hang`.
 //!
 //! `hang` describes the renditions and how each frame carries encoded media.
 //! Use [moq-mux](https://docs.rs/moq-mux) to import or export media files and streams.

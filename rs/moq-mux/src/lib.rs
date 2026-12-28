@@ -7,13 +7,6 @@
 	)
 )]
 #![cfg_attr(not(test), warn(clippy::panic))]
-#![cfg_attr(
-	not(feature = "async"),
-	expect(
-		rustdoc::broken_intra_doc_links,
-		reason = "the docs link the async-only functions, which a poll-only build leaves out"
-	)
-)]
 
 //! Media muxers and demuxers for MoQ.
 //!
@@ -45,9 +38,6 @@
 //!   subscriber that arrives after the end still gets its tail.
 //! - [`Ingest`] is how a protocol gateway publishes what it ingests: max age,
 //!   allocator, and linger.
-//!
-//! The `poll_*` methods are always available. Enable the `async` feature for their generated
-//! async wrappers and the async constructors with no poll of their own; it is off by default.
 
 // The support `tests/` shares with the private tests names this crate as they do.
 #[cfg(test)]

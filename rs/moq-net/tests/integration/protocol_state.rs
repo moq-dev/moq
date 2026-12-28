@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A small seeded protocol state machine that keeps the cross-session operations together.
 //! Each step uses a real lite-07 session, so announce, subscribe, auth, failover, rejoin, and
 //! GOAWAY are checked in one sequence instead of multiplying every scenario by version.

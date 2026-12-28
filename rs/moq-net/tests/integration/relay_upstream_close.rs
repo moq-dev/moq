@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Finished tracks keep reaching a relay's existing subscribers after the publisher's
 //! session to the relay ends, cleanly or not.
 //!

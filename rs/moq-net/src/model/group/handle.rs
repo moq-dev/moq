@@ -115,7 +115,6 @@ impl std::ops::Deref for Handle {
 
 impl Handle {
 	/// Check a GROUP_END even while an in-flight frame owns the writer.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
 		self.check_end_under(&self.cache.spans(), end).map(|_| ())
 	}
@@ -139,12 +138,10 @@ impl Handle {
 		Ok(Origin::Unchecked)
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.state.read().wire().cloned()
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn set_wire(&self, mut wire: Wire) -> Result<()> {
 		let mut state = modify(&self.state)?;
 		// A head adopted before the header arrived holds the objects below the stream's.
@@ -157,7 +154,6 @@ impl Handle {
 		Ok(())
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn mark_gap(&self, id: u64, gap: Option<u64>) -> Result<()> {
 		if gap.is_some_and(|gap| gap > id) {
 			return Err(Error::MalformedTrack);
@@ -188,7 +184,6 @@ impl Handle {
 	}
 
 	/// Keep GROUP_FIN for replay through a relay, independently of a following status object.
-	#[cfg(feature = "async")]
 	pub(crate) fn set_group_fin(&self, end: u64, fields: super::super::object::Fields) -> Result<()> {
 		let mut state = modify(&self.state)?;
 		if state.relay.as_ref().is_some_and(|relay| relay.group_fin.is_some()) {
@@ -202,7 +197,6 @@ impl Handle {
 		Ok(())
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn group_fin(&self) -> Option<u64> {
 		self.state
 			.read()
@@ -213,7 +207,6 @@ impl Handle {
 			.map(|(end, _)| *end)
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn set_end_object(&self, fields: super::super::object::Fields) -> Result<()> {
 		let mut state = modify(&self.state)?;
 		if state.outcome.frames().is_some() || state.relay.as_ref().is_some_and(|relay| relay.end_object.is_some()) {
@@ -321,7 +314,6 @@ impl Handle {
 	/// the pool's eviction frees them, and its readers read `Error::Stream(StreamError::Evicted)`.
 	/// A reader of the track yet to take it asks for it again; see
 	/// [`track::TrackState::evict_received`].
-	#[cfg(feature = "async")]
 	pub(crate) fn evict_received(&self) {
 		let cached =
 			(self.cache.track()).is_some_and(|track| track::TrackState::evict_received(&track, self.start, self));
@@ -333,7 +325,6 @@ impl Handle {
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
 	/// reset with [`StreamError::Skip`] is the publisher's word that the group will never
 	/// exist, so the track records it skipped, as [`Producer::skip`] does.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_received(&self, err: Error) -> Result<()> {
 		let skipped = matches!(err, Error::Stream(StreamError::Skip));
 		self.close_aborted(Abort::Received(err))?;
@@ -369,7 +360,6 @@ impl Handle {
 	/// Abort the group with `err` unless it already holds every frame: the publisher gave
 	/// up a group still arriving, while one that finished here stays whole.
 	// Sessions cancel an unfinished FETCH while its writer belongs to its data stream.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_open(&self, err: Error) {
 		self.abort_unfinished(err);
 	}
@@ -613,19 +603,19 @@ impl Handle {
 	}
 
 	/// Whether this copy keeps a warm head below a shed gap.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(in crate::model) fn warm(&self) -> usize {
 		self.state.read().warm().len()
 	}
 
 	/// Where the run past the gap a shed left starts.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(in crate::model) fn tail_start(&self) -> usize {
 		self.state.read().held()
 	}
 
 	/// What this copy holds of frames `start..end`.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(in crate::model) fn content_range(&self, start: usize, end: usize) -> stats::Content {
 		self.state.read().content_range(start, end)
 	}
@@ -785,13 +775,11 @@ impl Handle {
 	}
 
 	/// Whether this copy stores compressed slices; see [`Producer::compressed`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
 		self.track.compressed() && !self.alive.meta
 	}
 
 	/// Whether this is a metadata copy, holding each frame's header alone.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_meta(&self) -> bool {
 		self.alive.meta
 	}
@@ -821,7 +809,6 @@ impl Handle {
 	/// Abort with `err` only while nothing consumes the group, returning whether it is
 	/// closed. Consumer creation and the check share a lock, so a reader arriving after
 	/// [`poll_unwanted`](Self::poll_unwanted) keeps the group alive instead of reading the abort.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_unwanted(&self, err: Error) -> bool {
 		match self.state.write_unwanted() {
 			kio::Unwanted::Idle(guard) if guard.returned.get().is_some_and(kio::Producer::wanted) => false,
@@ -947,7 +934,6 @@ impl Handle {
 	/// Mark this copy as back-cut at its current frame count (e.g., a lite-07 stream closed
 	/// with bare FIN at a Position End without GROUP_END), so whole-group fetches do not treat
 	/// it as covering frames past its current end.
-	#[cfg(feature = "async")]
 	pub(crate) fn bound_back(&self) {
 		if let Ok(mut state) = modify(&self.state)
 			&& state.range_end.is_none()
@@ -1291,7 +1277,6 @@ impl Handle {
 			info: self.info,
 			delivery: Arc::new(Delivery {
 				timescale: self.track.timescale,
-				#[cfg(feature = "async")]
 				ietf: self.track.ietf(),
 				created: self.alive.created,
 				stale_counted: AtomicBool::new(false),
@@ -1384,7 +1369,6 @@ impl Handle {
 
 	/// Stop an incoming stream on a group abort or a plain reader's lazy decode failure.
 	/// Only the receiver aborts its delivery. Track scans still observe the committed outcome.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_receive_error(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		let aborted = self.poll_aborted(waiter);
 		if aborted.is_pending()
@@ -1501,7 +1485,6 @@ impl Handle {
 	/// Ready once the group's outcome is final, finished included, or no reader is owed the
 	/// rest of it (see [`Self::poll_unowed`]): a cursor that admits it but has not picked it up
 	/// yet counts as one.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_released(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_closed(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1550,12 +1533,10 @@ impl Handle {
 
 /// Where a group ends, watched without reading it or keeping it wanted; see
 /// [`Consumer::end_watch`].
-#[cfg(feature = "async")]
 pub(crate) struct EndWatch {
 	pub(super) state: kio::ConsumerPassive<ChannelState>,
 }
 
-#[cfg(feature = "async")]
 impl EndWatch {
 	/// Where the group ends once its outcome is final: `None` unless it finished whole with
 	/// an end (see [`Producer::finish_at`]).
@@ -1627,7 +1608,7 @@ impl Demand {
 
 	/// [`wanted`](Self::wanted) once it differs from what this handle last returned:
 	/// immediately on the first call, then on each change. Errors once the group is closed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_wanted_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool>> {
 		loop {
 			if self.state.is_closed() {
@@ -1644,7 +1625,7 @@ impl Demand {
 	}
 
 	/// Resolves once the group's outcome is final: `Ok` once finished, or the abort error.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		settle(self.state.consume_passive().poll(waiter, |state| state.poll_outcome()))
 	}

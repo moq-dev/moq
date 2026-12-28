@@ -233,7 +233,6 @@ fn a_time_end_between_appended_groups_ends_either_read() {
 /// A received copy places and ends an ordered read between two groups only on what its feed
 /// proves: a hole it may still land waits, and the starts between skipped, as a
 /// SUBSCRIBE_SKIP says, place its start at the lower group and end it.
-#[cfg(feature = "async")]
 #[test]
 fn a_time_end_between_received_groups_ends_only_once_proven() {
 	let producer = received_producer(None);
@@ -257,7 +256,6 @@ fn a_time_end_between_received_groups_ends_only_once_proven() {
 /// A start past the live edge is a time, which the newest group contains until a later
 /// one starts: the cursor reads that group, then each one after it.
 #[test]
-#[cfg(feature = "async")]
 fn a_start_past_the_live_edge_reads_the_group_containing_it() {
 	let producer = track_producer("test", Info::timed());
 	for key in [0, 1000, 2000] {
@@ -281,7 +279,6 @@ fn a_start_past_the_live_edge_reads_the_group_containing_it() {
 /// later group arriving says nothing of one between. Meanwhile the reader reads the groups
 /// from the time, and the demand asks its upstream to place each time still waiting.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_places_a_time_start_once_it_knows() {
 	let from = |time| {
 		Subscription::default()
@@ -344,7 +341,6 @@ fn a_received_copy_places_a_time_start_once_it_knows() {
 /// Upstream refusing to place a time start fails only the readers waiting on it then, with
 /// its error, and they stop asking for it; a reader waiting on it later asks again.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_time_start_fails_only_the_readers_waiting_then() {
 	let from = |time| {
 		Subscription::default()
@@ -396,7 +392,6 @@ fn a_refused_time_start_fails_only_the_readers_waiting_then() {
 /// first failed reads that error even after a later refusal of the same time fails another
 /// reader, and each leaving takes only its own count.
 #[test]
-#[cfg(feature = "async")]
 fn a_second_refusal_of_a_time_start_keeps_the_first_ones_error() {
 	let from = |time| {
 		Subscription::default()
@@ -438,7 +433,6 @@ fn a_second_refusal_of_a_time_start_keeps_the_first_ones_error() {
 /// later frame passes the time or the group ends, which changes only the group: the start,
 /// an arrival read, and an ordered read parked on it all wake then and take the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_frame_or_end_placing_a_time_start_wakes_its_reads() {
 	enum Place {
 		Frame,
@@ -493,7 +487,6 @@ fn a_frame_or_end_placing_a_time_start_wakes_its_reads() {
 /// A refused time start places its reader's start, so a publisher waiting on that start
 /// goes on to the read, which fails with the refusal, finished copy or not.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_time_start_places_its_readers_start() {
 	for finish in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -523,7 +516,6 @@ fn a_refused_time_start_places_its_readers_start() {
 /// A reader replacing its ranges asks again for a time start upstream refused, even one it
 /// names again before its reads took the refusal.
 #[test]
-#[cfg(feature = "async")]
 fn new_ranges_ask_again_for_a_refused_time_start() {
 	let from = |time, end| {
 		Subscription::default()
@@ -558,7 +550,6 @@ fn new_ranges_ask_again_for_a_refused_time_start() {
 /// A time start's refusal wakes the demand's watchers with its lock released, since a
 /// watcher may read the demand inline from its wake.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_time_start_wakes_its_watchers_unlocked() {
 	struct Reenter {
 		subscriptions: SubscriptionsLock,
@@ -604,7 +595,6 @@ fn a_refused_time_start_wakes_its_watchers_unlocked() {
 /// the next group: the whole group never contains it. The End proves the span even once
 /// expiry forgets the skip its GROUP_END recorded.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_places_a_time_from_a_whole_groups_span() {
 	let from = |time| Subscription::default().with_ranges([Range::from(crate::track::Start::Time(time))]);
 	let start = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
@@ -647,7 +637,6 @@ fn a_received_copy_places_a_time_from_a_whole_groups_span() {
 /// the group's frames only once a frame passes the time or the group ends: its End may yet
 /// leave the time in a pause, where its upstream starts at the successor instead.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 	let start = |producer: &Producer, time| {
 		let from = Subscription::default().with_ranges([Range::from(crate::track::Start::Time(time))]);
@@ -728,7 +717,6 @@ fn a_stale_drop_places_no_time_start_past_a_held_group() {
 /// be placed, since the group containing the time may still land below it: it reads that
 /// group first, with no gap, once the publisher's answer and the group arrive.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_waits_for_its_time_start_to_be_placed() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -756,7 +744,6 @@ fn an_ordered_read_waits_for_its_time_start_to_be_placed() {
 /// still place at it: neither it nor a gap past it goes out until the start places, then
 /// it is handed out if the start lands at it, else passed.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_waits_for_a_time_start_that_may_place_at_it() {
 	for (placed, gap) in [(2, false), (4, true)] {
 		let producer = track_producer("test", Info::timed());
@@ -799,7 +786,6 @@ fn a_held_group_waits_for_a_time_start_that_may_place_at_it() {
 /// A group held behind a gap fails with a refusal of an update's time start, as every
 /// read does until the ranges change, rather than being handed out, and stays held for them.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_fails_with_a_time_starts_refusal() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -833,7 +819,6 @@ fn a_held_group_fails_with_a_time_starts_refusal() {
 }
 
 /// Cache a finished one-frame group a received copy fetched, which marks no live edge.
-#[cfg(feature = "async")]
 fn write_fetched(producer: &Producer, key: u64) {
 	let handler = producer.requests();
 	let _fetching = producer.consume().fetch_group(key, None);
@@ -848,7 +833,6 @@ fn write_fetched(producer: &Producer, key: u64) {
 /// A held group whose live join never places ends the read once the track closes: no live
 /// group can place it any more, so the read neither hands it out nor waits forever.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_ends_the_read_once_the_track_closes_unplaced() {
 	let producer = untimed_producer();
 	producer.received();
@@ -887,7 +871,6 @@ fn a_skip_records_its_group_unless_the_copy_already_ended() {
 /// Once the track closes, a held group's unplaced live join holds back none of the groups
 /// another range covers past it: nothing places the join any more.
 #[test]
-#[cfg(feature = "async")]
 fn a_closed_track_releases_groups_past_a_held_group_its_join_never_placed() {
 	let producer = untimed_producer();
 	producer.received();
@@ -920,7 +903,6 @@ fn a_closed_track_releases_groups_past_a_held_group_its_join_never_placed() {
 /// unfinished rather than finished, ends the read as the drop did: the join is open-ended, so it
 /// reaches past where the drop cut the track (see `TrackState::read_end`), and never ends cleanly.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_its_fills_never_placed_ends_the_read_with_a_drop() {
 	let producer = untimed_producer();
 	producer.received();
@@ -953,7 +935,6 @@ fn a_held_group_its_fills_never_placed_ends_the_read_with_a_drop() {
 /// every key. The read ends as the track did, keeping the held group for a widening to read
 /// ahead of the later one.
 #[test]
-#[cfg(feature = "async")]
 fn a_closed_track_keeps_a_held_group_its_fills_never_placed() {
 	let producer = untimed_producer();
 	producer.received();
@@ -992,7 +973,6 @@ fn a_closed_track_keeps_a_held_group_its_fills_never_placed() {
 /// A group an ordered read peeks and parks on, owing a group below it, stays owed to the
 /// read: ingest paces on it rather than shedding the front frames the read will take.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_an_ordered_read_parks_before_stays_owed() {
 	let producer = received_producer(None);
 	let mut ordered = producer
@@ -1009,7 +989,6 @@ fn a_group_an_ordered_read_parks_before_stays_owed() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn given_back_group_stays_paced() {
 	let producer = received_producer(None);
 	let mut reader = producer.subscribe(replay());
@@ -1031,7 +1010,6 @@ fn given_back_group_stays_paced() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn given_back_group_stays_paced_after_another_reader_leaves() {
 	let producer = received_producer(None);
 	let mut first = producer.subscribe(replay());
@@ -1056,7 +1034,6 @@ fn given_back_group_stays_paced_after_another_reader_leaves() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn given_back_group_waits_for_each_returning_reader() {
 	let producer = received_producer(None);
 	let mut first = producer.subscribe(replay());
@@ -1080,7 +1057,6 @@ fn given_back_group_waits_for_each_returning_reader() {
 /// A group an arrival read skips as stale is owed to no reader that passed it: ingest stops
 /// pacing on it rather than waiting for a read that will never come.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_an_arrival_read_skips_as_stale_stops_pacing() {
 	let producer = received_producer(Info::timed());
 	let mut reader = producer.subscribe(session().with_max(Duration::from_millis(500)));
@@ -1101,7 +1077,6 @@ fn a_group_an_arrival_read_skips_as_stale_stops_pacing() {
 /// An ordered read owed a missing group, with only frameless headers above it, wakes on the
 /// first frame that puts the group past its budget in media time, the wall clock held still.
 #[test]
-#[cfg(feature = "async")]
 fn a_successors_first_frame_wakes_an_ordered_read_owed_a_gap() {
 	// Group 0 evicted leaves the owed group below the oldest group cached.
 	for evicted in [false, true] {
@@ -1140,7 +1115,6 @@ fn a_successors_first_frame_wakes_an_ordered_read_owed_a_gap() {
 /// its own, so the held group is passed rather than holding back a group another range
 /// covers.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_groups_successor_rules_out_a_time_start_past_it() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1164,7 +1138,6 @@ fn a_held_groups_successor_rules_out_a_time_start_past_it() {
 /// A group held behind a gap is passed once an update's time start, still waiting, lies
 /// at or past where the group is known to end: it falls in a later group.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_a_waiting_time_start_lies_past_is_passed() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1191,7 +1164,6 @@ fn a_held_group_a_waiting_time_start_lies_past_is_passed() {
 }
 
 /// A subscription of one range starting at `time`, held without a max delay.
-#[cfg(feature = "async")]
 fn from_time(time: u64) -> Subscription {
 	Subscription::default()
 		.with_ranges([Range::from(crate::track::Start::Time(time))])
@@ -1202,7 +1174,6 @@ fn from_time(time: u64) -> Subscription {
 /// group, so an ordered read from it holds no later group back. A time folded into the
 /// range keeps waiting, since the range says nothing of it.
 #[test]
-#[cfg(feature = "async")]
 fn an_empty_range_holds_back_no_later_group() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1235,7 +1206,6 @@ fn an_empty_range_holds_back_no_later_group() {
 /// A local track places a time start at the group containing it even once the cache
 /// evicted that group: an older group the cache happens to keep never stands in for it.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_time_start_ignores_an_older_group_kept_past_an_evicted_one() {
 	let read = |evicted: &[u64]| -> Vec<u64> {
 		let mut producer = track_producer("test", Info::timed());
@@ -1270,7 +1240,6 @@ fn a_local_time_start_ignores_an_older_group_kept_past_an_evicted_one() {
 /// A group stays stale once the cache evicts its successor: the evicted one still bounds
 /// its reach, rather than the next group the cache happens to keep.
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_successor_still_bounds_the_reach() {
 	let read = |evicted: bool| {
 		let producer = track_producer("test", Info::timed());
@@ -1294,7 +1263,6 @@ fn an_evicted_successor_still_bounds_the_reach() {
 /// A reader whose runs skip a cached group is bounded by its own successor once the cache
 /// evicts it, past an evicted group it does not serve.
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 	let read = |evicted: bool| {
 		let producer = track_producer("test", Info::timed());
@@ -1323,7 +1291,6 @@ fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 /// either eviction order: the index keeps the lowest stamped group in the gap. That holds
 /// whether or not the reader's ranges cover the evicted group.
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 	let read = |order: [u64; 2], ends: &[Option<u64>]| {
 		let producer = track_producer("test", Info::timed());
@@ -1352,7 +1319,6 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 
 /// Joining cache gaps retains the lowest departed stamp in either eviction order.
 #[test]
-#[cfg(feature = "async")]
 fn a_gap_keeps_the_lowest_departed_stamp_in_any_order() {
 	let read = |producer: &Producer, max: Duration| {
 		let mut subscriber = producer.subscribe(
@@ -1526,7 +1492,6 @@ fn a_walk_finds_what_a_fresh_search_does() {
 /// later frames run past it, a copy received from past its first frame and so never checked
 /// against its neighbors, moves the start nowhere.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_ignores_an_evicted_older_group_running_past_the_edge() {
 	let read = |evicted: bool| {
 		let producer = track_producer("test", Info::timed());
@@ -1562,7 +1527,6 @@ fn a_join_ignores_an_evicted_older_group_running_past_the_edge() {
 /// A fetched copy of a departed group keeps its departure, so letting that copy go leaves
 /// only the lowest departure in the merged gap.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn evicting_a_refetched_departure_compacts_its_gap() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1586,7 +1550,6 @@ async fn evicting_a_refetched_departure_compacts_its_gap() {
 /// bounds: the range's wire end, or none past it, leaves it no group to wait for. Here the
 /// publisher holds only 66, so a reader asking `Time(10)..Time(20)` and `Time(66)..` reads it.
 #[test]
-#[cfg(feature = "async")]
 fn an_empty_bounded_range_holds_back_no_later_range() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1612,7 +1575,6 @@ fn an_empty_bounded_range_holds_back_no_later_range() {
 
 /// A disjoint drop before an unknown feed's first arrival does not lower its tail floor.
 #[test]
-#[cfg(feature = "async")]
 fn a_drop_does_not_lower_an_unknown_feed_floor() {
 	let producer = received_producer(Info::timed());
 	write_group(&producer, 4000);
@@ -1623,7 +1585,6 @@ fn a_drop_does_not_lower_an_unknown_feed_floor() {
 /// A new upstream subscription forgets the drops its predecessor made for itself alone:
 /// the new one may deliver those groups.
 #[test]
-#[cfg(feature = "async")]
 fn a_new_subscription_forgets_its_predecessors_drops() {
 	let producer = received_producer(Info::timed());
 	write_group(&producer, 0);
@@ -1635,7 +1596,6 @@ fn a_new_subscription_forgets_its_predecessors_drops() {
 
 /// An answer below the requested time may name a key the subscription then drops.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_passes_its_dropped_time_start() {
 	let mut producer = received_producer(Info::timed());
 	producer.anchored();
@@ -1658,7 +1618,6 @@ fn an_ordered_read_passes_its_dropped_time_start() {
 /// Before lite-07 the floor is the requested key, even if a previous group is cached.
 /// A second bounded lookup can miss too, without waiting on the later live group.
 #[test]
-#[cfg(feature = "async")]
 fn a_key_only_copy_settles_both_ticks_of_a_pause() {
 	let mut producer = received_producer(Info::timed());
 	producer.starts_at_keys();
@@ -1677,7 +1636,6 @@ fn a_key_only_copy_settles_both_ticks_of_a_pause() {
 /// upstream answers the range asked from that time: an ordered read goes on rather than
 /// wait for a group that came and went.
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_start_group_still_places_a_time_start() {
 	let (mut producer, _pool) = pooled_producer(2_000);
 	producer.received();
@@ -1713,7 +1671,6 @@ fn an_evicted_start_group_still_places_a_time_start() {
 /// A time start is history, so no clock gives up on the group a waiting one resolves to: an
 /// ordered read holds until the copy places the time, however old the later group it holds.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_waiting_time_start_holds_a_read_whatever_its_age() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1746,7 +1703,6 @@ async fn a_waiting_time_start_holds_a_read_whatever_its_age() {
 /// A waiting time start below an ordered read's own floor holds nothing: the group
 /// containing its time starts at or before it, which the read never hands out.
 #[test]
-#[cfg(feature = "async")]
 fn a_waiting_time_start_below_the_read_floor_holds_nothing() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1770,7 +1726,6 @@ fn a_waiting_time_start_below_the_read_floor_holds_nothing() {
 /// the floor through the time is accounted for: the group containing it lies below the floor,
 /// which the read never hands out.
 #[test]
-#[cfg(feature = "async")]
 fn a_waiting_time_start_holds_no_gap_once_nothing_past_the_floor_may_contain_it() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1803,7 +1758,6 @@ fn a_waiting_time_start_holds_no_gap_once_nothing_past_the_floor_may_contain_it(
 /// Upstream's answer naming a group places no time once that group is retracted: a reader asks
 /// again, and the session hears of it though the demand reads the same.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_retracted_answer_places_no_time() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1845,7 +1799,6 @@ async fn a_retracted_answer_places_no_time() {
 /// the time waits for it. A group landing among those keys places nothing either: the rest of
 /// them may still hold a later one, so the time waits for its upstream's answer.
 #[test]
-#[cfg(feature = "async")]
 fn a_narrower_stale_verdict_leaves_a_time_start_waiting() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1876,7 +1829,6 @@ fn a_narrower_stale_verdict_leaves_a_time_start_waiting() {
 /// cap keeps it from the newer groups the verdict rests on. The read asks the run again, and
 /// a gap above it holds until that answer comes.
 #[test]
-#[cfg(feature = "async")]
 fn a_capped_read_asks_a_stale_run_again_before_passing_a_gap_above() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1909,7 +1861,6 @@ fn a_capped_read_asks_a_stale_run_again_before_passing_a_gap_above() {
 /// the read waiting on it once that read widens its budget, even while the gap is still
 /// queued behind an owed group: nothing is asked again.
 #[test]
-#[cfg(feature = "async")]
 fn a_widened_read_keeps_its_fills_stale_refusal() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1941,7 +1892,6 @@ fn a_widened_read_keeps_its_fills_stale_refusal() {
 /// A skip forgotten into the feed's accounting no longer links the groups on either side,
 /// so a time start between them waits for its upstream's answer even once both are held.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_skip_is_no_group_to_place_a_time_start_from() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1986,7 +1936,6 @@ fn a_forgotten_skip_is_no_group_to_place_a_time_start_from() {
 /// under that range's budget, or the copy may have evicted it. The reader keeps asking for
 /// a range of its own until its answer places it.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_places_no_time_start_by_another_range() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -2021,7 +1970,6 @@ fn a_received_copy_places_no_time_start_by_another_range() {
 /// containing that time unless it starts there, so where the range starts waits on nothing
 /// a lite-07 copy has yet to place. Without the floor, it waits.
 #[test]
-#[cfg(feature = "async")]
 fn a_floor_at_a_time_start_waits_on_no_placing() {
 	let from = |time| {
 		Subscription::default()
@@ -2046,7 +1994,6 @@ fn a_floor_at_a_time_start_waits_on_no_placing() {
 /// join: the end stops further answers, not one already given. A group below the end is
 /// still missing, so nothing says what is older, and without it the join would wait.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_takes_an_answer_landing_after_its_end() {
 	let past = Subscription::default().with_ranges([Range::from(Start::live(Some(Duration::from_secs(1))))]);
 	let mut producer = track_producer("test", Info::default());
@@ -2071,7 +2018,6 @@ fn a_received_copy_takes_an_answer_landing_after_its_end() {
 /// A time start is the group containing it, the newest starting at or before it, and a
 /// time end includes the group containing it.
 #[test]
-#[cfg(feature = "async")]
 fn time_anchors_resolve_against_the_keys() {
 	let producer = track_producer("test", Info::timed());
 	for key in [0, 1000, 2000, 3000] {
@@ -2099,7 +2045,6 @@ fn time_anchors_resolve_against_the_keys() {
 /// at the next group, even before that group exists, and a time end there stops after the
 /// whole group. A group with no End spans up to the next start, as before.
 #[test]
-#[cfg(feature = "async")]
 fn time_anchors_resolve_against_group_spans() {
 	let producer = track_producer("test", Info::timed());
 	let append = |start: u64, end: Option<u64>| {
@@ -2153,7 +2098,6 @@ fn time_anchors_resolve_against_group_spans() {
 /// a time start inside it names it. The range is open, since a bounded read takes whole
 /// groups only.
 #[test]
-#[cfg(feature = "async")]
 fn a_partial_group_starts_at_its_key() {
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);
@@ -2170,7 +2114,6 @@ fn a_partial_group_starts_at_its_key() {
 /// A time start resolves on keys alone: groups opened before their first frames are read
 /// from the one containing it.
 #[test]
-#[cfg(feature = "async")]
 fn a_time_start_needs_no_frame() {
 	for order in [Order::Ascending, Order::Descending] {
 		let producer = track_producer("test", Info::timed());
@@ -2192,7 +2135,6 @@ fn a_time_start_needs_no_frame() {
 /// A time end settles on keys alone: a group opened before its first frame is inside the
 /// end or past it by its key.
 #[test]
-#[cfg(feature = "async")]
 fn a_time_end_needs_no_frame() {
 	let producer = track_producer("test", Info::timed());
 	let _groups: Vec<_> = [0, 400, 600]
@@ -2214,7 +2156,6 @@ fn a_time_end_needs_no_frame() {
 
 /// A scale-less track's keys are bare units, so a time anchor reads them as they are.
 #[test]
-#[cfg(feature = "async")]
 fn an_untimed_track_reads_time_anchors_as_keys() {
 	let producer = untimed_producer();
 	for key in [0, 5, 10, 15] {

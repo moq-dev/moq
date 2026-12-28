@@ -43,7 +43,7 @@ impl std::fmt::Debug for Dialing {
 
 impl Dialing {
 	/// The flow, once the acceptor takes it. Ready once.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accepted(&mut self, waiter: &kio::Waiter) -> Poll<Result<Flow, Error>> {
 		Poll::Ready(match ready!(self.awaited.poll(waiter)) {
 			Verdict::Accepted => self.flow.take().ok_or(Error::Closed),
@@ -158,7 +158,7 @@ impl Acceptor {
 	}
 
 	/// The next flow dialed to the prefix.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accept(&self, waiter: &kio::Waiter) -> Poll<Incoming> {
 		match ready!(self.queue.poll_pop(waiter)) {
 			Ok(incoming) => Poll::Ready(incoming),
@@ -320,7 +320,7 @@ impl Switch {
 	///
 	/// Ready once the way is known, at once unless the claims behind a route are still arriving.
 	/// A client dials its [`Port`] instead, which waits to hear of no claim.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_dial(&self, dial: &Dial, waiter: &kio::Waiter) -> Poll<Result<Dialing, Error>> {
 		dial.check()?;
 		let mut dial = dial.clone();

@@ -1,5 +1,4 @@
 //! Compile these downstream futures at Rust's default recursion limit.
-#![cfg(feature = "async")]
 
 fn require_send(_: impl Send) {}
 

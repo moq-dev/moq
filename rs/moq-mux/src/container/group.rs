@@ -62,7 +62,7 @@ impl<F: Container> GroupConsumer<F> {
 	///
 	/// Frames that precede a failed read or decode are returned before the error, which ends the
 	/// group: nothing after it is read.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Frame>, F::Error>> {
 		// Peek past an untimed video frame for a marker or successor that times it, but only
 		// at what has already landed: a live group returns the frame now rather than waiting.

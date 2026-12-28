@@ -42,7 +42,7 @@ impl<E: CatalogExt> Consumer<E> {
 	///
 	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing; see
 	/// [`hang::catalog::Consumer::poll_info`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
 		self.inner.poll_info(waiter).map(|info| info.map_err(lift))
 	}
@@ -56,14 +56,14 @@ impl<E: CatalogExt> Consumer<E> {
 	/// `broadcast` reference or echo prefix walks above the root, rejecting the whole catalog
 	/// (see [`hang::catalog::Consumer::poll_next`]). A transport failure is
 	/// [`Error::Moq`](crate::Error::Moq).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		self.inner.poll_next(waiter).map(|next| next.map_err(lift))
 	}
 
 	/// Wait until every update the track is known to hold was read, or the track ended; see
 	/// [`hang::catalog::Consumer::poll_caught_up`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.poll_caught_up(waiter)
 	}

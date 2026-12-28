@@ -13,14 +13,8 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# Generated async wrappers for the poll methods, and the async constructors and helpers with no
-# poll of their own. Enable where you `.await` them.
-async = ["kio/async", "moq-net/async", "hang/async", "moq-json/async"]
 # Exposes the media parsers' fuzz target bodies and seeds to the `fuzz/` harness through the
 # `fuzz` module. Off by default.
 _fuzz = []
@@ -57,8 +51,6 @@ anyhow = { workspace = true }
 futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
-# Compile the async API used by the tests, benches, and examples.
-moq-mux = { path = ".", features = ["async"] }
 # Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
 # unanswered, as an archive does before it lists its store.
 moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }

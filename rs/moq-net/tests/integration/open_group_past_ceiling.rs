@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A track whose newest group stays open past its publisher's cache ceiling, above history
 //! stale under it, still reaches a reader two relays away that asks from the oldest group.
 

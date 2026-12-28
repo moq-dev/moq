@@ -11,7 +11,7 @@ description: Core MoQ pub/sub layer in Rust
 Transport-agnostic live pub/sub implementing [moq-lite](/concept/moq-lite) and IETF `moq-transport` behind one API. Media lives above it in [`hang`](/lib/rs/hang).
 
 ```bash
-cargo add moq-net --features async
+cargo add moq-net
 cargo add moq-tokio anyhow
 cargo add tokio --features macros,rt-multi-thread
 ```
@@ -73,6 +73,6 @@ To publish or subscribe over the network, attach a session to the origin with [m
 - **Group errors are gaps**: an error from reading a group belongs to that group alone; keep reading the next group. An error from the track reader ends the track, except a refused time-start lookup, which changing the subscription's ranges asks again. Never match on error variants.
 - **In-band auth** lets you inspect granted [prefixes](/concept/moq-lite#grants-and-listings) and renew tokens through `session.auth()`. To require it, pass the result of [`Versions::default().supporting(Version::has_auth)`](https://docs.rs/moq-net/latest/moq_net/struct.Versions.html#method.supporting) to `Client::with_versions` after handling `None` (no compatible version).
 - **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, and requests for that broadcast are refused. Pending token answers settle before the check.
-- **Runtime-agnostic**: default features provide `poll_*` APIs and `transport::memory::pair` for in-process testing; enable `async` for `.await` helpers and `Reconnect`.
+- **Runtime-agnostic**: drive sessions and origins from any executor through the `poll_*` APIs or their `async` twins, and test in process with `transport::memory::pair`.
 
 See the [Rust quick start](/lib/rs/#quick-start), [docs.rs/moq-net](https://docs.rs/moq-net), and the TypeScript twin [`@moq/net`](/lib/js/net).

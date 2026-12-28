@@ -2,10 +2,6 @@
 
 use std::{task::Poll, time::Duration};
 
-/// `moq_net::session::Limits::default().live_edges`, which only exists with moq-net's `async`
-/// feature; a test holds the two equal.
-const LIVE_EDGES: u64 = 256 << 20;
-
 /// How a gateway publishes what it ingests: the media tracks' max age, the allocator they
 /// claim on, what their newest groups may hold, and how long a cleanly ended broadcast stays up.
 ///
@@ -76,7 +72,7 @@ impl Default for Ingest {
 			echo: None,
 			max_age: Some(hang::container::MAX_AGE),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
-			live_edges: Some(LIVE_EDGES),
+			live_edges: moq_net::session::Limits::default().live_edges,
 			linger: crate::Linger::DEFAULT,
 			stop: Stop::default(),
 		}
@@ -112,7 +108,7 @@ impl Stop {
 	}
 
 	/// Resolves once the signal fires.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_stopped(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.0
 			.poll_ref(

@@ -235,7 +235,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Write the entire `Buf` to the stream.
 	///
 	/// NOTE: This can avoid performing a copy when using `Bytes`.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_write_all<Buf: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut Buf) -> Poll<Result<(), Error>> {
 		while buf.has_remaining() {
 			ready!(self.poll_write(waiter, buf))?;
@@ -357,7 +357,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	}
 
 	/// Resolves once the peer stops the unfinished stream, or it dies.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		self.poll_settle(waiter);
 		let closed = ready!(self.stream.as_mut().unwrap().poll_closed(waiter));
@@ -397,7 +397,6 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	}
 }
 
-#[cfg(feature = "async")]
 impl<V> Writer<crate::transport::boxed::SendStream, V> {
 	/// From now on, every reset of the stream, a preemption or a drop included, still delivers
 	/// the bytes it took so far. Call it once they are flushed.
@@ -434,7 +433,6 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 }
 
 /// What the peer still learns from a stream that ended early.
-#[cfg(feature = "async")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamFate {
 	/// [`Writer::hold`] marked the bytes every reset still delivers.
@@ -445,7 +443,6 @@ pub(crate) struct StreamFate {
 	pub preempted: bool,
 }
 
-#[cfg(feature = "async")]
 impl StreamFate {
 	fn of(stream: &crate::transport::boxed::SendStream) -> Self {
 		Self {
@@ -688,7 +685,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes + Clone> Flushing<S, 
 	}
 }
 
-#[cfg(all(feature = "async", feature = "_kixel"))]
+#[cfg(feature = "_kixel")]
 impl<V: StreamCodes + Clone> Flushing<crate::transport::boxed::SendStream, V> {
 	/// [`Self::poll`], saying on failure what the peer has of the stream.
 	pub fn poll_tracked(
@@ -792,7 +789,6 @@ impl<S: crate::transport::poll::SendStream, V> Closing<S, V> {
 	}
 }
 
-#[cfg(feature = "async")]
 impl<V: StreamCodes> Closing<crate::transport::boxed::SendStream, V> {
 	/// [`Self::poll`], saying on failure what the peer has of the stream.
 	pub(crate) fn poll_tracked(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), (Error, StreamFate)>> {

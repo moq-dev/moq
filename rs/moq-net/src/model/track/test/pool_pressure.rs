@@ -161,7 +161,6 @@ fn a_shrink_evicts_stale_groups_behind_fresh_ones() {
 /// A plain reader inflating a finished compressed track pays the debt its inflated copies
 /// add, though no writer is left to: the pool returns to its capacity.
 #[test]
-#[cfg(feature = "async")]
 fn inflating_settles_the_pool_debt() {
 	let capacity = 1 << 20;
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
@@ -201,7 +200,6 @@ fn inflating_settles_the_pool_debt() {
 
 /// The latest group is never in the eviction order, so it survives any budget.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn latest_group_never_evicted() {
 	// Far too small for even one group: the latest survives anyway.
 	let (mut producer, pool) = pooled_producer(100);
@@ -222,7 +220,6 @@ async fn latest_group_never_evicted() {
 /// their session's live-edge budget, however small the pool: the session pays with its
 /// oldest live edges, and another session's are untouched.
 #[test]
-#[cfg(feature = "async")]
 fn a_session_pays_for_its_live_edges() {
 	const FRAME: usize = 10_000;
 	const TRACKS: usize = 200;
@@ -282,7 +279,6 @@ fn a_session_pays_for_its_live_edges() {
 /// A live join on a copy whose live edge its session shed is placed as before: the shed
 /// group still marks where the edge is, so the history below it never reads as newest.
 #[test]
-#[cfg(feature = "async")]
 fn a_shed_live_edge_never_rewinds_a_live_join() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(1 << 20));
@@ -306,7 +302,6 @@ fn a_shed_live_edge_never_rewinds_a_live_join() {
 /// An edge the session shed that receives more frames is offered again: a later write
 /// past the budget sheds it a second time, rather than leaving it to grow unchecked.
 #[test]
-#[cfg(feature = "async")]
 fn a_shed_live_edge_that_grows_is_shed_again() {
 	const FRAME: usize = 10_000;
 	let pool = cache::Pool::unbounded();
@@ -339,7 +334,6 @@ fn a_shed_live_edge_that_grows_is_shed_again() {
 /// edge first even when it is newer, a subscriber's priority over the publisher's, and
 /// the older of two equal edges.
 #[test]
-#[cfg(feature = "async")]
 fn a_session_sheds_its_lowest_priority_edge_first() {
 	const FRAME: usize = 10_000;
 	let pool = cache::Pool::unbounded();
@@ -373,7 +367,6 @@ fn a_session_sheds_its_lowest_priority_edge_first() {
 /// groups on its lowest-ranked tracks mid-pass never uses up the pass before it reaches
 /// a lower-ranked edge than the writer's that covers the excess.
 #[test]
-#[cfg(feature = "async")]
 fn edges_moved_during_a_reclaim_wait_for_the_next() {
 	const FRAME: usize = 8_000;
 	let pool = cache::Pool::unbounded();
@@ -419,7 +412,6 @@ fn edges_moved_during_a_reclaim_wait_for_the_next() {
 /// a higher-priority edge whose reader caught up sheds what it read, and a lower one
 /// whose reader lags keeps its frame.
 #[test]
-#[cfg(feature = "async")]
 fn taken_frames_pay_before_owed_ones() {
 	const FRAME: usize = 10_000;
 	let pool = cache::Pool::unbounded();
@@ -455,7 +447,6 @@ fn taken_frames_pay_before_owed_ones() {
 /// A high-priority catalog a viewer read, then more unread media than a 25 kB session holds,
 /// returning whether a late viewer still reads the catalog and how many media frames are left.
 /// `refill` serves every track's fills, and `stays` keeps the first viewer subscribed.
-#[cfg(feature = "async")]
 fn catalog_then_media(refill: bool, stays: bool) -> (bool, usize) {
 	const FRAME: usize = 10_000;
 	let pool = cache::Pool::unbounded();
@@ -508,7 +499,6 @@ fn catalog_then_media(refill: bool, stays: bool) -> (bool, usize) {
 /// its viewer took, which nothing upstream could bring back for a later viewer, whether or not
 /// that viewer is still there.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_publisher_keeps_its_catalog_last() {
 	for stays in [true, false] {
 		assert_eq!(catalog_then_media(false, stays), (true, 1), "stays: {stays}");
@@ -518,7 +508,6 @@ fn a_local_publisher_keeps_its_catalog_last() {
 /// A copy a handler refills, as a relay's of its client's track is, keeps shedding what its
 /// readers took first: a late viewer has the catalog fetched again.
 #[test]
-#[cfg(feature = "async")]
 fn a_refilled_copy_sheds_its_taken_catalog_first() {
 	assert_eq!(catalog_then_media(true, true), (false, 2));
 }
@@ -528,7 +517,6 @@ fn a_refilled_copy_sheds_its_taken_catalog_first() {
 /// included, so a plain read of them is evicted; one that had caught up keeps its decoder, whose
 /// fixed cost never bills the session, for the frames still to come.
 #[test]
-#[cfg(feature = "async")]
 fn a_shed_compressed_edge_inflates_nothing() {
 	for caught_up in [false, true] {
 		let info = Info::timed().with_compression(Compression::Deflate);
@@ -576,7 +564,6 @@ fn a_shed_compressed_edge_inflates_nothing() {
 /// Only reads of the live edge list its track for a reclaim, and the listing goes when the
 /// edge moves: a reclaim never visits a track for frames taken from an older group.
 #[test]
-#[cfg(feature = "async")]
 fn only_live_edge_reads_list_a_track() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(1 << 30));
@@ -603,7 +590,6 @@ fn only_live_edge_reads_list_a_track() {
 /// A fetched copy of the live edge that another copy displaced from its slot lists nothing
 /// when read: a reclaim visits only the slot's copies, so it would find nothing to shed.
 #[test]
-#[cfg(feature = "async")]
 fn a_displaced_copys_reads_list_nothing() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(1 << 30));
@@ -643,7 +629,6 @@ fn a_displaced_copys_reads_list_nothing() {
 /// task inline, and a task that settles a write on the same session would reclaim again
 /// and wait on that lock forever. Here a reclaim's taken-frame shed wakes a parked writer.
 #[test]
-#[cfg(feature = "async")]
 fn a_reclaim_wakes_nothing_under_its_lock() {
 	struct Probe {
 		edges: cache::Edges,
@@ -688,7 +673,6 @@ fn a_reclaim_wakes_nothing_under_its_lock() {
 }
 
 /// The stored slices a publisher of a compressed group would send.
-#[cfg(feature = "async")]
 fn stored_slices(info: &Info) -> arrayvec::ArrayVec<frame::Object, 4> {
 	let source = track_producer("source", info.clone());
 	let mut written = source.create_empty(group::Info { start: 0 }).unwrap();
@@ -709,7 +693,6 @@ fn stored_slices(info: &Info) -> arrayvec::ArrayVec<frame::Object, 4> {
 }
 
 /// Receive one stored slice into `group`, as a subscriber does.
-#[cfg(feature = "async")]
 fn ingest_slice(group: group::Producer, object: &frame::Object) -> group::Producer {
 	let mut frame = group
 		.create_object(frame::Header {
@@ -728,7 +711,6 @@ fn ingest_slice(group: group::Producer, object: &frame::Object) -> group::Produc
 /// A frame still arriving on a shed edge cannot be shed, so its copy is aborted: a
 /// publisher leaving frames unfinished cannot hold their bytes past the budget.
 #[test]
-#[cfg(feature = "async")]
 fn a_shed_live_edge_still_receiving_a_frame_is_aborted() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(15_000));
@@ -756,7 +738,6 @@ fn a_shed_live_edge_still_receiving_a_frame_is_aborted() {
 
 /// A live edge leaving the cache stops billing its session, though a writer still holds it.
 #[test]
-#[cfg(feature = "async")]
 fn an_uncached_live_edge_stops_billing_the_session() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(1 << 30));
@@ -773,7 +754,6 @@ fn an_uncached_live_edge_stops_billing_the_session() {
 
 /// Two copies of a live edge's group sharing frame 1, the one received from frame 1
 /// having written it first, with frames of `frame` bytes.
-#[cfg(feature = "async")]
 fn shared_live_edge(frame: usize) -> (Arc<broadcast::Info>, Producer, group::Producer, group::Producer) {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(1 << 30));
@@ -806,7 +786,6 @@ fn shared_live_edge(frame: usize) -> (Arc<broadcast::Info>, Producer, group::Pro
 /// that copy aborting leaves the frames billed while the live edge still holds them, even
 /// frames smaller than the fixed overhead the aborted copy releases.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_edge_keeps_billing_frames_an_aborted_sibling_wrote() {
 	const FRAME: usize = 100;
 	let (broadcast, _producer, first, head) = shared_live_edge(FRAME);
@@ -824,7 +803,6 @@ async fn a_live_edge_keeps_billing_frames_an_aborted_sibling_wrote() {
 /// A live edge's sibling copies leaving the cache together stop billing the session,
 /// though writers still hold both.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn uncached_sibling_live_edges_stop_billing_the_session() {
 	let (broadcast, producer, first, head) = shared_live_edge(10_000);
 	assert!(broadcast.edges.used() >= 30_000);
@@ -836,7 +814,6 @@ async fn uncached_sibling_live_edges_stop_billing_the_session() {
 /// A session with one live edge past its budget sheds that edge's older frames, keeping
 /// the newest of the open group being written.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_lone_live_edge_sheds_down_to_its_newest_frame() {
 	let pool = cache::Pool::unbounded();
 	let broadcast = session_broadcast(&pool, Some(25_000));
@@ -857,17 +834,14 @@ async fn a_lone_live_edge_sheds_down_to_its_newest_frame() {
 	drop((group, next, producer));
 }
 
-#[cfg(feature = "async")]
 const FETCH_REFRESH_PAYLOAD: usize = 3_000;
 // Hold three complete groups so pressure starts on the append after the fetch.
-#[cfg(feature = "async")]
 const FETCH_REFRESH_CAPACITY: u64 = 3 * (cache::ENTRY_OVERHEAD + FETCH_REFRESH_PAYLOAD as u64);
 
 /// A FETCH cache hit refreshes the group's access time: anything accessed more
 /// recently than the pool-wide average is protected, so the eviction walk skips
 /// it and evicts a never-read group instead, even one that arrived later.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_refresh_survives_eviction() {
 	let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
 	let consumer = producer.consume();
@@ -900,7 +874,6 @@ async fn fetch_refresh_survives_eviction() {
 /// A consumer holding an evicted group surfaces the eviction, not a hang or a
 /// truncated clean end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn eviction_aborts_readers() {
 	let (mut producer, _pool) = pooled_producer(10_000);
 	let mut subscriber = producer.subscribe(None);
@@ -921,7 +894,6 @@ async fn eviction_aborts_readers() {
 /// Waiting for enough debt to evict an old group must not shed the live group's
 /// frames instead: its reader has not had a chance to take them yet.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn carried_debt_keeps_the_live_group() {
 	let unit = 100 * cache::ENTRY_OVERHEAD;
 	let (mut producer, _) = pooled_producer(22 * unit);
@@ -1087,7 +1059,6 @@ fn payment_capped_per_write() {
 /// A pool whose target sits below what its live edges hold still serves every live edge: a
 /// new reader of a sparse-key track, a catalog's, receives its latest group whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_pool_below_its_live_edges_still_serves_them() {
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(1 << 40));
 	let catalog = track_producer_pooled("catalog.json", pool.clone());
@@ -1121,7 +1092,6 @@ fn a_pool_below_its_live_edges_still_serves_them() {
 /// account exists from the moment the state does, so accepting the track, which replaces the
 /// `Info`, neither strands the bytes it already wrote nor lets it write on for free.
 #[test]
-#[cfg(feature = "async")]
 fn pre_accept_backfill_settles_late_writes() {
 	for late in [false, true] {
 		let pool = cache::Pool::new(
@@ -1342,7 +1312,6 @@ fn write_restarts_retention_clock() {
 /// of those fresh at the front cannot hide an expired one behind them: the expiry scan covers a
 /// bounded prefix per write, and its cursor rotates.
 #[test]
-#[cfg(feature = "async")]
 fn expired_backfill_reclaimed() {
 	// (backfills, how many are refreshed, writes to reach the expired one)
 	for (backfills, refreshed, writes) in [(1u64, 0u64, 1), (2, 1, 1), (5, 4, 3)] {
@@ -1454,7 +1423,6 @@ fn growth_on_demoted_group_is_billed() {
 /// A stale arrival entry whose key was later re-served by fetched backfill must
 /// not put the replacement in the arrival walk, which a subscriber reads as backfill.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refilled_key_stays_out_of_the_arrival_walk() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	let dynamic = producer.requests();
@@ -1497,7 +1465,6 @@ async fn a_refilled_key_stays_out_of_the_arrival_walk() {
 /// A FETCH hit within the same coarse clock tick still protects the group: the
 /// read outranks the writes at that tick, so it reads strictly newer than the mean.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn same_tick_fetch_protects() {
 	// No time advances at all: every timestamp lands in the same tick.
 	let (mut producer, _pool) = pooled_producer(FETCH_REFRESH_CAPACITY);
@@ -1520,7 +1487,6 @@ async fn same_tick_fetch_protects() {
 /// not re-enter the eviction order, or memory pressure could evict the newest
 /// content.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn refetched_latest_stays_protected() {
 	let (producer, _pool) = pooled_producer(10_000);
 	let dynamic = producer.requests();
@@ -1568,7 +1534,6 @@ fn eviction_ignores_missing_groups_and_closed_tracks() {
 
 /// Forced eviction removes the cached group and lets a reader ride a fill just as the pool does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn group_eviction_and_refill() {
 	use EvictBy::*;
 	#[derive(Clone, Copy, Debug)]
@@ -1632,7 +1597,6 @@ async fn group_eviction_and_refill() {
 /// An evicted group is a cache miss, so a fetch re-fetches it and the accepted
 /// replacement serves the key again (not `Error::Duplicate`).
 #[kio::test]
-#[cfg(feature = "async")]
 async fn eviction_allows_refetch() {
 	let (mut producer, _pool) = pooled_producer(10_000);
 	let dynamic = producer.requests();
@@ -1691,7 +1655,6 @@ fn an_aborted_group_releases_its_key() {
 /// A plain create replaces a live group holding its start: readers take the new one,
 /// and a reader already draining the old one keeps it.
 #[test]
-#[cfg(feature = "async")]
 fn create_group_replaces_a_held_start() {
 	let producer = track_producer("test", Info::timed());
 	let consumer = producer.consume();
@@ -1716,7 +1679,6 @@ fn create_group_replaces_a_held_start() {
 /// before its first frame, and owes a fetched one as cached backfill. Only the walked
 /// groups count as unread for a copy handing over.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_lowered_floor_reoffers_live_groups_and_owes_fetched_ones() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	let dynamic = producer.requests();
@@ -1757,7 +1719,6 @@ async fn a_lowered_floor_reoffers_live_groups_and_owes_fetched_ones() {
 /// as its own fill's answer would be, though the arrival walk never reaches it: a warm
 /// cache serves what a cold one fills.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn cached_backfill_is_owed_to_a_subscriber() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
@@ -1798,7 +1759,6 @@ async fn cached_backfill_is_owed_to_a_subscriber() {
 /// The feed's copy of a group a fetch cached first takes the slot, so a subscriber reads
 /// it, while the fetch's reader keeps its own copy, abandoned or not.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn the_feed_takes_a_group_a_fetch_cached_first() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.received();

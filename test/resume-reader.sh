@@ -22,5 +22,5 @@ echo "Resume reader: MOQ_RESUME_SEED=$MOQ_RESUME_SEED"
 # Release keeps the search quick; the checks stay on so it still catches what a debug run would.
 export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
 # One at a time, since each takes every core.
-just rs test -P sweep -p moq-net --release --features async --lib --run-ignored only --test-threads 1 \
+just rs test -P sweep -p moq-net --release --lib --run-ignored only --test-threads 1 \
     --success-output immediate -E "$filter"

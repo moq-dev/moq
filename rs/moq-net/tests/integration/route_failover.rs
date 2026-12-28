@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Failover measured on a live broadcast while next hops change, on lite-07.
 //!
 //! A publisher writes a frame every [`STEP`] while relays lose and gain the sessions its

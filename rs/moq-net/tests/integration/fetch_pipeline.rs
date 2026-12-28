@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A fetch-only reader's first FETCH goes upstream with the request for the track's info
 //! (TRACK on moq-lite, TRACK_STATUS on moq-transport) at every hop, rather than a round trip
 //! after it. The fetched group still waits for that info before it is handed out; see

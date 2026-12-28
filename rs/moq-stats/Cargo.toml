@@ -13,13 +13,8 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "stats", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# Generated async wrappers for the poll methods, and `Publisher::run`. Enable where you `.await` them.
-async = ["kio/async", "moq-net/async", "moq-json/async"]
 # Exposes one producer tick to the producer_tick bench, through the
 # `produce::bench` module, and moq-net's counter bump. Off by default.
 bench = ["moq-net/_fuzz"]
@@ -40,8 +35,8 @@ uuid = { workspace = true }
 [dev-dependencies]
 futures-util = { workspace = true, features = ["async-await"] }
 moq-net = { path = "../moq-net", features = ["_fuzz"] }
-# Compile the generated wrappers used by the tests and benches.
-moq-stats = { path = ".", features = ["_relay", "async"] }
+# `Publisher::hold`, for its test.
+moq-stats = { path = ".", features = ["_relay"] }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }

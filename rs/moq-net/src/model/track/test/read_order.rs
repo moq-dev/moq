@@ -3,7 +3,6 @@
 use super::*;
 
 #[test]
-#[cfg(feature = "async")]
 fn next_group_skips_late_arrivals() {
 	let producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(superseding(None)).ordered();
@@ -29,7 +28,6 @@ fn next_group_skips_late_arrivals() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn next_group_returns_arrivals_in_order() {
 	let producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(replay()).ordered();
@@ -213,7 +211,6 @@ fn peeking_keeps_each_orders_cursor_and_rechecks_bounds() {
 /// The ordered cursor reads in key order and the arrival cursor in the subscription's
 /// Group Order, each from what it holds, whichever group arrived first.
 #[test]
-#[cfg(feature = "async")]
 fn ordered_and_arrival_cursors_are_independent() {
 	for (order, first) in [(Order::Descending, 5), (Order::Ascending, 3)] {
 		for arrivals in [[5, 3], [3, 5]] {
@@ -239,7 +236,6 @@ fn ordered_and_arrival_cursors_are_independent() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_after_arrival_reads() {
 	for arrivals in [[1, 2], [2, 0]] {
 		let producer = track_producer("test", Info::timed());
@@ -261,7 +257,6 @@ fn ordered_after_arrival_reads() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_after_arrival_preserves_a_gap_before_a_retired_stale_group() {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
 	let mut sub = producer.subscribe(replay().with_range(0..3));

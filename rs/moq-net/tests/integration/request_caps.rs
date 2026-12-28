@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A server bounds what one client can make it hold: stream flow control bounds its
 //! requests, and a client past [`moq_net::session::Limits::announces`] loses the session
 //! with TOO_MANY_REQUESTS. Credit is granted back as requests close, so a client that keeps

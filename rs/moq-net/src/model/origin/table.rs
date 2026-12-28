@@ -668,7 +668,6 @@ pub(super) struct Watched {
 
 pub(super) enum WatchProducer {
 	Changes(kio::Producer<Watched>),
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Selection(kio::Producer<Selected>),
 }
 
@@ -837,7 +836,6 @@ impl Snapshot {
 	/// Release the readers waiting on a request whose version marks no end to its initial set,
 	/// so nothing says when they hold it. The session never reads as synced afterwards, since
 	/// closing another over it could show its peer's routes gone.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn land_unmarked(mut self) {
 		self.landing = Landing::default();
 	}
@@ -862,7 +860,6 @@ pub(crate) struct Landing(Option<kio::Producer<usize>>);
 impl Landing {
 	/// A count starting at zero, and what reads it. The reader sees it closed once the
 	/// session and every snapshot it took are gone.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new() -> (Self, kio::Consumer<usize>) {
 		let count = kio::Producer::new(0);
 		let consumer = count.consume();
@@ -978,7 +975,6 @@ pub(crate) struct Interests {
 
 impl Interests {
 	/// The next change, or `None` once the origin closed.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_next(&self, waiter: &kio::Waiter) -> Poll<Option<InterestChange>> {
 		Poll::Ready(ready!(self.queue.poll_pop(waiter)).ok())
 	}
@@ -993,10 +989,6 @@ impl Drop for Interests {
 }
 
 /// One change to what a session asks its peer about; see [`Interests`].
-#[cfg_attr(
-	not(feature = "async"),
-	expect(dead_code, reason = "only async sessions consume discovery changes")
-)]
 pub(crate) struct InterestChange {
 	/// The prefix, relative to the session's root.
 	pub prefix: Path,

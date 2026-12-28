@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Failover along a chain of relays: a group the subscriber started continues on another route at
 //! the same frame while any path still holds it.
 //!

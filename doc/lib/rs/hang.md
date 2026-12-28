@@ -14,7 +14,7 @@ Rust types and codecs for the [hang media format](/concept/hang):
 - **Frames & containers**: `container::Frame` for the `legacy` container and `container::track_info` for standard 30s-retained media tracks. Describes H.264, H.265, VP8, VP9, AV1, AAC, Opus, PCM, FLAC, MP3, MP2, AC-3, and E-AC-3.
 
 ```bash
-cargo add hang --features async
+cargo add hang
 ```
 
 `hang` is the data model; use [`moq-mux`](/lib/rs/moq-mux) to import/export containers and read ordered frames, or [`moq-video`](/lib/rs/moq-video) / [`moq-audio`](/lib/rs/moq-audio) for native devices and codecs.

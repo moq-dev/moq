@@ -365,7 +365,7 @@ impl Producer {
 
 	/// The lease's end, from either side: why it ended, and the totals the session reported.
 	/// A producer-side revoke, or a drop, reports zero bytes.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<(Reason, Bytes)> {
 		let state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.closed.is_some())));
 		let closed = state.closed.as_ref().expect("waited for a close");
@@ -374,7 +374,7 @@ impl Producer {
 
 	/// Resolves once at least one re-check has been asked since the last observation.
 	/// A burst of asks resolves once.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_revalidate_requested(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let mut state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.revalidate > 0)));
 		state.revalidate = 0;
@@ -384,7 +384,7 @@ impl Producer {
 	/// Resolves with whether the session publishes now, once that differs from what this last
 	/// returned. How an in-process decider hears what
 	/// [`Request::publishing`](crate::Request::publishing) tells an auth server.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_publishing_changed(&self, waiter: &kio::Waiter) -> Poll<bool> {
 		let mut state = std::task::ready!(self.state.poll(waiter, |state| ready_if(state.unheard())));
 		state.heard = state.publishing;
@@ -473,13 +473,12 @@ impl Consumer {
 		self.hold.state.read().grant.clone()
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn is_closed(&self) -> bool {
 		self.hold.state.read().closed.is_some()
 	}
 
 	/// The next update: the new grant, or the reason the lease ended.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Grant, Reason>> {
 		let seen = self.seen;
 		let state = std::task::ready!(
@@ -495,7 +494,7 @@ impl Consumer {
 	}
 
 	/// The reason the lease ended, once it does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Reason> {
 		let state = std::task::ready!(self.hold.state.poll(waiter, |state| ready_if(state.closed.is_some())));
 		Poll::Ready(state.closed.as_ref().expect("waited for a close").reason.clone())
@@ -534,7 +533,6 @@ impl Consumer {
 	/// end report returns or fails, so its request timeout bounds the wait, and as soon
 	/// as the lease ends when nobody needs telling. Take it before [`close`](Self::close)
 	/// to learn when that close was reported.
-	#[cfg(feature = "async")]
 	pub fn reported(&self) -> impl Future<Output = ()> + Send + 'static {
 		// Holds the state, not the lease, so dropping every consumer still ends it.
 		let reported = Reported {
@@ -596,14 +594,12 @@ impl Drop for Held {
 }
 
 /// What [`Consumer::reported`] waits on.
-#[cfg(feature = "async")]
 struct Reported {
 	state: kio::Shared<State>,
 	#[cfg(feature = "client")]
 	context: Option<crate::client::Context>,
 }
 
-#[cfg(feature = "async")]
 impl Reported {
 	fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
 		drop(std::task::ready!(

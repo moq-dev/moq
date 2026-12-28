@@ -57,8 +57,7 @@ use super::*;
 /// latest value rather than every group: a snapshot, a status, or a renewed token. A group that
 /// ends early is passed over, so its caller has no group error to handle:
 ///
-#[cfg_attr(feature = "async", doc = "```no_run")]
-#[cfg_attr(not(feature = "async"), doc = "```ignore")]
+/// ```no_run
 /// # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_net::Result<()> {
 /// let mut tokens = broadcast.track("token")?.subscribe(None).await?.ordered();
 /// while let Some(token) = tokens.read_frame().await? {
@@ -271,7 +270,7 @@ impl Ordered {
 	///
 	/// Returns `Ok(Some(group))` when a group is available, and otherwise ends as
 	/// [`Self::poll_next_item`] does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
 		loop {
 			match ready!(self.poll_next_item(waiter)?) {
@@ -297,7 +296,7 @@ impl Ordered {
 	/// Returns `Ok(Some(frame))` when a frame is available, and otherwise ends as
 	/// [`Self::poll_next_group`] does: a track that aborted still hands out the groups it
 	/// finished before its error.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<OrderedFrame>>> {
 		loop {
 			let group = match &mut self.reading {
@@ -337,7 +336,7 @@ impl Ordered {
 	/// read, or the error when the track ended short of its end or history this reader was owed
 	/// could not be recovered.
 	/// Every gap below the declared end is returned before the end, even a clean one.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
 		if idle::Idle::parked(&self.idle, Rest::Pending, waiter) {
 			return Poll::Pending;
@@ -650,7 +649,6 @@ impl Ordered {
 	/// read in key order never goes back, so lowering the floor below a group it already
 	/// returned offers nothing.
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -692,20 +690,20 @@ impl Ordered {
 	///
 	/// See [`Subscriber::poll_finished`]: this reports the declared end, not that every group
 	/// has arrived.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<Position>> {
 		self.inner.poll_finished(waiter)
 	}
 
 	/// The track's largest location; see [`Subscriber::poll_largest`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		self.inner.poll_largest(waiter)
 	}
 
 	/// The publisher's answer to the subscription: the largest location, or `None` for a track with
 	/// no group yet; see [`Subscriber::poll_answered`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
 		self.inner.poll_answered(waiter)
 	}
@@ -737,7 +735,7 @@ impl Ordered {
 	/// Returns `Poll::Ready(Some(range))` for each declared skip run, `Poll::Pending` while the
 	/// track is open and no new skip run is available, and `Poll::Ready(None)` once the track has
 	/// closed and every recorded skip has been drained.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<ops::Range<u64>>> {
 		self.inner.poll_next_skip(&mut self.skips, waiter)
 	}

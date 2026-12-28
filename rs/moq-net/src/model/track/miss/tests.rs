@@ -331,7 +331,6 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 /// A group the reader finds cached before it hears its own fill answered it is still
 /// acknowledged, so the fill goes on to its next group.
 #[test]
-#[cfg(feature = "async")]
 fn an_answer_found_cached_first_still_paces_its_fill() {
 	let broadcast = crate::broadcast::Info::default().produce();
 	let track = broadcast.create_track("early", crate::track::Info::default()).unwrap();
@@ -565,7 +564,6 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 /// An eviction remains retryable while another subscription's start is pending. The feed may
 /// never report that group again, so the pending-start filter must leave it in the ask.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 	let broadcast = crate::broadcast::Info::default().produce();
 	let mut track = broadcast
@@ -1801,7 +1799,6 @@ fn deferred_splits_and_replacements_retire_the_old_age_entries() {
 }
 
 /// One thing that settles a group a fetch awaits from the feed, or leaves it awaited again.
-#[cfg(feature = "async")]
 #[derive(Clone, Copy, Debug)]
 enum Awaits {
 	/// The publisher skipped the group.
@@ -1829,7 +1826,6 @@ enum Awaits {
 /// that a fetch judging afresh does: every history of three changes, polled only when woken. It
 /// may ask for more, since what it asked while the feed left a group out stays asked.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_fetch_keeps_up_with_what_it_awaits() {
 	use super::super::{Fed, Inner, Range, Start, Subscriber};
 	use Awaits::*;

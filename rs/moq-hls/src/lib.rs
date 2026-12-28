@@ -22,8 +22,7 @@
 //! crate owns the HLS playlist and DASH manifest generation, the segment
 //! grid, and the HTTP surface.
 //!
-//! The gateway drives its HTTP fetches and background watchers as async code, so [`import`] and
-//! [`export`] need the `async` feature. The default `server` feature enables it.
+//! [`import`] and [`export`] need no Cargo feature; the default `server` feature adds the HTTP server.
 
 #![warn(missing_docs)]
 #![cfg_attr(
@@ -35,22 +34,13 @@
 )]
 #![cfg_attr(not(test), warn(clippy::panic))]
 #![recursion_limit = "256"]
-#![cfg_attr(
-	not(feature = "async"),
-	expect(
-		rustdoc::broken_intra_doc_links,
-		reason = "the docs link the gateways, which a poll-only build leaves out"
-	)
-)]
 
-#[cfg(all(feature = "async", feature = "_bench"))]
+#[cfg(feature = "_bench")]
 pub mod bench;
 mod error;
-#[cfg(feature = "async")]
 pub mod export;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
-#[cfg(feature = "async")]
 pub mod import;
 #[cfg(feature = "server")]
 pub mod server;

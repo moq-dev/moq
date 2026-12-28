@@ -47,7 +47,6 @@ fn receive_frame_cancellation_preserves_an_explicit_abort() {
 /// the cache as one the pool evicts is: a key-order reader still owed it asks a fill for it,
 /// and learns of it as a group or a gap, rather than reading past it with no verdict.
 #[test]
-#[cfg(feature = "async")]
 fn a_transport_eviction_is_asked_again_not_passed() {
 	use std::task::Poll;
 
@@ -115,7 +114,6 @@ fn a_transport_eviction_is_asked_again_not_passed() {
 /// `finish_at` is, with [`crate::StreamError::TimestampMismatch`], aborting the group: a relay
 /// serves no overlapping span downstream. An end at that start is adjacent, and taken.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_end_past_the_next_start_is_refused() {
 	use crate::track;
 

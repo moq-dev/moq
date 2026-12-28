@@ -72,7 +72,7 @@ impl<E> Dials<E> {
 
 	/// The next dial waiting for its tokens, or `None` once the policy ended. A dial the policy
 	/// abandoned meanwhile, past its deadline, is skipped.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&self, waiter: &kio::Waiter) -> Poll<Option<Dial<E>>> {
 		let ready = |queue: &Queue<E>| match queue.closed || queue.waiting.iter().any(Dial::wanted) {
 			true => Poll::Ready(()),

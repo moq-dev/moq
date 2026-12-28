@@ -281,7 +281,6 @@ fn only_a_widening_change_moves_the_request_time() {
 	});
 }
 
-#[cfg(feature = "async")]
 mod fold_model;
 
 /// Every pair of up to two small spans, against the definition read off directly.

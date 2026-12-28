@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Datagram tracks end to end over the mock transport: what a publisher's datagram track
 //! delivers to a remote consumer on each version, and what the consumer's priority and
 //! demand do to the publisher.

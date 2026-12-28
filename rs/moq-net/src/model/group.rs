@@ -44,25 +44,22 @@ use codec::{Flate, Inflate, InflateBudget, Plain, Source};
 pub use consumer::Consumer;
 pub(super) use consumer::{Delivery, Expiry, asking};
 use consumer::{Lapse, Stall};
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use content::StorageBench;
 pub(super) use content::{Content, Contents, Key as ContentKey};
 use content::{Input, Spec};
 use cursor::Cursor;
 use handle::Alive;
 pub use handle::Demand;
-#[cfg(feature = "async")]
-pub(crate) use handle::EndWatch;
-pub(crate) use handle::Handle;
 pub(super) use handle::{Detached, Fate};
+pub(crate) use handle::{EndWatch, Handle};
 pub(super) use log::Log;
 use prefetch::Prefetch;
 use producer::Feed;
 pub(super) use producer::Fresh;
-#[cfg(feature = "async")]
 pub(crate) use producer::Gate;
 pub use producer::{Finished, Producer};
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 use state::Relay;
 pub(crate) use state::Wire;
 pub(super) use state::{
@@ -211,7 +208,6 @@ pub(crate) struct Bounds {
 }
 
 /// The last object's egress ID and frame position in a group.
-#[cfg(feature = "async")]
 pub(crate) struct ObjectEdge {
 	pub id: u64,
 	pub next_frame: u64,

@@ -24,7 +24,7 @@ Importers populate the `hang` catalog directly from bitstreams, split video grou
 The first catalog goes out as soon as the tracks are known, with the `framerate`, `bitrate`, and `jitter` the input declares. For a source that declares too little, `catalog::Config::with_estimate_wait(timeout)` withholds it until each track is measured over its first second or group, whichever is longer; it is off by default because every viewer's start waits with it.
 
 ```bash
-cargo add moq-mux --features async
+cargo add moq-mux
 ```
 
 API: [docs.rs/moq-mux](https://docs.rs/moq-mux).

@@ -21,7 +21,7 @@ _fuzz = []
 bytes = { workspace = true }
 futures-util = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
-moq-net = { workspace = true, features = ["_archive", "async"] }
+moq-net = { workspace = true, features = ["_archive"] }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
 quick_cache = "1.0"

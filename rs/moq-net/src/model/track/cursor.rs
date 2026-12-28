@@ -648,7 +648,6 @@ pub(crate) type Rank = (i8, i64);
 
 /// Where group `key` ranks going out at `policy`. Its first frame is no part of it: a cursor
 /// holds one group at a key, so no two it ranks differ by that alone.
-#[cfg(feature = "async")]
 fn rank(policy: Policy, key: u64) -> Rank {
 	(policy.priority, crate::priority::in_group(key, 0, policy.order))
 }
@@ -676,13 +675,11 @@ pub(in super::super) struct Ranking<'a> {
 	pub window: &'a Window,
 	/// The groups a switch left without a successor on their copy, each with the policy it aged
 	/// down to by the serving copy's edge: none above that one wants it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub aged: Vec<(u64, Policy)>,
 }
 
 impl Ranking<'_> {
 	/// Whether group `key` aged out of `policy` on the serving copy.
-	#[cfg(feature = "async")]
 	fn is_aged(&self, key: u64, policy: Policy) -> bool {
 		self.aged.iter().any(|&(aged, left)| aged == key && policy > left)
 	}
@@ -2046,7 +2043,6 @@ impl Cursor {
 	/// [`Proven`]), so a backlog one range finds stale and another still wants costs each group
 	/// one look as it drains, not one per read. Ranked by `ranking`, or else its own window: see
 	/// [`Pick::Ranked`].
-	#[cfg(feature = "async")]
 	pub(super) fn best_unread(
 		&mut self,
 		ranking: Option<&Ranking>,
@@ -2127,7 +2123,6 @@ impl Cursor {
 	/// `None` when no range reads it. One aged past every budget keeps the rank of the widest,
 	/// so a publisher holding it lets it expire in place rather than give it back. Parks
 	/// `waiter` on what may lower it.
-	#[cfg(feature = "async")]
 	pub(super) fn rank(&self, key: u64, ranking: Option<&Ranking>, waiter: &kio::Waiter) -> Option<Rank> {
 		let Poll::Ready(Ok(drift)) = self.poll_drift(&self.servable(), waiter) else {
 			return None;
@@ -2154,7 +2149,6 @@ impl Cursor {
 
 	/// Remember rejected groups per policy until the window moves or the
 	/// cursor owes them anew. This includes groups in other policies' gaps.
-	#[cfg(feature = "async")]
 	fn first_fresh(
 		&self,
 		state: &TrackState,
@@ -2203,7 +2197,6 @@ impl Cursor {
 	/// takes: owed and cached when `owed` (the cache serves the window), answered by a fill,
 	/// or a head answered. Costs the groups it passes, which a backlog `wants` passes over
 	/// bounds, as the cache does.
-	#[cfg(feature = "async")]
 	pub(super) fn first_unread(
 		&self,
 		state: &TrackState,
@@ -3547,7 +3540,6 @@ impl Cursor {
 			// A ranked read falls back to the subscription's order only for what no range ranks,
 			// which the drift budget gives up below.
 			let ranked = match pick {
-				#[cfg(feature = "async")]
 				Pick::Ranked(ranking) if held => self.best_unread(ranking, drift),
 				_ => None,
 			};
@@ -4389,7 +4381,6 @@ impl Cursor {
 
 /// The spans of `run` outside the runs of a set, given as `covered`, the set's runs overlapping
 /// it in the run's order, ascending or not, which is the order they come out in.
-#[cfg(feature = "async")]
 pub(super) fn gaps<'a>(
 	run: &ops::RangeInclusive<u64>,
 	ascending: bool,

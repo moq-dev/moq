@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A transport that negotiated no version ALPN, such as WebTransport in a browser that cannot
 //! offer subprotocols, negotiates the version in SETUP instead.
 

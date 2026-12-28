@@ -71,8 +71,8 @@ http = "1"
 httparse = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
-kio = { workspace = true, features = ["async", "runtime"] }
-kixel-net = { workspace = true, features = ["async"], optional = true }
+kio = { workspace = true, features = ["runtime"] }
+kixel-net = { workspace = true, optional = true }
 kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
@@ -81,7 +81,7 @@ mdns-sd = { workspace = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
-moq-net = { workspace = true, features = ["_loopback", "_web", "async"] }
+moq-net = { workspace = true, features = ["_loopback", "_web"] }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true }

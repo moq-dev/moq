@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A client asks for what it wants in its first flight: a lite-07 endpoint's first
 //! ANNOUNCE_REQUEST and an IETF SUBSCRIBE go out without waiting on the server's SETUP
 //! or the AUTH_OK to the connection's own credential. Joining a stream that is already live

@@ -904,7 +904,6 @@ pub mod poll {
 	}
 
 	/// The send group of a session's streams.
-	#[cfg(feature = "async")]
 	/// Shorthand for the stream group type of a session's send streams.
 	pub type GroupOf<S> = <<S as Session>::SendStream as SendStream>::Group;
 

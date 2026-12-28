@@ -88,7 +88,7 @@ impl<T: Serialize> Producer<T> {
 	///
 	/// The producer has no runtime of its own, so the owner drives this: loop on it, or select on it
 	/// beside the updates. Errors once the track is closed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<()>> {
 		let _hold = kio::hold();
 		take(&self.inner).poll_refresh(waiter)

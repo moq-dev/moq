@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A range anchored at a presentation time resolves where the track is held, and on a copy
 //! received over lite-07 the same way. Every wire carries every range, a time as the group ID
 //! with that key, but only lite-07 resolves a time start to the group containing it: an older

@@ -31,7 +31,6 @@ fn drop_changes_follow_split_coalesced_and_recreated_runs() {
 /// Creating a group past the next key says nothing about the gap: groups may be
 /// created out of order, so a late one in it still reaches readers, and nothing is skipped.
 #[test]
-#[cfg(feature = "async")]
 fn creating_a_group_past_a_gap_skips_nothing() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -50,7 +49,6 @@ fn creating_a_group_past_a_gap_skips_nothing() {
 /// Appending says the producer will not go back: every key below the new group it
 /// never produced is skipped, down to 0, and readers are told at once.
 #[test]
-#[cfg(feature = "async")]
 fn appending_skips_the_holes_below_it() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -89,7 +87,6 @@ fn appending_skips_the_holes_below_it() {
 }
 
 /// Every hole the track recorded.
-#[cfg(feature = "async")]
 fn holes(producer: &Producer) -> Vec<(std::ops::Range<u64>, Hole)> {
 	let state = producer.state.read();
 	let holes = state.data.drops.map.iter();
@@ -99,7 +96,6 @@ fn holes(producer: &Producer) -> Vec<(std::ops::Range<u64>, Hole)> {
 /// An append's skip leaves a drop below it alone, whatever its error: the publisher already
 /// named that key, and the skip covers only what it left unsaid.
 #[test]
-#[cfg(feature = "async")]
 fn appending_keeps_a_drop_below_it() {
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);
@@ -112,7 +108,6 @@ fn appending_keeps_a_drop_below_it() {
 /// A drop a `Requests` handle gave stays settled once the cache forgets it: an append past
 /// it does not skip it.
 #[test]
-#[cfg(feature = "async")]
 fn an_append_keeps_a_drop_the_cache_forgot() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -130,7 +125,6 @@ fn an_append_keeps_a_drop_the_cache_forgot() {
 /// A drop the publisher's own fill gave is never later called a skip, even once the cache
 /// forgets it: what it spanned is reported not found.
 #[test]
-#[cfg(feature = "async")]
 fn an_append_keeps_a_fill_drop_the_cache_forgot() {
 	let producer = fill_dropped_below_five();
 	producer.append_key(8).unwrap().finish().unwrap();
@@ -139,7 +133,6 @@ fn an_append_keeps_a_fill_drop_the_cache_forgot() {
 
 /// Keys between two separate fill drops were never asked for, so an append past both skips them.
 #[test]
-#[cfg(feature = "async")]
 fn an_append_skips_between_fill_drops_the_cache_forgot() {
 	let producer = track_producer("test", Info::timed());
 	producer.append_key(0).unwrap().finish().unwrap();
@@ -199,7 +192,6 @@ fn fill_drop_records_collapse_past_the_cap() {
 /// A fill split off for a group's later frames keeps that group owed after the last
 /// `Requests` handle leaves, though the whole-group fill sharing its route has gone.
 #[test]
-#[cfg(feature = "async")]
 fn a_frame_start_fill_keeps_its_group_past_the_last_handle() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -241,7 +233,6 @@ fn a_frame_start_fill_keeps_its_group_past_the_last_handle() {
 
 /// A track whose fill dropped keys 0..5 below a created group 5, with the cache having
 /// forgotten that drop.
-#[cfg(feature = "async")]
 fn fill_dropped_below_five() -> Producer {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -261,7 +252,6 @@ fn fill_dropped_below_five() -> Producer {
 	producer
 }
 
-#[cfg(feature = "async")]
 fn drops_of(producer: &Producer) -> Vec<(ops::Range<u64>, Hole)> {
 	let state = producer.state.read();
 	state
@@ -275,7 +265,6 @@ fn drops_of(producer: &Producer) -> Vec<(ops::Range<u64>, Hole)> {
 
 /// A skip can leave the read cache while its writer still owes lower starts.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn publisher_skip_boundary_survives_expiry() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -300,7 +289,6 @@ async fn publisher_skip_boundary_survives_expiry() {
 /// A skip is final: creating or filling a group at a key an append or `skip_groups`
 /// skipped is refused, while a dropped one may be created again.
 #[test]
-#[cfg(feature = "async")]
 fn creating_a_skipped_key_is_refused() {
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);
@@ -385,7 +373,6 @@ fn the_sweep_forgets_runs_past_the_expiry_window() {
 /// A live-only track keeps its skips across idle expiry, including the history
 /// below its first group, even when the payloads on either side are gone.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_skip_between_held_groups_outlives_its_expiry() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let producer = track_producer_pooled("test", pool.clone());
@@ -427,7 +414,6 @@ fn a_local_skip_between_held_groups_outlives_its_expiry() {
 /// stale drop, which a wider reader may overturn, never stays.
 /// Mirrored in js/net/src/track.test.ts.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_skip_between_held_groups_outlives_its_expiry() {
 	let expiry = Duration::from_secs(10);
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(expiry));
@@ -476,7 +462,6 @@ fn a_received_skip_between_held_groups_outlives_its_expiry() {
 /// A forgotten run reaching a local track's first arrival extends it down, so a group
 /// landing below it later opens no gap over the run for a reader to wait on.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_run_under_the_first_arrival_stays_accounted() {
 	let producer = track_producer("test", Info::timed());
 	producer.give_up(1..2, Hole::Drop);
@@ -492,7 +477,6 @@ fn a_forgotten_run_under_the_first_arrival_stays_accounted() {
 /// A received copy whose end a dropped gap let it reach stays ended once that run expires,
 /// even for a reader whose budget outlasts the run, which would otherwise wait on the gap.
 #[test]
-#[cfg(feature = "async")]
 fn a_reached_end_outlives_its_expired_drops() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let mut producer = track_producer_pooled("test", pool.clone());
@@ -516,7 +500,6 @@ fn a_reached_end_outlives_its_expired_drops() {
 }
 
 /// A received copy that reached its end through a dropped gap, after that run expires.
-#[cfg(feature = "async")]
 fn reached_then_expired() -> (Producer, Subscriber, cache::Pool) {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let mut producer = track_producer_pooled("test", pool.clone());
@@ -538,7 +521,6 @@ fn reached_then_expired() -> (Producer, Subscriber, cache::Pool) {
 /// A reached end refined mid-group by a peer that named the boundary first stays reached
 /// after its dropped gap is forgotten, since the forgotten run stays accounted for.
 #[test]
-#[cfg(feature = "async")]
 fn a_refined_end_stays_reached_after_its_drops_expire() {
 	let (mut producer, _subscriber, _pool) = reached_then_expired();
 	producer.finish_at(Position { group: 2, frame: 1 }).unwrap();
@@ -552,7 +534,6 @@ fn a_refined_end_stays_reached_after_its_drops_expire() {
 
 /// A reached end settles an abort after its dropped gap is forgotten: readers end cleanly.
 #[test]
-#[cfg(feature = "async")]
 fn an_abort_after_a_reached_end_drops_expire_ends_readers_cleanly() {
 	let (producer, mut subscriber, _pool) = reached_then_expired();
 	producer.abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -566,7 +547,6 @@ fn an_abort_after_a_reached_end_drops_expire_ends_readers_cleanly() {
 /// own, so it asks no fill for the run once the track forgets it; only a reader that never
 /// judged it finds it unknown and asks.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_run_is_asked_only_by_a_reader_that_never_judged_it() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let producer = track_producer_pooled("test", pool.clone());
@@ -605,7 +585,6 @@ fn a_forgotten_run_is_asked_only_by_a_reader_that_never_judged_it() {
 /// A forgotten stale drop under the start stays unknown, since a newer upstream subscription
 /// judges it afresh: only a skip there, which is final, is accounted.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_stale_drop_under_the_start_stays_unknown() {
 	let mut producer = track_producer_pooled("test", cache::Pool::new(cache::Config::default()));
 	producer.received();
@@ -629,7 +608,6 @@ fn a_forgotten_stale_drop_under_the_start_stays_unknown() {
 /// keys under the start, and the upstream's answer settles them: the live feed never
 /// delivers there, so the copy waits on nothing more for them.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let mut producer = track_producer_pooled("test", pool.clone());
@@ -669,7 +647,6 @@ fn a_forgotten_skip_below_the_start_settles_on_the_fill_answer() {
 /// One its track forgot once the pool's expiry window passed is unknown again, so the read
 /// asks a fill for it rather than wait for good, and ends on the upstream's answer.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_read_asks_again_for_a_kept_out_skip_its_track_forgot() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let producer = track_producer_pooled("test", pool.clone());
@@ -706,7 +683,6 @@ fn a_bounded_read_asks_again_for_a_kept_out_skip_its_track_forgot() {
 /// the live part gone stale is given up, while the history part, which never goes stale,
 /// stays asked.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_kept_out_run_is_judged_by_each_ranges_budget() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let producer = track_producer_pooled("test", pool.clone());
@@ -753,7 +729,6 @@ fn a_forgotten_kept_out_run_is_judged_by_each_ranges_budget() {
 /// A fill asked for a kept-out key is withdrawn once the feed ends the read: nothing reads
 /// it, and a read polled again asks anew.
 #[test]
-#[cfg(feature = "async")]
 fn a_kept_out_fill_is_withdrawn_when_the_feed_ends() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(10)));
 	let mut producer = track_producer_pooled("test", pool.clone());
@@ -780,7 +755,6 @@ fn a_kept_out_fill_is_withdrawn_when_the_feed_ends() {
 
 /// A source refusing a fill in disjoint groups leaves a bounded history of final drops.
 #[test]
-#[cfg(feature = "async")]
 fn a_fragmented_fill_refusal_stays_within_the_pool() {
 	const RUNS: u64 = 2 * MAX_FINAL_RUNS as u64;
 	const START: u64 = 2 * RUNS;
@@ -810,7 +784,6 @@ fn a_fragmented_fill_refusal_stays_within_the_pool() {
 /// giving way still takes back what its publisher told its wire of it: a fold over it would
 /// leave it told, never offered again nor reported.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_stays_above_the_fold() {
 	const RUNS: u64 = 1000;
 	let (producer, pool) = pooled_producer(1 << 30);
@@ -1035,7 +1008,6 @@ fn a_kept_local_skip_expires_once_the_edge_passes_it() {
 /// Skips are kept and reported as runs: a huge `skip_groups` or append gap costs one
 /// entry and one report, whatever its length.
 #[test]
-#[cfg(feature = "async")]
 fn a_huge_skip_costs_one_run() {
 	const FAR: u64 = 1 << 61;
 	let waiter = kio::Waiter::noop();
@@ -1068,7 +1040,6 @@ fn a_huge_skip_costs_one_run() {
 /// A dropped key may be created again, as a group stream wins over its drop, such as
 /// one whose group was aborted: only a skip is final.
 #[test]
-#[cfg(feature = "async")]
 fn an_aborted_key_is_created_again() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -1085,7 +1056,6 @@ fn an_aborted_key_is_created_again() {
 /// `skip_groups` leaves a cached group alone, and replaces every drop, final or stale: the
 /// skip is final, so a new upstream subscription never supersedes it.
 #[test]
-#[cfg(feature = "async")]
 fn skipping_replaces_every_drop_but_leaves_a_cached_group() {
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 1);
@@ -1100,7 +1070,6 @@ fn skipping_replaces_every_drop_but_leaves_a_cached_group() {
 /// group starts at its wall-clock time, and a reader asking from the oldest group must not
 /// wait on the keys below it. A received copy's append skips nothing below its first group.
 #[test]
-#[cfg(feature = "async")]
 fn appending_the_first_group_skips_everything_below() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -1118,7 +1087,6 @@ fn appending_the_first_group_skips_everything_below() {
 /// An append after a created first group skips from 0, not from the created group: the
 /// producer said it will not go back, and nothing below the created group was produced.
 #[test]
-#[cfg(feature = "async")]
 fn appending_after_a_created_group_skips_from_zero() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -1130,7 +1098,6 @@ fn appending_after_a_created_group_skips_from_zero() {
 
 /// A received copy's groups land in any order, so a gap above its newest is still owed.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_gap_is_not_skipped() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1146,7 +1113,6 @@ fn a_received_gap_is_not_skipped() {
 /// A received stale run a new upstream subscription supersedes is unknown again, and a group
 /// that subscription delivers wins over its drop.
 #[test]
-#[cfg(feature = "async")]
 fn superseded_stale_runs_are_unknown_again() {
 	let producer = track_producer("test", Info::timed());
 	let budget = Duration::from_millis(500);
@@ -1170,7 +1136,6 @@ fn superseded_stale_runs_are_unknown_again() {
 /// A superseded stale run leaves nothing a cursor still holds to report, even the part
 /// of it queued behind an earlier report.
 #[test]
-#[cfg(feature = "async")]
 fn superseding_withdraws_a_partly_reported_stale_run() {
 	let producer = track_producer("test", Info::timed());
 	let budget = Duration::from_millis(500);
@@ -1188,7 +1153,6 @@ fn superseding_withdraws_a_partly_reported_stale_run() {
 
 /// A report describes a miss, not a delivery: a late group is still handed out once.
 #[test]
-#[cfg(feature = "async")]
 fn a_reported_drop_still_allows_a_late_group() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay());
@@ -1205,7 +1169,6 @@ fn a_reported_drop_still_allows_a_late_group() {
 /// A drop ends a group still arriving at once, for the reader already holding it, before
 /// any stream reset or track end. A group that finished here stays whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_drop_ends_a_held_group() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
@@ -1240,7 +1203,6 @@ fn a_drop_ends_a_held_group() {
 /// A drop judges the subscription, not a fetch: a fetched head still arriving keeps
 /// serving the group to its end after the drop ends the live copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drop_spares_a_fetched_head_still_arriving() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1268,7 +1230,6 @@ async fn a_drop_spares_a_fetched_head_still_arriving() {
 /// Cache policy and a cancel are deliberate holes, not cuts: an expired, evicted, or
 /// cancelled group, and a reset carrying such a code, stay out of the readers' way.
 #[test]
-#[cfg(feature = "async")]
 fn a_policy_abort_is_a_hole() {
 	for err in [
 		Error::Stream(StreamError::Old),
@@ -1291,7 +1252,6 @@ fn a_policy_abort_is_a_hole() {
 
 /// Lite-07 closes a FINed bounded subscription on told coverage while the track stays live.
 #[test]
-#[cfg(feature = "async")]
 fn a_skip_forgotten_before_reporting_is_filled() {
 	for expiry in [false, true] {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));

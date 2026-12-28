@@ -5,7 +5,7 @@
 //! At session setup it negotiates one of two wire protocols: the simplified `moq-lite`
 //! protocol (the default) or the full IETF `moq-transport` protocol.
 //!
-//! **0.22.x**. Install with `cargo add moq-net --features async` to use `.await`.
+//! Install with `cargo add moq-net`.
 //!
 //! ## Publish and read a track in memory
 //!
@@ -13,7 +13,6 @@
 //! from the subscription itself.
 //!
 //! ```
-//! # #[cfg(feature = "async")]
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
 //! use moq_net::{broadcast, frame::Frame, Timestamp};
 //!
@@ -36,12 +35,10 @@
 //! # }).unwrap();
 //! ```
 //!
-//! ## Features
-//! The `async` feature, off by default, enables the generated async wrappers for the `poll_*`
-//! methods, the announcement `Stream` adapter, `clock::run`, and the Lite/IETF sessions
-//! (`Client`, `Server`, `Session`, and the session `Driver`). Without it, use the model's
-//! `poll_*` methods and [`origin::Driver`] with explicit time. Origin serving stays available
-//! without a native runtime; no executor or clock is chosen by the model.
+//! ## Polling and async
+//! Most waits are a `poll_*` method taking a [`kio::Waiter`], with a generated `async fn` that
+//! awaits it. To choose your own executor and clock, call the `poll_*` methods and drive
+//! [`origin::Driver`] with explicit time; the model picks neither.
 //!
 //! ## API
 //! The API is built around Producer/Consumer pairs, with the hierarchy:
@@ -147,34 +144,21 @@
 	)
 )]
 
-// Sessions hand out the auth, GOAWAY, and SETUP handles, so without `async` they are
-// unobtainable and stay private to the model and wire code that still uses them.
-#[cfg(feature = "async")]
 pub mod auth;
-#[cfg(not(feature = "async"))]
-#[expect(dead_code, unused_imports, reason = "async-only")]
-mod auth;
-#[cfg(feature = "async")]
 mod client;
 mod coding;
-#[cfg(feature = "async")]
 mod discovery;
-#[cfg(feature = "async")]
 mod driver;
 mod error;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
-#[cfg(feature = "async")]
 pub mod goaway;
-#[cfg(not(feature = "async"))]
-#[expect(dead_code, reason = "async-only")]
-mod goaway;
 pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
-#[cfg(all(feature = "async", feature = "_kixel"))]
+#[cfg(feature = "_kixel")]
 pub mod link;
-#[cfg(all(feature = "async", not(feature = "_kixel")))]
+#[cfg(not(feature = "_kixel"))]
 #[expect(dead_code, reason = "only `_kixel` exposes it")]
 mod link;
 mod lite;
@@ -182,19 +166,12 @@ mod lite;
 pub mod loopback;
 mod model;
 pub mod path;
-#[cfg(feature = "async")]
 mod priority;
-#[cfg(feature = "async")]
 mod recv;
 mod route;
-#[cfg(feature = "async")]
 pub mod setup;
-#[cfg(not(feature = "async"))]
-#[expect(dead_code, unused_imports, reason = "async-only")]
-mod setup;
-#[cfg(feature = "async")]
 mod tail;
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod test_interop;
 #[cfg(test)]
 mod test_tracing;
@@ -202,30 +179,22 @@ mod util;
 mod version;
 
 pub mod clock;
-#[cfg(feature = "async")]
 pub mod reconnect;
-#[cfg(feature = "async")]
 pub mod server;
-#[cfg(feature = "async")]
 pub mod session;
 pub mod stats;
 pub mod transport;
 
-#[cfg(feature = "async")]
 pub use client::*;
 pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
-#[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;
 #[doc(inline)]
 pub use kixel_net::{Identity, InvalidIdentity, NodeId};
 pub use model::*;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};
-#[cfg(feature = "async")]
 pub use reconnect::Reconnect;
-#[cfg(feature = "async")]
 pub use server::Server;
-#[cfg(feature = "async")]
 pub use session::Session;
 pub use version::*;
 

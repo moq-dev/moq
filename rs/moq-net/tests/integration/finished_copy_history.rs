@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay copy whose publisher finished the track still answers a reader's range with every
 //! group upstream holds, including ones the copy received and then evicted: the copy's tail
 //! settled only what its subscription owed, not what a later reader asks for.

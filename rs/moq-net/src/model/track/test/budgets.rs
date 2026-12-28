@@ -63,7 +63,6 @@ fn max_delay_clamped_via_every_update_path() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn real_time_skips_a_backlog_to_the_live_edge() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..5 {
@@ -84,7 +83,6 @@ fn real_time_skips_a_backlog_to_the_live_edge() {
 /// A caught-up reader who pauses gets the whole backlog that landed meanwhile: skipping any of
 /// it would save no waiting. Either order, with groups landing out of order too.
 #[test]
-#[cfg(feature = "async")]
 fn a_paused_reader_gets_every_group_that_landed_meanwhile() {
 	for (order, want) in [
 		(Order::Descending, vec![5, 4, 3, 2, 1]),
@@ -110,7 +108,6 @@ fn a_paused_reader_gets_every_group_that_landed_meanwhile() {
 
 /// A wire publisher's budget still sheds the backlog its peer fell behind on.
 #[test]
-#[cfg(feature = "async")]
 fn a_session_sheds_a_backlog_after_catching_up() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);
@@ -125,7 +122,6 @@ fn a_session_sheds_a_backlog_after_catching_up() {
 /// An overtaken group is given up only where its reader would wait: one with nothing yet is
 /// skipped, and one cut short of its end is read as far as it goes, then lost.
 #[test]
-#[cfg(feature = "async")]
 fn an_overtaken_group_is_read_until_it_would_block() {
 	for order in [Order::Descending, Order::Ascending] {
 		let mut producer = track_producer("test", Info::timed());
@@ -161,7 +157,6 @@ fn an_overtaken_group_is_read_until_it_would_block() {
 
 /// The publisher's max age bounds what a reader gets whatever it takes to read it.
 #[test]
-#[cfg(feature = "async")]
 fn the_publishers_max_age_sheds_a_buffered_group() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(1500)));
 	let mut subscriber = producer.subscribe(None);
@@ -173,7 +168,6 @@ fn the_publishers_max_age_sheds_a_buffered_group() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_newer_edge_changes_an_active_catch_up() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..5 {
@@ -194,7 +188,6 @@ fn a_newer_edge_changes_an_active_catch_up() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_growing_edge_changes_an_active_catch_up() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);
@@ -221,7 +214,6 @@ fn a_growing_edge_changes_an_active_catch_up() {
 /// clock, their timestamps are not. A frameless successor bounds nothing, so the next
 /// started group does.
 #[test]
-#[cfg(feature = "async")]
 fn a_budget_admits_groups_that_may_reach_within_it() {
 	let every_second: &[&[u64]] = &[&[0], &[1000], &[2000], &[3000], &[4000]];
 	for (groups, millis, kept) in [
@@ -268,7 +260,6 @@ fn a_budget_admits_groups_that_may_reach_within_it() {
 /// cached group at once. Fetches that finish must not leave their deadlines indexed for as
 /// long as the track lives.
 #[test]
-#[cfg(feature = "async")]
 fn departed_budgets_leave_no_deadlines_behind() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(1_500)));
 	for second in 0..5 {
@@ -288,7 +279,6 @@ fn departed_budgets_leave_no_deadlines_behind() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_named_start_delivers_its_history_in_full() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..5 {
@@ -308,7 +298,6 @@ fn a_named_start_delivers_its_history_in_full() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_late_lower_group_within_the_budget_is_delivered() {
 	let producer = track_producer("test", Info::timed());
 	for (key, millis) in [(5, 1000), (6, 2000), (7, 3000)] {
@@ -330,7 +319,6 @@ fn a_late_lower_group_within_the_budget_is_delivered() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_stamped_successor_expires_an_unstamped_group() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -344,7 +332,6 @@ fn a_stamped_successor_expires_an_unstamped_group() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_handed_out_group_expires_while_its_first_frame_is_stalled() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -374,7 +361,6 @@ async fn a_handed_out_group_expires_while_its_first_frame_is_stalled() {
 /// a group is bounded by where its successor begins, so the successor itself never
 /// proves it stale.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_handed_out_group_wakes_when_a_newer_group_gets_its_first_timestamp() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(
@@ -526,14 +512,12 @@ fn an_append_wakes_only_the_parked_reads_it_expires() {
 }
 
 /// A reader within `max` that read the one frame of group 0 and parked for the next.
-#[cfg(feature = "async")]
 struct ParkedRead {
 	held: group::Consumer,
 	flag: Arc<Flag>,
 	waiter: kio::Waiter,
 }
 
-#[cfg(feature = "async")]
 impl ParkedRead {
 	fn new(producer: &Producer, max: Duration) -> Self {
 		let mut held = producer
@@ -567,7 +551,6 @@ impl ParkedRead {
 /// plus its budget. A first frame below the edge moves nothing, and a new edge short of
 /// the deadline cannot convict it, so neither wakes it.
 #[test]
-#[cfg(feature = "async")]
 fn a_parked_read_wakes_only_once_the_edge_reaches_its_deadline() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut head = producer.append_next().unwrap();
@@ -594,7 +577,6 @@ fn a_parked_read_wakes_only_once_the_edge_reaches_its_deadline() {
 /// A copy whose readers keep resuming it at groups that never arrive keeps no more than
 /// twice the loans its pool bills: those the pool reclaimed are forgotten as loans grow.
 #[test]
-#[cfg(feature = "async")]
 fn reclaimed_loans_leave_the_copy() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
 	let producer = track_producer_pooled("test", pool.clone());
@@ -633,7 +615,6 @@ fn reclaimed_loans_leave_the_copy() {
 /// A reader the received group wakes already sees the skip its header passed over: a relay
 /// names the skip below a group (a moq-transport Prior Group ID Gap) only as it serves it.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_group_lands_with_its_skip() {
 	struct Gap {
 		consumer: Consumer,
@@ -663,7 +644,6 @@ fn a_received_group_lands_with_its_skip() {
 /// once visible: past an arrival the head does not reach, whether that landed before the loan
 /// or after, for the wider copy displacing it, and past a stale drop, which is not final.
 #[test]
-#[cfg(feature = "async")]
 fn a_loan_waits_for_an_arrival_that_can_adopt_it() {
 	for (frames, cached_first, dropped) in [(1, true, false), (1, false, false), (2, false, true)] {
 		let producer = track_producer("test", Info::timed());
@@ -701,7 +681,6 @@ fn a_loan_waits_for_an_arrival_that_can_adopt_it() {
 /// Once a copy has a loan for a group, or the group whole, or no room in its pool, another
 /// reader resuming there lends nothing, so the head is not built for it; a longer one is.
 #[test]
-#[cfg(feature = "async")]
 fn a_copy_borrows_only_what_it_would_use() {
 	let head = |frames: u64| {
 		let mut prefix = group::Info { start: 5 }.produce();
@@ -735,7 +714,6 @@ fn a_copy_borrows_only_what_it_would_use() {
 /// A copy lent the heads of two groups its readers resumed it at holds each whole as it
 /// arrives partway through, from the moment a reader can see it.
 #[test]
-#[cfg(feature = "async")]
 fn lent_heads_complete_each_group_as_it_arrives() {
 	let producer = track_producer("test", Info::timed());
 	let consumer = producer.consume();
@@ -782,7 +760,6 @@ fn lent_heads_complete_each_group_as_it_arrives() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn an_adopted_high_pts_wakes_the_group_drift_deadline() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(
@@ -820,7 +797,6 @@ fn an_adopted_high_pts_wakes_the_group_drift_deadline() {
 /// An aborted edge hands the edge to a group between it and the successor, and neither
 /// the abort nor that group's frames touch the track, so the read must still wake.
 #[test]
-#[cfg(feature = "async")]
 fn a_parked_read_watches_its_edge_abort() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut head = producer.append_next().unwrap();
@@ -845,7 +821,6 @@ fn a_parked_read_watches_its_edge_abort() {
 /// An aborted successor wakes the parked read, which stays fresh against the edge's own stamp
 /// until the group past it presents a first frame below the edge and bounds the reach.
 #[test]
-#[cfg(feature = "async")]
 fn a_parked_read_watches_the_replacement_for_an_aborted_successor() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut head = producer.append_next().unwrap();
@@ -869,7 +844,6 @@ fn a_parked_read_watches_the_replacement_for_an_aborted_successor() {
 /// the deadline. No frame write crosses it afterwards, and the abort never touches the
 /// track, so only the read watching the edge's abort sees the head go stale.
 #[test]
-#[cfg(feature = "async")]
 fn a_parked_read_watches_its_overtaken_edge_abort() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut head = producer.append_next().unwrap();
@@ -896,7 +870,6 @@ fn a_parked_read_watches_its_overtaken_edge_abort() {
 /// has to wake a parked read it expires, though the read sits below the group's nearest
 /// started predecessor.
 #[test]
-#[cfg(feature = "async")]
 fn revealing_a_presented_group_wakes_a_read_it_expires() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut head = producer.append_next().unwrap();
@@ -915,7 +888,6 @@ fn revealing_a_presented_group_wakes_a_read_it_expires() {
 /// Readers reach those groups at once, and the end with them, but nothing counts a
 /// frameless group as content: the track shows nothing past the first until it starts.
 #[test]
-#[cfg(feature = "async")]
 fn a_frameless_group_does_not_count_as_content() {
 	let mut producer = track_producer("test", crate::track::Info::timed());
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(60)));
@@ -965,7 +937,6 @@ fn poll_past_wakes_when_a_later_group_starts() {
 /// A frameless group whose stream ends with no frame, cleanly or reset, ends its readers
 /// with it, and the track's end follows.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_frameless_group_that_ends_empty_ends_its_readers() {
 	for abort in [false, true] {
 		let mut producer = track_producer("test", None);
@@ -1009,7 +980,6 @@ async fn a_frameless_group_that_ends_empty_ends_its_readers() {
 /// them. A zero budget gives up there, and the group fails with `Error::Stream(StreamError::Old)` since
 /// its producer never finished it, but only after the reader took every frame.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn real_time_reads_a_live_stream_without_truncating_it() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -1086,7 +1056,6 @@ async fn real_time_reads_a_live_stream_without_truncating_it() {
 /// Measuring from the group's first frame instead makes the drift 2000ms, so a
 /// budget shorter than one GOP would drop the tail of every GOP.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_budget_is_measured_from_the_readers_position() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_secs(1)));
@@ -1124,7 +1093,6 @@ async fn a_budget_is_measured_from_the_readers_position() {
 /// no wider reader asks for it again. One a local cache ceiling below that max age decided is
 /// named by the ceiling, since upstream may still hold it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_group_stale_past_the_max_age_is_named_by_the_readers_budget() {
 	let short = Duration::from_millis(500);
 	let published = track_producer("test", Info::timed().with_max_age(short));
@@ -1136,7 +1104,6 @@ async fn a_group_stale_past_the_max_age_is_named_by_the_readers_budget() {
 
 /// What a history reader's group, left open, is judged stale under once two seconds of groups
 /// land above it.
-#[cfg(feature = "async")]
 async fn stalled_under(producer: &mut Producer) -> Option<Duration> {
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(None));
 	let mut open = producer.append_next().unwrap();
@@ -1166,7 +1133,6 @@ async fn stalled_under(producer: &mut Producer) -> Option<Duration> {
 /// including [`group::Consumer::finished`]: the producer never finished it. Capping the reader
 /// where it stands afterwards ends no probe cleanly either.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_expired_group_stays_old_when_probed_again() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -1220,7 +1186,6 @@ async fn an_expired_group_stays_old_when_probed_again() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drained_group_finishes_cleanly_after_the_live_edge_advances() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -1235,7 +1200,6 @@ async fn a_drained_group_finishes_cleanly_after_the_live_edge_advances() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_handed_out_partial_frame_expires_while_its_payload_is_stalled() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -1270,7 +1234,6 @@ async fn a_handed_out_partial_frame_expires_while_its_payload_is_stalled() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn max_age_bounds_the_budget() {
 	// The publisher only keeps a group around for 500ms, so a subscriber asking to
 	// wait ten seconds for one still gives up at 500ms: the window the publisher
@@ -1291,7 +1254,6 @@ fn max_age_bounds_the_budget() {
 /// snapshot a late joiner bootstraps from, never goes stale. A longer history is the
 /// publisher's explicit choice.
 #[test]
-#[cfg(feature = "async")]
 fn the_default_max_age_serves_only_the_live_edge() {
 	let history = || Subscription::default().with_max(None);
 
@@ -1350,7 +1312,6 @@ fn an_undeclared_timescale_is_untimed() {
 /// cached group it doesn't find stale, the way a timed one does: a group is stale once
 /// its successor arrived a full budget ago.
 #[test]
-#[cfg(feature = "async")]
 fn an_untimed_subscriber_starts_at_the_oldest_fresh_group() {
 	let mut producer = untimed_producer();
 	// Group N's successor arrives N + 1 seconds in.
@@ -1376,7 +1337,6 @@ fn an_untimed_subscriber_starts_at_the_oldest_fresh_group() {
 /// An explicit start on an untimed track is history too: every group from it, where a live
 /// join takes only the latest.
 #[test]
-#[cfg(feature = "async")]
 fn an_explicit_start_on_an_untimed_track_is_history() {
 	let mut producer = untimed_producer();
 	for _ in 0..5 {
@@ -1392,7 +1352,6 @@ fn an_explicit_start_on_an_untimed_track_is_history() {
 /// An untimed join with an end is judged from there: under a max age every older group is
 /// past, it takes only the newest group below the end.
 #[test]
-#[cfg(feature = "async")]
 fn an_untimed_start_stays_under_the_end() {
 	let mut producer = untimed_producer();
 	for _ in 0..5 {
@@ -1502,7 +1461,6 @@ fn ordered_expiry_widens_while_yielded() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn real_time_skips_older_keys_with_equal_ages() {
 	let mut producer = track_producer("test", Info::timed());
 	append_frozen(&mut producer);
@@ -1559,7 +1517,6 @@ fn cold_fetch_expires_without_waiting_for_the_upstream_group() {
 /// A publisher's drop naming OLD or EVICTED is its word on the group, not this node's cache
 /// policy: a copy still arriving lends its frames on rather than freeing them.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_dropped_arriving_copy_lends_its_frames_on() {
 	for code in [StreamError::Old, StreamError::Evicted] {
 		let producer = track_producer("test", Info::timed());
@@ -1573,7 +1530,6 @@ async fn a_dropped_arriving_copy_lends_its_frames_on() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetched_group_keeps_its_budget_while_reading() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(500)));
 	let mut old = producer.append_next().unwrap();
@@ -1600,7 +1556,6 @@ async fn fetched_group_keeps_its_budget_while_reading() {
 /// track is visible, while its groups are read as they arrive, until the source
 /// resolves it.
 #[test]
-#[cfg(feature = "async")]
 fn a_requested_start_waits_for_the_source() {
 	let waiter = kio::Waiter::noop();
 	let request = Request::new(Arc::new(broadcast::Info::default()), "test");
@@ -1673,7 +1628,6 @@ fn a_fetch_only_cache_is_not_live() {
 /// cursor, which only its upstream's subscription feeds, so it cannot make content available
 /// to a subscription look stale.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetched_group_is_not_a_live_drift_edge() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1697,7 +1651,6 @@ async fn fetched_group_is_not_a_live_drift_edge() {
 /// delivers it in arrival order, as a group the publisher produces. One below the live edge
 /// stays history, served by key to whoever misses it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fill_past_the_live_edge_is_the_live_feed() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1731,7 +1684,6 @@ async fn a_fill_past_the_live_edge_is_the_live_feed() {
 /// the failed copy nor moves past it, and gets the feed's group once it lands. Mirrors JS
 /// `fill: a failed answer to a gap the feed owes holds the end and the ordered reader`.
 #[test]
-#[cfg(feature = "async")]
 fn a_failed_fill_answer_holds_an_ordered_reader() {
 	for error in [Error::Stream(StreamError::Cancel), Error::Stream(StreamError::App(1))] {
 		let producer = received_producer(None);
@@ -1803,7 +1755,6 @@ fn an_evicted_live_edge_convicts_nothing() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_lower_key_is_never_the_live_edge() {
 	let producer = track_producer("test", Info::timed());
 	// A high timestamp on a lower key is not a live edge: a copy received from past its
@@ -1826,7 +1777,6 @@ fn a_lower_key_is_never_the_live_edge() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn only_a_local_cap_keeps_its_newest_group_behind_the_live_edge() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..=10 {
@@ -1857,7 +1807,6 @@ fn only_a_local_cap_keeps_its_newest_group_behind_the_live_edge() {
 /// old, though nothing in the range follows it, even with a later range open past a gap.
 /// One within the max age is served.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_range_refuses_its_last_group_past_max_age() {
 	for (edge, want) in [(2_500, "gap 0..1 (old)"), (1_500, "group 0")] {
 		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
@@ -1902,7 +1851,6 @@ fn a_bounded_range_refuses_its_last_group_past_max_age() {
 /// judged it. Group 0 is 1.6s behind the edge past the reader's cap, and below the cap only
 /// 0.9s behind group 1.
 #[test]
-#[cfg(feature = "async")]
 fn a_capped_reader_keeps_a_group_past_max_age_given_up_on_widening() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
 	append_at(&mut producer, 0);
@@ -1933,7 +1881,6 @@ fn a_capped_reader_keeps_a_group_past_max_age_given_up_on_widening() {
 /// A front takes back all its copy settled, a group the copy wrote off by its own budget
 /// included: the front discarded that verdict, so it is judged and reported again.
 #[test]
-#[cfg(feature = "async")]
 fn taking_back_reports_a_stale_group_again() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);
@@ -1955,7 +1902,6 @@ fn taking_back_reports_a_stale_group_again() {
 /// Drift is measured against every group the track holds: one in the gap between two ranges is
 /// never read, but it supersedes the group below it all the same.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_in_a_gap_between_ranges_is_a_drift_edge() {
 	let mut ranges = Subscription::default().with_ranges([Some(0), None].map(|end| Range {
 		start: Start::live(Some(Duration::from_secs(5))),
@@ -1989,7 +1935,6 @@ fn a_group_in_a_gap_between_ranges_is_a_drift_edge() {
 /// budget, though the run's own group 10 alone would put it 9s behind. The new run's budget
 /// judges it at once, before the cursor next reads, even when replaced through a [`Control`].
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_is_judged_against_groups_a_moved_run_leaves_out() {
 	for (budget, control, stale) in [(15, false, true), (15, true, true), (20, true, false)] {
 		let producer = track_producer("test", Info::timed());
@@ -2021,7 +1966,6 @@ fn a_held_group_is_judged_against_groups_a_moved_run_leaves_out() {
 /// range covers it again, as any lowered start does. What it holds unread goes in the
 /// subscription's order: the buffered groups first read, and the two a widening owes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_widened_history_read_offers_a_group_it_passed_over() {
 	for (order, want) in [
 		(Order::Descending, [2, 1, 3, 4, 0]),
@@ -2131,7 +2075,6 @@ fn a_control_update_and_a_cap_never_publish_a_mismatched_pair() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_capped_subscriber_measures_drift_against_its_cap() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);

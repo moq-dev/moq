@@ -30,7 +30,7 @@ impl Follow {
 	}
 
 	/// The next change to the route serving the path, or `None` once the origin closes.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub async fn next(&mut self) -> Option<RouteEvent> {
 		kio::wait(|waiter| self.poll_next(waiter)).await
 	}
@@ -186,7 +186,7 @@ impl Following {
 	/// resolution failure as-is, such as a handler refusing the path; the next call then waits
 	/// for the serving route to change, even to another route of the same identity, instead of
 	/// asking the refusing route again. An abandoned wait keeps its progress for the next call.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_available(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<broadcast::Consumer>, Error>> {
 		loop {
 			// Apply every change on hand before reading an answer, so a burst of them hands out
@@ -343,5 +343,5 @@ impl Following {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

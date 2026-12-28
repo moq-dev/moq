@@ -60,7 +60,7 @@ if [[ "$wire" -eq 1 ]]; then
     time (
         cd "$WORKSPACE"
         uv run --no-project python sh/js/install.py frozen
-        just rs test -p moq-net --features moq-net/async --lib \
+        just rs test -p moq-net --lib \
             auth_unsupported_interop \
             ietf_compression_fallback_interop \
             ietf_datagram_interop \

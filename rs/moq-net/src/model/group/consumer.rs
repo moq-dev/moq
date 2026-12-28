@@ -144,7 +144,6 @@ impl Ride {
 /// Kept across replacement copies, so provenance and arrival remain the original's.
 pub(in crate::model) struct Delivery {
 	pub(super) timescale: Option<Timescale>,
-	#[cfg(feature = "async")]
 	pub(super) ietf: Option<crate::ietf::Version>,
 	pub(super) created: crate::clock::Instant,
 	// Whichever reader observes expiry first records its unread tail only once.
@@ -178,7 +177,6 @@ pub(in crate::model) trait Expiry:
 	/// Whether the group has aged past `budget`, held to the publisher's max age, as
 	/// [`Self::is_expired`] judges its own, registering `waiter` for anything that could change
 	/// the answer while it has not.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn aged(
 		&self,
 		budget: std::time::Duration,
@@ -256,7 +254,6 @@ impl Consumer {
 
 	/// The final frame count once the group has settled (finished or released), or `None`
 	/// while frames may still arrive.
-	#[cfg(feature = "async")]
 	pub(crate) fn settled_frames(&self) -> Option<usize> {
 		self.cursor.state.read().outcome.frames()
 	}
@@ -267,20 +264,17 @@ impl Consumer {
 	}
 
 	/// The last data object's ID, as [`Handle::last_data_object`]: never the terminal object.
-	#[cfg(feature = "async")]
 	pub(crate) fn last_data_object(&self) -> Option<u64> {
 		self.cursor.state.read().last_data_object()
 	}
 
 	/// The ordinal of the last frame written, which a dense Object ID equals.
-	#[cfg(feature = "async")]
 	pub(crate) fn last_frame(&self) -> Option<u64> {
 		(self.cursor.state.read().next_index as u64).checked_sub(1)
 	}
 
 	/// The moq-timestamp Object ID of frame `index` (see [`GroupState::timed_ids`]), or `None`
 	/// when it is not written yet or this copy no longer holds frame 0.
-	#[cfg(feature = "async")]
 	pub(crate) fn timed_id(&self, index: u64) -> Option<u64> {
 		let index = usize::try_from(index).ok()?;
 		self.cursor.state.read().timed_ids(self.start)?.nth(index)
@@ -288,7 +282,6 @@ impl Consumer {
 
 	/// The last object's egress ID and the next frame ordinal from the same snapshot.
 	/// Without frame 0, a timed copy can only provide a lower bound from the last timestamp.
-	#[cfg(feature = "async")]
 	pub(crate) fn last_object_edge(&self) -> Option<ObjectEdge> {
 		let state = self.cursor.state.read();
 		let next_frame = state.next_index as u64;
@@ -329,7 +322,6 @@ impl Consumer {
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
 	/// written when none is yet; `None` when this copy no longer holds frame 0.
-	#[cfg(feature = "async")]
 	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
 		let state = self.cursor.state.read();
 		let mut ids = state.timed_ids(self.start)?;
@@ -340,14 +332,12 @@ impl Consumer {
 	}
 
 	/// Whether the group finished with every frame written, not cut short by its transport.
-	#[cfg(feature = "async")]
 	pub(crate) fn is_finished(&self) -> bool {
 		let state = self.cursor.state.read();
 		state.outcome.frames().is_some() && state.range_end.is_none()
 	}
 
 	/// Whether this copy holds a whole group that finished without objects.
-	#[cfg(feature = "async")]
 	pub(crate) fn is_finished_empty(&self) -> bool {
 		let state = self.cursor.state.read();
 		matches!(state.outcome, Outcome::Finished(0, end) if end.is_none() || self.timescale().is_none())
@@ -356,7 +346,6 @@ impl Consumer {
 			&& state.wire().is_none_or(|wire| wire.first_object && wire.last.is_none())
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.cursor.state.read().wire().cloned()
 	}
@@ -365,7 +354,6 @@ impl Consumer {
 	/// `Error::Stream(StreamError::Old)` once the drift budget gives up on the group first. A copy
 	/// evicted before its ingest set any says nothing of the group, so the flight that brings the
 	/// rest of it does.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Wire>>> {
 		if self.cursor.state.read().lost_wire() {
 			ready!(self.poll_resumed(waiter, Progress::Frame, |group, waiter| {
@@ -386,13 +374,11 @@ impl Consumer {
 	}
 
 	/// Whether this cursor emits compressed slices with their inflated sizes.
-	#[cfg(feature = "async")]
 	pub(crate) fn stored_compressed(&self) -> bool {
 		self.cursor.compressed && self.cursor.raw
 	}
 
 	/// Recover the copy from frame zero as a read would, without consuming that frame.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_head(&mut self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		if self.index() != 0 {
 			return Poll::Ready(Err(Error::Lagged));
@@ -427,7 +413,6 @@ impl Consumer {
 	}
 
 	/// Watch where the copy this cursor reads ends, without reading it or keeping it wanted.
-	#[cfg(feature = "async")]
 	pub(crate) fn end_watch(&self) -> EndWatch {
 		EndWatch {
 			state: self.cursor.state.passive(),
@@ -439,31 +424,26 @@ impl Consumer {
 		self.cursor.state.read().offset as u64
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn group_fin(&self) -> Option<Arc<super::super::object::Fields>> {
 		Some(self.cursor.state.read().relay.as_ref()?.group_fin.as_ref()?.1.clone())
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn end_object(&self) -> Option<Arc<super::super::object::Fields>> {
 		self.cursor.state.read().relay.as_ref()?.end_object.clone()
 	}
 
 	/// Whether the copy was cut short at the back by its subscription.
-	#[cfg(feature = "async")]
 	pub(crate) fn back_cut(&self) -> bool {
 		self.cursor.state.read().range_end.is_some()
 	}
 
 	/// Whether the last parked [`Self::poll_read_objects`] observed an in-flight chunked frame
 	/// that [`Self::poll_next_frame`] may stream before it commits.
-	#[cfg(feature = "async")]
 	pub(crate) fn saw_partial(&self) -> bool {
 		self.cursor.stall == Stall::Partial
 	}
 
 	/// Fill a private batch without losing metadata through the public frame view.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_read_objects<const N: usize>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -527,7 +507,6 @@ impl Consumer {
 
 	/// Hand this consumer's payload counts, and its clones' made after, to a wire writer that
 	/// bills them as the transport delivers them. See [`stats::Meter::delegate`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> stats::Meter {
 		// Which cache account each session is served from, which `test/mixed-cache` reads to
 		// tell a track's role and a joiner's first group.
@@ -555,7 +534,7 @@ impl Consumer {
 
 	/// Ask, once the copy ends, whether it lent its committed frames on rather than freeing
 	/// them; asking holds the hand-off a reader that could resume it elsewhere shares.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn lends(&self) -> impl Fn() -> bool + use<> {
 		let handoff = self.handoff();
 		move || handoff.head().is_some()
@@ -865,7 +844,6 @@ impl Consumer {
 	/// ([`Start::Live`](crate::track::Start::Live)) expires the group, it abandons
 	/// the stream, even with every frame already read off. It abandons it too once
 	/// [`Self::poll_finished`] fails. Stays `true` once set.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn poll_expired(&mut self, waiter: &kio::Waiter) -> bool {
 		self.poll_expiry(waiter, true)
 	}
@@ -873,7 +851,6 @@ impl Consumer {
 	/// Whether the group has aged past `budget` under the subscription it was handed out
 	/// under, waking once it does: a range wanting it for that long stops wanting it then,
 	/// though another may still. `false` for a group handed out under none.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_aged(&self, budget: std::time::Duration, waiter: &kio::Waiter) -> bool {
 		(self.expiry.as_ref()).is_some_and(|expiry| expiry.aged(budget, self.recover(), waiter))
 	}
@@ -971,7 +948,6 @@ impl Consumer {
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
 	/// age, or `None` while it was not.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn expired_under(&self) -> Option<std::time::Duration> {
 		self.delivery.stale_under.get().copied()
 	}
@@ -1014,7 +990,6 @@ impl Consumer {
 
 	/// The draft the parent track's moq-transport publisher spoke, which serialized every
 	/// object's properties, or `None` for a moq-lite one.
-	#[cfg(feature = "async")]
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.delivery.ietf
 	}
@@ -1119,7 +1094,7 @@ impl Consumer {
 	///
 	/// Returns None if the group is finished and the index is out of range, or the cursor
 	/// passed the [`Self::with_range`] cap.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Consumer>>> {
 		self.poll_next_frame_as::<false>(waiter)
 	}
@@ -1217,7 +1192,6 @@ impl Consumer {
 	}
 
 	/// Read the next frame as stored, so a frame in segments stays in them.
-	#[cfg(feature = "async")]
 	fn poll_read_cached(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Cached>>> {
 		self.poll_read_as(waiter, Prefetch::pop_cached)
 	}
@@ -1281,7 +1255,6 @@ impl Consumer {
 	}
 
 	/// Read the next frame with its relay metadata, for wire egress.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_read_object(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Object>>> {
 		// Every frame is served through the cursor's prefetch, which holds its fields.
 		let frame = ready!(self.poll_read_cached(waiter))?;
@@ -1657,7 +1630,6 @@ impl Consumer {
 
 	/// Start reads at frame `index`, even below the first frame this copy holds, which a read
 	/// then fetches (see [`Self::fetches_from`]). A start below the cursor is ignored.
-	#[cfg(feature = "async")]
 	pub(crate) fn fetching_from(mut self, index: u64) -> Self {
 		self.skip_to(index);
 		self
@@ -1714,7 +1686,6 @@ impl Consumer {
 	}
 
 	/// Read the next frame (timestamp and payload) all at once.
-	#[cfg(feature = "async")]
 	pub async fn read_frame(&mut self) -> Result<Option<frame::Frame>> {
 		self.check_deferred()?;
 		// Without building a future or allocating a waker.
@@ -1755,7 +1726,7 @@ impl Consumer {
 	/// Clones inherit terminal failures, but do not inherit a pending report.
 	///
 	/// The first poll clears the vector, so cancellation while waiting leaves it empty.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_batch(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -1777,7 +1748,6 @@ impl Consumer {
 	/// This is a short read: it returns as soon as anything is ready rather than
 	/// waiting for `out` to fill. A zero count means the group ended when the buffer
 	/// has non-zero capacity.
-	#[cfg(feature = "async")]
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn poll_read_frames<const N: usize>(
 		&mut self,
@@ -1809,7 +1779,6 @@ impl Consumer {
 
 	/// Fill `out` with every frame that is ready, blocking until a frame arrives or
 	/// the group ends. Returns the current batch, empty only at the end of the group.
-	#[cfg(feature = "async")]
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) async fn read_frames<'a, const N: usize>(
 		&mut self,
@@ -1829,7 +1798,7 @@ impl Consumer {
 	///
 	/// An error means the frames this cursor has yet to read are gone (evicted, cut, or
 	/// failed upstream) and no route will continue them.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
 		self.check_deferred()?;
 		let res = match !self.resumes() {

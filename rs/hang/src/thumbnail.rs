@@ -61,7 +61,7 @@ impl Consumer {
 	/// A live read first returns the image the subscription joined at, which may be a cached one,
 	/// then waits for each newer one: a join asks the publisher for a fresh sample. A group that
 	/// fails or holds no frame is skipped.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::frame::Frame>>> {
 		loop {
 			match &mut self.state {
@@ -115,7 +115,6 @@ impl Consumer {
 	}
 
 	/// Get the newest still not yet returned, or `None` once the track ends.
-	#[cfg(feature = "async")]
 	#[deprecated(note = "use `next`")]
 	pub async fn latest(&mut self) -> Result<Option<moq_net::frame::Frame>> {
 		#[expect(deprecated, reason = "the poll half of this deprecated read")]

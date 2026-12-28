@@ -130,7 +130,6 @@ fn max_delay_aggregate_clamps_across_subscribers() {
 /// The publisher enforces its own max age, so the demand asked of it is the subscribers'
 /// own, and a request asks for the same before and after its info lands.
 #[kio::test]
-#[cfg(feature = "async")]
 #[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 	let broadcast = broadcast::Info {
@@ -165,7 +164,6 @@ async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 /// A ceiling that doesn't lower an unbounded demand leaves it unbounded: a huge one
 /// (`Some(Duration::MAX)`) must not reach the wire as a value no version can carry.
 #[kio::test]
-#[cfg(feature = "async")]
 #[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn a_huge_ceiling_keeps_an_unbounded_demand_unbounded() {
 	let broadcast = broadcast::Info {
@@ -221,7 +219,6 @@ fn departures_release_demand_after_a_peak() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn subscriber_control_updates_while_read_future_is_pending() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -331,7 +328,6 @@ fn widest_subscriber_update_wakes_the_aggregate() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn request_and_dynamic_share_weak_track_demand() {
 	let request = Request::new(Arc::new(broadcast::Info::default()), "demand");
 	let dynamic = request.requests();
