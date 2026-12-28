@@ -967,13 +967,12 @@ impl Subscriber {
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
 		let placed = guard.window.held();
-		// Nothing beside the logical record is given up, so whether it reports matters not.
 		let standing = super::super::record::Standing {
 			from,
 			handed,
 			held,
 			ranges,
-			reports: false,
+			reports,
 		};
 		let skips: Option<&dyn super::super::record::SkipLookup> = Some(&*guard);
 		record.settle_with(account, &mut (), standing, skips);

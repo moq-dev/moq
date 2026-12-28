@@ -3023,14 +3023,15 @@ impl Misses {
 		given_up.push((groups, Hole::missed(None)));
 	}
 
-	/// Give up `groups`, as [`Self::give_up`] does, by the name of the stale verdict the track
-	/// recorded with the answer: a fetch settles on none of the track's own accord (see
-	/// [`Self::expires`]), so nothing else tells it.
+	/// A fetch has no age limit of its own. Only a verdict at least as wide as the
+	/// track's bound can name its refusal. An earlier, narrower live verdict can
+	/// still be in the drop map when the fetch gets an ordinary refusal.
 	fn give_up_answered(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
 		let mut unnamed = RangeSet::from_iter([groups.clone()]);
 		if self.fetch && state.data.upstream.anchors.received() {
+			let bound = state.max_age_bound().unwrap_or(Duration::MAX);
 			for (run, hole) in state.data.drops.map.overlapping(&groups) {
-				if hole.stale_budget().is_none() {
+				if hole.stale_budget().is_none_or(|age| age < bound) {
 					continue;
 				}
 				let run = run.start.max(groups.start)..run.end.min(groups.end);

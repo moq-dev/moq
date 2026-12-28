@@ -557,6 +557,24 @@ fn largest_goes_live_at_the_answer_not_the_frames_ahead_of_it() {
 	assert_eq!(reader.poll_largest(&noop), Poll::Ready(Some(answer)));
 }
 
+/// A first group at a nonzero timestamp has a skip before it. Once the
+/// answer drops that group too, no earlier group remains on its way.
+#[test]
+fn a_skipped_prefix_and_a_dropped_first_group_release_the_answer() {
+	let mut producer = received_producer(Info::timed());
+	producer.anchored();
+	producer.proven();
+	producer.create_empty(group::Info { start: 2000 }).unwrap().abort();
+	producer.set_idle();
+	let mut reader = producer.subscribe(replay());
+	let largest = Position::group(2000);
+	producer.set_live(Some(largest), Some(false), Some(0)).unwrap();
+	producer.skip_received(0..2000);
+	assert!(reader.poll_largest(&kio::Waiter::noop()).is_pending());
+	producer.drop_received(2000..2001, Vec::new());
+	assert_eq!(reader.poll_largest(&kio::Waiter::noop()), Poll::Ready(Some(largest)));
+}
+
 /// An idle copy's answer names a successor that aborted. Its scoped drop releases a complete
 /// group below it, held or arriving after the drop, while with none the answered feed stays
 /// unresolved: no history is made up.

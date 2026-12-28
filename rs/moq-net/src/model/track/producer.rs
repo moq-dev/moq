@@ -250,7 +250,9 @@ impl Writer<'_> {
 	fn pass_answered(state: &mut kio::Mut<'_, TrackState>, groups: &ops::Range<u64>) {
 		if let Feed::Answered { from } = state.data.upstream.feed
 			&& groups.contains(&from)
-			&& (state
+			// A drop at the beginning, or after a prefix already given up for
+			// good, leaves no earlier history in flight.
+			&& (state.gone_cover(0..groups.start) || state
 				.data
 				.lookup
 				.range(..=from)

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Partition `moq-net`'s `cache_oracle::found_bugs_stay_fixed` (108 sequential cases × 2 subprocess spawns, run twice on `moq-net` changes since `#14816`) and `kixel-net`'s `fuzz::tests::tunnels` (500 sequential 300-byte inputs) into parallel `#[test]` shards so every test finishes well below nextest's 30 s slow / 60 s kill limit (`.config/nextest.toml:15`) on loaded shared hosts while preserving full 108-case + `RECOVERY` coverage and 500-input fuzz coverage.
+Partition `moq-net`'s `cache_oracle::found_bugs_stay_fixed` (two subprocess spawns per sequential case, run twice on `moq-net` changes since `#14816`) and `kixel-net`'s `fuzz::tests::tunnels` (500 sequential 300-byte inputs) into parallel `#[test]` shards so every test finishes well below nextest's 30 s slow / 60 s kill limit (`.config/nextest.toml:15`) on loaded shared hosts while preserving full corpus + `RECOVERY` coverage and 500-input fuzz coverage.
 
 Non-goals: raising `.config/nextest.toml`'s `slow-timeout`, dropping any corpus vector or `RECOVERY` branch assertion, or reducing `kixel_tunnels` fuzz input coverage.
 
@@ -10,7 +10,7 @@ Non-goals: raising `.config/nextest.toml`'s `slow-timeout`, dropping any corpus 
 
 ### Evidence
 
-- `rs/moq-net/tests/integration/cache_oracle/mod.rs:209-246` runs all 108 JSON scripts in `vectors/cache-oracle/cases/` sequentially inside one `#[test] fn found_bugs_stay_fixed()`, spawning two fresh subprocesses per script via `Replay::run`. Since `#14816` (`78f97a587d`), `sh/rs/select.sh:436-439` runs it a second time under `KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random`, causing `just check` to hit nextest's 60 s kill limit on busy shared hosts.
+- `rs/moq-net/tests/integration/cache_oracle/mod.rs:209-246` runs all JSON scripts in `vectors/cache-oracle/cases/` sequentially inside one `#[test] fn found_bugs_stay_fixed()`, spawning two fresh subprocesses per script via `Replay::run`. Since `#14816` (`78f97a587d`), `sh/rs/select.sh:436-439` runs it a second time under `KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random`, causing `just check` to hit nextest's 60 s kill limit on busy shared hosts.
 - Exact-name test filters referencing `cache_oracle::found_bugs_stay_fixed` live in:
   - `sh/rs/select.sh:436-439`
   - `sh/rs/select.test.py:108, 551-552`
@@ -30,7 +30,7 @@ Non-goals: raising `.config/nextest.toml`'s `slow-timeout`, dropping any corpus 
 
 ### Verification
 
-- Run `just rs fast moq-net 'test(cache_oracle)'` and `just rs fast kixel-net 'test(fuzz::tests)'`, confirming every shard runs in parallel well below nextest's 30 s slow threshold and all 108 cases + `RECOVERY` sites + 500 `kixel_tunnels` inputs execute.
+- Run `just rs fast moq-net 'test(cache_oracle)'` and `just rs fast kixel-net 'test(fuzz::tests)'`, confirming every shard runs in parallel well below nextest's 30 s slow threshold and all corpus cases + `RECOVERY` sites + 500 `kixel_tunnels` inputs execute.
 - Run `python3 sh/rs/select.test.py` (or `just gh test`) and verify `test/cache-oracle.sh` selects every `found_bugs_stay_fixed` shard.
 - Run `just ci`.
 
@@ -39,7 +39,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14745](https://github.com/moq-dev/moq/issues/14745)
-
-## Related
-
-- [Fix Nightly cache_oracle warm-relay breaches on main](/quest/0/nightly-cache-oracle-warm-relay.md) - adds regression corpus vectors to `vectors/cache-oracle/cases/`

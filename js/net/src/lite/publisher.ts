@@ -2748,6 +2748,16 @@ export class Publisher {
 		// An unjudged OLD names the narrowest live budget, capped by `Requested.held`. A held OLD had a
 		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
+			// The last group can still abort after SUBSCRIBE_END. While it is open,
+			// give up earlier groups on this request without caching an age verdict.
+			if (hole.reason === "old" || hole.reason === "held-old") {
+				const boundary = hooks.subscriberEnd(track);
+				if (boundary && end < finalKey(boundary)) {
+					const { largest } = hooks.peekLargest(track);
+					if (largest && largest.group + 1n === finalKey(boundary) && !hooks.largestFinished(track, largest))
+						return givenUp(start, end, dropHole(), undefined, this.version);
+				}
+			}
 			if (hole.reason !== "held-old") {
 				// A judged one may have been held since a live range now gone asked for its max age.
 				const asked = narrower(requested.narrowest(), requested.held) ?? heldNarrowest;

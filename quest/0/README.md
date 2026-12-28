@@ -24,6 +24,8 @@ This is the permanent first milestone in `comparePaths` sort order (`0 < 0.22.0
   [kixel-ai/quest#2491](https://github.com/kixel-ai/quest/pull/2491)).
   This includes failures in release checks such as `just test hls-player`
   that Nightly catches before a release.
+  Nightly's `Tests (seeds)` runs `just test cache-oracle`, which replays the
+  [regression corpus](/vectors/cache-oracle/cases/) before the seeded sweep.
 - **Pre-queue check:** before queueing any cut, backport, or `release-plz` patch
   into `release`, confirm that `main`'s `quest/0/` holds no quest (recorded in
   [Releases](/RELEASE.md#releases)).

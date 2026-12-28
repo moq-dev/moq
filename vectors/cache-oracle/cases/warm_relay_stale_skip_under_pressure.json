@@ -1,0 +1,146 @@
+{
+	"pace": {
+		"Racing": {
+			"secs": 0,
+			"nanos": 38000000
+		}
+	},
+	"relays": 1,
+	"latency": {
+		"secs": 0,
+		"nanos": 21000000
+	},
+	"max_age": null,
+	"capacity": 0,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": null,
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": true,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Reaching",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 3,
+				"size": 40000,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		"Drain",
+		"Drain",
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 7,
+							"past": 5
+						},
+						"priority": 1
+					}
+				}
+			}
+		},
+		"Finish",
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": {
+							"group": 7,
+							"past": 0
+						},
+						"end": {
+							"group": 14,
+							"past": 0
+						},
+						"tune": {
+							"priority": 0,
+							"ascending": true,
+							"max_age": {
+								"secs": 0,
+								"nanos": 0
+							},
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 0,
+							"nanos": 0
+						},
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": true,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 0,
+							"nanos": 40000000
+						},
+						"history": null,
+						"tune": {
+							"priority": 1,
+							"ascending": true,
+							"max_age": {
+								"secs": 0,
+								"nanos": 40000000
+							},
+							"widen": true
+						}
+					}
+				}
+			}
+		}
+	]
+}

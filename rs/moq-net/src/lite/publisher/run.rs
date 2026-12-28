@@ -2098,7 +2098,7 @@ impl TrackRun {
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
 	/// wider settles on it. With no finite `Max Age` among them, even a judged one is a drop,
 	/// unless this hop's own cache ceiling judges its readers.
-	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
+	fn hole(&mut self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let asked = if matches!(hole, Hole::Old { .. }) {
 			let held = match &self.answer {
 				Answer::Ranges(ranges) => ranges.held_narrowest,
@@ -2112,6 +2112,17 @@ impl TrackRun {
 		} else {
 			None
 		};
+		// The last group can still abort after SUBSCRIBE_END. While it is
+		// open, its arrival alone cannot establish a reusable age verdict for
+		// earlier groups. Give them up only on this request.
+		let asked = asked.filter(|_| {
+			let Poll::Ready(Ok(end)) = self.track.poll_finished(&kio::Waiter::noop()) else {
+				return true;
+			};
+			let last = final_key(end).checked_sub(1).filter(|key| *key >= groups.end);
+			last.and_then(|key| self.track.peek_group(key))
+				.is_none_or(|group| group.is_finished())
+		});
 		lite::SubscribeResponse::given_up(groups, hole, asked, self.ctx.version)
 	}
 

@@ -22,7 +22,8 @@ impl TrackState {
 	///
 	/// Only on a copy whose wire answers a range by its start, which can ask for the group again:
 	/// over an older wire, a subscription starts at the latest group, so a miss would lose it
-	/// instead. One still arriving is the feed's to finish.
+	/// instead. One still arriving is the feed's to finish until the last
+	/// declared group: nothing can feed the copy past it, even if the subscription stays open.
 	fn lapses(&self, key: u64, slot: &Slot) -> bool {
 		self.lapses_below(key, slot, || {
 			self.arrived_above(key, &Servable::ALL).map(|(_, above)| above)
@@ -35,6 +36,16 @@ impl TrackState {
 		let Some(bound) = self.max_age_bound().filter(|_| upstream.anchors == Anchors::Wire) else {
 			return false;
 		};
+		// An open live tail can still be reset after the track ended. Its
+		// replacement is a fill, which must be allowed to finish. A whole
+		// group reached by a live feed stays usable as usual.
+		if slot.is_live()
+			&& !slot.is_settled()
+			&& !slot.serving().is_filled()
+			&& self.final_key().is_some_and(|end| end.checked_sub(1) == Some(key))
+		{
+			return self.aged(slot.arrived, bound);
+		}
 		slot.finished_whole()
 			&& match above() {
 				Some(above) => self.aged(above, bound),
@@ -134,7 +145,11 @@ impl TrackState {
 		if slot.visible {
 			self.lose(key, slot.cache_size());
 		}
-		self.let_go(key);
+		// An unfinished tail may still be in another reader's hands. Teardown
+		// must end its writers even after the group leaves the cache.
+		for group in self.let_go(key).copies().filter(|group| !group.is_settled()) {
+			self.detach(group);
+		}
 		true
 	}
 
@@ -718,12 +733,12 @@ impl TrackState {
 			.then_some(Stale::Budget)
 	}
 
-	/// Whether a complete held group below a resumed cache floor remains readable while its
-	/// max-age budget still holds. The ranking path shares this exception, but not the live-join
-	/// retention below.
+	/// Whether a complete held group below a resumed cache floor remains readable. A wire
+	/// start can place a live join below another range's resume point even on a track with
+	/// no max age. The reader's own budget still applies. Ranking shares this exception.
 	fn holds_below_floor(&self, key: u64, edge: &Edge, budget: Duration, joined: Option<u64>) -> bool {
 		key < self.cache_floor(budget)
-			&& self.max_age_bound().is_some()
+			&& (self.max_age_bound().is_some() || self.data.upstream.anchors == Anchors::Wire)
 			&& joined.is_none_or(|joined| key >= joined)
 			&& !self.drifted(key, edge, clamp_max_delay(budget, self.max_age_bound()))
 			&& !self.aged_past(key, edge)

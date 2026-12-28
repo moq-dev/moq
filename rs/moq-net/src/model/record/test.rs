@@ -270,6 +270,25 @@ fn a_debt_stops_at_what_a_reporting_reader_gave_up_unreported() {
 	);
 }
 
+/// A front learns a copy's stale skip before it takes the matching drop from the copy.
+#[test]
+fn a_debt_leaves_a_forwarded_skip_for_the_drop_poll() {
+	let (pool, track) = account();
+	let mut record = Record::default();
+	let reader = Standing {
+		reports: true,
+		..Default::default()
+	};
+	let age = Duration::from_millis(40);
+	record.skipped.insert(0, age);
+	record.tell(1..3, Report::Final);
+	record.delivered.insert(3);
+	record.settle(|| track.clone(), &mut (), reader.clone());
+	owe(&track, pool.used());
+	record.settle(|| track.clone(), &mut (), reader);
+	assert_eq!(record.report(0..1, &Hole::stale(age), false), Some(0..1));
+}
+
 /// A debt that needs a run this reader was promised, one given up and not reported yet or
 /// a run above one, never ends it, at any capacity: the run is owed for a moment, and
 /// what is final below it still folds.

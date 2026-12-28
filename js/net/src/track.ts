@@ -2359,14 +2359,24 @@ export class Producer {
 
 	// Whether cached group `entry` is past the track's max age now: since its successor arrived, at `above`,
 	// looked up only for a group that could be, or since it did with no successor and no feed past it. One
-	// still arriving is the publisher's to finish, which serves it meanwhile.
+	// still arriving is the publisher's to finish, except for the declared final group, which no
+	// subscription can feed the copy past.
 	//
 	// Only on a copy whose wire answers a range by its start, which can ask for the group again: over an
 	// older wire, a subscription starts at the latest group, so a miss would lose it instead. Mirrors the
 	// Rust `TrackState::lapses`.
 	#lapses(entry: CachedGroup, successor: () => Instant | undefined): boolean {
 		const maxAge = this.#state.info.peek()?.maxAge;
-		if (!this.#wire || !this.#proven || !maxAge || entry.group.closed.peek() !== null) return false;
+		if (!this.#wire || !this.#proven || !maxAge) return false;
+		const end = this.#state.end.peek()?.at;
+		if (
+			!entry.fetched &&
+			entry.group.closed.peek() === undefined &&
+			end &&
+			finalKey(end) === entry.group.start + 1n
+		)
+			return !now().since(entry.arrived).lt(maxAge);
+		if (entry.group.closed.peek() !== null) return false;
 		const above = successor();
 		if (above === undefined && this.#feedsFrom(entry.group.start)) return false;
 		return !now()
@@ -2472,6 +2482,7 @@ export class Producer {
 		const entry = this.#cached.get(key);
 		if (!entry || !this.#unfedExpired(entry, opened)) return false;
 		this.#letGo(entry, false);
+		if (entry.group.closed.peek() === undefined) this.#detach(entry.group);
 		return true;
 	}
 
@@ -5658,9 +5669,16 @@ export class Producer {
 		const drainedFrom = abort && !cut ? this.#drainedFrom() : undefined;
 		if (declared && drainedFrom !== undefined)
 			for (const state of [this.#state, ...this.#sinks]) state.end.set({ ...declared, tail: { drainedFrom } });
-		// Nobody will finish these, so a subscriber that has not taken one yet never sees it.
-		// Not evicted: a reader already holding one keeps its frames and sees the abort.
-		const open = [...this.#cache].filter((entry) => entry.group.closed.peek() === undefined);
+		// Nobody will finish an open group or replace one that lapsed before the feed
+		// aborted. Unlink them so only readers already holding them keep their frames.
+		// A group arriving with the answer still belongs to the waiting reader.
+		const closing = now();
+		if (abort !== undefined) this.#markUnfedLapsed();
+		const discard = [...this.#cache].filter(
+			(entry) =>
+				entry.group.closed.peek() === undefined ||
+				(abort !== undefined && entry.lapsed && entry.arrived.lt(closing)),
+		);
 		const kept = this.#keptDrops();
 		this.#refreshTimer?.abort.abort();
 		this.#refreshTimer = undefined;
@@ -5678,7 +5696,7 @@ export class Producer {
 		this.#detached.clear();
 		for (const flights of this.#flights.values()) for (const group of flights) hooks.abortGroup(group, groupError);
 		this.#flights.clear();
-		for (const entry of open) {
+		for (const entry of discard) {
 			this.#unlink(entry);
 			this.#uncache(entry);
 		}
