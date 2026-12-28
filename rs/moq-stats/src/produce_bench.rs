@@ -30,10 +30,9 @@ pub struct Driver {
 }
 
 impl Driver {
-	/// Publish `.stats/node` on `origin` and drain `registry` into one bucket
-	/// track per `depth` leading path segments, the way [`crate::Producer::new`]
-	/// does. `None` if the origin refuses the broadcast.
-	pub fn new(registry: Registry, origin: origin::Producer, depth: usize) -> Option<Self> {
+	/// Publish the levels `registry` holds on `origin`, with one bucket track per `depth`
+	/// leading path segments, the way [`crate::Producer::new`] does.
+	pub fn new(registry: Registry, origin: origin::Producer, depth: usize) -> Self {
 		let task = Task {
 			registry,
 			origin,
@@ -42,27 +41,21 @@ impl Driver {
 			depth,
 			linger: Duration::from_secs(300),
 			interval: Duration::from_secs(1),
-			roots: false,
 			observer: None,
 			hold: None,
 		};
-		Some(Self {
-			drain: Drain::new(task)?,
+		Self {
+			drain: Drain::new(task),
 			now: kio::clock::now(),
-		})
+		}
 	}
 
-	/// Also publish each root's view, as [`crate::produce::Config::roots`] does.
-	pub fn publish_roots(&mut self) {
-		self.drain.task.roots = true;
-	}
-
-	/// Read every root view's totals and buckets, so every tick encodes them. Keep the returned
-	/// subscribers: a view nobody reads encodes nothing.
-	pub fn hold_roots(&mut self) -> Vec<track::Subscriber> {
+	/// Read every view's totals and buckets but the whole node's, so every tick encodes them.
+	/// Keep the returned subscribers: a view nobody reads encodes nothing.
+	pub fn hold_views(&mut self) -> Vec<track::Subscriber> {
 		let stamp = self.drain.stamp(self.now);
 		let mut held = Vec::new();
-		for node in self.drain.roots.values_mut().filter_map(|view| view.node.as_mut()) {
+		for node in self.drain.views.values_mut().filter_map(|view| view.node.as_mut()) {
 			node.adopt_totals(None, stamp);
 			let totals = node.totals.output.as_ref().unwrap();
 			held.push(totals.snapshot.track.as_ref().unwrap().subscribe(None));
@@ -84,12 +77,13 @@ impl Driver {
 		self.drain.bucket_frame_bytes()
 	}
 
-	/// Hold `label`'s presence track as a reader would, so every tick updates
-	/// it. Keep the returned subscriber: dropping it lets a tick reclaim the
-	/// track.
+	/// Hold `label`'s presence track of the whole node as a reader would, so every tick updates
+	/// it. Tick once first, with the empty level held. Keep the returned subscriber: dropping it
+	/// lets a tick reclaim the track.
 	pub fn hold_presence(&mut self, label: &str) -> track::Subscriber {
 		let stamp = self.drain.stamp(self.now);
-		let node = &mut self.drain.node;
+		let node = self.drain.top.as_mut().expect("the empty level is held");
+		let node = node.node.as_mut().expect("announced");
 		let label = Path::new(label).expect("label fits");
 		node.adopt_presence(&self.drain.report, label.clone(), None, stamp);
 		node.presence[&label]
@@ -106,7 +100,8 @@ impl Driver {
 	pub fn hold_prefix(&mut self, path: &str) -> track::Subscriber {
 		let tick = self.drain.tick;
 		let stamp = self.drain.stamp(self.now);
-		let node = &mut self.drain.node;
+		let node = self.drain.top.as_mut().expect("the empty level is held");
+		let node = node.node.as_mut().expect("announced");
 		node.adopt_prefix(
 			&self.drain.report,
 			Path::new(path).expect("path fits"),

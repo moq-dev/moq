@@ -433,6 +433,24 @@ impl Granted {
 			.with_listen(self.listen.clone())
 	}
 
+	/// Hold a stats level for each of `prefixes`, relative to `root` and read by a session
+	/// under this scope, wherever its mounts place it: whoever may read a path may read its
+	/// stats, which exist only while a level is held.
+	pub(crate) fn levels<'a>(
+		&self,
+		stats: &moq_net::stats::Session,
+		prefixes: impl IntoIterator<Item = &'a moq_net::Prefix>,
+	) -> Vec<moq_net::stats::Level> {
+		let level = |prefix: &moq_net::Prefix| {
+			let prefix = Path::new(prefix.as_str()).ok()?;
+			let mounted = (self.mounts.iter()).find_map(|(at, target)| Some((target, prefix.strip_prefix(at)?)));
+			let (above, beneath) = mounted.unwrap_or((&self.root, prefix.clone()));
+			// One too long to join is no path anyone can read.
+			stats.level(above.join(&beneath).ok()?)
+		};
+		prefixes.into_iter().filter_map(level).collect()
+	}
+
 	/// Whether the session may dial or accept a tunnel anywhere.
 	pub(crate) fn tunnels(&self) -> bool {
 		!self.dial.is_empty() || !self.accept.is_empty()
@@ -502,6 +520,8 @@ pub struct Lease {
 	expires: Option<kio::clock::Instant>,
 	/// The session's stats context, moved to a re-checked tier.
 	pub(crate) stats: moq_net::stats::Session,
+	/// What the grant lets the session read, held in `stats` unless `watch` holds each credential's.
+	levels: Vec<moq_net::stats::Level>,
 	/// The tier `stats` was last moved to.
 	pub(crate) tier: LiveTier,
 	/// What holds the connection to its grant's caps, or `None` on a transport that
@@ -588,6 +608,7 @@ impl Lease {
 			session: None,
 			serves: None,
 			stats: Default::default(),
+			levels: Vec::new(),
 			pacer,
 			caps,
 		})
@@ -609,6 +630,7 @@ impl Lease {
 	/// serves less than the grant may allow. In-band credentials are not held to it.
 	pub(crate) fn restrict(&mut self, serves: moq_net::auth::Grant) {
 		self.token.restrict(&serves);
+		self.levels = self.token.levels(&self.stats, &self.token.subscribe.path);
 		self.serves = Some(serves);
 	}
 
@@ -621,8 +643,10 @@ impl Lease {
 
 	/// Attach the session's stats context, so a re-checked tier retags it live and
 	/// [`supervise`](crate::supervise) hears the session start and stop publishing. Give the
-	/// session's request the same one.
+	/// session's request the same one. While it lives, the lease also holds a
+	/// [level](moq_net::stats::Session::level) for every prefix the grant lets the session read.
 	pub fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
+		self.levels = self.token.levels(&stats, &self.token.subscribe.path);
 		self.stats = stats;
 		self
 	}
@@ -805,6 +829,8 @@ impl Lease {
 							);
 							session.authorize(&fresh.wire());
 							self.token.publish.path = fresh.publish.path;
+							// Hold the new before releasing the old, so a view both name lives on.
+							self.levels = self.token.levels(&self.stats, &fresh.subscribe.path);
 							self.token.subscribe.path = fresh.subscribe.path;
 							self.token.dial = fresh.dial;
 							self.token.accept = fresh.accept;

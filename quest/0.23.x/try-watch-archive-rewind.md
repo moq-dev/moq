@@ -15,13 +15,13 @@ Decided 2026-12-23 (maintainer, Wave 17):
 
 ### Trial steps
 
-Start `just dev` (which serves `bbb.hang` on `http://localhost:4443` by default), then:
+Start `just dev` (which serves `bbb.hang` on `http://localhost:4443/demo` by default), then:
 
 1. Record the live broadcast:
-   `moq --connect http://localhost:4443 --broadcast bbb.hang export archive file:///tmp/recordings`
+   `moq --connect http://localhost:4443/demo --broadcast bbb.hang export archive file:///tmp/recordings`
 2. Replay the archive under another name using the URL step 1 logs:
-   `moq --connect http://localhost:4443 --broadcast bbb-archive.hang import archive <url>`
-3. Open a page with `<moq-watch url="http://localhost:4443" name="bbb.hang" archive="bbb-archive.hang" mode="dvr"><canvas></canvas></moq-watch>` and seek from the browser console using `el.seek(Clock.wall().sub(Clock.Duration.secs(...)))` and `el.mode = "live"`. On a fresh `just dev` session, let the recording run past the live broadcast's cache window and seek just past that cache duration rather than waiting an hour for `Clock.Duration.secs(3600)`.
+   `moq --connect http://localhost:4443/demo --broadcast bbb-archive.hang import archive <url>`
+3. Open a page with `<moq-watch url="http://localhost:4443/demo" name="bbb.hang" archive="bbb-archive.hang" mode="dvr"><canvas></canvas></moq-watch>` and seek from the browser console using `el.seek(Clock.wall().sub(Clock.Duration.secs(...)))` and `el.mode = "live"`. On a fresh `just dev` session, let the recording run past the live broadcast's cache window and seek just past that cache duration rather than waiting an hour for `Clock.Duration.secs(3600)`.
 
 ### Pass/fail checklist
 

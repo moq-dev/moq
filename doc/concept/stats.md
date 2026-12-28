@@ -72,11 +72,17 @@ All thresholds and the 5-second staleness window are configurable.
 
 ## Relay broadcasts
 
-In [full stats mode](/bin/relay/config#stats), each relay publishes a hidden broadcast at `<prefix>/node/<node>` (default `.stats/node/<node>`). Use [`moq-stats`](https://docs.rs/moq-stats) (Rust) to read it, or [`moq fetch`](/bin/inspect#stats) to look at the raw frames: it does not apply the merge patches. Aggregate mode exposes node totals on [`/metrics`](/bin/relay/http#get-metrics) only.
+In [full stats mode](/bin/relay/config#stats), a relay publishes one broadcast per **level** at `<level>/.stats/node/<node>` (`stats.prefix` renames `.stats`). A level is a root a session connects at, or a prefix its grant lets it read, and its broadcast lasts while such a session does:
 
-### Root broadcasts
+- Whoever may read `room/alice` finds its stats at `room/alice/.stats/node/<node>`, with no other grant.
+- They cover the broadcasts at or beneath the level, named relative to it, and the sessions connected at or beneath it, never anything beside or above it.
+- Each node of a [cluster](/bin/relay/cluster) publishes its own, so sum them for the whole level.
+- Only the node itself publishes its stats. The rest of `.stats`, such as other nodes' stats, is open to cluster links and closed to clients.
+- `.stats` is a hidden path, so [discovering](/concept/moq-lite) it is opt-in, and reading it counts toward no traffic totals.
 
-With `stats.roots = true`, each authorization root also receives its own isolated stats broadcast at `<root>/<prefix>/node/<node>`, readable with a grant scoped to that root alone.
+The server's root is no level: node-wide totals are on [`/metrics`](/bin/relay/http#get-metrics), in aggregate mode too. An embedder can publish the whole node's broadcast at `.stats/node/<node>` by holding `Registry::level` for the empty path.
+
+A level's broadcast lists its tracks all along, but builds each only while someone reads it.
 
 ### Bucket tracks
 
@@ -84,11 +90,13 @@ Counters are split by **tier** (from the auth grant or `--cluster-tier`) and gro
 
 | Track | Contents |
 | --- | --- |
-| `totals.json` | Cumulative node-wide totals per tier (use this for billing). |
+| `totals.json` | Cumulative totals for the whole level per tier (use this for billing). |
 | `[<bucket>/]bucket.<epoch>.json` | Per-path traffic and per-label session presence within one bucket; discovered via `TRACKS` (`moq-lite-07`). |
 | `[<label>/]presence.json` | On-demand session presence for one stats label. |
-| `[<label>/]outcomes.json` | On-demand refusal and abnormal-close events for one stats label. Node broadcast only, not root broadcasts. |
+| `[<label>/]outcomes.json` | On-demand session outcomes for one stats label. Only on the whole node's broadcast. |
 | `[<path>/]prefix.json` | On-demand traffic rollup for a broadcast prefix and its children. |
+
+Peers can name any number of broadcasts, so each level keeps a bounded number of paths apart ([`stats.max_entries_per_prefix`](/bin/relay/config#stats)). Past it, a new path is counted under its parent prefix instead, and every total stays exact.
 
 ### Traffic
 

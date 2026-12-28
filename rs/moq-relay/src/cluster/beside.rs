@@ -51,12 +51,9 @@ impl Cluster {
 		linking: Option<oneshot::Sender<()>>,
 	) -> anyhow::Result<()> {
 		// Counted from here, so a drain starting during the handshake waits for it.
-		let mut link = self.peer_link(moq_auth::Link::Peer);
-		if let (Beside::Successor, Some(stats)) = (beside, &self.shared.stats_paths) {
-			// The successor keeps the node's stats to itself, and a collector that never
-			// stops reading them through it would hold this drain to its deadline.
-			link.publisher = link.publisher.exclude(&stats.prefix)?;
-		}
+		// A successor under the same stats node name refuses this relay's own stats, as it does
+		// any peer's, so no collector reading them through it holds this drain to its deadline.
+		let link = self.peer_link(moq_auth::Link::Peer);
 
 		// A link carries tunnels, flows, and pushes too, where both generations run them. Else whatever moq-lite
 		// both speak; an opt-in draft is never offered.

@@ -40,9 +40,9 @@ listen = "[::]:4443"
 # Allow anonymous access to everything.
 public = ""
 
-# Publish a single per-node stats broadcast on the cluster origin:
+# Publish a per-node stats broadcast beneath each path sessions connect at, such as /demo:
 #
-#   .stats/node/local/host
+#   demo/.stats/node/local/host
 #
 # carrying totals.json and bucket.<epoch>.json tracks. See
 # doc/bin/relay/config.md for the field semantics.

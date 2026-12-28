@@ -12,11 +12,9 @@ fn root_drain(registry: &Registry, origin: &origin::Producer, depth: usize, ling
 		depth,
 		linger,
 		interval: Duration::from_secs(1),
-		roots: true,
 		observer: None,
 		hold: None,
 	})
-	.unwrap()
 }
 
 fn info(root: &str) -> moq_net::stats::SessionInfo {
@@ -36,7 +34,7 @@ async fn tick(drain: &mut Drain) {
 }
 
 async fn view(origin: &origin::Producer, root: &str) -> Option<broadcast::Consumer> {
-	let path = format!(".stats/root/{root}/node");
+	let path = format!("{root}/.stats/node");
 	origin.consume().request(path.as_str(), None).await.ok()
 }
 
@@ -47,7 +45,6 @@ async fn unread_views_hold_no_cache() {
 		let registry = Registry::new(moq_net::stats::Config::new());
 		let (origin, pool) = relay();
 		let mut drain = root_drain(&registry, &origin, depth, DEFAULT_LINGER);
-		// One label, so the node's own tracks stay the same size.
 		let label = |root: String| {
 			let root = Path::new(&root).unwrap();
 			registry
@@ -61,9 +58,9 @@ async fn unread_views_hold_no_cache() {
 		for _ in 0..3 {
 			tick(&mut drain).await;
 		}
-		assert_eq!(drain.roots.len(), 51, "every root is announced");
+		assert_eq!(drain.views.len(), 51, "every root is announced");
 		let grown = pool.used().saturating_sub(before);
-		// Less than a frame per view, however many drains the node wrote.
+		// Less than a frame per view, however many drains passed.
 		assert!(grown < 16 * 1024, "depth {depth}: 50 unread views hold {grown} bytes");
 
 		// Reading one pays for its tracks, and letting go gives them back.
@@ -78,7 +75,7 @@ async fn unread_views_hold_no_cache() {
 			tick(&mut drain).await;
 		}
 		assert!(
-			drain.roots["r7"].node.as_ref().unwrap().totals.output.is_none(),
+			drain.views["r7"].node.as_ref().unwrap().totals.output.is_none(),
 			"the track went with its reader"
 		);
 	}
@@ -101,7 +98,7 @@ async fn counters_run_while_unread() {
 		for _ in 0..3 {
 			tick(&mut drain).await;
 		}
-		let path = ".stats/root/a/node";
+		let path = "a/.stats/node";
 		let follow = edge.consume().with_hidden(true);
 		let broadcast = pumping(&mut drain, follow.follow(path, None).unwrap().available())
 			.await
@@ -139,12 +136,12 @@ async fn counters_run_while_unread() {
 			for _ in 0..100 {
 				tokio::task::yield_now().await;
 				tick(&mut drain).await;
-				let node = drain.roots["a"].node.as_ref().unwrap();
+				let node = drain.views["a"].node.as_ref().unwrap();
 				if node.totals.output.is_none() && node.buckets[""].snapshot.is_none() {
 					break;
 				}
 			}
-			let node = drain.roots["a"].node.as_ref().unwrap();
+			let node = drain.views["a"].node.as_ref().unwrap();
 			assert!(node.totals.output.is_none() && node.buckets[""].snapshot.is_none());
 			drop(session(&registry, "a"));
 			tick(&mut drain).await;
@@ -153,31 +150,34 @@ async fn counters_run_while_unread() {
 }
 
 /// A view nobody reads ends with its root's last session rather than lingering, and a session
-/// or request that ended before the drain announces none. The node still counts them all.
+/// or request that ended before the drain announces none. The whole node still counts them all.
 #[tokio::test(start_paused = true)]
 async fn an_unread_view_ends_with_its_sessions() {
 	let registry = Registry::new(moq_net::stats::Config::new());
 	let origin = produce_origin();
+	hold_whole(&registry);
 	let mut drain = root_drain(&registry, &origin, 0, DEFAULT_LINGER);
 	for i in 0..20 {
 		drop(session(&registry, &format!("s{i}")));
 		drop(registry.tier(Tier::default()).request(info(&format!("q{i}"))));
 	}
 	tick(&mut drain).await;
-	assert!(drain.roots.is_empty(), "nothing live names a root");
+	assert!(drain.views.is_empty(), "nothing live names a root");
 
 	let sessions: Vec<_> = (0..20).map(|i| session(&registry, &format!("s{i}"))).collect();
 	tick(&mut drain).await;
-	assert_eq!(drain.roots.len(), 20);
+	assert_eq!(drain.views.len(), 20);
 	assert!(view(&origin, "s3").await.is_some());
 	drop(sessions);
 	// One drain publishes the last counters, the next retires the view.
 	tick(&mut drain).await;
 	tick(&mut drain).await;
-	assert!(drain.roots.is_empty(), "{} unread views linger", drain.roots.len());
+	assert!(drain.views.is_empty(), "{} unread views linger", drain.views.len());
 	assert!(view(&origin, "s3").await.is_none(), "unannounced");
 
-	let node = drain.node.totals.sums.tiers[&Tier::default()].current.sessions;
+	let node = node(&mut drain.top).totals.sums.tiers[&Tier::default()]
+		.current
+		.sessions;
 	assert_eq!((node.sessions_started, node.requests), (40, 20));
 }
 
@@ -214,7 +214,7 @@ async fn a_read_view_lingers() {
 	for _ in 0..12 {
 		tick(&mut drain).await;
 	}
-	assert!(drain.roots.is_empty());
+	assert!(drain.views.is_empty());
 	while let Some(frame) = totals.next().await.unwrap() {
 		assert_eq!(frame[""].sessions.sessions_ended, 2);
 	}
@@ -228,14 +228,14 @@ async fn a_read_view_lingers() {
 	for _ in 0..5 {
 		tick(&mut drain).await;
 	}
-	assert_eq!(drain.roots.len(), 1, "a listing reader holds the view");
+	assert_eq!(drain.views.len(), 1, "a listing reader holds the view");
 	drop(tracks);
 	// The origin releases its own listing behind the reader.
 	for _ in 0..4 {
 		tokio::task::yield_now().await;
 	}
 	tick(&mut drain).await;
-	assert!(drain.roots.is_empty(), "nobody is left");
+	assert!(drain.views.is_empty(), "nobody is left");
 }
 
 /// A view's frame outgrowing the cache ends that track's reader rather than leaving it on the
@@ -282,7 +282,7 @@ async fn an_unread_view_forgets_a_burst_of_closed_rows() {
 	for _ in 0..3 {
 		tick(&mut drain).await;
 	}
-	let node = drain.roots["a"].node.as_ref().unwrap();
+	let node = drain.views["a"].node.as_ref().unwrap();
 	for (_, tier) in &node.buckets[""].body.tiers.entries {
 		assert_eq!(tier.folded.publisher.bytes, 1000, "still counted");
 		let held =
@@ -316,7 +316,7 @@ async fn an_unread_view_keeps_only_what_ended() {
 		bump();
 		tick(&mut drain).await;
 	}
-	let view_a = &drain.roots["a"];
+	let view_a = &drain.views["a"];
 	assert_eq!(view_a.report.traffic.capacity() + view_a.report.sessions.capacity(), 0);
 	for (_, tier) in &view_a.node.as_ref().unwrap().buckets[""].body.tiers.entries {
 		assert_eq!(tier.paths.entries.capacity() + tier.labels.entries.capacity(), 0);
@@ -339,4 +339,68 @@ async fn an_unread_view_keeps_only_what_ended() {
 	assert_eq!(tier.paths["cam"].publisher.bytes, bumps, "every lifetime while listed");
 	let x = tier.labels["x"];
 	assert_eq!((x.sessions_started, x.sessions_ended), (2, 1));
+}
+
+/// Only the levels held get a view: none covers the whole node unless asked, and a level beneath a
+/// session's root has its own for as long as it is held, whoever publishes there.
+#[tokio::test(start_paused = true)]
+async fn each_held_level_has_its_own_view() {
+	let registry = Registry::new(moq_net::stats::Config::new());
+	let origin = produce_origin();
+	let mut drain = root_drain(&registry, &origin, 1, DEFAULT_LINGER);
+	let _a = session(&registry, "a");
+	let room = registry.level(Path::from_static("a/room"));
+	tick(&mut drain).await;
+	let mut announced: Vec<_> = take_identities(&mut origin.consume().with_hidden(true).routes())
+		.into_iter()
+		.map(|(path, ..)| path)
+		.collect();
+	announced.sort();
+	assert_eq!(announced, ["a/.stats/node", "a/room/.stats/node"]);
+
+	for path in ["a/room/cam", "a/other/cam"] {
+		moq_net::fuzz::bump_publisher_bytes(&registry, Path::new(path).unwrap(), &Tier::default(), 1);
+	}
+	let stats = crate::Consumer::new(view(&origin, "a/room").await.unwrap());
+	let mut bucket = stats.bucket(Path::empty()).unwrap();
+	let mut frame = pumping(&mut drain, bucket.next()).await.unwrap().unwrap();
+	while frame.tiers.is_empty() {
+		frame = pumping(&mut drain, bucket.next()).await.unwrap().unwrap();
+	}
+	let tier = &frame.tiers[""];
+	assert_eq!(tier.publisher.bytes, 1, "nothing beside the level");
+	assert!(tier.labels.is_empty(), "nor the session above it");
+
+	drop((bucket, stats, room));
+	for _ in 0..4 {
+		tokio::task::yield_now().await;
+	}
+	tick(&mut drain).await;
+	tick(&mut drain).await;
+	assert!(view(&origin, "a/room").await.is_none());
+	assert!(view(&origin, "a").await.is_some());
+}
+
+/// The counters that moved in a level's last interval reach its reader before the view ends, even
+/// one that does not linger.
+#[tokio::test(start_paused = true)]
+async fn a_released_level_publishes_its_last_counters() {
+	let registry = Registry::new(moq_net::stats::Config::new());
+	let origin = produce_origin();
+	let mut drain = root_drain(&registry, &origin, 0, Duration::ZERO);
+	let first = session(&registry, "a");
+	tick(&mut drain).await;
+	let mut totals = crate::Consumer::new(view(&origin, "a").await.unwrap())
+		.totals()
+		.unwrap();
+	pumping(&mut drain, totals.next()).await.unwrap().unwrap();
+	drop(first);
+	tick(&mut drain).await;
+	tick(&mut drain).await;
+	assert!(drain.views.is_empty());
+	let mut last = None;
+	while let Some(frame) = totals.next().await.unwrap() {
+		last = Some(frame[""].sessions.sessions_ended);
+	}
+	assert_eq!(last, Some(1));
 }

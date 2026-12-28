@@ -29,15 +29,27 @@ pub struct Config {
 	/// Before calling [`Producer::new`], keep the handle returned by
 	/// [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
 	/// on this field to measure delivered frame bytes for a prefix and tier.
-	/// A registration for [`Self::prefix`] covers direct reads of the node and
-	/// root broadcasts. Reads through a root mount are counted under the
-	/// requested absolute path, so register `<root>/<prefix>` separately.
+	/// A registration covers one level: `<level>/<prefix>` for its views, or
+	/// [`Self::prefix`] for the whole node's.
 	pub registry: moq_net::stats::Config,
-	/// Top-level path stats are published under (default `.stats`), never empty. The full
-	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
-	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
-	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
-	/// more stats.
+	/// Path each level's stats are published under, beneath the level (default `.stats`),
+	/// never empty. The full advertised path is `<level>/<prefix>/node/<node>` (or
+	/// `<level>/<prefix>/node` when `node` is unset), announced under a fresh
+	/// [`Identity`](moq_net::Identity) each time. The registry excludes it at every depth, so
+	/// serving a stats broadcast doesn't generate more stats.
+	///
+	/// The levels are those the registry holds: each non-empty
+	/// [root](moq_net::stats::SessionInfo::root) a session is scoped to, and whatever
+	/// [`Registry::level`] was called for. A level's view carries the traffic on paths at or
+	/// beneath it, named relative to it, and the sessions scoped to it or beneath it. It is
+	/// announced while the level is held, plus the [`Self::linger`] while someone reads it, and
+	/// a level held again after that is a new broadcast. Its counter tracks are listed all
+	/// along, but each is built on the drain after a reader asks for it and dropped once nobody
+	/// reads it.
+	///
+	/// Nothing holds the empty level by default, so no broadcast covers the whole node. One that
+	/// does gets its view at `<prefix>/node/<node>`, whose counter tracks are always built, and
+	/// which alone carries [`outcomes_track`](crate::outcomes_track).
 	pub prefix: moq_net::Prefix,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
@@ -50,10 +62,11 @@ pub struct Config {
 	/// most one group per interval and two drains never share a group number.
 	pub interval: Duration,
 	/// How many leading broadcast-path segments to use as a bucket key, each
-	/// bucket a [`bucket_track`](crate::bucket_track) on the node's broadcast.
+	/// bucket a [`bucket_track`](crate::bucket_track) on each view. A view counts from
+	/// the full path's first segment, so one of a level at or below the depth has one bucket.
 	///
 	/// Default `0` publishes one `bucket.<epoch>.json` track carrying every path, for
-	/// the producer's life. `1` publishes one `<bucket>/bucket.<epoch>.json` track per
+	/// the view's life. `1` publishes one `<bucket>/bucket.<epoch>.json` track per
 	/// first segment, and larger values include more leading segments. A
 	/// bucket's track is listed while its bucket has live traffic, plus the
 	/// [`Self::linger`], and a bucket returning after that is a new track
@@ -72,28 +85,13 @@ pub struct Config {
 	/// keeps apart for its grace, so a short linger on a flapping bucket
 	/// multiplies that reader's state.
 	///
-	/// With [`Self::roots`], also how long a root's view that is being read stays
-	/// announced after the root's last session, at any depth.
+	/// Also how long a view that is being read stays announced after its level was
+	/// last held, at any depth.
 	pub linger: Duration,
-	/// Also publish each root's own view at
-	/// [`root_prefix`](crate::root_prefix)`(prefix, root)/node/<node>`, for every
-	/// non-empty root a session is scoped to (see
-	/// [`SessionInfo::root`](moq_net::stats::SessionInfo::root)). Default off.
-	///
-	/// A root's view carries the traffic on paths at or under the root, named
-	/// relative to it, and the sessions scoped to the root or beneath it, in the
-	/// same counter tracks as the node's broadcast, bucketed where the node's are: by the
-	/// leading [`Self::depth`] segments of the full path. Its counter tracks are listed like the
-	/// node's, but each is built on the drain after a reader asks for it and dropped once nobody
-	/// reads it. The view is announced while a session scoped
-	/// to exactly that root is counted, plus the [`Self::linger`] while someone reads it, and a
-	/// root returning after that is a new broadcast. The registry also stops counting
-	/// `<prefix>` under each session's own root, where a relay mounts the view.
-	pub roots: bool,
 	/// Observe each drained report synchronously, before its frames are serialized.
 	/// A final observation is delivered only when [`Producer::finish`] is called after
-	/// the publisher starts. Dropping the producer, finishing before its first poll,
-	/// origin refusal, and release failures do not produce a final observation.
+	/// the publisher starts. Dropping the producer and finishing before its first poll
+	/// do not produce a final observation.
 	pub observer: Option<Observer>,
 }
 
@@ -107,7 +105,6 @@ impl std::fmt::Debug for Config {
 			.field("interval", &self.interval)
 			.field("depth", &self.depth)
 			.field("linger", &self.linger)
-			.field("roots", &self.roots)
 			.field("observer", &self.observer)
 			.finish_non_exhaustive()
 	}
@@ -125,7 +122,6 @@ impl Config {
 			interval: Duration::from_secs(1),
 			depth: 0,
 			linger: DEFAULT_LINGER,
-			roots: false,
 			observer: None,
 		}
 	}
@@ -164,13 +160,6 @@ impl Config {
 	/// See [`Self::linger`].
 	pub fn with_linger(mut self, linger: Duration) -> Self {
 		self.linger = linger;
-		self
-	}
-
-	/// Set whether each root's view is published too (default off). See
-	/// [`Self::roots`].
-	pub fn with_roots(mut self, roots: bool) -> Self {
-		self.roots = roots;
 		self
 	}
 
@@ -221,10 +210,10 @@ impl Observer {
 /// bucket's viewers returned 46 to 112 seconds after the last one left.
 const DEFAULT_LINGER: Duration = Duration::from_secs(300);
 
-/// Publishes a [`Registry`]'s counters as a stats broadcast, or nothing when [`disabled`](Self::disabled). Cheap to clone.
+/// Publishes a [`Registry`]'s counters as a stats broadcast per level, or nothing when [`disabled`](Self::disabled). Cheap to clone.
 ///
 /// [`Producer::new`] builds the registry itself (wiring the config's prefix as
-/// its exclude prefix) and returns the [`Publisher`] to run; hand sessions
+/// excluded at every depth) and returns the [`Publisher`] to run; hand sessions
 /// tier-scoped handles via [`Registry::tier`] on [`Producer::registry`]. The
 /// publisher drains the registry every interval and writes a frame per changed
 /// track, running until [`Producer::finish`] or the last [`Producer`] clone is dropped.
@@ -239,7 +228,7 @@ pub struct Producer {
 impl Producer {
 	/// Build a producer from `config`, with the [`Publisher`] its caller runs.
 	///
-	/// The publisher announces the stats broadcast once it runs, and publishes
+	/// The publisher announces the stats broadcasts once it runs, and publishes
 	/// until [`Self::finish`] or the last [`Producer`] clone is dropped. Spawning it is the caller's,
 	/// so the caller decides what a panic in it ends.
 	///
@@ -262,7 +251,6 @@ impl Producer {
 			interval,
 			depth,
 			linger,
-			roots,
 			observer,
 		} = config;
 		// An empty node is indistinguishable from "no node set"; collapse it so
@@ -271,12 +259,7 @@ impl Producer {
 		let node = node.filter(|p| !p.is_empty());
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
-		let mut registry = registry.with_exclude(prefix.clone());
-		if roots {
-			// Where a relay mounts each root's view: a read there counts as no root's traffic.
-			registry = registry.with_exclude_rooted(prefix);
-		}
-		let registry = Registry::new(registry);
+		let registry = Registry::new(registry.with_exclude_nested(prefix));
 		let finished = kio::Producer::new(false);
 		let task = Task {
 			registry: registry.clone(),
@@ -286,7 +269,6 @@ impl Producer {
 			depth,
 			linger,
 			interval,
-			roots,
 			observer,
 			hold: None,
 		};
@@ -381,7 +363,7 @@ impl Publisher {
 
 	/// Publish until [`Producer::finish`] or the last [`Producer`] clone drops.
 	///
-	/// The broadcast is announced on the first poll and ends when this resolves or
+	/// The broadcasts are announced from the first poll on and end when this resolves or
 	/// the publisher drops.
 	pub fn poll_run(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Run::Idle(..) = self.0 {
@@ -411,23 +393,17 @@ impl Publisher {
 }
 
 impl Running {
-	/// Announce the stats broadcast, or only create it while held, unless the producer already
-	/// finished, every [`Producer`] clone is gone, or the origin refused it.
+	/// Start draining, unless the producer already finished or every [`Producer`] clone is gone.
 	fn start(task: Task, finished: kio::Consumer<bool>, span: tracing::Span) -> Option<Self> {
 		// A publisher first run after its producer ended announces nothing, so it
 		// cannot replace a newer producer's broadcast on the same path.
 		if finished.is_closed() || *finished.read() {
 			return None;
 		}
-		let (drain, ticker) = span.in_scope(|| {
-			let interval = task.interval;
-			let drain = Drain::new(task)?;
-			let mut ticker = kio::clock::interval(interval);
-			ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
-			Some((drain, ticker))
-		})?;
+		let mut ticker = kio::clock::interval(task.interval);
+		ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
 		Some(Self {
-			drain,
+			drain: Drain::new(task),
 			ticker,
 			finished,
 			span,
@@ -445,19 +421,21 @@ impl Running {
 			});
 			// Closing without a finish leaves the exit to the next tick.
 			let finished = matches!(finished, Poll::Ready(Ok(())));
-			if !finished && self.drain.poll_release(waiter).is_err() {
-				return Poll::Ready(());
+			if !finished {
+				self.drain.poll_release(waiter);
 			}
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
 			let tick = self.ticker.poll_tick(&mut waiter.context());
-			self.drain.node.outcomes.retain(|label, track| {
-				if let Err(error) = track.publish(waiter, finished || tick.is_ready()) {
-					tracing::warn!(%error, %label, "failed to publish session outcome");
-					return false;
-				}
-				true
-			});
+			if let Some(node) = self.drain.top.as_mut().and_then(|view| view.node.as_mut()) {
+				node.outcomes.retain(|label, track| {
+					if let Err(error) = track.publish(waiter, finished || tick.is_ready()) {
+						tracing::warn!(%error, %label, "failed to publish session outcome");
+						return false;
+					}
+					true
+				});
+			}
 			if finished {
 				let at = kio::clock::now();
 				self.drain.collect_at(at, true);
@@ -483,7 +461,6 @@ struct Task {
 	depth: usize,
 	linger: Duration,
 	interval: Duration,
-	roots: bool,
 	observer: Option<Observer>,
 	/// Every broadcast stays unannounced until this closes. `None` once it has, or if never held.
 	hold: Option<kio::Consumer<()>>,
@@ -493,9 +470,10 @@ struct Task {
 /// reuses its buffers instead of allocating per entry.
 struct Drain {
 	task: Task,
-	node: NodePublisher,
-	/// Each root's view, keyed by root, when [`Config::roots`] is on.
-	roots: HashMap<String, RootView>,
+	/// The empty level's view, of the whole node.
+	top: Option<View>,
+	/// Every other level's view, keyed by level.
+	views: HashMap<String, View>,
 	/// Refilled by every drain.
 	report: Report,
 	/// Drain counter, stamped on the change-detection state an entry touches
@@ -541,39 +519,30 @@ fn unix_millis(at: kio::clock::Wall) -> u64 {
 }
 
 impl Drain {
-	/// Announce the node's broadcast, or only create it while held, which lives for the
-	/// producer's life; `None` if the origin refused it.
-	fn new(task: Task) -> Option<Self> {
-		let advertised = advertised_path(&task.prefix, task.node.as_ref())
-			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
-			.ok()?;
-		let mut node = NodePublisher::create(&task, &advertised, Serve::Always)?;
-		node.outcome_registry = Some(task.registry.clone());
+	fn new(task: Task) -> Self {
 		let now = kio::clock::now();
-		Some(Self {
+		Self {
 			task,
-			node,
-			roots: HashMap::new(),
+			top: None,
+			views: HashMap::new(),
 			report: Report::default(),
 			tick: 0,
 			base: (now, since_epoch(now)),
 			last: None,
-		})
+		}
 	}
 
 	/// Announce every broadcast once the hold releases, each carrying the counters drained
-	/// meanwhile. Fails if the origin refused the node's.
-	fn poll_release(&mut self, waiter: &kio::Waiter) -> Result<(), moq_net::Error> {
+	/// meanwhile.
+	fn poll_release(&mut self, waiter: &kio::Waiter) {
 		match &self.task.hold {
 			Some(hold) if hold.poll_closed(waiter).is_ready() => self.task.hold = None,
-			_ => return Ok(()),
+			_ => return,
 		}
-		self.node.announce()?;
-		for view in self.roots.values_mut() {
+		for view in self.top.iter_mut().chain(self.views.values_mut()) {
 			// A refused view stays without a broadcast, as one refused at creation does.
 			view.node.take_if(|node| node.announce().is_err());
 		}
-		Ok(())
 	}
 
 	/// Stamp a drain at `at`, with the interval it falls in.
@@ -605,42 +574,41 @@ impl Drain {
 			});
 		}
 		self.tick += 1;
-		self.node.collect(&self.report, self.tick, self.task.depth);
-		if self.task.roots {
-			self.collect_roots();
+		if let Some(view) = &mut self.top {
+			view.live = false;
 		}
+		for view in self.views.values_mut() {
+			view.reset();
+		}
+		for level in &self.report.levels {
+			let view = if level.is_empty() {
+				self.top.get_or_insert_with(|| View::create(&self.task, level))
+			} else {
+				if !self.views.contains_key(level.as_str()) {
+					let view = View::create(&self.task, level);
+					self.views.insert(level.to_string(), view);
+				}
+				self.views.get_mut(level.as_str()).expect("just ensured")
+			};
+			view.live = true;
+		}
+		if let Some(node) = self.top.as_mut().and_then(|view| view.node.as_mut()) {
+			node.collect(&self.report, self.tick, self.task.depth);
+		}
+		self.collect_views();
 	}
 
-	/// Sort this drain's rows into each root's view, creating a view for every root
-	/// a live session row names and running each through its own publisher.
+	/// Sort this drain's rows into each level's view but the empty one's.
 	///
 	/// A row reaches every view at or above it, so the cost is rows times path depth. Only a
 	/// view being read keeps a copy of its rows; one that is not just counts them.
-	fn collect_roots(&mut self) {
-		for view in self.roots.values_mut() {
-			view.reset();
-		}
-		for entry in &self.report.sessions {
-			// The node's own broadcast is the empty root's view.
-			if entry.root.is_empty() {
-				continue;
-			}
-			if !self.roots.contains_key(entry.root.as_str()) {
-				// A row that already ended would announce a view only to retire it unread.
-				if entry.closed {
-					continue;
-				}
-				let view = RootView::create(&self.task, &entry.root);
-				self.roots.insert(entry.root.as_str().to_string(), view);
-			}
-			self.roots.get_mut(entry.root.as_str()).expect("just ensured").live = true;
-		}
-		if self.roots.is_empty() {
+	fn collect_views(&mut self) {
+		if self.views.is_empty() {
 			return;
 		}
 		for entry in &self.report.sessions {
-			for (root, _) in ancestors(entry.root.as_str()) {
-				let Some(view) = self.roots.get_mut(root) else {
+			for (level, _) in ancestors(entry.root.as_str()) {
+				let Some(view) = self.views.get_mut(level) else {
 					continue;
 				};
 				if view.read {
@@ -651,14 +619,14 @@ impl Drain {
 			}
 		}
 		for entry in &self.report.traffic {
-			for (root, _) in ancestors(entry.path.as_str()) {
-				let Some(view) = self.roots.get_mut(root) else {
+			for (level, _) in ancestors(entry.path.as_str()) {
+				let Some(view) = self.views.get_mut(level) else {
 					continue;
 				};
 				let mut entry = entry.clone();
 				entry.path = entry
 					.path
-					.strip_prefix(&view.root)
+					.strip_prefix(&view.level)
 					.expect("an ancestor prefixes its path");
 				if view.read {
 					view.report.traffic.push(entry);
@@ -667,7 +635,7 @@ impl Drain {
 				}
 			}
 		}
-		for view in self.roots.values_mut() {
+		for view in self.views.values_mut() {
 			if let Some(node) = view.node.as_mut().filter(|_| view.read) {
 				node.collect(&view.report, self.tick, view.depth);
 			}
@@ -697,15 +665,20 @@ impl Drain {
 
 	fn publish_at(&mut self, stamp: Stamp) {
 		self.last = Some(stamp);
-		self.node.flush(self.tick, stamp, self.task.depth, self.task.linger);
+		let linger = self.task.linger;
+		let held = self.task.hold.is_some();
+		// Dropping a view's publisher ends its broadcast.
+		self.top.take_if(|view| view.retired(stamp.at, linger, held));
+		self.views.retain(|_, view| !view.retired(stamp.at, linger, held));
 		// A label's presence track and a prefix's track exist only while
 		// requested. See `serve_requests`.
-		self.node.serve_requests(&self.report, self.tick, stamp);
-		let linger = self.task.linger;
-		// Dropping a view's publisher ends its broadcast.
-		let held = self.task.hold.is_some();
-		self.roots.retain(|_, view| !view.retired(stamp.at, linger, held));
-		for view in self.roots.values_mut() {
+		if let Some(view) = &mut self.top
+			&& let Some(node) = &mut view.node
+		{
+			node.flush(self.tick, stamp, view.depth, linger);
+			node.serve_requests(&self.report, self.tick, stamp);
+		}
+		for view in self.views.values_mut() {
 			if let Some(node) = &mut view.node {
 				node.flush(self.tick, stamp, view.depth, linger);
 				// A request that came since the view was collected finds no rows: the next
@@ -722,7 +695,10 @@ impl Drain {
 	#[cfg(feature = "bench")]
 	fn bucket_frame_bytes(&self) -> bench::FrameBytes {
 		let mut bytes = bench::FrameBytes::default();
-		for snapshot in self.node.buckets.values().filter_map(|track| track.snapshot.as_ref()) {
+		let buckets = (self.top.iter())
+			.filter_map(|view| view.node.as_ref())
+			.flat_map(|node| node.buckets.values());
+		for snapshot in buckets.filter_map(|track| track.snapshot.as_ref()) {
 			bytes.held = bytes.held.max(snapshot.held);
 			bytes.wrote = bytes.wrote.max(snapshot.wrote);
 		}
@@ -1012,38 +988,44 @@ impl<V: Serialize> Output<V> {
 	}
 }
 
-/// One root's view of the node's counters: its rows, named relative to the root,
+/// One level's view of the node's counters: its rows, named relative to the level,
 /// and the publisher of its broadcast.
-struct RootView {
-	root: Path,
-	/// The node's depth less the root's own segments, so a view's buckets split the
-	/// root's paths where the node's do: a root at or below the depth is one bucket.
+struct View {
+	level: Path,
+	/// The node's depth less the level's own segments, so a view's buckets split its
+	/// paths where the whole node's do: a level at or below the depth is one bucket.
 	depth: usize,
-	/// `None` when the root's broadcast could not be announced, held anyway so the
-	/// refusal is logged once per run of the root rather than every drain.
+	/// `None` when the broadcast could not be announced, held anyway so the refusal
+	/// is logged once while the level is held rather than every drain.
 	node: Option<NodePublisher>,
 	/// Whether someone wanted one of the view's tracks when this drain began. A view nobody
 	/// reads keeps its cumulative counters alone, with no track and no copy of its rows.
 	read: bool,
-	/// This drain's rows at or under the root, refilled every drain the view is read.
+	/// This drain's rows at or beneath the level, refilled every drain the view is read.
 	report: Report,
-	/// Whether this drain carried a session scoped to exactly this root.
+	/// Whether this drain found the level held.
 	live: bool,
-	/// When the root's last session left; `None` while it has one.
+	/// When the level was released; `None` while it is held.
 	empty_since: Option<Instant>,
 }
 
-impl RootView {
-	/// Announce `root`'s view at `<root prefix>/node/<node>`, or only create it while held.
-	fn create(task: &Task, root: &Path) -> Self {
-		let node = crate::root_prefix(&task.prefix, root)
+impl View {
+	/// Announce `level`'s view at `<level>/<prefix>/node/<node>`, or only create it while held.
+	/// The empty level's reads the drain's own report, so it keeps its counter tracks.
+	fn create(task: &Task, level: &Path) -> Self {
+		let whole = level.is_empty();
+		let serve = if whole { Serve::Always } else { Serve::OnDemand };
+		let mut node = (level.join(&task.prefix))
 			.and_then(|prefix| advertised_path(&prefix, task.node.as_ref()))
-			.inspect_err(|err| tracing::warn!(%err, %root, "stats: root path too long"))
+			.inspect_err(|err| tracing::warn!(%err, %level, "stats: level path too long"))
 			.ok()
-			.and_then(|advertised| NodePublisher::create(task, &advertised, Serve::OnDemand));
+			.and_then(|advertised| NodePublisher::create(task, &advertised, serve));
+		if let Some(node) = node.as_mut().filter(|_| whole) {
+			node.outcome_registry = Some(task.registry.clone());
+		}
 		Self {
-			root: root.clone(),
-			depth: task.depth.saturating_sub(root.parts().count()),
+			level: level.clone(),
+			depth: task.depth.saturating_sub(level.parts().count()),
 			node,
 			read: false,
 			report: Report::default(),
@@ -1067,20 +1049,21 @@ impl RootView {
 		}
 	}
 
-	/// Whether this drain left the root without a session and the view without a reader, or
-	/// without a session for at least `linger`: the linger keeps a reader's view across a gap
-	/// in sessions, and an unread one has nobody to keep it for. Nobody can read a `held` view
-	/// yet, so it lingers for whoever does once it is announced.
+	/// Whether the view ends: its level was released before this drain, the first to find it so
+	/// publishing the last counters, and nobody reads it or `linger` has passed. The linger keeps
+	/// a reader's view across a gap between holds, and an unread one has nobody to keep it for.
+	/// Nobody can read a `held` view yet, so it lingers for whoever does once it is announced.
 	fn retired(&mut self, now: Instant, linger: Duration, held: bool) -> bool {
 		if self.live {
 			self.empty_since = None;
 			return false;
 		}
-		if !held && !self.node.as_ref().is_some_and(NodePublisher::wanted) {
-			return true;
-		}
-		let since = *self.empty_since.get_or_insert(now);
-		now.saturating_duration_since(since) >= linger
+		let Some(since) = self.empty_since else {
+			self.empty_since = Some(now);
+			return false;
+		};
+		(!held && !self.node.as_ref().is_some_and(NodePublisher::wanted))
+			|| now.saturating_duration_since(since) >= linger
 	}
 }
 
@@ -1152,7 +1135,8 @@ struct NodePublisher {
 	totals: TotalsTrack,
 	/// Held presence tracks, keyed by stats label.
 	presence: HashMap<Path, PresenceTrack>,
-	// Only the node sees dialed paths. An aliased grant can name an unrelated root.
+	/// Set on the empty level's alone. Only the whole node sees dialed paths: an aliased grant
+	/// can name an unrelated level.
 	outcome_registry: Option<Registry>,
 	outcomes: HashMap<Path, OutcomeTrack>,
 	/// Held prefix tracks, keyed by broadcast prefix. A `String` key, so a
@@ -2178,12 +2162,19 @@ fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::
 	}
 }
 
-/// Run a test producer's publisher on the ambient runtime.
+/// Run a test producer's publisher on the ambient runtime, with a view of the whole node.
 #[cfg(test)]
 pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
 	let (producer, publisher) = built.expect("a valid test config");
+	hold_whole(producer.registry());
 	tokio::spawn(publisher.run());
 	producer
+}
+
+/// Hold the empty level for `registry`'s life.
+#[cfg(test)]
+fn hold_whole(registry: &Registry) {
+	std::mem::forget(registry.level(Path::empty()));
 }
 
 #[cfg(test)]

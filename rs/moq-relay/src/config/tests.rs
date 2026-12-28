@@ -469,14 +469,18 @@ peers = "peers.toml"
 /// A boolean variable is `true` or `false`, so a typo or `0` is refused rather than guessed at.
 #[test]
 fn boolean_variables_take_only_true_or_false() {
-	if !clean().set("MOQ_STATS_ROOTS", "false").set("MOQ_WEB_WS", "0").isolate() {
+	if !clean()
+		.set("MOQ_STATS_ENABLED", "false")
+		.set("MOQ_WEB_WS", "0")
+		.isolate()
+	{
 		return;
 	}
 	let err = load("", &[]).unwrap_err();
 	assert!(format!("{err:?}").contains("--web-ws"), "{err:?}");
 	// A flag outranks its variable, so only the other one is read.
 	let config = load("", &["--web-ws"]).unwrap();
-	assert_eq!((config.web.ws, config.stats.roots), (Some(true), Some(false)));
+	assert_eq!((config.web.ws, config.stats.enabled), (Some(true), Some(false)));
 }
 
 /// Every boolean flag is `--flag[=BOOL]`: bare means true, only an attached value overrides
@@ -704,9 +708,8 @@ fn cross_section_settings_are_refused() {
 
 	for mode in ["off", "aggregate"] {
 		refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
-		refuse(&format!("[stats]\nroots = true\nmode = '{mode}'"), "--stats-roots");
 	}
-	resolve("[stats]\nmode = 'full'\nenabled = true\nroots = true");
+	resolve("[stats]\nmode = 'full'\nenabled = true");
 	// Any way of joining a cluster makes the stats node required.
 	for cluster in [
 		"[cluster]\nnode = \"https://a.example\"\n",
@@ -733,8 +736,6 @@ fn cross_section_settings_are_refused() {
 		"[stats]\nenabled = true\nprefix = \".stats*\"\n",
 		"invalid stats.prefix",
 	);
-	refuse("[stats]\nroots = true\n", "--stats-roots requires --stats-enabled");
-	resolve("[stats]\nenabled = true\nroots = true\n");
 	for mode in ["off", "aggregate", "full"] {
 		refuse(
 			&format!("[stats]\nmode = \"{mode}\"\nmax_tiers = 0\n"),
@@ -1222,4 +1223,38 @@ fn stats_observer_requires_full_mode() {
 			assert!(error.contains("stats observer requires stats.mode=full"), "{error}");
 		}
 	}
+}
+
+/// The entry cap follows CLI > file > the embedder's registry > 256, and reaches the registry.
+#[tokio::test(start_paused = true)]
+async fn stats_max_entries_per_prefix_sets_the_registry_limit() {
+	if !clean().isolate() {
+		return;
+	}
+	// The rows a cluster built from `config` counts 300 broadcasts in one room on.
+	let rows = |config: Config, registry| {
+		let mut options = cluster::Options::default().with_stats(config.stats);
+		options.stats_registry = registry;
+		let (cluster, _driver) = cluster::Cluster::new(options).unwrap();
+		let session = cluster
+			.stats
+			.tier(Default::default())
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+		let origin = cluster.origin.clone().with_stats(session);
+		let _routes: Vec<_> = (0..300)
+			.map(|i| origin.route(format!("room/{i}"), Default::default()).unwrap())
+			.collect();
+		let mut report = moq_net::stats::Report::default();
+		cluster.stats.report(&mut report, kio::clock::now());
+		// Beside the room's own, which counts the rest.
+		report.traffic.len() - 1
+	};
+	let full = "[stats]\nmode = \"full\"\n";
+	let file = "[stats]\nmode = \"full\"\nmax_entries_per_prefix = 100\n";
+	assert_eq!(rows(load(full, &[]).unwrap(), Default::default()), 256);
+	assert_eq!(rows(load(file, &[]).unwrap(), Default::default()), 100);
+	let flag = load(file, &["--stats-max-entries-per-prefix=0"]).unwrap();
+	assert_eq!(rows(flag, Default::default()), 0);
+	let registry = moq_net::stats::Config::default().with_max_entries_per_prefix(7);
+	assert_eq!(rows(load(full, &[]).unwrap(), registry), 7);
 }

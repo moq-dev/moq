@@ -25,7 +25,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
   `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
-  `stats-grant-publisher-id`, `stats-scoped-per-level`,
+  `stats-grant-publisher-id`,
   `retire-private-cross-crate-features`, `narrow-rust-crate-roots`.
 - **Wave 2 (JS Ecosystem, Media, Gateways, & FFI)**: `watch-playback-state/*`, `watch-playback-speed`, `watch-sync-broadcasts`,
   `js-watch-bounded-auto-delay`, `publish-microphone-source`,

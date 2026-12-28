@@ -12,6 +12,7 @@ async fn excluded_egress_stops_while_the_publisher_keeps_serving() {
 		.registry
 		.track_excluded_egress(config.prefix.clone(), tier.clone());
 	let (producer, publisher) = Producer::new(config).unwrap();
+	let _whole = producer.registry().level(Path::empty());
 	tokio::spawn(publisher.run());
 	let session = producer
 		.registry()

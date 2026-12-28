@@ -466,7 +466,7 @@ impl Producer {
 			requested: full.clone(),
 			prefixes: vec![(full.clone(), 0)],
 			unserved: self.scope.unserved(),
-			hidden: self.scope.hidden.clone(),
+			withheld: self.scope.withheld.clone(),
 			// Limited to the broadcast's own path, the only one it serves, so a request beneath
 			// falls through to a broader route, as for a claim from this handle.
 			exact: self.scope.exact.only(&full),
@@ -824,7 +824,32 @@ impl Producer {
 	pub fn exclude_hidden(&self, prefix: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
 		let prefix = self.root.join(&path::convert(prefix)?)?;
 		let mut producer = self.clone();
-		producer.scope.hidden = self.scope.hidden.iter().cloned().chain([prefix]).collect();
+		Arc::make_mut(&mut producer.scope.withheld).hidden.push(prefix);
+		Ok(producer)
+	}
+
+	/// A clone that publishes and serves no path `name` occurs in, however deep: with `.stats`,
+	/// neither `.stats/node` nor `room/.stats/node`. `name` is matched against whole segments of
+	/// the absolute path, this root included. Neither a route at such a path nor a claim covering
+	/// it serves it. Reads and [`allowed`](Self::allowed) are unchanged.
+	pub fn exclude_nested(&self, name: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
+		let name = path::convert(name)?;
+		let mut producer = self.clone();
+		Arc::make_mut(&mut producer.scope.withheld).nested.push(name);
+		Ok(producer)
+	}
+
+	/// As [`exclude_nested`](Self::exclude_nested), but only for a path ending in `name`: with
+	/// `.stats/node/a`, not `room/.stats/node/a` but still `room/.stats/node/a/1` and
+	/// `room/.stats/node/b`.
+	///
+	/// For names only this node publishes, such as its own stats. Unlike every other exclusion, a
+	/// session with another relay still exchanges routes through the result, so a claim the peer
+	/// makes to such a name is never served here but may be passed on to other relays.
+	pub fn exclude_nested_exact(&self, name: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
+		let name = path::convert(name)?;
+		let mut producer = self.clone();
+		Arc::make_mut(&mut producer.scope.withheld).nested_exact.push(name);
 		Ok(producer)
 	}
 
@@ -982,8 +1007,8 @@ struct Announcing {
 	prefixes: Vec<(Path, u8)>,
 	/// The absolute subtrees the producer may not serve; see [`OriginScope::unserved`].
 	unserved: Arc<[Path]>,
-	/// The absolute prefixes beneath which the producer serves no hidden path.
-	hidden: Arc<[Path]>,
+	/// The names the producer never serves.
+	withheld: Arc<Withheld>,
 	/// The exact paths the producer is limited to.
 	exact: Exact,
 	/// Whether, with exact paths, the claim is spread over every exact path it covers, as one made
@@ -1020,7 +1045,7 @@ impl Announcing {
 			requested,
 			prefixes,
 			unserved: producer.scope.unserved(),
-			hidden: producer.scope.hidden.clone(),
+			withheld: producer.scope.withheld.clone(),
 			exact: producer.scope.exact.clone(),
 			alone: spread,
 			local: false,
@@ -1060,7 +1085,7 @@ impl Announcing {
 				prefix: prefix.clone(),
 				below: *below,
 				unserved: self.unserved.clone(),
-				hidden: self.hidden.clone(),
+				withheld: self.withheld.clone(),
 				exact: self.exact.clone(),
 				alone: !self.exact.is_whole() && self.alone,
 				hops: route.hops.clone(),

@@ -150,6 +150,7 @@ async fn membership_and_peer_closes_are_counted_separately() {
 	config.stats.node = Some("test".into());
 	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
+	let _whole = relay.stats.level(moq_net::Path::empty());
 	let broadcast = relay
 		.origin
 		.follow(".stats/node/test", None)
@@ -315,6 +316,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	// Totals publish on this interval, which each wait below would otherwise sit out.
 	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
+	let _whole = relay.stats.level(moq_net::Path::empty());
 	assert_refused(format!("https://{}/rooms", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(
 		relay.refused("refused").await,

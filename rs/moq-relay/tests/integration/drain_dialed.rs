@@ -30,6 +30,7 @@ struct Node {
 	cluster: moq_relay::cluster::Cluster,
 	/// An embedder's clone, which must not keep the stats broadcast going.
 	_producer: moq_stats::Producer,
+	_whole: moq_net::stats::Level,
 	trigger: shutdown::Trigger,
 	shutdown: shutdown::Observer,
 	running: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -73,6 +74,8 @@ impl Node {
 		});
 		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
+		// Before the only drain.
+		let whole = stats.level(moq_net::Path::empty());
 		let origin = relay.cluster().origin.clone();
 		let cluster = relay.cluster().clone();
 		let producer = relay.stats().clone();
@@ -90,6 +93,7 @@ impl Node {
 			origin,
 			cluster,
 			_producer: producer,
+			_whole: whole,
 			trigger,
 			shutdown,
 			running,

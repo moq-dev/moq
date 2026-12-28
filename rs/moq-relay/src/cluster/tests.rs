@@ -342,6 +342,7 @@ fn invalid_stats_config_errors() {
 #[kio::test]
 async fn stats_end_with_the_driver() {
 	let (cluster, driver) = Cluster::new(with_stats()).unwrap();
+	let _whole = cluster.stats.level(Path::empty());
 	let consumer = cluster.origin.consume();
 	let path = Path::from_static(".stats/node");
 	let announced = async {
@@ -372,6 +373,7 @@ async fn held_stats_drain_before_they_are_announced() {
 	let mut options = with_stats();
 	options.stats_hold = Some(hold);
 	let (cluster, driver) = Cluster::new(options).unwrap();
+	let _whole = cluster.stats.level(Path::empty());
 	let check = async {
 		let ingress = cluster.origin.clone().with_stats(
 			cluster
@@ -402,113 +404,139 @@ async fn held_stats_drain_before_they_are_announced() {
 	};
 }
 
-/// Only cluster peers publish under the stats prefix: a client grant of everything
-/// can neither route nor announce there, yet still reads the relay's stats.
-#[kio::test]
-async fn only_peers_publish_under_the_stats_prefix() {
-	let (cluster, driver) = Cluster::new(with_stats()).unwrap();
+/// A client's grant of everything can neither route nor claim anything beneath the stats prefix,
+/// however deep and wherever the session is rooted. A link carries other nodes' stats and
+/// whatever is beside them, but never this node's.
+#[test]
+fn nobody_publishes_over_this_nodes_stats() {
+	let mut options = with_stats();
+	options.stats.node = Some("me/1".into());
+	let (cluster, _driver) = Cluster::new(options).unwrap();
 	let options = || moq_net::origin::RouteOptions::default();
 	for link in [None, Some(moq_auth::Link::Peer), Some(moq_auth::Link::Upstream)] {
-		let peer = link.is_some();
-		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-		grant.link = link;
-		let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-		let publisher = cluster.publisher(token.granted()).expect("publish grant");
-		assert!(publisher.route("room", options()).is_ok());
-		for path in [".stats", ".stats/node", ".stats/node/evil"] {
-			assert_eq!(
-				publisher.route(path, options()).is_ok(),
-				peer,
-				"route {path}, peer={peer}"
-			);
-			assert_eq!(
-				publisher.claim(path, options()).is_ok(),
-				peer,
-				"claim {path}, peer={peer}"
-			);
+		for root in ["", "a", "a/b", "a/.stats", "a/.stats/node", ".stats/node/me"] {
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			(grant.root, grant.link) = (Some(root.into()), link);
+			let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+			let publisher = cluster.publisher(lease.granted()).expect("publish grant");
+			let root = Path::new(root).unwrap();
+			for (path, linked, client) in [
+				("a/b/live", true, true),
+				("a/b/.statsish/node/me/1", true, true),
+				(".stats/node/me/1", false, false),
+				("a/.stats/node/me/1", false, false),
+				("a/b/.stats/node/me/1", false, false),
+				("a/b/c/.stats/node/me/1", false, false),
+				(".stats/node/me", true, false),
+				(".stats/node/other", true, false),
+				("a/b/.stats/node/other", true, false),
+				("a/.stats/node/me/12", true, false),
+				("a/b/.stats/fn/run", true, false),
+				("a/b/.stats", true, false),
+			] {
+				let Some(path) = Path::new(path).unwrap().strip_prefix(&root) else {
+					continue;
+				};
+				let expected = if link.is_some() { linked } else { client };
+				assert_eq!(
+					publisher.route(&path, options()).is_ok(),
+					expected,
+					"route {path} beneath {root:?}, link={link:?}"
+				);
+				assert_eq!(
+					publisher.claim(&path, options()).is_ok(),
+					expected,
+					"claim {path} beneath {root:?}, link={link:?}"
+				);
+			}
 		}
-		assert!(publisher.route(".statsish", options()).is_ok());
 	}
-
-	let grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-	let token = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-	let consumer = cluster.subscriber(token.granted()).expect("subscribe grant").consume();
-	let path = Path::from_static(".stats/node");
-	let read = async {
-		consumer
-			.follow(&path, None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap()
-	};
-	let futures_util::future::Either::Right(_) =
-		futures_util::future::select(Box::pin(driver.run()), Box::pin(read)).await
-	else {
-		panic!("the driver stopped before publishing stats");
-	};
 }
 
-/// With root stats on, a client scoped to a root reads that root's view at
-/// `.stats/node` under it, cannot publish there, and generates no traffic row.
+/// What a client may read, it may read the stats of, wherever its grant names it from: only what
+/// is counted there, and nothing beside or above it. Reading them generates no traffic row.
 #[tokio::test(start_paused = true)]
-async fn a_root_reads_its_own_stats() {
-	let mut options = with_stats();
-	options.stats.roots = Some(true);
-	let registry = &mut options.stats_registry;
-	let direct = registry.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
-	let mounted = registry.track_excluded_egress("a/.stats".parse().unwrap(), Tier::default());
-	let cluster = Cluster::spawn(options).expect("cluster");
-	let grant = || moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-	let lease = |root| auth::Lease::new(root, moq_auth::lease::Consumer::fixed(grant())).unwrap();
-	let (a, b) = (lease("/a"), lease("/b"));
-	let session = |lease: &auth::Lease| {
-		cluster
+async fn a_grant_reads_the_stats_of_what_it_reads() {
+	// The root, a mount in it, what the grant may read, and where that finds the stats of `a/room`.
+	for (root, mount, reads, at) in [
+		("a/room", None, "", ".stats/node/me"),
+		("a", None, "room", "room/.stats/node/me"),
+		("", None, "a/room", "a/room/.stats/node/me"),
+		("", None, "a/room/.stats", "a/room/.stats/node/me"),
+		("pid", Some(("svc", "a/room")), "svc", "svc/.stats/node/me"),
+		("pid", Some(("svc", "a")), "svc/room", "svc/room/.stats/node/me"),
+	] {
+		let mut options = with_stats();
+		options.stats.node = Some("me".into());
+		let read = options.stats_registry.track_excluded_egress(
+			format!("{}/{}", root, at).trim_start_matches('/').parse().unwrap(),
+			Tier::default(),
+		);
+		let cluster = Cluster::spawn(options).expect("cluster");
+		let source = cluster
 			.stats
-			.tier(lease.granted().tier.clone())
-			.session(moq_net::stats::SessionInfo::new(&lease.granted().label).with_root(lease.granted().root.clone()))
-	};
-	let (session_a, session_b) = (session(&a), session(&b));
+			.tier(Tier::default())
+			.session(moq_net::stats::SessionInfo::new(Path::from_static("source")));
+		let ingress = cluster.origin.clone().with_stats(source);
+		let _live = ["a/room/cam", "a/other", "b"].map(|path| ingress.route(path, Default::default()).unwrap());
 
-	let options = moq_net::origin::RouteOptions::default;
-	let publisher = cluster.publisher(a.granted()).expect("publish grant");
-	let _live = publisher
-		.route("live", options())
-		.expect("a client publishes in its root");
-	for path in [".stats", ".stats/node", ".stats/node/evil"] {
-		assert!(publisher.route(path, options()).is_err(), "route {path}");
-	}
-
-	// Read both mounts so the unregistered one still exercises automatic exclusion.
-	for (lease, session) in [(&b, session_b), (&a, session_a)] {
-		let consumer = cluster
-			.subscriber(lease.granted())
-			.expect("subscribe grant")
-			.consume()
-			.with_stats(session);
-		let broadcast = consumer
-			.follow(".stats/node", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
+		let mut grant = moq_auth::Grant::new(moq_net::Prefixes::new(), reads.parse::<moq_net::Prefix>().unwrap());
+		grant.root = Some(root.into());
+		grant
+			.mounts
+			.extend(mount.map(|(at, target)| (at.into(), target.into())));
+		let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
+		let admitted = cluster.scope_session(lease, &request).unwrap();
+		let consumer = cluster.subscriber(admitted.lease.granted()).unwrap().consume();
+		let consumer = consumer.with_stats(admitted.stats.clone());
+		let case = format!("{root:?} {mount:?} {reads:?}");
+		let mut follow = consumer.follow(at, None).unwrap();
+		let live = kio::clock::timeout(Duration::from_secs(5), follow.available());
+		let live = live.await.unwrap_or_else(|_| panic!("{case}: no stats"));
+		let mut bucket = moq_stats::Consumer::new(live.unwrap().unwrap())
+			.bucket(Path::empty())
 			.unwrap();
-		let stats = moq_stats::Consumer::new(broadcast);
-		let mut totals = stats.totals().expect("totals");
-		let frame = kio::wait(|waiter| totals.poll_next(waiter)).await.unwrap().unwrap();
-		assert_eq!(frame[""].sessions.sessions_started, 1, "only the root's own session");
+		let paths = loop {
+			let frame = bucket.next().await.unwrap().unwrap();
+			if let Some(tier) = frame.tiers.get("") {
+				break tier.paths.keys().map(ToString::to_string).collect::<Vec<_>>();
+			}
+		};
+		assert_eq!(paths, ["cam"], "{case}");
+		assert!(read.bytes() > 0, "{case}");
+		for path in [".stats/node/me", "a/.stats/node/me", "b/.stats/node/me"] {
+			if path != at {
+				assert!(consumer.request(path, None).await.is_err(), "{case} reads {path}");
+			}
+		}
+		let mut report = moq_net::stats::Report::default();
+		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
+		assert!(
+			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
+			"{case}: {:?}",
+			report.traffic
+		);
+		// Nothing else is published, not even for the whole node.
+		let mut routes = cluster.origin.consume().with_hidden(true).routes();
+		let views = std::iter::from_fn(|| routes.try_next())
+			.map(|route| route.announce.prefix.to_string())
+			.filter(|path| path.contains(".stats"))
+			.collect::<Vec<_>>();
+		let mut expected = vec!["a/room/.stats/node/me".to_string()];
+		if !root.is_empty() && root != "a/room" {
+			expected.push(format!("{root}/.stats/node/me"));
+		}
+		expected.sort();
+		assert_eq!(views, expected, "{case}");
+		drop((bucket, follow, consumer, admitted));
+		kio::clock::sleep(Duration::from_secs(400)).await;
+		let mut routes = cluster.origin.consume().with_hidden(true).routes();
+		assert!(
+			std::iter::from_fn(|| routes.try_next()).all(|route| !route.announce.prefix.as_str().contains(".stats")),
+			"{case}: a view outlived its session"
+		);
 	}
-	assert!(mounted.bytes() > 0);
-	assert_eq!(direct.bytes(), 0, "the mount bills the requested path");
-
-	let mut report = moq_net::stats::Report::default();
-	cluster.stats.report(&mut report, moq_net::clock::Instant::now());
-	assert!(
-		report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
-		"reading root stats generated traffic: {:?}",
-		report.traffic
-	);
 }
 
 /// Stats end with the last accepted session of the final drain: an external drain
@@ -530,6 +558,7 @@ async fn stats_end_once_the_final_drain_has_no_accepted_session() {
 		..Default::default()
 	};
 	let cluster = Cluster::spawn(options).expect("cluster");
+	let _whole = cluster.stats.level(Path::empty());
 	let mut follow = cluster.origin.consume().follow(".stats/node/test", None).unwrap();
 	let stats = moq_stats::Consumer::new(follow.available().await.unwrap().expect("announced"));
 	let mut totals = stats.totals().unwrap();
@@ -951,6 +980,7 @@ async fn stats_publishing_lasts_with_the_cluster() {
 	};
 
 	let cluster = Cluster::spawn(Options::default().with_stats(config)).expect("cluster");
+	let _whole = cluster.stats.level(Path::empty());
 
 	let path = moq_net::Path::from_static(".stats/node/test");
 	let consumer = cluster.origin.consume();
@@ -1379,6 +1409,7 @@ async fn constructed_origin_keeps_cache_and_handles() {
 	refill.finish().unwrap();
 	assert_eq!(&read.await.unwrap().unwrap().payload[..], b"hello");
 
+	let _whole = cluster.stats.level(Path::empty());
 	let consumer = cluster.origin.consume();
 	kio::clock::timeout(Duration::from_secs(2), consumer.request("cam", None))
 		.await

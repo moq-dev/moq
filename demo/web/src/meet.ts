@@ -10,7 +10,7 @@ import * as Publish from "@moq/publish";
 import { Local, type Member, Room } from "@moq/room";
 import * as Signals from "@moq/signals";
 
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 const $ = <T extends HTMLElement>(id: string): T => {
 	const el = document.getElementById(id);

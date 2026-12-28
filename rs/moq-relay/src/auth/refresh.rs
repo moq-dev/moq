@@ -32,6 +32,8 @@ pub(super) struct Refresh {
 	/// What admission fixed, except `dial`, `accept`, `push`, and `listen`, the union of the live credentials'.
 	admitted: Granted,
 	stats: moq_net::stats::Session,
+	/// What the live credentials let the session read, held in `stats`.
+	levels: Vec<moq_net::stats::Level>,
 	/// The connection credential's tier, shared with the lease.
 	tier: super::LiveTier,
 	role: Option<Role>,
@@ -278,6 +280,7 @@ impl Refresh {
 			source: lease.source.take(),
 			admitted: lease.token.clone(),
 			stats: lease.stats.clone(),
+			levels: std::mem::take(&mut lease.levels),
 			tier: lease.tier.clone(),
 			role,
 			credentials: Keyed::default(),
@@ -461,6 +464,13 @@ impl Refresh {
 		// The credential's own timer removes it; the session's limit has no deadline of its own.
 		connection.expires = None;
 		self.handle.authorize(&connection);
+
+		// Hold the new before releasing the old, so a view both name lives on.
+		let readable = self
+			.credentials
+			.values()
+			.map(|credential| &credential.grant.subscribe.path);
+		self.levels = self.admitted.levels(&self.stats, readable.flatten());
 
 		let union = |verb: fn(&Grant) -> &moq_net::Prefixes| {
 			let live = self.credentials.values().map(|credential| verb(&credential.grant));

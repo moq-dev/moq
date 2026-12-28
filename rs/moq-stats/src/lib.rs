@@ -23,8 +23,10 @@
 //!
 //! # Wire format
 //!
-//! A [`Producer`] publishes one broadcast per node at `<prefix>/node/<node>`
-//! (default prefix `.stats`); parse announce paths back with
+//! A [`Producer`] publishes one broadcast per node for each *level*, a path held apart in
+//! its registry, at `<level>/<prefix>/node/<node>` (default prefix `.stats`), so whoever may
+//! read a level may read its stats and no others'. Each covers what is at or beneath the
+//! level, named relative to it; see [`produce::Config::prefix`]. Parse announce paths back with
 //! [`parse_node_path`]. Each announcement carries a fresh [`Identity`](moq_net::Identity) on its
 //! route, so a restarted node is a new broadcast at the same path; a reader
 //! tells them apart by the announced route's identity. The broadcast carries a
@@ -33,7 +35,7 @@
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
 //! [`TOTALS_TRACK`], [`presence_track`], and [`prefix_track`].
-//! On the node broadcast, [`outcomes_track`] carries one [`Outcome`] per frame,
+//! On the empty level's broadcast alone, [`outcomes_track`] carries one [`Outcome`] per frame,
 //! using [`moq_json::stream`] records in a separate group per nonempty interval.
 //! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
 //! the time of the publish that opened it, so a presence or prefix track held again keeps its
@@ -45,11 +47,8 @@
 //! `<bucket>/bucket.<epoch>.json` track of [`BucketFrame`]s, one per counter run, carrying the bucket's per-path
 //! [`Traffic`] and per-label [`Presence`], listed through the broadcast's
 //! track listing while the bucket is live; compute and parse names with
-//! [`bucket_track`] and [`parse_bucket_track`]. With
-//! [`produce::Config::roots`], each root a session is scoped to also gets its own
-//! view at [`root_prefix`]`/node/<node>`, whose tracks exist only while read. The full contract (paths,
-//! tracks, and counter semantics) is at
-//! <https://doc.moq.dev/concept/stats>.
+//! [`bucket_track`] and [`parse_bucket_track`]. The full contract (paths,
+//! tracks, and counter semantics) is at <https://doc.moq.dev/concept/stats>.
 
 pub mod aggregate;
 pub mod consume;
@@ -60,7 +59,7 @@ mod epoch;
 pub use consume::Consumer;
 pub use moq_net::stats::{Histogram, Outcome};
 
-/// Live session outcomes for one label on the node broadcast.
+/// Live session outcomes for one label, on the empty level's broadcast alone.
 pub fn outcomes_track(label: impl Into<Path>) -> String {
 	keyed_track(&label.into(), OUTCOMES)
 }
@@ -346,22 +345,6 @@ fn parse_keyed_track(name: &str, kind: &str) -> Option<Path> {
 	// Only a valid key round-trips, so each key has exactly one name.
 	Path::new(key).ok()
 }
-
-/// The prefix a root's own stats publish under: `<prefix>/root/<root>`, with `root`
-/// escaped into one segment so no two roots share a prefix.
-///
-/// A [`Producer`] with [`produce::Config::roots`] publishes each root's view at
-/// `<this>/node/<node>`, and a relay mounts this prefix at `<root>/<prefix>`, so a
-/// session scoped to the root reads its stats at `<prefix>/node/<node>` like the
-/// top-level ones. Fails if the result is not a valid path, such as a root too
-/// long to nest.
-pub fn root_prefix(prefix: &Path, root: &Path) -> std::result::Result<Path, moq_net::path::Error> {
-	let segment = Path::new(&moq_net::path::escape(root.as_str()))?;
-	prefix.join(&Path::from_static(ROOT))?.join(&segment)
-}
-
-/// The category segment root views publish under, beside `node`.
-const ROOT: &str = "root";
 
 /// The node a stats broadcast path names: `<prefix>/node/<node>` yields
 /// `<node>`, and `<prefix>/node` the empty node.

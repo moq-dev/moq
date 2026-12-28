@@ -2,8 +2,8 @@
  * MoQ relay stats dashboard.
  *
  * Every relay node with full stats publishing advertises a broadcast at
- * `.stats/node/<node>` carrying JSON tracks that snapshot current activity. We
- * auto-discover all of those nodes (announcements under `.stats/node`), so this
+ * `.stats/node/<node>` beneath each root sessions connect at, covering that root alone.
+ * We auto-discover all of those nodes beneath the root this page connects at, so this
  * works for a single relay and for a cluster alike, then aggregate each node and
  * let you drill into one. A restarted relay announces a new identity at the same
  * path, which each node's follower hands out afresh, so its history starts over.
@@ -24,7 +24,8 @@ import { Duration, wall } from "@moq/clock";
 import { Net, Signals } from "@moq/hang";
 import * as Stats from "@moq/stats";
 
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+// The path is the root whose stats this shows. The server's own root has none.
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 // Rolling history window for the charts.
 const SAMPLE = Duration.millis(1000);

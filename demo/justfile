@@ -48,7 +48,7 @@ pub-list:
 # Publish Big Buck Bunny to a relay server.
 [positional-arguments]
 [working-directory("pub")]
-pub-bbb url='http://localhost:4443' *args:
+pub-bbb url='http://localhost:4443/demo' *args:
     just pub-download bbb
     just pub-download bbb-sd
     cargo build --bin moq
@@ -80,21 +80,21 @@ pub-check-bbb:
 # Publish Tears of Steel to a relay server.
 [positional-arguments]
 [working-directory("pub")]
-pub-tos url='http://localhost:4443' *args:
+pub-tos url='http://localhost:4443/demo' *args:
     just pub-download tos
     just pub-ts tos "$@"
 
 # Publish a video using ffmpeg (CMAF / fMP4) to a relay server.
 [positional-arguments]
 [working-directory("pub")]
-pub-cmaf name url='http://localhost:4443' *args:
+pub-cmaf name url='http://localhost:4443/demo' *args:
     cargo build --bin moq
     just pub-ffmpeg-cmaf "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import fmp4
 
 # cea608 text track, which moq-watch shows when its `captions` attribute names that track.
 [positional-arguments]
 [working-directory("pub")]
-pub-cc608-pub url='http://localhost:4443' *args:
+pub-cc608-pub url='http://localhost:4443/demo' *args:
     [ -f media/cc608-avc1.mp4 ] || just pub-cc608
     cargo build --bin moq
     just pub-ffmpeg-cmaf media/cc608-avc1.mp4 | cargo run --bin moq -- "${@:2}" --connect "$1" --broadcast cc608.hang import fmp4
@@ -102,7 +102,7 @@ pub-cc608-pub url='http://localhost:4443' *args:
 # Publish a test picture, two audio tracks, and WebVTT captions over fMP4 (requires GPAC).
 [positional-arguments]
 [working-directory("pub")]
-pub-audio-languages url='http://localhost:4443' *args:
+pub-audio-languages url='http://localhost:4443/demo' *args:
     #!/usr/bin/env bash
     set -euo pipefail
     work=$(mktemp -d)
@@ -134,21 +134,21 @@ pub-audio-languages url='http://localhost:4443' *args:
 # Publish a video using ffmpeg (MPEG-TS) to a relay server.
 [positional-arguments]
 [working-directory("pub")]
-pub-ts name url='http://localhost:4443' *args:
+pub-ts name url='http://localhost:4443/demo' *args:
     cargo build --bin moq
     just pub-ffmpeg-ts "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import ts
 
 # Generate and ingest an HLS stream from a video file.
 [positional-arguments]
 [working-directory("pub")]
-pub-hls name relay="http://localhost:4443":
+pub-hls name relay="http://localhost:4443/demo":
     just pub-download "$1"
     ../../sh/demo/hls.sh "$@"
 
 # Publish a video using H.264 Annex B format.
 [positional-arguments]
 [working-directory("pub")]
-pub-h264 name url="http://localhost:4443" *args:
+pub-h264 name url="http://localhost:4443/demo" *args:
     just pub-download "{{ name }}"
     cargo build --bin moq
 
@@ -179,7 +179,7 @@ pub-serve-hls name port="8000":
 [arg("action", pattern="publish|subscribe")]
 [positional-arguments]
 [working-directory("pub")]
-pub-clock action url="http://localhost:4443" *args:
+pub-clock action url="http://localhost:4443/demo" *args:
     cargo run -p moq-tokio --example clock -- --connect "{{ url }}" --broadcast "clock" "${@:3}" "{{ action }}"
 
 # gitignored media/.
@@ -231,7 +231,7 @@ pub-cc608 out='media':
 # Publish a video using GStreamer to a relay server.
 [positional-arguments]
 [working-directory("pub")]
-pub-gst name url='http://localhost:4443' *args:
+pub-gst name url='http://localhost:4443/demo' *args:
     just pub-download "{{ name }}"
     cargo build -p moq-gst
 
@@ -284,9 +284,9 @@ relay-cluster:
         "just relay-root" \
         "just wait http://localhost:4443/certificate.sha256 && just relay-leaf0" \
         "just wait http://localhost:4443/certificate.sha256 && just relay-leaf1" \
-        "just wait http://localhost:4444/certificate.sha256 && just pub bbb http://localhost:4444" \
-        "just wait http://localhost:4443/certificate.sha256 && just pub tos http://localhost:4443" \
-        "just wait http://localhost:4445/certificate.sha256 && VITE_RELAY_URL=http://localhost:4445 bun --cwd ../web --bun vite"
+        "just wait http://localhost:4444/certificate.sha256 && just pub bbb http://localhost:4444/demo" \
+        "just wait http://localhost:4443/certificate.sha256 && just pub tos http://localhost:4443/demo" \
+        "just wait http://localhost:4445/certificate.sha256 && VITE_RELAY_URL=http://localhost:4445/demo bun --cwd ../web --bun vite"
 
 # Run a localhost root server, accepting connections from leaf nodes.
 [working-directory("relay")]
@@ -331,7 +331,7 @@ web-default:
 
 # set DEMO_NO_OPEN=1 to skip opening a browser.
 [working-directory("web")]
-web-serve url='http://localhost:4443': web-install
+web-serve url='http://localhost:4443/demo': web-install
     VITE_RELAY_URL="{{ url }}" bun --bun vite
 
 # Install the workspace deps that vite and the demo's imports need.

@@ -5,7 +5,7 @@ description: TOML configuration reference for moq-relay
 
 # Configuration
 
-Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. A bare boolean flag such as `--stats-roots` turns it on, and `=false` turns one off, as in `--web-ws=false`. Run `moq-relay --help` for the complete flag list.
+Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. A bare boolean flag such as `--runtime-pin` turns it on, and `=false` turns one off, as in `--web-ws=false`. Run `moq-relay --help` for the complete flag list.
 
 ## \[listen]
 
@@ -226,15 +226,19 @@ By default, the relay dynamically sizes its RAM cache to leave 10% of host (or c
 
 ```toml
 [stats]
-mode = "full"                        # "off", "aggregate" (default when [internal] is set), or "full" (publishes .stats tracks).
-prefix = ".stats"                    # Published at <prefix>/node/<node>.
+mode = "full"                        # "off", "aggregate" (default when [internal] is set), or "full" (publishes .stats broadcasts).
+prefix = ".stats"                    # Published at <level>/<prefix>/node/<node>.
 interval = "1s"                      # Snapshot interval.
 node = "sjc/1"                       # Node label for clustered stats.
-depth = 1                            # Bucket tracks by first N path segments.
-linger = "5m"                        # Keep empty bucket tracks listed this long.
-roots = false                        # Also publish isolated per-root stats under <root>/<prefix>.
+depth = 1                            # Bucket tracks by first N segments of the full path.
+linger = "5m"                        # Keep empty bucket tracks and still-read broadcasts this long.
 max_tiers = 64                       # Most distinct named tiers until restart, at least 1 (full mode only).
+max_entries_per_prefix = 256         # Most paths counted apart directly beneath any prefix (full mode only).
 ```
+
+Each root a session connects at and each prefix its grant lets it read is a level with [stats of its own](/concept/stats#relay-broadcasts), published while such a session lives. No grant beyond that is needed to read them, and nothing is published for the whole node: use [`/metrics`](/bin/relay/http#get-metrics). No session can publish over this node's stats, and only cluster links can publish anything beneath `prefix`, at any depth.
+
+Past `max_entries_per_prefix` paths directly beneath one prefix, or 33 times as many beneath one level, a new path is counted on its prefix's own entry, so totals stay exact. Nothing is rolled up past a level in use.
 
 Each tier name takes one of `max_tiers` slots, `--cluster-tier` at startup and a grant's `tier` on first use, and keeps it until the relay restarts, even once nothing uses that tier. When every slot is taken:
 

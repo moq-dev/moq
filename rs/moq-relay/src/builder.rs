@@ -166,12 +166,11 @@ impl Builder {
 	/// Collect stats as `registry` describes, in full and aggregate modes.
 	///
 	/// Call [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
-	/// on it first to measure excluded reads. A counter for the stats prefix
-	/// measures direct reads. For a mounted [`roots`](stats::Config::roots) view, register the
-	/// absolute path `<root>/<prefix>` separately. Each registration excludes
+	/// on it first to measure excluded reads. Register `<level>/<prefix>` for each level whose
+	/// stats reads to measure. Each registration excludes
 	/// that subtree from ordinary reports on every tier.
 	///
-	/// `stats.max_tiers` replaces its tier limit when set. Unused while `stats.mode` is `off`, the
+	/// `stats.max_tiers` and `stats.max_entries_per_prefix` replace its limits when set. Unused while `stats.mode` is `off`, the
 	/// default without an internal listener.
 	pub fn with_stats_registry(mut self, registry: moq_net::stats::Config) -> Self {
 		self.hooks.stats.registry = registry;
