@@ -1557,7 +1557,13 @@ async fn the_cluster_listener_requires_a_certificate() {
 	config.cluster.listen.root = vec![root];
 	config.auth.url = Some(auth_url);
 	config.drain_timeout = Some(Duration::ZERO.into());
-	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let (cluster_cids, issued) = crate::counting_cids();
+	let relay = Relay::builder(config)
+		.with_cluster_cids(cluster_cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
 	let public = relay.quic_addr().expect("public listener");
 	let peers = relay.cluster_addr().expect("cluster listener");
 	assert_ne!(public, peers);
@@ -1623,6 +1629,10 @@ async fn the_cluster_listener_requires_a_certificate() {
 	// The cluster listener verifies it: a peer, whose announce entered elsewhere.
 	let (source, _peer) = publish(peers, "peer").await;
 	assert!(source.is_some(), "the peer's route counted as entering here");
+	let issued = issued.lock().unwrap().clone();
+	assert_eq!(issued.len(), 1, "cluster-listen built one custom generator: {issued:?}");
+	assert_eq!(issued[0].0, (0, None), "cluster-listen is a single socket");
+	assert!(issued[0].1 > 0, "cluster-listen custom generator issued no IDs");
 
 	trigger.start();
 	running.await.expect("relay task").expect("relay run");

@@ -48,9 +48,9 @@ fn server_requires_a_certificate_and_drops_the_public_extras() {
 	public.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
 	public.version = vec!["moq-lite-06".parse().unwrap()];
 
-	assert!(Config::default().server(&public, None).is_none());
+	assert!(Config::default().server(&public, None, None).is_none());
 	let provider = moq_tokio::crypto::provider();
-	let (server, tls) = listen().server(&public, Some(provider.clone())).unwrap();
+	let (server, tls) = listen().server(&public, Some(provider.clone()), None).unwrap();
 	assert!(std::sync::Arc::ptr_eq(tls.provider.as_ref().unwrap(), &provider));
 	assert_eq!(
 		server.tls,
@@ -80,7 +80,7 @@ fn server_requires_a_certificate_and_drops_the_public_extras() {
 fn the_cluster_listener_keys_its_own_resets() {
 	let mut public = moq_tokio::listen::Config::default();
 	public.reset.secret = Some("reset.key".into());
-	let (cluster, _) = listen().server(&public, None).unwrap();
+	let (cluster, _) = listen().server(&public, None, None).unwrap();
 	assert_eq!(cluster.reset.secret, public.reset.secret);
 	assert_eq!(public.reset.label, None);
 	assert_eq!(cluster.reset.label.as_deref(), Some("cluster"));

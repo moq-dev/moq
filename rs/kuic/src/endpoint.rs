@@ -16,11 +16,11 @@ use slab::Slab;
 use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
-pub use crate::config::endpoint::{CidGenerator, Config};
+pub use crate::config::endpoint::Config;
 use crate::{
 	ConfigError, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken, Side, Transmit,
 	TransportError, Version,
-	cid_generator::ConnectionIdGenerator,
+	cid_generator::CidGenerator,
 	client,
 	coding::BufMutExt,
 	config::endpoint::Resolved,
@@ -92,10 +92,12 @@ pub struct Endpoint {
 	rng: StdRng,
 	index: ConnectionIndex,
 	connections: Slab<ConnectionMeta>,
+
 	/// The paths besides path 0 of each connection that has any, which only a connection that
 	/// negotiated multipath has; a connection's entry, never empty, goes with its last path
 	other_paths: FxHashMap<ConnectionHandle, FxHashMap<PathId, PathMeta>>,
-	local_cid_generator: Box<dyn ConnectionIdGenerator>,
+	local_cid_generator: Arc<dyn CidGenerator>,
+
 	config: Resolved,
 	server_config: Option<Arc<server::Config>>,
 	/// Whether the underlying UDP socket promises not to fragment packets
@@ -398,7 +400,7 @@ impl Endpoint {
 			// Unprotected or 0-RTT, sent before the peer could have learned a reset token
 			debug!("ignoring non-initial packet for unknown connection {}", dst_cid);
 			None
-		} else if self.local_cid_generator.validate(dst_cid).is_err() {
+		} else if !self.local_cid_generator.validate(dst_cid) {
 			debug!("dropping packet with invalid CID");
 			None
 		} else if dst_cid.is_empty() {

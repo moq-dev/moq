@@ -36,7 +36,7 @@ use crate::quic::driver::{
 	runtime::{Payload, Slot, wrap_udp_socket},
 	udp_transmit,
 };
-pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
+pub use kuic::endpoint::{Config, ConnectError};
 
 /// How long [`Endpoint::close`] waits on its connections before it logs which ones.
 ///

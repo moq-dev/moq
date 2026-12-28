@@ -14,6 +14,7 @@ mod contract;
 mod backend;
 mod backends;
 mod broadcast;
+mod cids;
 mod close_code;
 mod congestion;
 mod datagram_delivery;

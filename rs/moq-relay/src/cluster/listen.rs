@@ -131,6 +131,7 @@ impl Config {
 		&self,
 		public: &moq_tokio::listen::Config,
 		provider: Option<moq_tokio::crypto::Provider>,
+		cids: Option<moq_tokio::quic::Cids>,
 	) -> Option<(moq_tokio::listen::Config, moq_tokio::tls::Listen)> {
 		let bind = self.bind.clone()?;
 		let mut listen = public.clone();
@@ -143,6 +144,7 @@ impl Config {
 		listen.preferred_v4 = None;
 		listen.preferred_v6 = None;
 		listen.lb = Default::default();
+		listen.cids = cids;
 		// Its own reset key: neither port's tokens are valid for the other's connections.
 		// Extending the public label keeps the two apart whatever an embedder set.
 		let label = public.reset.label.as_deref().unwrap_or_default();

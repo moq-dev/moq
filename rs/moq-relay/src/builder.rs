@@ -39,6 +39,10 @@ pub(crate) struct Hooks {
 	pub connect: Connect,
 	pub https: web::Hooks,
 	pub cluster_provider: Option<moq_tokio::crypto::Provider>,
+	/// Custom connection ID generators for the public listener.
+	pub listen_cids: Option<moq_tokio::quic::Cids>,
+	/// Custom connection ID generators for the cluster listener.
+	pub cluster_cids: Option<moq_tokio::quic::Cids>,
 }
 
 /// What the public listener's TLS policy adds to the `listen.tls` flags.
@@ -285,6 +289,23 @@ impl Builder {
 	/// [`web::Builder::with_acme_tls_alpn01`].
 	pub fn with_acme_tls_alpn01(mut self) -> Self {
 		self.hooks.https.acme_tls_alpn01 = true;
+		self
+	}
+
+	/// Supply connection ID generators for each public QUIC listener endpoint.
+	///
+	/// The callback receives the zero-based worker index and the socket group's shard when the
+	/// listener uses relay-bound reuseport workers. Build it with [`moq_tokio::quic::Cids::new`]
+	/// so a sharded listener can encode the supplied shard. A shared
+	/// `Arc<dyn CidGenerator>` converts for a single-socket listener.
+	pub fn with_listen_cids(mut self, cids: impl Into<moq_tokio::quic::Cids>) -> Self {
+		self.hooks.listen_cids = Some(cids.into());
+		self
+	}
+
+	/// Supply connection ID generators for each cluster-listen QUIC endpoint.
+	pub fn with_cluster_cids(mut self, cids: impl Into<moq_tokio::quic::Cids>) -> Self {
+		self.hooks.cluster_cids = Some(cids.into());
 		self
 	}
 

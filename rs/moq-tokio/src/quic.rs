@@ -10,6 +10,7 @@
 //! Not every backend honors every knob, see the field docs.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::Duration as CliDuration;
@@ -58,6 +59,76 @@ pub mod web;
 	reason = "parts serve only the tests the `test-support` feature publishes it for"
 )]
 pub(crate) mod web;
+
+pub use kuic::{CidGenerator, ConnectionId, RandomConnectionIdGenerator};
+pub use kuic_sock::shard::Shard;
+
+/// Builds the connection ID generator each QUIC endpoint of a listener issues its IDs from
+/// (`listen::Config::cids`).
+///
+/// Called once per endpoint with its worker index (0 for a single-socket listener) and, for a
+/// member of a reuseport group this process bound or adopted, the [`Shard`] its IDs must name for
+/// the group's steering filter to deliver their packets back to it. To observe every issued ID
+/// without encoding the shard twice, wrap a [`RandomConnectionIdGenerator`] configured with
+/// [`set_shard`](RandomConnectionIdGenerator::set_shard) and
+/// [`set_generations`](RandomConnectionIdGenerator::set_generations) from that shard.
+#[derive(Clone)]
+pub struct Cids {
+	build: Arc<dyn Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync>,
+	shared: bool,
+}
+
+/// A custom generator cannot be shared by a reuseport group unless it encodes each endpoint's
+/// shard. Use [`Cids::new`] for a callback that receives the shard, or use the conversion only
+/// for a single-socket listener.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CidsError {
+	/// A shared generator was used where each reuseport worker needs a shard-specific generator.
+	#[error("a shared connection ID generator cannot serve a sharded listener")]
+	SharedWithShard,
+}
+
+impl Cids {
+	/// Call `build` for each endpoint's generator.
+	pub fn new(build: impl Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator> + Send + Sync + 'static) -> Self {
+		Self {
+			build: Arc::new(build),
+			shared: false,
+		}
+	}
+
+	/// The generator for worker `worker`, a member of `shard` when the group is steered by shard.
+	pub fn build(&self, worker: u16, shard: Option<Shard>) -> Result<Arc<dyn CidGenerator>, CidsError> {
+		if self.shared && shard.is_some_and(|shard| shard.count() > 1) {
+			return Err(CidsError::SharedWithShard);
+		}
+		Ok((self.build)(worker, shard))
+	}
+}
+
+/// Every endpoint shares the one generator. This is valid for a single socket, where no shard
+/// encoding is needed. Sharded listeners reject it when they build their workers.
+impl From<Arc<dyn CidGenerator>> for Cids {
+	fn from(generator: Arc<dyn CidGenerator>) -> Self {
+		Self {
+			build: Arc::new(move |_, _| generator.clone()),
+			shared: true,
+		}
+	}
+}
+
+impl PartialEq for Cids {
+	fn eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.build, &other.build) && self.shared == other.shared
+	}
+}
+
+impl std::fmt::Debug for Cids {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Cids")
+	}
+}
 
 /// The routable server ID a QUIC-LB load balancer encodes into connection IDs.
 ///

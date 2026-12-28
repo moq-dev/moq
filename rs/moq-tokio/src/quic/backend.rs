@@ -227,6 +227,10 @@ pub enum Error {
 	#[error("QUIC-LB connection IDs cannot be combined with per-core workers")]
 	ShardWithQuicLb,
 
+	/// A shared custom generator was supplied for a reuseport listener.
+	#[error("invalid connection ID generator")]
+	CidGenerator(#[source] crate::quic::CidsError),
+
 	/// The stateless reset secret file could not be read or does not hold 64 hexadecimal characters.
 	#[error("invalid stateless reset secret")]
 	ResetSecret(#[source] crate::secret::Error),
@@ -1172,8 +1176,13 @@ impl Server {
 		}
 
 		let mut forward = None;
-		// Configure connection ID generator with server ID if provided
-		if let Some(shard) = member.as_ref().map(listen::Socket::shard) {
+		if let Some(cids) = &config.cids {
+			// `listen` refuses one alongside a QUIC-LB server ID.
+			let (worker, shard) = member
+				.as_ref()
+				.map_or((0, None), |member| (member.worker(), Some(member.shard())));
+			endpoint_config.cid_generator = Some(cids.build(worker, shard).map_err(Error::CidGenerator)?);
+		} else if let Some(shard) = member.as_ref().map(listen::Socket::shard) {
 			if load_balancer.is_some() {
 				return Err(Error::ShardWithQuicLb);
 			}
@@ -1182,12 +1191,10 @@ impl Server {
 				count = shard.count(),
 				"encoding the shard in connection IDs"
 			);
-			endpoint_config.cid_generator = Some(Arc::new(move || {
-				let mut cids = kuic::RandomConnectionIdGenerator::default();
-				cids.set_shard(shard.index(), shard.count())
-					.set_generations(shard.generations());
-				Box::new(cids)
-			}));
+			let mut cids = kuic::RandomConnectionIdGenerator::default();
+			cids.set_shard(shard.index(), shard.count())
+				.set_generations(shard.generations());
+			endpoint_config.cid_generator = Some(Arc::new(cids));
 		} else if let Some(load_balancer) = load_balancer {
 			let server_id = load_balancer.id;
 			let nonce_len = load_balancer.nonce;
@@ -1213,9 +1220,10 @@ impl Server {
 					&provider,
 				)?);
 			}
-			endpoint_config.cid_generator = Some(Arc::new(move || {
-				Box::new(driver::forward::ServerIdGenerator::new(&server_id.0, nonce_len))
-			}));
+			endpoint_config.cid_generator = Some(Arc::new(driver::forward::ServerIdGenerator::new(
+				&server_id.0,
+				nonce_len,
+			)));
 		}
 
 		// A group socket was released only after every member bound and the

@@ -34,7 +34,7 @@ pub(super) use paths::PREFIX as PATHS;
 use super::plaintext::{Clear, Plaintext, TAG_LEN};
 use crate::{
 	Dir, Duration, EcnCodepoint, Instant, Limits, Side, StreamId, Transmit,
-	cid_generator::ConnectionIdGenerator,
+	cid_generator::CidGenerator,
 	connection::{Connection, send},
 	endpoint::{self, Arrival, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
@@ -69,15 +69,15 @@ const MAX_TRANSMITS: usize = 4096;
 
 /// A deterministic CID generator for fuzz connections.
 struct FuzzCidGenerator {
-	rng: StdRng,
+	rng: std::sync::Mutex<StdRng>,
 	cid_len: usize,
 	lifetime: Option<Duration>,
 }
 
-impl ConnectionIdGenerator for FuzzCidGenerator {
-	fn generate_cid(&mut self) -> crate::ConnectionId {
+impl CidGenerator for FuzzCidGenerator {
+	fn generate_cid(&self) -> crate::ConnectionId {
 		let mut bytes = [0; CID_LEN];
-		self.rng.fill(&mut bytes[..self.cid_len]);
+		self.rng.lock().unwrap().fill(&mut bytes[..self.cid_len]);
 		crate::ConnectionId::new(&bytes[..self.cid_len])
 	}
 
@@ -335,12 +335,10 @@ impl Peer {
 		// stable across processes; the reset and token keys still draw their own randomness.
 		let rng_seed = [side as u8; 32];
 		let lifetime = variant.cid_lifetime;
-		let cid_generator: endpoint::CidGenerator = std::sync::Arc::new(move || {
-			Box::new(FuzzCidGenerator {
-				rng: StdRng::from_seed(rng_seed),
-				cid_len: CID_LEN,
-				lifetime,
-			})
+		let cid_generator: std::sync::Arc<dyn CidGenerator> = std::sync::Arc::new(FuzzCidGenerator {
+			rng: std::sync::Mutex::new(StdRng::from_seed(rng_seed)),
+			cid_len: CID_LEN,
+			lifetime,
 		});
 		let endpoint = endpoint::Config {
 			server,

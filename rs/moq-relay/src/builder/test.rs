@@ -278,3 +278,50 @@ async fn hooks_reach_the_running_relay() {
 	edge.await.unwrap().unwrap();
 	upstream.await.unwrap().unwrap();
 }
+
+#[test]
+fn cid_hooks_stay_out_of_serialized_config() {
+	let generator: Arc<dyn moq_tokio::quic::CidGenerator> =
+		Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
+	let resolved = Relay::builder(quic()).with_listen_cids(generator).resolve().unwrap();
+	assert!(resolved.listen_cids.is_some());
+	assert!(resolved.config.listen.cids.is_none());
+}
+
+#[test]
+fn cid_fields_on_relay_config_are_refused() {
+	let generator = Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
+	let cids = moq_tokio::quic::Cids::new(move |_, _| generator.clone());
+	let mut config = quic();
+	config.listen.cids = Some(cids);
+	refused(
+		Relay::builder(config),
+		["Relay::builder(config).with_listen_cids"].as_slice(),
+	);
+}
+
+#[test]
+fn cid_hooks_reject_quic_lb_ids() {
+	let mut config = quic();
+	config.listen.lb.id = Some("ab".parse().unwrap());
+	let generator = Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
+	let cids = moq_tokio::quic::Cids::new(move |_, _| generator.clone());
+	refused(
+		Relay::builder(config).with_listen_cids(cids),
+		&["with_listen_cids", "listen.lb.id"],
+	);
+}
+
+#[test]
+fn cluster_cid_hooks_are_carried_separately() {
+	let mut config = quic();
+	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.cluster.listen.cert = vec!["cluster.crt".into()];
+	config.cluster.listen.key = vec!["cluster.key".into()];
+	config.cluster.listen.root = vec!["cluster-ca.pem".into()];
+	let generator = Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
+	let cids = moq_tokio::quic::Cids::new(move |_, _| generator.clone());
+	let resolved = Relay::builder(config).with_cluster_cids(cids).resolve().unwrap();
+	assert!(resolved.cluster_cids.is_some());
+	assert!(resolved.config.cluster.listen.bind.is_some());
+}

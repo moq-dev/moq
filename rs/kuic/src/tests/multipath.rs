@@ -622,7 +622,7 @@ fn zero_length_cid_client_hears_no_path_limit() {
 	.unwrap();
 	let client = Endpoint::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			cid_generator: Some(Arc::new(RandomConnectionIdGenerator::new(0))),
 			..endpoint::Config::default()
 		},
 		true,
@@ -731,10 +731,10 @@ fn multipath_configs_are_refused_where_checked() {
 	with_paths(&mut more.transport, NonZeroU8::new(4));
 	dial(&mut endpoint, &more).unwrap();
 
-	let empty = || -> Box<dyn ConnectionIdGenerator> { Box::new(RandomConnectionIdGenerator::new(0)) };
+	let empty: Arc<dyn CidGenerator> = Arc::new(RandomConnectionIdGenerator::new(0));
 	let mut empty_cids = Endpoint::new(
 		endpoint::Config {
-			cid_generator: Some(Arc::new(empty)),
+			cid_generator: Some(empty.clone()),
 			..endpoint::Config::default()
 		},
 		true,
@@ -745,13 +745,13 @@ fn multipath_configs_are_refused_where_checked() {
 	refused(dial(&mut empty_cids, &config));
 
 	// A server, at its endpoint
-	let serve = |crypto: Arc<dyn crypto::ServerConfig>, cids: Option<fn() -> Box<dyn ConnectionIdGenerator>>| {
+	let serve = |crypto: Arc<dyn crypto::ServerConfig>, cids: Option<Arc<dyn CidGenerator>>| {
 		let mut server = server::Config::from_crypto(crypto);
 		with_paths(&mut server.transport, ONE);
 		Endpoint::new(
 			endpoint::Config {
 				server: Some(server),
-				cid_generator: cids.map(|cids| Arc::new(cids) as crate::endpoint::CidGenerator),
+				cid_generator: cids,
 				..endpoint::Config::default()
 			},
 			true,

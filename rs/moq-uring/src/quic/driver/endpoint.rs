@@ -142,7 +142,8 @@ impl Endpoint {
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
-		let mut endpoint = super::endpoint_config(socket.shard(), config.reset_secret, server, config.provider);
+
+		let mut endpoint = super::endpoint_config(socket.shard(), &config, server);
 		// The demux recognizes QUIC by its fixed bit.
 		endpoint.grease_quic_bit &= config.demux.is_none();
 		let endpoint = kuic::endpoint::Endpoint::new(endpoint, true)?;

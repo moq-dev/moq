@@ -50,8 +50,8 @@ impl ServerIdGenerator {
 	}
 }
 
-impl kuic::ConnectionIdGenerator for ServerIdGenerator {
-	fn generate_cid(&mut self) -> kuic::ConnectionId {
+impl kuic::CidGenerator for ServerIdGenerator {
+	fn generate_cid(&self) -> kuic::ConnectionId {
 		use rand::RngExt;
 		let cid_len = self.cid_len();
 		let mut cid = Vec::with_capacity(cid_len);
@@ -64,11 +64,8 @@ impl kuic::ConnectionIdGenerator for ServerIdGenerator {
 
 	/// Only this server's connection IDs: servers sharing a reset secret could otherwise reset each
 	/// other's connections, whose packets a client's new flow or an attacker can bring here.
-	fn validate(&self, cid: kuic::ConnectionId) -> Result<(), kuic::InvalidCid> {
-		let ours = cid.len() == self.cid_len()
-			&& usize::from(cid[0]) == cid.len() - 1
-			&& cid[ID_OFFSET..].starts_with(&self.id);
-		ours.then_some(()).ok_or(kuic::InvalidCid)
+	fn validate(&self, cid: kuic::ConnectionId) -> bool {
+		cid.len() == self.cid_len() && usize::from(cid[0]) == cid.len() - 1 && cid[ID_OFFSET..].starts_with(&self.id)
 	}
 
 	fn cid_len(&self) -> usize {
@@ -372,15 +369,15 @@ mod tests {
 	/// others, so it never resets another server's connection.
 	#[test]
 	fn a_server_validates_only_its_own_ids() {
-		use kuic::ConnectionIdGenerator as _;
+		use kuic::CidGenerator as _;
 
 		let own = ServerIdGenerator::new(&[1, 2], 4);
 		let issued = |id: &[u8], nonce_len| ServerIdGenerator::new(id, nonce_len).generate_cid();
-		assert!(own.validate(issued(&[1, 2], 4)).is_ok());
-		assert!(own.validate(issued(&[1, 3], 4)).is_err());
-		assert!(own.validate(issued(&[1, 2], 5)).is_err());
-		assert!(own.validate(kuic::ConnectionId::new(&[7, 1, 2, 0, 0, 0, 0])).is_err());
-		assert!(own.validate(kuic::ConnectionId::new(&[])).is_err());
+		assert!(own.validate(issued(&[1, 2], 4)));
+		assert!(!own.validate(issued(&[1, 3], 4)));
+		assert!(!own.validate(issued(&[1, 2], 5)));
+		assert!(!own.validate(kuic::ConnectionId::new(&[7, 1, 2, 0, 0, 0, 0])));
+		assert!(!own.validate(kuic::ConnectionId::new(&[])));
 	}
 
 	/// The server named `id`, forwarding on `socket` under `key`.

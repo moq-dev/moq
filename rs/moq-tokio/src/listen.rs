@@ -161,6 +161,13 @@ pub struct Config {
 	#[serde(skip)]
 	pub ietf: bool,
 
+	/// Builds the generator for the connection IDs each QUIC endpoint issues, in place of the
+	/// default (shard-steered on a worker group, else keyed by the reset secret). Set by the
+	/// embedding binary, not configured; refused with `lb.id`, which encodes its own IDs.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub cids: Option<crate::quic::Cids>,
+
 	/// Maximum time for one accepted connection to finish its handshake: the
 	/// QUIC, WebTransport, WebSocket, or qmux one, then the MoQ SETUP, whatever the
 	/// server runs under (admission, say), until the session is accepted. Defaults to
@@ -316,6 +323,8 @@ pub struct Resolved {
 	pub preferred_v6: Option<std::net::SocketAddrV6>,
 	/// The QUIC-LB connection-ID encoding.
 	pub lb: LoadBalancer,
+	/// The embedder's connection ID generators, from [`Config::cids`].
+	pub cids: Option<crate::quic::Cids>,
 	/// The file the stateless reset key is derived from.
 	pub reset_secret: Option<std::path::PathBuf>,
 }
@@ -492,6 +501,11 @@ impl Config {
 		if self.lb.nonce.is_some() && self.lb.id.is_none() {
 			return Err(crate::Error::NoBackend("--listen-lb-nonce requires --listen-lb-id"));
 		}
+		if self.cids.is_some() && self.lb.id.is_some() {
+			return Err(crate::Error::NoBackend(
+				"listen.cids cannot be combined with --listen-lb-id, which encodes its own connection IDs",
+			));
+		}
 		let forward = &self.lb.forward;
 		if forward.configured() {
 			let refused = [
@@ -547,6 +561,7 @@ impl Config {
 				"--listen-preferred-v6 needs a QUIC listener (--listen)",
 			),
 			(self.lb.id.is_some(), "--listen-lb-id needs a QUIC listener (--listen)"),
+			(self.cids.is_some(), "listen.cids needs a QUIC listener (--listen)"),
 			(
 				self.reset.secret.is_some(),
 				"--listen-reset-secret needs a QUIC listener (--listen)",
@@ -595,6 +610,7 @@ impl Config {
 			preferred_v4,
 			preferred_v6,
 			lb,
+			cids,
 			reset: Reset {
 				secret: reset_secret, ..
 			},
@@ -618,6 +634,7 @@ impl Config {
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
 			lb: lb.clone(),
+			cids: cids.clone(),
 			reset_secret: reset_secret.clone(),
 		})
 	}
@@ -833,6 +850,25 @@ mod tests {
 		);
 	}
 
+	fn random_cids() -> crate::quic::Cids {
+		let generator = std::sync::Arc::new(crate::quic::RandomConnectionIdGenerator::default());
+		crate::quic::Cids::new(move |_, _| generator.clone())
+	}
+
+	/// One source owns connection IDs: an embedder's generator beside a QUIC-LB server ID is
+	/// refused rather than either silently winning.
+	#[test]
+	fn cids_with_a_quic_lb_id_refuses_to_start() {
+		let mut config: Config = toml::from_str("[lb]\nid = \"ab\"").unwrap();
+		config.validate().expect("QUIC-LB alone");
+		config.cids = Some(random_cids());
+		assert!(
+			matches!(config.validate(), Err(crate::Error::NoBackend(reason)) if reason.contains("listen.cids cannot be combined")),
+			"{:?}",
+			config.validate()
+		);
+	}
+
 	#[test]
 	fn removed_load_balancer_paths_are_refused() {
 		for body in [
@@ -933,7 +969,7 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 4] = [
+		let cases: [(&str, Set); 5] = [
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),
@@ -942,6 +978,7 @@ peers = "peers.toml"
 			}),
 			("--listen-lb-id", |c| c.lb.id = Some("ab".parse().unwrap())),
 			("--listen-reset-secret", |c| c.reset.secret = Some("reset.key".into())),
+			("listen.cids", |c| c.cids = Some(random_cids())),
 		];
 		for (name, set) in cases {
 			let mut config = stream_only();

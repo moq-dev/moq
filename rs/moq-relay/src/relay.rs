@@ -160,10 +160,13 @@ impl Relay {
 			healthy,
 			cluster_shutdown,
 			cluster_provider,
+			listen_cids,
+			cluster_cids,
 			stats: stats_hooks,
 			https: https_hooks,
 		} = resolved;
 		config.quic = quic;
+		config.listen.cids = listen_cids;
 		let drain_timeout = config.drain_timeout();
 		// The name this relay reports in every auth request: the stats node label,
 		// else the cluster node URL, else nothing.
@@ -305,7 +308,11 @@ impl Relay {
 
 		// The cluster's own listener, on the shared runtime whichever backend serves
 		// the public port: its peers are few, and it has its own identity to serve.
-		let peers = match config.cluster.listen.server(&config.listen, cluster_provider) {
+		let peers = match config
+			.cluster
+			.listen
+			.server(&config.listen, cluster_provider, cluster_cids)
+		{
 			Some((listen, tls)) => {
 				let mut peers = moq_tokio::server::Config::default();
 				peers.listen = listen;

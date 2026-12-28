@@ -154,3 +154,32 @@ async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	running.abort();
 	let _ = running.await;
 }
+
+/// The relay builder passes a custom CID generator to every public worker endpoint.
+#[tokio::test]
+async fn builder_custom_cids_reach_workers() {
+	moq_tokio::crypto::install_default();
+	let (cids, issued) = crate::counting_cids();
+	let config = config(Workers::Count(std::num::NonZeroU16::new(2).unwrap()));
+	let relay = Relay::builder(config)
+		.with_listen_cids(cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
+	let addr = relay.quic_addr().expect("workers bound an address");
+	let running = tokio::spawn(relay.run());
+	let _session = connect(
+		client(),
+		format!("https://127.0.0.1:{}/cids", addr.port()).parse().unwrap(),
+	)
+	.await;
+	let values = issued.lock().unwrap().clone();
+	assert_eq!(values.len(), 2, "one generator per worker: {values:?}");
+	assert!(
+		values.iter().map(|(_, count)| *count).sum::<usize>() >= 1,
+		"no custom CID was issued"
+	);
+	running.abort();
+	let _ = running.await;
+}

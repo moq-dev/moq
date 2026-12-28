@@ -218,3 +218,47 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 		other => panic!("unexpected route event {other:?}"),
 	}
 }
+
+/// What each custom generator was built for and how many IDs it issued.
+pub(crate) type Issued = std::sync::Arc<std::sync::Mutex<Vec<((u16, Option<moq_relay::Shard>), usize)>>>;
+
+pub(crate) fn counting_cids() -> (moq_relay::Cids, Issued) {
+	struct Counting {
+		inner: moq_relay::RandomConnectionIdGenerator,
+		issued: Issued,
+		index: usize,
+	}
+	impl moq_relay::CidGenerator for Counting {
+		fn generate_cid(&self) -> moq_relay::ConnectionId {
+			self.issued.lock().unwrap()[self.index].1 += 1;
+			self.inner.generate_cid()
+		}
+		fn validate(&self, cid: moq_relay::ConnectionId) -> bool {
+			self.inner.validate(cid)
+		}
+		fn cid_len(&self) -> usize {
+			self.inner.cid_len()
+		}
+		fn entropy_bits(&self) -> u32 {
+			self.inner.entropy_bits()
+		}
+	}
+	let issued = Issued::default();
+	let built = issued.clone();
+	let cids = moq_relay::Cids::new(move |worker, shard| {
+		let mut inner = moq_relay::RandomConnectionIdGenerator::default();
+		if let Some(shard) = shard {
+			inner
+				.set_shard(shard.index(), shard.count())
+				.set_generations(shard.generations());
+		}
+		let mut list = built.lock().unwrap();
+		list.push(((worker, shard), 0));
+		std::sync::Arc::new(Counting {
+			inner,
+			issued: built.clone(),
+			index: list.len() - 1,
+		})
+	});
+	(cids, issued)
+}

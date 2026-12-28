@@ -247,6 +247,30 @@ fn reconnect() {
 	});
 }
 
+/// A single-socket listener builds one embedder generator and observes all server-issued IDs.
+#[test]
+fn listener_uses_embedder_cid_generator() {
+	kio::clock::sim::run(async {
+		let network = Network::new(0);
+		let addr = server_addr(1);
+		let recorder = crate::cids::Recorder::default();
+		let mut server = Server::with_cids(&network, addr, identity(), Some(recorder.cids())).await;
+		let (connection, _publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let _connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("dial failed");
+		let _session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
+			.await
+			.expect("never connected")
+			.expect("server stopped");
+		let built = recorder.built();
+		assert_eq!(built.len(), 1);
+		assert_eq!((built[0].worker, built[0].shard), (0, None));
+		assert!(built[0].issued().len() >= 2, "server issued too few IDs");
+	});
+}
+
 /// A server accepting on a simulated host, relaying what its sessions publish
 struct Server {
 	addr: SocketAddr,
@@ -272,9 +296,19 @@ impl Server {
 	}
 
 	async fn with_identity(network: &Network, addr: SocketAddr, tls: moq_tokio::tls::Serve) -> Self {
+		Self::with_cids(network, addr, tls, None).await
+	}
+
+	async fn with_cids(
+		network: &Network,
+		addr: SocketAddr,
+		tls: moq_tokio::tls::Serve,
+		cids: Option<moq_tokio::quic::Cids>,
+	) -> Self {
 		let mut config = moq_tokio::server::Config::default();
 		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 		config.tls = Some(tls);
+		config.listen.cids = cids;
 		config.sim = Some(network.host(addr.ip()));
 		let mut listener = config.init().expect("init server").listen().await.expect("listen");
 		assert_eq!(listener.local_addr().expect("bound"), addr);

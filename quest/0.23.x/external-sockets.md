@@ -14,8 +14,8 @@ listeners (`--listen-tcp-bind`, `--listen-unix-bind`), and the internal HTTP
 listener (`--internal-listen`), without requiring `runtime.workers` or
 `handoff.supervise` and without breaking `runtime::Config::workers`,
 `Relay::load(config)`, or `moq_tokio::worker::Workers::sockets()`. Multi-worker
-socket vectors use the single per-worker `CidGenerator` callback seam from
-`cid-generator.md` (receiving `(worker_index, None)`, never optional per-socket
+socket vectors use the single per-worker `CidGenerator` callback seam (receiving
+`(worker_index, None)`, never optional per-socket
 metadata), fail loud if no generator is supplied, and turn `grease_quic_bit`
 off on `io_uring`. Combining externally bound sockets with `handoff.socket`,
 passing an empty worker vector or a mismatched explicit `Workers::Count`,
@@ -45,8 +45,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     (for example `ExternalWorkers` / `ExternalGroup` on Linux) sharing the
     internal `Worker` / `Member` / `Spawner` serving machinery to accept
     caller-supplied `Vec<std::net::UdpSocket>` paired with the per-worker
-    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback from
-    `cid-generator.md` (invoked with `(worker_index, None)`; fail loud if the
+    `Fn(u16, Option<Shard>) -> Arc<dyn CidGenerator>` callback
+    (invoked with `(worker_index, None)`; fail loud if the
     vector is empty, if sockets do not share one local address, or if no
     generator is supplied) in place of calling `kuic_sock::shard::bind`.
 - **`moq-uring` and `rs/moq-relay/src/uring.rs`**:
@@ -127,8 +127,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   - Also fail loud at load if a worker socket vector is supplied without a
     per-worker `CidGenerator`.
 - **Release timing**: strictly semver-additive on `Relay::builder(config)` in
-  `0.23.x` once it and [cid-generator](/quest/0.23/cid-generator.md) ship in
-  `0.23.0`.
+  `0.23.x` once the callback API ships in `0.23.0`.
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
   single-socket tokio (including default `listen.bind == None` with
   `serves_quic() == true`, plus `--cluster-listen` and `--web-https-listen`),
@@ -142,10 +141,6 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   per-worker `CidGenerator`, and a socket supplied for a disabled listener
   (single QUIC socket on a stream-only relay without QUIC workers, and unset
   `cluster.listen.bind`).
-
-## Required
-
-- [Composable CidGenerator](/quest/0.23/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets
 
 ## Related
 

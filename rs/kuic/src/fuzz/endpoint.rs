@@ -40,7 +40,7 @@ fn server() -> Endpoint {
 		..Default::default()
 	};
 	config.reset_secret = Some([0x52; 32]);
-	config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(CID_LEN))));
+	config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(CID_LEN)));
 	Endpoint::new(config, true).unwrap()
 }
 
@@ -52,7 +52,7 @@ fn client() -> (Endpoint, ConnectionHandle, Connection, Vec<u8>) {
 		rng_seed: Some([0; 32]),
 		..Default::default()
 	};
-	config.cid_generator = Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0))));
+	config.cid_generator = Some(Arc::new(RandomConnectionIdGenerator::new(0)));
 	let mut ep = Endpoint::new(config, true).unwrap();
 	let mut dial = Plaintext::client();
 	dial.initial_dst_cid_provider = Arc::new(|| ConnectionId::new(&[0x1d; CID_LEN]));

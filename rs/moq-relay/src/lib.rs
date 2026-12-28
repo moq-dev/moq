@@ -61,6 +61,8 @@ mod websocket;
 
 /// The shared default stream limit for MoQ clients and relays.
 pub use moq_tokio::quic::DEFAULT_MAX_STREAMS;
+/// Connection ID generation hooks for embedders that steer relay sockets.
+pub use moq_tokio::quic::{CidGenerator, Cids, ConnectionId, RandomConnectionIdGenerator, Shard};
 
 /// Default drain window for a shutdown GOAWAY: how long an accepted session may
 /// keep running after being told to leave, before being force-closed with

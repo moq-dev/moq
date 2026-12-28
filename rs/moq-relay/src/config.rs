@@ -509,6 +509,23 @@ impl Config {
 	pub(crate) fn resolve(mut self, mut hooks: Hooks) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
+		if hooks.listen_cids.is_some() && self.listen.lb.id.is_some() {
+			anyhow::bail!(
+				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
+			);
+		}
+		anyhow::ensure!(
+			hooks.listen_cids.is_none() || self.listen.serves_quic() || self.runtime.workers().is_some(),
+			"with_listen_cids needs a QUIC listener (--listen)"
+		);
+		anyhow::ensure!(
+			self.listen.cids.is_none(),
+			"configure public connection IDs with Relay::builder(config).with_listen_cids(...)"
+		);
+		anyhow::ensure!(
+			hooks.cluster_cids.is_none() || self.cluster.listen.bind.is_some(),
+			"with_cluster_cids needs --cluster-listen"
+		);
 		// Here rather than at an endpoint, since io_uring workers and lazily built
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
@@ -602,6 +619,8 @@ impl Config {
 			healthy: hooks.healthy,
 			cluster_shutdown: hooks.cluster_shutdown,
 			cluster_provider: hooks.cluster_provider,
+			listen_cids: hooks.listen_cids,
+			cluster_cids: hooks.cluster_cids,
 			stats: hooks.stats,
 			https: hooks.https,
 		})
@@ -750,6 +769,10 @@ pub(crate) struct Resolved {
 	pub healthy: Option<std::time::Duration>,
 	pub cluster_shutdown: Option<crate::shutdown::Observer>,
 	pub cluster_provider: Option<moq_tokio::crypto::Provider>,
+	/// Public listener CID generators supplied through the builder.
+	pub listen_cids: Option<moq_tokio::quic::Cids>,
+	/// Cluster listener CID generators supplied through the builder.
+	pub cluster_cids: Option<moq_tokio::quic::Cids>,
 	pub stats: stats::Hooks,
 	pub https: web::Hooks,
 }

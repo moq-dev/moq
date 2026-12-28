@@ -1274,3 +1274,35 @@ fn refuse_rings() {
 		std::io::Error::last_os_error()
 	);
 }
+
+/// io_uring workers receive one custom generator per steered shard and keep IDs observable.
+#[tokio::test]
+async fn uring_workers_use_builder_cids() {
+	let _ = rind_rustls::default_provider().install_default();
+	if !supported() {
+		return;
+	}
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let (cids, issued) = crate::counting_cids();
+	let relay = Relay::builder(uring_config(&cert, &key))
+		.with_listen_cids(cids)
+		.load()
+		.await
+		.expect("load relay")
+		.with_signals(false);
+	let port = relay.quic_addr().expect("workers bound an address").port();
+	let running = tokio::spawn(relay.run());
+	let _session = connect(client(), format!("https://127.0.0.1:{port}/cids").parse().unwrap()).await;
+	let values = issued.lock().unwrap().clone();
+	assert_eq!(values.len(), usize::from(WORKERS));
+	for ((worker, shard), _) in &values {
+		let shard = shard.expect("io_uring worker must receive its reuseport shard");
+		assert_eq!(shard.index(), *worker, "worker callback received the wrong shard");
+		assert_eq!(shard.count(), WORKERS, "worker callback received the wrong group size");
+		assert_eq!(shard.generations(), 1, "ordinary io_uring workers have one generation");
+	}
+	assert!(values.iter().map(|(_, count)| *count).sum::<usize>() >= 1);
+	running.abort();
+	let _ = running.await;
+}
