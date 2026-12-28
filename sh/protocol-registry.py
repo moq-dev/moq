@@ -48,7 +48,10 @@ def check(root: Path) -> None:
     def load(name):
         return json.loads((root / f"vectors/protocol/{name}.json").read_text(), object_pairs_hook=unique)
 
-    lite, ietf, qmux, loc = map(load, ("lite", "ietf", "qmux", "loc"))
+    lite, lite08, ietf, qmux, loc = map(load, ("lite", "lite08", "ietf", "qmux", "loc"))
+    # The draft specifies moq-lite-08 ahead of the code, which lite.json describes. What
+    # lite08.json leaves out is the same in both.
+    wip = lite | lite08
     draft = (root / LITE).read_text()
     for heading, key in [
         ("Session Error Codes", "sessionErrors"),
@@ -58,7 +61,7 @@ def check(root: Path) -> None:
         ("SETUP", "setup"),
     ]:
         actual = table(draft, heading)
-        expected = lite[key]
+        expected = wip[key]
         for name in sorted(actual.keys() | expected.keys()):
             if actual.get(name) != expected.get(name):
                 raise ValueError(f"{LITE}: {heading} {name}: got {actual.get(name)}, expected {expected.get(name)}")
@@ -77,7 +80,7 @@ def check(root: Path) -> None:
     require(
         LITE,
         draft,
-        f"`{lite['alpns'][latest]}` for this draft",
+        f"`{wip['alpn']}` for this draft",
         f"`CLIENT_SETUP` (`{legacy['ClientCompat']:#x}`)",
         f"`SERVER_SETUP` (`{legacy['ServerCompat']:#x}`)",
         f"version codes `{base:#x} + draft_num`",

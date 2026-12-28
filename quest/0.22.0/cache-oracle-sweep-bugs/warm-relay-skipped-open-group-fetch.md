@@ -16,7 +16,7 @@ Boundaries and non-goals:
 - Do not weaken `Rule::Ended` in
   `rs/moq-net/tests/integration/cache_oracle/check.rs` or add a `KNOWN` entry.
 - Do not violate the `moq-lite-07` `SUBSCRIBE_DROP` / `SUBSCRIBE_SKIP` rules in
-  `drafts/draft-lcurley-moq-lite.md:928-936`:
+  [the moq-lite-07 draft](https://github.com/moq-dev/moq/blob/6ce04716a703e889eed4f9142a25de6e37ca6b59/drafts/draft-lcurley-moq-lite.md#L928-L936):
   - "A publisher never skips a start it already dropped" on the same
     subscription.
   - "`SUBSCRIBE_DROP` speaks for its subscription alone ... a relay MUST NOT
@@ -74,7 +74,7 @@ What is established on `main`:
 - In the wire traces from `#14659`, the warm relay is told `SUBSCRIBE_SKIP` for
   the keys around the group but never for the group itself, whose stream it
   already had open.
-- Per `drafts/draft-lcurley-moq-lite.md:928-936`, a publisher never sends
+- Per [the moq-lite-07 draft](https://github.com/moq-dev/moq/blob/6ce04716a703e889eed4f9142a25de6e37ca6b59/drafts/draft-lcurley-moq-lite.md#L928-L936), a publisher never sends
   `SUBSCRIBE_SKIP` for a start it already dropped on the same subscription, and
   a `SUBSCRIBE_DROP` (or non-skip group-stream reset) is subscription-scoped: a
   relay MUST NOT cache it as absence, and a later reader (such as the `Fetch`)

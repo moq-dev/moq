@@ -42,10 +42,10 @@ Standing rules across all child quests:
 - **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2wasmgc`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
 - **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.2.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
-Execution waves (no `## Required` on this `README.md` so `spec-lite08.md` starts immediately in parallel with `moq-auth-rattle`):
+Execution waves:
 
 - **Wave 1 (Spec & Rattle foundations, parallel):**
-  1. [Specify moq-lite-08 and kixel-00 MoQ split SUBSCRIBE/FETCH wire protocol](/quest/0.23/moq-net-redesign/spec-lite08.md) (`[M]`, ready immediately on any host)
+  1. Done: [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md) specify the split SUBSCRIBE/FETCH wire protocol
   2. [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) (`[M]`, requires `moq-auth-rattle/foundation-crates.md`)
 - **Wave 2 (Isolated core Rattle engine crates):**
   3. [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) (`[M]`, parallel)

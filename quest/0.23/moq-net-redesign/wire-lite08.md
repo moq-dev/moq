@@ -8,12 +8,12 @@ Non-goals: `moq-lite-01..07` compatibility (owned by [wire-lite07-compat.md](/qu
 
 ## Plan
 
-Runs in Wave 3 in parallel with [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) and [wire-ietf.md](/quest/0.23/moq-net-redesign/wire-ietf.md). Implements the specification settled in [spec-lite08.md](/quest/0.23/moq-net-redesign/spec-lite08.md).
+Runs in Wave 3 in parallel with [wire-lite07-compat.md](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) and [wire-ietf.md](/quest/0.23/moq-net-redesign/wire-ietf.md). Implements the specification in [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md).
 
 - **Wire codecs (`rattle/moq_lite08_wire`, `<= ~1,000` LOC):**
   - Exact codecs for all `moq-lite-08` messages (`SETUP` with strict RFC 3986 `path-abempty [ "?" query ]` target validation, edge flat `ANNOUNCE`, uni `GOAWAY`, 1-RTT `AUTH` / `AUTH_GRANT` / `AUTH_ERROR`, `TRACKS` with Track Resync always on, `DATAGRAMS` / `DATAGRAMS_UPDATE` / `DATAGRAMS_INFO`, `SUBSCRIBE` / `SUBSCRIBE_UPDATE` / `SUBSCRIBE_OK` / `SUBSCRIBE_END` / `SUBSCRIBE_DROP` / `SUBSCRIBE_SKIP`, `FETCH` / `FETCH_UPDATE { Priority }` / `FETCH_OK` / `FETCH_GROUP` / `FETCH_MISSING`, and uni `GROUP` in both `Payload` and `Timing` modes).
   - Encode/decode `Prev::{First, Unknown, Group(prev_key)}` rejecting `prev_key >= key` as `PROTOCOL_VIOLATION`.
-  - Encode/decode `TrackInfo` flags (`0x1 = Has Ext` with `<= 4 KiB` opaque `ext`, 0 wire bytes when `0`; `0x2 = Deflate` for per-track DEFLATE stream framing), per-frame `[Inflated Size (i)]` on both live `GROUP` and `FETCH_GROUP` payload frames when `TrackInfo.Flags & 0x2` is set (validating against `MAX_FRAME_BYTES` before inflating per `drafts/draft-lcurley-moq-flate.md:70`), `GROUP` `has_ext` flag (`0x1`, per-frame `ext_len | ext_bytes` when `1`), and datagram types `0x0` (plain) and `0x1` (`has_ext`, carrying per-datagram `ext_len | ext_bytes` when `1`).
+  - Encode/decode `TrackInfo` flags (`0x1 = Has Ext` with `<= 4 KiB` opaque `ext`, 0 wire bytes when `0`; `0x2 = Deflate` for per-track DEFLATE stream framing), `DatagramsInfo` flags (`0x1 = Has Ext`, with the same `ext` as `TrackInfo`), per-frame `[Inflated Size (i)]` on both live `GROUP` and `FETCH_GROUP` payload frames when `TrackInfo.Flags & 0x2` is set (validating against `MAX_FRAME_BYTES` before inflating per `drafts/draft-lcurley-moq-flate.md:70`), `GROUP` `has_ext` flag (`0x1`, per-frame `ext_len | ext_bytes` when `1`), and datagram types `0x0` (plain) and `0x1` (`has_ext`, carrying per-datagram `ext_len | ext_bytes` when `1`).
   - Zero `0x6 TRACK` stream, zero `Range[]`/`Range ID`, zero `SUBSCRIBE_OLD`, zero `Min Age`, and zero routing messages in `moq-lite-08`.
 - **Sans-IO `moq-lite-08` session driver (`rattle/moq_lite08`, `<= ~1,000` LOC):**
   - **Linear stream lifecycle (`Half`/`Ending`):** Every uni/bidi stream enforces valid open -> messages -> clean `FIN` or reset transition (`SUBSCRIBE_END` + immediate `FIN`, `FETCH` closing with immediate client `FIN` OR remaining open for optional `FETCH_UPDATE { Priority }` messages -> `FETCH_OK` + items + server `FIN`, `GROUP_END`/`GROUP_END_AT` + `FIN` for complete, bare `FIN` for incomplete).
@@ -23,7 +23,7 @@ Runs in Wave 3 in parallel with [wire-lite07-compat.md](/quest/0.23/moq-net-rede
   - **Direct mapping to core:** `SUBSCRIBE` (`Latest` or `Position(G, k)`) drives `TrackBridge` / `LiveTrack` directly; `FETCH` (`Oldest | Key | Time | LiveBack`, `max_groups = 0` for `TRACK_INFO`/`LOCATE`, plus `FETCH_UPDATE { Priority }`) drives `GroupCache` + `FetchCoalescer` directly; per-track DEFLATE streams forward compressed slices verbatim between compressed hops.
 - **`kixel-00-wip` `Service::Moq` mesh adapter (`rattle/kixel_moq`, `<= ~600` LOC):**
   - Reuse `rattle/moq_lite08_wire` and `rattle/moq_lite08` framing shifted by `+0x20` (`0x20` Group, `0x22` Subscribe, `0x23` Fetch, `0x28` Tracks, `0x29` Datagrams).
-  - Attach `SUBSCRIBE_PATH` / `FETCH_PATH` / `DATAGRAMS_PATH` hop chains (`<= 32` hops, rejecting any cycle containing local `NodeId` immediately with `UNROUTABLE`, permanently eliminating 3-relay loop `#13406`).
+  - Attach `SUBSCRIBE_PATH` / `FETCH_PATH` / `DATAGRAMS_PATH` hop chains (`<= 32` hops, immediately resetting the stream with `CANCELLED` on any cycle containing the local `NodeId` and then proceeding as if the peer had refused with `UNROUTABLE`, permanently eliminating 3-relay loop `#13406`).
   - Pass opaque `ext` bytes transparently across `kixel-00` hops so `moq-transport` Track/Object Properties survive multi-hop relay clusters end-to-end with 0 bytes overhead when `has_ext == 0`.
 - **MIR proofs (64-bit Rattle MIR only):**
   - Prove `#![never_panics]` and `#![total]` across all three crates.
@@ -40,7 +40,6 @@ Public API: none. Wire: implements unpublished `moq-lite-08-wip` and `kixel-00-w
 
 ## Required
 
-- [Specify moq-lite-08 and kixel-00 MoQ split SUBSCRIBE/FETCH wire protocol](/quest/0.23/moq-net-redesign/spec-lite08.md) - defines exact wire layouts, stream IDs, and error codes
 - [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) - provides the redesigned core engine
 
 ## Related

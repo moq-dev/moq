@@ -50,7 +50,9 @@ Submit an [issue](https://github.com/moq-dev/moq/issues) or [PR](https://github.
 - **Routing node**: an endpoint that forwards claims between its links.
 - **Edge**: an endpoint that does not.
 
-Paths, Identities, Epochs, and Node IDs are those of {{moql}}, as are the notations `(i)`, `(8)`, `(s)`, and `(b)`.
+- **Node ID**: a routing node's name, `{ Relay, Marked }` ({{node-ids}}).
+
+Paths, Identities, and Epochs are those of {{moql}}, as are the notations `(i)`, `opt(i)`, `(8)`, `(i8)`, `(s)`, and `(b)`.
 
 
 # Links
@@ -99,7 +101,7 @@ What follows the type of a service's stream, and the context of its datagram, is
 An endpoint MUST NOT open a stream or send a datagram for a service absent from the peer's `SETUP` once it has received it; one already open is reset with `NOT_SUPPORTED`.
 
 Services share what the link can carry.
-An endpoint SHOULD schedule all of a link's tunnels together as one subscription of `Subscriber Priority` and `Publisher Priority` 128 beside those of the MoQ service ({{moql}} "Prioritization"), so that a bulk tunnel never starves a broadcast, and all of its flows as another.
+An endpoint SHOULD schedule all of a link's tunnels together as one subscription at the default `Priority` and `Publisher Priority` beside those of the MoQ service ({{moql}} "Prioritization"), so that a bulk tunnel never starves a broadcast, and all of its flows as another.
 
 ## Error Codes {#error-codes}
 Session and stream codes are those of {{moql}}, with a credential in place of an auth token.
@@ -193,22 +195,18 @@ A FIN withdraws everything sent on the stream and ends the service on the link.
 ## Requests {#requests}
 Neither endpoint tells a claim or route unasked.
 `CLAIM_REQUEST` edits the set of prefixes its sender asks for, which starts empty, and `CLAIM_OK` answers it where the edit takes effect.
-Edits, implicit IDs, `SYNCED`, and hidden paths follow {{moql}} "Stream Framing, Edits, and Implicit IDs" and "Hidden Paths", with these names:
+Edits, implicit IDs, `SYNCED`, and hidden paths follow {{moql}} "Edits and Implicit IDs" and "Hidden Paths", with these names:
 
 | This document | {{moql}} |
 |:--------------|:---------|
 | `CLAIM_REQUEST`, `CLAIM_OK` | `ANNOUNCE_REQUEST`, `ANNOUNCE_OK` |
-| `CLAIM_START`, `CLAIM_UPDATE`, `CLAIM_END`, `CLAIM_FLOOR` | `ANNOUNCE_START`, `ANNOUNCE_UPDATE`, `ANNOUNCE_END`, `ANNOUNCE_FLOOR` |
+| `CLAIM_START`, `CLAIM_UPDATE`, `CLAIM_END` | `ANNOUNCE_START`, `ANNOUNCE_UPDATE`, `ANNOUNCE_END` |
 | Claim ID | Announce ID |
 
-and these differences:
-
-- An edit is one message.
-  A set holds at most 1,024 prefixes, which as Adds take at most 32,768 bytes; a larger one is a `PROTOCOL_VIOLATION`.
-- Paths are never compressed.
-
 ## Links with an Edge {#edges}
-Unless both Route Streams of a service set `Routing`, the endpoints exchange claims alone: each tells the other the best claim of each `(path, Identity, Minted)` it holds, as {{moql}} "Claims (Non-Routing Sessions)" ranks and carries them.
+Unless both Route Streams of a service set `Routing`, the endpoints exchange claims alone: each tells the other the best claim of each `(path, Identity, Minted)` it holds ({{ranking}}), and never one it learned from that peer.
+A claim is started, updated, and made `Unavailable` as {{moql}} "Claims" says.
+A routing node tells an edge the claims it learned from others as its own, at what they cost it, and those of a marked Node ID with `Marked` set.
 Only the peer's grants limit what it is told and may claim:
 
 - A sender tells only claims within both what it may claim and what the peer may be told, presenting a broader claim at each such prefix with `Above` set.
@@ -222,13 +220,63 @@ A routing node sets `Routing = 1` on a service's Route Stream only if both endpo
 It therefore opens the stream only once it has the peer's `SETUP` and the answer to its empty `AUTH`, and decided the peer's own grant.
 `Routing = 1` from a peer that sent no `Node ID` is a `PROTOCOL_VIOLATION`.
 
-When both set it, the endpoints exchange routes and the claims behind them as {{moql}} "Relay Routing", "Floors", and "Closed Sessions and Drains" specify, without `DRAIN`, each asking for the empty prefix.
+When both set it, the endpoints exchange routes ({{routes}}) and the claims behind them ({{floors}}), each asking for the empty prefix; any other is a `PROTOCOL_VIOLATION`.
+An edit that empties the set drops every route and claim, with no `ROUTE_END`.
 An endpoint MUST close such a link with `UNAUTHORIZED` once one of those grants no longer covers the empty prefix.
 
-Session Numbers are compared only within one service.
+### Node IDs {#node-ids}
+Each routing node picks a fresh random non-zero `Relay` when its process starts.
+
+A link can be marked by local configuration, such as one to an upstream that only reads.
+What a node learns over one it announces under a second Node ID, with the same `Relay` and `Marked = 1`, which it reaches by a route of its own: `[marked_node_id, own_node_id]`, with Session Numbers and cost `0` and the `Marked` flag set.
+Neither such a route nor a claim with `Marked` set crosses another marked link.
+
+### Routes {#routes}
+A route leads to the node that announces claims, which is the first hop of its Path.
+
+- **Path**: 1 to 32 hops of `(Node ID, Session Number)`, destination first and sender last. A node numbers the links it opens or accepts in increasing order, within one service, and a route to itself has Session Number `0`. A node that extends a route appends `(own_node_id, ingress_session_number)`, adds the link's cost (discarding one that overflows 64 bits), keeps `Draining`, and lowers the priority to the link's ({{accounting}}). A received Path of 32 hops is valid, but too long to use.
+- **Loops**: a node never uses a route whose Path contains its own `Relay`, marked or not. It never sends one back over the link it came from, or to a neighbour already in the Path.
+- **Selection**: not draining > highest `Priority` > lowest `Cost` > unmarked > current neighbour > shortest Path > lowest sender `Node ID`, with no hold timer.
+- **Route ID**: like a Claim ID, counting each `ROUTE` to a destination the stream has no live route to. Another `ROUTE` to the same destination replaces it in place.
+- **`ROUTE_END`** retires the Route ID and the Claim ID of every claim under the route: the sender sends no `CLAIM_END` for them, and the receiver drops them at once. It says nothing about whether those claims are served elsewhere.
+
+Naming an unassigned or retired Route ID is a `PROTOCOL_VIOLATION`.
+So is a `ROUTE` whose Path has a Session Number other than `0` on its first hop, does not end with the sender's Node ID, contains the receiver's `Relay`, has one hop and a `Cost`, is marked past its first hop, or starts with a marked Node ID not followed by `(same Relay, Marked = 0, Session Number 0)`.
+
+### Claims behind a Route {#floors}
+Each node keeps a `Revision` per Node ID of its own, starting from `1`, and raises it whenever the claims under that Node ID change.
+
+Between routing nodes, `CLAIM_START`, `CLAIM_UPDATE`, and `CLAIM_END` come in batches, each ended by a `CLAIM_FLOOR` that names the route the batch belongs to and the `Revision` it brings the receiver to.
+No other message comes between those of a batch.
+A claim stays under the route whose batch started it; naming it in another's is a `PROTOCOL_VIOLATION`, as is a `Revision` that does not rise on its route, or two Claim IDs for the same path and Identity in one batch.
+
+A receiver keeps each neighbour's copy of a node's claims, and adopts the one with the highest `Revision`, so a stale copy neither withdraws a claim nor revives one.
+A claim absent from a newer copy was lost, unless withdrawn with `Lost = 0`.
+
+### Closed Links and Drains {#closed-links}
+When a link closes, and no link with a lower Session Number to the same node remains open, the node sends one `DEAD` to each neighbour it sent a route through that hop, and each neighbour passes it on once.
+`Hop` is the end that saw the link close, with its Session Number, and `Far Node ID` the other end.
+
+`DEAD` invalidates every route on that stream whose Path crosses the hop; their Route IDs stay until a `ROUTE` or `ROUTE_END` for them.
+A node remembers the highest closed Session Number for each pair of nodes while anything refers to it, and does not use a route at or below it.
+A `DEAD` that names a hop on no live route from that peer, or the wrong `Far Node ID`, is a `PROTOCOL_VIOLATION`.
+
+A `GOAWAY` drains only its own link ({{goaway}}): the node passes on what it learned there with `Draining` set, while nothing better remains.
 
 ## Accounting {#accounting}
 A receiver adds the peer's `Cost` to what it learns over the link, and lowers its priority to the lower of the two endpoints' `Priority`.
+Between routing nodes it does so for routes, and a claim costs what the node that announced it reached it at; its total cost adds that of the route to that node.
+
+`Chain` ends loops through links that exchange no routes.
+A routing node appends its `Relay` to the `Chain` of a claim it takes from a link without routes, and of one it sends over such a link, unless the `Chain` already ends with it or the claim is its own and names it.
+Taking a claim from a client rather than another relay, it puts its `Relay` first instead, since the first entry names who announced the claim.
+It ignores a claim whose `Chain` repeats a `Relay`, contains its own, or would reach 32 entries, and never sends one that long.
+
+## Ranking {#ranking}
+A node that has several claims for a path takes those of the longest covering prefix, drops any whose `(Identity, Minted)` another of them carries at a higher `Epoch`, and ranks the rest as {{moql}} "Resolution" does, by total cost.
+Claims that still tie after its Rendezvous Hash go to the lowest `Relay` that announced one, and then to the most recent.
+
+Of claims with the same path and Identity it tells an edge the one with the smallest `Above`, then the highest `Epoch`, and then as ranked, but with an unmarked claim ahead of a marked one, and then the shorter `Chain`.
 
 
 # Tunnels {#tunnels}
@@ -241,7 +289,7 @@ The other endpoint answers with one `ACCEPT` or `REFUSE` ahead of any bytes of i
 A stream that finishes before its `DIAL` or answer is whole is a `PROTOCOL_VIOLATION`.
 
 ## Routing a Tunnel {#dial-routing}
-A `DIAL` follows a claim for the Stream service that covers its `Path`: of those the `Identity` and `Node ID` allow, the ones of the longest prefix, and of those the one that ranks first as in {{claims}}.
+A `DIAL` follows a claim for the Stream service that covers its `Path`: of those the `Identity` and `Node ID` allow, the ones of the longest prefix, and of those the one that ranks first ({{ranking}}).
 Where claims of several Identities tie on whether they drain, on priority, and on cost, a node MAY follow any of them, and SHOULD spread its tunnels over them.
 The claims those two exclude never count toward the longest prefix, so naming an `Identity` MAY reach a shorter one than the same `Path` alone.
 A node with no way to any claim that is left refuses with `UNROUTABLE` rather than try a shorter prefix.
@@ -351,36 +399,40 @@ The MoQ service carries the Tracks of {{moql}} from node to node, each of which 
 |:-------|:----------|:---------------|:-----------|
 | `0x20` | Group     | unidirectional | publisher  |
 | `0x22` | Subscribe | bidirectional  | subscriber |
-| `0x26` | Track     | bidirectional  | subscriber |
+| `0x23` | Fetch     | bidirectional  | subscriber |
 | `0x28` | Tracks    | bidirectional  | subscriber |
 | `0x29` | Datagrams | bidirectional  | subscriber |
 
-Each is the {{moql}} stream whose type is `0x20` lower, with its messages and rules except as below, and context `0x20` is a Track Datagram.
-Any other type in the range is reset with `NOT_SUPPORTED`: the link itself does what the other streams of {{moql}} would.
-Both endpoints support Track Resync.
+Each is the {{moql}} stream whose type is `0x20` lower, with its messages, framing, and rules except as below.
+A Track Datagram's context is likewise its type there plus `0x20`: `0x20` plain, or `0x21` with an `Ext`.
+Any other stream type in the range is reset with `NOT_SUPPORTED`: the link itself does what the other streams of {{moql}} would.
+
+## Routing a Request {#request-routing}
+A request follows the claim for its `Broadcast Path` and `Identity` that ranks first ({{ranking}}), and a node forwards it naming that claim's `Identity`, over a link whose peer told it the claim.
+A node MUST NOT send one back over the link it came from.
+It resets one with `UNROUTABLE` when it has no way to such a claim, but holds one while it has a route to a node whose claims have yet to arrive.
+
+A relay MAY move what it reads to another claim with the same `(Identity, Minted)` pair as {{moql}} "Moving a Subscription" says.
 
 ## Relay Paths {#relay-paths}
 Relays that fail over at once can each pick the next, and then feed each other a Track none of them has a source for.
 To end such a loop, whatever its length, each relay tells the next which relays a Track comes through.
 
-Between two endpoints that each sent a `Node ID`, whether or not they exchange routes, the publisher sends `SUBSCRIBE_PATH` on every Subscribe Stream and `DATAGRAMS_PATH` on every Datagrams Stream ({{moq-messages}}):
+Between two endpoints that each sent a `Node ID`, whether or not they exchange routes, the publisher sends a path on every stream that asks for content ({{moq-messages}}): `SUBSCRIBE_PATH` on a Subscribe Stream, `FETCH_PATH` on a Fetch Stream, and `DATAGRAMS_PATH` on a Datagrams Stream.
 
-- It sends one as soon as it accepts the request, before any other answer and without waiting for content, and another whenever the path changes.
+- It sends one as soon as it accepts the request, before any other answer and without waiting for content, and another whenever the path changes. On a Fetch Stream it does so between messages, never within a Group.
 - The path lists the relays in the order content crosses them, the sender last.
-  It is the sender alone for a Track of its own, one from a peer that sends no path, and one whose path it has yet to hear.
+  It is the sender alone for a Track of its own, content from its cache, what it reads from a peer that sends no path, and one whose path it has yet to hear.
 - It is the path of the route the sender selected, even while an older copy still drains, and that of the draining copy only when no route is left.
 
 A receiver that finds its own `Relay` in a path, or a path of 32 relays, MUST reset the stream with `CANCELLED` and proceed as if the peer had refused it with `UNROUTABLE`.
+A relay that waits on another request for the same content, rather than send its own, passes on that one's path, so a loop of requests that wait on each other ends too.
 A path that does not end with its sender's `Relay`, or on a link where either endpoint sent no `Node ID`, is a `PROTOCOL_VIOLATION`.
 
 ## MoQ Transport Tracks {#moqt-tracks}
-Between two endpoints that each sent a `Node ID`, a Track published over {{moqt}} keeps what {{moql}} has no field for ({{moqt-messages}}).
-
-- The publisher sends `TRACK_PROPERTIES` right after `TRACK_INFO` on every Track Stream.
-  Its `Version` is the {{moqt}} version the Track was published over, or 0 for any other Track.
-- On a Track with a `Version`, each Group Stream carries a `Group State` after `GROUP`, an `Object Record` before each `FRAME`, and no `GROUP_END`.
-  A subscriber therefore reads the Track Stream before any Group Stream.
-- A relay forwards the properties unread, to a peer whose version gives them the same meaning.
+A Track published over {{moqt}} keeps what {{moql}} has no field for in its `Ext`, which every relay forwards unread ({{moql}} "Extensions").
+Only the endpoints that translate to and from {{moqt}} read it, as laid out in {{moqt-messages}}.
+Any other Track, and each of its frames, costs no bytes for this.
 
 
 # MoQ Push {#push}
@@ -415,7 +467,7 @@ A node replaces it with another that stays the same for that link and differs fr
 
 ## Groups of a Push {#push-groups}
 A publisher opens a Publish Group Stream for each Group, and MUST NOT open one before it receives `PUBLISH_OK`: a Track that is refused costs none of its Groups.
-The stream carries the `Publish ID` where a Group Stream of {{moql}} has its Subscribe ID, and otherwise the same bytes, up to its `GROUP_END`.
+The stream carries one `PUBLISH_GROUP`, the Group's frames, and an end if the Group is whole ({{push-messages}}).
 A receiver stops one whose `Publish ID` names no push it accepted with `CANCELLED`.
 
 - **Priority**: a sender ranks Groups by `Subscriber Priority`, then `Publisher Priority`, then `Group Order` within one Track, so a publisher never outranks what the listener wants more.
@@ -427,8 +479,8 @@ A publisher that finished its Track sends `PUBLISH_END` on the Publish Stream, w
 The Track ends for the receiver as soon as it has counted that many Groups.
 
 The receiver counts each `Group Start` once, whether a Publish Group Stream carried it, a `PUBLISH_DROP` named it, or both did in either order.
-A publisher that resets a Publish Group Stream SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with a `Reliable Size` that covers its type and `GROUP` whenever the peer negotiated it over QUIC or QMux.
-It MUST name the Group in a `PUBLISH_DROP` before `PUBLISH_END`, once, when the receiver may never read that `GROUP`:
+A publisher that resets a Publish Group Stream SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with a `Reliable Size` that covers its type and `PUBLISH_GROUP` whenever the peer negotiated it over QUIC or QMux.
+It MUST name the Group in a `PUBLISH_DROP` before `PUBLISH_END`, once, when the receiver may never read that message:
 
 - after any other reset, which includes one before the header was sent and every one over WebTransport; and
 - after a `STOP_SENDING` that arrives before the header is acknowledged.
@@ -437,7 +489,9 @@ A publisher does not open a stream only to report it: a Group that never had one
 A receiver remembers which Groups it counted while their streams are open, and SHOULD remember at least the last 1024 others.
 A publisher whose count is wrong harms only its own push.
 
-The listener answers with a FIN once it has the whole Track, and each node passes that back only when it receives it, so the publisher's `PUBLISH` ends cleanly only if the listener did.
+The listener answers with a FIN once it has the whole Track: it counted every Group, and read each of their streams to its FIN or its reset, checking it as {{push-messages}} says.
+A malformed Group still counts, given up as one that was reset is, and is never taken as whole.
+Each node passes that FIN back only when it receives it, so the publisher's `PUBLISH` ends cleanly only if the listener did.
 
 A reset or `STOP_SENDING` from either end, or a link that closes, ends the push at once in both directions and resets its Groups.
 The publisher MAY then send a new `PUBLISH`, which goes to whichever listener is closest by now.
@@ -492,7 +546,7 @@ The sender closes the link with `GOAWAY_TIMEOUT` once `Timeout` passes.
 ## Encoding {#encoding}
 Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams, tunnels, flows, and pushes.
 `Message Length` counts the bytes after itself and MUST NOT exceed 65,535.
-Except in the `Metadata` of a `DIAL`, `DIAL_DATAGRAM`, or `PUBLISH` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
+Except in the `Metadata` of a `DIAL`, `DIAL_DATAGRAM`, or `PUBLISH` ({{metadata}}), and in a `PUBLISH_GROUP` ({{push-messages}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
 
 ## SETUP {#setup}
 ~~~
@@ -793,62 +847,89 @@ PUBLISH_DROP Message {
   Group Start (i),
 }
 ~~~
-The priorities, `Group Order`, and `Timescale` are those of {{moql}}.
+`Subscriber Priority` and `Publisher Priority` are higher for more urgent, with 128 as the midpoint.
+`Group Order` is 0 for the newest Group first, or 1 for the oldest.
+`Timescale`, and the range of `Group Start` and of timestamps, are those of {{moql}}.
 The publisher's side of each link chooses `Publish ID`, and MUST NOT reuse one while its Publish Stream is open; that is a `PROTOCOL_VIOLATION`.
 A Track whose frames are compressed cannot be pushed.
+
+A Publish Group Stream carries:
+
+~~~
+PUBLISH_GROUP Message {
+  Message Length (i),
+  Publish ID (i),
+  Group Start (i),        ; timestamp of frame 0
+  Frame Start (i),        ; index of the first frame on the stream
+}
+
+Publish Frame {
+  Payload Length (i),     ; bytes + 1
+  [Timestamp Delta (i)],  ; absent on frame 0, and if Timescale is 0
+  Payload (..),
+}
+
+Publish Group End {
+  Payload Length (i) = 0,
+  End Delta (i),
+}
+~~~
+`Timestamp Delta` counts from the frame before it on the stream, or from `Group Start` on the first.
+`End Delta` gives where the Group ends, counted from the last frame's timestamp, or from `Group Start` if there is none.
+
+- A publisher sends a Publish Group End only for a Group that holds every frame it ever will, and a FIN right after it. A FIN without one leaves the Group incomplete.
+- A stream from `Frame Start` 0 carries at least frame 0 before its end.
+- The end is never below any frame timestamp of the Group, those of frames the stream does not carry included, nor above the next Group's `Group Start`. Every frame timestamp is below that `Group Start`.
+
+A stream that breaks one of these, does not decode, or carries bytes after its Publish Group End is malformed.
+A receiver stops it with `MALFORMED_TRACK`, or with `TIMESTAMP_MISMATCH` for a timestamp out of order, and gives up that Group alone.
 
 ## MoQ Messages {#moq-messages}
 ~~~
 SUBSCRIBE_PATH Message {
   Type (i) = 0x6,
   Message Length (i),
-  Relay Count (i),        ; 1 to 32
-  Relay (i) ...,          ; each non-zero and listed once
+  Relay Path (..),
 }
 
-DATAGRAMS_INFO Message {
-  Type (i) = 0x0,
+FETCH_PATH Message {
+  Type (i) = 0x6,
   Message Length (i),
-  Publisher Priority (8),
-  Timescale (i),
+  Relay Path (..),
 }
 
 DATAGRAMS_PATH Message {
   Type (i) = 0x1,
   Message Length (i),
+  Relay Path (..),
+}
+
+Relay Path {
   Relay Count (i),        ; 1 to 32
   Relay (i) ...,          ; each non-zero and listed once
 }
 ~~~
-`SUBSCRIBE_PATH` joins the answers of a Subscribe Stream, whose types are those of {{moql}}.
-A Datagrams Stream answers with exactly one `DATAGRAMS_INFO`, with any number of `DATAGRAMS_PATH` before and after it.
+Each joins the answers of its stream, whose types are those of {{moql}}.
+The first comes ahead of `SUBSCRIBE_OK`, `FETCH_OK`, or `DATAGRAMS_INFO`, and any number may follow.
 
-### MoQ Transport State {#moqt-messages}
+### MoQ Transport Properties {#moqt-messages}
 ~~~
-TRACK_PROPERTIES Message {
-  Message Length (i),
-  Version (i),
-  Track Properties (..),  ; as Version encodes them, empty if 0
+Track Ext {
+  Version (i),            ; the MOQT version that Track was published over
+  Track Properties (..),  ; the rest, as Version encodes them
 }
 
-Object Record {
-  Object (i),             ; Skip << 1 | End
-  Properties Length (i),  ; at most 65,536
-  Properties (..),        ; as the Track's Version encodes them
+Object Ext {
+  Object Properties (..), ; the whole of it, as the Track's Version encodes them
 }
 ~~~
-`Track Properties` holds at most 64 and none that `TRACK_INFO` carries: `MAX_CACHE_DURATION`, `DEFAULT_PUBLISHER_PRIORITY`, `DEFAULT_PUBLISHER_GROUP_ORDER`, `DYNAMIC_GROUPS`, `COMPRESSION`, and `ID_TIMESCALE`.
+`Track Ext` is the `Ext` of the Track Info, or of the Datagrams Info for a datagram Track, and `Object Ext` that of a frame or datagram.
+A Track whose frames or datagrams carry an `Object Ext` always has a `Track Ext`, whose `Version` says how to read them.
+Neither holds a property that {{moql}} has a field for: `MAX_CACHE_DURATION`, `DEFAULT_PUBLISHER_PRIORITY`, `DEFAULT_PUBLISHER_GROUP_ORDER`, `DYNAMIC_GROUPS`, `COMPRESSION`, `ID_TIMESCALE`, or `INFLATED_SIZE`.
 
-`Group State (i)` is a set of bits, or 0 for a Group whose Object IDs are its frame indices:
-
-- `0x1`: the Group has object state, without which no other bit is set.
-- `0x2`: the first record is the Group's first object.
-- `0x4`: records may carry `Properties`.
-- `0x8`: the end of the stream ends the Group.
-
-`Skip` is the Object ID of the first record on a stream, and then how many Object IDs were skipped since the last.
-`End` marks the `END_OF_GROUP` object, which has no `Properties` and no `FRAME`, and ends the stream.
-A Group Stream that breaks a rule of this section is a malformed Track.
+An endpoint that serves the Track over the same `Version` passes the properties on as they are.
+Over another, it translates those it knows to mean the same there, and drops the rest.
+Object IDs do not cross: it numbers a Group's frames from 0.
 
 
 # Security Considerations
@@ -885,6 +966,10 @@ This document has no IANA actions.
 - Added MoQ Push: `PUBLISH`, `PUBLISH_OK`, `PUBLISH_REFUSE`, `PUBLISH_UPDATE`, and Publish Group Streams from stream type `0x30` up, and the `Push` and `Listen` grants of `AUTH_OK`.
 - Added `Metadata` to `PUBLISH`, and the `INVALID_METADATA` code to `PUBLISH_REFUSE`.
 - Added `PUBLISH_END` and `PUBLISH_DROP`, so a push ends once each of its Groups is accounted for.
+- Moved the MoQ service to the streams and framing of `moq-lite-08`: added Fetch (`0x23`) with `FETCH_PATH`, removed Track (`0x26`) and `Node` from requests, and added datagram context `0x21`.
+- Carried what a Track published over {{moqt}} needs in its `Ext`, replacing `TRACK_PROPERTIES`, `Group State`, and `Object Record`.
+- Specified relay routing, Node IDs, and ranking here, which `moq-lite-08` no longer does.
+- Spelled out the framing of Publish Group Streams and the checks on their end, which are unchanged.
 
 
 # Acknowledgments

@@ -5,7 +5,7 @@ description: "The generic live pub/sub layer: broadcasts, tracks, groups, frames
 
 # moq-lite
 
-`moq-lite` is the live pub/sub protocol at the core of MoQ. It is a small, forward-compatible subset of IETF [moq-transport](/concept/standard), simple enough to implement in an afternoon while interoperating with third-party relays such as [Cloudflare](https://moq.dev/blog/first-cdn). The wire spec is [draft-lcurley-moq-lite](/draft/moq-lite).
+`moq-lite` is the live pub/sub protocol at the core of MoQ. It is a small, forward-compatible subset of IETF [moq-transport](/concept/standard), simple enough to implement in an afternoon while interoperating with third-party relays such as [Cloudflare](https://moq.dev/blog/first-cdn). The wire spec is [draft-lcurley-moq-lite at `moq-lite-07`](https://github.com/moq-dev/moq/blob/6ce04716a703e889eed4f9142a25de6e37ca6b59/drafts/draft-lcurley-moq-lite.md); the [working draft](/draft/moq-lite) describes `moq-lite-08`, which nothing negotiates yet.
 
 Clients negotiate `moq-lite-07` by default and fall back to older versions or `moq-transport` (drafts 18–22) automatically.
 

@@ -567,7 +567,7 @@ Each frame is a timestamp in microseconds, encoded as a QUIC variable-length int
 That prefix is the frame's presentation time; consumers MUST read it rather than the transport timestamp.
 A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its first frame's presentation time (its keyframe's, except on `cea608` tracks, whose groups need not start on a keyframe).
 
-- **Video**: on timed tracks, publishers SHOULD declare the group end in `GROUP_END` when known and MAY estimate it from cadence, never from batching delay. It bounds the last picture in presentation order, which may differ from the last frame in decode order. Consumers MUST skip a legacy empty codec payload after a picture and use its timestamp as that picture's exclusive end. H.264 without `description` is Annex B; with `description`, AVCC.
+- **Video**: on timed tracks, publishers SHOULD declare the group's explicit end ({{moql}}) when known and MAY estimate it from cadence, never from batching delay. It bounds the last picture in presentation order, which may differ from the last frame in decode order. Consumers MUST skip a legacy empty codec payload after a picture and use its timestamp as that picture's exclusive end. H.264 without `description` is Annex B; with `description`, AVCC.
 - **Audio**: an empty codec payload marks the exclusive source-media endpoint for terminal trimming, placed *before* any codec drain packets in the same group; consumers decode drain packets and discard samples at or after the endpoint until a later group. AAC (`mp4a.40.*`) without `description` is one ADTS frame per payload; with AudioSpecificConfig in `description`, one raw AAC access unit.
 - **Text**: cue bytes in the declared `format`.
 - **Data**: empty payloads are data, without endpoint semantics.
@@ -606,7 +606,7 @@ CTS Frame {
 }
 ~~~
 
-A `cts` publisher sends ascending, decode-order transport timestamps, so each frame's transport timestamp is its DTS, and Group Start, `GROUP_END`, and Time Anchors ({{moql}}) are in that decode-order time.
+A `cts` publisher sends ascending, decode-order transport timestamps, so each frame's transport timestamp is its DTS, and Group Keys, Group ends, and requests by time ({{moql}}) are in that decode-order time.
 The presentation timestamp is `PTS = transport_timestamp + CTS`.
 A zero-byte object is malformed on audio/video tracks and marks a discontinuity on data tracks, matching `legacy`.
 
