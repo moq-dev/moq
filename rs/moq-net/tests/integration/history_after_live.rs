@@ -391,6 +391,21 @@ async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_a_group_before_an_op
 	drop(bounded);
 }
 
+/// A finite live join still follows the live edge through its declared end on a legacy wire.
+#[kio::test]
+async fn a_lite06_live_join_with_an_end_follows_the_live_edge() {
+	let hops = ["moq-lite-06"];
+	let mut chain = Chain::unfinished(&hops, 4, false, None).await;
+	let range = Range::from(Start::LATEST).with_end(FIRST + 4 * STEP);
+	let mut live = chain
+		.subscribe(hops.len(), Subscription::default().with_ranges([range]))
+		.await
+		.ordered();
+	chain.publish(4, false);
+	chain.finish();
+	assert_eq!(drain(&mut live).await, whole(4, 3));
+}
+
 /// A bounded reader on an ended track that never held its groups ends too, over an IETF relay that
 /// never learned where the track ends.
 #[kio::test]

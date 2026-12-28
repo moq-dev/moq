@@ -1449,6 +1449,21 @@ test("a latest-only join mirrors only the latest group", () => {
 	producer.close();
 });
 
+test("a local latest join ignores a bounded reader's drained feed", () => {
+	const producer = new TrackProducer("test", { maxAge: null });
+	for (let key = 0n; key < 4n; key++) putGroup(producer, key);
+	const bounded = producer.subscribe({ ranges: [{ start: 0n, end: 4n, order: "ascending" }] }).ordered();
+	const latest = producer.subscribe({ ranges: [LATEST_RANGE] }).ordered();
+	try {
+		expect(drainOrdered(bounded)).toEqual([0n, 1n, 2n, 3n]);
+		expect(drainOrdered(latest)).toEqual([3n]);
+	} finally {
+		bounded.close();
+		latest.close();
+		producer.close();
+	}
+});
+
 test("a received open group inside deferred history has only one reader", async () => {
 	const clock = manualTime(0);
 	const producer = receivedTrack();

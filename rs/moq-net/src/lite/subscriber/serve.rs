@@ -1918,7 +1918,8 @@ impl ServeLoop {
 				}
 				(_, Sub::Active(active)) if active.demand.is_some() => {
 					if self.last_fed != FedState::Active || active.fed_dirty {
-						self.serving.set_fed_beside(active.fed(), active.unplaced());
+						self.serving
+							.set_fed_beside_with_live(active.fed(), active.unplaced(), active.has_live_join());
 						active.fed_dirty = false;
 						self.last_fed = FedState::Active;
 					}

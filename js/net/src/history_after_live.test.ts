@@ -376,6 +376,25 @@ test("a latest reader beside a nonempty bounded lite-06 copy gets a group before
 	}
 });
 
+test("a finite live join follows the lite-06 live edge through its end", async () => {
+	const clock = manual();
+	const { publish, track, remotes, close } = await chain({ hops: [L6], groups: 4, empty: true });
+	try {
+		const viewer = defined(remotes.at(-1));
+		const live: Subscription = {
+			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, end: BigInt(FIRST + 4 * STEP) }],
+		};
+		const reader = viewer.track("video").subscribe(live).ordered();
+		await clock.drive(timeout(STALL, reader.info()));
+		await clock.drive(sleep(Duration.millis(1)));
+		publish(false);
+		track.finish();
+		expect(await drain(clock, reader)).toEqual(whole(4, 3));
+	} finally {
+		close();
+	}
+});
+
 // A publisher's max age clamps an unlimited reader's budget to the one a finite reader asks, so only
 // what each asked tells them apart: the finite one stays behind the live edge's start on a wire whose
 // fills cannot carry a budget. The IETF drafts differ from Rust there, whose copy keeps their declared

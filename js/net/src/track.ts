@@ -1190,6 +1190,8 @@ type Wire = {
 		resolved?: boolean;
 		limited?: boolean;
 		restated?: boolean;
+		// Whether a pre-lite-07 SUBSCRIBE span is finite.
+		bounded?: boolean;
 		feed?: readonly Run[];
 		// What ranges yet to be placed may still deliver beside `feed`; see `hooks.startTrack`.
 		unplaced?: readonly Run[];
@@ -2483,6 +2485,7 @@ export class Producer {
 	// Mirrors the Rust `Fed::feeds_from`.
 	#feedsFrom(key: bigint): boolean {
 		if (!this.#wire) return false;
+		if (this.#wire.served?.bounded === true) return false;
 		const feed = this.#wire.served?.feed;
 		return feed === undefined || feed.some((run) => run.start <= key && run.end === UNBOUNDED);
 	}
@@ -3097,9 +3100,30 @@ export class Producer {
 			// What sat here unfed may be long past at the publisher, whatever this feed brings.
 			producer.#markUnfedLapsed();
 			producer.#wire.served = served;
-			if (served.feed !== undefined && served.feed.length > 0) {
-				if (served.feed.some((run) => run.end === UNBOUNDED)) {
-					if (producer.#legacyFeed !== "bounded") producer.#legacyFeed = "open";
+			if (served.bounded !== undefined) {
+				if (served.bounded) {
+					producer.#legacyFeed = "bounded";
+					producer.#boundedLatest = producer.#newestProduced;
+				} else if (
+					producer.#legacyFeed !== "bounded" ||
+					(producer.#boundedLatest !== undefined &&
+						served.start !== undefined &&
+						served.start !== null &&
+						served.start <= producer.#boundedLatest)
+				) {
+					producer.#legacyFeed = "open";
+					producer.#boundedLatest = undefined;
+				}
+			} else if (served.feed !== undefined && served.feed.length > 0) {
+				const open = served.feed.find((run) => run.end === UNBOUNDED);
+				if (open !== undefined) {
+					if (
+						producer.#legacyFeed !== "bounded" ||
+						(producer.#boundedLatest !== undefined && open.start <= producer.#boundedLatest)
+					) {
+						producer.#legacyFeed = "open";
+						producer.#boundedLatest = undefined;
+					}
 				} else {
 					producer.#legacyFeed = "bounded";
 					producer.#boundedLatest = producer.#newestProduced;
@@ -3256,6 +3280,7 @@ export class Producer {
 					(rangesEnd(sink.update.peek()?.ranges ?? []) ?? UNBOUNDED) <= key,
 			);
 		legacyBounded = (producer, current, key) => {
+			if (!receivedCopy(producer)) return false;
 			if (producer.#legacyFeed === "bounded") return true;
 			if (producer.#legacyFeed === "open") return false;
 			if (!hasBoundedSink(producer, current, key)) return false;
@@ -4744,12 +4769,13 @@ export class Producer {
 		this.#fills.arrived(group.start);
 		if (!fetched) {
 			this.#newestProduced = max(this.#newestProduced ?? group.start, group.start);
-			if (
-				this.#legacyFeed === "bounded" &&
-				this.#feedsFrom(group.start) &&
-				(this.#boundedLatest === undefined || group.start > this.#boundedLatest)
-			)
-				this.#legacyFeed = "open";
+			if (this.#legacyFeed === "bounded") {
+				if (this.#boundedLatest === undefined) this.#boundedLatest = group.start;
+				else if (this.#feedsFrom(group.start) && group.start > this.#boundedLatest) {
+					this.#legacyFeed = "open";
+					this.#boundedLatest = undefined;
+				}
+			}
 		}
 		this.#advance(group.start, !fetched);
 		if (!fetched) {

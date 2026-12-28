@@ -41,7 +41,7 @@ impl TrackState {
 	pub(in crate::model::track) fn bounded_legacy_feed(&self) -> bool {
 		matches!(self.data.upstream.edge, EdgeSource::FirstGroup { .. })
 			&& self.data.upstream.bounded_feed_seen
-			&& self.data.newest_produced.is_some()
+			&& self.data.upstream.bounded_feed_latest.is_some()
 	}
 
 	/// Whether this copy's source said where the live feed is; see [`Subscriber::knows_edge`].

@@ -201,7 +201,7 @@ impl Range {
 	}
 
 	/// This range's live join max age, `None` for one that is not a live join.
-	fn max(&self) -> Option<Option<std::time::Duration>> {
+	pub(crate) fn max(&self) -> Option<Option<std::time::Duration>> {
 		match self.start {
 			Some(Anchor::Live { max, .. } | Anchor::Joined { max, .. }) => Some(max),
 			_ => None,

@@ -697,6 +697,14 @@ impl SubStream {
 		!self.fill_ids.contains(&id) && !self.probe_ids.contains(&id)
 	}
 
+	/// Whether the demand feed contains a live join, including one capped at a finite group. Such
+	/// a feed follows the live edge to its declared end and is not bounded history.
+	pub(super) fn has_live_join(&self) -> bool {
+		self.live
+			.iter()
+			.any(|(id, range)| self.feeds(id) && range.max().is_some())
+	}
+
 	/// Readers switch routes independently. A reader draining the old route places its
 	/// join and caps it, but until the last reader switches the same live range can
 	/// still cover it. Only an upstream answer proves where that live range starts.

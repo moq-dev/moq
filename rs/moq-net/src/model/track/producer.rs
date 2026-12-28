@@ -1334,6 +1334,13 @@ impl Producer {
 	/// them to a standby that saw another deliver one.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed_beside(&self, fed: Fed, unplaced: RangeSet<u64>) {
+		self.set_fed_beside_with_live(fed, unplaced, false);
+	}
+
+	/// [`Self::set_fed_beside`] with whether the feed contains a live join. A live join that ends
+	/// at a finite group still follows the live edge to that end, so it is not bounded history.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn set_fed_beside_with_live(&self, fed: Fed, unplaced: RangeSet<u64>, has_live_join: bool) {
 		// Unchanged wakes nobody: every write wakes the readers.
 		let (refed, replaced) = {
 			let state = self.state.read();
@@ -1348,10 +1355,16 @@ impl Producer {
 				// What sat here unfed may be long past at the publisher, whatever this feed brings.
 				state.mark_unfed_lapsed();
 			}
+			let newest = state.data.newest_produced;
 			let upstream = &mut state.data.upstream;
 			upstream.unplaced = unplaced;
-			if fed.is_bounded() && matches!(upstream.edge, EdgeSource::FirstGroup { .. }) {
+			if fed.is_bounded()
+				&& !has_live_join
+				&& !upstream.moq_transport
+				&& matches!(upstream.edge, EdgeSource::FirstGroup { .. })
+			{
 				upstream.bounded_feed_seen = true;
+				upstream.bounded_feed_latest = newest;
 			}
 			if refed {
 				upstream.fed = fed;
