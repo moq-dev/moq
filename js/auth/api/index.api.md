@@ -54,6 +54,7 @@ export type Grant = {
 	metadata?: Record<string, string> | undefined;
 	mounts?: Record<string, string> | undefined;
 	publish?: Publish | undefined;
+	publisher?: string | undefined;
 	push?: string[] | undefined;
 	revalidate?: number | undefined;
 	root?: string | undefined;

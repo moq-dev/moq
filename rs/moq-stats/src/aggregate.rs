@@ -472,6 +472,7 @@ impl Mergeable for Usage {
 		Self {
 			publisher: self.publisher.retire(),
 			subscriber: self.subscriber.retire(),
+			publishers: Vec::new(),
 			announced: Announced::default(),
 		}
 	}
@@ -480,6 +481,7 @@ impl Mergeable for Usage {
 		Self {
 			publisher: self.publisher.reopen(&next.publisher),
 			subscriber: self.subscriber.reopen(&next.subscriber),
+			publishers: Vec::new(),
 			announced: Announced::default(),
 		}
 	}

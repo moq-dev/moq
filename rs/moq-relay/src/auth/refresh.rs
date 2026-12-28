@@ -302,10 +302,14 @@ impl Refresh {
 		let Some(fresh) = this.checked(&initial.grant) else {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		};
-		if fresh.tier != this.admitted.tier || fresh.label != this.admitted.label {
+		if fresh.tier != this.admitted.tier
+			|| fresh.label != this.admitted.label
+			|| fresh.publisher != this.admitted.publisher
+		{
 			this.tier
 				.retag(&this.stats, &fresh)
 				.map_err(|reason| super::error(&reason))?;
+			this.admitted.publisher = fresh.publisher.clone();
 		}
 		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
 		// that changed them since reaches it here rather than with the window.
@@ -539,6 +543,7 @@ impl Refresh {
 			request.reject(SessionError::Unauthorized, reason.to_string());
 			return;
 		}
+		self.admitted.publisher = fresh.publisher.clone();
 		self.connection = Some(id);
 		self.admit(id, credential, request);
 	}
@@ -797,10 +802,11 @@ impl Refresh {
 					}
 				}
 				Event::Changed(id, Change::Grant(mut grant), consumer) if let Some(fresh) = self.checked(&grant) => {
-					if self.connection == Some(id)
-						&& let Err(reason) = self.tier.retag(&self.stats, &fresh)
-					{
-						return Ended::Close(reason.into());
+					if self.connection == Some(id) {
+						if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
+							return Ended::Close(reason.into());
+						}
+						self.admitted.publisher = fresh.publisher.clone();
 					}
 					let credential = self.credentials.get_mut(id).expect("observed credential");
 					credential.expires = grant.deadline();

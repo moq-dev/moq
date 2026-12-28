@@ -121,6 +121,11 @@ Each `publisher` (egress) and `subscriber` (ingress) entry reports cumulative co
 
 `lag` and `drift` histograms count bytes in disjoint buckets keyed by exclusive upper edge (`50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, `inf`); empty buckets are omitted.
 
+Each per-path `Usage` value also has an ingress-only `publishers` list of the sorted,
+deduplicated opaque publisher IDs currently active on that path, capped at 64 IDs and
+omitted when empty. It appears in bucket `paths` entries and in prefix `self` and `children`
+entries. The list is live even though the other `Usage` counters are cumulative.
+
 ### Presence
 
 Each label or tier reports session, wire, and routing counters:

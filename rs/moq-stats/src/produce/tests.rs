@@ -674,7 +674,7 @@ async fn read_totals(broadcast: &moq_net::broadcast::Consumer) -> TotalsFrame {
 
 /// The default tier's totals in the latest buffered totals frame.
 async fn default_totals(broadcast: &moq_net::broadcast::Consumer) -> Totals {
-	read_totals(broadcast).await.get("").copied().unwrap_or_default()
+	read_totals(broadcast).await.get("").cloned().unwrap_or_default()
 }
 
 /// The next presence state off a track, `None` once nothing more is buffered.
@@ -1523,7 +1523,8 @@ fn bucket_body_serializes_like_a_bucket_frame() {
 	let side = PathUsage {
 		publisher: None,
 		subscriber: Some(usage.subscriber),
-		announced: usage.announced,
+		publishers: None,
+		announced: usage.announced.clone(),
 	};
 	tier.paths.entries.push((Path::from_static("acme/live"), side));
 	tier.labels.entries.push((Path::from_static("acme"), presence));

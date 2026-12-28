@@ -59,7 +59,7 @@ async fn a_held_publisher_drains_but_announces_nothing() {
 		let stats = origin.consume().request(path, None).await.expect("resolve");
 		let mut totals: Reader<TotalsFrame> = Reader::new(stats.track(crate::TOTALS_TRACK).unwrap());
 		drive_tick().await;
-		let totals = totals.try_last().expect("a frame")[""];
+		let totals = &totals.try_last().expect("a frame")[""];
 		assert_eq!(totals.publisher.bytes, 200, "{path}: lost what ended while held");
 	}
 }

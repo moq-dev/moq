@@ -1334,6 +1334,7 @@
 			"mounts",
 			"peer",
 			"publish",
+			"publisher",
 			"push",
 			"revalidate",
 			"root",

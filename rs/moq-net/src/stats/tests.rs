@@ -196,6 +196,51 @@ fn wire_guards_hold_the_session_until_the_final_reading() {
 	assert_eq!(wire_bytes(&report.sessions[0].presence), (19, 23));
 }
 
+#[kio::test]
+async fn ingress_publisher_ids_are_refcounted_and_retagged() {
+	let registry = test_stats();
+	let publisher = |id: &str| {
+		registry
+			.tier(Tier::default())
+			.session(SessionInfo::new(path("label")).with_publisher(Some(id.to_owned())))
+	};
+	let first = publisher("alpha");
+	let second = publisher("beta");
+	let shared = publisher("beta");
+	let first_p1 = first.ingress(path("p1")).announce();
+	let first_p2 = first.ingress(path("p2")).announce();
+	let second_p1 = second.ingress(path("p1")).announce();
+	let shared_p1 = shared.ingress(path("p1")).announce();
+	let publishers = |report: &Report, path: &Path| {
+		report
+			.traffic
+			.iter()
+			.find(|entry| &entry.path == path)
+			.expect("path row")
+			.publishers
+			.clone()
+	};
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["alpha", "beta"]);
+	assert_eq!(publishers(&report, &path("p2")), ["alpha"]);
+
+	first.retag_with_publisher(Tier::default(), path("label"), Some("gamma".into()));
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta", "gamma"]);
+	assert_eq!(publishers(&report, &path("p2")), ["gamma"]);
+	drop(first_p1);
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta"]);
+	drop(second_p1);
+	let report = drain(&registry);
+	assert_eq!(publishers(&report, &path("p1")), ["beta"]);
+	drop(shared_p1);
+	let report = drain(&registry);
+	assert!(publishers(&report, &path("p1")).is_empty());
+	drop(first_p2);
+	assert!(publishers(&drain(&registry), &path("p2")).is_empty());
+}
+
 /// A source's counts, which nothing pushes, are pulled by each report, by a retag so the
 /// old row keeps what came before it, and by the guard's drop for the final reading.
 #[test]

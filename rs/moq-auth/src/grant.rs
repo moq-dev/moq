@@ -16,6 +16,9 @@ const MAX_METADATA_ENTRIES: usize = 64;
 /// The most UTF-8 bytes the keys and values of [`Grant::metadata`] may hold together.
 const MAX_METADATA_BYTES: usize = 4096;
 
+/// The most UTF-8 bytes an opaque publisher identity may hold.
+pub(crate) const MAX_PUBLISHER_BYTES: usize = 128;
+
 /// What a session may do, as the auth server answered.
 ///
 /// A 2xx carrying one of these admits; anything else refuses. A grant that names
@@ -90,6 +93,13 @@ pub struct Grant {
 
 	/// The literal path this session's stats record under, independent of its root. Absent records under the empty label.
 	pub label: Option<String>,
+
+	/// An opaque publisher identity for ingress stats, independent of `label`.
+	/// Empty identities are refused and the value is bounded to keep stats frames small.
+	/// Relays before 0.23 refuse a grant that names this field, so an auth server
+	/// sends it only after upgrading every relay, or when
+	/// [`Request::relay`](crate::Request::relay) names a release that reads it.
+	pub publisher: Option<String>,
 
 	/// What the auth server says about the connection, as named text entries of its own
 	/// choosing: a user, a device, or an ID to look up.
@@ -307,6 +317,13 @@ impl Grant {
 		if let Some(label) = &self.label {
 			label.parse::<moq_net::Prefix>().map_err(crate::Error::InvalidLabel)?;
 		}
+		if let Some(publisher) = &self.publisher
+			&& (publisher.is_empty() || publisher.len() > MAX_PUBLISHER_BYTES)
+		{
+			return Err(crate::Error::InvalidGrant(format!(
+				"publisher must be 1 to {MAX_PUBLISHER_BYTES} UTF-8 bytes"
+			)));
+		}
 		self.validate_metadata()?;
 		// The paths a relay resolves the session at, refused here as the relay would.
 		let path = |what: &str, path: &str| {
@@ -373,6 +390,7 @@ mod tests {
 			revalidate: Some(Duration::from_secs(60)),
 			tier: Some("websocket".into()),
 			label: Some("project/key/123".into()),
+			publisher: Some("publisher-1".into()),
 			metadata: BTreeMap::from([("user".into(), "alice".into())]),
 			link: Some(Link::Upstream),
 		}
@@ -452,7 +470,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream"}"#
+			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","publisher":"publisher-1","metadata":{"user":"alice"},"link":"upstream"}"#
 		);
 	}
 
@@ -704,6 +722,17 @@ mod tests {
 		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
 		grant.label = Some("project/*".into());
 		assert!(matches!(grant.validate(), Err(crate::Error::InvalidLabel(_))));
+	}
+
+	#[test]
+	fn validate_refuses_an_empty_or_oversized_publisher() {
+		let mut grant = Grant::new(prefixes(&[""]), Prefixes::default());
+		for publisher in [String::new(), "a".repeat(super::MAX_PUBLISHER_BYTES + 1)] {
+			grant.publisher = Some(publisher);
+			assert!(matches!(grant.validate(), Err(crate::Error::InvalidGrant(_))));
+		}
+		grant.publisher = Some("opaque id / 1".into());
+		grant.validate().unwrap();
 	}
 
 	#[test]

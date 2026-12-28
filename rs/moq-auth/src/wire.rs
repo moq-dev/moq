@@ -383,6 +383,8 @@ pub(crate) struct Grant {
 	tier: Option<String>,
 	#[serde(deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(deserialize_with = "present")]
+	publisher: Option<String>,
 	#[serde(skip_serializing_if = "Metadata::is_empty")]
 	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
@@ -408,6 +410,7 @@ impl From<crate::Grant> for Grant {
 			revalidate: grant.revalidate,
 			tier: grant.tier,
 			label: grant.label,
+			publisher: grant.publisher,
 			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
 			peer: None,
@@ -440,6 +443,7 @@ impl TryFrom<Grant> for crate::Grant {
 			revalidate: wire.revalidate,
 			tier: wire.tier,
 			label: wire.label,
+			publisher: wire.publisher,
 			metadata,
 			link,
 		})

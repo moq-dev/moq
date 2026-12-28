@@ -201,7 +201,7 @@
 //! path, as each level's own stats are published beneath it.
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeMap, HashMap, HashSet},
 	fmt,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -293,6 +293,48 @@ pub(crate) struct Counters {
 struct Held {
 	count: u64,
 	since: Option<kio::clock::Wall>,
+	/// Active ingress publisher identities and their announce refcounts. The map is
+	/// bounded by the number of live announces. The stats readout applies the
+	/// per-path identity cap, so an identity that arrives after the cap still
+	/// retains an accurate refcount while it is live.
+	publishers: BTreeMap<String, u64>,
+}
+
+/// The most distinct active publisher identities reported for one path and tier.
+const MAX_PUBLISHERS_PER_PATH: usize = 64;
+
+impl Held {
+	fn open_publisher(&mut self, publisher: Option<&str>) {
+		let Some(publisher) = publisher else { return };
+		if let Some(count) = self.publishers.get_mut(publisher) {
+			*count += 1;
+		} else {
+			self.publishers.insert(publisher.to_owned(), 1);
+		}
+	}
+
+	fn close_publisher(&mut self, publisher: Option<&str>) {
+		let Some(publisher) = publisher else { return };
+		let Some(count) = self.publishers.get_mut(publisher) else {
+			return;
+		};
+		*count -= 1;
+		if *count == 0 {
+			self.publishers.remove(publisher);
+		}
+	}
+
+	fn transfer_publisher(&mut self, old: Option<&str>, new: Option<&str>) {
+		if old == new {
+			return;
+		}
+		self.close_publisher(old);
+		self.open_publisher(new);
+	}
+
+	fn publisher_ids(&self) -> Vec<String> {
+		self.publishers.keys().take(MAX_PUBLISHERS_PER_PATH).cloned().collect()
+	}
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -371,9 +413,9 @@ impl Counters {
 	/// The counters and, while this side holds an announcement, when it began to, read
 	/// under the lock announce guards bump their counts in, so a start is reported
 	/// exactly when `announces_started > announces_ended`.
-	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>, Vec<String>) {
 		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-		(self.snapshot(), held.since)
+		(self.snapshot(), held.since, held.publisher_ids())
 	}
 }
 
@@ -1177,6 +1219,8 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// Distinct active opaque publisher identities on the ingress side, sorted and capped.
+	pub publishers: Vec<String>,
 	/// When each side began holding the broadcast announced, while it does.
 	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
@@ -1804,13 +1848,14 @@ impl Registry {
 			tiers.retain(|tier, counters| {
 				counters.frontiers.sample(now);
 				let closed = free && Arc::strong_count(counters) == 1;
-				let (publisher, publisher_since) = counters.publisher.readout();
-				let (subscriber, subscriber_since) = counters.subscriber.readout();
+				let (publisher, publisher_since, _) = counters.publisher.readout();
+				let (subscriber, subscriber_since, publishers) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					publishers,
 					announced: Announced {
 						publisher: publisher_since,
 						subscriber: subscriber_since,
@@ -1959,6 +2004,8 @@ pub struct SessionInfo {
 	/// The origin root the session is scoped to, empty (the default) for none.
 	/// Fixed for the session's life: a [`Session::retag`] keeps it.
 	pub root: Path,
+	/// An opaque publisher identity attached to ingress announce stats.
+	pub publisher: Option<String>,
 }
 
 impl SessionInfo {
@@ -1975,12 +2022,19 @@ impl SessionInfo {
 			endpoint: None,
 			started: Instant::now(),
 			root: Path::empty(),
+			publisher: None,
 		}
 	}
 
 	/// Set the root the session is scoped to.
 	pub fn with_root(mut self, root: impl Into<Path>) -> Self {
 		self.root = root.into();
+		self
+	}
+
+	/// Set the opaque publisher identity reported on live ingress stats paths.
+	pub fn with_publisher(mut self, publisher: impl Into<Option<String>>) -> Self {
+		self.publisher = publisher.into();
 		self
 	}
 }
@@ -2022,6 +2076,7 @@ impl Handle {
 		let SessionInfo {
 			label,
 			root,
+			publisher,
 			endpoint,
 			started,
 		} = info;
@@ -2060,6 +2115,7 @@ impl Handle {
 				disconnected: false,
 				tier: self.tier.clone(),
 				label,
+				publisher,
 				presence,
 			}),
 			payload,
@@ -2080,6 +2136,8 @@ impl Handle {
 				traffic,
 				generation: AtomicU64::new(0),
 				viewers: Mutex::new(HashMap::new()),
+				ingress_announces: Mutex::new(HashMap::new()),
+				announce_ids: AtomicU64::new(0),
 				tracks: self.stats.config.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
@@ -2368,6 +2426,9 @@ struct SessionInner {
 	/// subscription this context opens for a broadcast bumps `broadcasts_started`, the last
 	/// to close bumps `broadcasts_ended` on the same counters, even across a tier change.
 	viewers: Mutex<HashMap<Path, Viewer>>,
+	/// Active ingress announce guards and their current publisher identities.
+	ingress_announces: Mutex<HashMap<u64, IngressAnnounce>>,
+	announce_ids: AtomicU64,
 	/// The egress tracks some handle of this context holds, or `None` unless
 	/// [`Config::tracks`] asked to keep them apart.
 	tracks: Option<Arc<Tracks>>,
@@ -2379,6 +2440,11 @@ struct SessionInner {
 	/// Counted whether or not the registry meters anything.
 	#[cfg(feature = "_relay")]
 	publications: Publications,
+}
+
+struct IngressAnnounce {
+	counters: Arc<TierCounters>,
+	publisher: Option<String>,
 }
 
 /// How many broadcasts and claims a session's peer holds announced to this node.
@@ -2423,6 +2489,7 @@ struct Current {
 	disconnected: bool,
 	tier: Tier,
 	label: Path,
+	publisher: Option<String>,
 	/// The presence gauge for `(tier, label)`, or `None` for a disabled registry.
 	presence: Option<Arc<SessionCounters>>,
 }
@@ -2718,7 +2785,18 @@ impl Session {
 	/// A new tier beyond [`Config::max_tiers`] records under the default tier.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
-		self.retag_admitted(inner.registry.tier_or_default(tier), label.into());
+		self.retag_admitted(inner.registry.tier_or_default(tier), label.into(), None, false);
+	}
+
+	/// Retag a session and update its opaque publisher identity in place.
+	pub fn retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: impl Into<Option<String>>) {
+		let Some(inner) = &self.inner else { return };
+		self.retag_admitted(
+			inner.registry.tier_or_default(tier),
+			label.into(),
+			publisher.into(),
+			true,
+		);
 	}
 
 	/// Retag a revalidated session only if its new tier can be admitted.
@@ -2729,14 +2807,32 @@ impl Session {
 		{
 			return false;
 		}
-		self.retag_admitted(tier, label.into());
+		self.retag_admitted(tier, label.into(), None, false);
 		true
 	}
 
-	fn retag_admitted(&self, tier: Tier, label: Path) {
+	/// Retag a revalidated session and update its opaque publisher identity in place.
+	#[cfg(feature = "_relay")]
+	pub fn try_retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: Option<String>) -> bool {
+		if let Some(inner) = &self.inner
+			&& !inner.registry.admit_tier(&tier)
+		{
+			return false;
+		}
+		self.retag_admitted(tier, label.into(), publisher, true);
+		true
+	}
+
+	fn retag_admitted(&self, tier: Tier, label: Path, publisher: Option<String>, update_publisher: bool) {
 		let Some(inner) = &self.inner else { return };
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
-		if current.disconnected || (current.tier == tier && current.label == label) {
+		let next_publisher = if update_publisher {
+			publisher
+		} else {
+			current.publisher.clone()
+		};
+		let publisher_changed = current.publisher != next_publisher;
+		if current.disconnected || (current.tier == tier && current.label == label && !publisher_changed) {
 			return;
 		}
 		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
@@ -2747,6 +2843,11 @@ impl Session {
 			// still selects a tier. Refresh scopes without reopening the session.
 			if current.tier != tier && !inner.registry.config.excluded_egress.is_empty() {
 				current.tier = tier;
+				inner.generation.fetch_add(1, Ordering::Release);
+			}
+			if publisher_changed {
+				self.transfer_publisher(&current.publisher, &next_publisher);
+				current.publisher = next_publisher;
 				inner.generation.fetch_add(1, Ordering::Release);
 			}
 			return;
@@ -2787,6 +2888,10 @@ impl Session {
 		}
 		current.tier = tier;
 		current.label = label;
+		if publisher_changed {
+			self.transfer_publisher(&current.publisher, &next_publisher);
+			current.publisher = next_publisher;
+		}
 		inner.generation.fetch_add(1, Ordering::Release);
 	}
 
@@ -2925,6 +3030,67 @@ impl Session {
 				.broadcasts_ended
 				.fetch_add(1, Ordering::Release);
 		}
+	}
+
+	fn transfer_publisher(&self, old: &Option<String>, new: &Option<String>) {
+		if old == new {
+			return;
+		}
+		let Some(inner) = &self.inner else { return };
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		for announce in announces.values_mut() {
+			let mut held = announce
+				.counters
+				.subscriber
+				.held
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner);
+			held.transfer_publisher(announce.publisher.as_deref(), new.as_deref());
+			announce.publisher = new.clone();
+		}
+	}
+
+	fn ingress_open(&self, counters: Arc<TierCounters>) -> Option<IngressHandle> {
+		let inner = self.inner.as_ref()?;
+		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let publisher = current.publisher.clone();
+		let id = inner.announce_ids.fetch_add(1, Ordering::Relaxed);
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut held = counters.subscriber.held.lock().unwrap_or_else(PoisonError::into_inner);
+		held.open_publisher(publisher.as_deref());
+		drop(held);
+		announces.insert(id, IngressAnnounce { counters, publisher });
+		drop(current);
+		Some(IngressHandle {
+			session: self.clone(),
+			id,
+		})
+	}
+
+	fn ingress_close(&self, id: u64) {
+		let Some(inner) = &self.inner else { return };
+		let mut announces = inner.ingress_announces.lock().unwrap_or_else(PoisonError::into_inner);
+		let Some(announce) = announces.remove(&id) else {
+			return;
+		};
+		let mut held = announce
+			.counters
+			.subscriber
+			.held
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		held.close_publisher(announce.publisher.as_deref());
+	}
+}
+
+struct IngressHandle {
+	session: Session,
+	id: u64,
+}
+
+impl Drop for IngressHandle {
+	fn drop(&mut self) {
+		self.session.ingress_close(self.id);
 	}
 }
 
@@ -3924,6 +4090,13 @@ impl Scope {
 			.is_some_and(|inner| inner.registry.full().is_some());
 		let len = self.path.as_str().len() as u64;
 		let counters = self.counters();
+		let ingress = (matches!(self.side, Side::Subscriber) && detailed)
+			.then(|| {
+				counters
+					.as_ref()
+					.and_then(|counters| self.session.ingress_open(counters.clone()))
+			})
+			.flatten();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
 			let mut held = detailed.then(|| counters.held.lock().unwrap_or_else(PoisonError::into_inner));
@@ -3948,6 +4121,7 @@ impl Scope {
 			counters,
 			side: self.side,
 			len,
+			ingress,
 		}
 	}
 }
@@ -4099,10 +4273,12 @@ pub(crate) struct Announce {
 	counters: Option<Arc<TierCounters>>,
 	side: Side,
 	len: u64,
+	ingress: Option<IngressHandle>,
 }
 
 impl Drop for Announce {
 	fn drop(&mut self) {
+		self.ingress.take();
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);

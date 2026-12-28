@@ -1177,7 +1177,11 @@ async fn admit_http(
 	let stats = token
 		.stats(&state.cluster.stats)
 		.inspect_err(|err| state.cluster.shared.refusals.record_auth(err, &request))?
-		.request(moq_net::stats::SessionInfo::new(&token.label).with_root(token.root.clone()));
+		.request(
+			moq_net::stats::SessionInfo::new(&token.label)
+				.with_root(token.root.clone())
+				.with_publisher(token.publisher.clone()),
+		);
 	let origin = origin.consume().with_stats(stats.clone());
 	Ok((lease.with_stats(stats), origin))
 }

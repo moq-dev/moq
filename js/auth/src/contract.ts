@@ -75,6 +75,14 @@ const TierSchema = z
 		z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"),
 	);
 
+// Opaque publisher IDs are bounded by their encoded size because they are copied into stats frames.
+const PublisherSchema: z.ZodMiniType<string, string> = z.string().check(
+	z.minLength(1),
+	z.refine((publisher) => new TextEncoder().encode(publisher).length <= 128, {
+		message: "publisher must be at most 128 UTF-8 bytes",
+	}),
+);
+
 /**
  * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
  *
@@ -399,6 +407,7 @@ const GrantWireSchema = z.strictObject({
 	revalidate: z.optional(z.int().check(z.positive())),
 	tier: z.optional(TierSchema),
 	label: z.optional(PathSchema),
+	publisher: z.optional(PublisherSchema),
 	metadata: z.optional(MetadataSchema),
 	link: z.optional(LinkSchema),
 	/**
@@ -489,6 +498,12 @@ export type Grant = {
 	tier?: string | undefined;
 	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
 	label?: string | undefined;
+	/**
+	 * An opaque publisher identity reported on live ingress stats paths, at most 128 UTF-8 bytes.
+	 * Relays before 0.23 refuse a grant that names this field, so send it only after upgrading
+	 * every relay or when the request's `relay` names a release that reads it.
+	 */
+	publisher?: string | undefined;
 	/**
 	 * What the auth server says about the connection, as named text entries of its own choosing:
 	 * a user, a device, or an ID to look up.

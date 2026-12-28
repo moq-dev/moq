@@ -178,8 +178,10 @@ test("ingress timeliness decodes, a missing bucket or counter reading zero", () 
 test("a path reads since when each side holds it announced", () => {
 	const usage = UsageSchema.parse({
 		subscriber: { announces_started: 1 },
+		publishers: ["alpha", "beta"],
 		announced: { subscriber: 1_735_689_600_000 },
 	});
+	expect(usage.publishers).toEqual(["alpha", "beta"]);
 	expect(usage.announced).toEqual({ subscriber: 1_735_689_600_000 });
 	// A relay that predates the field sends none.
 	expect(UsageSchema.parse({}).announced).toEqual({});

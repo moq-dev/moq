@@ -1167,11 +1167,11 @@ struct Sum<V> {
 	current: V,
 }
 
-impl<V: Copy> Sum<V> {
+impl<V: Clone> Sum<V> {
 	/// Start a drain: the value is its folded part until the drain's rows are
 	/// added.
 	fn reset(&mut self) {
-		self.current = self.folded;
+		self.current = self.folded.clone();
 	}
 
 	/// Add one readout, folding it for good when it is `closed`.
@@ -1183,7 +1183,7 @@ impl<V: Copy> Sum<V> {
 	}
 }
 
-impl<V: Copy + Default> Cumulative<V> {
+impl<V: Clone + Default> Cumulative<V> {
 	fn new() -> Self {
 		Self { tiers: HashMap::new() }
 	}
@@ -1203,9 +1203,11 @@ impl<V: Copy + Default> Cumulative<V> {
 
 	/// Fill `frame` with each tier's current value.
 	fn fill(&self, frame: &mut Frame<V>) {
-		frame
-			.entries
-			.extend(self.tiers.iter().map(|(tier, sum)| (tier.label().clone(), sum.current)));
+		frame.entries.extend(
+			self.tiers
+				.iter()
+				.map(|(tier, sum)| (tier.label().clone(), sum.current.clone())),
+		);
 	}
 }
 
@@ -1275,6 +1277,8 @@ struct PrefixSums {
 	rollup: Sum<Usage>,
 	/// The path at exactly the prefix.
 	own: Sum<Usage>,
+	/// Active ingress publisher identities in the current drain at the prefix.
+	own_publishers: Vec<String>,
 	/// Keyed by the child's next path segment. A child is dropped on the first
 	/// drain with no row under it, so its folded tail stays only in `rollup`.
 	children: HashMap<String, ChildSum>,
@@ -1283,8 +1287,19 @@ struct PrefixSums {
 #[derive(Default)]
 struct ChildSum {
 	sum: Sum<Usage>,
+	/// Active ingress publisher identities in the current drain under this child.
+	publishers: Vec<String>,
 	/// The last drain that carried a row under this child.
 	seen: u64,
+}
+
+/// Merge the active publisher identities from one live path, keeping the wire
+/// value sorted, deduplicated, and bounded to the same cap as a path row.
+fn merge_publishers(into: &mut Vec<String>, from: &[String]) {
+	into.extend_from_slice(from);
+	into.sort_unstable();
+	into.dedup();
+	into.truncate(64);
 }
 
 impl PrefixTrack {
@@ -1292,8 +1307,10 @@ impl PrefixTrack {
 		for sums in self.tiers.values_mut() {
 			sums.rollup.reset();
 			sums.own.reset();
+			sums.own_publishers.clear();
 			for child in sums.children.values_mut() {
 				child.sum.reset();
+				child.publishers.clear();
 			}
 		}
 	}
@@ -1304,13 +1321,18 @@ impl PrefixTrack {
 		let usage = Usage {
 			publisher: entry.publisher,
 			subscriber: entry.subscriber,
+			// Publisher identities describe the current live paths. They are
+			// maintained separately from cumulative counters below so a closed
+			// path cannot leave an identity in later prefix frames.
+			publishers: Vec::new(),
 			announced: crate::Announced::default(),
 		};
-		let add = |sum: &mut Usage| sum.add(usage);
+		let add = |sum: &mut Usage| sum.add(usage.clone());
 		let sums = tier_entry(&mut self.tiers, &entry.tier);
 		sums.rollup.add(entry.closed, add);
 		let Some(child) = child else {
 			sums.own.add(entry.closed, add);
+			merge_publishers(&mut sums.own_publishers, &entry.publishers);
 			return;
 		};
 		if !sums.children.contains_key(child) {
@@ -1319,6 +1341,7 @@ impl PrefixTrack {
 		let state = sums.children.get_mut(child).expect("just ensured");
 		state.seen = tick;
 		state.sum.add(entry.closed, add);
+		merge_publishers(&mut state.publishers, &entry.publishers);
 	}
 
 	/// Publish each tier's sums, dropping children this drain carried no row
@@ -1326,16 +1349,22 @@ impl PrefixTrack {
 	fn publish(&mut self, tick: u64, stamp: Stamp) {
 		for (tier, sums) in self.tiers.iter_mut() {
 			sums.children.retain(|_, child| child.seen == tick);
+			let mut own = sums.own.current.clone();
+			own.publishers = sums.own_publishers.clone();
 			self.output.frame.entries.push((
 				tier.label().clone(),
 				Prefix {
 					publisher: sums.rollup.current.publisher,
 					subscriber: sums.rollup.current.subscriber,
-					own: sums.own.current,
+					own,
 					children: sums
 						.children
 						.iter()
-						.map(|(segment, child)| (segment.clone(), child.sum.current))
+						.map(|(segment, child)| {
+							let mut usage = child.sum.current.clone();
+							usage.publishers = child.publishers.clone();
+							(segment.clone(), usage)
+						})
 						.collect(),
 				},
 			));
@@ -1421,6 +1450,8 @@ struct PathUsage {
 	publisher: Option<Traffic>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	subscriber: Option<Traffic>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	publishers: Option<Vec<String>>,
 	#[serde(skip_serializing_if = "crate::Announced::is_empty")]
 	announced: crate::Announced,
 }
@@ -1464,7 +1495,7 @@ impl BucketTrack {
 	fn reset(&mut self) {
 		self.live = false;
 		for (_, tier) in &mut self.body.tiers.entries {
-			tier.totals = tier.folded;
+			tier.totals = tier.folded.clone();
 			tier.paths.entries.clear();
 			tier.labels.entries.clear();
 		}
@@ -1532,6 +1563,7 @@ impl BucketTrack {
 				PathUsage {
 					publisher: publisher.then_some(row.publisher),
 					subscriber: subscriber.then_some(row.subscriber),
+					publishers: (!entry.publishers.is_empty()).then(|| entry.publishers.clone()),
 					announced: crate::Announced {
 						publisher: entry.announced.publisher.map(unix_millis),
 						subscriber: entry.announced.subscriber.map(unix_millis),

@@ -201,6 +201,7 @@ test("a grant round trips and is validated", () => {
 		revalidate: 60,
 		tier: "websocket",
 		label: "project/key/123",
+		publisher: "publisher-1",
 	});
 	expect(grant.publish).toEqual(["alice"]);
 	expect(grant.subscribe).toEqual([""]);
@@ -214,6 +215,9 @@ test("a grant round trips and is validated", () => {
 	expect(() => GrantSchema.parse({ publish: [""], expires: 4102444800.5 })).toThrow();
 	expect(() => GrantSchema.parse({ publish: ["a/**/b/**"] })).toThrow();
 	expect(() => GrantSchema.parse({ publish: [""], label: "project/*" })).toThrow(/invalid path/);
+	expect(() => GrantSchema.parse({ publish: [""], publisher: "" })).toThrow();
+	expect(() => GrantSchema.parse({ publish: [""], publisher: "x".repeat(129) })).toThrow();
+	expect(GrantSchema.parse({ publish: [""], publisher: "opaque id / 1" }).publisher).toBe("opaque id / 1");
 });
 
 test("grant roots and both sides of a mount follow Path.from", () => {

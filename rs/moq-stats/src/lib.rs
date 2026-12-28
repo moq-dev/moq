@@ -86,7 +86,7 @@ pub type PrefixFrame = BTreeMap<String, Prefix>;
 /// One tier's cumulative counters for a whole bucket: everything its entries
 /// sent, received, and connected since the bucket's epoch began, including
 /// entries that have since ended.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Totals {
@@ -108,7 +108,7 @@ impl Totals {
 }
 
 /// Egress and ingress traffic for one part of a prefix.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Usage {
@@ -116,6 +116,9 @@ pub struct Usage {
 	pub publisher: Traffic,
 	/// Ingress: what this node received.
 	pub subscriber: Traffic,
+	/// Distinct active opaque publisher identities on the live ingress path, sorted and capped.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub publishers: Vec<String>,
 	/// When each side began holding the path announced, on a bucket's path while
 	/// it does. Absent from a rollup, and from a relay that predates the field.
 	#[serde(skip_serializing_if = "Announced::is_empty")]
@@ -127,6 +130,10 @@ impl Usage {
 	pub(crate) fn add(&mut self, other: Usage) {
 		self.publisher.add(other.publisher);
 		self.subscriber.add(other.subscriber);
+		self.publishers.extend(other.publishers);
+		self.publishers.sort_unstable();
+		self.publishers.dedup();
+		self.publishers.truncate(64);
 		self.announced.add(other.announced);
 	}
 }
@@ -135,7 +142,7 @@ impl Usage {
 /// moment its held announcements last rose from none, so a broadcast announced
 /// again after a gap starts over while overlapping announcements keep one start.
 /// A side that holds none is absent.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Announced {

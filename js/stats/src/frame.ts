@@ -141,7 +141,13 @@ export const TotalsSchema = zeros({ publisher: TrafficSchema, subscriber: Traffi
 export const AnnouncedSchema = zeros({ publisher: z.optional(z.number()), subscriber: z.optional(z.number()) });
 
 /** Egress and ingress for one part of a prefix or one broadcast path, and since when a path is announced. */
-export const UsageSchema = zeros({ publisher: TrafficSchema, subscriber: TrafficSchema, announced: AnnouncedSchema });
+export const UsageSchema = zeros({
+	publisher: TrafficSchema,
+	subscriber: TrafficSchema,
+	// Older stats frames omit this live gauge. Producers sort, deduplicate, and cap it per path.
+	publishers: z.optional(z.array(z.string())),
+	announced: AnnouncedSchema,
+});
 
 /** One tier's counters for a broadcast prefix: its rollup, the broadcast at exactly it, and each direct child. */
 export const PrefixSchema = zeros({

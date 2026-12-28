@@ -257,6 +257,7 @@ impl Cluster {
 		let stats = token.stats(&self.stats)?.session(
 			moq_net::stats::SessionInfo::new(&token.label)
 				.with_root(token.root.clone())
+				.with_publisher(token.publisher.clone())
 				.with_endpoint(crate::refusals::endpoint(request)),
 		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,

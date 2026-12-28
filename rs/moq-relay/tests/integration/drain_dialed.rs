@@ -604,7 +604,7 @@ async fn http_reads_reach_the_final_stats(path: &str) -> moq_stats::Totals {
 
 	let mut sum = moq_stats::Totals::default();
 	for totals in last_frame(totals).await.values() {
-		sum.add(*totals);
+		sum.add(totals.clone());
 	}
 	l.stop().await;
 	assert!(started.elapsed() < DRAIN, "L held its link to the deadline");

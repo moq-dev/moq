@@ -339,6 +339,8 @@ pub struct Granted {
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
 	pub label: Path,
+	/// The opaque publisher identity used for live ingress stats, when supplied.
+	pub publisher: Option<String>,
 	/// How the session links into the cluster, absent for a client: a peer's routes
 	/// entered elsewhere, and an upstream is never offered another upstream's routes.
 	pub link: Option<moq_auth::Link>,
@@ -381,6 +383,7 @@ impl Granted {
 			listen: grant.listen.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
+			publisher: grant.publisher.clone(),
 			link: grant.link,
 		})
 	}
@@ -488,7 +491,7 @@ impl LiveTier {
 	}
 
 	fn retag(&self, stats: &moq_net::stats::Session, fresh: &Granted) -> Result<(), lease::Reason> {
-		if !stats.try_retag(fresh.tier.clone(), &fresh.label) {
+		if !stats.try_retag_with_publisher(fresh.tier.clone(), &fresh.label, fresh.publisher.clone()) {
 			return Err(TIER_LIMIT.into());
 		}
 		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = fresh.tier.clone();
@@ -794,13 +797,22 @@ impl Lease {
 							return lease::Reason::Narrowed;
 						}
 						// Check the tier before changing caps or authorizing new paths.
-						if fresh.tier != self.token.tier || fresh.label != self.token.label {
+						if fresh.tier != self.token.tier
+							|| fresh.label != self.token.label
+							|| fresh.publisher != self.token.publisher
+						{
 							if let Err(reason) = self.tier.retag(&self.stats, &fresh) {
 								return reason;
 							}
-							tracing::info!(tier = %fresh.tier, label = %fresh.label, "stats tier or label changed");
+							tracing::info!(
+								tier = %fresh.tier,
+								label = %fresh.label,
+								publisher = ?fresh.publisher,
+								"stats tier, label, or publisher changed"
+							);
 							self.token.tier = fresh.tier.clone();
 							self.token.label = fresh.label.clone();
+							self.token.publisher = fresh.publisher.clone();
 						}
 						if caps != self.caps {
 							tracing::info!(%caps, "bitrate caps changed");

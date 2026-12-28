@@ -194,8 +194,8 @@ impl Published {
 
 		let prefix = Prefix {
 			publisher: counts.traffic(),
-			own: usage,
-			children: BTreeMap::from([("room".into(), usage)]),
+			own: usage.clone(),
+			children: BTreeMap::from([("room".into(), usage.clone())]),
 			..Default::default()
 		};
 		let bucket = Bucket {
@@ -456,7 +456,7 @@ impl Sim {
 		let gauge = live.iter().copied().fold(Counts::default(), Counts::add);
 
 		let want = self.cumulative.total();
-		let totals = self.views.totals.last.get("").copied().unwrap_or_default();
+		let totals = self.views.totals.last.get("").cloned().unwrap_or_default();
 		assert_eq!(totals.publisher, want.traffic(), "totals");
 		assert_eq!(totals.sessions, want.presence(), "sessions");
 		let presence = self.views.presence.last.get("").copied().unwrap_or_default();
@@ -471,7 +471,7 @@ impl Sim {
 		let bucket = self.views.bucket.last.get("").cloned().unwrap_or_default();
 		assert_eq!(bucket.publisher, self.bucket.total().traffic(), "bucket totals");
 		assert_eq!(bucket.sessions, self.bucket.total().presence(), "bucket sessions");
-		let path = bucket.paths.get("acme/room").copied().unwrap_or_default();
+		let path = bucket.paths.get("acme/room").cloned().unwrap_or_default();
 		assert_eq!(path.publisher, self.path.total().traffic(), "path");
 		let label = bucket.labels.get("acme").copied().unwrap_or_default();
 		assert_eq!(label, gauge.presence(), "a label counts live sessions");
@@ -516,7 +516,7 @@ async fn views_follow_real_producers_through_a_leave_and_a_restart() {
 			drive_tick().await;
 			views.settle().await;
 		}
-		let totals = views.totals.last[""];
+		let totals = &views.totals.last[""];
 		let prefix = &views.prefix.last[""];
 		let bucket = &views.bucket.last[""];
 		for traffic in [totals.publisher, prefix.publisher, bucket.publisher] {

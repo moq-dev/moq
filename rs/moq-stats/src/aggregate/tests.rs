@@ -574,10 +574,11 @@ fn every_counter_merges_and_shows_a_reset() {
 #[test]
 fn a_path_announced_on_two_nodes_reads_its_earliest_start() {
 	let (mut merged, key) = hand_merged::<Usage>();
-	let usage = |since| {
+	let usage = |since, publishers: &[&str]| {
 		let mut usage = Usage::default();
 		usage.subscriber.announces_started = 1;
 		usage.announced.subscriber = Some(since);
+		usage.publishers = publishers.iter().copied().map(String::from).collect();
 		usage
 	};
 	let path = Path::from_static(".stats/node/b");
@@ -587,17 +588,19 @@ fn a_path_announced_on_two_nodes_reads_its_earliest_start() {
 		.nodes
 		.get_mut(&key)
 		.unwrap()
-		.observe(BTreeMap::from([("live".to_string(), usage(2_000))]));
+		.observe(BTreeMap::from([("live".to_string(), usage(2_000, &["z", "a"]))]));
 	merged
 		.nodes
 		.get_mut(&second)
 		.unwrap()
-		.observe(BTreeMap::from([("live".to_string(), usage(1_000))]));
+		.observe(BTreeMap::from([("live".to_string(), usage(1_000, &["a", "b"]))]));
 	assert_eq!(merged.merged()["live"].announced.subscriber, Some(1_000));
+	assert_eq!(merged.merged()["live"].publishers, ["a", "b", "z"]);
 
 	// The earlier node leaves: its start goes with it.
 	merged.nodes.get_mut(&second).unwrap().depart();
 	assert_eq!(merged.merged()["live"].announced.subscriber, Some(2_000));
+	assert_eq!(merged.merged()["live"].publishers, ["a", "z"]);
 }
 
 /// A re-resolve or a minted reconnect can land on a relay still behind the node's newest snapshot;
