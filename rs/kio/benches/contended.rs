@@ -16,8 +16,6 @@
 //! - `contended_log`: a `GroupState`-shaped log. The producer appends a frame to a
 //!   `VecDeque`; each consumer reads its cursor's frame, cloning it out under the
 //!   lock, and parks again.
-//! - `contended_log_lockfree`: the same log on the deprecated `kio::log`, read without the lock;
-//!   each consumer takes it only to park.
 //!
 //! The notify and log cycles include releasing and joining the workers each
 //! call, a fixed cost that matters only at a few consumers per thread. The re-poll
@@ -29,7 +27,6 @@
 	clippy::disallowed_types,
 	reason = "host time times the re-poll rounds"
 )]
-#![expect(deprecated, reason = "times kio::log until 0.8 removes it")]
 
 use std::{
 	collections::VecDeque,
@@ -440,58 +437,6 @@ fn contended_log(contended: &mut Contended<Log>) {
 			log.frames.pop_front();
 			log.offset += 1;
 		}
-	}
-	contended.next += 1;
-	contended.crew.run(1);
-}
-
-fn log_lockfree(case: Case) -> Contended<kio::log::Writer<Frame>> {
-	Contended::new(case, Producer::new(kio::log::Writer::<Frame>::new(0)), |set| -> Work {
-		let mut set: Vec<_> = set
-			.into_iter()
-			.map(|reader| {
-				let log = reader.consumer.read().reader();
-				(reader, log)
-			})
-			.collect();
-		Box::new(move || {
-			for (reader, log) in &mut set {
-				{
-					let mut read = log.read();
-					let Ok(Some(frame)) = read.get(reader.seen) else {
-						panic!("an appended frame must be ready");
-					};
-					black_box(frame.clone());
-					reader.seen += 1;
-					assert_eq!(read.get(reader.seen), Ok(None));
-				}
-				let cursor = reader.seen;
-				let next = |log: &kio::Ref<'_, kio::log::Writer<Frame>>| match log.end() > cursor {
-					true => Poll::Ready(()),
-					false => Poll::Pending,
-				};
-				assert!(reader.consumer.poll(&reader.waiter, next).is_pending());
-			}
-		})
-	})
-}
-
-/// `contended_log` on [`kio::log`]: the frames move out of the channel into the log,
-/// which readers read without its lock. The channel stays for parking, so a reader
-/// takes the lock only to park at the edge, once per round instead of twice.
-#[bench(
-	args = cases(),
-	setup = log_lockfree,
-	before = wake,
-	after = rest,
-	items = |case: Case| case.consumers,
-)]
-fn contended_log_lockfree(contended: &mut Contended<kio::log::Writer<Frame>>) {
-	{
-		let mut log = contended.producer.write().ok().expect("open");
-		log.push(Arc::new(contended.next));
-		let end = log.end();
-		log.evict(end.saturating_sub(LOG_FRAMES as u64));
 	}
 	contended.next += 1;
 	contended.crew.run(1);

@@ -111,8 +111,8 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
-kio = { version = "0.7.5", path = "rs/kio" }
-kio-macros = { version = "0.7.1", path = "rs/kio/macros" }
+kio = { version = "0.8.0", path = "rs/kio" }
+kio-macros = { version = "0.8.0", path = "rs/kio/macros" }
 kixel-net = { version = "0.1.3", path = "rs/kixel-net" }
 # An exhaustive model checker for pure state machines, published from kixel-ai/klaw.
 klaw = "0.7.0"

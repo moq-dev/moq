@@ -9,7 +9,7 @@ repository = "https://github.com/moq-dev/moq"
 homepage = "https://doc.moq.dev/lib/rs/kio"
 license = "MIT OR Apache-2.0"
 
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 

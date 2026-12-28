@@ -1291,15 +1291,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3174,9 +3165,8 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kio"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
- "crossbeam-epoch",
  "futures-channel",
  "futures-util",
  "kio",
@@ -3197,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "kio",
  "proc-macro2",

@@ -57,8 +57,7 @@ x11-bench-ci:
         just rs x11-rgb-bench
     } 2>&1 | tee "$log"
 
-# Needs nightly with miri and rust-src; executes only in Weekly. See sh/rs/miri.sh
-# for what runs and why it splits in two.
+# Needs nightly with miri and rust-src. Weekly runs the selection in .config/nextest.toml.
 
 # Run kio's and moq-net's hand-written in-memory unsafe under Miri.
 [positional-arguments]
@@ -107,7 +106,7 @@ kani crate="":
         for crate in "${crates[@]}"; do prove "$crate"; done
     fi
 
-# Prove kio log, kongest pacer, moq-net timestamp, and relay cache budget arithmetic. Needs
+# Prove kio channel, kongest pacer, moq-net frame and timestamp, and relay cache budget invariants. Needs
 # Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's
 # sources with `vstd`, which the crate itself never depends on.
 verify:

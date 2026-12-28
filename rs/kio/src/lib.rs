@@ -46,11 +46,6 @@
 //! Release builds compile none of it.
 
 #![warn(missing_docs)]
-// The test harness names `log`'s own tests from the crate root.
-#![cfg_attr(test, expect(deprecated, reason = "log stays tested until 0.8 removes it"))]
-// Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
-// Verus, which allows unstable features, sets the cfg.
-#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 // Runs the README's example as a doctest, so it keeps building against the API.
 #[cfg(doctest)]
@@ -70,8 +65,6 @@ mod waiter;
 
 pub mod clock;
 pub mod coop;
-#[deprecated(note = "removed in kio 0.8: keep the entries behind a lock of your own")]
-pub mod log;
 #[cfg(feature = "model")]
 pub mod model;
 

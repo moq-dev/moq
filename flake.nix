@@ -761,10 +761,9 @@
           # fetches it.
           route-proof = import ./nix/route-proof.nix { inherit system; };
 
-          # Nightly `just rs verify` proves kio's log and moq-net's timestamp
-          # arithmetic with Verus. Its own toolchain
-          # pin (nix/verus.nix), so neither the dev shell nor `nix flake check`
-          # fetches it; Linux only, as Verus's release is.
+          # Nightly `just rs verify` uses Verus's own toolchain pin (nix/verus.nix)
+          # so neither the dev shell nor `nix flake check` fetches it.
+          # Linux only, as Verus's release is.
           verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
             let
               verus = pkgs.callPackage ./nix/verus.nix { inherit (pkgs) rust-bin; };

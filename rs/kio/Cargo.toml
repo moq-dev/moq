@@ -6,7 +6,7 @@ repository = "https://github.com/moq-dev/moq"
 homepage = "https://doc.moq.dev/lib/rs/kio"
 license = "MIT OR Apache-2.0"
 
-version = "0.7.5"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -44,8 +44,6 @@ serde = ["dep:serde", "dep:serde_with"]
 macros = []
 
 [dependencies]
-# Frees a log's evicted segments once no read that could reach them is running.
-crossbeam-epoch = "0.9.21"
 # `std` catches a task's panic.
 futures-util = { workspace = true, features = ["std"], optional = true }
 kio-macros = { workspace = true }
@@ -99,7 +97,7 @@ harness = false
 name = "contended"
 harness = false
 
-# Not the workspace's lints: Verus sets the cfgs below for the log and channel contracts
+# Not the workspace's lints: Verus sets the cfgs below for the channel contracts
 # (see verify/), and kio denies bare `#[allow]`, so a stale suppression can't linger.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }

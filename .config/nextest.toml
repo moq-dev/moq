@@ -155,6 +155,16 @@ path = "junit.xml"
 # turns a lost wakeup into a TIMEOUT; keep a test under it by shrinking its
 # workload under `cfg(miri)`, as with the native ceiling above.
 [profile.miri]
+# Each Miri test recompiles its crate. Keep kio and the modules that exercise
+# inline paths, frame storage and receive control-message parsing. A caller's
+# -E filter narrows this selection.
+default-filter = """
+    package(kio)
+    | (package(kixel-net) & test(/^path::tests::/))
+    | (package(moq-net) & test(/^model::frame::/))
+    | (package(kuic-sock) & (test(/^udp::cmsg::/) | test(/^udp::fuzz::/) | test(/^udp::linux::tests::decode_/)))
+    | (package(moq-uring) & (test(/^udp::fuzz::/) | test(/^udp::tests::(malformed_control|the_full_receive|a_zero_gro)/)))
+"""
 slow-timeout = { period = "300s", terminate-after = 3 }
 retries = 0
 failure-output = "immediate-final"

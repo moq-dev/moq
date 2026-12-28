@@ -1,4 +1,4 @@
-# Verifies the log and channel version contracts. It builds kio's sources with the `vstd` dependency
+# Verifies the channel version contracts. It builds kio's sources with the `vstd` dependency
 # and the `cargo verus` opt-in that kio's own manifest leaves out, so plain and downstream
 # builds of kio, Verus ones included, never resolve `vstd`. Its own workspace, so cargo
 # runs over kio's never build `vstd` either.
@@ -15,7 +15,6 @@ path = "../src/lib.rs"
 
 # kio's default dependencies, at its versions: the proof covers the default build.
 [dependencies]
-crossbeam-epoch = "0.9.21"
 kio-macros = { path = "../macros" }
 rand = "0.10.1"
 parking_lot = "0.13"
