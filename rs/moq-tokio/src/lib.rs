@@ -74,6 +74,7 @@ pub mod jemalloc;
 pub mod link;
 pub mod listen;
 mod log;
+#[cfg(feature = "mdns")]
 pub mod mdns;
 pub mod origin;
 pub mod panic;

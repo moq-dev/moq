@@ -7,7 +7,9 @@ use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
 use futures_util::future::BoxFuture;
+#[cfg(feature = "http-cert")]
 use moq_crypto::tls::FingerprintVerifier;
+#[cfg(feature = "http-cert")]
 use moq_net::loopback;
 use std::io;
 use std::net;
@@ -32,10 +34,12 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 }
 
 /// The longest body a fingerprint fetch reads: SHA-256 as hex, and a line ending.
+#[cfg(feature = "http-cert")]
 const MAX_FINGERPRINT: usize = 64 + "\r\n".len();
 
 /// Fetch the certificate fingerprint served at `url`, from that host alone and reading at
 /// most [`MAX_FINGERPRINT`] bytes.
+#[cfg(feature = "http-cert")]
 async fn fetch_fingerprint(url: url::Url) -> Result<[u8; 32]> {
 	let fetch = |err: reqwest::Error| Error::FetchFingerprint(crate::error::message(err));
 	let mut response = reqwest::Client::builder()
@@ -809,7 +813,10 @@ impl Client {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
 		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		#[cfg(feature = "http-cert")]
 		let mut trusted = true;
+		#[cfg(not(feature = "http-cert"))]
+		let trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -856,15 +863,25 @@ impl Client {
 
 				tracing::warn!(url = %RedactedUrl::new(&fingerprint), "performing insecure HTTP request for certificate");
 
-				// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
-				// process default when another crate in the graph builds it as `rustls-no-provider`.
-				crate::crypto::install_default();
+				#[cfg(feature = "http-cert")]
+				{
+					// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
+					// process default when another crate in the graph builds it as `rustls-no-provider`.
+					crate::crypto::install_default();
 
-				let fingerprint = fetch_fingerprint(fingerprint).await?;
+					let fingerprint = fetch_fingerprint(fingerprint).await?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
-				config.dangerous().set_certificate_verifier(Arc::new(verifier));
-				trusted = false;
+					let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
+					config.dangerous().set_certificate_verifier(Arc::new(verifier));
+					trusted = false;
+				}
+				#[cfg(not(feature = "http-cert"))]
+				{
+					return Err(Error::FetchFingerprint(
+						"the `http-cert` feature is disabled; enable it to use http:// certificate fingerprint bootstrap"
+							.into(),
+					));
+				}
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"

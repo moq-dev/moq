@@ -32,7 +32,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true, features = ["env-filter", "watch"] }
+moq-tokio = { workspace = true, features = ["env-filter", "http-cert", "watch"] }
 # Select the NVIDIA, V4L2, and VAAPI hardware codecs explicitly because
 # workspace defaults are off. The software fallback is `openh264`.
 moq-video = { workspace = true, features = ["nvidia", "v4l2", "vaapi"] }

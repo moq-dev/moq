@@ -569,6 +569,7 @@ async fn pinned_ipv6_connection_with_host_override() {
 
 /// The certificate fetch goes out without a process-default crypto provider installed,
 /// even when reqwest is built with rustls but no provider.
+#[cfg(feature = "http-cert")]
 #[tokio::test]
 async fn http_dial_needs_no_installed_provider() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -619,6 +620,35 @@ async fn http_dial_needs_no_installed_provider() {
 	);
 }
 
+/// A default-off build fails before dialing when HTTP certificate bootstrap is requested.
+#[cfg(not(feature = "http-cert"))]
+#[tokio::test]
+async fn http_dial_reports_disabled_http_cert() {
+	let config = connect::Config {
+		bind: Some("127.0.0.1:0".parse().unwrap()),
+		..Default::default()
+	};
+	let policy = crate::tls::Connect::default();
+	let tls = policy.build().expect("tls config");
+	let client = Client::new(
+		&config,
+		&policy,
+		&crate::quic::Config::default(),
+		tls.crypto_provider().clone(),
+	)
+	.expect("client init");
+	let url: Url = "http://127.0.0.1:1/".parse().unwrap();
+	let alpns = moq_net::Versions::default().alpns();
+	let error = match client.connect(&tls, url.into(), &alpns, None, Default::default()).await {
+		Err(error) => error,
+		Ok(_) => panic!("disabled HTTP certificate bootstrap must fail"),
+	};
+	assert!(
+		matches!(&error, Error::FetchFingerprint(message) if message.contains("http-cert") && message.contains("disabled")),
+		"{error}"
+	);
+}
+
 #[test]
 fn fingerprint_fetch_error_explains_http_bootstrap() {
 	let error = Error::FetchFingerprint("connection refused".into());
@@ -629,6 +659,7 @@ fn fingerprint_fetch_error_explains_http_bootstrap() {
 }
 
 /// Serve `reply` to one request, and return the URL to fetch it from.
+#[cfg(feature = "http-cert")]
 async fn serve_once(host: &str, reply: Vec<u8>) -> Url {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -645,6 +676,7 @@ async fn serve_once(host: &str, reply: Vec<u8>) -> Url {
 	format!("http://{host}:{port}/certificate.sha256").parse().unwrap()
 }
 
+#[cfg(feature = "http-cert")]
 fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
 	format!(
 		"HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\r\n{body}",
@@ -654,6 +686,7 @@ fn http_reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg(feature = "http-cert")]
 async fn fingerprint_fetch_reads_at_most_a_fingerprint() {
 	crate::crypto::install_default();
 	let hex = "ab".repeat(32);
@@ -685,6 +718,7 @@ async fn fingerprint_fetch_reads_at_most_a_fingerprint() {
 }
 
 #[tokio::test]
+#[cfg(feature = "http-cert")]
 async fn fingerprint_fetch_refuses_redirects() {
 	crate::crypto::install_default();
 	let hex = "ab".repeat(32);
@@ -703,6 +737,7 @@ async fn fingerprint_fetch_refuses_redirects() {
 
 /// The pin comes from the host being dialed, not from whatever `HTTP_PROXY` names.
 #[test]
+#[cfg(feature = "http-cert")]
 fn fingerprint_fetch_skips_proxies() {
 	// Port 0 never accepts, so a proxied fetch fails.
 	let env = test_env::Env::without(&["NO_PROXY", "no_proxy", "REQUEST_METHOD"])

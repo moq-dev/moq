@@ -23,7 +23,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `remove-wire-min-age`, `cid-generator`, `relay-kixel-embedder-api`
   (`Cluster::kixel()`), `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
-  `tokio-mdns-and-http-cert-features`, `cli-relay-flag-cleanup`,
+  `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,
   `stats-grant-publisher-id`, `stats-scoped-per-level`,
   `retire-private-cross-crate-features`, `narrow-rust-crate-roots`.

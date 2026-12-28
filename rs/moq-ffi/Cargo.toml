@@ -37,7 +37,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["http-cert"] }
 # The hardware codecs back on: the workspace turns moq-video's defaults off for
 # `capture` (device code the bindings don't expose), and the codecs are
 # collateral rather than the goal. Each costs nothing off its own platform:

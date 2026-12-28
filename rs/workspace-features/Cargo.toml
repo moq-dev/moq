@@ -37,7 +37,7 @@ moq-rtsp = { workspace = true, optional = true, features = ["test-support"] }
 moq-shaper = { path = "../moq-shaper", optional = true, features = ["test"] }
 moq-srt = { workspace = true, optional = true, features = ["_sim", "demux"] }
 moq-stats = { workspace = true, optional = true, features = ["_relay", "default"] }
-moq-tokio = { workspace = true, optional = true, features = ["_kixel", "_manual", "_relay", "default", "env-filter", "json", "test-support", "toml", "watch"] }
+moq-tokio = { workspace = true, optional = true, features = ["_kixel", "_manual", "_relay", "default", "env-filter", "http-cert", "json", "mdns", "test-support", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true, features = ["default", "kodecs-h264-encode", "nvidia", "openh264", "v4l2", "vaapi"] }
 moq-uring = { workspace = true, optional = true, features = ["default", "quic"] }
 moq-video = { workspace = true, optional = true, features = ["capture", "capture-camera", "capture-screen", "default", "kodecs-h264-encode", "mediacodec", "nvidia", "openh264", "render", "v4l2", "vaapi"] }

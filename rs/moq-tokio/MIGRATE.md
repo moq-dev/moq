@@ -53,6 +53,21 @@ let (subscriber, handle) = log.subscriber(log.output()?)?;
 tracing::subscriber::set_global_default(subscriber)?;
 ```
 
+### `mdns` and `http-cert` are opt-in for no-default builds ([#14774](https://github.com/moq-dev/moq/pull/14774))
+
+The `mdns-sd` and `reqwest` dependencies are now behind the `mdns` and `http-cert` features.
+Both remain enabled by default. A dependency using `default-features = false` must enable
+`mdns` to use `moq_tokio::mdns` and `http-cert` to use `http://` certificate fingerprint
+bootstrap:
+
+```toml
+moq-tokio = { version = "0.23", default-features = false, features = ["http-cert", "mdns"] }
+```
+
+Without `http-cert`, an `http://` fingerprint bootstrap fails with `Error::FetchFingerprint`.
+`mdns::Error` no longer implements `From<mdns_sd::Error>`, so callers that combine the two
+error types must map the `mdns-sd` error explicitly at their boundary.
+
 ## 0.19 -> 0.22
 
 0.19.38 ran QUIC on noq and kept its QUIC stack private. `quic::driver` and `quic::web` are

@@ -28,7 +28,7 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true, features = ["env-filter"] }
+moq-tokio = { workspace = true, features = ["env-filter", "http-cert"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 tracing = { workspace = true }
 url = { workspace = true }

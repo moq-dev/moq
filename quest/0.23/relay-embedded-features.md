@@ -45,4 +45,3 @@ Public API: breaking (gates `moq_relay::web`, Prometheus metrics encoding, Linux
 ## Related
 
 - [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - companion `0.23` `moq-relay` crate-surface cleanup
-- [Feature-gate mdns-sd and reqwest in moq-tokio](/quest/0.23/tokio-mdns-and-http-cert-features.md) - gates `mdns` and `http-cert` in `moq-tokio` while keeping both enabled for default `moq-relay`

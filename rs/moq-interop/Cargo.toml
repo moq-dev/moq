@@ -66,7 +66,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["http-cert"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "rt", "rt-multi-thread"] }
 url = { workspace = true }

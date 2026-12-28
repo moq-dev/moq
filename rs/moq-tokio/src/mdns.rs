@@ -87,7 +87,7 @@ pub struct Error(ErrorKind);
 #[derive(Debug, thiserror::Error)]
 enum ErrorKind {
 	#[error(transparent)]
-	Mdns(#[from] mdns_sd::Error),
+	Mdns(mdns_sd::Error),
 
 	#[error("app must be 1 to 62 lowercase ASCII letters, digits, or hyphens")]
 	InvalidApp,
@@ -105,12 +105,6 @@ enum ErrorKind {
 
 	#[error("a secret signs its proofs with SHA-256, which the crypto provider lacks")]
 	NoSha256,
-}
-
-impl From<mdns_sd::Error> for Error {
-	fn from(err: mdns_sd::Error) -> Self {
-		Self(ErrorKind::Mdns(err))
-	}
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -536,12 +530,12 @@ impl Discovery {
 			None => nonce,
 		};
 
-		let daemon = Daemon(ServiceDaemon::new()?);
+		let daemon = Daemon(ServiceDaemon::new().map_err(|err| Error(ErrorKind::Mdns(err)))?);
 		// Subscribe before registering. The daemon opens its multicast sockets
 		// lazily on its own thread, so `ServiceDaemon::new` succeeding proves
 		// nothing; the announcement (or the failure) arrives here. Subscribing
 		// after `register` would race the very event we are waiting for.
-		let monitor = daemon.0.monitor()?;
+		let monitor = daemon.0.monitor().map_err(|err| Error(ErrorKind::Mdns(err)))?;
 
 		// Register and browse the application subtype so the daemon only resolves
 		// this application's records. The parent type stays `_moq._udp`, so a
@@ -554,10 +548,11 @@ impl Discovery {
 			"",
 			config.port,
 			txt,
-		)?
+		)
+		.map_err(|err| Error(ErrorKind::Mdns(err)))?
 		.enable_addr_auto();
-		daemon.0.register(service)?;
-		let events = daemon.0.browse(&ty_domain)?;
+		daemon.0.register(service).map_err(|err| Error(ErrorKind::Mdns(err)))?;
+		let events = daemon.0.browse(&ty_domain).map_err(|err| Error(ErrorKind::Mdns(err)))?;
 
 		announced(&monitor).await?;
 		tracing::info!(%id, app = %config.app, port = config.port, "advertising on the LAN");
@@ -1259,7 +1254,8 @@ mod tests {
 				"",
 				4443,
 				&[("invalid=key", "value")][..],
-			)?;
+			)
+			.map_err(|err| Error(ErrorKind::Mdns(err)))?;
 			Ok(())
 		})();
 		assert!(matches!(result, Err(Error(ErrorKind::Mdns(_)))));

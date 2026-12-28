@@ -14,12 +14,12 @@ keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [package.metadata.docs.rs]
-features = ["watch", "toml", "env-filter"]
+features = ["env-filter", "http-cert", "mdns", "toml", "watch"]
 
 [features]
 # A long-running process's file handling. The workspace dependency turns defaults off, so
 # each workspace crate names what it uses; moq-ffi leaves these off to stay small.
-default = ["env-filter", "toml", "watch"]
+default = ["env-filter", "http-cert", "mdns", "toml", "watch"]
 # JSON logs, for native binaries that consume structured output. Kept opt-in so
 # embedders such as moq-ffi do not pull in serde_json through tracing-subscriber.
 json = ["tracing-subscriber/json"]
@@ -55,6 +55,10 @@ toml = ["dep:toml"]
 # Accept span and field directives in `RUST_LOG` through `EnvFilter`, which needs a regex
 # engine. Without it, `Log::init` deliberately takes only levels and `target=level`.
 env-filter = ["tracing-subscriber/env-filter"]
+# Fetch generated certificate fingerprints over insecure HTTP for local development.
+http-cert = ["dep:reqwest"]
+# Discover peers on the LAN through DNS-SD.
+mdns = ["dep:mdns-sd"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -75,14 +79,14 @@ kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
 kuic-sock = { workspace = true }
-mdns-sd = { workspace = true }
+mdns-sd = { workspace = true, optional = true }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["_loopback", "_web"] }
 qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 rind = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
