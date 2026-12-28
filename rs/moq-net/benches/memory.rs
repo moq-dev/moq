@@ -14,7 +14,7 @@
 //! Everything runs on one current-thread runtime, so the only work measured is the
 //! protocol, model, and transport code, never scheduling across threads.
 //!
-//! Run with `cargo bench -p moq-net --features async --bench memory`.
+//! Run with `cargo bench -p moq-net --bench memory`.
 #![expect(
 	deprecated,
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"

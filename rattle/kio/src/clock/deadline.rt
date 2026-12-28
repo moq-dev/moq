@@ -1,0 +1,126 @@
+//! `kio::clock`'s `Deadlines` and `Deadline`, without waiters.
+//!
+//! `kio` shares the queue behind a lock and wakes whoever polled a deadline. Here the caller owns the queue and passes it
+//! to each call, and polls again after each `advance`.
+
+use super::Instant;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+/// A queue of deadlines, moved only by the instants that it is given.
+#[derive(Drop)]
+pub struct Deadlines {
+    now: Instant,
+    /// Tells apart deadlines for the same instant. It wraps, as `kio`'s does in a release build.
+    next: u64,
+    armed: BTreeSet<(Instant, u64)>,
+}
+
+impl Deadlines {
+    /// A queue at `now`.
+    pub fn new(now: Instant) -> Deadlines
+        ensures { result.now ≡ now }
+    {
+        Deadlines { now, next: 0, armed: BTreeSet::new() }
+    }
+
+    /// The latest instant the queue was given.
+    pub fn now(&self) -> Instant
+        ensures { result ≡ self.now.now }
+    {
+        self.now
+    }
+
+    /// Moves to `now`, and says how many deadlines that reached. `kio` panics where this requires time not to go back.
+    pub fn advance(&mut self, now: Instant) -> usize
+        requires { self.old.now.nanos ≤ now.nanos }
+        ensures { self.new.now ≡ now }
+    {
+        self.now = now;
+        let mut due: usize = 0;
+        while let Some(&(at, _)) = self.armed.first() {
+            if at > now {
+                break;
+            }
+            self.armed.pop_first();
+            due = due.saturating_add(1);
+        }
+        due
+    }
+
+    /// The earliest armed deadline.
+    pub fn next(&self) -> Option<Instant> {
+        match self.armed.first() {
+            Some(&(at, _)) => Some(at),
+            None => None,
+        }
+    }
+}
+
+/// A deadline on `Deadlines` that can be armed again.
+///
+/// It is linear: `kio` disarms a deadline when it is dropped, and here only [`disarm`](Deadline::disarm) takes one.
+pub struct Deadline {
+    key: Option<(Instant, u64)>,
+    at: Option<Instant>,
+}
+
+impl Deadline {
+    /// A disarmed deadline, which isn't reached until [`set`](Deadline::set) arms it.
+    pub fn new() -> Deadline
+        ensures { result.at ≡ None }
+    {
+        Deadline { key: None, at: None }
+    }
+
+    /// A deadline `duration` past the queue's instant, or a disarmed one if the clock can't represent that.
+    pub fn after(deadlines: &mut Deadlines, duration: Duration) -> Deadline {
+        let mut deadline = Deadline::new();
+        let at = deadlines.now.checked_add(duration);
+        deadline.set(deadlines, at);
+        deadline
+    }
+
+    /// Arms the deadline, moves it, or disarms it with `None`.
+    pub fn set(&mut self, deadlines: &mut Deadlines, at: Option<Instant>)
+        ensures { self.new.at ≡ at }
+        ensures same { deadlines.new.now ≡ deadlines.old.now }
+    {
+        if self.at == at {
+            return;
+        }
+        if let Some(key) = self.key.take() {
+            deadlines.armed.remove(&key);
+        }
+        self.at = at;
+        if let Some(at) = at {
+            if at > deadlines.now {
+                let key = (at, deadlines.next);
+                deadlines.next = deadlines.next.wrapping_add(1);
+                self.key = Some(key);
+                deadlines.armed.insert(key);
+            }
+        }
+    }
+
+    /// The instant this is reached at, or `None` while disarmed.
+    pub fn deadline(&self) -> Option<Instant>
+        ensures { result ≡ self.now.at }
+    {
+        self.at
+    }
+
+    /// Whether the queue has reached the armed instant.
+    pub fn poll(&self, deadlines: &Deadlines) -> bool {
+        match self.at {
+            Some(at) => at <= deadlines.now,
+            None => false,
+        }
+    }
+
+    /// Takes the deadline off the queue.
+    pub fn disarm(mut self, deadlines: &mut Deadlines) {
+        self.set(deadlines, None);
+        let Deadline { key: _, at: _ } = self;
+    }
+}

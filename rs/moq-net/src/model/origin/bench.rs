@@ -13,20 +13,10 @@ pub(crate) trait ProduceTest {
 #[cfg(test)]
 impl ProduceTest for Config {
 	fn produce(self) -> Producer {
-		#[cfg(not(feature = "async"))]
-		let self_ = Self {
-			update_hold: Duration::ZERO,
-			..self
-		};
-		#[cfg(feature = "async")]
-		let self_ = self;
-		let (producer, driver) = Producer::new(self_);
-		#[cfg(feature = "async")]
+		let (producer, driver) = Producer::new(self);
 		if kio::clock::sim::is_running() {
 			kio::clock::sim::spawn(crate::clock::run(driver));
-			return producer;
-		}
-		{
+		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
 			std::mem::forget(driver);
@@ -53,14 +43,14 @@ impl From<Hop> for Config {
 /// Test-only: one peer's route selected for `room/a`, which a test withdraws or
 /// replaces to drive the [`broadcast::RequestValidity`](crate::model::broadcast::RequestValidity)
 /// it hands out.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) struct TestSelection {
 	origin: Producer,
 	route: Option<Claim>,
 	replacement: Option<Claim>,
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 impl TestSelection {
 	const PEER: u64 = 2;
 
@@ -94,7 +84,7 @@ impl TestSelection {
 }
 
 /// A judge's view of one path stacked with other identities' routes, for the `rivals` bench.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) struct RivalBench {
 	origin: Producer,
 	_driver: Driver,
@@ -106,7 +96,7 @@ pub(crate) struct RivalBench {
 	horizons: Vec<Horizon>,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl RivalBench {
 	/// The judged identity winning `live`, with `identities` other identities announced there
 	/// behind it, the best of them the rival in turn.
@@ -179,7 +169,7 @@ impl RivalBench {
 }
 
 /// An origin holding a verdict at each of many paths, for the `rivals` bench's `verdicts`.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) struct VerdictBench {
 	origin: Producer,
 	_driver: Driver,
@@ -188,7 +178,7 @@ pub(crate) struct VerdictBench {
 	path: Path,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl VerdictBench {
 	/// `verdicts` paths, each with a silent identity demoted for a live one.
 	pub(crate) fn new(verdicts: usize) -> Self {

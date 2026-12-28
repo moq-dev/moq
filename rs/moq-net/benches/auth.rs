@@ -10,7 +10,7 @@
 //! the others carry no auth for those routes, so their cost is waking on a change that
 //! sends nothing.
 //!
-//! Run with `cargo bench -p moq-net --features async --bench auth`.
+//! Run with `cargo bench -p moq-net --bench auth`.
 
 #[path = "../tests/integration/support/mod.rs"]
 mod support;

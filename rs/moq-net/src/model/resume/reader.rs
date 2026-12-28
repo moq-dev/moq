@@ -1560,7 +1560,6 @@ impl Reader {
 	/// The groups copy `index` ranks below its own verdict (see [`track::Ranking::aged`]): what
 	/// `outer` says of them, and the copy's last once a switch replaced it. Never parks, as
 	/// [`Self::superseded`].
-	#[cfg(feature = "async")]
 	fn aged(&self, index: usize, outer: Option<&track::Ranking>) -> Vec<(u64, track::Policy)> {
 		let mut aged = outer.map_or_else(Vec::new, |outer| outer.aged.clone());
 		let copy = &self.copies[index];
@@ -1773,13 +1772,10 @@ impl Reader {
 			let mut arrivals = copy.track.arrived();
 			loop {
 				// Settled first: every copy ranks by it.
-				#[cfg(feature = "async")]
 				let aged = ranking.map(|outer| {
 					self.window();
 					self.aged(index, outer)
 				});
-				#[cfg(not(feature = "async"))]
-				let aged = ranking.map(|_| Vec::new());
 				let copy = &mut self.copies[index];
 				let fills = ordered && copy.fills;
 				let sub = match copy.poll_ready(groups, waiter) {
@@ -2637,7 +2633,6 @@ impl Reader {
 	/// reader has not been handed, as [`Self::poll_skip`] and [`Self::poll_drop`] would report
 	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop. Pending,
 	/// parking `waiter`, until the serving route answers.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn next_settled_drop(
 		&mut self,
 		run: std::ops::Range<u64>,

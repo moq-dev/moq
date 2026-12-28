@@ -37,7 +37,6 @@ impl Group {
 	}
 
 	/// Write a metadata copy's next frame header, as [`group::Producer::write_header`].
-	#[cfg(feature = "async")]
 	pub fn write_header(&mut self, header: frame::Header) -> Result<(), Error> {
 		self.writer
 			.as_mut()
@@ -46,31 +45,26 @@ impl Group {
 	}
 
 	/// The relay state of the group, readable while a frame holds the writer.
-	#[cfg(feature = "async")]
 	pub fn wire(&self) -> Option<group::Wire> {
 		self.handle.wire()
 	}
 
 	/// Set the relay state, as [`group::Handle::set_wire`], while a frame may hold the writer.
-	#[cfg(feature = "async")]
 	pub fn set_wire(&self, wire: group::Wire) -> Result<(), Error> {
 		self.handle.set_wire(wire)
 	}
 
 	/// Mark a gap, as [`group::Handle::mark_gap`], while a frame may hold the writer.
-	#[cfg(feature = "async")]
 	pub fn mark_gap(&self, id: u64, gap: Option<u64>) -> Result<(), Error> {
 		self.handle.mark_gap(id, gap)
 	}
 
 	/// Set the END_OF_GROUP object, as [`group::Handle::set_end_object`], while a frame may hold the writer.
-	#[cfg(feature = "async")]
 	pub fn set_end_object(&self, fields: crate::model::object::Fields) -> Result<(), Error> {
 		self.handle.set_end_object(fields)
 	}
 
 	/// Bill none of it, as [`group::Producer::unmetered`].
-	#[cfg(feature = "async")]
 	pub fn unmetered(&mut self) {
 		self.writer
 			.as_mut()

@@ -29,7 +29,6 @@ fn a_final_drop_leaves_a_finished_group() {
 /// A drop leaves a group a fetched head serves whole, whatever its live copy is doing: a
 /// final drop still ends a live copy still arriving, and the head serves in its place.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_drop_leaves_a_group_a_fetched_head_serves() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -73,7 +72,6 @@ async fn a_drop_leaves_a_group_a_fetched_head_serves() {
 /// a reset that lost the GROUP header (`TOO_FAR_BEHIND`, `EVICTED`, `CANCEL`) is named. A
 /// reader still owed it asks the track's requests again, and is served what they answer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_group_given_up_for_now_is_asked_again() {
 	for how in ["abort", "drop", "received"] {
 		let producer = track_producer("test", Info::timed());
@@ -117,7 +115,6 @@ async fn a_group_given_up_for_now_is_asked_again() {
 
 /// A live group 0 fed from frame 1, plus a fetched head still arriving that serves it
 /// whole.
-#[cfg(feature = "async")]
 async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer) {
 	let dynamic = producer.requests();
 	let consumer = producer.consume();
@@ -132,7 +129,6 @@ async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_received_drop_ends_its_live_writer_while_a_fetched_head_serves() {
 	let producer = track_producer("test", Info::timed());
 	let (live, head) = arriving_head(&producer).await;
@@ -147,7 +143,6 @@ async fn a_received_drop_ends_its_live_writer_while_a_fetched_head_serves() {
 /// A live copy that finished wins over a final drop for good, even while a fetched head
 /// still fills, and even once both copies are gone.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_live_copy_wins_over_a_final_drop_a_head_waits_on() {
 	let producer = track_producer("test", Info::timed());
 	let (live, head) = arriving_head(&producer).await;
@@ -164,7 +159,6 @@ async fn a_finished_live_copy_wins_over_a_final_drop_a_head_waits_on() {
 /// A fetched head that finishes after a final drop of its group wins over the drop, even
 /// once it is later freed: no drop is ever recorded beside it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_head_that_finishes_wins_over_a_final_drop() {
 	let producer = track_producer("test", Info::timed());
 	let (_live, mut head) = arriving_head(&producer).await;
@@ -192,7 +186,6 @@ async fn a_head_that_finishes_wins_over_a_final_drop() {
 /// in arrival order: subscribers get the fetched copy while it lasts, and the live
 /// group again once the fetch is gone.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_fills_the_head_of_a_live_group() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -235,7 +228,6 @@ async fn fetch_fills_the_head_of_a_live_group() {
 /// A bounded read of a live group the feed started partway into asks its head as a fill,
 /// and reads the filled copy from its first frame rather than lagging.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_bounded_read_fills_the_head_of_a_live_group() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -272,7 +264,6 @@ async fn a_bounded_read_fills_the_head_of_a_live_group() {
 /// A head fill is judged against the reader's window, as the cursor judges a cached
 /// group: a newer group outside the window leaves it fresh, even with no max delay.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_head_fill_is_judged_against_the_reader_window() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -311,7 +302,6 @@ async fn a_head_fill_is_judged_against_the_reader_window() {
 /// read: only the clock gives it up, so the read wakes for that rather than waiting on a fill
 /// that may never answer.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -339,7 +329,6 @@ fn an_ordered_read_gives_up_a_head_still_asked_past_its_budget() {
 
 /// Reads group 0 in order of a bounded read whose last group, 1, lacks its head, then asks that
 /// head and parks on it.
-#[cfg(feature = "async")]
 fn parked_on_the_last_head(producer: &Producer, waiter: &kio::Waiter) -> (Ordered, GroupFill) {
 	let dynamic = producer.requests();
 	let mut ordered = producer.subscribe(within(Duration::from_millis(100), 1)).ordered();
@@ -351,7 +340,6 @@ fn parked_on_the_last_head(producer: &Producer, waiter: &kio::Waiter) -> (Ordere
 }
 
 /// A track of group 0 and a group 1 lacking its head.
-#[cfg(feature = "async")]
 fn missing_the_last_head() -> Producer {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(100)));
 	producer.put_group(0, "x");
@@ -367,7 +355,6 @@ fn missing_the_last_head() -> Producer {
 /// group above the head ages it, here past the reader's end, where the track's max age alone
 /// sees it.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 	for finished in [false, true] {
 		let producer = missing_the_last_head();
@@ -396,7 +383,6 @@ fn a_bounded_ordered_read_ends_past_its_last_head_gone_stale() {
 /// ordered read whose last group is the newest and lacks its head waits for the fill, or for
 /// the track to close, however long either takes.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_ordered_read_waits_on_the_newest_head() {
 	for filled in [true, false] {
 		let producer = missing_the_last_head();
@@ -430,7 +416,6 @@ fn a_bounded_ordered_read_waits_on_the_newest_head() {
 /// written off, so the bounded read ends without waiting on the fill, whether or not the
 /// cache still holds the headless copy.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_head_still_asked_goes_stale_within_the_window() {
 	for evict in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -469,7 +454,6 @@ async fn a_head_still_asked_goes_stale_within_the_window() {
 
 /// Answered heads go out in the subscription's order, as owed and filled groups do.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn answered_heads_go_out_in_the_subscription_order() {
 	for (order, expected) in [(Order::Ascending, [0, 1]), (Order::Descending, [1, 0])] {
 		let producer = track_producer("test", None);
@@ -512,7 +496,6 @@ async fn answered_heads_go_out_in_the_subscription_order() {
 
 /// A head answered after the reader's ranges moved off its group is not handed out.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_head_answered_outside_the_ranges_is_not_handed_out() {
 	let producer = track_producer("test", None);
 	let dynamic = producer.requests();
@@ -543,7 +526,6 @@ async fn a_head_answered_outside_the_ranges_is_not_handed_out() {
 /// An ordered bounded read whose head no fill serves gives that group up and reads on,
 /// rather than handing it out to lag.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_bounded_read_gives_up_a_group_whose_head_is_refused() {
 	let producer = track_producer("test", None);
 	let dynamic = producer.requests();
@@ -575,7 +557,6 @@ async fn a_bounded_read_gives_up_a_group_whose_head_is_refused() {
 
 /// A refused mid-group end caps none of its group's copies, even one that fit under it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refused_end_leaves_every_copy_uncapped() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -612,7 +593,6 @@ async fn a_refused_end_leaves_every_copy_uncapped() {
 }
 
 /// A live group with a fetched head: group 0, fed from frame 1, plus a two-frame head.
-#[cfg(feature = "async")]
 async fn live_group_with_head(producer: &Producer) -> (group::Producer, group::Finished) {
 	let dynamic = producer.requests();
 	let consumer = producer.consume();
@@ -635,7 +615,6 @@ async fn live_group_with_head(producer: &Producer) -> (group::Producer, group::F
 /// A fetched head that finished its group whole bounds the group's span while the live
 /// copy beside it is still open: no other group starts inside it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_heads_end_bounds_the_span() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -661,7 +640,6 @@ async fn a_fetched_heads_end_bounds_the_span() {
 
 /// A live group with a fetched head of group 0 still writing, and the track's end
 /// declared past it. The live copy ended as `live` says: aborted with it, else finished.
-#[cfg(feature = "async")]
 async fn live_group_under_a_writing_head(live: Option<Error>) -> (Producer, group::Producer) {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -696,7 +674,6 @@ async fn live_group_under_a_writing_head(live: Option<Error>) -> (Producer, grou
 /// whether the live copy beside it was cut, evicted, or finished, and a later abort keeps
 /// that clean end, whether `closed()` saw it first or only the abort did.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_head_settles_the_end_once_it_finishes() {
 	for live in [
 		Some(Error::Stream(StreamError::Cancel)),
@@ -736,7 +713,6 @@ async fn a_fetched_head_settles_the_end_once_it_finishes() {
 /// the end, while a cut one leaves nothing that delivered the group, so an abort still
 /// cuts the track off.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
 	for (live, settles) in [(None, true), (Some(Error::Stream(StreamError::App(5))), false)] {
 		let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
@@ -761,7 +737,6 @@ async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
 /// A finished fetched head serves its group to the end, so the declared end settles while
 /// the live copy beside it is still written, and that copy aborting later keeps it clean.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_head_settles_the_end_over_an_open_live_copy() {
 	let mut producer = track_producer("test", Info::timed());
 	let consumer = producer.consume();
@@ -781,7 +756,6 @@ async fn a_finished_head_settles_the_end_over_an_open_live_copy() {
 /// group holds nothing the feed promised, so the end settles at once rather than once the
 /// expiry scan reclaims its slot, and a later abort keeps that clean end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 	for (err, parked) in [
 		(Error::Stream(StreamError::Cancel), false),
@@ -832,7 +806,6 @@ async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 /// A fetched head still writing holds the largest stream open after the live copy
 /// aborted and the track ended, so a later head frame is reported rather than lost.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_head_holds_the_largest_open() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -870,7 +843,6 @@ async fn a_fetched_head_holds_the_largest_open() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_abort_does_not_remove_a_parked_fetched_head() {
 	let producer = track_producer("test", Info::timed());
 	let (live, _head) = live_group_with_head(&producer).await;
@@ -890,7 +862,6 @@ async fn a_live_abort_does_not_remove_a_parked_fetched_head() {
 /// The live copy ending early (its subscription went away) leaves a fetched head
 /// that still holds the whole group servable, instead of reclaiming the slot.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn aborted_live_group_keeps_its_fetched_head() {
 	let producer = track_producer("test", Info::timed());
 	let (live, _head) = live_group_with_head(&producer).await;
@@ -909,7 +880,6 @@ async fn aborted_live_group_keeps_its_fetched_head() {
 /// A group the publisher cut while a fetched copy still serves its end is delivered,
 /// and never also reported dropped.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_cut_a_fetched_copy_covers_is_not_reported() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay());
@@ -923,7 +893,6 @@ async fn a_cut_a_fetched_copy_covers_is_not_reported() {
 /// Reads land on the fetched head, so they keep the slot from expiring even though
 /// the live copy beside it sits idle.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn reading_the_head_keeps_the_slot_from_expiring() {
 	let producer = track_producer("test", Info::timed());
 	let (live, _head) = live_group_with_head(&producer).await;
@@ -941,7 +910,6 @@ async fn reading_the_head_keeps_the_slot_from_expiring() {
 /// Fill group 0 as a live copy plus a fetched head written after it, optionally
 /// abort the live copy, then write past capacity into a protected latest group, so
 /// slot 0 is the only evictable content. Returns whether pressure evicted it.
-#[cfg(feature = "async")]
 async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 	let (producer, _pool) = pooled_producer(10_000);
 	let dynamic = producer.requests();
@@ -975,7 +943,6 @@ async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 
 /// A slot yields to memory pressure whether its head is live or has two copies.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_slot_yields_to_memory_pressure() {
 	for abort_live in [true, false] {
 		assert!(

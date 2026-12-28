@@ -36,10 +36,7 @@ mod producer;
 mod state;
 use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
-use crate::{
-	Timescale, stats, track,
-	util::{SendBox, SendCell},
-};
+use crate::{Timescale, stats, track, util::SendCell};
 use bytes::Bytes;
 #[cfg(feature = "_fuzz")]
 use codec::Release;
@@ -47,25 +44,22 @@ use codec::{Flate, Inflate, InflateBudget, Plain, Source};
 pub use consumer::Consumer;
 pub(super) use consumer::{Delivery, Expiry, asking};
 use consumer::{Lapse, Stall};
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use content::StorageBench;
 pub(super) use content::{Content, Contents, Key as ContentKey};
 use content::{Input, Spec};
 use cursor::Cursor;
 use handle::Alive;
 pub use handle::Demand;
-#[cfg(feature = "async")]
-pub(crate) use handle::EndWatch;
-pub(crate) use handle::Handle;
 pub(super) use handle::{Detached, Fate};
+pub(crate) use handle::{EndWatch, Handle};
 pub(super) use log::Log;
 use prefetch::Prefetch;
 use producer::Feed;
 pub(super) use producer::Fresh;
-#[cfg(feature = "async")]
 pub(crate) use producer::Gate;
 pub use producer::{Finished, Producer};
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 use state::Relay;
 pub(crate) use state::Wire;
 pub(super) use state::{
@@ -140,9 +134,6 @@ pub(super) const ENTRY_HEAP: u64 = log::Writer::<Entry>::ENTRY_HEAP as u64;
 /// slot; each segment of slots after it is charged as it is allocated.
 /// Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is derived rather than measured.
 pub(super) const CACHE_OVERHEAD: u64 = (kio::Producer::<ChannelState>::HEAP
-	// Safe storage moves the group data out of the channel, and the frame log out of the
-	// `Pace`, into boxes of their own.
-	+ if cfg!(feature = "unsafe") { 0 } else { size_of::<GroupState>() + size_of::<Log<Entry>>() }
 	// `Alive` behind an `Arc`'s two reference counts, which it is pointer-aligned to sit
 	// straight after.
 	+ 2 * size_of::<usize>()
@@ -217,7 +208,6 @@ pub(crate) struct Bounds {
 }
 
 /// The last object's egress ID and frame position in a group.
-#[cfg(feature = "async")]
 pub(crate) struct ObjectEdge {
 	pub id: u64,
 	pub next_frame: u64,

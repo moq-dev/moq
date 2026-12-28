@@ -57,7 +57,6 @@ impl TrackState {
 	/// Whether the largest position known here is the source's own; see
 	/// [`Subscriber::vouches_edge`]. Stricter than [`Self::knows_edge`], which an end satisfies
 	/// because no feed says more after it: an end bounds the groups without naming the last one.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn vouches_edge(&self) -> bool {
 		match self.data.upstream.edge {
 			EdgeSource::Cache => true,

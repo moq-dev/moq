@@ -45,20 +45,13 @@ mod write;
 mod written;
 use handoff::Handoff;
 
-#[cfg(feature = "unsafe")]
-mod segment;
-#[cfg(not(feature = "unsafe"))]
-#[path = "frame/safe.rs"]
 mod segment;
 
-#[cfg(feature = "unsafe")]
-use segment::{OWNER_HEAP, SEGMENT_HEAP, Segment};
-use segment::{Open, SEALED_HEAP};
+use segment::{OWNER_HEAP, Open, SEALED_HEAP, SEGMENT_HEAP, Segment};
 
 use crate::cache;
 use crate::clock::Instant;
 use crate::group::{self, ChannelState};
-use crate::util::SendBox;
 use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
 /// A chunk of data with an upfront size and a presentation timestamp.
@@ -326,7 +319,6 @@ impl From<Frame> for Cached {
 }
 
 /// A frame with the relay metadata its group keeps beside it, read only by wire egress.
-#[cfg(feature = "async")]
 #[derive(Clone, Debug)]
 pub(crate) struct Object {
 	pub frame: Cached,
@@ -336,7 +328,6 @@ pub(crate) struct Object {
 	pub inflated: Option<u64>,
 }
 
-#[cfg(feature = "async")]
 impl std::ops::Deref for Object {
 	type Target = Cached;
 	fn deref(&self) -> &Self::Target {
@@ -403,7 +394,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// How many frames a single fill can hold.
-	#[cfg(feature = "async")]
 	pub const fn capacity(&self) -> usize {
 		N
 	}
@@ -414,13 +404,11 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// Whether the buffer holds no frames.
-	#[cfg(feature = "async")]
 	pub fn is_empty(&self) -> bool {
 		self.0.is_empty()
 	}
 
 	/// Whether the buffer is at capacity, so [`Self::push`] would refuse.
-	#[cfg(feature = "async")]
 	pub(crate) fn is_full(&self) -> bool {
 		self.0.is_full()
 	}
@@ -431,7 +419,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// The frames from the most recent fill, mutably, for the batch a read hands back.
-	#[cfg(feature = "async")]
 	pub(crate) fn filled_mut(&mut self) -> &mut [Frame] {
 		&mut self.0
 	}
@@ -453,7 +440,6 @@ impl<const N: usize> Buffer<N> {
 	}
 
 	/// Drop the current batch, leaving the buffer empty.
-	#[cfg(feature = "async")]
 	pub fn clear(&mut self) {
 		self.0.clear();
 	}
@@ -716,7 +702,6 @@ impl FrameContent {
 		match self.storage.get() {
 			Some(FrameStorage::Chain(segments)) => segments.lock().heap(),
 			// The segment, and the readers' owner of it that the frozen payload keeps.
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { .. } | FrameStorage::Growing(_)) => SEGMENT_HEAP + OWNER_HEAP,
 			Some(FrameStorage::Shared(_)) | None => 0,
 		}
@@ -786,16 +771,14 @@ enum FrameStorage {
 	Shared(Payload),
 	// Allocated at the frame's size, so a write never takes the lock; only readers share
 	// the owner through it.
-	#[cfg(feature = "unsafe")]
 	Fixed {
 		segment: Arc<Segment>,
 		shared: Mutex<Option<Bytes>>,
 	},
 	// Replaced by a larger copy whenever a write outgrows it.
-	#[cfg(feature = "unsafe")]
 	Growing(Mutex<Open>),
-	// Large frames, and all chunked frames without `unsafe`. A one-segment
-	// chain freezes as a whole payload. Boxed to keep whole writes small.
+	// Large frames. A one-segment chain freezes as a whole payload. Boxed to keep whole
+	// writes small.
 	Chain(Box<Mutex<Segments>>),
 }
 
@@ -1108,9 +1091,7 @@ impl FrameBuf {
 	pub(super) fn allocated(&self) -> usize {
 		match self.content.storage.get() {
 			Some(FrameStorage::Shared(payload)) => payload.len(),
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Fixed { segment, .. }) => segment.capacity,
-			#[cfg(feature = "unsafe")]
 			Some(FrameStorage::Growing(open)) => open.lock().capacity(),
 			Some(FrameStorage::Chain(segments)) => {
 				let segments = segments.lock();
@@ -1199,13 +1180,11 @@ impl Producer {
 
 	/// Bytes still needed to seal the segment being written, which for a frame within one
 	/// segment is the rest of the frame.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed(&self) -> usize {
 		self.unsealed_after(0)
 	}
 
 	/// [`Self::unsealed`] once `more` bytes are written.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unsealed_after(&self, more: usize) -> usize {
 		let written = self.buf.written(Ordering::Acquire) + more;
 		let end = (written / SEGMENT + 1).saturating_mul(SEGMENT).min(self.buf.size());
@@ -1249,7 +1228,6 @@ impl Producer {
 
 	/// Poll until the group's writer may take more of this frame from upstream, at most
 	/// `window` bytes past its fastest reader; see [`group::Producer::poll_paced`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_ready(&self, waiter: &kio::Waiter, window: u64) -> Poll<()> {
 		self.group()
 			.poll_paced(waiter, self.buf.written(Ordering::Acquire) as u64, window)
@@ -1258,7 +1236,6 @@ impl Producer {
 	/// How many more bytes of this frame the group's writer may take before
 	/// [`Self::poll_ready`] holds it at `window`, or `None` while nothing would, once `more`
 	/// bytes are written.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, window: u64, more: usize) -> Option<u64> {
 		self.group()
 			.room((self.buf.written(Ordering::Acquire) + more) as u64, window)
@@ -1313,7 +1290,6 @@ impl Producer {
 
 	/// Give the frame and its group up as the transport evicted its stream here mid-frame:
 	/// lost to the cache, as [`crate::group::Handle::evict_received`] says.
-	#[cfg(feature = "async")]
 	pub(crate) fn evict(mut self) {
 		self.group
 			.as_mut()
@@ -1326,7 +1302,6 @@ impl Producer {
 	/// Abort with the error the peer reset the stream with, as the group's
 	/// [`abort_received`](crate::group::Producer) does: a policy code there is the upstream's,
 	/// not this node's.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_received(mut self, err: Error) {
 		self.group
 			.as_mut()
@@ -1434,7 +1409,7 @@ enum Resume {
 	/// from it continues once the pool evicts the copy.
 	Arriving { key: u64, frame: u64 },
 	/// A front's logical track, across route changes.
-	Route(SendBox<Routed>),
+	Route(Box<Routed>),
 	/// The flight continuing it since the pool evicted the copy.
 	Flight(Box<super::track::Refly>),
 }
@@ -1447,7 +1422,7 @@ impl Clone for Resume {
 				key: *key,
 				frame: *frame,
 			},
-			Self::Route(route) => Self::Route(SendBox::new((**route).clone())),
+			Self::Route(route) => Self::Route(Box::new((**route).clone())),
 			Self::Flight(flight) => Self::Flight(flight.clone()),
 		}
 	}
@@ -1498,7 +1473,7 @@ impl Consumer {
 
 	/// Carry this frame across a front's route changes; see [`super::resume`].
 	pub(super) fn with_recover(mut self, recover: super::resume::Recover, index: u64) -> Self {
-		self.resume = Resume::Route(SendBox::new(Routed {
+		self.resume = Resume::Route(Box::new(Routed {
 			recover,
 			index,
 			flight: None,
@@ -1735,7 +1710,7 @@ impl Consumer {
 	/// The next chunk of bytes since the last read.
 	///
 	/// Returns `None` once the frame is finished and all bytes have been consumed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_chunk(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		if matches!(self.resume, Resume::None) {
 			return self.poll_read_chunk_once(waiter);
@@ -1798,7 +1773,7 @@ impl Consumer {
 	}
 
 	/// Return all remaining bytes once the frame is finished.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_all(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes>> {
 		if matches!(self.resume, Resume::None) {
 			return self.poll_read_all_once(waiter);

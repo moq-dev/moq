@@ -20,4 +20,4 @@ Public API: additive types and methods in `moq-ffi` and all language bindings. W
 ## Related
 
 - [#14139](https://github.com/moq-dev/moq/issues/14139) - `kodecs-aec` supersedes Sonora across browser and native AEC
-- [Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet](/quest/0.24/browser-wasm-aec.md) - browser counterpart targeting `kodecs-aec`
+- [Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet](/quest/0.23.x/browser-wasm-aec.md) - browser counterpart targeting `kodecs-aec`

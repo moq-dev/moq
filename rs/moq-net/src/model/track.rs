@@ -23,13 +23,9 @@ use super::record::{Beside, Gap, Pending, Record, Report, SkipEnd, SkipLookup, S
 use crate::ledger::{self, Ledger};
 
 use super::subscription;
-pub(crate) use super::subscription::Policy;
-pub(crate) use super::subscription::Resolved;
-pub(crate) use super::subscription::live_millis;
 use super::subscription::{Accounted, Budget, Containing, Cover, Found, Holdings, Reach, Unplaced, Window};
 pub use super::subscription::{Order, Position, Range, Start, Subscription};
-#[cfg(feature = "async")]
-pub(crate) use super::subscription::{budget, max_of};
+pub(crate) use super::subscription::{Policy, Resolved, budget, live_millis, max_of};
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 /// Operations on the channel or the common fields are identical for both types.
@@ -64,7 +60,6 @@ use fill::FillState;
 pub(crate) use hole::Hole;
 pub(super) use miss::Failed;
 
-#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use fill::{GroupFill, Readers as FillReaders};
 
 use std::{
@@ -471,7 +466,6 @@ enum Feed {
 	},
 	/// The upstream subscription ended with the copy still held, so how stale the cache
 	/// is cannot be told until the route answers again.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Idle {
 		/// The newest group cached when the track went idle: what the route's answer is
 		/// judged against, whatever lands before it.
@@ -482,7 +476,6 @@ enum Feed {
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Answered { from: u64 },
 }
 
@@ -607,7 +600,6 @@ impl Refusal {
 	}
 
 	/// How long the upstream refusing the request asked to wait before asking again.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retry(&self) -> Option<Duration> {
 		match self {
 			Self::Absent => None,
@@ -622,7 +614,6 @@ impl Refusal {
 
 	/// The refusal of a lookup answered `err`. One inviting a retry after `retry` is a failure,
 	/// since the name may yet resolve.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new(err: Error, retry: Option<Duration>) -> Self {
 		match retry {
 			None => err.into(),
@@ -805,13 +796,11 @@ pub(crate) enum Fed {
 	All,
 	/// Only these groups. None when its session holds no subscription for it, so nothing
 	/// reaches it but what fills answer.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Groups(RangeSet<u64>),
 }
 
 impl Fed {
 	/// No subscription feeds the copy.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn none() -> Self {
 		Self::Groups(RangeSet::new())
 	}
@@ -1125,10 +1114,6 @@ mod production;
 mod reuse;
 #[cfg(debug_assertions)]
 pub(super) use reuse::{Check as ReuseCheck, Recent};
-#[cfg_attr(
-	not(feature = "async"),
-	expect(dead_code, reason = "only ranked reads consult the memo")
-)]
 mod proven;
 mod slot;
 mod spans;
@@ -1141,9 +1126,7 @@ use drops::Drops;
 pub(crate) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
-#[cfg(feature = "async")]
-use proven::Basis;
-use proven::Proven;
+use proven::{Basis, Proven};
 use upstream::Upstream;
 pub(crate) use upstream::{Latest, Oldest, Settled};
 
@@ -1167,19 +1150,19 @@ pub(super) use flight::{
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures_util::FutureExt;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered, OrderedFrame};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
+#[cfg(any(feature = "_fuzz", test))]
 pub(crate) use producer::Routed;
 use producer::{
 	Alive, Writer, clamp_combined, clamp_max_delay, poll_combined_changed, snapshot_subscription, watch_combined,
 };
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, Stamp, StampFrom, reached};

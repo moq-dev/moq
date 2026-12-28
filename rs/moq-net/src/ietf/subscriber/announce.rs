@@ -695,7 +695,7 @@ impl Subscriber {
 	}
 
 	/// What the peer declared in its SETUP. See [`super::Publisher::peer`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub(in crate::ietf) fn poll_peer(&self, waiter: &kio::Waiter) -> Poll<cluster::Peer> {
 		self.peer_setup.poll_get(waiter).map(|peer| peer.cluster)
 	}

@@ -106,7 +106,6 @@ fn a_replay_hands_out_only_what_was_withheld() {
 }
 
 /// A reader parked while another takes the change still wakes for it.
-#[cfg(feature = "async")]
 #[kio::test]
 async fn every_parked_reader_wakes() {
 	let origin = origin();

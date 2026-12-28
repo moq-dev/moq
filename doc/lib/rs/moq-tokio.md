@@ -9,7 +9,6 @@ description: Connect to a relay, rotate credentials, and accept native MoQ sessi
 [![docs.rs](https://docs.rs/moq-tokio/badge.svg)](https://docs.rs/moq-tokio)
 
 Use `moq-tokio` to dial or serve [MoQ broadcasts](/lib/rs/moq-net) on Tokio.
-It always enables `moq-net/async` and has no `async` feature of its own.
 
 ```bash
 cargo add moq-tokio moq-net url

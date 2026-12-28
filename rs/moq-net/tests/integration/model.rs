@@ -1,4 +1,4 @@
-//! The explicit-time model works without async helpers or a runtime.
+//! The explicit-time model works without a runtime.
 
 use moq_net::frame::Frame;
 use moq_net::{Error, Timestamp, broadcast, frame, origin, track};

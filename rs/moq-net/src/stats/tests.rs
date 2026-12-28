@@ -413,7 +413,6 @@ fn every_refusal_kind_counts_and_round_trips() {
 /// Each label's sessions row carries the most any one of its sessions held against each
 /// cap, which a slot released does not lower and a rollup does not sum.
 #[test]
-#[cfg(feature = "async")]
 fn sessions_report_their_peaks_against_the_caps() {
 	use crate::session::Slots;
 
@@ -449,7 +448,6 @@ fn sessions_report_their_peaks_against_the_caps() {
 /// A session moving tiers brings the slots it still holds to the new tier's peak, but
 /// not the old tier's history.
 #[test]
-#[cfg(feature = "async")]
 fn a_tier_change_carries_the_slots_still_held() {
 	use crate::session::Slots;
 
@@ -1328,7 +1326,7 @@ async fn activity_windows_align_overlapping_nodes_at_different_sample_times() {
 	assert_eq!(b_end.checked_duration_since(a_start), Some(Duration::from_secs(5)));
 }
 
-#[cfg(all(feature = "_relay", feature = "async"))]
+#[cfg(feature = "_relay")]
 #[test]
 fn observed_streams_distinguish_unknown_readers_and_restarts() {
 	let changes = Changes::new();

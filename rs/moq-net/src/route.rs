@@ -1,10 +1,5 @@
 //! Re-exports the sans-IO path-vector router from [`kixel_net::route`] with MoQ-specific helpers.
 
-#![cfg_attr(
-	not(feature = "async"),
-	expect(dead_code, reason = "only the async session drives it")
-)]
-
 pub(crate) use kixel_net::route::*;
 
 /// How a session closed for `reason`, such as a refused input, counts in its stats.
@@ -51,7 +46,6 @@ impl Moved {
 
 	/// Only changed members can overlap another changed member on the opposite side:
 	/// a member common to both reduced sets is disjoint from every difference.
-	#[cfg(feature = "async")]
 	pub(crate) fn scopes(root: &crate::Path, delta: &crate::auth::Delta) -> Vec<Self> {
 		let absolute = |prefix: &crate::Prefix| {
 			let path = crate::Path::new(prefix.as_str()).ok()?;

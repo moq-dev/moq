@@ -111,7 +111,7 @@ impl<E: CatalogExt> History<E> {
 	}
 
 	/// The next update and the timestamp it takes effect at, or `None` once the span is read.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		loop {
 			match &mut self.state {

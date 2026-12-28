@@ -126,9 +126,6 @@ mod wrapper;
 /// # }
 /// ```
 ///
-/// A library keeps its wrappers behind its `async` feature, and its poll-only build
-/// free of this macro, with `#[cfg_attr(feature = "async", kio::wrapper)]`.
-///
 /// The poll must:
 ///
 /// - Be a method taking `&self` or `&mut self`, not `async`, `const`, `unsafe`, or

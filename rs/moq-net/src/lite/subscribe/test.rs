@@ -1275,7 +1275,6 @@ fn group_order_falls_back_before_lite07() {
 	}
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn live_max_age_boundaries() {
 	use crate::{ledger, track};

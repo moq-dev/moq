@@ -1,0 +1,83 @@
+//! `kio::clock::Wall`, without the methods that read a clock.
+
+use std::time::Duration;
+
+/// A wall-clock time, in nanoseconds since the Unix epoch.
+///
+/// It can be stepped, forward or back, so it never measures elapsed time. A time before 1970 can't be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Wall {
+    nanos: u64,
+}
+
+impl Wall {
+    /// 1970-01-01T00:00:00Z.
+    pub const UNIX_EPOCH: Wall = Wall { nanos: 0 };
+
+    /// The last time that can be written, in 2554.
+    const MAX: Wall = Wall { nanos: u64::MAX };
+
+    /// The time `nanos` after the Unix epoch.
+    pub fn from_nanos(nanos: u64) -> Wall
+        ensures { result.nanos ≡ nanos }
+    {
+        Wall { nanos }
+    }
+
+    /// The time as nanoseconds since the Unix epoch.
+    pub fn to_nanos(self) -> u64
+        ensures { result ≡ self.nanos }
+    {
+        self.nanos
+    }
+
+    /// `secs` whole seconds after the Unix epoch. `kio` panics where this requires the time to fit.
+    pub const fn from_unix_secs(secs: u64) -> Wall
+        requires { secs * 1_000_000_000 < 2 ^ 64 }
+        ensures { result.nanos ≡ secs * 1_000_000_000 }
+    {
+        Wall { nanos: secs * 1_000_000_000 }
+    }
+
+    /// The time from `earlier` to this one, or `None` if `earlier` is later.
+    pub fn checked_duration_since(&self, earlier: Wall) -> Option<Duration> {
+        if self.nanos < earlier.nanos { None } else { Some(Duration::from_nanos(self.nanos - earlier.nanos)) }
+    }
+
+    /// The time from `earlier` to this one, zero if `earlier` is later.
+    pub fn saturating_duration_since(&self, earlier: Wall) -> Duration
+        ensures { specs.nanos result ≡ self.now.nanos - earlier.nanos }
+    {
+        Duration::from_nanos(self.nanos.saturating_sub(earlier.nanos))
+    }
+
+    /// This time moved forward by `duration`, or `None` past 2554.
+    pub fn checked_add(&self, duration: Duration) -> Option<Wall> {
+        match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => match self.nanos.checked_add(nanos) {
+                Some(nanos) => Some(Wall { nanos }),
+                None => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    /// This time moved forward by `duration`, stopping at the last time in 2554.
+    pub fn saturating_add(&self, duration: Duration) -> Wall {
+        match self.checked_add(duration) {
+            Some(at) => at,
+            None => Wall::MAX,
+        }
+    }
+
+    /// This time moved back by `duration`, or `None` before 1970.
+    pub fn checked_sub(&self, duration: Duration) -> Option<Wall> {
+        match u64::try_from(duration.as_nanos()) {
+            Ok(nanos) => match self.nanos.checked_sub(nanos) {
+                Some(nanos) => Some(Wall { nanos }),
+                None => None,
+            },
+            Err(_) => None,
+        }
+    }
+}

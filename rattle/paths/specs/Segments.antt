@@ -1,0 +1,62 @@
+-- The segments of a path as one function of its bytes, for what stands on them, such as who may reach a path.
+
+from Prim.Native.Nat use ℕ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Whether a byte is a `/` that separates, and whether it is a `\` that escapes the next one. The flag says whether the
+-- byte is escaped itself.
+abbrev pub bare : Bool → ℕ → Bool
+bare escaping b = eqb b 47 && not escaping
+
+abbrev pub escapes : Bool → ℕ → Bool
+escapes escaping b = eqb b 92 && not escaping
+
+abbrev pub before_first : ℕ → List (List ℕ) → List (List ℕ)
+before_first b [] = (b ∷ []) ∷ []
+before_first b (part ∷ parts) = (b ∷ part) ∷ parts
+
+-- The text cut at each separator. There is always at least one part, also of no text.
+unfoldable pub cuts : Bool → List ℕ → List (List ℕ)
+cuts _ [] = [] ∷ []
+cuts escaping (b ∷ rest) =
+    cond (bare escaping b) ([] ∷ cuts false rest) (before_first b (cuts (escapes escaping b) rest))
+
+-- Whether a byte after this text would be escaped.
+unfoldable pub ends : Bool → List ℕ → Bool
+ends escaping [] = escaping
+ends escaping (b ∷ rest) = ends (escapes escaping b) rest
+
+abbrev pub is_named : List ℕ → Bool
+is_named [] = false
+is_named (_ ∷ _) = true
+
+unfoldable pub named : List (List ℕ) → List (List ℕ)
+named [] = []
+named (part ∷ parts) = cond (is_named part) (part ∷ named parts) (named parts)
+
+-- The segments of a path, as a broadcast path is normalized: those that aren't empty.
+abbrev pub names : List ℕ → List (List ℕ)
+names text = named (cuts false text)
+
+-- What an iterator over the parts has left.
+abbrev pub cuts_left : Option (RefValue (List ℕ)) → List (List ℕ)
+cuts_left none = []
+cuts_left (some text) = cuts false text.now
+
+abbrev pub names_left : Option (RefValue (List ℕ)) → List (List ℕ)
+names_left rest = named (cuts_left rest)
+
+unfoldable pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (part ∷ []) = part
+joined (part ∷ next ∷ parts) = part ++ 47 ∷ joined (next ∷ parts)
+
+-- What is written so far, and then the segments that are left.
+abbrev pub onto : List ℕ → List (List ℕ) → List ℕ
+onto [] parts = joined parts
+onto (b ∷ out) [] = b ∷ out
+onto (b ∷ out) (part ∷ parts) = (b ∷ out) ++ 47 ∷ joined (part ∷ parts)

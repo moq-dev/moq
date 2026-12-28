@@ -43,9 +43,9 @@ _test = []
 anyhow = { workspace = true }
 futures-util = { workspace = true }
 hang = { workspace = true }
-kio = { workspace = true, features = ["async", "runtime"] }
+kio = { workspace = true, features = ["runtime"] }
 moq-audio = { workspace = true }
-moq-mux = { workspace = true, features = ["async"] }
+moq-mux = { workspace = true }
 moq-net = { workspace = true }
 moq-video = { workspace = true }
 thiserror = { workspace = true }

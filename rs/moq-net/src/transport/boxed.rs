@@ -44,7 +44,6 @@ impl Session {
 	}
 
 	/// Count what the tasks carry on `work`, as another session of the same connection does.
-	#[cfg(feature = "async")]
 	pub(crate) fn with_work(mut self, work: crate::session::Work) -> Self {
 		self.work = work;
 		self

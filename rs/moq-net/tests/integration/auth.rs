@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
 //! tokens union, and a publication outside the grant is withheld, on moq-lite-07.
 //! moq-transport carries the session credential on its requests instead.

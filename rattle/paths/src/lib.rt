@@ -1,0 +1,188 @@
+#![total]
+
+//! The one walk that splits a broadcast path into segments.
+//!
+//! A `\` escapes the `\` or `/` after it, so a segment is the text between two `/` that no
+//! escape covers: `a\/b` is one segment holding a `/`. Segments are yielded as written, escapes
+//! included; [`unescape`] reads one's content.
+
+use std::borrow::Cow;
+
+mod strip;
+
+pub use strip::{ends_segment, strip_prefix};
+
+/// The segments of `path`, split only at a `/` no escape covers and still escaped as written.
+///
+/// The empty path has none. Anything else yields one more segment than it has separators,
+/// empty ones included, so a caller that requires non-empty segments checks them itself.
+///
+/// ```
+/// let parts: Vec<_> = kixel_net::path::parts(r"room/a\/b/cam").collect();
+/// assert_eq!(parts, ["room", r"a\/b", "cam"]);
+/// assert_eq!(kixel_net::path::parts("").count(), 0);
+/// ```
+pub fn parts(path: &str) -> Parts<'_>
+    ensures { result.rest ≡ cond (eqb (length path.now) 0) None (Some path) }
+    ensures finite { specs.left result.rest < specs.endless }
+    ensures cuts { specs.names_left result.rest ≡ specs.names path.now }
+{
+	Parts {
+		rest: (!path.is_empty()).then_some(path),
+	}
+}
+
+/// `path` with its slashes trimmed and collapsed, as a broadcast path is normalized.
+///
+/// An escaped `\/` stays inside its segment. This doesn't validate the result.
+pub fn normalize(path: &str) -> String
+    ensures { result ≡ specs.joined (specs.names path.now) }
+{
+	let mut out = String::with_capacity(path.len());
+	for part in parts(path) {
+		if part.is_empty() {
+			continue;
+		}
+		if !out.is_empty() {
+			out.push('/');
+		}
+		out.push_str(part);
+	}
+	out
+}
+
+/// The iterator [`parts`] returns, walking from either end.
+#[derive(Clone, Debug, Drop)]
+pub struct Parts<'a> {
+	rest: Option<&'a str>,
+}
+
+// Whether the `/` at `at` is escaped: an odd run of `\` before it. `/` and `\` are ASCII, so
+// the bytes before a separator never sit inside a multi-byte character. A path without `\`
+// pays one byte compare per separator.
+fn escaped(bytes: &[u8], at: usize) -> bool
+    requires { at ≤ length bytes.now }
+    ensures { result ≡ specs.escaped (take at bytes.now) }
+{
+	bytes[..at].iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+}
+
+impl<'a> Parts<'a> {
+	/// The text that is left, or `None` after the last part.
+	pub fn rest(&self) -> Option<&'a str>
+	    ensures { result ≡ self.now.rest }
+	{
+		self.rest
+	}
+}
+
+impl<'a> Iterator for Parts<'a> {
+	type Item = &'a str;
+
+    ghost next_gives = { λ before item after. Lift (specs.Yields before.rest item after.rest) };
+    ghost remaining = { specs.parts_left };
+
+	fn next(&mut self) -> Option<&'a str> {
+		let s = self.rest?;
+		let bytes = s.as_bytes();
+		let mut from = 0;
+		while let Some(i) = s[from..].find('/') {
+			let at = from + i;
+			if !escaped(bytes, at) {
+				self.rest = Some(&s[at + 1..]);
+				return Some(&s[..at]);
+			}
+			from = at + 1;
+		}
+		self.rest = None;
+		Some(s)
+	}
+}
+
+impl DoubleEndedIterator for Parts<'_> {
+	fn next_back(&mut self) -> Option<Self::Item> {
+		let s = self.rest?;
+		let bytes = s.as_bytes();
+		let mut to = s.len();
+		while let Some(at) = s[..to].rfind('/') {
+			if !escaped(bytes, at) {
+				self.rest = Some(&s[..at]);
+				return Some(&s[at + 1..]);
+			}
+			to = at;
+		}
+		self.rest = None;
+		Some(s)
+	}
+}
+
+impl std::iter::FusedIterator for Parts<'_> {}
+
+/// A segment's content: each escaped `\` or `/` as the byte itself.
+///
+/// Borrows a segment with no escape. Expects a segment as [`parts`] yields it from a valid
+/// path, where every `\` escapes the byte after it.
+///
+/// ```
+/// assert_eq!(kixel_net::path::unescape(r"a\/b\\c"), r"a/b\c");
+/// assert_eq!(kixel_net::path::unescape("plain"), "plain");
+/// ```
+pub fn unescape(segment: &str) -> Cow<'_, str>
+    ensures { specs.Converts (specs.decode false) segment.now (specs.contents result) }
+{
+	if !segment.contains('\\') {
+		return Cow::Borrowed(segment);
+	}
+	let mut out = String::with_capacity(segment.len());
+	let mut chars = segment.chars();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' => {
+				if let Some(next) = chars.next() {
+					out.push(next);
+				}
+			}
+			c => out.push(c),
+		}
+	}
+	Cow::Owned(out)
+}
+
+/// The segment holding `content`: each `\` or `/` escaped by a `\`. The inverse of [`unescape`].
+///
+/// Borrows content with neither.
+///
+/// ```
+/// assert_eq!(kixel_net::path::escape(r"a/b\c"), r"a\/b\\c");
+/// ```
+pub fn escape(content: &str) -> Cow<'_, str>
+    ensures { specs.Converts specs.escape content.now (specs.contents result) }
+{
+	if !content.contains(['\\', '/']) {
+		return Cow::Borrowed(content);
+	}
+	let mut out = String::with_capacity(content.len() + 2);
+	for c in content.chars() {
+		if matches!(c, '\\' | '/') {
+			out.push('\\');
+		}
+		out.push(c);
+	}
+	Cow::Owned(out)
+}
+
+/// Whether `segment` is escaped: every `\` escapes a `\` or `/`, and no `/` is bare. An empty
+/// segment passes, so callers check emptiness themselves.
+pub fn is_segment(segment: &str) -> bool
+    ensures { result ≡ specs.segment false segment.now }
+{
+	let mut bytes = segment.bytes();
+	while let Some(b) = bytes.next() {
+		match b {
+			b'\\' if matches!(bytes.next(), Some(b'\\' | b'/')) => {}
+			b'\\' | b'/' => return false,
+			_ => {}
+		}
+	}
+	true
+}

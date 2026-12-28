@@ -31,7 +31,6 @@ fn evict_expired_groups() {
 /// a subscriber that already drained it must still see the clean end of group. Otherwise a
 /// track with long groups (a per-minute rollup, say) fails its readers at every boundary.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn aging_out_a_finished_group_keeps_the_clean_end() {
 	let producer = track_producer("test", Info::timed());
 	let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
@@ -52,7 +51,6 @@ async fn aging_out_a_finished_group_keeps_the_clean_end() {
 /// read restarts the retention clock. A group nobody reads still ages out on
 /// schedule, so reclamation stays intact.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn active_reader_survives_expiry() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -90,7 +88,6 @@ async fn active_reader_survives_expiry() {
 /// which bounds frames, not elapsed time, so a slow `read_frame` reader has to
 /// re-stamp on a time bound between refills.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn slow_prefetch_reader_survives_expiry() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -119,7 +116,6 @@ async fn slow_prefetch_reader_survives_expiry() {
 /// delivery just before the group would age out still gets to read it a full
 /// window later.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn delivery_restarts_the_expiry_clock() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
@@ -215,7 +211,6 @@ fn coalesced_frame_completion_keeps_the_group_alive() {
 /// Re-offering a parked group (once the cap rises) is a delivery: it restarts
 /// the expiry clock so the subscriber gets to read what it was just handed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn parked_reoffer_restarts_the_expiry_clock() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = producer.subscribe(None);
@@ -509,7 +504,6 @@ fn streaming_frame_write_expires_idle_siblings() {
 /// clock: `max_age` measures how long ago each group's successor arrived as well as
 /// media time, so a publisher that stops writing cannot pin its superseded groups.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_track_keeps_only_its_newest_group() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
 	for millis in [0, 10, 20] {
@@ -534,7 +528,6 @@ fn a_stalled_track_keeps_only_its_newest_group() {
 /// A peer whose timestamps barely advance never ages a group out on media time. The wall
 /// clock still does.
 #[test]
-#[cfg(feature = "async")]
 fn frozen_timestamps_still_age_out_by_wall_clock() {
 	let mut producer = track_producer("test", Info::timed());
 	let budget = Subscription::default().with_max(Duration::from_secs(1));
@@ -556,7 +549,6 @@ fn frozen_timestamps_still_age_out_by_wall_clock() {
 /// written after its successor arrives, so no write could wake it. That holds whether a
 /// driver collected the pool before the read parked or only after.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_read_wakes_at_its_wall_deadline() {
 	for (info, primed) in [Info::default().with_max_age(None), Info::timed()]
 		.into_iter()
@@ -631,7 +623,6 @@ fn the_next_group_in_range_passes_over_skips() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn the_latest_whole_group_never_ages() {
 	let producer = track_producer("test", Info::timed().with_max_age(Duration::ZERO));
 	elapse(&producer, Duration::ZERO);
@@ -650,7 +641,6 @@ async fn the_latest_whole_group_never_ages() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn media_expiry_reaches_past_an_empty_group() {
 	let mut producer = track_producer("test", Info::timed());
 	let _open = producer.append_next().unwrap();
@@ -664,7 +654,6 @@ fn media_expiry_reaches_past_an_empty_group() {
 /// A successor whose header landed but whose first frame never does still starts the
 /// wall clock, so a relay ages the group before it as the origin does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_frameless_successor_ages_its_predecessor() {
 	for info in [Info::default().with_max_age(None), Info::timed()] {
 		let producer = track_producer("test", info.clone());
@@ -959,7 +948,6 @@ fn an_ended_track_judges_by_a_successor_it_expired_in_place() {
 /// untimed one, whether they finished without a frame or are still open with none. A
 /// publisher flooding a run of them cannot pin the group before the run either.
 #[test]
-#[cfg(feature = "async")]
 fn a_run_of_empty_groups_ages_out_by_wall_clock() {
 	const RUN: u64 = 1000;
 	let mut producer = track_producer("test", Info::timed());

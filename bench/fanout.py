@@ -207,11 +207,20 @@ def write_feature(checkout):
     return "write-split" if len(params) == 2 else "write-pair"
 
 
+def async_is_opt_in(checkout):
+    """Whether `checkout`'s moq-net keeps its async API behind a feature, as every release before 0.23 does."""
+    manifest = checkout / "rs/moq-net/Cargo.toml"
+    return manifest.exists() and "async" in tomllib.loads(manifest.read_text()).get("features", {})
+
+
 def rewrite_manifest(manifest, checkout):
-    """Point a copied fan-out harness manifest at `checkout`'s local crates, `kio` source, and write API."""
+    """Point a copied fan-out harness manifest at `checkout`'s crates, `kio` source, async feature, and write API."""
     text = manifest.read_text()
     rs_prefix = f"path = {json.dumps(str((checkout / 'rs').resolve()) + '/')[:-1]}"
     text = text.replace('path = "../../../rs/', rs_prefix)
+    if async_is_opt_in(checkout):
+        # A harness that enables `_fuzz` gets `async` through it.
+        text = re.sub(r'^(moq-net = \{ path = "[^"]*") \}$', r'\1, features = ["async"] }', text, flags=re.M)
     kio_line = kio_dependency_line(checkout)
     if kio_line is not None:
         text, replaced = re.subn(r"^kio = .*$", lambda _: kio_line, text, count=1, flags=re.M)

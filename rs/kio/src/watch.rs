@@ -51,7 +51,6 @@ impl<T> Watch<T> {
 
 	/// Wait for the closure to return [`Poll::Ready`], as [`Consumer::wait`] does, judging
 	/// it only after the channel changed.
-	#[cfg(feature = "async")]
 	pub async fn wait<F, R>(&mut self, mut f: F) -> Result<R, crate::Closed>
 	where
 		F: FnMut(&Ref<'_, T>) -> Poll<R> + Unpin,

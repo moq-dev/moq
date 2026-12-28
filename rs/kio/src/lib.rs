@@ -30,12 +30,10 @@
 //! With the `model` feature, `kio::model` checks a pure state machine by visiting every
 //! state it can reach, printing the shortest trace to a broken rule.
 //!
-//! Every wait is a `poll_*` method first. The `async` feature adds the `async fn` that
-//! awaits each one, so a build without it compiles no coroutines (`async` bodies).
+//! Every wait is a `poll_*` method first, with an `async fn` that awaits it.
 //!
-//! With the `macros` feature, `#[kio::machine]` writes a `poll_*` state machine from
-//! straight-line code with explicit waits, and `#[kio::wrapper]` generates the `async
-//! fn` that awaits a `poll_*` method.
+//! `#[kio::machine]` writes a `poll_*` state machine from straight-line code with explicit
+//! waits, and `#[kio::wrapper]` generates the `async fn` that awaits a `poll_*` method.
 //!
 //! # Lock order
 //!
@@ -48,7 +46,6 @@
 //! Release builds compile none of it.
 
 #![warn(missing_docs)]
-#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // The test harness names `log`'s own tests from the crate root.
 #![cfg_attr(test, expect(deprecated, reason = "log stays tested until 0.8 removes it"))]
 // Verus's attribute syntax puts macro attributes on statements in `log`'s proof. Only
@@ -74,7 +71,6 @@ mod waiter;
 pub mod clock;
 pub mod coop;
 #[deprecated(note = "removed in kio 0.8: keep the entries behind a lock of your own")]
-#[cfg_attr(not(feature = "unsafe"), path = "log/safe.rs")]
 pub mod log;
 #[cfg(feature = "model")]
 pub mod model;
@@ -92,7 +88,6 @@ mod weak;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "macros")]
 pub use kio_macros::{machine, wrapper};
 
 pub use bridge::Bridge;
@@ -114,7 +109,6 @@ pub use kio_macros::test;
 
 // So `#[kio::test]` resolves inside this crate's own tests, and the wrappers
 // `#[kio::wrapper]` generates here reach `::kio::wait`.
-#[cfg(any(test, feature = "async"))]
 extern crate self as kio;
 
 /// Bytes an `Arc<T>` allocation occupies: `T` behind two reference counts, padded to

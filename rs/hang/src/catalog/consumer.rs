@@ -153,7 +153,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	///
 	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing, on the
 	/// same subscription the reads use.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
 		Poll::Ready(Ok(ready!(self.track.poll_ordered(waiter))?.info().clone()))
 	}
@@ -174,7 +174,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// never fills. A catalog over 1 MiB of JSON or 256 renditions fails the same way, with
 	/// [`Error::TooLarge`](crate::Error::TooLarge) or
 	/// [`Error::TooManyRenditions`](crate::Error::TooManyRenditions).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		let Some(moq_json::Timed { value, at }) = ready!(self.poll_snapshot(waiter))? else {
 			return Poll::Ready(Ok(None));
@@ -190,7 +190,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Drive it beside [`Self::poll_next`], which alone moves the reader on. An update that can't be
 	/// read counts once `poll_next` passes over it. A track that is live but holds no update yet has
 	/// not caught up.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		// The failed subscription ends the reader, as its next read says.
 		let Ok(track) = ready!(self.track.poll_ordered(waiter)) else {

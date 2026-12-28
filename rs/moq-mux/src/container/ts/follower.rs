@@ -286,7 +286,7 @@ impl<T: Followed> Follower<T> {
 	}
 
 	/// Get the next muxed frame, or `None` once the broadcast ends with nothing to follow.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		let next = self.poll_state(waiter);
 		if matches!(next, Poll::Ready(Ok(None) | Err(_))) {

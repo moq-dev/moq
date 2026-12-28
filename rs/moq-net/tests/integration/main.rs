@@ -14,7 +14,6 @@
 /// Run the listed tests of a module again with their moq-lite-07 sessions over Kixel links: those
 /// of what a link does itself, such as claims, routes, grants, and PROBE, and one or more of each
 /// stream and datagram they share.
-#[cfg(feature = "async")]
 macro_rules! over_a_link {
 	($($test:ident),* $(,)?) => {
 		mod over_a_link {
@@ -24,7 +23,7 @@ macro_rules! over_a_link {
 }
 
 mod auth;
-#[cfg(all(feature = "async", feature = "unsafe", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod cache_oracle;
 mod catalog_acquisition;
 mod catalog_churn;
@@ -93,7 +92,6 @@ mod subscribe_answered;
 mod subscribe_priority;
 mod subscribe_ranges;
 mod subscription_end_integrity;
-#[cfg(feature = "async")]
 mod support;
 mod timestamp_ids;
 mod tracks;
@@ -103,11 +101,10 @@ mod wide_key;
 mod widened_max_age;
 
 // `cache_oracle` replays each case in fresh processes.
-#[cfg(all(feature = "async", feature = "unsafe", target_os = "linux", target_env = "gnu"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 kio::clock::sim::replayable!();
 
 /// A subscription under one staleness budget, as a subscription-wide max age once applied.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) trait WithMax {
 	/// A range from the oldest or the latest group takes every group still within `max`, or
 	/// every group for `None`; another live join takes `max`; a time start stays history.

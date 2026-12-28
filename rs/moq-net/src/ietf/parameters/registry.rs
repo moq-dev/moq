@@ -108,7 +108,6 @@ fn other_message_parameters() {
 	assert_eq!(msg.largest, Some(Location { group: 1, object: 2 }));
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn namespace_prefix() {
 	use crate::ietf::{Message, NamespaceUpdate, SubscribeUpdate, message};

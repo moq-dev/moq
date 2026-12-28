@@ -285,7 +285,7 @@ impl<S: Stream> Export<S> {
 
 	/// The next bytes to append to the file, or `None` once the broadcast ends or the export
 	/// [stops](Self::stop).
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		let Some(chunk) = std::task::ready!(self.fmp4.poll_next_chunk(waiter)?) else {
 			return Poll::Ready(Ok(None));

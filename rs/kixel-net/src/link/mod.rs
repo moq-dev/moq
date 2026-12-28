@@ -488,7 +488,7 @@ impl Control {
 	}
 
 	/// See [`Link::poll_auth`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_auth(&self, waiter: &kio::Waiter) -> Poll<Result<Auth, Error>> {
 		(self.requests.poll_pop(waiter))
 			.map(|auth| auth.map_err(|_| self.state.read().closed.clone().unwrap_or(Error::Cancelled)))
@@ -515,7 +515,7 @@ impl Control {
 	}
 
 	/// See [`Link::poll_closed`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		self.poll_state(waiter, |_| None::<std::convert::Infallible>)
 			.map(|closed| match closed {
@@ -603,7 +603,7 @@ impl<S: Session> Link<S> {
 	}
 
 	/// What the peer says it is, once its SETUP arrives.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_peer(&self, waiter: &kio::Waiter) -> Poll<Result<Peer, Error>> {
 		self.alive.control.poll_state(waiter, |state| state.peer.clone())
 	}
@@ -633,13 +633,13 @@ impl<S: Session> Link<S> {
 	}
 
 	/// Ready once this end decided what the peer may do, whether it granted anything or not.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_decided(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		(self.alive.control).poll_state(waiter, |state| state.auth.decided().then_some(()))
 	}
 
 	/// What the peer may do, once that differs from `last`.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_issued_changed(&self, waiter: &kio::Waiter, last: &Grant) -> Poll<Result<Grant, Error>> {
 		self.alive
 			.control
@@ -653,7 +653,7 @@ impl<S: Session> Link<S> {
 
 	/// What this end may do, once that differs from `last`, or once the peer first answered with
 	/// `last` as `None`.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_granted_changed(&self, waiter: &kio::Waiter, last: Option<&Grant>) -> Poll<Result<Grant, Error>> {
 		self.alive.control.poll_state(waiter, |state| {
 			let answered = state.auth.answered();
@@ -667,7 +667,7 @@ impl<S: Session> Link<S> {
 	}
 
 	/// The next credential the peer presents beyond the one in its SETUP.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_auth(&self, waiter: &kio::Waiter) -> Poll<Result<Auth, Error>> {
 		self.alive.control.poll_auth(waiter)
 	}
@@ -704,7 +704,7 @@ impl<S: Session> Link<S> {
 
 	/// What the peer measures, once that differs from `last`: nothing, once it refuses.
 	/// Pending until [`Self::probe`] asks.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_report(&self, waiter: &kio::Waiter, last: Option<Report>) -> Poll<Result<Report, Error>> {
 		self.alive.control.poll_state(waiter, |state| {
 			state.probe.report.filter(|report| Some(*report) != last)
@@ -717,7 +717,7 @@ impl<S: Session> Link<S> {
 	}
 
 	/// Why the link closed, once it does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		self.alive.control.poll_closed(waiter)
 	}
@@ -753,7 +753,7 @@ impl<S: Session> Accept<S> {
 	}
 
 	/// The client's SETUP, to answer. Ready once.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_request(&mut self, waiter: &kio::Waiter) -> Poll<Result<Request<S>, Error>> {
 		let res = waiter.batch(|| self.poll_setup(waiter));
 		if let Poll::Ready(Err(err)) = &res {

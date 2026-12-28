@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Captures this thread's `tracing` errors. The simulated executor polls every task on the
 //! test's own thread, so parallel tests never see each other's.
 

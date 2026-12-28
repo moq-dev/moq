@@ -5,8 +5,8 @@
 A lean, coherent `0.23.0` breaking cut covering semver-breaking public API,
 CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
 
-- **Wave 0 (Foundations & Crate Graph)**: `drop-no-async-feature`,
-  `drop-unsafe-feature`, `delete-kio-log`, `delete-post-022-rolling-shims`,
+- **Wave 0 (Foundations & Crate Graph)**: `drop-unsafe-feature`,
+  `delete-kio-log`, `delete-post-022-rolling-shims`,
   `qmux-decouple-from-moq-net`, `rename-test-support-to-private-test`,
   `kongest-020-cleanup`, `quic-multipath/path-api` (including
   `kuic_sock::udp::Transmit`), `kuic-gro-arrival`, `reset-token-owner`,
@@ -64,7 +64,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
   PR quests, and `0.22.x/kodecs-mpegts.md` + `v4l2-jetson-libnvv4l2.md` ahead in
   `comparePaths`, and moving non-critical `0.22.*` and strictly additive `0.23`
   quests into [0.23.x](/quest/0.23.x/README.md)).
-- ✅ Promoted [moq-auth-rattle](/quest/0.23/moq-auth-rattle/README.md) back into
+- ✅ Promoted `moq-auth-rattle` back into
   `0.23` (now that `snek-v0.2.0` published) and replaced the earlier
   `moq-net-bounded-groups-spike`, `moq-wire-crate`, and `0.24`
   `rattle-sansio-sessions` / SPMC / route / cache-sharding quests with

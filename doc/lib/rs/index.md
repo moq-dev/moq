@@ -35,7 +35,7 @@ Lower-level infrastructure crates (`qmux`, `kuic-sock`, `moq-uring`, `kixel-net`
 `moq-tokio` handles transport and reconnects; `moq-net` handles pub/sub:
 
 ```bash
-cargo add moq-net --features async
+cargo add moq-net
 cargo add moq-tokio anyhow url
 cargo add tokio --features macros,rt-multi-thread
 ```
@@ -107,4 +107,4 @@ async fn main() -> anyhow::Result<()> {
 
 ## Conventions
 
-Every level uses producer/consumer handle pairs (`origin`, `broadcast`, `track`, `group`). Cloning a consumer shares the subscription; dropping the last clone closes it. Core crates expose runtime-agnostic `poll_*` methods plus an opt-in `async` feature; `moq-tokio` wires up Tokio.
+Every level uses producer/consumer handle pairs (`origin`, `broadcast`, `track`, `group`). Cloning a consumer shares the subscription; dropping the last clone closes it. Core crates expose runtime-agnostic `poll_*` methods, most with an `async fn` that awaits them; `moq-tokio` wires up Tokio.

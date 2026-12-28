@@ -24,7 +24,7 @@
 //! Setting all of them as printed replays the simulator's own choices (its schedule, clock,
 //! and `rng`), but not the code under test's other randomness: std's `HashMap` and `HashSet`
 //! iteration order, tokio's `select!` branch order, and process-wide counters that earlier
-//! runs in the process advanced. With the default `unsafe` feature, `Replay` covers those too,
+//! runs in the process advanced. On glibc Linux, [`Replay`] covers those too,
 //! running each case in fresh processes of a test binary that invokes `replayable!`, so a
 //! failing case replays exactly, poll for poll.
 //!
@@ -58,12 +58,10 @@ use futures_util::FutureExt;
 use rand::SeedableRng;
 
 mod assertions;
-#[cfg(feature = "unsafe")]
 mod replay;
 mod schedule;
 
 pub use assertions::{Assertions, fail, hit};
-#[cfg(feature = "unsafe")]
 pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};
 
@@ -77,7 +75,6 @@ use crate::clock::{
 struct Trace(Mutex<BufWriter<File>>);
 
 impl Trace {
-	#[cfg(feature = "unsafe")]
 	fn create(path: &std::path::Path) -> Self {
 		let file = File::create(path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
 		Self(Mutex::new(BufWriter::new(file)))

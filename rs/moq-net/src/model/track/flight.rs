@@ -444,7 +444,6 @@ pub(super) enum Admit {
 	/// Leave it and create nothing: the first writer wins.
 	Claim,
 	/// A received copy from this frame: refused once the holder settled, else held on it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	/// `fill` is the budget of the fill it answers, `None` for the live feed's.
 	Received { start: u64, fill: Option<Duration> },
 }
@@ -455,7 +454,6 @@ pub(crate) enum Received {
 	Group(group::Producer),
 	/// Another copy of the key that is still arriving: whether this one is needed
 	/// depends on how that one settles.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Held(Hold),
 }
 
@@ -467,7 +465,6 @@ pub(crate) struct Hold {
 	pub(super) key: u64,
 }
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Hold {
 	/// The copy still arriving.
 	pub(crate) fn arriving(&self) -> &group::Handle {

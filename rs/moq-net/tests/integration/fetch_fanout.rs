@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay fetches each group's payload upstream once, independently of how many
 //! viewers ask for it, and keeps serving the cached copy after a reader leaves.
 

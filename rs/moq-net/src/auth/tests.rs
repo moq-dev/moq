@@ -225,7 +225,6 @@ fn grant(publish: &[&str], subscribe: &[&str]) -> Grant {
 
 /// The subscriber asks within the grant alone. The publisher intersects it
 /// with the limit, keeping the deeper member of any two nested prefixes.
-#[cfg(feature = "async")]
 #[test]
 fn regions_follow_the_grant_and_limit() {
 	type Regions = Option<&'static [&'static str]>;

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Seeded random lite-07 meshes, real sessions over the memory transport on the
 //! simulated clock, checked against the route rules at every quiet point.
 //!

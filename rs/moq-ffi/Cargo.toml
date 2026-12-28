@@ -34,8 +34,8 @@ hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 # Codecs only: the language wrappers do their own device I/O.
 moq-audio = { workspace = true }
-moq-json = { workspace = true, features = ["async"] }
-moq-mux = { workspace = true, features = ["async"] }
+moq-json = { workspace = true }
+moq-mux = { workspace = true }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true }
 # The hardware codecs back on: the workspace turns moq-video's defaults off for

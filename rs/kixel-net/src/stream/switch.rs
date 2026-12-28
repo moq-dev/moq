@@ -193,7 +193,7 @@ impl std::fmt::Debug for Answer {
 
 impl Answer {
 	/// The bytes the acceptor sends, once it takes the tunnel. Ready once.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accepted(&mut self, waiter: &kio::Waiter) -> Poll<Result<RecvStream, Error>> {
 		Poll::Ready(match ready!(self.awaited.poll(waiter)) {
 			Verdict::Accepted => self.recv.take().ok_or(Error::Closed),
@@ -641,7 +641,7 @@ impl Acceptor {
 	}
 
 	/// The next tunnel dialed to the prefix.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accept(&self, waiter: &kio::Waiter) -> Poll<Incoming> {
 		match ready!(self.queue.poll_pop(waiter)) {
 			Ok(incoming) => Poll::Ready(incoming),
@@ -829,7 +829,7 @@ impl Switch {
 	///
 	/// Ready once the way is known, at once unless the claims behind a route are still arriving.
 	/// A client dials its [`Port`] instead, which waits to hear of no claim.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_dial(&self, dial: &Dial, waiter: &kio::Waiter) -> Poll<Result<Dialed, Error>> {
 		dial.check()?;
 		self.poll_place(None, dial, None, waiter).map(|placed| match placed {
@@ -1026,7 +1026,7 @@ impl Port {
 
 	/// Ready once the peer sent every claim it held as the link started, so a link this one
 	/// replaces is no longer the only way to any. Never on a link that closed first.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		(self.exit.synced)
 			.poll(waiter, |synced| match **synced {
@@ -1038,7 +1038,7 @@ impl Port {
 
 	/// Ready while nothing is under way over the link, in this service or another, so closing it
 	/// cuts nothing.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.exit.work.poll_idle(waiter)
 	}
@@ -1085,7 +1085,6 @@ impl Timers {
 	}
 
 	/// Fire them on the runtime's clock, for as long as this is polled.
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) -> std::convert::Infallible {
 		let mut sleep: Option<(Instant, kio::clock::Sleep)> = None;
 		kio::wait(move |waiter| {

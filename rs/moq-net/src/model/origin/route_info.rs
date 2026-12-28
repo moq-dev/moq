@@ -36,7 +36,6 @@ impl Hop {
 	}
 
 	/// Generate a fresh hop with a random non-zero id; see [`crate::NodeId::random`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn random() -> Self {
 		Self::from(crate::NodeId::random())
 	}
@@ -417,7 +416,7 @@ impl Hops {
 	}
 
 	/// The entries' ids, in hop order, reusing the list's allocation.
-	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn into_ids(self) -> Vec<u64> {
 		self.0.into_iter().map(|hop| hop.id).collect()
 	}
@@ -498,11 +497,9 @@ impl Cost {
 
 	/// A peer without a wire cost: the same as [`Cost::default`], so only the
 	/// local link price counts.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) const UNKNOWN: Self = Self(0);
 
 	/// Add a link's static price without overflowing the wire ceiling.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn charged(self, link_cost: u64) -> Self {
 		Self::new(self.0.saturating_add(link_cost))
 	}
@@ -734,7 +731,6 @@ impl RouteInfo {
 	}
 
 	/// Serve a stable `identity` at `epoch`; see [`RouteOptions::with_identity`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_identity(mut self, identity: Identity, epoch: u64) -> Self {
 		self.identity = Some(identity);
 		self.epoch = epoch;
@@ -742,21 +738,19 @@ impl RouteInfo {
 	}
 
 	/// Replace the hop chain.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_hops(mut self, hops: Hops) -> Self {
 		self.hops = hops;
 		self
 	}
 
 	/// Set the cost: lower wins among routes covering the same prefix and anonymity.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_cost(mut self, cost: impl Into<Cost>) -> Self {
 		self.cost = cost.into();
 		self
 	}
 
 	/// Set the credential the advertising request carries; see [`Self::auth`].
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn with_auth(mut self, auth: crate::auth::Credential) -> Self {
 		self.auth = Some(auth);
 		self
@@ -766,7 +760,6 @@ impl RouteInfo {
 	///
 	/// Not part of the advertised route: an assigned identity is private selection
 	/// state and must not be forwarded.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_via(mut self, via: Hop) -> Self {
 		self.via = via;
 		self
@@ -774,42 +767,36 @@ impl RouteInfo {
 
 	/// Attribute the route to the session it arrived on, by the id this end assigned the
 	/// peer; see [`Self::peer_node`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_peer_node(mut self, node: crate::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self
 	}
 
 	/// The forwarding node whose claim a route-layer route follows.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_node(mut self, node: Option<crate::route::NodeName>) -> Self {
 		self.node = node;
 		self
 	}
 
 	/// Follow the route layer's route `lane`; see [`Self::lane`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_lane(mut self, lane: Lane) -> Self {
 		self.lane = lane;
 		self
 	}
 
 	/// Rank the route last, or not; see [`Self::draining`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_draining(mut self, draining: bool) -> Self {
 		self.draining = draining;
 		self
 	}
 
 	/// Mark whether a usable path reaches the route's origin; see [`Self::available`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_available(mut self, available: bool) -> Self {
 		self.available = available;
 		self
 	}
 
 	/// Hide the route from upstream readers, or not; see [`Self::marked`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_marked(mut self, marked: bool) -> Self {
 		self.marked = marked;
 		self

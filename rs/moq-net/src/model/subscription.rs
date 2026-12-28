@@ -419,7 +419,6 @@ impl Range {
 	};
 
 	/// Whether this range asks for every group the publisher holds, whatever its policy.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_all(&self) -> bool {
 		self.start == Start::Oldest && self.end.is_none()
 	}
@@ -427,7 +426,6 @@ impl Range {
 	/// The range from group `start` up to the exclusive group `end`, or onward for `None`:
 	/// what a legacy wire's bounds become. `None` when it holds nothing, which an exclusive
 	/// end of 0 says whatever the start.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn span(start: Option<u64>, end: Option<u64>) -> Option<Self> {
 		let end = match end {
 			Some(end) => Some(end.checked_sub(1)?),
@@ -592,7 +590,6 @@ impl Default for Subscription {
 impl Subscription {
 	/// The one `Subscriber Max Age` a wire before lite-07 carries for this subscription: no
 	/// limit while a history range is asked for, and otherwise the largest live join's `max`.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn max_age(&self) -> Option<Duration> {
 		max_of(self.widest())
 	}
@@ -604,7 +601,6 @@ impl Subscription {
 	}
 
 	/// The narrowest staleness budget any live join asks, `Duration::MAX` when none does.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn narrowest(&self) -> Duration {
 		(self.ranges.iter())
 			.filter_map(|range| match range.start {
@@ -681,7 +677,6 @@ impl Subscription {
 
 	/// Replace the ranges with one from `start` (or no start) up to [`Self::end`], returning
 	/// `self` for chaining: the form a wire without ranges carries.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn with_start(self, start: impl Into<Option<u64>>) -> Self {
 		let end = self.end();
 		self.with_span(start.into(), end)
@@ -702,7 +697,6 @@ impl Subscription {
 	///
 	/// The one span keeps the policy the ranges ask as a whole, as a wire carrying one span
 	/// carries one policy.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn with_span(self, start: Option<u64>, end: Option<u64>) -> Self {
 		let policy = self.policy();
 		self.with_ranges(Range::span(start, end).map(|range| range.with_policy(policy)))
@@ -710,7 +704,6 @@ impl Subscription {
 
 	/// These preferences with every range sent in `order`: what a wire carrying one order
 	/// per subscription asks.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn ordered(mut self, order: Order) -> Self {
 		for range in &mut self.ranges {
 			range.order = order;
@@ -720,7 +713,6 @@ impl Subscription {
 
 	/// These preferences with every range sent at `priority`: what a wire carrying one
 	/// priority per subscription asks.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn prioritized(mut self, priority: i8) -> Self {
 		for range in &mut self.ranges {
 			range.priority = priority;
@@ -731,7 +723,6 @@ impl Subscription {
 	/// The priority and order these ranges ask as a whole: see [`Policy::top`]. What a wire
 	/// carrying one policy per subscription carries, and the order a reader hands its groups
 	/// out in.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn policy(&self) -> Policy {
 		Policy::of(&self.ranges)
 	}

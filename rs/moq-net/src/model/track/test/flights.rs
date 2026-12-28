@@ -3,7 +3,6 @@
 use super::*;
 
 /// Frame `index` of the groups below: 16 KiB naming its index.
-#[cfg(feature = "async")]
 fn numbered(index: u32) -> bytes::Bytes {
 	bytes::Bytes::from(index.to_le_bytes().repeat(4096))
 }
@@ -12,7 +11,6 @@ fn numbered(index: u32) -> bytes::Bytes {
 /// memory stays near the pool, a reader that keeps up reads every frame, and a late
 /// reader is `Evicted`.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_group_sheds_its_front_under_pressure() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
@@ -39,7 +37,6 @@ fn a_live_group_sheds_its_front_under_pressure() {
 /// new group rather than reading one it could only see `Evicted` in, and so does a reader that
 /// reaches a shed frame of the newest group.
 #[test]
-#[cfg(feature = "async")]
 fn a_shed_frame_wants_a_new_group() {
 	for joined_first in [false, true] {
 		let pool = cache::Pool::new(cache::Config::default().with_capacity(256 * 1024));
@@ -76,7 +73,6 @@ fn a_shed_frame_wants_a_new_group() {
 }
 
 /// The frame a read takes right now, as its number in [`numbered`].
-#[cfg(feature = "async")]
 fn read_numbered(reader: &mut group::Consumer) -> Option<u32> {
 	let frame = reader.read_frame().now_or_never()?;
 	let frame = frame.expect("read failed").expect("the group ended");
@@ -85,7 +81,6 @@ fn read_numbered(reader: &mut group::Consumer) -> Option<u32> {
 
 /// Read the warm head a reflyable copy kept below the front it shed, in order from frame 0,
 /// returning how many frames it held: where a reader joining at frame 0 boards a flight.
-#[cfg(feature = "async")]
 fn read_warm(reader: &mut group::Consumer) -> u32 {
 	let index = read_front(reader);
 	assert!(index > 0, "a warm head");
@@ -94,7 +89,6 @@ fn read_warm(reader: &mut group::Consumer) -> u32 {
 
 /// Read what a copy still holds of its front, in order until pending: its warm head, or
 /// nothing once pool debt dropped that too.
-#[cfg(feature = "async")]
 fn read_front(reader: &mut group::Consumer) -> u32 {
 	let mut index = 0;
 	while let Some(frame) = read_numbered(reader) {
@@ -107,7 +101,6 @@ fn read_front(reader: &mut group::Consumer) -> u32 {
 /// A reader that took frame 0 of a live group the pool then evicted with frame 1 still
 /// arriving. The copy's eviction is not the group's end, so the reader is owed the rest and
 /// boards a flight from the frame it reached: parked on `waiter`, with that flight asked.
-#[cfg(feature = "async")]
 fn evicted_while_arriving(producer: &Producer, waiter: &kio::Waiter) -> (group::Consumer, FillGroups) {
 	let requests = producer.requests().partial_groups();
 	let mut live = producer.append_next().unwrap();
@@ -129,7 +122,6 @@ fn evicted_while_arriving(producer: &Producer, waiter: &kio::Waiter) -> (group::
 /// flight, as after a shed. A caller that only awaits the group's end is woken by the flight
 /// and ends when the flight does.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
 	for reads in [true, false] {
 		let producer = track_producer("test", Info::default());
@@ -165,7 +157,6 @@ fn a_reader_of_a_group_evicted_while_arriving_boards_a_flight() {
 /// old, ends `Old`: the frames are gone because the group is stale, which a reader skips
 /// as within its budget, not because the cache lost them.
 #[test]
-#[cfg(feature = "async")]
 fn a_flight_refused_as_stale_ends_the_group_old() {
 	let producer = track_producer("test", Info::default());
 	let (flag, waiter) = Flag::waiter();
@@ -183,7 +174,6 @@ fn a_flight_refused_as_stale_ends_the_group_old() {
 /// A frame taken still arriving, partly read when the pool evicts its copy, reads the
 /// rest of its bytes from a flight of the group from that frame.
 #[test]
-#[cfg(feature = "async")]
 fn a_frame_evicted_while_arriving_resumes_on_a_flight() {
 	let noop = kio::Waiter::noop();
 	let producer = track_producer("test", Info::default());
@@ -237,7 +227,6 @@ fn a_frame_evicted_while_arriving_resumes_on_a_flight() {
 /// from frame 0 to rebuild the decoder, and the end it reports is its own frame, not the
 /// flight's frame 0.
 #[test]
-#[cfg(feature = "async")]
 fn the_end_of_a_compressed_group_on_its_flight_stays_where_the_reader_is() {
 	let producer = track_producer("test", Info::default().with_compression(Compression::Deflate));
 	let requests = producer.requests().partial_groups();
@@ -272,7 +261,6 @@ fn the_end_of_a_compressed_group_on_its_flight_stays_where_the_reader_is() {
 /// A read or end waiting on the flight for a group evicted mid-frame gives up once the
 /// reader's budget does: the evicted copy has no frame left for the budget to judge.
 #[test]
-#[cfg(feature = "async")]
 fn a_wait_on_a_flight_ends_on_the_budget() {
 	for end_only in [false, true] {
 		let noop = kio::Waiter::noop();
@@ -311,7 +299,6 @@ fn a_wait_on_a_flight_ends_on_the_budget() {
 /// A frame of a sparse copy, taken still arriving, ends with its copy's eviction: a
 /// flight asks from the frame's ordinal, which names another Object on that copy.
 #[test]
-#[cfg(feature = "async")]
 fn a_sparse_frame_evicted_while_arriving_asks_no_flight() {
 	let noop = kio::Waiter::noop();
 	let producer = track_producer("test", Info::default());
@@ -348,7 +335,6 @@ fn a_sparse_frame_evicted_while_arriving_asks_no_flight() {
 
 /// Only the pool's eviction boards a flight, not an abort that merely carries its error.
 #[test]
-#[cfg(feature = "async")]
 fn an_abort_with_the_eviction_error_asks_no_flight() {
 	let producer = track_producer("test", Info::default());
 	let requests = producer.requests().partial_groups();
@@ -370,7 +356,6 @@ fn an_abort_with_the_eviction_error_asks_no_flight() {
 /// the live copy once that copy holds its frame within reach of the live reader. The
 /// flight is then unwanted, so its handler stops.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_joiner_rides_a_flight_and_hands_over() {
 	let producer = track_producer("test", Info::default());
 	let requests = producer.requests().partial_groups();
@@ -437,7 +422,6 @@ fn a_late_joiner_rides_a_flight_and_hands_over() {
 /// since every later frame builds on the ones before it, and skips the frames before its
 /// own as the handler writes them. It then hands over to the live copy.
 #[test]
-#[cfg(feature = "async")]
 fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 	let producer = track_producer("test", Info::default().with_compression(Compression::Deflate));
 	let requests = producer.requests().partial_groups();
@@ -484,7 +468,6 @@ fn a_compressed_flight_starts_at_frame_0_and_its_rider_skips_ahead() {
 /// A plain reader past slices its copy shed before inflating them boards a flight from frame 0,
 /// though the copy still stores its frame, and inflates its way there a bounded batch per poll.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_past_uninflated_slices_boards_a_flight() {
 	let info = Info::default().with_compression(Compression::Deflate);
 	let producer = track_producer("test", info);
@@ -524,7 +507,6 @@ fn a_reader_past_uninflated_slices_boards_a_flight() {
 /// A reader still inflating its way to a frame its group holds is not stalled, so its budget
 /// never gives up on it, as on no group with frames in hand.
 #[test]
-#[cfg(feature = "async")]
 fn inflating_toward_a_held_frame_never_expires() {
 	let info = Info::timed().with_compression(Compression::Deflate);
 	let producer = track_producer("test", info);
@@ -559,7 +541,6 @@ fn inflating_toward_a_held_frame_never_expires() {
 
 /// The size of `payload` as a frame, for [`group::Producer::poll_ready`], which weighs
 /// nothing else.
-#[cfg(feature = "async")]
 fn frame_info(payload: &bytes::Bytes) -> frame::Info {
 	frame::Info {
 		size: payload.len() as u64,
@@ -569,7 +550,6 @@ fn frame_info(payload: &bytes::Bytes) -> frame::Info {
 
 /// A live group of `frames` numbered frames past its tail, read along by a live reader,
 /// on a track with a handler.
-#[cfg(feature = "async")]
 fn shed_live_group(frames: u32) -> (Producer, Requests, group::Producer, group::Consumer) {
 	let producer = track_producer("test", Info::default());
 	let requests = producer.requests().partial_groups();
@@ -586,7 +566,6 @@ fn shed_live_group(frames: u32) -> (Producer, Requests, group::Producer, group::
 /// its frame is within reach of the flight's fastest rider, and asks a flight of its
 /// own once it is not.
 #[test]
-#[cfg(feature = "async")]
 fn joiners_within_reach_share_one_flight() {
 	let (_producer, requests, live, _reader) = shed_live_group(3_000);
 	let (mut first, mut second) = (live.consume(), live.consume());
@@ -634,7 +613,6 @@ fn joiners_within_reach_share_one_flight() {
 /// The fastest cursor releases the window once. A consumer pin replaces it, and
 /// demotion releases it even if a reader remains.
 #[test]
-#[cfg(feature = "async")]
 fn unread_window_follows_the_fastest_reader() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let _requests = producer.requests().partial_groups();
@@ -671,7 +649,6 @@ fn unread_window_follows_the_fastest_reader() {
 /// paces, so those bytes count as pinned, a reader from before that included. Finishing pins
 /// the whole copy instead, never both.
 #[test]
-#[cfg(feature = "async")]
 fn a_paced_edge_pins_its_unread_window() {
 	let noop = kio::Waiter::noop();
 	let (pool, producer) = pooled(4 * 1024 * 1024);
@@ -709,7 +686,6 @@ fn a_paced_edge_pins_its_unread_window() {
 
 /// Only the last delivery to shed a canonical frame frees its payload.
 #[test]
-#[cfg(feature = "async")]
 fn shed_credits_canonical_payload_once() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let mut live = producer.append_next().unwrap();
@@ -744,7 +720,6 @@ fn shed_credits_canonical_payload_once() {
 /// A flight sheds its front under pool debt like the copy it replays, so a pool far
 /// smaller than one tail holds a live group and its flight near the pool.
 #[test]
-#[cfg(feature = "async")]
 fn pool_debt_sheds_a_flight() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
@@ -789,7 +764,6 @@ fn pool_debt_sheds_a_flight() {
 /// A reader waiting on the flight it asked for still goes stale: its budget gives up on
 /// the group once a newer one supersedes it, though the handler never answered.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_boarding_a_flight_goes_stale() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests().partial_groups();
@@ -815,7 +789,6 @@ fn a_reader_boarding_a_flight_goes_stale() {
 /// other fill does, so a late joiner's replay is not ranked below live
 /// traffic. It asks oldest first whatever the rider's order, since it holds one group.
 #[test]
-#[cfg(feature = "async")]
 fn a_flight_asks_with_its_riders_priority() {
 	let budget = Duration::from_secs(10);
 	let producer = track_producer("test", Info::default());
@@ -861,7 +834,6 @@ fn a_flight_asks_with_its_riders_priority() {
 
 /// Pool debt sheds a flight even once the cached copy of its group was evicted whole.
 #[test]
-#[cfg(feature = "async")]
 fn pool_debt_sheds_a_flight_without_its_cached_group() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
@@ -909,7 +881,6 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 /// A handler that refuses a flight leaves the reader where a track without one does: a
 /// track that opts into refresh asks for a new group, and the read is `Evicted`.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_flight_falls_back_to_refresh() {
 	let producer = track_producer(
 		"test",
@@ -942,7 +913,6 @@ fn a_refused_flight_falls_back_to_refresh() {
 
 /// A full pool can still pay from cold history without throttling a replay.
 #[test]
-#[cfg(feature = "async")]
 fn a_flight_keeps_reading_ahead_with_cold_history() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let mut cold = producer.append_next().unwrap();
@@ -965,7 +935,6 @@ fn a_flight_keeps_reading_ahead_with_cold_history() {
 /// Fresh history is skipped for whole-group eviction. Once a payment reaches flights,
 /// stop counting that history toward the next burst.
 #[test]
-#[cfg(feature = "async")]
 fn a_flight_slows_when_debt_skips_fresh_history() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let mut cold = producer.append_next().unwrap();
@@ -990,7 +959,6 @@ fn a_flight_slows_when_debt_skips_fresh_history() {
 
 /// A burst from upstream must not evict the very frames its rider is catching up on.
 #[test]
-#[cfg(feature = "async")]
 fn a_flight_paces_under_pool_debt() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let requests = producer.requests().partial_groups();
@@ -1034,7 +1002,6 @@ fn a_flight_paces_under_pool_debt() {
 /// A rider that falls off its flight's tail never holds the flight's writer back, and
 /// boards a flight of its own from the frame it fell off at.
 #[test]
-#[cfg(feature = "async")]
 fn a_slow_rider_falls_off_and_flies_on_its_own() {
 	// Long enough that the fast rider reaches the live copy's tail only past the flight's.
 	let (_producer, requests, live, _reader) = shed_live_group(5_000);
@@ -1073,7 +1040,6 @@ fn a_slow_rider_falls_off_and_flies_on_its_own() {
 }
 
 /// A track with untimed frames caching into a pool of `capacity` bytes.
-#[cfg(feature = "async")]
 fn pooled(capacity: u64) -> (cache::Pool, Producer) {
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
 	let producer = Producer::new(
@@ -1088,7 +1054,6 @@ fn pooled(capacity: u64) -> (cache::Pool, Producer) {
 }
 
 /// Write numbered frames `frames` to `group`, each read at once by `reader` if any.
-#[cfg(feature = "async")]
 fn write_numbered(group: &mut group::Producer, frames: std::ops::Range<u32>, mut reader: Option<&mut group::Consumer>) {
 	for index in frames {
 		group.put_unscaled(numbered(index));
@@ -1102,7 +1067,6 @@ fn write_numbered(group: &mut group::Producer, frames: std::ops::Range<u32>, mut
 /// cold group goes (Tier 4), while a copy no flight could refill mid-group keeps its live
 /// group and gives up the cold group first.
 #[test]
-#[cfg(feature = "async")]
 fn read_live_frames_go_before_cold_groups_only_when_reflyable() {
 	const POOL: u64 = 4 * 1024 * 1024;
 	for reflyable in [true, false] {
@@ -1137,7 +1101,6 @@ fn read_live_frames_go_before_cold_groups_only_when_reflyable() {
 /// With room in the pool, a reflyable live group keeps its whole tail: shedding what its
 /// readers took waits for pressure, so a later reader reads it all from the copy.
 #[test]
-#[cfg(feature = "async")]
 fn spare_ram_keeps_a_read_live_tail() {
 	let producer = track_producer("test", None);
 	let _requests = producer.requests().partial_groups();
@@ -1154,7 +1117,6 @@ fn spare_ram_keeps_a_read_live_tail() {
 /// Past its 32 MiB tail with every reader gone, a reflyable copy keeps only its warm head and
 /// a 1 MiB floor from then on, where one no flight could refill keeps the whole tail.
 #[test]
-#[cfg(feature = "async")]
 fn an_unwatched_reflyable_tail_keeps_its_floor() {
 	const MIB: u64 = 1024 * 1024;
 	for reflyable in [true, false] {
@@ -1190,7 +1152,6 @@ fn an_unwatched_reflyable_tail_keeps_its_floor() {
 /// The floor waits for the tail to pass its cap: a copy whose front only a pool shed keeps
 /// growing past the floor once its reader leaves.
 #[test]
-#[cfg(feature = "async")]
 fn a_pool_shed_front_alone_never_sets_the_floor() {
 	const MIB: u64 = 1024 * 1024;
 	let producer = track_producer("test", None);
@@ -1214,7 +1175,6 @@ fn a_pool_shed_front_alone_never_sets_the_floor() {
 /// Tier 3 follows the slowest reader as it moves and leaves, then the floor once none is
 /// left, though it looks for that reader only after one changed.
 #[test]
-#[cfg(feature = "async")]
 fn what_every_reader_took_follows_the_slowest() {
 	let producer = track_producer("test", None);
 	let _requests = producer.requests().partial_groups();
@@ -1252,7 +1212,6 @@ fn what_every_reader_took_follows_the_slowest() {
 /// A copy keeps its warm head once no handler could refill it, since a joiner at frame 0 would
 /// find it evicted rather than board a flight.
 #[test]
-#[cfg(feature = "async")]
 fn a_warm_head_stays_once_no_handler_refills_it() {
 	let (_producer, requests, live, _reader) = shed_live_group(3_000);
 	let handle = live.handle();
@@ -1269,7 +1228,6 @@ fn a_warm_head_stays_once_no_handler_refills_it() {
 /// A reader's view of what a copy holds counts its warm head beside the tail run past the gap
 /// a shed left, never that gap.
 #[test]
-#[cfg(feature = "async")]
 fn content_counts_the_warm_head_and_the_tail() {
 	let (_producer, _requests, live, _reader) = shed_live_group(3_000);
 	let handle = live.handle();
@@ -1303,7 +1261,6 @@ fn only_an_uncompressed_group_refills_mid_group() {
 /// The refresh ratio weighs every byte written past frame 0, so the middle a pool sheds
 /// behind the warm head still counts, and a shed frame 0 still asks a refresh.
 #[test]
-#[cfg(feature = "async")]
 fn the_refresh_ratio_counts_frames_shed_behind_the_warm_head() {
 	const POOL: u64 = 2 * 1024 * 1024;
 	let (_pool, producer) = pooled(POOL);
@@ -1377,7 +1334,6 @@ fn a_warm_head_goes_early_only_when_a_join_would_refresh() {
 /// Joiners a few frames apart share a flight still pending, the later one skipping what it
 /// already read; one further on than [`fill::NEAR`] asks its own.
 #[test]
-#[cfg(feature = "async")]
 fn joiners_a_few_frames_apart_share_a_pending_flight() {
 	let (_producer, requests, live, _reader) = shed_live_group(3_000);
 	let mut first = live.consume();
@@ -1426,7 +1382,6 @@ fn joiners_a_few_frames_apart_share_a_pending_flight() {
 
 /// A later joiner partway through dropping the frames a shared flight started it on below its
 /// own: the flight wrote only its first frame, so the rider holds `own - 4` frames to drop.
-#[cfg(feature = "async")]
 struct StalledRider {
 	_held: (Producer, group::Producer, group::Consumer, group::Consumer),
 	flight: group::Producer,
@@ -1435,7 +1390,6 @@ struct StalledRider {
 	own: u64,
 }
 
-#[cfg(feature = "async")]
 impl StalledRider {
 	fn new() -> Self {
 		let (producer, requests, live, reader) = shed_live_group(3_000);
@@ -1480,7 +1434,6 @@ impl StalledRider {
 /// frame it returns next: a skip to it or below keeps it, a skip past it lands there, and a
 /// range from it yields it once, as on a reader with no flight.
 #[test]
-#[cfg(feature = "async")]
 fn positioning_a_rider_catching_up_keeps_its_own_frame() {
 	type Position = fn(group::Consumer, u64) -> group::Consumer;
 	let cases: [(&str, Position, &[Option<u32>]); 6] = [
@@ -1540,7 +1493,6 @@ fn positioning_a_rider_catching_up_keeps_its_own_frame() {
 /// alike, though the flight has yet to bring the frames it drops first; raising the cap
 /// resumes the catch-up at its own frame.
 #[test]
-#[cfg(feature = "async")]
 fn a_rider_capped_where_it_stands_ends_before_catching_up() {
 	for (case, cap) in [
 		(

@@ -1,7 +1,6 @@
 use super::*;
 use crate::frame::Frame;
 use bytes::Bytes;
-#[cfg(feature = "async")]
 use futures_util::FutureExt;
 
 /// A plain head of `entries` from its group's first object.
@@ -124,7 +123,6 @@ fn a_zero_group_pts_keeps_its_track_scale_and_untimed_stays_unstamped() {
 /// Fields sit beside the frames only from the first fielded one, so every read path
 /// must line them up by index across plain frames and prefetch batches.
 #[test]
-#[cfg(feature = "async")]
 fn object_fields_follow_their_frames_through_every_read() {
 	let pool = cache::Pool::unbounded();
 	let mut group = pooled(&pool, track::Info::default());
@@ -195,7 +193,6 @@ fn object_fields_follow_their_frames_through_every_read() {
 /// A metadata copy keeps each header's object fields, so a relay forwards sparse object
 /// IDs and properties from it as it would from a payload copy.
 #[test]
-#[cfg(feature = "async")]
 fn metadata_headers_keep_their_object_fields() {
 	let pool = cache::Pool::unbounded();
 	let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
@@ -250,7 +247,6 @@ fn metadata_headers_keep_their_object_fields() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn terminal_metadata_stays_charged_after_frames_are_released() {
 	let pool = cache::Pool::unbounded();
 	let mut group = pooled(&pool, track::Info::default());
@@ -273,7 +269,6 @@ fn terminal_metadata_stays_charged_after_frames_are_released() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_leading_gap_may_reach_below_where_the_copy_starts() {
 	for (gap, fetchable) in [(Some(6), true), (Some(4), true), (Some(3), false), (None, false)] {
 		let mut group = Info { start: 0 }.produce_untimed();
@@ -297,7 +292,6 @@ fn a_leading_gap_may_reach_below_where_the_copy_starts() {
 /// Timestamp Object IDs skip the ticks between frames with no gap mark, so a timed copy
 /// never holds a hole: a FETCH judges its missing head by its first ID instead.
 #[test]
-#[cfg(feature = "async")]
 fn a_timed_copy_skips_ids_without_a_hole() {
 	let group = Info { start: 0 }.produce();
 	group
@@ -319,7 +313,6 @@ fn a_timed_copy_skips_ids_without_a_hole() {
 /// reached, and always agrees with deriving every frame's ID from frame 0: across ties,
 /// skipped ticks, a frame still streaming in, and queries that skip several writes.
 #[test]
-#[cfg(feature = "async")]
 fn the_last_timed_id_matches_a_fresh_derivation() {
 	const START: u64 = 1_000;
 	let mut group = Info { start: START }.produce();
@@ -458,7 +451,6 @@ fn frame_slots_are_charged_and_released() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn basic_frame_reading() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "frame0");
@@ -475,7 +467,6 @@ fn basic_frame_reading() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn read_frame_preserves_timestamp() {
 	let mut producer = Info { start: 0 }.produce();
 	let timestamp = Timestamp::from_micros(20_000).unwrap();
@@ -493,7 +484,6 @@ fn read_frame_preserves_timestamp() {
 /// An untimed frame reads back untimed, and still counts as the group's first frame:
 /// an empty group and a group on an untimed track are different answers.
 #[test]
-#[cfg(feature = "async")]
 fn an_untimed_frame_still_starts_the_group() {
 	let mut producer = Info { start: 0 }.produce_untimed();
 	let waiter = kio::Waiter::noop();
@@ -731,7 +721,6 @@ fn a_timed_frame_0_off_its_key_is_refused() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn chunked_frame_reads_whole() {
 	let producer = Info { start: 0 }.produce();
 	let mut frame = producer
@@ -753,7 +742,6 @@ fn chunked_frame_reads_whole() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn chunked_frame_streams_partial() {
 	let producer = Info { start: 0 }.produce();
 	let mut consumer = producer.consume();
@@ -782,7 +770,6 @@ fn chunked_frame_streams_partial() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn group_finish_returns_none() {
 	let producer = Info { start: 0 }.produce();
 	let producer = producer.finish().unwrap();
@@ -832,7 +819,6 @@ fn draining_a_parked_group_does_not_lock_the_backlog() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn abort_propagates() {
 	let producer = Info { start: 0 }.produce();
 	let mut consumer = producer.consume();
@@ -1117,7 +1103,6 @@ fn an_adopted_head_counts_its_slots() {
 /// An adopted head leads the fields and the wire header, whether the header was set
 /// before the adoption or arrives after it.
 #[test]
-#[cfg(feature = "async")]
 fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 	let fields = |id| {
 		Some(Arc::new(super::super::object::Fields {
@@ -1200,7 +1185,6 @@ fn an_adopted_head_keeps_fields_and_the_wire_aligned() {
 /// A head adopted into a copy that already holds its terminal object, and no frame,
 /// leaves the head's last object as the newest data object, not the terminal one.
 #[test]
-#[cfg(feature = "async")]
 fn an_adopted_head_below_a_terminal_object_is_the_last_data() {
 	let head = whole(vec![
 		Entry::plain(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"a")).into(), 0),
@@ -1231,7 +1215,6 @@ fn an_adopted_head_below_a_terminal_object_is_the_last_data() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn drop_unfinished_clears_cached_frames() {
 	let mut writer = Info { start: 0 }.produce();
 	let producer = writer.handle();
@@ -1250,7 +1233,6 @@ fn drop_unfinished_clears_cached_frames() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn drop_finished_keeps_cached_frames() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "data");
@@ -1265,7 +1247,6 @@ fn drop_finished_keeps_cached_frames() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn pending_then_ready() {
 	let mut producer = Info { start: 0 }.produce();
 	let mut consumer = producer.consume();
@@ -1281,7 +1262,6 @@ fn pending_then_ready() {
 }
 
 /// `count` frames of 1 MiB, each naming its index and incompressible.
-#[cfg(feature = "async")]
 fn mebibytes(count: usize) -> Vec<Bytes> {
 	let mut seed = 0x9e37_79b9_7f4a_7c15u64;
 	(0..count)
@@ -1301,7 +1281,6 @@ fn mebibytes(count: usize) -> Vec<Bytes> {
 /// that keeps up reads every frame, a late one gets `Evicted`, and nothing aborts.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn a_long_group_sheds_its_front() {
 	let pool = cache::Pool::unbounded();
 	let mut producer = pooled(&pool, track::Info::default());
@@ -1470,7 +1449,6 @@ fn a_shed_front_no_longer_holds_the_group_whole() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn clone_consumer_independent() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "a");
@@ -1493,7 +1471,6 @@ fn clone_consumer_independent() {
 	assert!(end.is_none());
 }
 
-#[cfg(feature = "async")]
 fn prefetched_consumer(pool: &cache::Pool, max_age: std::time::Duration) -> (Finished, Consumer) {
 	let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 	let track = track::Info::timed().with_max_age(max_age);
@@ -1508,7 +1485,6 @@ fn prefetched_consumer(pool: &cache::Pool, max_age: std::time::Duration) -> (Fin
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn keep_alive_restarts_expiry_within_one_sampled_tick() {
 	let pool = cache::Pool::new(cache::Config::default().with_expiry(std::time::Duration::from_secs(1)));
 	let (producer, consumer) = prefetched_consumer(&pool, std::time::Duration::MAX);
@@ -1529,7 +1505,6 @@ fn keep_alive_restarts_expiry_within_one_sampled_tick() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn keep_alive_keeps_the_counted_access_mean_balanced() {
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(1_000_000));
 	let (producer, consumer) = prefetched_consumer(&pool, std::time::Duration::MAX);
@@ -1552,7 +1527,6 @@ fn keep_alive_keeps_the_counted_access_mean_balanced() {
 
 /// A frame sent from a batch records its access while the group's lock is taken.
 #[test]
-#[cfg(feature = "async")]
 fn keep_alive_and_prefetched_reads_take_no_group_lock() {
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(1_000_000));
 	let (producer, mut consumer) = prefetched_consumer(&pool, std::time::Duration::MAX);
@@ -1573,7 +1547,6 @@ fn keep_alive_and_prefetched_reads_take_no_group_lock() {
 /// A prefetched read refreshes the group's access by whichever of the pool's expiry and the
 /// track's max age is shorter.
 #[test]
-#[cfg(feature = "async")]
 fn prefetch_refresh_honors_the_shorter_window() {
 	let seconds = std::time::Duration::from_secs;
 	for (expiry, max_age) in [(seconds(1), std::time::Duration::MAX), (seconds(30), seconds(1))] {
@@ -1589,7 +1562,6 @@ fn prefetch_refresh_honors_the_shorter_window() {
 /// Reading more than one prefetch batch drains every frame in order across the
 /// batch boundary (the refill starts exactly where the previous batch ended).
 #[test]
-#[cfg(feature = "async")]
 fn read_frame_crosses_prefetch_batches() {
 	let n = Prefetch::CAP * 3 + 5;
 	let mut producer = Info { start: 0 }.produce();
@@ -1641,7 +1613,6 @@ fn a_group_places_a_time_only_once_it_passes_it_or_finishes() {
 /// (the cache's expiry or byte target), and one that stopped short gets that abort. The
 /// producer's total stays available on `frame_count`.
 #[test]
-#[cfg(feature = "async")]
 fn finished_answers_for_the_cursor() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "a");
@@ -1679,7 +1650,6 @@ fn finished_answers_for_the_cursor() {
 /// does not make `finished` report the cursor evicted.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn finished_counts_prefetched_frames_as_read() {
 	let mut producer = Info { start: 0 }.produce();
 	let frames = mebibytes(36);
@@ -1706,7 +1676,6 @@ fn finished_counts_prefetched_frames_as_read() {
 
 /// `next_frame` drains frames a prior `read_frame` prefetched, preserving order.
 #[test]
-#[cfg(feature = "async")]
 fn interleave_read_and_next_frame() {
 	let mut producer = Info { start: 0 }.produce();
 	for i in 0..5u8 {
@@ -1733,7 +1702,6 @@ fn interleave_read_and_next_frame() {
 /// A `read_frame` whose index sits past the buffered frames (cleared by an abort)
 /// must surface the error, not panic on an out-of-range `range(local..)`.
 #[test]
-#[cfg(feature = "async")]
 fn read_frame_past_cleared_frames_does_not_panic() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "a");
@@ -1760,7 +1728,6 @@ fn read_frame_past_cleared_frames_does_not_panic() {
 /// modified; a guard dropped untouched wakes nobody and the reader would
 /// stall until the frame completed.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn chunk_write_wakes_parked_reader() {
 	let producer = Info { start: 0 }.produce();
 	let mut consumer = producer.consume();
@@ -1786,7 +1753,6 @@ async fn chunk_write_wakes_parked_reader() {
 /// Each frame is stamped when its last byte lands, whichever way it is written, and
 /// readers see that stamp however late they read.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn frames_carry_when_they_landed() {
 	use std::time::Duration;
 
@@ -1830,7 +1796,6 @@ async fn frames_carry_when_they_landed() {
 /// A group is stamped when it is created here, and a reader pulling it late from its track
 /// still sees that stamp.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn groups_carry_when_they_landed() {
 	let start = kio::clock::now();
 	let alone = Info { start: 0 }.produce();
@@ -1874,7 +1839,6 @@ fn create_frame_converts_mismatched_scale() {
 /// A group can start partway in, so a route can serve the tail of a group whose
 /// head came from somewhere else.
 #[test]
-#[cfg(feature = "async")]
 fn start_at_starts_the_group_later() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.start_at(3).unwrap();
@@ -1902,7 +1866,6 @@ fn start_at_starts_the_group_later() {
 /// Seeking to the group's first available frame is how a front's pump picks up
 /// the tail; a lower index clamps up rather than failing.
 #[test]
-#[cfg(feature = "async")]
 fn start_at_clamps_up_to_the_first_frame() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.start_at(3).unwrap();
@@ -1920,7 +1883,6 @@ fn start_at_clamps_up_to_the_first_frame() {
 /// A range ends the read cleanly at its end, and moving it re-offers the frames still cached
 /// behind that, from where the read got to.
 #[test]
-#[cfg(feature = "async")]
 fn frame_ranges_preserve_progress_and_make_inclusion_explicit() {
 	use std::ops::Bound::{self, Excluded, Included, Unbounded};
 	type Moves<'a> = &'a [((Bound<u64>, Bound<u64>), &'a [u8])];
@@ -1953,7 +1915,6 @@ fn frame_ranges_preserve_progress_and_make_inclusion_explicit() {
 /// An exclusive cap at 0 is the empty range: no frame is delivered, and raising
 /// it re-offers the held frames.
 #[test]
-#[cfg(feature = "async")]
 fn end_at_zero_is_empty() {
 	let mut producer = Info { start: 0 }.produce();
 	producer.put_at(0, "x");
@@ -2048,7 +2009,6 @@ fn frame_is_charged_as_written() {
 /// An open frame still reads its group: which one it is, how many frames it holds,
 /// and whether anyone reads it. Finishing the frame hands the same writer back.
 #[test]
-#[cfg(feature = "async")]
 fn an_open_frame_reads_its_group() {
 	let mut producer = Info { start: 3 }.produce();
 	producer.put_at(0, "a");
@@ -2210,7 +2170,6 @@ fn a_large_frame_allocates_one_segment_ahead() {
 /// A prefetched batch mixing small and segmented frames hands each one out intact,
 /// whether it is read whole, streamed, or read as stored for the wire.
 #[test]
-#[cfg(feature = "async")]
 fn a_batch_mixes_segmented_frames() {
 	let mut group = Info { start: 0 }.produce();
 	let payloads: Vec<Bytes> = (0..Prefetch::CAP)
@@ -2321,7 +2280,6 @@ fn a_deflate_header_opens_before_its_payload_slice() {
 /// frame 0 was shed gets `Evicted`.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn a_long_compressed_group_sheds_its_front() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -2360,7 +2318,6 @@ fn a_long_compressed_group_sheds_its_front() {
 /// reader takes the stored slice.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn a_copy_shed_before_inflating_continues_no_plain_reader() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -2381,7 +2338,6 @@ fn a_copy_shed_before_inflating_continues_no_plain_reader() {
 }
 
 /// Bytes inflated on this thread while `run` ran, and what it returned.
-#[cfg(feature = "async")]
 fn inflating<T>(run: impl FnOnce() -> T) -> (u64, T) {
 	let before = flate::INFLATED.get();
 	let res = run();
@@ -2389,7 +2345,6 @@ fn inflating<T>(run: impl FnOnce() -> T) -> (u64, T) {
 }
 
 /// A group receiving the slices of `frames` as a session does, each written by [`receive`].
-#[cfg(feature = "async")]
 fn slices(frames: &[Bytes]) -> Vec<frame::Object> {
 	let mut source = compressed_group(&cache::Pool::unbounded());
 	let mut raw = source.consume().compressed();
@@ -2405,7 +2360,6 @@ fn slices(frames: &[Bytes]) -> Vec<frame::Object> {
 }
 
 /// Receive one stored slice into `group`.
-#[cfg(feature = "async")]
 fn receive(group: Producer, slice: &frame::Object) -> Producer {
 	let header = frame::Header {
 		info: untimed(slice.payload.len()),
@@ -2421,7 +2375,6 @@ fn receive(group: Producer, slice: &frame::Object) -> Producer {
 /// the dropped part, one past slices nobody inflated, and one arriving later are all evicted,
 /// a raw reader reads on, and the stranded plain copy frees its frames and decoder.
 #[test]
-#[cfg(feature = "async")]
 fn shedding_a_received_group_inflates_nothing() {
 	let frames: Vec<_> = (0..12).map(verbose).collect();
 	let slices = slices(&frames);
@@ -2466,7 +2419,6 @@ fn shedding_a_received_group_inflates_nothing() {
 /// A plain reader at the end of a finished compressed group reads a clean end, whether it took
 /// every frame before the cache freed them or skipped slices shed uninflated.
 #[test]
-#[cfg(feature = "async")]
 fn a_plain_reader_at_the_end_of_a_shed_group_ends_cleanly() {
 	let frames: Vec<_> = (0..3).map(verbose).collect();
 	let slices = slices(&frames);
@@ -2501,7 +2453,6 @@ fn a_plain_reader_at_the_end_of_a_shed_group_ends_cleanly() {
 /// keeps up reads every frame, and one left behind is evicted.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn a_long_received_group_inflates_only_what_is_read() {
 	let frames = mebibytes(40);
 	let slices = slices(&frames);
@@ -2532,7 +2483,6 @@ fn a_long_received_group_inflates_only_what_is_read() {
 /// A plain read far past the inflated copy inflates its way there a bounded batch per poll,
 /// waking itself between them, however it reads.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_read_inflates_a_bounded_batch_per_poll() {
 	type Read = fn(&mut Consumer, &kio::Waiter) -> Poll<Result<usize>>;
 	let reads: [(&str, usize, Read); 3] = [
@@ -2590,7 +2540,6 @@ fn a_late_read_inflates_a_bounded_batch_per_poll() {
 /// A slice that fails to inflate ends a read still short of its frame, rather than waking it
 /// to try again.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_read_fails_on_a_malformed_slice_before_it() {
 	let mut slices = slices(&(0..4).map(|_| Bytes::from(vec![0; 1 << 20])).collect::<Vec<_>>());
 	slices[1].inflated = Some((1 << 20) - 1);
@@ -2619,7 +2568,6 @@ fn a_late_read_fails_on_a_malformed_slice_before_it() {
 /// Slices a plain read took count as taken only once inflated, so memory pressure never sheds
 /// what the fastest reader is still inflating.
 #[test]
-#[cfg(feature = "async")]
 fn slices_being_inflated_are_not_taken_yet() {
 	let frames: Vec<_> = (0..4).map(verbose).collect();
 	let mut group = compressed_group(&cache::Pool::unbounded());
@@ -2644,7 +2592,6 @@ fn slices_being_inflated_are_not_taken_yet() {
 
 /// The inflated copy charges each frame's slot, so empty frames count toward its tail.
 #[test]
-#[cfg(feature = "async")]
 fn the_inflated_copy_charges_its_slots() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -2659,7 +2606,6 @@ fn the_inflated_copy_charges_its_slots() {
 
 /// A group of four frames whose slices are all inflated, with the pace each frame ends at.
 /// No reader took any, so nothing is owed to the pace yet.
-#[cfg(feature = "async")]
 fn inflated_group(pool: &cache::Pool) -> (Producer, Arc<Plain>, Vec<u64>) {
 	let mut group = compressed_group(pool);
 	for index in 0..4 {
@@ -2677,7 +2623,6 @@ fn inflated_group(pool: &cache::Pool) -> (Producer, Arc<Plain>, Vec<u64>) {
 /// A taken-frame shed drops the inflated frames of the slices a reader took along with the
 /// slices, and stops at the first frame that reader has yet to take.
 #[test]
-#[cfg(feature = "async")]
 fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 	let pool = cache::Pool::unbounded();
 	let (group, plain, ends) = inflated_group(&pool);
@@ -2708,7 +2653,6 @@ fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 /// A copy whose content other copies share leaves the inflated frames alone: a sibling's
 /// reader, on its own pace scale, may still be owed them, and cannot inflate them again.
 #[test]
-#[cfg(feature = "async")]
 fn a_taken_shed_leaves_inflated_frames_shared_content_holds() {
 	let pool = cache::Pool::unbounded();
 	let (group, plain, ends) = inflated_group(&pool);
@@ -2723,7 +2667,6 @@ fn a_taken_shed_leaves_inflated_frames_shared_content_holds() {
 /// Once a job that pinned frames from a reclaim is done, the edge lists again for them, even
 /// when every slice they came from is shed and its reader's progress shows nothing new.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_job_relists_the_frames_it_pinned() {
 	let pool = cache::Pool::unbounded();
 	let cache = cache::Track::new(
@@ -2759,7 +2702,6 @@ fn a_finished_job_relists_the_frames_it_pinned() {
 /// job reads them back once the group's guard is released, after its slices were counted
 /// taken, and a later reader reaches the rest only once the job is done.
 #[test]
-#[cfg(feature = "async")]
 fn a_taken_shed_leaves_the_frames_of_a_job_in_flight() {
 	let pool = cache::Pool::unbounded();
 	let (group, plain, ends) = inflated_group(&pool);
@@ -2781,7 +2723,6 @@ fn a_taken_shed_leaves_the_frames_of_a_job_in_flight() {
 /// inflated bytes, and the copy sheds what the reader took past its tail.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
-#[cfg(feature = "async")]
 fn a_batch_of_large_compressible_frames_stays_in_the_tail() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -2806,7 +2747,6 @@ fn a_batch_of_large_compressible_frames_stays_in_the_tail() {
 /// Every group starts cold even when a finished encoder is reused. Open groups
 /// keep independent windows, and aborting one does not consume another's spare.
 #[test]
-#[cfg(feature = "async")]
 fn reused_encoders_start_independent_group_streams() {
 	let pool = cache::Pool::unbounded();
 	let account = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
@@ -2852,7 +2792,6 @@ fn reused_encoders_start_independent_group_streams() {
 /// A compressed group stores DEFLATE slices, hands plain readers the frames as written
 /// from one shared inflated copy, and hands egress the slices with their sizes.
 #[test]
-#[cfg(feature = "async")]
 fn compressed_group_stores_slices_and_inflates_once() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -2938,7 +2877,6 @@ fn compressed_group_stores_slices_and_inflates_once() {
 /// sizes, so its plain readers inflate the group from its first frame; a plain head is
 /// not its form and stays out.
 #[test]
-#[cfg(feature = "async")]
 fn a_compressed_group_adopts_a_compressed_head() {
 	let pool = cache::Pool::unbounded();
 	let fail = |group: &mut Producer| {
@@ -2989,7 +2927,6 @@ fn take_slices(group: &Handle, last: usize) -> Inflate {
 /// group's eviction size and the inflating reader's stats once, and a reader that took
 /// its slices before a release bills nothing after it.
 #[test]
-#[cfg(feature = "async")]
 fn inflation_is_shared_and_stops_at_release() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let meter = registry.publisher_meter(crate::Path::from_static("demo"), &stats::Tier::default());
@@ -3082,7 +3019,6 @@ fn inflation_is_shared_and_stops_at_release() {
 /// whole frames or streams them; one handed out and never read counts nothing, and a clone
 /// of a handed-out consumer never counts it again.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_counts_with_its_first_counted_frame() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let metered = || {
@@ -3123,7 +3059,6 @@ fn a_group_counts_with_its_first_counted_frame() {
 /// A compressed group meters `bytes` as stored, whether a frame is written whole, in a
 /// batch, or in chunks.
 #[test]
-#[cfg(feature = "async")]
 fn compressed_writes_meter_the_stored_bytes() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let metered = || {
@@ -3162,7 +3097,6 @@ fn compressed_writes_meter_the_stored_bytes() {
 /// Shedding every inflated frame frees the deque that held them, keeping the decoder
 /// for the frames still to come.
 #[test]
-#[cfg(feature = "async")]
 fn shedding_every_inflated_frame_frees_its_slots() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -3202,7 +3136,6 @@ fn shedding_an_adopted_head_frees_its_slots() {
 /// The codec state counts toward the pool while it lives: the encoder moves to its
 /// track when the group finishes, and a decoder drops when the last frame inflates.
 #[test]
-#[cfg(feature = "async")]
 fn codec_state_is_billed_while_held() {
 	let pool = cache::Pool::unbounded();
 	let mut group = compressed_group(&pool);
@@ -3667,7 +3600,6 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 /// Reading the last object of a sparse replacement advances its cursor before
 /// rejecting it. Even a reader already holding a full prefetch must see the error.
 #[test]
-#[cfg(feature = "async")]
 fn a_sparse_replacement_cannot_end_a_batch_cleanly() {
 	let routes = crate::model::resume::Producer::new();
 	let broadcast = Arc::new(crate::broadcast::Info::default());
@@ -3761,7 +3693,6 @@ fn batch_limits_and_empty_writes_leave_the_cursor_alone() {
 	group.write_batch(&[]).unwrap();
 	assert!(!wake.take());
 	assert!(!group.handle.is_started());
-	#[cfg(feature = "async")]
 	assert!(reader.poll_wire(&waiter).is_pending());
 
 	group.write_batch(&[frame.clone(), frame.clone()]).unwrap();
@@ -3793,7 +3724,6 @@ fn batch_limits_and_empty_writes_leave_the_cursor_alone() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn batch_cancellation_clears_only_after_polling() {
 	let group = Info { start: 0 }.produce();
 	let mut reader = group.consume();
@@ -3812,7 +3742,6 @@ async fn batch_cancellation_clears_only_after_polling() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn batch_writes_validate_the_whole_slice_and_restamp_each_frame() {
 	let frames: Vec<_> = (0..40u8)
 		.map(|i| Frame::new(Timestamp::from_micros(u64::from(i) * 1000).unwrap(), vec![i]))
@@ -3904,7 +3833,6 @@ fn batch_errors_follow_the_reader_once_across_methods() {
 		deferred().poll_finished(&waiter),
 		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
 	));
-	#[cfg(feature = "async")]
 	assert!(matches!(
 		deferred().poll_read_objects(&waiter, &mut arrayvec::ArrayVec::<_, 1>::new()),
 		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
@@ -3922,7 +3850,6 @@ fn batch_errors_follow_the_reader_once_across_methods() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 #[cfg_attr(miri, ignore = "compresses a 32 MiB frame")]
 fn batch_keeps_a_final_incompressible_frame_at_the_cap() {
 	let payload = Bytes::from(mebibytes(32).concat());
@@ -3945,7 +3872,6 @@ fn batch_keeps_a_final_incompressible_frame_at_the_cap() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn batch_ingress_records_live_timing() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let scope = registry

@@ -272,14 +272,14 @@ impl Contents {
 }
 
 /// The actual weak-index/strong-frame ownership used by canonical cache accounting.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) struct StorageBench {
 	content: Arc<Content>,
 	_owners: Vec<Vec<frame::Shared>>,
 	_charge: cache::Charge,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl StorageBench {
 	#[cfg(feature = "_fuzz")]
 	pub(crate) fn group_heap(live: fn() -> usize) -> (usize, u64) {

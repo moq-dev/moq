@@ -24,7 +24,7 @@ test = []
 anyhow = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
-kio = { workspace = true, features = ["async", "runtime"] }
+kio = { workspace = true, features = ["runtime"] }
 kuic-sock = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

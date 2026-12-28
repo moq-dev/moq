@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A test side may decline a moq-transport extension through moq-net's hidden doors, and
 //! then connects as a peer that does not speak it.
 //!

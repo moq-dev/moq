@@ -152,7 +152,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	///
 	/// Fails with the subscription's error, such as a refused or missing track, on that same
 	/// subscription a read would use: no second request, and no window between them.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
 		Poll::Ready(Ok(std::task::ready!(self.track.poll_ordered(waiter))?.info().clone()))
 	}
@@ -165,7 +165,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// before taking the next. A group that fails, whatever with, or holds a frame that fails to
 	/// decode, resynchronizes from a later snapshot (logging a warning); only the track's own error,
 	/// or a value that fails to deserialize as `T`, ends the reader.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		self.poll_read(waiter, false)
 	}
@@ -177,7 +177,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// a subsequent `next` resumes after it. On a scale-less track `at` is the group key. A frame
 	/// that fails to decode drops its whole group, frames already applied included, and the read
 	/// waits for the next snapshot.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_latest(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		self.poll_read(waiter, true)
 	}

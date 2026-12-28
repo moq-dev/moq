@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A lite-07 relay whose viewers' ranges, merged, outgrow one message asks its upstream for a
 //! covering superset rather than give back the copy every viewer reads through.
 

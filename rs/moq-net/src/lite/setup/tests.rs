@@ -74,7 +74,6 @@ fn fields_round_trip() {
 /// draft makes such a publisher reset any Probe Stream a subscriber opens. It
 /// must advertise `None` so the subscriber never opens one.
 #[test]
-#[cfg(feature = "async")]
 fn detect_reports_nothing_without_stats() {
 	use crate::lite::test_transport::{SinkSession, SinkStats};
 	let session = SinkSession::new(Default::default()).with_stats(SinkStats::default());
@@ -87,7 +86,6 @@ fn detect_reports_nothing_without_stats() {
 /// Either metric alone is enough to report, since the two PROBE fields are
 /// independent on the wire.
 #[test]
-#[cfg(feature = "async")]
 fn detect_reports_with_either_metric() {
 	use crate::lite::test_transport::{SinkSession, SinkStats};
 
@@ -109,7 +107,6 @@ fn detect_reports_with_either_metric() {
 /// A sender probes to the peer's target as well as its own, so it promises the peer
 /// `Increase`. Without one, `detect_reports_with_either_metric` stays at `Report`.
 #[test]
-#[cfg(feature = "async")]
 fn a_sender_advertises_increase() {
 	use crate::lite::test_transport::{SinkSession, SinkStats};
 

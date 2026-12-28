@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A subscriber hears its publisher's answer, such as `SUBSCRIBE_OK`, on a track with no group yet,
 //! which nothing else tells from groups on their way.
 

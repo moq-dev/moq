@@ -149,6 +149,10 @@ biome-fix *args:
     uv run --no-project python sh/js/install.py update
     sh/js/biome.sh --write {{ args }}
 
+# Check the Rattle crates: their published MIR on any host, and their proofs on Linux.
+rattle:
+    sh/rattle.sh
+
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":
     sh/dispatch.sh fix "$BASE"

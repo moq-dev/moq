@@ -1,0 +1,829 @@
+-- The goals of prefixes, and of sets of them.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Prefix ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.contracts use option-Option-impl-PartialEq-members, str-traits-impl-PartialEq-for-str-members
+from Rattle.core.crate.declarations use str-RefStr-Value
+from Rattle.core.specs.Lemmas.Traits.Calls use each_call
+from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, text_total
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Sequences.Search use Finds
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, nat_cmp
+use Rattle.kixel_net.crate.needs as needs
+from Rattle.kixel_net.specs.Lemmas.Prefix use by_order_total, spelled, starts_itself
+from Rattle.kixel_net.specs.Lemmas.Sets use
+    CoveredBy, Sweep, ascending, both_grant, deeper, deeper_end, deeper_hit, deeper_limit, deeper_next, deeper_start, grants_append,
+    grants_at, grants_beneath, grants_last, grants_moved, is_false, reaches_next, reaches_none, reduced_sorted, same_bool, search_hit,
+    search_miss, searched, seen, sweep_keep, sweep_skip, within, within_next, within_none
+from Rattle.kixel_net.specs.Lemmas.Steps use
+    Whole, contained_front, cuts_start, descends, few_names, not_contained, order_greater, order_less, order_longer, order_next, placed, rest_is, rest_next, rest_order, rest_start, seen_here, seen_other, seen_same, starts_other, starts_same,
+    whole_next, whole_rest, whole_start
+from Rattle.kixel_net.specs.Prefix use
+    Reduced, Segments, all_segments, by_order, grants, has_member, is_prefix, order, reaches, seen_from, starts_with
+from Rattle.kixel_net.types use prefix-Prefix as PrefixValue
+from Rattle.paths.specs use Yields, aligned, cuts_left, escapes, joined, left, names, names_left, parts_left
+from Rattle.paths.specs.Lemmas.Segments use next_cuts, end_cuts, end_names, names_joins, has_name, names_normal, next_empty, next_name, start_names
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, get_elem?-eq-none, length, length-eq-zero_iff, lengths, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Text : Type 0
+Text = List ℕ
+
+-- How `==` compares two texts, and two that may be missing.
+abbrev text_eq : Text → Text → Bool
+text_eq a b = is_eq (list_cmp nat_cmp a b)
+
+abbrev maybe_eq {𝓁} : Option (RefValue Text) → Option (RefValue Text) → Bool
+maybe_eq = (option-Option-impl-PartialEq-members {𝓁} str-RefStr-Value (str-traits-impl-PartialEq-for-str-members {𝓁})).eq
+
+text_same : (a b : Text) → text_eq a b ≡ true → a ≡ b
+text_same a b is = same_if_list_cmp nat_cmp a b (by_answer (list_cmp nat_cmp a b) is) (λ x y e. grind only e)
+  where
+    by_answer : (it : Ordering) → is_eq it ≡ true → it ≡ Equal
+    by_answer Equal _ = refl
+    by_answer Less is = absurd (grind only is)
+    by_answer Greater is = absurd (grind only is)
+
+text_differs : (a b : Text) → text_eq a b ≡ false → ¬ (a ≡ b)
+text_differs a b is same =
+    let equal : text_eq a b ≡ true = ap (λ it. is_eq (list_cmp nat_cmp a it)) (sym same) ∙ ap is_eq (equals_itself text_total a) in
+    grind only (is, equal)
+
+false_is_not_true : ¬ (false ≡ true)
+false_is_not_true is = grind only is
+
+-- ---- Each walk over the parts
+
+pub prefix-Prefix-impl-Default-default-invariant_of-result {𝓁} : needs.prefix-Prefix-impl-Default-default-invariant_of-result-goal {𝓁}
+unfolding is_prefix
+prefix-Prefix-impl-Default-default-invariant_of-result known = grind auto
+
+pub prefix-impl-Prefix-all-invariant_of-result {𝓁} : needs.prefix-impl-Prefix-all-invariant_of-result-goal {𝓁}
+unfolding is_prefix
+prefix-impl-Prefix-all-invariant_of-result known = grind auto
+
+pub prefix-next_named-returns-then-not-is_empty-clause-next {𝓁} : needs.prefix-next_named-returns-then-not-is_empty-clause-next-goal {𝓁}
+prefix-next_named-returns-then-not-is_empty-clause-next k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+        λ is. grind only (k.is_empty.ensures.value, k.if-not-is_empty.is, is) in
+    k.loop-parts.invariant.1 ∙ next_name _ _ _ step full
+      ∙ ap (λ it. k.in-Some.field-0.now ∷ names_left it.rest) (sym k.end-parts)
+
+pub prefix-next_named-loop-parts-preserved {𝓁} : needs.prefix-next_named-loop-parts-preserved-goal {𝓁}
+prefix-next_named-loop-parts-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let empty : length k.in-Some.field-0.now ≡ 0 = grind only (k.is_empty.ensures.value, k.if-not-is_empty.is) in
+    (grind auto, k.loop-parts.invariant.1 ∙ next_empty _ _ _ step empty)
+
+pub prefix-next_named-returns-clause-next {𝓁} : needs.prefix-next_named-returns-clause-next-goal {𝓁}
+prefix-next_named-returns-clause-next k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    k.loop-parts.invariant.1 ∙ end_names _ _ step
+
+pub prefix-beneath-returns-then-not-eq {𝓁} : needs.prefix-beneath-returns-then-not-eq-goal {𝓁}
+unfolding starts_with
+prefix-beneath-returns-then-not-eq k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+        λ is. grind only (k.is_empty.ensures.value, k.if-not-is_empty.is, is) in
+    let theirs = next_name _ _ _ step full in
+    sym (k.loop-segment.invariant.1 ∙ (λ at. starts_with (k.next_named.ensures.next at) (theirs at))
+      ∙ go k.next_named.result (sym k.eq.ensures.value ∙ k.if-not-eq.is))
+  where
+    go : (found : Option (RefValue Text))
+        → maybe_eq {𝓁} found (some k.in-Some.field-0) ≡ false
+        → starts_with (elim found [ none ↦ [] | some it ↦ it.now ∷ names_left k.borrow-next_named.new.rest ])
+            (k.in-Some.field-0.now ∷ names_left k.borrow-next.new.rest) ≡ false
+    go none _ = refl
+    go (some it) not = starts_other it.now k.in-Some.field-0.now (names_left k.borrow-next_named.new.rest)
+        (names_left k.borrow-next.new.rest) (text_differs it.now k.in-Some.field-0.now (grind only not))
+
+pub prefix-beneath-loop-segment-preserved {𝓁} : needs.prefix-beneath-loop-segment-preserved-goal {𝓁}
+prefix-beneath-loop-segment-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    elim k.not-then-not-is_empty.branch [
+      | inl way ↦
+          let empty : length k.in-Some.field-0.now ≡ 0 = grind only (k.is_empty.ensures.value, way.if-not-is_empty.is) in
+          (grind auto, k.loop-segment.invariant.1
+            ∙ (λ at. starts_with (names_left (sym way.path-is at).rest) (next_empty _ _ _ step empty at)))
+      | inr way ↦
+          let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+              λ is. grind only (k.is_empty.ensures.value, way.if-not-is_empty.is, is) in
+          let theirs = next_name _ _ _ step full in
+          (grind auto,
+           k.loop-segment.invariant.1 ∙ (λ at. starts_with (way.next_named.ensures.next at) (theirs at))
+             ∙ go (names_left way.borrow-next_named.new.rest) (names_left k.borrow-next.new.rest) k.in-Some.field-0
+                 way.next_named.result (sym way.eq.ensures.value ∙ way.if-not-eq.is)
+             ∙ ap (λ it. starts_with (names_left it.rest) (names_left k.borrow-next.new.rest)) (sym way.path-is))
+    ]
+  where
+    go : (ours theirs : Segments) (segment : RefValue Text) (found : Option (RefValue Text))
+        → maybe_eq {𝓁} found (some segment) ≡ true
+        → starts_with (elim found [ none ↦ [] | some it ↦ it.now ∷ ours ]) (segment.now ∷ theirs) ≡ starts_with ours theirs
+    go _ _ _ none is = absurd (false_is_not_true is)
+    go ours theirs segment (some it) is =
+        ap (λ first. starts_with (first ∷ ours) (segment.now ∷ theirs)) (text_same it.now segment.now (grind only is))
+          ∙ starts_same segment.now ours theirs
+
+pub prefix-beneath-returns {𝓁} : needs.prefix-beneath-returns-goal {𝓁}
+unfolding starts_with
+prefix-beneath-returns k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    sym (k.loop-segment.invariant.1 ∙ ap (starts_with (names_left k.loop-segment.path.rest)) (end_names _ _ step)
+      ∙ go (names_left k.loop-segment.path.rest))
+  where
+    go : (path : Segments) → starts_with path [] ≡ true
+    go [] = refl
+    go (_ ∷ _) = refl
+
+pub prefix-depth-loop-depth-preserved {𝓁} : needs.prefix-depth-loop-depth-preserved-goal {𝓁}
+prefix-depth-loop-depth-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let few = few_names k.args.path.now in
+    let was = k.loop-depth.invariant in
+    let fits = k.ranges.path-facts in
+    let sum = k.saturating_add-depth.ensures in
+    let left : length (names_left k.loop-depth.iterator.rest) ≤ suc (length (names_left k.borrow-next.new.rest)) =
+        go step in
+    grind auto
+  where
+    go : Yields k.loop-depth.iterator.rest (some k.in-Some.field-0) k.borrow-next.new.rest
+        → length (names_left k.loop-depth.iterator.rest) ≤ suc (length (names_left k.borrow-next.new.rest))
+    go step = by_length (eqb (length k.in-Some.field-0.now) 0) refl
+      where
+        by_length : (empty : Bool) → eqb (length k.in-Some.field-0.now) 0 ≡ empty
+            → length (names_left k.loop-depth.iterator.rest) ≤ suc (length (names_left k.borrow-next.new.rest))
+        by_length true is = let same = ap length (next_empty _ _ _ step (grind only is)) in omega
+        by_length false is = let same = ap length (next_name _ _ _ step (λ e. grind only (is, e))) in omega
+
+pub prefix-depth-returns {𝓁} : needs.prefix-depth-returns-goal {𝓁}
+prefix-depth-returns k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    let gone = ap length (end_names _ _ step) in
+    let was = k.loop-depth.invariant in
+    omega
+
+-- ---- A prefix as seen from a root
+
+pub prefix-impl-Prefix-rebase-loop-theirs-init {𝓁} : needs.prefix-impl-Prefix-rebase-loop-theirs-init-goal {𝓁}
+prefix-impl-Prefix-rebase-loop-theirs-init k =
+    let whole = whole_start k.deref.result (rw (sym k.deref.ensures.value) at k.ranges.self-invariant.canonical) in
+    let short : left (cond (eqb (length k.deref.result.now) 0) none (some k.deref.result)) ≤ suc 4096 =
+        grind (k.deref.ensures.value, k.ranges.self-invariant.bounded) in
+    (k.parts-mine.ensures.finite, rw (sym k.parts-mine.ensures.value) at whole,
+     rw (sym k.parts-mine.ensures.value) at short,
+     (λ at. seen_from (names (sym k.deref.ensures.value at)) (names k.args.root.now))
+       ∙ (λ at. seen_from (sym k.parts-mine.ensures.cuts at) (sym k.parts.ensures.cuts at)))
+
+pub prefix-impl-Prefix-rebase-loop-theirs-preserved {𝓁} : needs.prefix-impl-Prefix-rebase-loop-theirs-preserved-goal {𝓁}
+prefix-impl-Prefix-rebase-loop-theirs-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let empty : length k.in-Some.field-0.now ≡ 0 = grind only (k.is_empty.ensures.value, k.if-is_empty.is) in
+    let (finite, whole, short, same) = k.loop-theirs.invariant in
+    (finite, whole, short, same ∙ ap (seen_from (names_left k.loop-theirs.mine.rest)) (next_empty _ _ _ step empty))
+
+pub prefix-impl-Prefix-rebase-returns-in-None {𝓁} : needs.prefix-impl-Prefix-rebase-returns-in-None-goal {𝓁}
+unfolding seen_from Rattle.paths.specs.named Rattle.paths.specs.cuts
+prefix-impl-Prefix-rebase-returns-in-None k =
+    let ours = (rw k.in-None.is at k.next-2.ensures.value).lower in
+    let (_, _, _, same) = k.loop-theirs.invariant in
+    ap (λ it. some (names it)) k.all.ensures.value
+      ∙ sym (same ∙ ap (λ it. seen_from it (names_left k.loop-theirs.theirs-iterator.rest)) (end_names _ _ ours))
+
+pub prefix-impl-Prefix-rebase-returns-else-eq {𝓁} : needs.prefix-impl-Prefix-rebase-returns-else-eq-goal {𝓁}
+prefix-impl-Prefix-rebase-returns-else-eq k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+        λ is. grind only (k.is_empty.ensures.value, k.if-is_empty.is, is) in
+    let (_, whole, _, same) = k.loop-theirs.invariant in
+    let (_, ours, _) = whole_next _ _ _ (rw k.in-Some-next.is at k.next-2.ensures.value).lower whole in
+    sym (same ∙ (λ at. seen_from (ours at) (next_name _ _ _ step full at))
+      ∙ seen_other _ _ _ _ (text_differs _ _ (sym k.eq.ensures.value ∙ k.if-eq.is)))
+
+pub prefix-impl-Prefix-rebase-loop-theirs-preserved-2 {𝓁} : needs.prefix-impl-Prefix-rebase-loop-theirs-preserved-2-goal {𝓁}
+prefix-impl-Prefix-rebase-loop-theirs-preserved-2 k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let mine = (rw k.in-Some-next.is at k.next-2.ensures.value).lower in
+    let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+        λ is. grind only (k.is_empty.ensures.value, k.if-is_empty.is, is) in
+    let (finite, whole, short, same) = k.loop-theirs.invariant in
+    let less = parts_left.shrinks k.loop-theirs.mine k.in-Some-next.field-0 k.borrow-next-2.new
+        (rw k.in-Some-next.is at k.next-2.ensures.value) finite in
+    let (_, ours, after) = whole_next _ _ _ mine whole in
+    let equal : k.in-Some-next.field-0.now ≡ k.in-Some.field-0.now =
+        text_same _ _ (sym k.eq.ensures.value ∙ k.if-eq.is) in
+    (grind auto, after, omega,
+     same ∙ (λ at. seen_from (ours at) (next_name _ _ _ step full at))
+       ∙ ap (λ it. seen_from (it ∷ names_left k.borrow-next-2.new.rest) (k.in-Some.field-0.now ∷ names_left k.borrow-next.new.rest)) equal
+       ∙ seen_same _ _ _)
+
+pub prefix-impl-Prefix-rebase-invariant_of-result {𝓁} : needs.prefix-impl-Prefix-rebase-invariant_of-result-goal {𝓁}
+prefix-impl-Prefix-rebase-invariant_of-result k =
+    let (_, whole, short, _) = k.loop-theirs.invariant in
+    let there = sym k.rest.ensures.value ∙ k.in-Some-rest.is in
+    let is = whole_rest k.in-Some-rest.field-0 (rw there at whole) in
+    let fits : suc (length k.in-Some-rest.field-0.now) ≤ suc 4096 = rw there at short in
+    record {
+      canonical = ap is_prefix k.to_owned.ensures.value ∙ is;
+      bounded = grind only (k.to_owned.ensures.value, fits);
+    }
+
+pub prefix-impl-Prefix-rebase-returns {𝓁} : needs.prefix-impl-Prefix-rebase-returns-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named
+prefix-impl-Prefix-rebase-returns k =
+    let step = (rw k.in-None-next.is at k.next.ensures.value).lower in
+    let (_, _, _, same) = k.loop-theirs.invariant in
+    let right = same ∙ ap (seen_from (names_left k.loop-theirs.mine.rest)) (end_names _ _ step) ∙ seen_here _ in
+    left ∙ sym right
+  where
+    left : elim k.match-rest.value [ some seen ↦ some (names seen.text) | none ↦ none ]
+        ≡ some (names_left k.loop-theirs.mine.rest)
+    left = elim k.match-rest.branch [
+      | inl way ↦
+          let there = sym k.rest.ensures.value ∙ way.in-Some-rest.is in
+          ap (λ it. elim it [ some seen ↦ some (names seen.text) | none ↦ none ]) way.value-is
+            ∙ ap (λ it. some (names it)) way.to_owned.ensures.value
+            ∙ ap (λ it. some (names_left it)) (sym there)
+      | inr way ↦
+          let there = sym k.rest.ensures.value ∙ way.in-None-rest.is in
+          ap (λ it. elim it [ some seen ↦ some (names seen.text) | none ↦ none ]) way.value-is
+            ∙ ap (λ it. some (names it)) way.all-in-None.ensures.value
+            ∙ ap (λ it. some (names_left it)) (sym there)
+    ]
+
+-- ---- The order
+
+pub prefix-order-loop-a-init {𝓁} : needs.prefix-order-loop-a-init-goal {𝓁}
+unfolding order
+prefix-order-loop-a-init k =
+    (λ at. rest_order false (sym k.as_bytes-2.ensures.same at) (sym k.as_bytes.ensures.same at))
+      ∙ (λ at. rest_order false (sym k.into_iter.ensures.value at) (sym k.iter-others.ensures.value at))
+
+pub prefix-order-loop-a-preserved {𝓁} : needs.prefix-order-loop-a-preserved-goal {𝓁}
+prefix-order-loop-a-preserved k =
+    let one = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let other = (rw k.in-Some-next.is at k.next-b.ensures.value).lower in
+    let turn : k.after-if-a-eq92.value ≡ escapes k.loop-a.escaping k.in-Some.field-0.now = grind auto in
+    k.loop-a.invariant
+      ∙ (λ at. rest_order k.loop-a.escaping (one at) ((other ∙ ap (λ it. it ∷ k.borrow-next-2.new) (sym k.if-a-b.is)) at))
+      ∙ order_next k.loop-a.escaping k.in-Some.field-0.now k.borrow-next.new k.borrow-next-2.new
+      ∙ ap (λ it. rest_order it k.borrow-next.new k.borrow-next-2.new) (sym turn)
+
+pub prefix-order-returns-else-next {𝓁} : needs.prefix-order-returns-else-next-goal {𝓁}
+prefix-order-returns-else-next k =
+    let one = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let other = (rw k.in-None.is at k.next-b.ensures.value).lower in
+    sym (k.loop-a.invariant ∙ (λ at. rest_order k.loop-a.escaping (one at) (other.0 at)) ∙ order_longer _ _ _)
+
+pub prefix-order-returns-then-a-b {𝓁} : needs.prefix-order-returns-then-a-b-goal {𝓁}
+prefix-order-returns-then-a-b k =
+    let one = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let other = (rw k.in-Some-next.is at k.next-b.ensures.value).lower in
+    let whole = k.loop-a.invariant ∙ (λ at. rest_order k.loop-a.escaping (one at) (other at)) in
+    let tests = k.after-if-not-escaping.branch in
+    elim k.if-first.branch [
+      | inl way ↦
+          way.value-is ∙ sym (whole ∙ order_less k.loop-a.escaping k.in-Some.field-0.now k.in-Some-next.field-0.now
+            k.borrow-next.new k.borrow-next-2.new k.if-a-b.is (grind only (tests, way.if-first.is)))
+      | inr way ↦
+          way.value-is ∙ sym (whole ∙ order_greater k.loop-a.escaping k.in-Some.field-0.now k.in-Some-next.field-0.now
+            k.borrow-next.new k.borrow-next-2.new k.if-a-b.is (grind only (tests, way.if-first.is))
+            (grind only (tests, way.if-first.is, k.if-a-b.is)))
+    ]
+
+pub prefix-order-returns {𝓁} : needs.prefix-order-returns-goal {𝓁}
+unfolding Rattle.kixel_net.specs.Prefix.key
+prefix-order-returns k =
+    let one = (rw k.in-None-next.is at k.next.ensures.value).lower in
+    let whole = k.loop-a.invariant ∙ ap (λ it. rest_order k.loop-a.escaping it k.loop-a.others) one.0 in
+    elim k.if-is_none.branch [
+      | inl way ↦
+          way.value-is ∙ ap (λ it. cond it Equal Less) (sym way.if-is_none.is ∙ k.is_none.ensures.value)
+            ∙ sym (whole ∙ after k.next-2.result refl)
+      | inr way ↦
+          way.value-is ∙ ap (λ it. cond it Equal Less) (sym way.if-is_none.is ∙ k.is_none.ensures.value)
+            ∙ sym (whole ∙ after k.next-2.result refl)
+    ]
+  where
+    after : (found : Option (RefValue ℕ)) → k.next-2.result ≡ found
+        → rest_order k.loop-a.escaping [] k.loop-a.others ≡ cond (elim found [ none ↦ true | some _ ↦ false ]) Equal Less
+    after none is = ap (rest_order k.loop-a.escaping []) (rw is at k.next-2.ensures.value).lower.0
+    after (some _) is = ap (rest_order k.loop-a.escaping []) (rw is at k.next-2.ensures.value).lower
+
+-- ---- What a prefix is
+
+written : {root one pushed final : Text} → pushed ≡ root ++ 47 ∷ [] → final ≡ pushed ++ one → final ≡ root ++ 47 ∷ one
+written {root} {one} pushed final = final ∙ ap (λ it. it ++ one) pushed ∙ append_assoc root (47 ∷ []) one
+
+pub prefix-impl-Prefix-2-parse-loop-part-init {𝓁} : needs.prefix-impl-Prefix-2-parse-loop-part-init-goal {𝓁}
+prefix-impl-Prefix-2-parse-loop-part-init k =
+    sym (ap (λ it. rest_is it 32) k.parts.ensures.value ∙ rest_start k.args.text)
+
+pub prefix-impl-Prefix-2-parse-loop-part-preserved {𝓁} : needs.prefix-impl-Prefix-2-parse-loop-part-preserved-goal {𝓁}
+prefix-impl-Prefix-2-parse-loop-part-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let full : ¬ (length k.in-Some.field-0.now ≡ 0) =
+        λ is. grind only (k.is_empty.ensures.value, k.if-is_empty.is, is) in
+    let less : k.loop-part.left ≡ suc k.left.result = omega only (k.left.is, k.if-left-eq0.is) in
+    k.loop-part.invariant ∙ ap (rest_is k.loop-part.part-iterator.rest) less
+      ∙ rest_next _ _ _ k.left.result step (has_name _ full) (sym k.is_segment.ensures.value ∙ k.if-not-is_segment.is)
+
+pub prefix-impl-Prefix-2-parse-invariant_of-result {𝓁} : needs.prefix-impl-Prefix-2-parse-invariant_of-result-goal {𝓁}
+prefix-impl-Prefix-2-parse-invariant_of-result k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    let done : rest_is k.loop-part.part-iterator.rest k.loop-part.left ≡ true =
+        ap (λ it. all_segments it && leb (length it) k.loop-part.left) (end_cuts _ _ step) ∙ grind in
+    record {
+      canonical = ap is_prefix k.to_string-2.ensures.value ∙ k.loop-part.invariant ∙ done;
+      bounded = grind only (k.to_string-2.ensures.value, k.len.ensures.value, k.if-len-gt4096.is);
+    }
+
+pub prefix-impl-Prefix-contains-returns {𝓁} : needs.prefix-impl-Prefix-contains-returns-goal {𝓁}
+prefix-impl-Prefix-contains-returns k = elim k.match-strip_prefix.branch [
+    | inl way ↦
+        let (len, (size, same), rest) = rw (way.in-Some.is, k.deref.ensures.value, k.as_str.ensures.value) at k.strip_prefix.ensures.value in
+        let front : take (length one) path ≡ one = ap (λ it. take it path) (sym size) ∙ same in
+        let back : way.in-Some.field-0.now ≡ drop (length one) path = rest ∙ ap (λ it. drop it path) size in
+        elim way.after-if-is_empty.branch [
+          | inl covers ↦ way.value-is ∙ covers.value-is ∙ sym (contained_front path one one_is front (elim covers.after-if-is_empty-in-Some.branch [
+              | inl ends ↦ elim ends.after-if-is_empty-in-Some-2.branch [
+                  | inl it ↦ inl (grind only (way.is_empty.ensures.value, it.if-is_empty.is))
+                  | inr it ↦ inr (inl (ap length (sym back) ∙ grind only (it.is_empty-else-is_empty.ensures.value, it.if-is_empty-else-is_empty.is)))
+                ]
+              | inr it ↦
+                  let (_, (c, after, first, slash, _)) = rw it.if-starts_with.is at it.starts_with.ensures.value in
+                  inr (inr (ap (λ text. get_elem? text 0) (sym back ∙ first.1 ∙ ap (λ it. encode it ++ after) slash)))
+            ]))
+          | inr covers ↦ way.value-is ∙ covers.value-is ∙ sym (not_contained path one path_is one_is λ is. elim is [
+              | inl empty ↦ grind only (way.is_empty.ensures.value, covers.if-is_empty.is, empty)
+              | inr (_, inl done) ↦
+                  let none = ap length back ∙ done in
+                  grind only (covers.is_empty-else-is_empty.ensures.value, covers.if-is_empty-else-is_empty.is, none)
+              | inr (_, inr (slash, _)) ↦
+                  let first = back ∙ drop_at _ 0 slash in
+                  (rw covers.if-starts_with.is at covers.starts_with.ensures.value) 47 (drop 1 (drop (length one) path))
+                    ((grind, first)) refl
+            ])
+        ]
+    | inr way ↦
+        let missed = rw (way.in-None.is, k.deref.ensures.value, k.as_str.ensures.value) at k.strip_prefix.ensures.value in
+        way.value-is ∙ sym (not_contained path one path_is one_is λ is. elim is [
+          | inl empty ↦ missed (ap (λ it. take it path) empty ∙ sym ((length-eq-zero_iff _).0 empty))
+          | inr (same, _) ↦ missed same
+        ])
+  ]
+  where
+    one : Text
+    one = k.args.self.now.text
+    path : Text
+    path = k.args.other.now.text
+    one_is : is_prefix one ≡ true
+    one_is = k.ranges.self-invariant.canonical
+    path_is : is_prefix path ≡ true
+    path_is = k.ranges.other-invariant.canonical
+
+pub prefix-impl-Prefix-rooted-invariant_of-result {𝓁} : needs.prefix-impl-Prefix-rooted-invariant_of-result-goal {𝓁}
+prefix-impl-Prefix-rooted-invariant_of-result k =
+    let root = k.in_ok-root.field-0.text in
+    let one = k.args.self.now.text in
+    let root_there : ¬ (length root ≡ 0) = λ is. grind only (k.is_empty.ensures.value, k.if-is_empty.is, is) in
+    let one_there : ¬ (length one ≡ 0) = λ is. grind only (k.is_empty-2.ensures.value, k.if-is_empty-2.is, is) in
+    let fits : length (names root) + length (names one) ≤ 32 = grind (k.depth.ensures.value, k.depth-2.ensures.value,
+        k.saturating_add.ensures, k.if-saturating_add-gt32.is, k.deref-2.ensures.value, k.deref-3.ensures.value) in
+    let whole = written k.push.ensures.value (k.push_str.ensures.value ∙ ap (λ it. k.borrow-push.new ++ it) k.deref-4.ensures.value) in
+    record {
+      canonical = ap is_prefix whole ∙ placed root one k.ranges-value-field-0.root-invariant.canonical
+          k.ranges.self-invariant.canonical root_there one_there fits;
+      bounded = grind (ap length whole, lengths);
+    }
+
+pub prefix-impl-Prefix-rooted-returns-then-is_empty {𝓁} : needs.prefix-impl-Prefix-rooted-returns-then-is_empty-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named
+prefix-impl-Prefix-rooted-returns-then-is_empty k placed is =
+    let same : k.clone.result ≡ placed = grind only is in
+    let root = k.parse-root.ensures.value k.in_ok-root.field-0 k.in_ok-root.is ∙ k.deref.ensures.value ∙ k.normalize.ensures.value in
+    let gone : k.in_ok-root.field-0.text ≡ [] =
+        (length-eq-zero_iff _).0 (grind only (k.is_empty.ensures.value, k.if-is_empty.is)) in
+    let none : names k.args.root.now ≡ [] = sym (names_normal k.args.root.now) ∙ ap names (sym root ∙ gone) in
+    ap (λ it. names it.text) (sym same ∙ k.clone.ensures.value) ∙ ap (λ it. it ++ names k.args.self.now.text) (sym none)
+
+pub prefix-impl-Prefix-rooted-returns-then-is_empty-2 {𝓁} : needs.prefix-impl-Prefix-rooted-returns-then-is_empty-2-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named
+prefix-impl-Prefix-rooted-returns-then-is_empty-2 k placed is =
+    let same : k.in_ok-root.field-0 ≡ placed = grind only is in
+    let root = k.parse-root.ensures.value k.in_ok-root.field-0 k.in_ok-root.is ∙ k.deref.ensures.value ∙ k.normalize.ensures.value in
+    let gone : k.args.self.now.text ≡ [] =
+        (length-eq-zero_iff _).0 (grind only (k.is_empty-2.ensures.value, k.if-is_empty-2.is)) in
+    ap (λ it. names it.text) (sym same) ∙ ap names root ∙ names_normal k.args.root.now
+      ∙ sym (ap (λ it. names k.args.root.now ++ names it) gone ∙ append-nil _)
+
+pub prefix-impl-Prefix-rooted-returns {𝓁} : needs.prefix-impl-Prefix-rooted-returns-goal {𝓁}
+prefix-impl-Prefix-rooted-returns k placed is =
+    let same : k.borrow-push_str.new ≡ placed.text = grind only is in
+    let root = k.parse-root.ensures.value k.in_ok-root.field-0 k.in_ok-root.is ∙ k.deref.ensures.value ∙ k.normalize.ensures.value in
+    let whole = written k.push.ensures.value (k.push_str.ensures.value ∙ ap (λ it. k.borrow-push.new ++ it) k.deref-4.ensures.value) in
+    ap names (sym same ∙ whole)
+      ∙ names_joins _ _ (spelled k.in_ok-root.field-0.text k.ranges-value-field-0.root-invariant.canonical).off
+      ∙ ap (λ it. it ++ names k.args.self.now.text) (ap names root ∙ names_normal k.args.root.now)
+
+-- ---- Sets
+
+pub prefix-Prefixes-impl-Default-default-invariant_of-result {𝓁} : needs.prefix-Prefixes-impl-Default-default-invariant_of-result-goal {𝓁}
+unfolding Reduced
+prefix-Prefixes-impl-Default-default-invariant_of-result known = grind auto
+
+pub prefix-impl-Prefixes-new-invariant_of-result {𝓁} : needs.prefix-impl-Prefixes-new-invariant_of-result-goal {𝓁}
+unfolding Reduced
+prefix-impl-Prefixes-new-invariant_of-result known = grind auto
+
+pub prefix-impl-Prefixes-all-invariant_of-result {𝓁} : needs.prefix-impl-Prefixes-all-invariant_of-result-goal {𝓁}
+unfolding Reduced Rattle.kixel_net.specs.Prefix.Apart is_prefix
+prefix-impl-Prefixes-all-invariant_of-result known = grind auto
+
+pub prefix-impl-Prefixes-all-returns {𝓁} : needs.prefix-impl-Prefixes-all-returns-goal {𝓁}
+unfolding grants starts_with Rattle.paths.specs.cuts Rattle.paths.specs.named
+prefix-impl-Prefixes-all-returns known = grind auto
+
+pub prefix-impl-Prefixes-from_vec-loop-prefix-init {𝓁} : needs.prefix-impl-Prefixes-from_vec-loop-prefix-init-goal {𝓁}
+unfolding grants Reduced
+prefix-impl-Prefixes-from_vec-loop-prefix-init k =
+    let before = k.deref_mut.ensures.before in
+    let after = k.deref_mut.ensures.after in
+    let sorted = k.sort_unstable_by.ensures.sorts by_order (by_order_total, λ _ _ _ _ _ post. grind_qf only post) in
+    let rest : k.into_iter.result ≡ k.deref_mut.result.new = k.into_iter.ensures.value ∙ sym after in
+    let none = k.with_capacity-kept.ensures.value in
+    record {
+      grants_same = λ path. ap (λ it. grants it path) (sym before) ∙ grants_moved _ _ path k.sort_unstable_by.ensures.moves
+          ∙ ap (λ it. grants it path) (sym rest) ∙ ap (λ it. grants it path || grants k.into_iter.result path) (sym none);
+      reduced = rw none tt;
+      rises = rw rest (ascending _ sorted);
+      between = rw none tt;
+    }
+
+pub prefix-impl-Prefixes-from_vec-loop-prefix-preserved {𝓁} : needs.prefix-impl-Prefixes-from_vec-loop-prefix-preserved-goal {𝓁}
+prefix-impl-Prefixes-from_vec-loop-prefix-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let was = subst (Sweep k.args.prefixes k.loop-prefix.kept) step k.loop-prefix.invariant in
+    elim k.if-not-covered.branch [
+      | inl way ↦
+          subst (λ it. Sweep k.args.prefixes it k.borrow-next.new) (sym (way.kept-is ∙ way.push.ensures.value))
+            (sweep_keep _ _ _ _ was k.ranges-value-field-0.prefix-invariant.canonical (clear way.if-not-covered.is))
+      | inr way ↦
+          subst (λ it. Sweep k.args.prefixes it k.borrow-next.new) (sym way.kept-is)
+            (sweep_skip _ _ _ _ was (covered way.if-not-covered.is))
+    ]
+  where
+    kept : List PrefixValue
+    kept = k.loop-prefix.kept
+    next : PrefixValue
+    next = k.in-Some.field-0
+    covered : k.match-last.covered ≡ true → CoveredBy kept next true
+    covered is = elim k.match-last.branch [
+        | inl way ↦
+            let last = rw (way.in-Some-last.is, k.deref.ensures.value) at k.last.ensures.value in
+            (way.in-Some-last.field-0.now, last.1,
+             sym way.contains-covered.ensures.value ∙ sym way.covered-is ∙ is)
+        | inr way ↦ absurd (false_is_not_true (sym way.covered-is ∙ is))
+      ]
+    clear : k.match-last.covered ≡ false → CoveredBy kept next false
+    clear is one at = elim k.match-last.branch [
+        | inl way ↦
+            let last = rw (way.in-Some-last.is, k.deref.ensures.value) at k.last.ensures.value in
+            let same : way.in-Some-last.field-0.now ≡ one = grind only (last.1, at) in
+            ap (λ it. starts_with (names next.text) (names it.text)) (sym same)
+              ∙ sym way.contains-covered.ensures.value ∙ sym way.covered-is ∙ is
+        | inr way ↦
+            let none = rw (way.in-None.is, k.deref.ensures.value) at k.last.ensures.value in
+            absurd (grind only (none, at, get_elem?-eq-none, lengths))
+      ]
+
+pub prefix-impl-Prefixes-from_vec-invariant_of-result {𝓁} : needs.prefix-impl-Prefixes-from_vec-invariant_of-result-goal {𝓁}
+prefix-impl-Prefixes-from_vec-invariant_of-result k = record { reduced = k.loop-prefix.invariant.reduced }
+
+pub prefix-impl-Prefixes-from_vec-returns {𝓁} : needs.prefix-impl-Prefixes-from_vec-returns-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-from_vec-returns k path =
+    let last = (rw k.in-None-next.is at k.next.ensures.value).lower in
+    sym (k.loop-prefix.invariant.grants_same path ∙ grind only last)
+
+abbrev Canonical : Text → Type 0
+Canonical text = joined (names text) ≡ text
+
+pub prefix-impl-Prefixes-insert-returns-then-holds-clause-adds {𝓁} : needs.prefix-impl-Prefixes-insert-returns-then-holds-clause-adds-goal {𝓁}
+prefix-impl-Prefixes-insert-returns-then-holds-clause-adds k path =
+    let covered = sym k.holds.ensures.value ∙ k.if-holds.is in
+    let same = ap (λ it. grants it.members path) k.end-self in
+    same ∙ same_bool _ _ (λ is. grind only is) (λ is. go covered (starts_with path (names k.args.prefix.text)) refl is)
+  where
+    go : grants k.args.self.old.members (names k.args.prefix.text) ≡ true
+        → (it : Bool) → starts_with path (names k.args.prefix.text) ≡ it
+        → (starts_with path (names k.args.prefix.text) || grants k.args.self.old.members path) ≡ true
+        → grants k.args.self.old.members path ≡ true
+    go covered true under _ = grants_beneath _ path _ under covered
+    go _ false not is = grind only (not, is)
+
+pub prefix-impl-Prefixes-insert-invariant_of-self {𝓁} : needs.prefix-impl-Prefixes-insert-invariant_of-self-goal {𝓁}
+unfolding Reduced
+prefix-impl-Prefixes-insert-invariant_of-self k = grind auto
+
+pub prefix-impl-Prefixes-insert-returns-clause-adds {𝓁} : needs.prefix-impl-Prefixes-insert-returns-clause-adds-goal {𝓁}
+prefix-impl-Prefixes-insert-returns-clause-adds k path =
+    let whole = k.push.ensures.value ∙ ap (λ it. it ++ k.args.prefix ∷ []) k.take-members.ensures.taken in
+    ap (λ it. grants it.members path) k.end-self ∙ k.from_vec-self.ensures.value path
+      ∙ ap (λ it. grants it path) whole ∙ grants_last _ _ path ∙ grind
+
+pub prefix-impl-Prefixes-matches-covers_path-requires {𝓁} : needs.prefix-impl-Prefixes-matches-covers_path-requires-goal {𝓁}
+prefix-impl-Prefixes-matches-covers_path-requires k =
+    let text = k.deref.ensures.value ∙ k.normalize.ensures.value in
+    ap joined (ap names text ∙ names_normal k.args.path.now) ∙ sym text
+
+pub prefix-impl-Prefixes-matches-returns {𝓁} : needs.prefix-impl-Prefixes-matches-returns-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-matches-returns k = elim k.after-if-not-is_empty.branch [
+    | inl way ↦
+        let text = way.deref.ensures.value ∙ way.normalize.ensures.value in
+        way.value-is ∙ sym way.if-covers_path.is ∙ way.covers_path.ensures.value
+          ∙ ap (grants k.args.self.now.members) (ap names text ∙ names_normal k.args.path.now)
+    | inr way ↦ way.value-is ∙ (elim way.not-then-not-is_empty.branch [
+        | inl it ↦
+            let none : k.args.self.now.members ≡ [] =
+                (length-eq-zero_iff _).0 (grind only (k.is_empty.ensures.value, it.if-not-is_empty.is)) in
+            sym (ap (λ it. grants it (names k.args.path.now)) none)
+        | inr it ↦
+            let text = it.deref.ensures.value ∙ it.normalize.ensures.value in
+            sym it.if-covers_path.is ∙ it.covers_path.ensures.value
+              ∙ ap (grants k.args.self.now.members) (ap names text ∙ names_normal k.args.path.now)
+      ])
+  ]
+
+pub prefix-impl-Prefixes-overlaps-covers_path-requires {𝓁} : needs.prefix-impl-Prefixes-overlaps-covers_path-requires-goal {𝓁}
+prefix-impl-Prefixes-overlaps-covers_path-requires k =
+    let text = k.deref.ensures.value ∙ k.normalize-path.ensures.value in
+    ap joined (ap names text ∙ names_normal k.args.path.now) ∙ sym text
+
+pub prefix-impl-Prefixes-holds-covers_path-requires {𝓁} : needs.prefix-impl-Prefixes-holds-covers_path-requires-goal {𝓁}
+prefix-impl-Prefixes-holds-covers_path-requires k =
+    let text = k.deref.ensures.value in
+    ap (λ it. joined (names it)) text ∙ (spelled _ k.ranges.prefix-invariant.canonical).joins ∙ sym text
+
+-- ---- Searching
+
+pub prefix-impl-Prefixes-has-returns {𝓁} : needs.prefix-impl-Prefixes-has-returns-goal {𝓁}
+prefix-impl-Prefixes-has-returns k =
+    let members = k.args.self.now.members in
+    let path = k.args.path.now in
+    let all = k.deref.ensures.value in
+    let found = k.binary_search_by.ensures.finds (λ it. order it.text path)
+        (each_call _ (λ it. it.path.now ≡ path) _ (λ it x result after kept post.
+            let made = post.lower in
+            (ap (λ it. it.path.now) made.end-value ∙ kept,
+             made.self-returns ∙ made.order.ensures ∙ (λ at. order (made.deref.ensures at) (kept at))))
+          refl)
+        (λ i j x y less here there.
+          searched x y path (reduced_sorted members i j x y k.ranges.self-invariant.reduced less
+            (ap (λ it. get_elem? it i) (sym all) ∙ here) (ap (λ it. get_elem? it j) (sym all) ∙ there))) in
+    k.is_ok.ensures.value ∙ go all k.binary_search_by.result found
+  where
+    go : k.deref.result.now ≡ k.args.self.now.members → (it : Result ℕ ℕ)
+        → Finds (λ it. order it.text k.args.path.now) k.deref.result.now it
+        → elim it [ Ok _ ↦ true | Err _ ↦ false ] ≡ has_member k.args.self.now.members (names k.args.path.now)
+    go all (Ok i) ((x, at, equal), _) =
+        sym (search_hit k.args.self.now.members i x k.args.path.now (ap (λ it. get_elem? it i) (sym all) ∙ at) equal)
+    go all (Err i) (before, after) =
+        sym (search_miss k.args.self.now.members k.args.path.now k.ranges.self-invariant.reduced k.requires λ j x at equal.
+          let at' = ap (λ it. get_elem? it j) all ∙ at in
+          let place : (j < i) ⊎ (i ≤ j) = omega in
+          elim place [
+            | inl below ↦ grind only (before j x below at', equal)
+            | inr above ↦ grind only (after j x above at', equal)
+          ])
+
+pub prefix-impl-Prefixes-covers_path-has-requires {𝓁} : needs.prefix-impl-Prefixes-covers_path-has-requires-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named Rattle.paths.specs.joined
+prefix-impl-Prefixes-covers_path-has-requires k =
+    let text = k.deref.ensures.value ∙ k.new-ancestor.ensures.value in
+    ap (λ it. joined (names it)) text ∙ sym text
+
+pub prefix-impl-Prefixes-covers_path-returns-then-has {𝓁} : needs.prefix-impl-Prefixes-covers_path-returns-then-has-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named
+prefix-impl-Prefixes-covers_path-returns-then-has k =
+    let text = k.deref.ensures.value ∙ k.new-ancestor.ensures.value in
+    let hit = ap (λ it. has_member k.args.self.now.members (names it)) (sym text) ∙ sym k.has.ensures.value ∙ k.if-has.is in
+    sym (deeper_hit k.args.self.now.members (names k.args.path.now) [] (names k.args.path.now) refl hit)
+
+pub prefix-impl-Prefixes-covers_path-loop-part-init {𝓁} : needs.prefix-impl-Prefixes-covers_path-loop-part-init-goal {𝓁}
+unfolding Rattle.paths.specs.cuts Rattle.paths.specs.named Rattle.paths.specs.joined
+prefix-impl-Prefixes-covers_path-loop-part-init k =
+    let text = k.deref.ensures.value ∙ k.new-ancestor.ensures.value in
+    let miss = ap (λ it. has_member k.args.self.now.members (names it)) (sym text) ∙ sym k.has.ensures.value ∙ k.if-has.is in
+    ([], cuts_start k.args.path k.requires ∙ ap cuts_left (sym k.parts.ensures.value), k.new-ancestor.ensures.value, refl,
+     deeper_start k.args.self.now.members (names k.args.path.now) miss)
+
+pub prefix-impl-Prefixes-covers_path-returns-then-left-eq0 {𝓁} : needs.prefix-impl-Prefixes-covers_path-returns-then-left-eq0-goal {𝓁}
+prefix-impl-Prefixes-covers_path-returns-then-left-eq0 k =
+    let (above, _, _, size, same) = k.loop-part.invariant in
+    let deep : length above ≡ 32 = omega only (size, k.if-left-eq0.is) in
+    sym (same ∙ ap (λ n. deeper k.args.self.now.members n (names k.args.path.now)) deep
+      ∙ deeper_limit _ _ k.ranges.self-invariant.reduced)
+
+pub prefix-impl-Prefixes-covers_path-has-2-requires {𝓁} : needs.prefix-impl-Prefixes-covers_path-has-2-requires-goal {𝓁}
+prefix-impl-Prefixes-covers_path-has-2-requires k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (above, whole, was, _, _) = k.loop-part.invariant in
+    let whole' = whole ∙ ap (λ it. above ++ it) (next_cuts _ _ _ step) in
+    let text = k.deref-2.ensures.value ∙ k.descend.ensures.value in
+    let (written, names_is, _) = descends _ _ _ above k.in-Some.field-0.now _ whole' was text in
+    ap joined names_is ∙ sym written
+
+pub prefix-impl-Prefixes-covers_path-returns-then-has-2 {𝓁} : needs.prefix-impl-Prefixes-covers_path-returns-then-has-2-goal {𝓁}
+prefix-impl-Prefixes-covers_path-returns-then-has-2 k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (above, whole, was, _, _) = k.loop-part.invariant in
+    let whole' = whole ∙ ap (λ it. above ++ it) (next_cuts _ _ _ step) in
+    let text = k.deref-2.ensures.value ∙ k.descend.ensures.value in
+    let (_, names_is, on) = descends _ _ _ above k.in-Some.field-0.now _ whole' was text in
+    let hit = ap (has_member k.args.self.now.members) (sym names_is) ∙ sym k.has-2.ensures.value ∙ k.if-has-2.is in
+    sym (deeper_hit k.args.self.now.members (names k.args.path.now) (above ++ k.in-Some.field-0.now ∷ []) _ on hit)
+
+pub prefix-impl-Prefixes-covers_path-loop-part-preserved {𝓁} : needs.prefix-impl-Prefixes-covers_path-loop-part-preserved-goal {𝓁}
+prefix-impl-Prefixes-covers_path-loop-part-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (above, whole, was, size, same) = k.loop-part.invariant in
+    let whole' = whole ∙ ap (λ it. above ++ it) (next_cuts _ _ _ step) in
+    let text = k.deref-2.ensures.value ∙ k.descend.ensures.value in
+    let (written, names_is, on) = descends _ _ _ above k.in-Some.field-0.now _ whole' was text in
+    let miss = ap (has_member k.args.self.now.members) (sym names_is) ∙ sym k.has-2.ensures.value ∙ k.if-has-2.is in
+    let longer : length (above ++ k.in-Some.field-0.now ∷ []) ≡ suc (length above) = grind only lengths in
+    let deep = deeper_next k.args.self.now.members (names k.args.path.now) (above ++ k.in-Some.field-0.now ∷ []) _ on
+          (length above) longer miss in
+    (above ++ k.in-Some.field-0.now ∷ [], on, sym k.deref-2.ensures.value ∙ written,
+     omega only (size, longer, k.left.is, k.if-left-eq0.is),
+     same ∙ deep ∙ ap (λ n. deeper k.args.self.now.members n (names k.args.path.now)) (sym longer))
+
+pub prefix-impl-Prefixes-covers_path-returns {𝓁} : needs.prefix-impl-Prefixes-covers_path-returns-goal {𝓁}
+prefix-impl-Prefixes-covers_path-returns k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    let (above, whole, _, _, same) = k.loop-part.invariant in
+    let all : names k.args.path.now ≡ above = whole ∙ ap (λ it. above ++ it) (end_cuts _ _ step) ∙ append-nil above in
+    sym (same ∙ ap (λ it. deeper k.args.self.now.members (length it) (names k.args.path.now)) (sym all) ∙ deeper_end _ _)
+
+-- ---- Two sets
+
+pub prefix-impl-Prefixes-covers-returns-then-not-holds-clause-complete {𝓁} : needs.prefix-impl-Prefixes-covers-returns-then-not-holds-clause-complete-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-covers-returns-then-not-holds-clause-complete k _ =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let path = names k.in-Some.field-0.now.text in
+    let itself = starts_itself path in
+    (path, (k.loop-prefix.invariant path).1 (ap (λ it. grants it path) step ∙ grind only itself),
+     sym k.holds.ensures.value ∙ k.if-not-holds.is)
+
+pub prefix-impl-Prefixes-covers-loop-prefix-preserved {𝓁} : needs.prefix-impl-Prefixes-covers-loop-prefix-preserved-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-covers-loop-prefix-preserved k path =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (forth, back) = k.loop-prefix.invariant path in
+    let covered = sym k.holds.ensures.value ∙ k.if-not-holds.is in
+    let whole = ap (λ it. grants it path) step in
+    (λ is. go covered (starts_with path (names k.in-Some.field-0.now.text)) refl (forth is) whole, λ is. back (whole ∙ grind only is))
+  where
+    go : grants k.args.self.now.members (names k.in-Some.field-0.now.text) ≡ true
+        → (it : Bool) → starts_with path (names k.in-Some.field-0.now.text) ≡ it
+        → (grants k.args.self.now.members path || grants k.loop-prefix.prefix-iterator path) ≡ true
+        → grants k.loop-prefix.prefix-iterator path ≡ (starts_with path (names k.in-Some.field-0.now.text) || grants k.borrow-next.new path)
+        → (grants k.args.self.now.members path || grants k.borrow-next.new path) ≡ true
+    go covered true under _ _ =
+        let reached = grants_beneath k.args.self.now.members path _ under covered in
+        grind only reached
+    go _ false not is whole = grind only (not, is, whole)
+
+pub prefix-impl-Prefixes-covers-returns-clause-sound {𝓁} : needs.prefix-impl-Prefixes-covers-returns-clause-sound-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-covers-returns-clause-sound k _ path is =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    let reached = (k.loop-prefix.invariant path).0 is in
+    grind only (reached, step)
+
+pub prefix-impl-Prefixes-intersect-loop-prefix-init {𝓁} : needs.prefix-impl-Prefixes-intersect-loop-prefix-init-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-intersect-loop-prefix-init k path =
+    let all = k.iter.ensures.value ∙ k.deref.ensures.value in
+    ap (λ it. within k.args.other.now.members it path) (sym all)
+      ∙ ap (λ it. grants it path || within k.args.other.now.members k.iter.result path) (sym k.new-both.ensures.value)
+
+pub prefix-impl-Prefixes-intersect-loop-prefix-preserved {𝓁} : needs.prefix-impl-Prefixes-intersect-loop-prefix-preserved-goal {𝓁}
+prefix-impl-Prefixes-intersect-loop-prefix-preserved k path =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let was = k.loop-prefix.invariant path
+          ∙ ap (λ it. grants k.loop-prefix.both path || within k.args.other.now.members it path) step in
+    let turn = within_next k.args.other.now.members k.in-Some.field-0.now k.borrow-next.new path in
+    elim k.if-holds.branch [
+      | inl way ↦
+          let more = ap (λ it. grants it path) (way.both-is ∙ way.push.ensures.value ∙ ap (λ it. k.loop-prefix.both ++ it ∷ []) way.clone.ensures.value)
+              ∙ grants_last k.loop-prefix.both k.in-Some.field-0.now path in
+          was ∙ grind only (turn, more, k.holds.ensures.value, way.if-holds.is)
+      | inr way ↦
+          was ∙ grind only (turn, way.both-is, k.holds.ensures.value, way.if-holds.is)
+    ]
+
+pub prefix-impl-Prefixes-intersect-loop-prefix-2-init {𝓁} : needs.prefix-impl-Prefixes-intersect-loop-prefix-2-init-goal {𝓁}
+prefix-impl-Prefixes-intersect-loop-prefix-2-init k path =
+    let last = (rw k.in-None.is at k.next.ensures.value).lower in
+    let done = ap (λ it. within k.args.other.now.members it path) last.0 ∙ within_none _ path in
+    let all = k.iter-2.ensures.value ∙ k.deref-2.ensures.value in
+    let first = k.loop-prefix.invariant path in
+    let second = ap (λ it. within k.args.self.now.members it path) (sym all) in
+    grind only (first, done, second)
+
+pub prefix-impl-Prefixes-intersect-loop-prefix-2-preserved {𝓁} : needs.prefix-impl-Prefixes-intersect-loop-prefix-2-preserved-goal {𝓁}
+prefix-impl-Prefixes-intersect-loop-prefix-2-preserved k path =
+    let step = (rw k.in-Some-next.is at k.next-2.ensures.value).lower in
+    let was = k.loop-prefix-2.invariant path
+          ∙ ap (λ it. grants k.loop-prefix-2.both path || within k.args.self.now.members it path) step in
+    let turn = within_next k.args.self.now.members k.in-Some-next.field-0.now k.borrow-next-2.new path in
+    elim k.if-holds-2.branch [
+      | inl way ↦
+          let more = ap (λ it. grants it path) (way.both-is ∙ way.push-then-holds.ensures.value
+                ∙ ap (λ it. k.loop-prefix-2.both ++ it ∷ []) way.clone-then-holds.ensures.value)
+              ∙ grants_last k.loop-prefix-2.both k.in-Some-next.field-0.now path in
+          was ∙ grind only (turn, more, k.holds-2.ensures.value, way.if-holds-2.is)
+      | inr way ↦
+          was ∙ grind only (turn, way.both-is, k.holds-2.ensures.value, way.if-holds-2.is)
+    ]
+
+pub prefix-impl-Prefixes-intersect-returns {𝓁} : needs.prefix-impl-Prefixes-intersect-returns-goal {𝓁}
+prefix-impl-Prefixes-intersect-returns k path =
+    let last = (rw k.in-None-next.is at k.next-2.ensures.value).lower in
+    let done = ap (λ it. within k.args.self.now.members it path) last.0 ∙ within_none _ path in
+    let both = k.loop-prefix-2.invariant path in
+    k.from_vec.ensures.value path ∙ grind only (both, done, both_grant k.args.self.now.members k.args.other.now.members path)
+
+pub prefix-impl-Prefixes-rebase-loop-prefix-init {𝓁} : needs.prefix-impl-Prefixes-rebase-loop-prefix-init-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-rebase-loop-prefix-init k path =
+    let all = k.iter.ensures.value ∙ k.deref.ensures.value in
+    ap (λ it. grants it (names k.args.root.now ++ path)) (sym all)
+      ∙ ap (λ it. grants it path || grants k.iter.result (names k.args.root.now ++ path)) (sym k.new-seen.ensures.value)
+
+pub prefix-impl-Prefixes-rebase-loop-prefix-preserved {𝓁} : needs.prefix-impl-Prefixes-rebase-loop-prefix-preserved-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-rebase-loop-prefix-preserved k path =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let there = names k.args.root.now ++ path in
+    let was = k.loop-prefix.invariant path ∙ ap (λ it. grants k.loop-prefix.seen path || grants it there) step in
+    let lies = seen (names k.in-Some.field-0.now.text) (names k.args.root.now) path in
+    elim k.after-match-rebase.branch [
+      | inl way ↦
+          let lies' = rw (sym k.rebase.ensures.value, way.in-Some-rebase.is) at lies in
+          let more = ap (λ it. grants it path) (way.seen-is ∙ way.push.ensures.value)
+              ∙ grants_last k.loop-prefix.seen way.in-Some-rebase.field-0 path in
+          was ∙ grind only (more, lies')
+      | inr way ↦
+          let lies' = rw (sym k.rebase.ensures.value, way.in-None.is) at lies in
+          was ∙ grind only (way.seen-is, lies')
+    ]
+
+pub prefix-impl-Prefixes-rebase-returns {𝓁} : needs.prefix-impl-Prefixes-rebase-returns-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-rebase-returns k path =
+    let last = (rw k.in-None-next.is at k.next.ensures.value).lower in
+    let all = k.loop-prefix.invariant path in
+    k.from_vec.ensures.value path ∙ sym (all ∙ grind only last)
+
+pub prefix-impl-Prefixes-rooted-loop-prefix-init {𝓁} : needs.prefix-impl-Prefixes-rooted-loop-prefix-init-goal {𝓁}
+unfolding grants
+prefix-impl-Prefixes-rooted-loop-prefix-init k path =
+    let all = k.iter.ensures.value ∙ k.deref.ensures.value in
+    ap (λ it. reaches (names k.args.root.now) it path) (sym all)
+      ∙ ap (λ it. grants it path || reaches (names k.args.root.now) k.iter.result path) (sym k.new-placed.ensures.value)
+
+pub prefix-impl-Prefixes-rooted-loop-prefix-preserved {𝓁} : needs.prefix-impl-Prefixes-rooted-loop-prefix-preserved-goal {𝓁}
+prefix-impl-Prefixes-rooted-loop-prefix-preserved k path =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let root = names k.args.root.now in
+    let was = k.loop-prefix.invariant path ∙ ap (λ it. grants k.loop-prefix.placed path || reaches root it path) step in
+    let turn = reaches_next root k.in-Some.field-0.now k.borrow-next.new path in
+    let more = ap (λ it. grants it path) k.push.ensures.value ∙ grants_last k.loop-prefix.placed k.in_ok-rooted.field-0 path
+          ∙ ap (λ it. grants k.loop-prefix.placed path || starts_with path it) (k.rooted.ensures.value _ k.in_ok-rooted.is) in
+    was ∙ grind only (turn, more)
+
+pub prefix-impl-Prefixes-rooted-returns {𝓁} : needs.prefix-impl-Prefixes-rooted-returns-goal {𝓁}
+prefix-impl-Prefixes-rooted-returns k placed is path =
+    let last = (rw k.in-None.is at k.next.ensures.value).lower in
+    let same : k.from_vec.result ≡ placed = grind only is in
+    let done = ap (λ it. reaches (names k.args.root.now) it path) last.0 ∙ reaches_none _ path in
+    let all = k.loop-prefix.invariant path in
+    ap (λ it. grants it.members path) (sym same) ∙ k.from_vec.ensures.value path ∙ grind only (all, done)

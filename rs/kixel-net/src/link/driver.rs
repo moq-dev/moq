@@ -102,7 +102,6 @@ impl<S: Session> Driver<S> {
 	}
 
 	/// Run the link until it closes, on the runtime's clock, and return why it did.
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) -> Error {
 		let mut sleep: Option<(Instant, kio::clock::Sleep)> = None;
 		kio::wait(move |waiter| {

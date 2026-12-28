@@ -263,7 +263,7 @@ impl Subscriber {
 	///
 	/// Fails once the push is cut and the groups it left behind are read, those already handed out
 	/// readable as far as they came.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>, crate::Error>> {
 		let cut = match self.side.handoff.poll_end(waiter) {
 			Poll::Pending => None,
@@ -386,7 +386,7 @@ impl Publish {
 	}
 
 	/// How the listener wants the track, once it takes it. No group is sent before.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accepted(&self, waiter: &kio::Waiter) -> Poll<Result<Tune, Error>> {
 		Poll::Ready(match ready!(self.side.handoff.poll_tune(None, waiter)) {
 			Ok(tune) => Ok(tune),
@@ -398,7 +398,7 @@ impl Publish {
 
 	/// Ready once the push is over: `Ok` when the listener has all of a finished track, or why it
 	/// never took it or no longer does. Publish again to reach whoever else listens there.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		self.side.handoff.poll_end(waiter).map(Into::into)
 	}

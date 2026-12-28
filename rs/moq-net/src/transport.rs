@@ -8,9 +8,7 @@ pub use kixel_net::transport::{
 	poll,
 };
 
-#[cfg(feature = "async")]
 pub(crate) mod boxed;
-#[cfg(feature = "async")]
 pub(crate) mod open;
 #[cfg(feature = "_web")]
 pub mod web;

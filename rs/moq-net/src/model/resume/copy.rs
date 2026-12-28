@@ -477,7 +477,6 @@ impl Copy {
 
 	/// The policy of `window` that group `key` ages down to by the serving copy's edge, or
 	/// `None` when this copy's own judges it; see [`Self::superseded`].
-	#[cfg(feature = "async")]
 	pub(super) fn aged(
 		&self,
 		key: u64,

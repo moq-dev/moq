@@ -1224,7 +1224,7 @@ impl<S: Stream> Export<S> {
 	/// needs: a demuxer indexes by track and reads `tfdt`. Narrow the catalog to a
 	/// single rendition with [`Stream::select`](crate::catalog::Stream::select) where
 	/// the order matters.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		Poll::Ready(Ok(
 			std::task::ready!(self.poll_next_chunk(waiter)?).map(Chunk::into_data)
@@ -1233,7 +1233,7 @@ impl<S: Stream> Export<S> {
 
 	/// Like [`poll_next`](Self::poll_next) but gets a [`Chunk`], which tells the init segment
 	/// apart from a [`Fragment`] and carries that fragment's segmenting metadata.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next_chunk(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Chunk>>> {
 		// Appending a frame to a track's buffer restarts the search for work by
 		// going around this loop again, never by re-entering the function: a

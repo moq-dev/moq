@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Group key boundaries, directly and through a forwarding origin.
 
 use crate::support;

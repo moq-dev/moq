@@ -111,7 +111,7 @@ impl Limit {
 
 	/// The cap once it differs from the one this handle last saw: at its creation or clone,
 	/// its last [`get`](Self::get), or its last report.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Option<Cap>> {
 		let last = self.last;
 		match self.cap.poll_ref(waiter, |cap| match **cap {
@@ -201,7 +201,6 @@ impl Producer {
 
 	/// Poll for consumer presence to differ from `last`, with the new value once it does.
 	/// Errors once the channel closes.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_wanted_changed(&self, waiter: &kio::Waiter, last: bool) -> Poll<Result<bool>> {
 		self.state.poll_wanted_changed(waiter, last).map_err(|_| Error::Dropped)
 	}
@@ -235,7 +234,7 @@ impl Demand {
 
 	/// [`wanted`](Self::wanted) once it differs from what this handle last returned:
 	/// immediately on the first call, then on each change. Errors once every producer is gone.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_wanted_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool>> {
 		loop {
 			if self.state.is_closed() {
@@ -288,7 +287,7 @@ impl Weak {
 /// The reservations also set the session's probe target: the sum of every live
 /// reservation's ceiling, demanded or not, so a sender that stopped for lack of
 /// bandwidth keeps asking the connection for its room. A session probes for its own
-/// allocator, so take it from `Session::allocator` (with the `async` feature) rather
+/// allocator, so take it from [`Session::allocator`](crate::Session::allocator) rather
 /// than building one: an allocator from [`new`](Self::new) divides an estimate but
 /// probes for nothing.
 ///
@@ -379,7 +378,6 @@ impl Divider {
 		Ok(())
 	}
 
-	#[cfg(any(feature = "async", test))]
 	fn target(&self) -> Target {
 		let Ok(mut registry) = self.registry.write() else {
 			unreachable!("the divider holds its own registry producer")
@@ -394,7 +392,6 @@ impl Divider {
 	}
 
 	/// The connection whose subscriptions gate these reservations, assigned on first ask.
-	#[cfg(any(feature = "async", test))]
 	fn audience(&self) -> track::Audience {
 		let Ok(mut registry) = self.registry.write() else {
 			unreachable!("the divider holds its own registry producer")
@@ -467,7 +464,7 @@ impl Allocator {
 	///
 	/// For an estimate that is not a session's, such as a test's or another
 	/// reservation's slice. A session's own comes from
-	/// `Session::allocator` with the `async` feature.
+	/// [`Session::allocator`](crate::Session::allocator).
 	pub fn new(estimate: Consumer) -> Self {
 		Self(Kind::One(Divider::new(estimate)))
 	}
@@ -490,7 +487,7 @@ impl Allocator {
 	///
 	/// Each connection still probes for its own claim. [`set_target`](Self::set_target)
 	/// overrides every connection's target. This allocator has no registry of its own, so a
-	/// `Client::with_allocator` (with the `async` feature) handed one probes for nothing and
+	/// [`Client::with_allocator`](crate::Client::with_allocator) handed one probes for nothing and
 	/// tells its readers apart from nobody's.
 	pub fn lowest(allocators: impl IntoIterator<Item = Allocator>) -> Self {
 		let mut dividers: Vec<Divider> = Vec::new();
@@ -518,7 +515,6 @@ impl Allocator {
 	}
 
 	/// The same registry dividing `estimate` instead, or nothing when it is `None`.
-	#[cfg(feature = "async")]
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
 		match &self.0 {
@@ -556,7 +552,6 @@ impl Allocator {
 	///
 	/// Holding it is what marks the reservations [`probed`](Consumer::probed), so only a
 	/// session whose transport has a sender takes one.
-	#[cfg(any(feature = "async", test))]
 	// Sessions follow their allocator's target; a custom session has no public way to yet.
 	pub(crate) fn target(&self) -> Target {
 		match &self.0 {
@@ -573,7 +568,6 @@ impl Allocator {
 	/// The connection whose subscriptions gate these reservations, for the session serving
 	/// them to tag its own. `None` for an allocator from [`lowest`](Self::lowest), whose
 	/// connections each have their own.
-	#[cfg(any(feature = "async", test))]
 	// A session tags the subscriptions it serves; the tag is no use to anything else.
 	pub(crate) fn audience(&self) -> Option<track::Audience> {
 		match &self.0 {
@@ -857,8 +851,9 @@ impl std::fmt::Debug for Allocator {
 /// [`Error::BoundsExceeded`].
 ///
 /// Holding a [`Viewer`] (or a [`Consumer`] read from one) requests PROBE, like
-/// holding `Session::recv_bandwidth`. Take it from `Session::viewers` (with the
-/// `async` feature) rather than building one, since only a session sends the target.
+/// holding [`Session::recv_bandwidth`](crate::Session::recv_bandwidth). Take it from
+/// [`Session::viewers`](crate::Session::viewers) rather than building one, since only a
+/// session sends the target.
 /// Clones share one registry.
 #[derive(Clone)]
 pub struct Viewers {
@@ -879,8 +874,9 @@ impl Viewers {
 	/// Divide the receive estimate `estimate` mints, with no session sending the target.
 	///
 	/// For an estimate that outlives a session, such as one a reconnect loop feeds
-	/// from each session it dials. Hand the same registry to `Client::with_viewers`
-	/// (with the `async` feature) so every session it dials sends the target.
+	/// from each session it dials. Hand the same registry to
+	/// [`Client::with_viewers`](crate::Client::with_viewers) so every session it dials sends
+	/// the target.
 	pub fn new(estimate: Weak) -> Self {
 		Self {
 			estimate: Some(estimate),
@@ -889,7 +885,6 @@ impl Viewers {
 	}
 
 	/// The same registry dividing the estimate `estimate` mints instead, or nothing when it is `None`.
-	#[cfg(feature = "async")]
 	pub(crate) fn with_estimate(&self, estimate: Option<Weak>) -> Self {
 		Self {
 			registry: self.registry.clone(),
@@ -937,7 +932,6 @@ impl Viewers {
 	/// Follow the PROBE target, for the session that sends it to a peer that probes up to it.
 	///
 	/// Holding it is what marks the viewers [`probed`](Consumer::probed).
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn target(&self) -> Target {
 		self.registry.target()
 	}
@@ -1067,7 +1061,6 @@ struct Entry {
 }
 
 /// An [`Allocator`]'s probe target, followed by the session that probes for it.
-#[cfg(any(feature = "async", test))]
 // Sessions follow their allocator's target; a custom session has no public way to yet.
 pub(crate) struct Target {
 	/// `None` once every allocator is gone.
@@ -1078,7 +1071,6 @@ pub(crate) struct Target {
 	last: Option<Rate>,
 }
 
-#[cfg(any(feature = "async", test))]
 impl Drop for Target {
 	fn drop(&mut self) {
 		let Some(registry) = self.probing.as_ref().and_then(kio::Weak::upgrade) else {
@@ -1091,7 +1083,6 @@ impl Drop for Target {
 	}
 }
 
-#[cfg(any(feature = "async", test))]
 impl Target {
 	/// The target once it differs from the last one returned, arming `waiter` otherwise.
 	///
@@ -1610,7 +1601,7 @@ impl Consumer {
 	///
 	/// A backend with no bandwidth estimation at all yields no [Consumer] in the
 	/// first place, so that case never reaches here.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Rate>>> {
 		let last = self.last;
 

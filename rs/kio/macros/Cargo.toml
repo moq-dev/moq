@@ -29,7 +29,7 @@ quote = "1"
 syn = { version = "3", features = ["full", "visit-mut"] }
 
 [dev-dependencies]
-kio = { path = "..", features = ["macros"] }
+kio = { path = ".." }
 # Runs the UI cases outside clippy, which would print their types with full paths.
 test-env = { path = "../../test-env" }
 # Compiles each mistake in `tests/ui/` and checks the diagnostic it reports.

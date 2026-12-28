@@ -5,7 +5,6 @@ use super::*;
 /// A time end parked on a gap the history may still fill moves on once the reader's own
 /// fill refuses it: what its fills give up counts gone for its walks, which wake on it.
 #[test]
-#[cfg(feature = "async")]
 fn a_time_end_parked_on_a_gap_wakes_when_its_fill_refuses_it() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -51,7 +50,6 @@ fn a_time_end_parked_on_a_gap_wakes_when_its_fill_refuses_it() {
 /// A wide fill refused group by group, each with its own error, holds only the answers its
 /// readers have yet to take, not one per refusal.
 #[test]
-#[cfg(feature = "async")]
 fn a_wide_fill_forgets_refusals_its_readers_took() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -73,7 +71,6 @@ fn a_wide_fill_forgets_refusals_its_readers_took() {
 /// What a fill stopped owing is asked afresh by a reader that wants it later, rather than
 /// joining a fetch its handler is cancelling.
 #[test]
-#[cfg(feature = "async")]
 fn a_later_reader_asks_afresh_for_what_a_fill_stopped_owing() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -100,7 +97,6 @@ fn a_later_reader_asks_afresh_for_what_a_fill_stopped_owing() {
 /// at a time reaches the newer history first, whether its ranges split them or a fill already
 /// in flight does.
 #[test]
-#[cfg(feature = "async")]
 fn a_descending_reader_asks_its_newest_miss_first() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -149,7 +145,6 @@ fn a_descending_reader_asks_its_newest_miss_first() {
 /// them back: a later join reaching back that far asks for them, rather than start past them.
 /// Mirrors JS `track: a join on a received copy asks again for what the cache let go of`.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_on_a_received_copy_asks_again_for_what_the_cache_let_go_of() {
 	for served in [true, false] {
 		let producer = track_producer("test", None);
@@ -174,7 +169,6 @@ fn a_join_on_a_received_copy_asks_again_for_what_the_cache_let_go_of() {
 /// A filled group evicted before its reader took it is passed over when finding the lowest
 /// it holds unread, as a lite publisher's start does, so the filled group above it counts.
 #[test]
-#[cfg(feature = "async")]
 fn the_lowest_unread_group_passes_over_an_evicted_fill() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -209,7 +203,6 @@ proptest::proptest! {
 	/// serves, the first group neither given up nor held unservable, and never past the
 	/// first group out.
 	#[test]
-	#[cfg(feature = "async")]
 	fn delivery_starts_at_the_first_group_it_can_serve(
 		held in proptest::collection::btree_map(0u64..16, proptest::bool::ANY, 1..10),
 		given_up in proptest::collection::vec((0u64..16, 1u64..4), 0..4),
@@ -257,7 +250,6 @@ proptest::proptest! {
 
 /// A reader newest first under a 100ms budget that took 3, then 5 and 4, with 1 evicted and
 /// filled only once stale: groups 0..3 are skipped.
-#[cfg(feature = "async")]
 fn past_a_stale_fill(subscription: Subscription) -> (Producer, Subscriber) {
 	let budget = Duration::from_millis(100);
 	let producer = track_producer("test", None);
@@ -289,7 +281,6 @@ fn past_a_stale_fill(subscription: Subscription) -> (Producer, Subscriber) {
 /// below the first fresh group, so the lowest group held unread, where a lite publisher
 /// starts, is one the read still hands out. A widened budget owes it again with the rest.
 #[test]
-#[cfg(feature = "async")]
 fn a_stale_filled_group_is_written_off_before_the_newest_goes_out() {
 	let (producer, mut subscriber) = past_a_stale_fill(session());
 	// The answered fill no longer pins the delivery fold as sparse groups age.
@@ -308,7 +299,6 @@ fn a_stale_filled_group_is_written_off_before_the_newest_goes_out() {
 /// A skipped run whose only cached group is a fill's answer is still held for a widening
 /// to re-offer, as a run holding a live group is.
 #[test]
-#[cfg(feature = "async")]
 fn a_skipped_run_holding_only_a_fill_answer_is_re_offered() {
 	let (producer, mut subscriber) = past_a_stale_fill(Subscription::default());
 	// The live groups of the skipped run go, leaving the fill's answer alone in it, and a
@@ -324,7 +314,6 @@ fn a_skipped_run_holding_only_a_fill_answer_is_re_offered() {
 /// A live arrival judged on its own keeps the history a resumed copy's live floor sits
 /// above: a cached group the reader hasn't taken yet, evicted after, is still refilled.
 #[test]
-#[cfg(feature = "async")]
 fn history_below_a_resumed_live_floor_is_refilled_after_a_live_arrival() {
 	let mut producer = track_producer("test", None);
 	let dynamic = producer.requests();
@@ -371,7 +360,6 @@ fn history_below_a_resumed_live_floor_is_refilled_after_a_live_arrival() {
 /// A drop poll that sees the next live group leaves no eviction work behind.
 /// If it disappears before delivery the next read still owes a fill.
 #[test]
-#[cfg(feature = "async")]
 fn a_caught_up_reader_needs_no_eviction_notifications() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -417,7 +405,6 @@ fn caught_up_checks_drops_past_the_live_edge() {
 /// groups the feed caches and evicts after, late lower ones included. A reader that
 /// took every group up to it holds none, since a group it took is never a miss again.
 #[test]
-#[cfg(feature = "async")]
 fn an_eviction_waits_only_for_readers_that_judged_it_cached() {
 	let producer = track_producer("test", Info::timed());
 	let _dynamic = producer.requests();
@@ -467,7 +454,6 @@ fn an_eviction_waits_only_for_readers_that_judged_it_cached() {
 /// An ordered reader forwarding drops asks nothing below what it took, though its drop
 /// cursor reports from the window's floor.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_readers_drop_poll_asks_nothing_it_took() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -491,7 +477,6 @@ fn an_ordered_readers_drop_poll_asks_nothing_it_took() {
 /// An ordered reader waits on the refill of a group evicted at or above its next
 /// key, and reads it in order.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_reader_refills_an_evicted_group_in_order() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -521,7 +506,6 @@ fn an_ordered_reader_refills_an_evicted_group_in_order() {
 /// giving it up, since a key it is owed is never lost to the cache, but asks for it again
 /// only once it reads up to it: asked now, nothing would hold it until then.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 	check_lapsed_refill(replay(), None);
 }
@@ -529,7 +513,6 @@ fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 /// A refill the reader judged stale once it landed stays given up when the cache lets it go:
 /// asked again, a full pool would evict it and the reader write it off without end.
 #[test]
-#[cfg(feature = "async")]
 fn a_refill_written_off_as_stale_is_not_asked_again_once_evicted() {
 	let budget = Duration::from_millis(50);
 	let producer = track_producer("test", Info::timed());
@@ -569,7 +552,6 @@ fn a_refill_written_off_as_stale_is_not_asked_again_once_evicted() {
 /// Stepping over a stale refill must request the next owed group before the reader parks.
 /// The second range keeps group 2 due even after group 1 expires.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_past_a_stale_refill() {
 	let budget = Duration::from_millis(50);
 	let mut both = session().with_ranges([Range::from(Start::live(Some(budget))), Range::from(Start::live(None))]);
@@ -577,7 +559,6 @@ fn an_ordered_reader_asks_again_past_a_stale_refill() {
 	check_lapsed_refill(both, Some(budget));
 }
 
-#[cfg(feature = "async")]
 fn check_lapsed_refill(subscription: Subscription, expire: Option<Duration>) {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -625,7 +606,6 @@ fn check_lapsed_refill(subscription: Subscription, expire: Option<Duration>) {
 /// A fill holds the group it wrote, which eviction passes over, only while a reader wants
 /// it: once the reader leaves, the cache may evict it, and the hold ends with the fill.
 #[test]
-#[cfg(feature = "async")]
 fn a_hold_ends_when_its_reader_leaves() {
 	let (producer, pool) = pooled_producer(1 << 20);
 	let dynamic = producer.requests();
@@ -668,7 +648,6 @@ fn a_hold_ends_when_its_reader_leaves() {
 /// fill holding its own answer held 2 MB of a 500 KB pool for one reader. It still reads
 /// every group once, in order.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_holds_one_group_however_many_fills_it_waits_on() {
 	const SIZE: usize = 100_000;
 	let (producer, pool) = pooled_producer(u64::MAX - 1);
@@ -713,7 +692,6 @@ fn a_reader_holds_one_group_however_many_fills_it_waits_on() {
 /// A fill other than its reader's front holds none of what it accepts, even before its
 /// handler polls again: counted held, it would crowd out the front's hold.
 #[test]
-#[cfg(feature = "async")]
 fn only_the_front_fill_holds_what_it_accepts() {
 	const SIZE: usize = 100_000;
 	let (producer, pool) = pooled_producer(u64::MAX - 1);
@@ -749,7 +727,6 @@ fn only_the_front_fill_holds_what_it_accepts() {
 /// capacity: a held group is evicted like any other once the holds don't fit, so the
 /// pool returns within its capacity as the feed writes on.
 #[test]
-#[cfg(feature = "async")]
 fn holds_past_the_capacity_are_evicted() {
 	const SIZE: usize = 100_000;
 	const CAPACITY: u64 = 500_000;
@@ -787,7 +764,6 @@ fn holds_past_the_capacity_are_evicted() {
 /// asked again: it would land held past the capacity, be evicted as the holds no longer
 /// fit, which frees its hold, and be asked again, forever, however little room is free.
 #[test]
-#[cfg(feature = "async")]
 fn a_refill_too_big_to_hold_is_not_asked_again() {
 	for forget in [false, true] {
 		refill_too_big_to_hold(forget);
@@ -798,7 +774,6 @@ fn a_refill_too_big_to_hold_is_not_asked_again() {
 /// a grace forgetting what the pool evicted cannot send the reader back to asking again.
 /// A reader of a 100 KB refill with 1 KB of room for a hold asks for the group once,
 /// then gives it up and reads on, including when the eviction record is forgotten.
-#[cfg(feature = "async")]
 fn refill_too_big_to_hold(forget: bool) {
 	const SIZE: usize = 100_000;
 	let (producer, pool) = pooled_producer(u64::MAX - 1);
@@ -842,7 +817,6 @@ fn refill_too_big_to_hold(forget: bool) {
 /// The verdict that a group a fill held, landing before the fill answered it, would not fit
 /// a hold again goes once no reader reads it, as an answer does.
 #[test]
-#[cfg(feature = "async")]
 fn an_unfit_verdict_goes_with_its_last_reader() {
 	let (mut producer, pool) = pooled_producer(u64::MAX - 1);
 	let requests = producer.requests();
@@ -880,7 +854,6 @@ fn an_unfit_verdict_goes_with_its_last_reader() {
 /// by the reader that asked, whether or not it saw the copy first; a reader joining later
 /// still asks for it, and a copy that lands reaches it.
 #[test]
-#[cfg(feature = "async")]
 fn an_answer_its_source_keeps_giving_up_is_asked_again_once() {
 	let waiter = kio::Waiter::noop();
 	for seen in [false, true] {
@@ -979,7 +952,6 @@ fn lost_groups_are_billed_to_the_pool() {
 /// of a fill, and asked again if the refill is evicted too, however often: a key a reader is
 /// owed is never lost to the cache, and one it took is never asked again.
 #[test]
-#[cfg(feature = "async")]
 fn a_refill_evicted_again_is_asked_again() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1009,7 +981,6 @@ fn a_refill_evicted_again_is_asked_again() {
 }
 
 /// What [`read_slowly`] saw.
-#[cfg(feature = "async")]
 struct Slow {
 	/// The groups the reader read, in order.
 	read: Vec<u64>,
@@ -1029,7 +1000,6 @@ struct Slow {
 ///
 /// After each fill's handler looks, every group a fill holds is one a reader of that
 /// fill still wants.
-#[cfg(feature = "async")]
 fn read_slowly(cached: usize, pace: u64, budget: Option<Duration>) -> Slow {
 	let size = 10_000;
 	let (producer, pool) = pooled_producer((cached * size) as u64);
@@ -1114,7 +1084,6 @@ fn read_slowly(cached: usize, pace: u64, budget: Option<Duration>) -> Slow {
 /// A backlog a little past the cache: what the reader judged and lost to eviction is
 /// refilled, so it receives every group once, in order, refilling no more than it reads.
 #[test]
-#[cfg(feature = "async")]
 fn a_slow_reader_on_a_pooled_track_receives_every_group() {
 	let Slow {
 		read, refilled, drops, ..
@@ -1129,7 +1098,6 @@ fn a_slow_reader_on_a_pooled_track_receives_every_group() {
 /// each fill holds the first group it wrote until the reader takes it, and the reader
 /// asks again for any other it loses, so it receives every group once, in order.
 #[test]
-#[cfg(feature = "async")]
 fn a_slow_reader_past_the_cache_receives_every_group() {
 	let Slow { read, drops, held, .. } = read_slowly(4, 2, Some(Duration::from_secs(30)));
 	assert_eq!(read, (0..GROUPS).collect::<Vec<_>>(), "every group once, in order");
@@ -1142,7 +1110,6 @@ fn a_slow_reader_past_the_cache_receives_every_group() {
 /// up the debt that evicts it. Each lost group is asked once and then given up, rather
 /// than refilled for as long as the feed writes, and every group is read or given up.
 #[test]
-#[cfg(feature = "async")]
 fn a_pinned_pool_asks_each_lost_group_once() {
 	let slow = read_slowly(1, 2, None);
 	assert!(slow.pinned, "the pool was held past its capacity by what it pins");
@@ -1164,7 +1131,6 @@ fn a_pinned_pool_asks_each_lost_group_once() {
 /// the fill writes one group at a time as the reader takes them, so nothing it wrote is
 /// evicted before the reader gets it.
 #[test]
-#[cfg(feature = "async")]
 fn a_batch_fill_waits_for_its_reader() {
 	let size = 10_000;
 	let (mut producer, _pool) = pooled_producer(4 * size as u64);
@@ -1203,7 +1169,6 @@ fn a_batch_fill_waits_for_its_reader() {
 /// so a fill never waits on a group the reader cannot take yet. A front's reader asks its
 /// copy's fills so too: the copy is read in key order whatever its subscription's.
 #[test]
-#[cfg(feature = "async")]
 fn a_fill_against_its_readers_order_still_finishes() {
 	for routed in [false, true] {
 		let subscription = replay().with_range(0..).ordered(Order::Descending);
@@ -1241,7 +1206,6 @@ fn a_fill_against_its_readers_order_still_finishes() {
 /// answers: only a read picks a group up, so the fill never runs ahead of a publisher
 /// that cannot send what it wrote.
 #[test]
-#[cfg(feature = "async")]
 fn a_drop_poll_does_not_pick_up_a_filled_group() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1268,7 +1232,6 @@ fn a_drop_poll_does_not_pick_up_a_filled_group() {
 /// on though the caller keeps the fetch and the reader that asked the batch narrowed past
 /// that group.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetch_picks_up_its_group_in_a_batch_fill() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1312,7 +1275,6 @@ fn a_fetch_picks_up_its_group_in_a_batch_fill() {
 /// what it judged, so a feed skipping every other group costs it only the gaps it can
 /// still read.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_forgets_misses_behind_its_window() {
 	let mut producer = track_producer("test", Info::timed());
 	// A received copy, whose missing groups may still arrive.
@@ -1350,7 +1312,6 @@ fn a_reader_forgets_misses_behind_its_window() {
 
 /// A group the handler refused that still arrives live is delivered.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_miss_that_arrives_late_is_read() {
 	let (producer, dynamic, mut subscriber) = started_late();
 	let waiter = kio::Waiter::noop();
@@ -1369,7 +1330,6 @@ fn a_refused_miss_that_arrives_late_is_read() {
 
 /// A session abort says nothing about whether another route can fill the same groups.
 #[test]
-#[cfg(feature = "async")]
 fn an_aborted_copy_never_reports_its_pending_fill_as_lost() {
 	for finished in [true, false] {
 		let (mut producer, dynamic, mut reader) = started_late();

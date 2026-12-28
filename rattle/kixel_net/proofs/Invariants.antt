@@ -1,0 +1,145 @@
+-- What each loop keeps true, and what gets smaller.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kixel_net.crate.given use
+    identity-impl-Identity-hex-given, prefix-beneath-given, prefix-next_named-given, prefix-impl-Prefix-rebase-given,
+    prefix-impl-Prefixes-from_vec-given, prefix-impl-Prefixes-covers_path-given, prefix-impl-Prefixes-covers-given,
+    prefix-impl-Prefixes-intersect-given, prefix-impl-Prefixes-rebase-given, prefix-impl-Prefixes-rooted-given,
+    prefix-depth-given, prefix-order-given, prefix-impl-Prefix-2-parse-given,
+    path-impl-Path-cut-given, path-impl-Path-heads-given, path-impl-Path-relative-given, path-scan-given, path-impl-Path-ancestors-given
+from Rattle.kixel_net.specs.Lemmas.Sets use Sweep, deeper, within
+from Rattle.kixel_net.specs.Lemmas.Paths use Has
+from Rattle.kixel_net.specs.Lemmas.Steps use Whole, rest_is, rest_order
+from Rattle.kixel_net.specs.Path use heads, heads_on, scan, start, texts
+from Rattle.kixel_net.specs.Prefix use Segments, grants, is_prefix, order, reaches, seen_from, starts_with
+from Rattle.paths.specs use cuts_left, endless, ends, joined, left, names, names_left
+from native.List use drop, length, take
+from std.Bool use false, true, ◌||◌
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub path-scan {𝓁} : path-scan-given {𝓁, _}
+path-scan = record {
+  loop-byte = λ now. (scan now.at now.byte-iterator ≡ scan start now.text.now)
+      × (now.at.separators + length now.byte-iterator ≤ 4096);
+}
+
+abbrev pub path-impl-Path-cut {𝓁} : path-impl-Path-cut-given {𝓁, _}
+path-impl-Path-cut = record {
+  loop-at = λ now. (now.at ≤ length now.text.now) × (1 ≤ now.left)
+      × (now.escaping ≡ ends false (take now.at now.text.now));
+  loop-at-measure = λ now. length now.text.now - now.at;
+}
+
+abbrev pub path-impl-Path-heads {𝓁} : path-impl-Path-heads-given {𝓁, _}
+path-impl-Path-heads = record {
+  bytes = λ now. (now.at ≤ length now.text.now)
+      × (texts now.heads ++ heads_on now.escaping (take now.at now.text.now) (drop now.at now.text.now) ≡ heads now.text.now);
+  bytes-measure = λ now. length now.text.now - now.at;
+}
+
+abbrev pub path-impl-Path-ancestors {𝓁} : path-impl-Path-ancestors-given {𝓁, _}
+path-impl-Path-ancestors = record {
+  loop-head = λ now. (at : List ℕ) → Has at (texts now.head-iterator) → ends false at ≡ false;
+}
+
+abbrev pub path-impl-Path-relative {𝓁} : path-impl-Path-relative-given {𝓁, _}
+path-impl-Path-relative = record {
+  loop-ours = λ now. (left now.target.rest < endless) × (left now.rest.rest < endless);
+  loop-part = λ now. left now.part-iterator.rest < endless;
+  loop-part-measure = λ now. left now.part-iterator.rest;
+}
+
+abbrev pub identity-impl-Identity-hex {𝓁} : identity-impl-Identity-hex-given {𝓁, _}
+identity-impl-Identity-hex = record {
+  loop-written = λ now. (length now.text ≡ now.written) × (now.written ≤ 32);
+  loop-written-measure = λ now. 32 - now.written;
+}
+
+abbrev pub prefix-impl-Prefix-rebase {𝓁} : prefix-impl-Prefix-rebase-given {𝓁, _}
+prefix-impl-Prefix-rebase = record {
+  loop-theirs = λ now. (left now.mine.rest < endless) × Whole now.mine.rest
+      × (left now.mine.rest ≤ suc 4096)
+      × (seen_from (names now.args.self.now.text) (names now.args.root.now)
+        ≡ seen_from (names_left now.mine.rest) (names_left now.theirs-iterator.rest));
+}
+
+abbrev pub prefix-depth {𝓁} : prefix-depth-given {𝓁, _}
+prefix-depth = record {
+  loop-depth = λ now. length (names now.args.path.now) ≤ now.depth + length (names_left now.iterator.rest);
+}
+
+abbrev pub prefix-beneath {𝓁} : prefix-beneath-given {𝓁, _}
+prefix-beneath = record {
+  loop-segment = λ now. (left now.path.rest < endless)
+      × (starts_with (names now.args.path.now) (names now.args.prefix.now)
+        ≡ starts_with (names_left now.path.rest) (names_left now.segment-iterator.rest));
+}
+
+abbrev pub prefix-next_named {𝓁} : prefix-next_named-given {𝓁, _}
+prefix-next_named = record {
+  loop-parts = λ now. (left now.args.parts.old.rest < endless → left now.parts.old.rest < endless)
+      × (names_left now.args.parts.old.rest ≡ names_left now.parts.old.rest);
+  loop-parts-measure = λ now. left now.parts.rest;
+}
+
+abbrev pub prefix-order {𝓁} : prefix-order-given {𝓁, _}
+prefix-order = record {
+  loop-a = λ now. order now.args.one.now now.args.other.now ≡ rest_order now.escaping now.a-iterator now.others;
+}
+
+abbrev pub prefix-impl-Prefix-2-parse {𝓁} : prefix-impl-Prefix-2-parse-given {𝓁, _}
+prefix-impl-Prefix-2-parse = record {
+  loop-part = λ now. is_prefix now.args.text.now ≡ rest_is now.part-iterator.rest now.left;
+}
+
+abbrev pub prefix-impl-Prefixes-from_vec {𝓁} : prefix-impl-Prefixes-from_vec-given {𝓁, _}
+prefix-impl-Prefixes-from_vec = record {
+  loop-prefix = λ now. Sweep now.args.prefixes now.kept now.prefix-iterator;
+}
+
+abbrev pub prefix-impl-Prefixes-covers_path {𝓁} : prefix-impl-Prefixes-covers_path-given {𝓁, _}
+prefix-impl-Prefixes-covers_path = record {
+  loop-part = λ now. (above : Segments)
+      × (names now.args.path.now ≡ above ++ cuts_left now.part-iterator.rest)
+      × (now.ancestor ≡ joined above)
+      × (length above + now.left ≡ 32)
+      × (grants now.args.self.now.members (names now.args.path.now)
+        ≡ deeper now.args.self.now.members (length above) (names now.args.path.now));
+}
+
+abbrev pub prefix-impl-Prefixes-covers {𝓁} : prefix-impl-Prefixes-covers-given {𝓁, _}
+prefix-impl-Prefixes-covers = record {
+  loop-prefix = λ now. (path : Segments)
+      → (grants now.args.other.now.members path ≡ true
+          → (grants now.args.self.now.members path || grants now.prefix-iterator path) ≡ true)
+        × (grants now.prefix-iterator path ≡ true → grants now.args.other.now.members path ≡ true);
+}
+
+abbrev pub prefix-impl-Prefixes-intersect {𝓁} : prefix-impl-Prefixes-intersect-given {𝓁, _}
+prefix-impl-Prefixes-intersect = record {
+  loop-prefix = λ now. (path : Segments)
+      → within now.args.other.now.members now.args.self.now.members path
+        ≡ (grants now.both path || within now.args.other.now.members now.prefix-iterator path);
+  loop-prefix-2 = λ now. (path : Segments)
+      → (within now.args.other.now.members now.args.self.now.members path
+          || within now.args.self.now.members now.args.other.now.members path)
+        ≡ (grants now.both path || within now.args.self.now.members now.prefix-iterator path);
+}
+
+abbrev pub prefix-impl-Prefixes-rebase {𝓁} : prefix-impl-Prefixes-rebase-given {𝓁, _}
+prefix-impl-Prefixes-rebase = record {
+  loop-prefix = λ now. (path : Segments)
+      → grants now.args.self.now.members (names now.args.root.now ++ path)
+        ≡ (grants now.seen path || grants now.prefix-iterator (names now.args.root.now ++ path));
+}
+
+abbrev pub prefix-impl-Prefixes-rooted {𝓁} : prefix-impl-Prefixes-rooted-given {𝓁, _}
+prefix-impl-Prefixes-rooted = record {
+  loop-prefix = λ now. (path : Segments)
+      → reaches (names now.args.root.now) now.args.self.now.members path
+        ≡ (grants now.placed path || reaches (names now.args.root.now) now.prefix-iterator path);
+}

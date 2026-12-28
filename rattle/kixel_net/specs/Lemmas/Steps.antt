@@ -1,0 +1,307 @@
+-- One step of each walk over two paths or two texts.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_length
+from Rattle.core.specs.Text.Utf8 use IsFirst
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, list_eq, nat_cmp
+from Rattle.kixel_net.specs.Lemmas.Prefix use all_append, same_is, same_itself, spelled, starts_append, starts_is
+from Rattle.kixel_net.specs.Prefix use Segments, all_segments, is_prefix, key, order, same, seen_from, starts_with
+from Rattle.paths.specs use
+    Yields, aligned, before_first, bare, cuts, cuts_left, ends, escaped, escapes, is_named, joined, named, names, names_left, segment
+from Rattle.paths.specs.Lemmas.Segments use
+    AreParts, aligned_names, cuts_joined, cuts_joins, names_are_parts, names_joined, ends_is_escaped, names_aligned, next_cuts
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, length-eq-zero_iff, lengths, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Text : Type 0
+Text = List ℕ
+
+-- ---- Two paths
+
+pub starts_same : (s : Text) (path prefix : Segments) → starts_with (s ∷ path) (s ∷ prefix) ≡ starts_with path prefix
+unfolding starts_with
+starts_same s path prefix = grind only (same_itself s)
+
+differs : (p s : Text) → ¬ (p ≡ s) → same p s ≡ false
+differs p s never = go (same p s) refl
+  where
+    go : (it : Bool) → same p s ≡ it → same p s ≡ false
+    go true is = absurd (never (same_is p s is))
+    go false is = is
+
+pub starts_other : (p s : Text) (path prefix : Segments) → ¬ (p ≡ s) → starts_with (p ∷ path) (s ∷ prefix) ≡ false
+unfolding starts_with
+starts_other p s path prefix never = grind only (differs p s never)
+
+pub seen_same : (s : Text) (prefix root : Segments) → seen_from (s ∷ prefix) (s ∷ root) ≡ seen_from prefix root
+unfolding seen_from
+seen_same s prefix root = grind only (same_itself s)
+
+pub seen_other : (m r : Text) (prefix root : Segments) → ¬ (m ≡ r) → seen_from (m ∷ prefix) (r ∷ root) ≡ none
+unfolding seen_from
+seen_other m r prefix root never = grind only (differs m r never)
+
+pub seen_here : (prefix : Segments) → seen_from prefix [] ≡ some prefix
+unfolding seen_from
+seen_here [] = refl
+seen_here (_ ∷ _) = refl
+
+-- ---- How many segments a text has
+
+few_cuts : (e : Bool) (text : Text) → length (cuts e text) ≤ suc (length text)
+unfolding cuts
+few_cuts _ [] = omega
+few_cuts e (b ∷ text) = go (few_cuts false text) (few_cuts (escapes e b) text) (bare e b)
+  where
+    first : (parts : Segments) → length parts ≤ suc (length text) → length (before_first b parts) ≤ suc (suc (length text))
+    first [] _ = omega
+    first (_ ∷ _) few = omega
+    go : length (cuts false text) ≤ suc (length text) → length (cuts (escapes e b) text) ≤ suc (length text)
+        → (flag : Bool)
+        → length (cond flag ([] ∷ cuts false text) (before_first b (cuts (escapes e b) text))) ≤ suc (suc (length text))
+    go few _ true = omega
+    go _ few false = first (cuts (escapes e b) text) few
+
+few_named : (parts : Segments) → length (named parts) ≤ length parts
+unfolding named
+few_named [] = omega
+few_named ([] ∷ parts) = let few = few_named parts in omega
+few_named ((_ ∷ _) ∷ parts) = let few = few_named parts in omega
+
+pub few_names : (text : Text) → length (names text) ≤ suc (length text)
+few_names text =
+    let cut = few_cuts false text in
+    let named = few_named (cuts false text) in
+    omega
+
+pub few_left : (rest : Option (RefValue Text)) → length (names_left rest) ≤ length (cuts_left rest)
+few_left rest = few_named (cuts_left rest)
+
+-- ---- What is left of a prefix
+
+pub all_named : (parts : Segments) → all_segments parts ≡ true → named parts ≡ parts
+unfolding named
+all_named [] _ = refl
+all_named (part ∷ parts) is = grind only (is, all_named parts (grind only is))
+
+-- Every part that is left is a segment, and there are at most 32.
+abbrev pub Whole : Option (RefValue Text) → Type 0
+Whole rest = (all_segments (cuts_left rest) ≡ true) × (length (cuts_left rest) ≤ 32)
+
+pub whole_start : (text : RefValue Text) → is_prefix text.now ≡ true
+    → Whole (cond (eqb (length text.now) 0) none (some text))
+unfolding is_prefix
+whole_start text is = go text.now refl is
+  where
+    go : (bytes : Text) → text.now ≡ bytes → is_prefix bytes ≡ true → Whole (cond (eqb (length text.now) 0) none (some text))
+    go [] same _ =
+        let gone : eqb (length text.now) 0 ≡ true = grind only same in
+        rw gone (refl, omega)
+    go (b ∷ bytes) same is =
+        let there : eqb (length text.now) 0 ≡ false = grind only same in
+        rw (there, same) (grind only is, grind only is)
+
+pub whole_next : (before : Option (RefValue Text)) (item : RefValue Text) (after : Option (RefValue Text))
+    → Yields before (some item) after → Whole before
+    → (is_named item.now ≡ true) × (names_left before ≡ item.now ∷ names_left after) × Whole after
+unfolding named
+whole_next before item after step (all, fits) =
+    let cut = next_cuts before item after step in
+    let all' = rw cut at all in
+    let fits' = rw cut at fits in
+    (grind only all', ap named cut ∙ grind only all', (grind only all', omega))
+
+pub whole_rest : (text : RefValue Text) → Whole (some text) → is_prefix text.now ≡ true
+unfolding is_prefix
+whole_rest text whole = go text.now whole
+  where
+    go : (bytes : Text) → Whole (some (record { now = bytes })) → is_prefix bytes ≡ true
+    go [] _ = refl
+    go (b ∷ bytes) (all, fits) = grind only (all, fits)
+
+-- What parsing has yet to look at decides, once what came before it is fine.
+abbrev pub rest_is : Option (RefValue Text) → ℕ → Bool
+rest_is rest left = all_segments (cuts_left rest) && leb (length (cuts_left rest)) left
+
+pub rest_start : (text : RefValue Text)
+    → rest_is (cond (eqb (length text.now) 0) none (some text)) 32 ≡ is_prefix text.now
+unfolding is_prefix
+rest_start text = go text.now refl
+  where
+    go : (bytes : Text) → text.now ≡ bytes
+        → rest_is (cond (eqb (length text.now) 0) none (some text)) 32 ≡ is_prefix bytes
+    go [] same =
+        let gone : eqb (length text.now) 0 ≡ true = grind only same in
+        rw gone refl
+    go (b ∷ bytes) same =
+        let there : eqb (length text.now) 0 ≡ false = grind only same in
+        rw (there, same) refl
+
+pub rest_next : (before : Option (RefValue Text)) (item : RefValue Text) (after : Option (RefValue Text)) (left : ℕ)
+    → Yields before (some item) after → is_named item.now ≡ true → segment false item.now ≡ true
+    → rest_is before (suc left) ≡ rest_is after left
+rest_next before item after left step full whole =
+    ap (λ it. all_segments it && leb (length it) (suc left)) (next_cuts before item after step)
+      ∙ grind only (full, whole)
+
+-- ---- The order of two texts
+
+bytes_cmp : List ℕ → List ℕ → Ordering
+bytes_cmp = list_cmp nat_cmp
+
+abbrev pub rest_order : Bool → Text → Text → Ordering
+rest_order e one other = list_cmp nat_cmp (key e one) (key e other)
+
+pub order_next : (e : Bool) (a : ℕ) (one other : Text)
+    → rest_order e (a ∷ one) (a ∷ other) ≡ rest_order (escapes e a) one other
+unfolding key
+order_next e a one other = grind
+
+pub order_longer : (e : Bool) (a : ℕ) (one : Text) → rest_order e (a ∷ one) [] ≡ Greater
+unfolding key
+order_longer _ _ _ = refl
+
+pub order_shorter : (e : Bool) (b : ℕ) (other : Text) → rest_order e [] (b ∷ other) ≡ Less
+unfolding key
+order_shorter _ _ _ = refl
+
+pub order_done : (e : Bool) → rest_order e [] [] ≡ Equal
+unfolding key
+order_done _ = refl
+
+pub order_less : (e : Bool) (a b : ℕ) (one other : Text) → ¬ (a ≡ b)
+    → ((e ≡ false) × (a ≡ 47)) ⊎ ((a < b) × ((e ≡ true) ⊎ ¬ (b ≡ 47)))
+    → rest_order e (a ∷ one) (b ∷ other) ≡ Less
+unfolding key
+order_less e a b one other never first = grind only (never, first)
+
+pub order_greater : (e : Bool) (a b : ℕ) (one other : Text) → ¬ (a ≡ b)
+    → (e ≡ true) ⊎ ¬ (a ≡ 47)
+    → (b < a) ⊎ ((e ≡ false) × (b ≡ 47))
+    → rest_order e (a ∷ one) (b ∷ other) ≡ Greater
+unfolding key
+order_greater e a b one other never one_is other_is = grind only (never, one_is, other_is)
+
+-- ---- One prefix within another
+
+pub contained : (path one : Text) → aligned path one → starts_with (names path) (names one) ≡ true
+contained path one is =
+    ap (λ it. starts_with it (names one)) (aligned_names path one is) ∙ starts_append (names one) _
+
+contains : (path one : Text) → is_prefix path ≡ true → is_prefix one ≡ true
+    → starts_with (names path) (names one) ≡ true → aligned path one
+contains path one path_is one_is is =
+    let (rest, same) = starts_is (names path) (names one) is in
+    names_aligned path one rest (spelled path path_is).joins (spelled one one_is).joins same
+
+never_escapes : (one : Text) → is_prefix one ≡ true → escaped one ≡ false
+never_escapes one is = sym (ends_is_escaped [] one) ∙ (spelled one is).off
+
+pub contained_front : (path one : Text) → is_prefix one ≡ true → take (length one) path ≡ one
+    → (length one ≡ 0) ⊎ ((length (drop (length one) path) ≡ 0) ⊎ (get_elem? (drop (length one) path) 0 ≡ some 47))
+    → starts_with (names path) (names one) ≡ true
+contained_front path one one_is same end = contained path one (go end)
+  where
+    go : (length one ≡ 0) ⊎ ((length (drop (length one) path) ≡ 0) ⊎ (get_elem? (drop (length one) path) 0 ≡ some 47))
+        → aligned path one
+    go (inl empty) = inl empty
+    go (inr (inl done)) = inr (same, inl done)
+    go (inr (inr slash)) = inr (same, inr (slash, never_escapes one one_is))
+
+pub not_contained : (path one : Text) → is_prefix path ≡ true → is_prefix one ≡ true → ¬ (aligned path one)
+    → starts_with (names path) (names one) ≡ false
+not_contained path one path_is one_is never = go (starts_with (names path) (names one)) refl
+  where
+    go : (it : Bool) → starts_with (names path) (names one) ≡ it → starts_with (names path) (names one) ≡ false
+    go true is = absurd (never (contains path one path_is one_is is))
+    go false is = is
+
+-- ---- One prefix placed beneath another
+
+pub placed : (root one : Text) → is_prefix root ≡ true → is_prefix one ≡ true
+    → ¬ (length root ≡ 0) → ¬ (length one ≡ 0) → length (names root) + length (names one) ≤ 32
+    → is_prefix (root ++ 47 ∷ one) ≡ true
+unfolding is_prefix
+placed [] _ _ _ never _ _ = absurd (never refl)
+placed (_ ∷ _) [] _ _ _ never _ = absurd (never refl)
+placed (a ∷ root) (b ∷ one) root_is one_is _ _ fits =
+    let front = cuts false (a ∷ root) in
+    let back = cuts false (b ∷ one) in
+    let front_all : all_segments front ≡ true = grind only root_is in
+    let back_all : all_segments back ≡ true = grind only one_is in
+    let cut : cuts false ((a ∷ root) ++ 47 ∷ (b ∷ one)) ≡ front ++ back =
+        cuts_joins false (a ∷ root) (b ∷ one) (spelled (a ∷ root) root_is).off in
+    let same = ap length (all_named front front_all) in
+    let same' = ap length (all_named back back_all) in
+    let all : all_segments (front ++ back) ≡ true = all_append front back ∙ grind only (front_all, back_all) in
+    let few : leb (length (front ++ back)) 32 ≡ true = grind only (lengths, same, same', fits) in
+    ap (λ it. all_segments it && leb (length it) 32) cut ∙ grind only (all, few)
+
+-- ---- Each path above a normalized one
+
+pub cuts_start : (path : RefValue Text) → joined (names path.now) ≡ path.now
+    → names path.now ≡ cuts_left (cond (eqb (length path.now) 0) none (some path))
+unfolding cuts named joined
+cuts_start path normal = go path.now refl normal
+  where
+    go : (text : Text) → path.now ≡ text → joined (names text) ≡ text
+        → names path.now ≡ cuts_left (cond (eqb (length path.now) 0) none (some path))
+    go [] same _ =
+        let gone : eqb (length path.now) 0 ≡ true = grind only same in
+        ap names same ∙ sym (ap (λ it. cuts_left (cond it none (some path))) gone)
+    go (b ∷ text) same normal =
+        let there : eqb (length path.now) 0 ≡ false = grind only same in
+        ap names same ∙ sym (by_parts (names (b ∷ text)) (names_are_parts (b ∷ text)) normal)
+          ∙ (λ at. cuts false (sym same at)) ∙ sym (ap (λ it. cuts_left (cond it none (some path))) there)
+      where
+        by_parts : (parts : Segments) → AreParts parts → joined parts ≡ b ∷ text → cuts false (b ∷ text) ≡ parts
+        by_parts [] _ never = absurd (grind only never)
+        by_parts (part ∷ parts) are is = ap (cuts false) (sym is) ∙ cuts_joined part parts are
+
+parts_front : (front back : Segments) → AreParts (front ++ back) → AreParts front
+parts_front [] _ _ = tt
+parts_front (_ ∷ []) [] are = are
+parts_front (_ ∷ []) (_ ∷ _) (is, _, _) = is
+parts_front (_ ∷ next ∷ front) back (is, off, rest) = (is, off, parts_front (next ∷ front) back rest)
+
+pub names_front : (path : Text) (front back : Segments) → names path ≡ front ++ back → names (joined front) ≡ front
+names_front path front back is = names_joined front (parts_front front back (rw is at (names_are_parts path)))
+
+pub joined_snoc : (front : Segments) (part : Text) → ¬ (front ≡ []) → joined (front ++ part ∷ []) ≡ joined front ++ 47 ∷ part
+unfolding joined
+joined_snoc [] _ never = absurd (never refl)
+joined_snoc (_ ∷ []) _ _ = refl
+joined_snoc (one ∷ next ∷ front) part _ =
+    ap (λ it. one ++ 47 ∷ it) (joined_snoc (next ∷ front) part (λ is. grind only is))
+      ∙ sym (append_assoc one (47 ∷ joined (next ∷ front)) (47 ∷ part))
+
+-- From one path above the text to the next: how it is written, and that it is normalized too.
+pub descends : (path before after : Text) (above : Segments) (part : Text) (back : Segments)
+    → names path ≡ above ++ part ∷ back → before ≡ joined above
+    → after ≡ cond (eqb (length before) 0) part (before ++ 47 ∷ part)
+    → (after ≡ joined (above ++ part ∷ [])) × (names after ≡ above ++ part ∷ []) × (names path ≡ (above ++ part ∷ []) ++ back)
+unfolding cuts named joined
+descends path before after above part back whole was is =
+    let whole' = whole ∙ sym (append_assoc above (part ∷ []) back) in
+    let written = is ∙ go above refl in
+    (written, ap names written ∙ names_front path (above ++ part ∷ []) back whole', whole')
+  where
+    go : (it : Segments) → above ≡ it → cond (eqb (length before) 0) part (before ++ 47 ∷ part) ≡ joined (above ++ part ∷ [])
+    go [] gone =
+        let empty : before ≡ [] = was ∙ ap joined gone in
+        (λ at. cond (eqb (length (empty at)) 0) part (empty at ++ 47 ∷ part)) ∙ ap (λ it. joined (it ++ part ∷ [])) (sym gone)
+    go (first ∷ more) start =
+        let there : ¬ (length before ≡ 0) = λ zero.
+              let empty : joined above ≡ [] = sym was ∙ (length-eq-zero_iff _).0 zero in
+              let gone : above ≡ [] = sym (names_front path above (part ∷ back) whole) ∙ ap names empty in
+              grind only (start, gone) in
+        let off : eqb (length before) 0 ≡ false = grind only there in
+        ap (λ it. cond it part (before ++ 47 ∷ part)) off ∙ ap (λ it. it ++ 47 ∷ part) was
+          ∙ sym (joined_snoc above part (λ gone. grind only (start, gone)))

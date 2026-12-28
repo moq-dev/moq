@@ -139,7 +139,6 @@ fn a_parked_bounded_read_waits_past_its_end() {
 
 /// A bounded read waits on the fill its miss asked, and ends once it took the answer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_bounded_read_ends_after_its_fill() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	// A received copy, whose missing groups may still arrive.
@@ -166,7 +165,6 @@ async fn a_bounded_read_ends_after_its_fill() {
 /// grace, so the wait is [`ledger::GRACE`]: a bounded read of a hole below where a live
 /// feed started, with no start declared, ends rather than parking for good.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hole_below_an_undeclared_start_is_asked_after_a_bounded_grace() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
@@ -196,7 +194,6 @@ async fn a_hole_below_an_undeclared_start_is_asked_after_a_bounded_grace() {
 /// for [`ledger::GRACE`] while the live feed may still deliver the group late, whereas on a
 /// local track the refusal is final at once with no timer.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refusal_below_the_start_is_held_for_a_bounded_grace() {
 	for received in [false, true] {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
@@ -227,7 +224,6 @@ async fn a_refusal_below_the_start_is_held_for_a_bounded_grace() {
 /// at once, though it is idle and its feed produced nothing, and the read ends once the
 /// fill answered or refused each, since nothing else will deliver them.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unfed_copy_asks_a_bounded_read_s_holes_at_once() {
 	let (mut producer, _pool) = pooled_producer(1 << 40);
 	let dynamic = producer.requests();
@@ -252,7 +248,6 @@ async fn an_unfed_copy_asks_a_bounded_read_s_holes_at_once() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
 	let (mut producer, _pool) = pooled_producer(1 << 40);
 	let dynamic = producer.requests();
@@ -270,7 +265,6 @@ async fn a_one_shot_old_refusal_leaves_other_groups_of_a_fill_owed() {
 }
 
 /// A session's fetch of group `key` alone, by its time.
-#[cfg(feature = "async")]
 fn placed_fetch(producer: &Producer, key: u64) -> Subscriber {
 	producer.subscribe(Subscription {
 		session: true,
@@ -280,7 +274,6 @@ fn placed_fetch(producer: &Producer, key: u64) -> Subscriber {
 }
 
 /// The groups of the fill a session is asked for, if any.
-#[cfg(feature = "async")]
 fn asked(requests: &Requests) -> Option<(Position, u64)> {
 	let fill = requests
 		.requested_fill()
@@ -294,7 +287,6 @@ fn asked(requests: &Requests) -> Option<(Position, u64)> {
 /// asks for it once the live feed drops it, gives it up, or stops covering it, even when the
 /// feed's start was pending.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_asks_a_group_its_feed_no_longer_brings() {
 	for (lost, pending) in [
 		("given up", false),
@@ -343,7 +335,6 @@ async fn a_fetch_asks_a_group_its_feed_no_longer_brings() {
 /// read asks for delivers it, whether or not that subscription's start is still pending.
 /// One a subscription already feeds without that group is asked at once.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
 	for pending in [false, true] {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
@@ -383,7 +374,6 @@ async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
 /// a debt or the grace forgot it before the fetch looked: the feed never sends them, so a fetch
 /// that awaited one would hang. It still awaits the group between them, which the feed owes.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
 	for (pending, parked) in [(false, false), (false, true), (true, false), (true, true)] {
 		let case = format!("pending {pending}, parked {parked}");
@@ -424,7 +414,6 @@ async fn a_fetch_asks_a_group_its_feed_dropped_even_once_forgotten() {
 /// An unbounded read of a copy whose feed brought no group asks a fill for the one it dropped,
 /// though a full pool forgot the drop before the read: nothing else says a group exists.
 #[test]
-#[cfg(feature = "async")]
 fn a_read_asks_a_group_an_empty_copys_feed_dropped_even_once_forgotten() {
 	for forgotten in [false, true] {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
@@ -459,7 +448,6 @@ fn a_read_asks_a_group_an_empty_copys_feed_dropped_even_once_forgotten() {
 /// A drop a full pool forgot does not outlive what made it moot: past the track's end nothing
 /// exists to ask for, and a new subscription may deliver what its predecessor dropped.
 #[test]
-#[cfg(feature = "async")]
 fn a_forgotten_drop_goes_with_its_feed_and_the_end() {
 	for ended in [false, true] {
 		let (mut producer, _pool) = pooled_producer(1 << 40);
@@ -482,7 +470,6 @@ fn a_forgotten_drop_goes_with_its_feed_and_the_end() {
 /// An unbounded read of a sparse track asks a fill for a group its feed dropped above the
 /// newest held, though nothing arrives after it: another route can still deliver it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_live_read_asks_a_group_its_quiet_feed_dropped() {
 	for scoped in [false, true] {
 		let (producer, _pool) = pooled_producer(1 << 40);
@@ -598,7 +585,6 @@ fn a_read_narrowed_past_a_stale_skip_ends() {
 /// A hole below the start that no fill handler can take is held as refused while the feed
 /// may still deliver it, and the hold ending wakes the parked reader.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unfillable_hole_below_the_start_wakes_its_reader() {
 	let (mut producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
@@ -617,7 +603,6 @@ async fn an_unfillable_hole_below_the_start_wakes_its_reader() {
 /// holds: only the session knows what its ranges asked, so neither an unasked gap between two
 /// disjoint ranges nor every asked group arriving decides it. Settling ends readers cleanly.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_proven_copy_ends_once_its_session_settles_its_tail() {
 	let (mut producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
@@ -648,7 +633,6 @@ async fn a_proven_copy_ends_once_its_session_settles_its_tail() {
 /// range's SUBSCRIBE_START may come as late as the track's finish. The read is not over at
 /// that end, nor placed from the cache, and the answer wakes it. The copy is complete only
 /// once its session settles the tail.
-#[cfg(feature = "async")]
 fn ended_before_answered<R>(
 	order: Order,
 	open: impl FnOnce(Subscriber) -> R,
@@ -695,7 +679,6 @@ fn ended_before_answered<R>(
 /// An arrival read whose live join is answered after the end its publisher declared first
 /// reads the join's groups before it ends.
 #[test]
-#[cfg(feature = "async")]
 fn an_arrival_read_takes_a_join_answered_after_the_end() {
 	let mut reader = ended_before_answered(
 		Order::Descending,
@@ -711,7 +694,6 @@ fn an_arrival_read_takes_a_join_answered_after_the_end() {
 
 /// The ordered read of the same order reads the join's groups in key order before it ends.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_takes_a_join_answered_after_the_end() {
 	let mut ordered = ended_before_answered(Order::Ascending, Subscriber::ordered, |ordered, waiter| {
 		ordered.poll_next_item(waiter).is_pending()
@@ -725,7 +707,6 @@ fn an_ordered_read_takes_a_join_answered_after_the_end() {
 /// asked for rather than waited on, never read as delivered. A copy whose wire does not
 /// name every start folds the gap in each case.
 #[test]
-#[cfg(feature = "async")]
 fn a_proven_copy_never_folds_an_arrival_gap() {
 	for proven in [true, false] {
 		let mut producer = track_producer("test", Info::default());
@@ -792,7 +773,6 @@ fn a_proven_copy_never_folds_an_arrival_gap() {
 /// whichever bounds it: the readers' max delay, the publisher's max age, or a grace when
 /// neither does. The tail gives it up then, and so does a reader's read.
 #[test]
-#[cfg(feature = "async")]
 fn a_legacy_copy_gives_a_gap_up_by_one_timer() {
 	let age = Duration::from_millis(300);
 	let cases = [
@@ -835,7 +815,6 @@ fn a_legacy_copy_gives_a_gap_up_by_one_timer() {
 /// group lands again, however long after the last reader left the next one returns. One that
 /// never comes leaves an abort, not a clean end without it.
 #[test]
-#[cfg(feature = "async")]
 fn an_idle_copy_waits_for_a_group_it_dropped() {
 	#[derive(Clone, Copy, Debug, PartialEq)]
 	enum Case {
@@ -907,7 +886,6 @@ fn an_idle_copy_waits_for_a_group_it_dropped() {
 /// one still in flight when it went idle, and one dropped before a second feed went idle
 /// unanswered. The next answer restarts the grace for what is still owed.
 #[test]
-#[cfg(feature = "async")]
 fn an_idle_copy_keeps_what_it_owed_across_an_abort() {
 	#[derive(Clone, Copy, Debug)]
 	enum Case {
@@ -973,7 +951,6 @@ fn an_idle_copy_keeps_what_it_owed_across_an_abort() {
 /// A finish from the feed after an idle copy's, one that delivered no group, settles the
 /// tail: the dropped group is not coming.
 #[test]
-#[cfg(feature = "async")]
 fn an_idle_copy_settles_on_a_finish_with_no_group() {
 	for proven in [true, false] {
 		let mut producer = track_producer("test", Info::default());
@@ -999,7 +976,6 @@ fn an_idle_copy_settles_on_a_finish_with_no_group() {
 /// with zero clock advance. With no handler, a hole stays owed past [`ledger::GRACE`] until
 /// created, skipped, ended, or a handler attaches.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn local_track_holes_settle_immediately_with_handler_and_wait_without_timer() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	let dynamic = producer.requests();
@@ -1037,7 +1013,6 @@ async fn local_track_holes_settle_immediately_with_handler_and_wait_without_time
 /// A local group finished whole via `finish_at(end)` proves `(start + 1)..end` empty while
 /// cached and preserves that skip when evicted from the cache.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn local_group_finish_at_skips_its_span_while_cached_and_after_eviction() {
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.starts_at_keys();
@@ -1077,7 +1052,6 @@ async fn local_group_finish_at_skips_its_span_while_cached_and_after_eviction() 
 /// An arrival reader of a finished track takes a group created below its end as it lands,
 /// while the held `Requests` handle still owes the keys between: only key order waits on them.
 #[test]
-#[cfg(feature = "async")]
 fn an_arrival_read_takes_a_group_created_below_a_finished_end() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();

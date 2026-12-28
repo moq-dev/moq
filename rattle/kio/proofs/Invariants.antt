@@ -1,0 +1,14 @@
+-- What each loop keeps true, and what gets smaller.
+
+from RattleGenerated.Prelude use ThisTarget, ⊤
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.kio.crate.given use clock-deadline-impl-Deadlines-advance-given
+from RattleGenerated.Prelude use length
+from Rattle.std.specs.Collections.BTree use keys, entries
+
+abbrev pub clock-deadline-impl-Deadlines-advance {𝓁} : clock-deadline-impl-Deadlines-advance-given {𝓁, _}
+clock-deadline-impl-Deadlines-advance = record {
+  loop-self = λ _. ⊤;
+  loop-self-measure = λ now. length (keys (entries now.self.armed));
+}

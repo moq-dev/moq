@@ -1,0 +1,49 @@
+//! Node identifiers for origins and session peers.
+
+use std::fmt;
+
+/// Names one node: an origin, or the peer at the other end of a session.
+///
+/// Every node id in the API has this type. A node id is never 0, which the wire reserves for "no identity".
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId {
+    id: u64,
+    ghost named: { 1 ≤ id },
+}
+
+impl NodeId {
+    /// The most that [`NodeId::random`] gives.
+    ///
+    /// Older `@moq/lite` clients decode an exclude hop as a JavaScript number and reject values above this.
+    pub const MAX_RANDOM: u64 = 0x1f_ffff_ffff_ffff;
+
+    /// Returns the node id for `id`, or `None` for 0, which names no node.
+    pub const fn new(id: u64) -> Option<NodeId>
+        ensures named { (node : _) → result ≡ Some node → node.id ≡ id }
+        ensures some { 1 ≤ id → (node : _) × (result ≡ Some node) × (node.id ≡ id) }
+    {
+        if id == 0 { None } else { Some(NodeId { id }) }
+    }
+
+    /// Returns the node id for a random number, which names one run of an origin or one session's peer.
+    ///
+    /// The caller has the random generator.
+    pub const fn random(bits: u64) -> NodeId
+        ensures { result.id ≤ 0x1fffffffffffff }
+    {
+        NodeId { id: bits % NodeId::MAX_RANDOM + 1 }
+    }
+
+    /// Returns the id as a plain integer.
+    pub const fn get(self) -> u64
+        ensures { (result ≡ self.id) × (1 ≤ result) }
+    {
+        self.id
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.id, f)
+    }
+}

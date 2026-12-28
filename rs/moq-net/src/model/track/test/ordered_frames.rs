@@ -191,7 +191,6 @@ fn an_ended_ordered_read_reopens_when_a_control_widens_it() {
 
 /// An ordered read of a received copy never passes a key below a group landing past its
 /// range: the feed may still land it, so the read waits and hands it out once it does.
-#[cfg(feature = "async")]
 #[test]
 fn an_ordered_read_of_a_received_copy_waits_below_a_later_group() {
 	let producer = received_producer(None);

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Seeded churn on a catalog: one open group at a time, a snapshot then deltas, read
 //! on `R` by subscribers and short fetches that come and go while `R`'s routes to the
 //! publisher `P` (through `A`, through `B`, and direct) appear and disappear.

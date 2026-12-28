@@ -23,7 +23,7 @@ arc-swap = "1.9"
 bytes = { workspace = true }
 core_affinity = "0.8"
 foldhash = "0.2"
-kio = { workspace = true, features = ["async"] }
+kio = { workspace = true }
 libc = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
 thiserror = { workspace = true }

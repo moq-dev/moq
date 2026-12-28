@@ -705,7 +705,6 @@ impl Misses {
 	}
 
 	/// The groups in `keys` a fill answered and not handed out yet, lowest first.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn filled_in(&self, keys: std::ops::RangeInclusive<u64>) -> impl DoubleEndedIterator<Item = u64> + '_ {
 		self.filled.range(keys).copied()
 	}
@@ -861,7 +860,6 @@ impl Misses {
 	}
 
 	/// The span of the keys answered since the last call, if any were.
-	#[cfg(feature = "async")]
 	pub fn take_added(&mut self) -> Option<ops::RangeInclusive<u64>> {
 		self.added.take()
 	}
@@ -3244,13 +3242,13 @@ impl Inboxes {
 	}
 
 	/// How many inboxes are registered, live or not.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn len(&self) -> usize {
 		self.inboxes.len()
 	}
 
 	/// What each live reader's inbox holds, in registration order.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn held(&self) -> Vec<Vec<(u64, u64)>> {
 		self.inboxes
 			.iter()
@@ -3715,7 +3713,6 @@ impl Lost {
 	}
 
 	/// Whether [`Self::expire`] has something to forget.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn is_due(&self, now: crate::clock::Instant, grace: Duration) -> bool {
 		(self.order.front()).is_some_and(|(at, _)| now.duration_since(*at) >= grace)
 	}
@@ -3946,7 +3943,7 @@ impl Beside for Misses {
 }
 
 /// What fragments the awaited groups of a [`MissBench`].
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissRuns {
 	/// Groups the publisher skipped.
@@ -3960,7 +3957,7 @@ pub(crate) enum MissRuns {
 /// Fetches parked on groups a subscription still feeds, for the `track` bench: `runs` keys the
 /// feed settled split what they await into as many pieces, so a probe that walks the pieces
 /// shows as a slope over them. Times the miss probe alone, not the read around it.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) struct MissBench {
 	producer: super::Producer,
 	readers: Vec<super::Subscriber>,
@@ -3970,7 +3967,7 @@ pub(crate) struct MissBench {
 	waiter: kio::Waiter,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 #[expect(
 	deprecated,
 	reason = "benches end groups without a declared end until 0.23 removes the call"

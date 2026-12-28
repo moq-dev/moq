@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Delivery stalls that neither transport failure nor reconnect recovers, and the
 //! route-health standby that recovers them. The same-epoch diamond `P -> O -> M1/M2 -> E`
 //! expands to more candidates in the cost sweep and two interconnected edges in the shared outage.

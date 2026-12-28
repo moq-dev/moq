@@ -282,6 +282,7 @@ class QueryTests(unittest.TestCase):
             "zig",
             "cargo-deny",
             "rumdl",
+            "snek",
         ):
             path = self.bin / tool
             # Replace, never write through, a symlink to the host's tool.
@@ -945,6 +946,7 @@ esac
             "kt": "kt check",
             "locks": "rs standalone-locks --check",
             "py": "py check",
+            "rattle": "rattle",
             "rust": "rs test-changed",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
@@ -983,6 +985,7 @@ esac
             ("py/moq-ffi/README.md", "py"),
             ("py/moq-rs/moq/__init__.py", "py"),
             ("quest/m1/example.md", ""),
+            ("rattle/kio/src/lib.rt", "rattle"),
             ("rs/dep/Cargo.toml", "cross depth flake locks rust tooling"),
             ("rs/dep/src/lib.rs", "cross depth rust"),
             ("rs/kio/macros/README.md", "cross depth rust snippets"),
@@ -993,6 +996,7 @@ esac
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
             ("rust-toolchain.toml", "cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
+            ("snek.toml", "rattle"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),
             ("test/interop/clients/python/client", "py"),
@@ -1020,13 +1024,31 @@ esac
                 # The workflow lints gate every diff.
                 self.assertIn("gh check", calls)
 
+    def test_an_edit_to_ported_rust_selects_the_crate_that_pins_it(self):
+        pins = self.repo / "rattle/kio/ported.txt"
+        pins.parent.mkdir(parents=True)
+        pins.write_text("0 rs/kio/src/wall.rs\n1 rs/kio/src/deadline.rs\n")
+        self.commit_base(
+            "rs/kio/src/wall.rs", "rs/kio/src/deadline.rs", "rs/kio/src/wall/test.rs", "rs/kio/src/wallXrs"
+        )
+        for path, selected in (
+            ("rs/kio/src/wall.rs", True),
+            ("rs/kio/src/deadline.rs", True),
+            ("rs/kio/src/wall/test.rs", False),
+            ("rs/kio/src/wallXrs", False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.assertEqual("rattle" in self.run_ci(), selected)
+                self.git("checkout", "--", path)
+
     def test_a_domain_file_selects_only_the_modules_it_registers(self):
         # The modules whose scope is a diff's own paths, beyond those every diff runs or sh/ selects.
         every = {"api_diff", "gh", "shell", "large_files", "text", "tooling"}
         files = sorted((ROOT / "sh/dispatch.d").glob("*.sh"))
         self.assertEqual(
             {file.name for file in files},
-            {"rust.sh", "ffi.sh", "js.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
+            {"rust.sh", "ffi.sh", "js.sh", "rattle.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
         )
         for file in files:
             with self.subTest(file=file.name):
@@ -1060,8 +1082,9 @@ esac
         self.commit_base()
         # Lock node names shift as inputs nest; nixpkgs is a follows path, not a node.
         root = lock["nodes"]["root"]["inputs"]
-        names = {"quest": root["quest"], "swole": root["swole"], "nixpkgs": "nixpkgs"}
-        for nodes in (("quest",), ("swole",), ("nixpkgs",)):
+        names = {name: root[name] for name in ("quest", "swole", "rattle2")}
+        names["nixpkgs"] = lock["nodes"][root["quest"]]["inputs"]["nixpkgs"]
+        for nodes in (("quest",), ("swole",), ("rattle2",), ("nixpkgs",), ("rattle2", "nixpkgs")):
             with self.subTest(nodes=nodes):
                 bumped = json.loads(json.dumps(lock))
                 for node in nodes:
@@ -1071,19 +1094,20 @@ esac
                 (self.repo / "flake.lock").write_text(json.dumps(lock))
                 rs_cross = any(call.startswith("rs cross-lint-changed ") for call in calls)
                 js = any(call.startswith("js ") or " --only js-" in call for call in calls)
-                self.assertEqual(rs_cross, nodes == ("nixpkgs",), calls)
-                self.assertEqual(js, nodes == ("nixpkgs",), calls)
-                self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)
+                self.assertEqual(rs_cross, "nixpkgs" in nodes, calls)
+                self.assertEqual(js, "nixpkgs" in nodes, calls)
+                self.assertEqual("rattle" in calls, "rattle2" in nodes, calls)
+                self.assertEqual("pinned quest check" in calls, nodes not in (("swole",), ("rattle2",)), calls)
                 self.assertEqual("nix flake check --print-build-logs" in calls, nodes != ("quest",), calls)
                 self.assertEqual(
                     any(call.startswith("pinned quest test --tag tooling ") for call in calls),
-                    nodes == ("nixpkgs",),
+                    "nixpkgs" in nodes,
                     calls,
                 )
         # A bump that also moves the nixpkgs moq follows from quest is a nixpkgs bump.
         bumped = json.loads(json.dumps(lock))
         for node in ("quest", "nixpkgs"):
-            bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+            bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
         (self.repo / "flake.lock").write_text(json.dumps(bumped))
         self.assertTrue(any(call.startswith("rs cross-lint-changed ") for call in self.run_ci()))
 

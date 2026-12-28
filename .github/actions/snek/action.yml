@@ -1,0 +1,12 @@
+name: Install snek
+description: Install the snek release snek.toml pins, for jobs outside the nix dev shell, which already provides it.
+
+runs:
+  using: composite
+  steps:
+    # GITHUB_PATH gets a constant directory of the runner's, nothing an event can steer.
+    - name: Install snek
+      shell: bash
+      run: | # zizmor: ignore[github-env]
+        .github/actions/snek/install.sh "$RUNNER_TEMP/snek"
+        echo "$RUNNER_TEMP/snek" >> "$GITHUB_PATH"

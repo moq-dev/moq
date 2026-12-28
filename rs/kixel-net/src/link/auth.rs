@@ -153,7 +153,6 @@ impl Auth {
 	}
 
 	/// As [`Issued::withdrawn`].
-	#[cfg(feature = "async")]
 	pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
 		self.issued.withdrawn()
 	}
@@ -184,7 +183,6 @@ impl Issued {
 
 	/// Wait for the peer to withdraw the credential, or for the link to close. It outlives this
 	/// handle.
-	#[cfg(feature = "async")]
 	pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
 		let (state, id) = (self.state.0.clone(), self.id);
 		kio::wait(move |waiter| poll_withdrawn(&state, id, waiter))
@@ -242,7 +240,7 @@ impl Presented {
 	}
 
 	/// What the peer says it earns, once that differs from `last`.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_verdict(&self, waiter: &kio::Waiter, last: Option<&Verdict>) -> Poll<Result<Verdict, Error>> {
 		let verdict = |state: &super::State| {
 			let asking = state.auth.asking.get(&self.id)?;

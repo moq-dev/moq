@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Subscribers asking for different ranges of one track share a single upstream
 //! subscription, and each still gets the groups its own range asks for.
 

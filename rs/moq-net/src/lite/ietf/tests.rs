@@ -348,7 +348,6 @@ fn a_block_means_what_its_tracks_draft_says() {
 }
 
 /// A status object carries no properties, so the END_OF_GROUP record has no block.
-#[cfg(feature = "async")]
 #[test]
 fn an_end_record_has_no_block() {
 	let framing = from(Draft::Draft22, None);

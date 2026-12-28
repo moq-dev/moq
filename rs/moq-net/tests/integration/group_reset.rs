@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A lite-07 publisher that resets one group's stream each time it serves it. The viewer
 //! recovers the group once, then gives it up, rather than asking again every round trip. A
 //! reset that beats the TRACK_INFO its subscription waits for is no different.

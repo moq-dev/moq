@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A latest-value reader reads frames across groups with `track::Ordered::read_frame`: a group
 //! that ends early on the way to it is passed over the same on every wire and through a relay.
 

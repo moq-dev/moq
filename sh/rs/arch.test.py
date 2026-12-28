@@ -168,12 +168,12 @@ class ArchLintTest(unittest.TestCase):
     def test_verus_proves_the_default_feature_graph(self):
         main = "rs/kio/Cargo.toml"
         verify = "rs/kio/verify/Cargo.toml"
-        features = '\n[features]\ndefault = ["unsafe"]\nunsafe = ["dep:kio-macros"]\n'
+        features = '\n[features]\ndefault = ["macros"]\nmacros = ["dep:kio-macros"]\n'
         pair = {
             path: BASE[path].replace('macros" }', 'macros", optional = true }') + features for path in (main, verify)
         }
         self.assertEqual(self.run_arch(pair), [])
-        pair[verify] = pair[verify].replace('default = ["unsafe"]', "default = []")
+        pair[verify] = pair[verify].replace('default = ["macros"]', "default = []")
         self.assertIn(f"error: {verify}: default features differ from {main}", self.run_arch(pair))
 
     def test_rejects_verus_feature_drift(self):

@@ -146,7 +146,7 @@ class SelectTest(unittest.TestCase):
             return calls.read_text().splitlines() if calls.exists() else []
 
     def test_nextest_launcher_selects_workspace(self):
-        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support", "moq-net/async"]
+        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support"]
         features += [feature for feature in target_features("tests") if feature not in features]
         bench_features = sorted({feature.split("/", 1)[1] for feature in target_features("benches-examples")})
         for github_actions in (False, True):
@@ -266,7 +266,6 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path, action=action):
                 calls = self.selected(path, action=action)
                 self.assertFalse(any(call.endswith("-features") or "feature-shapes" in call for call in calls), calls)
-        self.assertEqual(self.selected("sh/rs/net-features.sh"), [])
 
     def test_gate_proves_send_depth_for_spawned_tasks(self):
         # Changes to spawned tasks or their dependencies can deepen their Send proofs.
@@ -336,7 +335,7 @@ class SelectTest(unittest.TestCase):
 
     def test_send_depth_proves_each_feature_set_apart(self):
         # Cargo locks a target directory, so each lane has its own, and a small host just one.
-        for cpus, lanes in ((64, 9), (16, 4), (4, 1), (1, 1)):
+        for cpus, lanes in ((64, 8), (16, 4), (4, 1), (1, 1)):
             with self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as tmp:
                 result, checks, _ = self.send_depth(tmp, cpus=cpus)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -347,9 +346,8 @@ class SelectTest(unittest.TestCase):
                         "-p moq-audio --lib --tests",
                         "-p moq-ffi --lib --tests",
                         "-p moq-hls --lib",
-                        "-p moq-hls --lib --no-default-features --features async",
-                        "-p moq-net --features async --lib --test send",
-                        "-p moq-net --no-default-features --features async --lib --test send",
+                        "-p moq-hls --lib --no-default-features",
+                        "-p moq-net --lib --test send",
                         "-p moq-relay --lib",
                         "-p moq-tokio --lib",
                         "-p moq-watch --lib --tests",
@@ -362,9 +360,9 @@ class SelectTest(unittest.TestCase):
 
     def test_send_depth_fails_when_one_proof_does(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result, checks, _ = self.send_depth(tmp, "moq-net", "moq-tokio", fail="--no-default-features")
+            result, checks, _ = self.send_depth(tmp, "moq-hls", "moq-tokio", fail="--no-default-features")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("send-depth failed: moq-net-minimal\n", result.stderr)
+        self.assertIn("send-depth failed: moq-hls-minimal\n", result.stderr)
         # The others still run, and every log prints.
         self.assertEqual(len(checks), 3)
         for check in checks:
@@ -434,7 +432,7 @@ class SelectTest(unittest.TestCase):
         nightly = subprocess.run(
             ["just", "--show", "rs::features"], cwd=ROOT, check=True, capture_output=True, text=True
         ).stdout
-        recipes = ("no-async", "net-fuzz", "media-defaults", "wasm")
+        recipes = ("net-fuzz", "media-defaults", "wasm")
         for recipe in recipes:
             self.assertIn(f"run just rs {recipe}\n", nightly)
         for path in ("rs/moq-net/src/lib.rs", "rs/moq-audio/src/lib.rs", "Cargo.lock"):
@@ -1027,13 +1025,6 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path), {"kio-macros"})
 
-    def test_net_tests_build_with_async(self):
-        # moq-net's own dev-dependency leaves `async` off, which gates most of its tests.
-        for path in ("rs/moq-net/tests/integration/added.rs", "rs/moq-net/tests/send.rs", "rs/moq-net/src/lib.rs"):
-            with self.subTest(path=path):
-                (call,) = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
-                self.assertIn("moq-net/async", call.split(" --features ", 1)[1].split())
-
     def test_a_version_pairing_dependency_rebuilds_nothing(self):
         # kuic names moq-net under `cfg(any())` only so Cargo resolves the two together.
         self.assertNotIn("kuic", self.selected_crates("rs/moq-net/src/lib.rs"))
@@ -1369,7 +1360,7 @@ class RecipeTest(unittest.TestCase):
 
 
 class FeatureTest(unittest.TestCase):
-    def trace(self, owner, *args, net_features="", expected_returncode=0):
+    def trace(self, owner, *args, direct_dependencies="", expected_returncode=0):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
@@ -1381,7 +1372,7 @@ class FeatureTest(unittest.TestCase):
                 LOCAL_SUPERVISED="1",
                 PATH=f"{scratch}:{os.environ['PATH']}",
                 FEATURE_CALLS=str(calls),
-                FEATURE_NET_FEATURES=net_features,
+                FEATURE_DIRECT_DEPENDENCIES=direct_dependencies,
                 BASH_ENV=os.devnull,
             )
             result = subprocess.run(
@@ -1390,38 +1381,11 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(result.returncode, expected_returncode, result.stdout + result.stderr)
             return calls.read_text().splitlines()
 
-    def test_net_keeps_model_contracts(self):
-        boundary = self.trace("net-features")
-        exhaustive = self.trace("net-features", "--all")
-        for calls in (boundary, exhaustive):
-            self.assertTrue(any(" --lib " in call for call in calls if call.startswith("clippy ")))
-            self.assertFalse(any(" --all-targets " in call for call in calls))
-            suites = [call for call in calls if call.startswith("nextest run ")]
-            for package in ("kio", "kixel-net", "moq-net"):
-                runs = [call for call in suites if f"-p {package} " in call]
-                self.assertTrue(any("--no-default-features" not in call for call in runs))
-                self.assertTrue(
-                    any("--no-default-features" in call and "--features async" not in call for call in runs)
-                )
-            self.assertTrue(any("-p moq-net --no-default-features --features async" in call for call in suites))
-            self.assertTrue(any(call.startswith("doc ") for call in calls))
-
-    def test_net_rejects_features_from_test_dependencies(self):
-        for feature in ("async", "default", "_fuzz", "unsafe"):
-            with self.subTest(feature=feature):
-                calls = self.trace("net-tree", net_features=f"moq-net v1 [{feature}]", expected_returncode=1)
-                self.assertTrue(all(call.startswith("tree ") for call in calls), calls)
-
-    def test_consumers_build_alone_without_dev_dependencies(self):
-        calls = self.trace("net-features")
-        for crate in ("moq-json", "hang", "moq-mux", "moq-stats", "moq-watch"):
-            check = f"check --locked --lib -p {crate} --no-default-features"
-            self.assertIn(check, calls)
-            if crate != "moq-watch":
-                self.assertIn(f"{check} --features async", calls)
-
-    def test_async_needs_wrappers_even_on_handles_only_the_caller_awaits(self):
-        self.trace("net-features", net_features="moq_net async\nmoq_json default", expected_returncode=1)
+    def test_mux_keeps_tokio_out_of_its_direct_dependencies(self):
+        self.trace("net-tree", direct_dependencies="kio v1 [runtime]")
+        for direct in ("tokio v1 []", "mp4-atom v1 [tokio]"):
+            with self.subTest(direct=direct):
+                self.trace("net-tree", direct_dependencies=direct, expected_returncode=1)
 
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
@@ -1438,16 +1402,9 @@ class FeatureTest(unittest.TestCase):
 
 CARGO_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FEATURE_CALLS"
-if [[ $1 == nextest && -n ${STORAGE_TRACE_DIR:-} ]]; then
- printf 'log\n' > "$STORAGE_TRACE_DIR/log"
- printf 'model\n' > "$STORAGE_TRACE_DIR/model"
-elif [[ $1 == tree ]]; then
+if [[ $1 == tree ]]; then
  if [[ "$*" == *'--format '* ]]; then
-  if [[ "$*" != *'--no-default-features'* ]]; then
-   printf 'kio v1 [default,unsafe]\ncrossbeam-epoch v1 []\n'
-  elif [[ "$*" != *'-e normal'* || "$*" == *'--features async'* ]]; then
-   printf '%s\n' "${FEATURE_NET_FEATURES:-}"
-  fi
+  printf '%s\n' "${FEATURE_DIRECT_DEPENDENCIES:-}"
   exit 0
  fi
  echo 'root v1'

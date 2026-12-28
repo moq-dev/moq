@@ -117,7 +117,6 @@ fn the_window_is_the_stream_credit_capped() {
 }
 
 /// A one-byte frame whose properties hold `metadata` bytes.
-#[cfg(feature = "async")]
 fn fielded(id: u64, metadata: usize) -> frame::Header {
 	use crate::model::object::{Block, Fields, Properties};
 	let block = Block {
@@ -140,7 +139,6 @@ fn fielded(id: u64, metadata: usize) -> frame::Header {
 /// Metadata counts toward the window as it does toward the live tail, both committed
 /// and to admit a frame, so frames whose properties outweigh their payloads are paced.
 #[test]
-#[cfg(feature = "async")]
 fn metadata_counts_toward_the_window() {
 	let (_flag, waiter) = flag();
 	let mut group = group::Info { start: 0 }.produce_untimed();
@@ -586,7 +584,6 @@ fn the_slowest_forgets_a_leaving_cursor_at_once() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn lease_model_pace() {
 	// The largest shape carries eight units and admits four at a time.
 	for committed in 0..=8u8 {

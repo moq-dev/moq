@@ -1,0 +1,10 @@
+-- The names that the crate's clauses use.
+
+pub mod Allows
+pub mod Lemmas
+pub mod Path
+pub mod Prefix
+pub from Path use *
+unfoldable pub from Prefix use *
+
+pub from Rattle.core.specs.Traits.Clone use Equal as Same, same as the_same

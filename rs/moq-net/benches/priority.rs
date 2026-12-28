@@ -1,6 +1,6 @@
 //! Worst-case insertion benchmarks for the publishers' stream priority queue.
 //!
-//! Run with `cargo bench -p moq-net --features async --bench priority`.
+//! Run with `cargo bench -p moq-net --bench priority`.
 
 use swole::bench;
 

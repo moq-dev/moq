@@ -8,7 +8,6 @@
 //! - Unix domain socket via the `unix://` scheme (qmux, peer-credential aware; unix-only)
 //!
 //! Every transport is compiled in, and the URL scheme or config picks one at runtime.
-//! `moq-tokio` enables `moq-net/async` unconditionally and has no `async` feature of its own.
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
 //! [`mdns`] finds peers on the local network.
 //!

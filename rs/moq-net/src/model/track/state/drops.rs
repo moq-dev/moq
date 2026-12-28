@@ -88,7 +88,6 @@ impl TrackState {
 
 	/// Whether [`Self::account_dropped`] of `run` would change nothing: the arrivals account for
 	/// what of it the feed serves, the feed's drops hold it, and none of them is due to expire.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn drop_recorded(&self, run: &ops::Range<u64>) -> bool {
 		let lost = &self.data.eviction.lost;
 		let held = run.start..run.end.min(self.final_key().unwrap_or(u64::MAX));
@@ -128,7 +127,6 @@ impl TrackState {
 	/// [watched](Drops::watch_skips) since `revision`: only its first skip counts, since a skip is final.
 	/// Otherwise a run says only when it last changed, so one that grew since counts whole, and once any
 	/// skip recorded since is forgotten, so does every key below the highest one forgotten.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn skipped_since(&self, key: u64, revision: u64) -> bool {
 		self.data.drops.skipped_since(key, revision)
 	}

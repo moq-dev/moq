@@ -92,7 +92,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
-hang = { workspace = true, features = ["async"] }
+hang = { workspace = true }
 humantime = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-archive = { workspace = true }
@@ -102,8 +102,8 @@ moq-auth = { workspace = true, features = ["serve"] }
 # `server` enables the HTTP egress server for `moq export hls`; the importer is always available.
 moq-hls = { workspace = true, features = ["server"] }
 # Writes and reads the stats and feedback snapshots.
-moq-json = { workspace = true, features = ["async"] }
-moq-mux = { workspace = true, features = ["async"] }
+moq-json = { workspace = true }
+moq-mux = { workspace = true }
 # `_relay` for `Session::poll_idle_changed`, which `--listen` adaptation follows.
 moq-net = { workspace = true, features = ["_relay"] }
 # Cluster, LAN mesh, and inbound `/.cluster` auth.

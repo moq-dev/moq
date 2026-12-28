@@ -49,7 +49,9 @@ Submit an [issue](https://github.com/moq-dev/moq/issues) or [PR](https://github.
 # Conventions and Definitions
 {::boilerplate bcp14-tagged}
 
-This document applies to both MoQ Transport {{moqt}} and moq-lite {{moql}}, using the following common terms:
+This document applies to both MoQ Transport {{moqt}} and moq-lite {{moql}}.
+The moq-lite messages and fields it names are those of `moq-lite-07`.
+It uses the following common terms:
 
 Namespace:
 : A Track Namespace in {{moqt}} or a Broadcast Path in {{moql}}.

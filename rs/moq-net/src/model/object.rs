@@ -35,7 +35,6 @@ pub(crate) struct Block {
 }
 
 impl Properties {
-	#[cfg(feature = "async")]
 	pub fn is_empty(&self) -> bool {
 		self.block.is_none()
 	}

@@ -1,0 +1,24 @@
+{
+	"alpn": "moq-lite-08-wip",
+	"bidi": {
+		"Subscribe": 2,
+		"Fetch": 3,
+		"Probe": 4,
+		"Auth": 7,
+		"Tracks": 8,
+		"Datagrams": 9
+	},
+	"uni": {
+		"Group": 0,
+		"Setup": 1,
+		"Announce": 3,
+		"Goaway": 5
+	},
+	"setup": {
+		"Probe": 1,
+		"Path": 2,
+		"Role": 3,
+		"Implementation": 6,
+		"Token": 7
+	}
+}

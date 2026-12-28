@@ -21,10 +21,10 @@ _fuzz = []
 bytes = { workspace = true }
 futures-util = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
-moq-net = { workspace = true, features = ["_archive", "async"] }
+moq-net = { workspace = true, features = ["_archive"] }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
-quick_cache = "0.8"
+quick_cache = "1.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

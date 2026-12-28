@@ -33,7 +33,6 @@ fn message_limits() {
 	assert_eq!(limits["MAX_DATAGRAM_SIZE"], Datagram::MAX_SIZE);
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn session_limits() {
 	let limits = crate::session::Limits::default();

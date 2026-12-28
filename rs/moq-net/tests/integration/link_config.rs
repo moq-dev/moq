@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! How [`moq_net::link::Service::config`] turns origin handles into how a Kixel link runs.
 
 use kixel_net::link::{Attach, Mount, Service};

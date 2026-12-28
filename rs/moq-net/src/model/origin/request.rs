@@ -154,7 +154,6 @@ impl Requester {
 /// Overlapping requests for the same path on a session share one selection
 /// until the last request ends or the broadcast closes.
 #[derive(Clone)]
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "session answers are async-only"))]
 pub struct Unlisted {
 	pub(super) identity: Identity,
 	pub(super) source: Path,
@@ -258,7 +257,7 @@ impl Request<UnlistedClaim> {
 	}
 
 	/// Ready once the viewer no longer waits for the answer.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.0.producer.poll_wanted_changed(waiter, true).map(|_| ())
 	}
@@ -322,7 +321,7 @@ impl Request {
 
 	/// Ready once no requester waits on the answer any more: each left, or the relay
 	/// moved it to another route. Final: a later requester gets a new request.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		// A front adds a requester only through `kio::Producer::join`, which never takes
 		// the count from zero, so once unwanted it stays so.

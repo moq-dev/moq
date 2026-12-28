@@ -133,7 +133,7 @@
 //! iteration adds to the backlog too, so such a walk also lifts every point far above one
 //! reader's constant.
 //!
-//! Run with `cargo bench -p moq-net --features _fuzz --bench track`; `--features async` alone
+//! Run with `cargo bench -p moq-net --features _fuzz --bench track`; without `_fuzz` it
 //! leaves out `track_subscriber_churn_drops`.
 #![expect(
 	deprecated,

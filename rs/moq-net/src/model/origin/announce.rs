@@ -261,7 +261,7 @@ impl Route {
 
 	/// Announce with `info` as given, identity included when it names one, as a
 	/// session's update does: for tests that shape an exact route's metadata.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn announce_info(&self, mut info: RouteInfo) -> Result<(), Error> {
 		let mut control = self.state.control.lock();
 		match &info.identity {
@@ -334,7 +334,7 @@ impl Claim {
 	/// Takes `&self` so a handler can answer from one task while another re-prices the
 	/// claim; concurrent callers each receive distinct requests. Returns `None` once the
 	/// claim is retracted or the origin's [`Driver`] was dropped, so handler loops end.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_requested(&self, waiter: &kio::Waiter) -> Poll<Option<Request>> {
 		loop {
 			let mut state = ready!(self.server.poll(waiter, |state| {
@@ -408,7 +408,6 @@ impl Claim {
 	/// broadcasts it served keep running for the subscriptions already on them.
 	///
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] has been dropped.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn update(&self, info: RouteInfo) -> Result<(), Error> {
 		let mut control = self.state.control.lock();
 		if let Some(identity) = &info.identity {
@@ -422,7 +421,6 @@ impl Claim {
 	/// Retire an explicit peer withdrawal, hiding derived paths only once its
 	/// last live advertisement at the prefix is gone. Readers see it end. A lost
 	/// session just drops, and readers see it go offline.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn withdrawn(self) {
 		self.state.announcement.retract(Retract::Withdrawn);
 	}
@@ -431,14 +429,12 @@ impl Claim {
 	/// each of the same identity and [`Lane::lifecycle`] from any claimant at any epoch, goes with this one
 	/// under one lock, rather than readers seeing the rest in turn as their sessions
 	/// retract them. They end with `ended`, else go offline.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retire(self, ended: bool) {
 		self.state.announcement.retract(Retract::Retired { ended });
 	}
 
 	/// Retire a route its announcer ended without a hop chain to stale, such as a
 	/// moq-transport PUBLISH_NAMESPACE_DONE: readers see it end, not go offline.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn ended(self) {
 		self.state.announcement.retract(Retract::Ended);
 	}
@@ -493,7 +489,6 @@ impl AnnounceProducer {
 	/// The prefix is fixed at announce time and a [`RouteInfo`] cannot name one: to
 	/// move an advertisement, drop this and announce again. Fails with
 	/// [`Error::Closed`] once the origin's [`Driver`] has been dropped.
-	#[cfg(any(feature = "async", test))]
 	pub fn update(&self, route: RouteInfo) -> Result<(), Error> {
 		self.update_if(route, |_| true).map(|_| ())
 	}
@@ -1070,7 +1065,6 @@ pub(super) fn serving(identities: &mut HashMap<Path, Identity>, event: RouteEven
 impl Claim {
 	/// Stop keeping the origin's driver running: what a closed session left behind is no
 	/// owner, and goes with the origin.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn disown(&self) {
 		let keepalive = self
 			.state
@@ -1081,7 +1075,6 @@ impl Claim {
 		drop(keepalive);
 	}
 
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model) fn request_validity(&self, path: &Path) -> Option<Selection> {
 		let shared = &self.state.announcement.shared;
 		let server = &self.server;

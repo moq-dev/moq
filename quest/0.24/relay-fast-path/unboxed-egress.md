@@ -29,4 +29,4 @@ Public API: none (internal workspace hooks between `moq-net`/`moq-wire`, `moq-to
 
 ## Related
 
-- [Unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.24/quic-sansio-driver.md) - puts the shared sans-IO transport core in `rs/kuic` below `moq-tokio`/`moq-uring`, enabling concrete egress without driver duplication or Cargo cycles
+- [Unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.23.x/quic-sansio-driver.md) - puts the shared sans-IO transport core in `rs/kuic` below `moq-tokio`/`moq-uring`, enabling concrete egress without driver duplication or Cargo cycles

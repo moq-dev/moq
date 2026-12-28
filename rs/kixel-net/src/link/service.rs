@@ -409,7 +409,7 @@ impl<S: Session> Attached<S> {
 	/// Ready once the peer sent every claim it held of the service when first asked, so a link this
 	/// one replaces is no longer the only way to any, or once it sends no more: it does not run the
 	/// service, or the link closed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let synced = self.lane.synced.poll(waiter, |synced| match **synced {
 			true => Poll::Ready(()),
@@ -456,7 +456,7 @@ impl<S: Session> Attached<S> {
 	/// None arrives before the peer's SETUP, nor before a grant for the peer is decided. Check
 	/// the stream against that grant ([`Link::issued`](super::Link::issued)): the link does not
 	/// read it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, poll::BiStreams<S>), Error>> {
 		self.poll_queue(&self.lane.bi, waiter)
 			.map_ok(|(typ, (send, recv))| (typ, (send, past_type(recv))))
@@ -465,14 +465,14 @@ impl<S: Session> Attached<S> {
 	/// The next unidirectional stream the peer opened for the service, and its type.
 	///
 	/// As [`Self::poll_accept_bi`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accept_uni(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, S::RecvStream), Error>> {
 		self.poll_queue(&self.lane.uni, waiter)
 			.map_ok(|(typ, recv)| (typ, past_type(recv)))
 	}
 
 	/// The next datagram the peer sent the service, and its context.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<(u64, Bytes), Error>> {
 		self.poll_queue(&self.lane.datagrams, waiter)
 			.map_ok(|(context, mut payload)| {
@@ -557,7 +557,7 @@ impl<S: Session> Attached<S> {
 	/// The next change to the claims this side serves through the link, in the router's own
 	/// paths. Answer each
 	/// [`Output::Serve`] with [`Self::serving`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_serve(&self, waiter: &kio::Waiter) -> Poll<Result<Output, Error>> {
 		let stream = ready!(self.poll_plane(waiter))?;
 		if let Poll::Ready(output) = stream.poll_serve(waiter) {
@@ -599,7 +599,7 @@ impl<S: Session> Attached<S> {
 	/// within, in the router's own paths, once they differ from `last`.
 	///
 	/// Every such claim was handed to [`Self::poll_serve`] before its prefix left the set.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_unsynced(
 		&self,
 		waiter: &kio::Waiter,
@@ -862,7 +862,7 @@ macro_rules! opening {
 			/// The stream, once the peer grants one and the transport takes its type.
 			///
 			/// Ready once: a later poll opens another.
-			#[cfg_attr(feature = "async", kio::wrapper)]
+			#[kio::wrapper]
 			pub fn poll_open(&mut self, waiter: &kio::Waiter) -> Poll<Result<$out, Error>> {
 				if self.service.poll_off(waiter).is_ready() {
 					// One waiting to write its type gives its credit back.

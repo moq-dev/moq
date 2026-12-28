@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 use crate::support;
 use support::AppendNext;
 

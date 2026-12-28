@@ -147,13 +147,11 @@ fn a_link_is_decided_apart_from_its_transport() {
 	let issued = ready(control.poll_auth(&noop()))
 		.unwrap()
 		.grant(Grant::default().with_dial(prefix("x")));
-	#[cfg(feature = "async")]
 	let mut withdrawn = std::pin::pin!(issued.withdrawn());
 	assert!(issued.poll_withdrawn(&noop()).is_pending());
 	drop(presented);
 	world.settle();
 	assert!(issued.poll_withdrawn(&noop()).is_ready());
-	#[cfg(feature = "async")]
 	assert!(noop().poll_future(withdrawn.as_mut()).is_ready());
 
 	let _presented = pair.client.present(credential("y"));

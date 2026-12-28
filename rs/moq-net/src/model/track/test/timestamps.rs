@@ -250,7 +250,6 @@ fn a_replaced_aborted_group_still_bounds_later_ones() {
 /// On a time-keyed track a group's key proves its start, so one fetched again below the eviction
 /// watermark still bounds the group below it, whether a publisher or a history handler brings it.
 #[test]
-#[cfg(feature = "async")]
 fn a_refetched_group_at_its_key_bounds_the_one_below() {
 	const AGED: [u64; 3] = [0, 10_000, 20_000];
 	let stale = |producer: &Producer| {
@@ -295,7 +294,6 @@ fn a_refetched_group_at_its_key_bounds_the_one_below() {
 
 /// A fetched copy its reader abandons proved its start all the same.
 #[test]
-#[cfg(feature = "async")]
 fn an_abandoned_refetch_still_bounds_the_group_below() {
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);

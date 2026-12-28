@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! The lite-07 range table (`tests/range-table.json`), which `js/net/src/range-table.test.ts`
 //! passes too: each case's reader gets exactly the listed groups direct from the origin,
 //! through a relay copy cold, warm, and as a late join, two relay hops away, and across a route

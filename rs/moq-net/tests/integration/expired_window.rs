@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A reader asking a relay for a window its publisher expired whole reads to the window's end in a
 //! few requests, however many groups expired there: DVR playback looks for the oldest group still
 //! held one window at a time. The browser client's share is js/net/src/lite/drop_burst.test.ts.

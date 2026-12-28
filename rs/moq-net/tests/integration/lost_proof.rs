@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A lite-07 subscription whose tail forgot which groups it accounted for gives its track back.
 //! That says nothing against the route, so a relay with only one asks it again rather than
 //! leaving its readers waiting for a route change that never comes.

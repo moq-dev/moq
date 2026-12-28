@@ -73,7 +73,6 @@ fn a_front_refresh_moves_to_the_next_copy() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn ordered_next_skip_follows_front_route_switches_and_wakes() {
 	let routes = super::super::super::resume::Producer::new();
 	let logical =
@@ -123,7 +122,6 @@ async fn ordered_next_skip_follows_front_route_switches_and_wakes() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn ordered_next_skip_front_wakes_on_route_switch_without_media_reads() {
 	let routes = super::super::super::resume::Producer::new();
 	let logical =

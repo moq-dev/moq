@@ -245,7 +245,6 @@ pub fn interval_at(start: Instant, period: Duration) -> Interval {
 
 impl Interval {
 	/// Wait for the next tick, returning the instant it was scheduled for.
-	#[cfg(feature = "async")]
 	pub async fn tick(&mut self) -> Instant {
 		std::future::poll_fn(|cx| self.poll_tick(cx)).await
 	}
@@ -294,7 +293,6 @@ impl Interval {
 /// polled: `Ok(Some(at))` by `at` or on a wake, `Ok(None)` only on a wake. An `at` later
 /// than the one asked before takes effect once the earlier timer fires, so `poll` may be
 /// called at that earlier instant first.
-#[cfg(feature = "async")]
 pub async fn drive<E>(mut poll: impl FnMut(Instant, &crate::Waiter) -> Result<Option<Instant>, E> + Unpin) -> E {
 	let mut timer: Option<Sleep> = None;
 	crate::wait(move |waiter| {

@@ -24,7 +24,6 @@ fn max_key_at_front_blocks_trim() {
 /// nobody will finish leaves the cache rather than park a reader, a reader that already pulled
 /// one ends with the error, and the group's writer fails.
 #[test]
-#[cfg(feature = "async")]
 fn an_unfinished_end_cuts_its_open_groups() {
 	for aborted in [true, false] {
 		let cut = |err: Option<&Error>| match err {
@@ -59,7 +58,6 @@ fn an_unfinished_end_cuts_its_open_groups() {
 /// A reader still in an open group keeps the track used after its subscription leaves,
 /// so only its leaving lets an unused abort end the group's writer.
 #[test]
-#[cfg(feature = "async")]
 fn abort_unwanted_waits_for_a_pulled_open_group() {
 	let producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(None);
@@ -81,7 +79,6 @@ fn abort_unwanted_waits_for_a_pulled_open_group() {
 /// Aborting a track also aborts a fetched head still being written, so its reader ends
 /// with the track's error rather than waiting on a fetch that can no longer land.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn abort_ends_an_open_fetched_head() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -137,7 +134,6 @@ fn drop_unfinished_warns() {
 /// A finished track keeps its cache once its producer goes, so a reader drains it and ends
 /// cleanly without waiting for the gaps it left.
 #[test]
-#[cfg(feature = "async")]
 fn drop_finished_keeps_cached_groups() {
 	for dropped in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -154,7 +150,6 @@ fn drop_finished_keeps_cached_groups() {
 /// the missing groups will never come: the reader ends cleanly rather than with
 /// `Dropped`, as it would for a track that never declared its end.
 #[test]
-#[cfg(feature = "async")]
 fn drop_short_of_the_boundary_ends_cleanly() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.append_next().unwrap().finish().unwrap();
@@ -178,7 +173,6 @@ fn drop_short_of_the_boundary_ends_cleanly() {
 /// The key cursor ends the same way. A gap below the boundary is skipped,
 /// a later cached group is still delivered, and the read finishes cleanly.
 #[test]
-#[cfg(feature = "async")]
 fn ordered_ends_cleanly_when_sealed_short_of_the_boundary() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.put_empty(0);
@@ -255,7 +249,6 @@ fn append_finish_cannot_be_rewritten() {
 /// The handle `finish` returns still fills an older group below the end, refuses one at or
 /// past it, and ends its readers cleanly once the late group finishes.
 #[test]
-#[cfg(feature = "async")]
 fn finished_track_fills_a_late_group_below_its_end() {
 	let producer = track_producer("test", Info::timed());
 	let mut ordered = producer.subscribe(replay()).ordered();
@@ -419,7 +412,6 @@ fn end_reports_the_live_edge_after_finish() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn finish_at_declares_a_future_boundary() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.put_empty(5);
@@ -504,7 +496,6 @@ fn an_append_starts_at_a_timestamp_matching_its_track() {
 /// A group ended by `finish` reads whole but says nothing about where it ends; `finish_at`
 /// declares the end a media reader checks against the next group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_group_declares_no_end() {
 	let producer = track_producer("test", Info::timed());
 	let mut open = producer.append_next().unwrap();
@@ -525,7 +516,6 @@ async fn a_finished_group_declares_no_end() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn readers_end_at_the_boundary_with_missing_lower_groups() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut arrival = producer.subscribe(superseding(None));
@@ -564,7 +554,6 @@ async fn readers_end_at_the_boundary_with_missing_lower_groups() {
 
 /// A received copy whose feed starts at group 0 and whose end is declared at group `end`, with
 /// a reader of it all.
-#[cfg(feature = "async")]
 fn received_tail(end: u64) -> (Producer, Subscriber) {
 	let mut producer = track_producer("test", None);
 	producer.received();
@@ -578,7 +567,6 @@ fn received_tail(end: u64) -> (Producer, Subscriber) {
 /// may arrive after a higher one, until the hole fills or its grace passes. The last
 /// producer going ends them regardless.
 #[test]
-#[cfg(feature = "async")]
 fn a_pending_tail_holds_readers_at_a_hole() {
 	let (producer, mut arrival) = received_tail(3);
 	let mut open = Vec::new();
@@ -606,7 +594,6 @@ fn a_pending_tail_holds_readers_at_a_hole() {
 /// Only a received copy waits for its tail: a local publisher's end below a hole ends
 /// readers once the edge reaches it, as the publisher skipped the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_local_end_does_not_wait_for_a_tail() {
 	let mut producer = track_producer("test", None);
 	let mut arrival = producer.subscribe(replay());
@@ -620,7 +607,6 @@ fn a_local_end_does_not_wait_for_a_tail() {
 /// Neither a group the publisher dropped nor one that arrived and was evicted is in flight, so
 /// it holds no reader at the end.
 #[test]
-#[cfg(feature = "async")]
 fn a_dropped_or_evicted_group_fills_the_tail() {
 	let (producer, mut arrival) = received_tail(3);
 	producer.put_empty(2);
@@ -647,7 +633,6 @@ fn a_dropped_or_evicted_group_fills_the_tail() {
 /// The grace alone ends a reader parked at a hole, with no write to wake it: below an
 /// arrival it runs from that arrival, and above the last one from the declared end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_reader_wakes_when_the_tail_grace_passes() {
 	// The subscription's max delay is the grace.
 	let grace = replay().widest();
@@ -693,7 +678,6 @@ async fn a_parked_reader_wakes_when_the_tail_grace_passes() {
 /// the last one, until it fills; one whose wire does not gives it up [`ledger::GRACE`] after
 /// it is late under an unbounded max delay, as under none, since nothing may ever name it.
 #[test]
-#[cfg(feature = "async")]
 fn an_unbounded_tail_holds_readers_at_a_hole_only_on_a_proven_copy() {
 	// Hole 0 sits below arrival 1; hole 1 sits above arrival 0.
 	for proven in [true, false] {
@@ -740,7 +724,6 @@ fn an_unbounded_tail_holds_readers_at_a_hole_only_on_a_proven_copy() {
 /// An end declared ahead of a feed still delivering does not cut it off: each arrival
 /// restarts the grace for the groups above it. A feed that stalls past it ends readers.
 #[test]
-#[cfg(feature = "async")]
 fn a_delivering_feed_holds_an_end_declared_ahead() {
 	let mut producer = track_producer("test", None);
 	producer.received();
@@ -762,7 +745,6 @@ fn a_delivering_feed_holds_an_end_declared_ahead() {
 /// A start declared after the end asks the feed for groups it may only now send, so the
 /// tail above the last arrival waits a fresh grace from it, not what is left of the end's.
 #[test]
-#[cfg(feature = "async")]
 fn a_late_start_restarts_the_tail_grace() {
 	let mut producer = track_producer("test", None);
 	producer.received();
@@ -781,7 +763,6 @@ fn a_late_start_restarts_the_tail_grace() {
 /// not arrived or been dropped: an end with nothing missing below it ends readers at once, and
 /// a hole is owed until the grace passes.
 #[test]
-#[cfg(feature = "async")]
 fn a_pending_start_owes_nothing_already_accounted_for() {
 	for (arrived, dropped, end, owed) in [
 		(None, 0..0, 0, false),
@@ -810,7 +791,6 @@ fn a_pending_start_owes_nothing_already_accounted_for() {
 /// than hand out the first group to arrive: groups arrive newest first, so the feed may
 /// start below it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_waits_on_a_pending_start() {
 	let every = || Subscription::default().with_max(None);
 	let mut producer = received_producer(None);
@@ -835,7 +815,6 @@ fn an_ordered_read_waits_on_a_pending_start() {
 /// A fetched copy of a group the live feed still owes never reaches an arrival-order
 /// reader, so it does not fill the hole: the reader waits for the live group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetched_group_does_not_fill_a_pending_tail() {
 	let mut producer = track_producer("test", None);
 	producer.received();
@@ -860,7 +839,6 @@ async fn a_fetched_group_does_not_fill_a_pending_tail() {
 /// readers get the abort; one the grace already gave up on was lost before it, so they end
 /// cleanly.
 #[test]
-#[cfg(feature = "async")]
 fn an_abort_past_the_grace_ends_a_pending_tail_cleanly() {
 	for (waited, ended) in [
 		(Duration::ZERO, false),
@@ -892,7 +870,6 @@ fn an_abort_past_the_grace_ends_a_pending_tail_cleanly() {
 /// reader already past that group stays held at the hole: the end never shows without
 /// its pending tail.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_end_after_the_highest_group_holds_the_reader() {
 	let mut producer = track_producer("test", None);
 	producer.received();
@@ -921,7 +898,6 @@ async fn an_end_after_the_highest_group_holds_the_reader() {
 /// An abort before the declared end settled wins over it: the boundary was reached,
 /// but a group below it was still open, so the track was cut off rather than ended.
 #[test]
-#[cfg(feature = "async")]
 fn abort_before_the_end_settles_wins() {
 	let mut producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(replay().ordered(Order::Ascending));
@@ -940,7 +916,6 @@ fn abort_before_the_end_settles_wins() {
 /// A group given up unfinished holds the end open once the track reclaims its slot,
 /// whether the end was declared before or after, so a track abort cuts the track off.
 #[test]
-#[cfg(feature = "async")]
 fn a_reclaimed_aborted_group_still_holds_the_end() {
 	let noop = kio::Waiter::noop();
 	for declared_first in [false, true] {
@@ -976,7 +951,6 @@ fn a_reclaimed_aborted_group_still_holds_the_end() {
 /// The wire accounted for every group but one reset before the live join. Only
 /// readers starting past the reset drained, and a cut during a new fill wins even there.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_end_settles_only_past_an_unfinished_group() {
 	let noop = kio::Waiter::noop();
 	for ordered in [false, true] {
@@ -1025,7 +999,6 @@ fn a_received_end_settles_only_past_an_unfinished_group() {
 /// A later reset resolved before the first. A viewer joining on the restored
 /// group drains whether the cache still holds the recovery at close or not.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_join_at_a_recovered_group_drains() {
 	for expire in [false, true] {
 		let mut producer = received_producer(None);
@@ -1059,7 +1032,6 @@ fn a_live_join_at_a_recovered_group_drains() {
 /// A group header accounts for an arrival. The group still has to finish, even
 /// when the same copy lost a group before the join and delivered a newer one whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_join_still_fails_on_an_open_group_in_its_range() {
 	let mut producer = received_producer(None);
 	producer.anchored();
@@ -1084,7 +1056,6 @@ fn a_live_join_still_fails_on_an_open_group_in_its_range() {
 /// finishes, or it is skipped or dropped for good, as a group dropped while still open is. The
 /// wait parked on the end wakes, the end settles clean, and a later track abort keeps it.
 #[test]
-#[cfg(feature = "async")]
 fn a_resolved_cut_releases_the_end() {
 	for (resolve, open) in [("refill", false), ("skip", false), ("drop", false), ("drop", true)] {
 		let mut producer = track_producer("test", Info::timed());
@@ -1125,7 +1096,6 @@ fn a_resolved_cut_releases_the_end() {
 /// A cut resolved by a whole copy stays resolved once the cache lets that copy go, and a
 /// group that finished between two cuts holds nothing once the lower one resolves.
 #[test]
-#[cfg(feature = "async")]
 fn a_resolved_cut_outlives_its_copy() {
 	let noop = kio::Waiter::noop();
 	let mut producer = track_producer("test", Info::timed());
@@ -1144,7 +1114,6 @@ fn a_resolved_cut_outlives_its_copy() {
 /// A refill that starts past frame 0 restores less than the track promised, so the cut it
 /// answers still holds the end, and a later track abort cuts the track off.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refill_short_of_frame_zero_leaves_the_cut() {
 	let noop = kio::Waiter::noop();
 	let mut producer = track_producer("test", Info::timed());
@@ -1182,7 +1151,6 @@ async fn a_refill_short_of_frame_zero_leaves_the_cut() {
 /// whether or not its transport caps it there; one finished short of it still holds the
 /// end, so a track abort cuts the track off.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_refill_reaching_a_mid_group_end_resolves_the_cut() {
 	let noop = kio::Waiter::noop();
 	for (bounded, written) in [(false, 2), (false, 1), (true, 2), (true, 1)] {
@@ -1258,7 +1226,6 @@ fn session_close_is_not_completion_and_keeps_the_resume_position() {
 /// `closed` settles once the declared end is reached, not when it is declared, and that is
 /// final: neither a late group below it nor an abort changes the outcome.
 #[test]
-#[cfg(feature = "async")]
 fn closed_settles_on_a_reached_end() {
 	let waiter = kio::Waiter::noop();
 	let mut producer = track_producer("test", Info::timed());
@@ -1287,7 +1254,6 @@ fn closed_settles_on_a_reached_end() {
 /// A group still open below a reached end keeps the outcome pending: it finishing settles
 /// the end and wakes the wait, while an abort before then cuts the track off.
 #[test]
-#[cfg(feature = "async")]
 fn closed_waits_for_open_groups_below_the_end() {
 	let mut producer = track_producer("test", Info::timed());
 	let open = producer.append_next().unwrap();
@@ -1335,7 +1301,6 @@ fn a_reported_end_survives_a_longer_grace() {
 /// An abort short of the end is the outcome, and so is the last producer leaving a reader
 /// nothing can ask for the track again; leaving nobody, the track ends cleanly.
 #[test]
-#[cfg(feature = "async")]
 fn closed_reports_an_unfinished_end() {
 	let waiter = kio::Waiter::noop();
 	let aborted = track_producer("aborted", Info::timed());
@@ -1361,7 +1326,6 @@ fn closed_reports_an_unfinished_end() {
 /// a reader that has not pulled them yet: it gets them, then the error. The open group nobody
 /// will finish is gone, on both cursors.
 #[test]
-#[cfg(feature = "async")]
 fn abort_keeps_finished_groups_for_a_slow_reader() {
 	for aborted in [true, false] {
 		let producer = track_producer("test", Info::timed());
@@ -1428,7 +1392,6 @@ fn closed_track_expires_its_latest_group() {
 /// An abort after every group below the declared end finished leaves the end standing, whether
 /// or not the reader took them first.
 #[test]
-#[cfg(feature = "async")]
 fn abort_after_the_end_settles_ends_clean() {
 	for received in [false, true] {
 		for read_first in [false, true] {
@@ -1458,7 +1421,6 @@ fn abort_after_the_end_settles_ends_clean() {
 /// capped below the end, and with a gap below the cap. Parking is not an option on a
 /// closed track (the channel would turn it into the abort), so these end clean.
 #[test]
-#[cfg(feature = "async")]
 fn abort_after_the_end_settles_ends_clean_below_the_cap() {
 	for (keys, end, cap) in [([0, 1], 2, 1), ([0, 2], 3, 2)] {
 		let mut producer = track_producer("test", Info::timed());

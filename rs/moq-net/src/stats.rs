@@ -1572,7 +1572,6 @@ impl Registry {
 	/// module exposes this to the stats producer bench. A report drops the entry
 	/// unless a guard still holds it.
 	#[cfg(any(test, feature = "_fuzz"))]
-	#[cfg(feature = "async")]
 	pub(crate) fn bump_publisher_bytes(&self, path: impl Into<Path>, tier: &Tier, n: u64) {
 		let Some(entry) = self.entry(path, &Path::empty(), &self.tier_or_default(tier.clone())) else {
 			return;
@@ -1582,7 +1581,6 @@ impl Registry {
 
 	/// Resolve the pre-label payload meter used as the stats write benchmark's baseline.
 	#[cfg(any(test, feature = "_fuzz"))]
-	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
 			target: self
@@ -2200,7 +2198,6 @@ pub(crate) struct Observation {
 
 #[cfg(feature = "_relay")]
 impl Observation {
-	#[cfg(feature = "async")]
 	pub(crate) fn new(changes: Changes) -> Self {
 		Self {
 			id: Default::default(),
@@ -2209,7 +2206,6 @@ impl Observation {
 		}
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn streams(&self) -> Vec<Stream> {
 		self.streams
 			.lock()
@@ -2253,7 +2249,6 @@ impl Reader {
 
 /// Which peak a [`Session::hold`] raises.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) enum Cap {
 	Announces,
 	Subscriptions,
@@ -2477,26 +2472,22 @@ impl Drop for Carried {
 }
 
 impl Session {
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn with_peer_acks(mut self, peer_acks: bool) -> Self {
 		self.peer_acks = peer_acks;
 		self
 	}
 
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn with_wire(mut self, wire: Option<crate::transport::Wire>) -> Self {
 		self.connection_bytes = Some(wire.is_some_and(|wire| wire.counts_bytes()));
 		self
 	}
 
 	/// This context with the subscriptions read through it counted in `audience`.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_audience(mut self, audience: Option<crate::track::Audience>) -> Self {
 		self.audience = audience;
 		self
 	}
 
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn control(&self, class: Message, bytes: usize, received: bool) {
 		let Some(inner) = &self.inner else { return };
 		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2574,7 +2565,6 @@ impl Session {
 	///
 	/// Only a context from [`Handle::session`] has an end to classify: on one from
 	/// [`Handle::request`] this records nothing.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn end(&self, err: &crate::Error) {
 		let Some(inner) = &self.inner else { return };
 		if !inner.connected {
@@ -2693,7 +2683,6 @@ impl Session {
 	}
 
 	/// Count `live` as what this session holds against `cap`, so a tier change carries it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn track_held(&self, cap: Cap, live: &Arc<AtomicUsize>) {
 		let Some(inner) = &self.inner else { return };
 		let mut held = inner.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2704,7 +2693,6 @@ impl Session {
 
 	/// Record that this session holds `held` of what `cap` limits, raising that peak on its
 	/// tier and label.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn hold(&self, cap: Cap, held: u64) {
 		let Some(inner) = &self.inner else { return };
 		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2713,7 +2701,6 @@ impl Session {
 	}
 
 	/// Count a route or claim the peer forwarded that this node refused.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn refuse_route(&self, kind: RouteRefusal) {
 		self.refuse_routes(kind, 1);
 	}
@@ -3064,7 +3051,6 @@ impl Meter {
 	/// its group, and the returned one counts them for a wire writer as the transport delivers
 	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
 	/// `stale`) stays here.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
 		self.group = false;
@@ -3082,7 +3068,6 @@ impl Meter {
 	}
 
 	/// Bump `groups` once, for a group whose first frame a wire stream delivered.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn group(&self) {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
@@ -3142,7 +3127,6 @@ impl Meter {
 	}
 
 	/// Whether a writer should follow delivery offsets for this meter.
-	#[cfg(feature = "async")]
 	pub(crate) fn bills_payload(&self) -> bool {
 		self.target.is_some()
 	}
@@ -3225,7 +3209,6 @@ impl Meter {
 /// last byte is, and a group with its first frame on the stream, so a group reset before its
 /// first frame arrived counts nothing. Separately, the session's `transmitted_bytes` counts each
 /// byte once it first went out, delivered or not.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
 	/// The frames not yet wholly delivered, oldest first.
@@ -3242,7 +3225,6 @@ pub(crate) struct Delivery {
 	sent: u64,
 }
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Delivery {
 	pub(crate) fn written(&mut self, written: u64) {
 		self.written = written;

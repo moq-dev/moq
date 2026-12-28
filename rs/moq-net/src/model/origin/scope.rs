@@ -507,14 +507,12 @@ pub(super) fn publish_path(path: &Path) -> Result<(), Error> {
 }
 
 /// Validate a broadcast path requested directly on a session without an origin table.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) fn validate_direct_path(path: &Path) -> Result<(), Error> {
 	publish_path(path)
 }
 
 /// Cache, budget, and stats parameters cloned from an origin for direct single-session
 /// broadcast consumption without pinning the origin's driver.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 #[derive(Clone)]
 pub(crate) struct DirectParams {
 	pub pool: cache::Pool,
@@ -524,7 +522,6 @@ pub(crate) struct DirectParams {
 	pub stats: stats::Session,
 }
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl DirectParams {
 	/// Create a standalone source broadcast with this session's cache, budget, and stats.
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
@@ -682,10 +679,6 @@ pub(crate) enum NodeFilter {
 	/// own claims: a cursor delivers each one's link priority too, since the claim carries it.
 	Own,
 	/// Only the route layer's route following the forwarding node `node`'s claim.
-	#[cfg_attr(
-		not(any(feature = "async", test)),
-		expect(dead_code, reason = "only the async session names a node")
-	)]
 	Route { node: crate::route::NodeName },
 }
 
@@ -1032,7 +1025,6 @@ pub(super) struct OriginScope {
 
 impl OriginScope {
 	/// Whether `allowed` alone confines the handle.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn plain(&self) -> bool {
 		self.excluded.is_empty() && self.hidden.is_empty() && self.mounts.is_empty() && self.exact.is_whole()
 	}
@@ -1230,7 +1222,6 @@ pub(super) struct Mount {
 /// A mount as a reader of a prefix sees it through a handle: where the origin holds
 /// what it presents, and how the handle names that.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Mounted {
 	pub(super) mount: Mount,
 	/// The absolute, origin-side prefix to read: the target, or beneath it for a
@@ -1238,7 +1229,6 @@ pub(crate) struct Mounted {
 	pub interest: Path,
 }
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Mounted {
 	/// The handle-side mount point, which every claim read through it is named at or beneath.
 	pub fn at(&self) -> &Path {

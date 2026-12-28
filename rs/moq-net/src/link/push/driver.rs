@@ -334,7 +334,6 @@ impl Driver {
 	}
 
 	/// Run them until the link closes, on the runtime's clock.
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
 		kio::wait(move |waiter| self.poll(waiter)).await
 	}

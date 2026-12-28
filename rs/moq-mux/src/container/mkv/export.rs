@@ -434,7 +434,7 @@ impl<S: Stream> Export<S> {
 	}
 
 	/// Get the next MKV byte chunk, or `None` once the export ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		// 1. Drain catalog updates.
 		while let Some(catalog) = self.catalog.as_mut() {

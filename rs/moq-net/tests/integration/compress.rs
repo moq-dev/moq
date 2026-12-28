@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A compressed track crosses a relay to every kind of subscriber.
 //!
 //! Negotiated IETF and lite-07 hops keep DEFLATE slices as received. Peers that cannot

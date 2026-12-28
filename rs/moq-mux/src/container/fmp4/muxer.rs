@@ -149,7 +149,6 @@ impl Muxer {
 	/// block until the publisher closes it). Parameter-set frames are absorbed into the codec
 	/// config record; the group's first emitted frame is marked a keyframe (a group opens on
 	/// one by convention).
-	#[cfg(feature = "async")]
 	pub async fn read(&mut self, group: &mut moq_net::group::Consumer) -> crate::Result<Vec<Frame>> {
 		let mut out = Vec::new();
 		kio::wait(|waiter| self.poll_read(waiter, group, &mut out)).await
@@ -218,7 +217,7 @@ impl Muxer {
 	/// To resume a group after a copy of it failed, pass another copy
 	/// [skipped](moq_net::group::Consumer::skip_to) to the failed copy's
 	/// [`index`](moq_net::group::Consumer::index): `parts` keeps what it read.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_read_parts(
 		&mut self,
 		waiter: &kio::Waiter,

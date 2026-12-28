@@ -67,7 +67,7 @@ impl<E: CatalogExt> Consumer<E> {
 	/// Get the next catalog update, converted to a [`Catalog<E>`](crate::catalog::hang::Catalog),
 	/// and the timestamp of the frame carrying it, or `None` once the track ends with no further
 	/// updates.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		if self.holds {
 			return self.poll_next_held(waiter);

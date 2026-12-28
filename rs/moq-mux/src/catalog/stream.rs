@@ -43,7 +43,6 @@ pub trait Stream: Send + 'static {
 	}
 
 	/// Wait for the next snapshot.
-	#[cfg(feature = "async")]
 	fn next(
 		&mut self,
 	) -> impl std::future::Future<Output = crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>> + Send

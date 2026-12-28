@@ -17,19 +17,9 @@ Live media is built on top of this layer using something like [hang](https://git
 - **Groups**: A sequential collection of frames, usually starting with a keyframe.
 - **Frame**: A timed chunk of data.
 
-The `async` feature, off by default, includes Lite/IETF sessions, the async wrappers
-for the `poll_*` methods, and the announcement `Stream` adapter.
-Without it, use the model's `poll_*` APIs and origin driver, polled with explicit
-time without a native runtime. This excludes sessions and `clock::run`; the origin's
-core serving logic remains available.
-
-The default `unsafe` feature enables lock-free log reads, shared slices of
-unfinished frames, and unchecked UTF-8 for inline paths. With
-`default-features = false`, `moq-net`, `kixel-net`, and `kio` forbid unsafe Rust, use
-mutexes and checked UTF-8, and copy only the requested range of an unfinished
-segment. Sealed segments stay shared. You can enable `async` in either build.
-Cargo combines features, so check that no other dependency enables `unsafe`
-on `moq-net`, `kixel-net`, or `kio`.
+Most waits are a `poll_*` method with an `async fn` that awaits it. Session and origin
+drivers take explicit time, so you can poll them from any executor, or hand them to
+`clock::run`.
 
 ## Examples
 

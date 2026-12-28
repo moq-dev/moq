@@ -67,7 +67,6 @@ fn unrouted_index_tracks_split_and_cleanup() {
 	assert!(fills.unrouted.is_empty());
 }
 
-#[cfg(feature = "async")]
 #[test]
 fn is_empty_includes_unrouted_index() {
 	let mut fills = FillState::default();

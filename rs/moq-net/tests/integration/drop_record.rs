@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! How each reader's disposition record settles drops, skips, and evictions through a relay:
 //! a publisher origin, a relay origin, and a viewer origin joined with lite sessions.
 

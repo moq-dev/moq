@@ -14,15 +14,10 @@
 //!
 //! ## Features
 //!
-//! The `async` feature, off by default, enables the async transport and kio helpers.
-//! Without it, the sans-IO router, poll traits, and core types compile without a
-//! native runtime.
-//!
 //! The private `_kixel` feature adds the `link`, `stream`, and `datagram` modules, which run the unpublished
 //! `kixel-00-wip` protocol. They are exempt from semver outside the moq crates: any release may break other users of them.
 
 #![warn(missing_docs)]
-#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 
 pub mod auth;
 pub mod clock;

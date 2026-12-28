@@ -13,13 +13,8 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# Generated async wrappers for the poll methods, and `Catalog::subscribe`. Enable where you `.await` them.
-async = ["kio/async", "moq-net/async", "moq-json/async"]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = []
 
@@ -42,10 +37,8 @@ features = ["from", "display", "debug"]
 
 [dev-dependencies]
 anyhow = { workspace = true }
-# Compile the async API used by the tests.
-hang = { path = ".", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
-moq-mux = { path = "../moq-mux", features = ["async"] }
+moq-mux = { path = "../moq-mux" }
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "fs"] }
 url = { workspace = true }

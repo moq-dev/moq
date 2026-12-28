@@ -355,9 +355,9 @@ case "$action" in
         ;;
     check | check-test | lint)
         fail=0
-        # The isolated feature builds stay out of the gate, `no-async`,
-        # `net-fuzz`, and `media-defaults` among them: each recompiles moq-net or
-        # the media crates in a shape nothing else shares. The Features workflow
+        # The isolated feature builds stay out of the gate, `net-fuzz` and
+        # `media-defaults` among them: each recompiles moq-net or the media
+        # crates in a shape nothing else shares. The Features workflow
         # runs them nightly (`just rs features`), and queue-build.yml on `release`.
         just rs "$action" "${flags[@]}" || fail=1
         if [[ "$fail" -eq 0 && "$action" == check-test ]]; then lint_targets || fail=1; fi

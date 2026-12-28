@@ -1,0 +1,351 @@
+-- What holds of the segments of a path.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.paths.specs use Clear, Separator, Split, Yields, aligned, backslash, escaped, suffix, run
+from Rattle.paths.specs.Segments use
+    bare, before_first, cuts, cuts_left, ends, escapes, is_named, joined, named, names, names_left, onto
+from RattleOwnership.References use RefValue
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from native.Bool use eqb
+from native.List use
+    drop, drop_left, get_elem?, get_elem?-eq-none, length, length-eq-zero_iff, lengths, take, take-append-drop, take-length,
+    take_left, drop-length
+
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-append, ◌++◌, ◌∷◌
+from RattleGenerated.Prelude use ⊤
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- ---- One separator
+
+pub ends_append : (e : Bool) (front back : Text) → ends e (front ++ back) ≡ ends (ends e front) back
+unfolding ends
+ends_append _ [] _ = refl
+ends_append e (b ∷ front) back = ends_append (escapes e b) front back
+
+pub ends_is_escaped : (front back : Text) → ends (escaped front) back ≡ escaped (front ++ back)
+unfolding ends
+ends_is_escaped front [] = ap escaped (sym (append-nil front))
+ends_is_escaped front (b ∷ back) =
+    let turn : escaped (front ++ (b ∷ [])) ≡ escapes (escaped front) b = grind only (reverse-append front (b ∷ [])) in
+    ap (λ e. ends e back) (sym turn) ∙ ends_is_escaped (front ++ (b ∷ [])) back
+      ∙ ap escaped (append_assoc front (b ∷ []) back)
+
+-- No byte before `n` separates, where the text begins with this flag.
+abbrev pub NoneBefore : Bool → Text → ℕ → Type 0
+NoneBefore e text n = (i : ℕ) → i < n → get_elem? text i ≡ some 47 → ends e (take i text) ≡ true
+
+none_after : (e : Bool) (b : ℕ) (text : Text) (n : ℕ)
+    → NoneBefore e (b ∷ text) (suc n) → NoneBefore (escapes e b) text n
+unfolding ends
+none_after e b text n all i lt slash = all (suc i) omega slash
+
+first_goes_on : (e : Bool) (b : ℕ) (text : Text) (n : ℕ) → NoneBefore e (b ∷ text) (suc n) → bare e b ≡ false
+unfolding ends
+first_goes_on e b text n all = by_flag (bare e b) refl
+  where
+    by_flag : (flag : Bool) → bare e b ≡ flag → bare e b ≡ false
+    by_flag false is = is
+    by_flag true is =
+        let slash : b ≡ 47 = grind only is in
+        let on : e ≡ true = all zero omega (ap some slash) in
+        absurd (grind only (is, on))
+
+pub cut_whole : (e : Bool) (text : Text) → NoneBefore e text (length text) → cuts e text ≡ text ∷ []
+unfolding cuts
+cut_whole _ [] _ = refl
+cut_whole e (b ∷ text) all =
+    let on = first_goes_on e b text (length text) (λ i lt. all i (grind only (lengths, lt))) in
+    let rest = cut_whole (escapes e b) text
+          (none_after e b text (length text) (λ i lt. all i (grind only (lengths, lt)))) in
+    rw (on, rest) refl
+
+pub cut_at : (e : Bool) (text : Text) (n : ℕ)
+    → NoneBefore e text n → get_elem? text n ≡ some 47 → ends e (take n text) ≡ false
+    → cuts e text ≡ take n text ∷ cuts false (drop (suc n) text)
+unfolding cuts ends
+cut_at _ [] _ _ slash _ = absurd (grind only (slash, get_elem?-eq-none, lengths))
+cut_at e (b ∷ text) zero _ slash off = grind only (slash, off)
+cut_at e (b ∷ text) (suc n) all slash off =
+    let on = first_goes_on e b text n all in
+    let rest = cut_at (escapes e b) text n (none_after e b text n all) slash off in
+    rw (on, rest) refl
+
+flag : (b : Bool) → ¬ (b ≡ false) → b ≡ true
+flag true _ = refl
+flag false never = absurd (never refl)
+
+none_before : (text : Text) (n : ℕ) → Clear text n → NoneBefore false text n
+none_before text n clear i lt slash =
+    ends_is_escaped [] (take i text) ∙ flag (escaped (take i text)) (λ even. clear i lt (slash, even))
+
+pub split_cuts : (text head : Text) (tail : Option Text) → Split text head tail
+    → cuts false text ≡ head ∷ cuts_left (elim tail [ none ↦ none | some it ↦ some (record { now = it }) ])
+split_cuts text head none (is, clear) =
+    cut_whole false text (none_before text (length text) clear) ∙ ap (λ it. it ∷ []) (sym is)
+split_cuts text head (some tail) (i, clear, (slash, even), first, rest) =
+    cut_at false text i (none_before text i clear) slash (ends_is_escaped [] (take i text) ∙ even)
+      ∙ (λ at. sym first at ∷ cuts false (after at))
+  where
+    after : drop (suc i) text ≡ tail
+    after = let same : suc i ≡ i + 1 = omega in ap (λ n. drop n text) same ∙ sym rest
+
+-- What a step of the iterator says of the parts.
+pub next_cuts : (before : Option (RefValue Text)) (item : RefValue Text) (after : Option (RefValue Text))
+    → Yields before (some item) after → cuts_left before ≡ item.now ∷ cuts_left after
+next_cuts none _ _ (is, _) = absurd (grind only is)
+next_cuts (some text) item none step = split_cuts text.now item.now none step
+next_cuts (some text) item (some tail) step = split_cuts text.now item.now (some tail.now) step
+
+pub end_cuts : (before after : Option (RefValue Text)) → Yields before none after → cuts_left before ≡ []
+end_cuts none _ _ = refl
+end_cuts (some _) _ bad = absurd bad
+
+-- The same of the segments: a part that is empty is none.
+pub next_empty : (before : Option (RefValue Text)) (item : RefValue Text) (after : Option (RefValue Text))
+    → Yields before (some item) after → length item.now ≡ 0 → names_left before ≡ names_left after
+unfolding named
+next_empty before item after step empty =
+    ap named (next_cuts before item after step ∙ (λ at. (length-eq-zero_iff _).0 empty at ∷ cuts_left after))
+
+pub has_name : (text : Text) → ¬ (length text ≡ 0) → is_named text ≡ true
+has_name [] never = absurd (never refl)
+has_name (_ ∷ _) _ = refl
+
+pub next_name : (before : Option (RefValue Text)) (item : RefValue Text) (after : Option (RefValue Text))
+    → Yields before (some item) after → ¬ (length item.now ≡ 0) → names_left before ≡ item.now ∷ names_left after
+unfolding named
+next_name before item after step full =
+    let is = has_name item.now full in
+    ap named (next_cuts before item after step) ∙ grind only is
+
+pub end_names : (before after : Option (RefValue Text)) → Yields before none after → names_left before ≡ []
+unfolding named
+end_names before after step = ap named (end_cuts before after step)
+
+pub start_names : (text : Text) → names_left (cond (eqb (length text) 0) none (some (record { now = text }))) ≡ names text
+unfolding named cuts
+start_names [] = refl
+start_names (b ∷ text) =
+    let more : eqb (length (b ∷ text)) 0 ≡ false = grind in
+    ap (λ it. names_left (cond it none (some (record { now = b ∷ text })))) more
+
+-- ---- Joining
+
+pub cuts_nonempty : (e : Bool) (text : Text) → ¬ (cuts e text ≡ [])
+unfolding cuts
+cuts_nonempty _ [] is = absurd (grind only is)
+cuts_nonempty e (b ∷ text) is = go (bare e b) (cuts (escapes e b) text) is
+  where
+    go : (flag : Bool) (parts : List Text) → cond flag ([] ∷ cuts false text) (before_first b parts) ≡ [] → ⊥
+    go true _ is = grind only is
+    go false [] is = grind only is
+    go false (_ ∷ _) is = grind only is
+
+before_first_append : (b : ℕ) (xs ys : List Text) → ¬ (xs ≡ []) → before_first b (xs ++ ys) ≡ before_first b xs ++ ys
+before_first_append _ [] _ never = absurd (never refl)
+before_first_append _ (_ ∷ _) _ _ = refl
+
+pub cuts_joins : (e : Bool) (front back : Text) → ends e front ≡ false
+    → cuts e (front ++ 47 ∷ back) ≡ cuts e front ++ cuts false back
+unfolding cuts ends
+cuts_joins e [] back off = rw off refl
+cuts_joins e (b ∷ front) back off =
+    go (λ off. cuts_joins false front back off) (cuts_joins (escapes e b) front back off) (bare e b) refl
+  where
+    Joins : Bool → Type 0
+    Joins e = cuts e (front ++ 47 ∷ back) ≡ cuts e front ++ cuts false back
+    go : (ends false front ≡ false → Joins false) → Joins (escapes e b) → (flag : Bool) → bare e b ≡ flag
+        → cond flag ([] ∷ cuts false (front ++ 47 ∷ back)) (before_first b (cuts (escapes e b) (front ++ 47 ∷ back)))
+          ≡ cond flag ([] ∷ cuts false front) (before_first b (cuts (escapes e b) front)) ++ cuts false back
+    go fresh _ true is =
+        let reset : escapes e b ≡ false = grind only is in
+        ap (λ it. [] ∷ it) (fresh (ap (λ it. ends it front) (sym reset) ∙ off))
+    go _ on false _ =
+        ap (before_first b) on
+          ∙ before_first_append b (cuts (escapes e b) front) (cuts false back) (cuts_nonempty (escapes e b) front)
+
+pub named_append : (xs ys : List Text) → named (xs ++ ys) ≡ named xs ++ named ys
+unfolding named
+named_append [] _ = refl
+named_append ([] ∷ xs) ys = named_append xs ys
+named_append ((b ∷ x) ∷ xs) ys = ap (λ it. (b ∷ x) ∷ it) (named_append xs ys)
+
+-- The segments of two texts with a separator between them.
+pub names_joins : (front back : Text) → ends false front ≡ false → names (front ++ 47 ∷ back) ≡ names front ++ names back
+names_joins front back off =
+    ap named (cuts_joins false front back off) ∙ named_append (cuts false front) (cuts false back)
+
+-- Each is one part, isn't empty, and all but the last can have a separator after them.
+abbrev pub IsPart : Text → Type 0
+IsPart part = (cuts false part ≡ part ∷ []) × (is_named part ≡ true)
+
+abbrev pub AreParts : List Text → Type 0
+AreParts [] = ⊤
+AreParts (part ∷ []) = IsPart part
+AreParts (part ∷ next ∷ parts) = IsPart part × (ends false part ≡ false) × AreParts (next ∷ parts)
+
+add_part : (part : Text) (parts : List Text) → IsPart part → ends false part ≡ false → AreParts parts
+    → AreParts (part ∷ parts)
+add_part _ [] is _ _ = is
+add_part _ (_ ∷ _) is off rest = (is, off, rest)
+
+-- The same of parts that may be empty, where the first begins with this flag.
+abbrev ArePieces : Bool → List Text → Type 0
+ArePieces _ [] = ⊥
+ArePieces e (part ∷ []) = cuts e part ≡ part ∷ []
+ArePieces e (part ∷ next ∷ parts) = (cuts e part ≡ part ∷ []) × (ends e part ≡ false) × ArePieces false (next ∷ parts)
+
+add_first : (e : Bool) (b : ℕ) (parts : List Text) → bare e b ≡ false
+    → ArePieces (escapes e b) parts → ArePieces e (before_first b parts)
+unfolding cuts ends
+add_first _ _ [] _ bad = absurd bad
+add_first e b (_ ∷ []) on is = rw (on, is) refl
+add_first e b (_ ∷ _ ∷ _) on (is, off, rest) = (rw (on, is) refl, off, rest)
+
+pieces : (e : Bool) (text : Text) → ArePieces e (cuts e text)
+unfolding cuts ends
+pieces _ [] = refl
+pieces e (b ∷ text) = go (pieces false text) (pieces (escapes e b) text) (bare e b) refl
+  where
+    begins : (parts : List Text) → e ≡ false → ArePieces false parts → ArePieces e ([] ∷ parts)
+    begins [] _ bad = absurd bad
+    begins (_ ∷ _) off rest = (refl, off, rest)
+    go : ArePieces false (cuts false text) → ArePieces (escapes e b) (cuts (escapes e b) text)
+        → (flag : Bool) → bare e b ≡ flag
+        → ArePieces e (cond flag ([] ∷ cuts false text) (before_first b (cuts (escapes e b) text)))
+    go fresh _ true is = begins (cuts false text) (grind only is) fresh
+    go _ on false is = add_first e b (cuts (escapes e b) text) is on
+
+named_pieces : (parts : List Text) → ArePieces false parts → AreParts (named parts)
+unfolding named
+named_pieces [] bad = absurd bad
+named_pieces ([] ∷ []) _ = tt
+named_pieces ((_ ∷ _) ∷ []) is = (is, refl)
+named_pieces ([] ∷ next ∷ parts) (_, _, rest) = named_pieces (next ∷ parts) rest
+named_pieces ((b ∷ part) ∷ next ∷ parts) (is, off, rest) =
+    add_part (b ∷ part) (named (next ∷ parts)) (is, refl) off (named_pieces (next ∷ parts) rest)
+
+pub names_are_parts : (text : Text) → AreParts (names text)
+names_are_parts text = named_pieces (cuts false text) (pieces false text)
+
+pub joined_first : (b : ℕ) (parts : List Text) → ¬ (parts ≡ []) → joined (before_first b parts) ≡ b ∷ joined parts
+unfolding joined
+joined_first _ [] never = absurd (never refl)
+joined_first _ (_ ∷ []) _ = refl
+joined_first _ (_ ∷ _ ∷ _) _ = refl
+
+pub joined_cuts : (e : Bool) (text : Text) → joined (cuts e text) ≡ text
+unfolding cuts joined
+joined_cuts _ [] = refl
+joined_cuts e (b ∷ text) = go (joined_cuts false text) (joined_cuts (escapes e b) text) (bare e b) refl
+  where
+    begins : (parts : List Text) → ¬ (parts ≡ []) → joined ([] ∷ parts) ≡ 47 ∷ joined parts
+    begins [] never = absurd (never refl)
+    begins (_ ∷ _) _ = refl
+    go : joined (cuts false text) ≡ text → joined (cuts (escapes e b) text) ≡ text → (flag : Bool) → bare e b ≡ flag
+        → joined (cond flag ([] ∷ cuts false text) (before_first b (cuts (escapes e b) text))) ≡ b ∷ text
+    go fresh _ true is =
+        let slash : 47 ≡ b = grind only is in
+        begins (cuts false text) (cuts_nonempty false text) ∙ (λ at. slash at ∷ fresh at)
+    go _ on false _ =
+        joined_first b (cuts (escapes e b) text) (cuts_nonempty (escapes e b) text) ∙ ap (λ it. b ∷ it) on
+
+pub cuts_joined : (part : Text) (parts : List Text) → AreParts (part ∷ parts)
+    → cuts false (joined (part ∷ parts)) ≡ part ∷ parts
+unfolding joined
+cuts_joined _ [] (is, _) = is
+cuts_joined part (next ∷ parts) (is, off, rest) =
+    cuts_joins false part (joined (next ∷ parts)) off ∙ (λ at. is.0 at ++ cuts_joined next parts rest at)
+
+pub named_parts : (parts : List Text) → AreParts parts → named parts ≡ parts
+unfolding named
+named_parts [] _ = refl
+named_parts (part ∷ []) (_, is) = grind only is
+named_parts (part ∷ next ∷ parts) ((_, is), _, rest) = grind only (is, named_parts (next ∷ parts) rest)
+
+pub names_joined : (parts : List Text) → AreParts parts → names (joined parts) ≡ parts
+unfolding joined named cuts
+names_joined [] _ = refl
+names_joined (part ∷ parts) are = ap named (cuts_joined part parts are) ∙ named_parts (part ∷ parts) are
+
+-- Normalizing keeps the segments.
+pub names_normal : (text : Text) → names (joined (names text)) ≡ names text
+names_normal text = names_joined (names text) (names_are_parts text)
+
+pub joined_append : (front : Text) (parts : List Text) (part : Text) → is_named front ≡ true
+    → onto front (part ∷ parts) ≡ onto (front ++ 47 ∷ part) parts
+unfolding joined
+joined_append [] _ _ never = absurd (grind only never)
+joined_append (_ ∷ _) [] _ _ = refl
+joined_append (b ∷ front) (next ∷ parts) part _ = sym (append_assoc (b ∷ front) (47 ∷ part) (47 ∷ joined (next ∷ parts)))
+
+-- One segment more, as `normalize` writes it.
+pub onto_first : (parts : List Text) (part : Text) → is_named part ≡ true → onto [] (part ∷ parts) ≡ onto part parts
+unfolding joined
+onto_first _ [] never = absurd (grind only never)
+onto_first [] (_ ∷ _) _ = refl
+onto_first (_ ∷ _) (_ ∷ _) _ = refl
+
+pub onto_done : (out : Text) → onto out [] ≡ out
+unfolding joined
+onto_done [] = refl
+onto_done (_ ∷ _) = refl
+
+-- ---- Prefixes
+
+-- What `strip_prefix` leaves has the segments that are left.
+pub aligned_names : (path prefix : Text) → aligned path prefix → names path ≡ names prefix ++ names (suffix path prefix)
+unfolding named cuts
+aligned_names path [] _ = refl
+aligned_names path (b ∷ prefix) (inl empty) = absurd (omega empty)
+aligned_names path (b ∷ prefix) (inr (same, inl done)) =
+    let gone = (length-eq-zero_iff _).0 done in
+    let whole : path ≡ b ∷ prefix =
+        sym (take-append-drop (length (b ∷ prefix)) path) ∙ (λ at. same at ++ gone at) ∙ append-nil (b ∷ prefix) in
+    let left : suffix path (b ∷ prefix) ≡ [] = grind only gone in
+    ap names whole ∙ sym (append-nil (names (b ∷ prefix))) ∙ (λ at. names (b ∷ prefix) ++ names (sym left at))
+aligned_names path (b ∷ prefix) (inr (same, inr (slash, even))) =
+    let rest = drop (length (b ∷ prefix)) path in
+    let after = drop_at rest 0 slash in
+    let whole : path ≡ (b ∷ prefix) ++ 47 ∷ drop 1 rest =
+        sym (take-append-drop (length (b ∷ prefix)) path) ∙ (λ at. same at ++ after at) in
+    let left : suffix path (b ∷ prefix) ≡ drop 1 rest = grind in
+    ap names whole ∙ names_joins (b ∷ prefix) (drop 1 rest) (ends_is_escaped [] (b ∷ prefix) ∙ even)
+      ∙ (λ at. names (b ∷ prefix) ++ names (sym left at))
+
+joined_two : (part next : Text) (front back : List Text) → AreParts (part ∷ (front ++ next ∷ back))
+    → (joined (part ∷ (front ++ next ∷ back)) ≡ joined (part ∷ front) ++ 47 ∷ joined (next ∷ back))
+      × (ends false (joined (part ∷ front)) ≡ false)
+unfolding joined ends
+joined_two part next [] back (_, off, _) = (refl, off)
+joined_two part next (second ∷ front) back (_, off, rest) =
+    let (same, ended) = joined_two second next front back rest in
+    (ap (λ it. part ++ 47 ∷ it) same ∙ sym (append_assoc part (47 ∷ joined (second ∷ front)) (47 ∷ joined (next ∷ back))),
+     ends_append false part (47 ∷ joined (second ∷ front)) ∙ ap (λ e. ends (escapes e 47) (joined (second ∷ front))) off
+       ∙ ended)
+
+-- The other way around, if both are normalized.
+pub names_aligned : (path prefix : Text) (rest : List Text)
+    → joined (names path) ≡ path → joined (names prefix) ≡ prefix
+    → names path ≡ names prefix ++ rest → aligned path prefix
+unfolding joined
+names_aligned path prefix rest path_is prefix_is same = go (names prefix) rest prefix_is refl same
+  where
+    go : (front back : List Text) → joined front ≡ prefix → names prefix ≡ front → names path ≡ front ++ back
+        → aligned path prefix
+    go [] _ is _ _ = inl (ap length (sym is))
+    go (part ∷ front) [] is _ same =
+        let whole : path ≡ prefix = sym path_is ∙ ap joined (same ∙ append-nil (part ∷ front)) ∙ is in
+        inr (grind only (whole, take-length prefix), inl (grind only (whole, drop-length prefix)))
+    go (part ∷ front) (next ∷ back) is _ same =
+        let (text, off) = joined_two part next front back (subst AreParts same (names_are_parts path)) in
+        let tail = 47 ∷ joined (next ∷ back) in
+        let whole : path ≡ prefix ++ tail = sym path_is ∙ ap joined same ∙ text ∙ ap (λ it. it ++ tail) is in
+        let even : escaped prefix ≡ false = sym (ends_is_escaped [] prefix) ∙ ap (ends false) (sym is) ∙ off in
+        inr (grind only (whole, take_left prefix tail), inr (grind only (whole, drop_left prefix tail), even))

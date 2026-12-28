@@ -244,7 +244,6 @@ fn one_division_matches_each_share_dividing_alone() {
 /// The headline case: two encoders on one connection must not each target the
 /// whole estimate.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn concurrent_tracks_split_the_estimate() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -297,7 +296,6 @@ fn an_idle_track_claims_nothing() {
 /// Demand transitions have to wake a parked share, not just change what a later
 /// `peek` would see; the encoder is sitting in a `select!` on `changed`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_share_wakes_when_a_sibling_goes_idle() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -323,10 +321,8 @@ async fn a_share_wakes_when_a_sibling_goes_idle() {
 /// fresh `poll` can't tell you: a lost wakeup still looks correct on the next poll
 /// and only shows up as a task that never runs again.
 #[derive(Default)]
-#[cfg(feature = "async")]
 struct Woken(std::sync::atomic::AtomicBool);
 
-#[cfg(feature = "async")]
 impl std::task::Wake for Woken {
 	fn wake(self: std::sync::Arc<Self>) {
 		self.wake_by_ref();
@@ -337,7 +333,6 @@ impl std::task::Wake for Woken {
 	}
 }
 
-#[cfg(feature = "async")]
 impl Woken {
 	/// A flag and its waiter. Both are returned because a [`kio::WaiterList`]
 	/// holds only a `Weak`, so a waiter dropped at the end of the calling
@@ -358,7 +353,6 @@ impl Woken {
 /// it, and a poll that returned the value without arming anything would park the
 /// encoder with nothing left to wake it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_unchanged_slice_keeps_watching_the_estimate() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -385,7 +379,6 @@ async fn an_unchanged_slice_keeps_watching_the_estimate() {
 
 /// The same, for the other input: a sibling's demand.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_parked_share_is_woken_by_sibling_demand() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -411,7 +404,6 @@ async fn a_parked_share_is_woken_by_sibling_demand() {
 /// A share follows the estimate's own lifecycle: unavailable while disconnected
 /// (hold the current rate), terminal once the session is gone for good.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_share_follows_the_estimate_lifecycle() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -455,7 +447,6 @@ fn a_closed_track_is_pruned() {
 /// tracks that have *closed*, so a claim left behind by a track that is still
 /// publishing would stand for the rest of the connection.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn dropping_a_reservation_releases_it() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -557,7 +548,6 @@ fn zero_ceiling_releases_share_and_probe_target() {
 /// A reader parked on `changed` has to be woken by its own reservation moving, not
 /// just by the estimate or a sibling: the encoder is sitting in a `select!` on it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn update_wakes_a_parked_reader() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -580,7 +570,6 @@ async fn update_wakes_a_parked_reader() {
 /// The registry is the allocator's, not a share's: a share that outlives every
 /// allocator reports the estimate as gone rather than keeping the channel open.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_share_outliving_the_allocator_reports_closed() {
 	let estimate = Producer::new();
 	let allocator = Allocator::new(estimate.consume());
@@ -600,7 +589,6 @@ async fn a_share_outliving_the_allocator_reports_closed() {
 /// Reporting closure as `Ok(None)` would spin any `select!` over `changed()`,
 /// because a closed channel is always immediately ready.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn closed_is_distinct_from_unavailable() {
 	let producer = Producer::new();
 	let mut consumer = producer.consume();
@@ -623,7 +611,6 @@ async fn closed_is_distinct_from_unavailable() {
 /// being added, moved, released, or pruned with its track, waking the session
 /// that follows it.
 #[test]
-#[cfg(feature = "async")]
 fn the_target_sums_every_reservation() {
 	let allocator = Allocator::unlimited();
 	let mut target = allocator.target();
@@ -664,7 +651,6 @@ fn the_target_sums_every_reservation() {
 /// A reservation is probed while a session follows its allocator's target, and a
 /// reader parked on an unchanged slice is woken when that flips.
 #[test]
-#[cfg(feature = "async")]
 fn a_following_session_marks_reservations_probed() {
 	let estimate = Producer::new();
 	estimate.set(Some(bps(2_000_000))).unwrap();
@@ -920,7 +906,6 @@ fn lowest_ignores_idle_connections_when_another_serves() {
 
 /// Moving a viewer between renditions never hands the sender the idle backup's slice.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn lowest_wakes_on_another_tracks_first_and_last_reader() {
 	let primary = Connection::new(4_000_000);
 	let backup = Connection::new(1_000_000);
@@ -973,7 +958,6 @@ async fn lowest_wakes_on_another_tracks_first_and_last_reader() {
 
 /// The connection's readers joining or leaving wake a share parked on its sibling, as demand does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_connections_reader_leaving_wakes_its_siblings() {
 	let connection = Connection::new(2_000_000);
 
@@ -1047,7 +1031,6 @@ fn lowest_follows_the_lowest_reading_connection() {
 /// The headline case: a sender following the primary's collapsed slice is handed the
 /// backup's once the primary is lost, rather than holding the last slice it was granted.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn losing_the_primary_hands_over_the_backup() {
 	let primary = Connection::new(4_000_000);
 	let backup = Connection::new(3_000_000);
@@ -1078,7 +1061,6 @@ async fn losing_the_primary_hands_over_the_backup() {
 /// A combined slice is probed only while every connection it follows is, since the lowest
 /// can rise only once each of them can.
 #[test]
-#[cfg(feature = "async")]
 fn lowest_is_probed_once_every_counted_connection_is() {
 	let primary = Connection::new(2_000_000);
 	let backup = Connection::new(1_000_000);

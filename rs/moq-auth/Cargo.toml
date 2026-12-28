@@ -18,36 +18,31 @@ features = ["client", "serve"]
 
 [features]
 default = ["client"]
-# Generated async wrappers for the lease poll methods, and `lease::Consumer::reported`.
-# Enable where you `.await` them; `client` and `serve` are async and enable it.
-async = ["kio/async", "kio/runtime", "dep:tokio"]
 # The HTTP client that drives a lease against an auth server.
 client = [
-    "async",
     "dep:reqwest",
     "dep:moq-crypto",
     "moq-crypto/provider",
     "moq-net/_loopback",
     "dep:rustls",
     "dep:rustls-platform-verifier",
-    "dep:tokio",
-    "kio/runtime",
     "dep:tracing",
     "dep:rand",
+    "tokio/rt",
 ]
 # Run the lease driver on kio's deterministic simulator when one is active.
 test-support = ["client", "kio/sim"]
 # Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
 _fuzz = []
 # The reference auth server behind `moq auth serve`: the policy a relay held, on axum.
-serve = ["async", "dep:axum", "dep:tokio", "dep:tracing", "tokio/net"]
+serve = ["dep:axum", "dep:tracing", "tokio/fs", "tokio/net"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
 jsonwebtoken = { workspace = true }
-kio = { workspace = true, features = ["serde"] }
+kio = { workspace = true, features = ["runtime", "serde"] }
 moq-crypto = { workspace = true, optional = true }
 moq-net = { workspace = true }
 pkcs1 = { workspace = true, features = ["std"] }
@@ -62,7 +57,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["base64"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "macros", "rt", "time", "sync"], optional = true }
+tokio = { workspace = true, features = ["macros"] }
 tracing = { workspace = true, optional = true }
 url = { workspace = true }
 

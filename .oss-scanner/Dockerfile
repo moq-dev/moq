@@ -20,7 +20,8 @@ RUN rustup show active-toolchain || rustup toolchain install \
     && : "${NEXTEST_VERSION:?nextest version is empty}" \
     && case "$(uname -m)" in aarch64) nextest=linux-arm ;; *) nextest=linux ;; esac \
     && curl -LsSf "https://get.nexte.st/$NEXTEST_VERSION/$nextest" | tar zxf - -C "$CARGO_HOME/bin" \
-    && cargo nextest --version
+    && cargo nextest --version \
+    && .github/actions/snek/install.sh "$CARGO_HOME/bin"
 
 ARG CRATES="kio hang moq-auth moq-crypto moq-hls moq-json moq-msf moq-mux moq-net kuic moq-relay moq-rtmp moq-rtsp kuic-sock moq-srt moq-stats moq-tokio moq-uring moq-webrtc moq-cli"
 

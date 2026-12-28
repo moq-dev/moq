@@ -10,6 +10,8 @@ on:
     branches: [release]
     paths:
       - "rs/**"
+      - "rattle/**"
+      - "snek.toml"
       # The Nix build plan, which no crate reads.
       - "c/**"
       - "cpp/**"
@@ -78,6 +80,7 @@ jobs:
       - uses: ./.github/actions/just
       - name: Install nextest
         uses: ./.github/actions/nextest
+      - uses: ./.github/actions/snek
       # Nightly writes these platforms; pushes to `release` read.
       - name: Rust cache
         uses: ./.github/actions/rust-cache
@@ -110,6 +113,10 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just c check
+      - name: Rattle MIR
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: just rattle
       - name: C++
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
@@ -157,6 +164,7 @@ jobs:
       - uses: ./.github/actions/just
       - name: Install nextest
         uses: ./.github/actions/nextest
+      - uses: ./.github/actions/snek
       - name: Rust cache
         uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/uniffi-bindgen
@@ -185,6 +193,9 @@ jobs:
       - name: Swift
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just swift check
+      - name: Rattle MIR
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: just rattle
       # Unmeasured smoke check at a token budget, so the runner keeps working at
       # this commit.
       - name: Swift binding benchmark runner

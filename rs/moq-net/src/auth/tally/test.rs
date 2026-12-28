@@ -54,7 +54,6 @@ proptest! {
 	}
 }
 
-#[cfg(feature = "async")]
 proptest! {
 	/// A stalled consumer must see exactly the same edits as a fresh comparison,
 	/// even across a parent hiding descendants and an eviction of old keys.

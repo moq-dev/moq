@@ -19,9 +19,9 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use front::StandbyBench;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use origin_impl::{RivalBench, VerdictBench};
 
 mod bytes;
@@ -39,7 +39,7 @@ pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.
 mod flate;
 // A received lite-07 copy's proven gaps checked exhaustively.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
@@ -51,19 +51,18 @@ mod standby;
 // What a front's rival compares: another identity at the path advancing while its own is silent.
 mod rival;
 // Resume checked against a model of one logical track.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod resume_model;
 // A hash map in insertion order, in place of `hashlink`.
 mod ordered;
 // Values under never-reused keys, in place of `slab`.
 mod slots;
 // Group spans and frame timestamps checked exhaustively.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod spans_model;
 mod subscription;
 mod time;
 // The relays a track comes through, told from relay to relay.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) mod via;
 mod weak_cache;
 
@@ -76,24 +75,19 @@ pub use time::*;
 /// Routing broadcasts into an origin, and consuming them through it.
 pub mod origin {
 	pub use super::follow::Following;
-	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) use super::origin_impl::Footprint;
-	#[cfg(all(feature = "async", test))]
+	#[cfg(test)]
 	pub(crate) use super::origin_impl::filed;
-	#[cfg(feature = "async")]
-	// private: capability gap
-	pub(crate) use super::origin_impl::{Admission, Lookup};
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{Affected, Hold, Limited, Mounted};
-	pub(crate) use super::origin_impl::{Binding, Bindings};
+	// `Admission` and `Lookup` are private: capability gap
+	pub(crate) use super::origin_impl::{
+		Admission, Affected, Binding, Bindings, DirectParams, Feed, FeedKey, Feeds, Hold, Lane, Limited, Lookup,
+		Mounted, NodeFilter, validate_direct_path,
+	};
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
 		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{Feed, FeedKey, Feeds};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 
@@ -117,16 +111,14 @@ pub use origin_impl::Consume;
 pub(crate) use origin_impl::{Hop, Hops, InvalidHop};
 
 // Held by a session while its peer's initial announcements arrive, and counted on its landing.
-#[cfg(feature = "async")]
 pub(crate) use origin_impl::{Landing, Owed, Snapshot};
 
 // What a client session asks its peer to announce, as the origin's readers change.
-#[cfg(feature = "async")]
 pub(crate) use origin_impl::{InterestChange, Interests};
 
 // The advertise-only route guard, for tests shaping the route table.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) use origin_impl::AnnounceProducer;
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) use origin_impl::{ProduceTest, TestSelection};

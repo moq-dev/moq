@@ -81,7 +81,7 @@ struct Owed {
 pub(super) enum Feed {
 	Subscribing(meta::Subscribing),
 	Reading {
-		subscriber: crate::util::SendBox<meta::Subscriber>,
+		subscriber: Box<meta::Subscriber>,
 		groups: VecDeque<meta::Group>,
 	},
 	/// It ended, failed, or never opened: it reports nothing more.
@@ -126,7 +126,7 @@ impl Feed {
 		if let Self::Subscribing(subscribing) = self {
 			*self = match subscribing.poll_ok(waiter) {
 				Poll::Ready(Ok(subscriber)) => Self::Reading {
-					subscriber: crate::util::SendBox::new(subscriber),
+					subscriber: Box::new(subscriber),
 					groups: VecDeque::new(),
 				},
 				Poll::Ready(Err(_)) => Self::Over,

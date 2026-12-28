@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A track a claim route refuses ends once the exact route wins its path.
 //!
 //! Node `B` claims `mesh/B` and announces `mesh/B/renew/.client` on an identity of its own.

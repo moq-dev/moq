@@ -328,7 +328,6 @@ fn an_unbudgeted_sessions_floors_go_once_they_no_longer_fit() {
 /// A session whose live edge grows past its budget first gives up its floors' protection,
 /// evicting nothing, and sheds no live edge, a lower-priority track's included.
 #[test]
-#[cfg(feature = "async")]
 fn a_session_past_its_budget_releases_floors_before_any_live_edge() {
 	const LIMIT: u64 = 20 * GROUP;
 	let pool = kept_pool(None, FLOOR);
@@ -464,7 +463,6 @@ fn an_ended_track_gives_up_its_pins() {
 /// A consumer's pin keeps a growing live edge whole under write pressure, as it does any
 /// group: the debt its frames take on, paid as the next group arrives, sheds none of them.
 #[test]
-#[cfg(feature = "async")]
 fn a_pinned_growing_live_edge_keeps_its_frames() {
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(10 * GROUP));
 	let mut other = track_producer_pooled("other", pool.clone());

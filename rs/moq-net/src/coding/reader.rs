@@ -471,7 +471,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next message on the stream.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_decode<T: for<'a> Decode<'a, V> + Debug>(&mut self, waiter: &kio::Waiter) -> Poll<Result<T, Error>>
 	where
 		V: Into<Form> + Copy,
@@ -482,7 +482,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 
 	/// [`Self::poll_decode`], also returning the bytes it consumed, for a handshake to
 	/// count once the session's stats are known.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub(crate) fn poll_decode_sized<T: for<'a> Decode<'a, V> + Debug>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -495,7 +495,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next message, or `None` if the stream closes cleanly first.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_decode_maybe<T: for<'a> Decode<'a, V> + Debug>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -535,7 +535,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next message without consuming it, or `None` if the stream closes cleanly first.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_decode_peek_maybe<T: for<'a> Decode<'a, V> + Debug>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -548,7 +548,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next varint on the stream.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_varint(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64, Error>>
 	where
 		V: Into<Form> + Copy,
@@ -557,7 +557,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next varint, or `None` if the stream closes cleanly first.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_varint_maybe(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<u64>, Error>>
 	where
 		V: Into<Form> + Copy,
@@ -574,7 +574,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	}
 
 	/// The next varint without consuming it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_varint_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64, Error>>
 	where
 		V: Into<Form> + Copy,

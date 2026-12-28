@@ -62,10 +62,7 @@ pub(crate) fn wall() -> Wall {
 }
 
 /// The difference between a clock that counts sleep and the one std's `Instant` reads.
-#[cfg(all(
-	feature = "unsafe",
-	any(target_os = "linux", target_os = "android", target_vendor = "apple")
-))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(crate) fn suspended() -> std::time::Duration {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	let (sleeping, awake) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
@@ -89,10 +86,7 @@ pub(crate) fn suspended() -> std::time::Duration {
 }
 
 /// The host clock `id`, since whatever moment it counts from.
-#[cfg(all(
-	feature = "unsafe",
-	any(target_os = "linux", target_os = "android", target_vendor = "apple")
-))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 pub(super) fn host_clock(id: libc::clockid_t) -> std::time::Duration {
 	let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
 	// SAFETY: `time` is writable, aligned storage for one `timespec`, which outlives the call.
@@ -106,12 +100,9 @@ pub(super) fn host_clock(id: libc::clockid_t) -> std::time::Duration {
 	)
 }
 
-/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells, and
-/// reading one takes `unsafe`, so builds without that feature report none (0.23 drops the feature).
-#[cfg(not(all(
-	feature = "unsafe",
-	any(target_os = "linux", target_os = "android", target_vendor = "apple")
-)))]
+/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells,
+/// so they report none.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 pub(crate) fn suspended() -> std::time::Duration {
 	std::time::Duration::ZERO
 }

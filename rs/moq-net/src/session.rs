@@ -667,7 +667,7 @@ impl Session {
 	/// on authorization or the track's info, counts too. Announcements and the other
 	/// control streams don't, so a session can be idle while it still serves discovery.
 	/// A session that sent a GOAWAY can then close without cutting any reader off.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.work.poll_idle(waiter)
 	}
@@ -678,7 +678,7 @@ impl Session {
 	/// listener following the estimates of the sessions that read its tracks.
 	// TODO(#12781): delete once a dynamic `Allocator::lowest` lets a listener drop it.
 	#[cfg(feature = "_relay")]
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		self.work.poll_idle_changed(waiter, idle)
 	}
@@ -695,7 +695,7 @@ impl Session {
 	/// session it replaces lasts its whole handover. A session replacing another serves the same
 	/// routes once this is ready, so the old one can close. One over a Kixel link is ready
 	/// only once the peer sent every claim it held at first of the link's other services too.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.synced.poll(waiter, |count| match **count {
 			0 => Poll::Ready(()),
@@ -716,7 +716,7 @@ impl Session {
 
 	/// Ready with the peer's liveness once it differs from `last`, or `None` once the session
 	/// ends or on a transport that can't probe the peer.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_liveness_changed(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Option<Liveness>> {
 		let Some(liveness) = &self.liveness else {
 			return Poll::Ready(None);
@@ -1872,5 +1872,5 @@ impl Drop for Slot {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

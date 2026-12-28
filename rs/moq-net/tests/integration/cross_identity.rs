@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! Two independent publishers at one path, and the opt-in standby that moves a follower off one
 //! that stops delivering while its session stays up
 //! ([moq-dev/moq#11261](https://github.com/moq-dev/moq/issues/11261)).

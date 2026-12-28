@@ -12,9 +12,7 @@ struct Guard<'a, T>(kio::MutexGuard<'a, T>);
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 enum Target<'a> {
-	#[cfg(feature = "unsafe")]
 	Fixed(&'a Segment),
-	#[cfg(feature = "unsafe")]
 	Growing(Guard<'a, Open>),
 	Chain(Guard<'a, Segments>),
 }
@@ -115,13 +113,10 @@ impl FrameContent {
 		let grow = content.grow.load(Ordering::Relaxed);
 		let mut created = false;
 		let storage = content.storage.get_or_init(|| {
-			#[cfg(feature = "unsafe")]
 			let size = content.size;
 			created = true;
 			match grow {
-				#[cfg(feature = "unsafe")]
 				true if size <= SEGMENT => FrameStorage::Growing(Mutex::new(Open::new(0))),
-				#[cfg(feature = "unsafe")]
 				false if size <= SEGMENT => FrameStorage::Fixed {
 					segment: Arc::new(Segment::new(size)),
 					shared: Mutex::default(),
@@ -132,9 +127,7 @@ impl FrameContent {
 		let grown = if created { content.storage_heap() } else { 0 };
 		let target = match storage {
 			FrameStorage::Shared(_) => None,
-			#[cfg(feature = "unsafe")]
 			FrameStorage::Fixed { segment, .. } => Some(Target::Fixed(segment)),
-			#[cfg(feature = "unsafe")]
 			FrameStorage::Growing(open) => Some(Target::Growing(Guard(open.lock()))),
 			FrameStorage::Chain(segments) => Some(Target::Chain(Guard(segments.lock()))),
 		};
@@ -163,7 +156,6 @@ impl FrameContent {
 		let (target, grow, grown) = self.target();
 		let growth = match target {
 			None => return,
-			#[cfg(feature = "unsafe")]
 			Some(Target::Fixed(segment)) => {
 				proof_decl! { let tracked mut prefix = pen.prefix.tracked_take(); }
 				// SAFETY: append at the exclusive prefix, within the allocation.
@@ -174,7 +166,6 @@ impl FrameContent {
 				proof! { pen.prefix = Some(prefix); }
 				0
 			}
-			#[cfg(feature = "unsafe")]
 			Some(Target::Growing(mut guard)) => {
 				proof_with!(Tracked(inv) => Tracked(mut lock));
 				let open = guard.open();
@@ -283,7 +274,6 @@ mod locked {
 #[cfg(verus_keep_ghost)]
 use locked::{Locked, Storage};
 
-#[cfg(feature = "unsafe")]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Guard<'_, Open> {
 	/// TRUSTED: the mutex lends its resources once, until the guard drops.
@@ -329,9 +319,7 @@ impl Guard<'_, Segments> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 enum Read<'a> {
 	Whole(Bytes),
-	#[cfg(feature = "unsafe")]
 	Fixed(&'a Arc<Segment>, Guard<'a, Option<Bytes>>),
-	#[cfg(feature = "unsafe")]
 	Growing(Guard<'a, Open>),
 	Chain(Guard<'a, Segments>),
 }
@@ -355,9 +343,7 @@ impl FrameContent {
 				let chunk = payload.chunk_at(start);
 				Read::Whole(chunk.slice(..chunk.len().min(end - start)))
 			}
-			#[cfg(feature = "unsafe")]
 			FrameStorage::Fixed { segment, shared } => Read::Fixed(segment, Guard(shared.lock())),
-			#[cfg(feature = "unsafe")]
 			FrameStorage::Growing(open) => Read::Growing(Guard(open.lock())),
 			FrameStorage::Chain(segments) => Read::Chain(Guard(segments.lock())),
 		}
@@ -388,7 +374,6 @@ impl FrameContent {
 		let (written, _) = self.fields();
 		match self.read(start, end) {
 			Read::Whole(bytes) => bytes,
-			#[cfg(feature = "unsafe")]
 			Read::Fixed(segment, mut shared) => {
 				let n;
 				proof_decl! { let tracked init; }
@@ -402,7 +387,6 @@ impl FrameContent {
 				proof_with!(Tracked(&init));
 				segment::share(cache, segment, start..end, 0, n)
 			}
-			#[cfg(feature = "unsafe")]
 			Read::Growing(mut guard) => {
 				proof_with!(Tracked(inv) => Tracked(lock));
 				let open = guard.open();
@@ -433,19 +417,13 @@ impl FrameContent {
 					proof! { obs.agree(&s.history); lock.agree(&s.init); }
 				});
 				let open = segments.open.as_mut().expect("written bytes are sealed or open");
-				#[cfg(feature = "unsafe")]
-				{
-					proof_with!(Tracked(&lock.tail.open.tracked_borrow().snapshot()));
-					segment::share(&mut open.shared, &open.segment, range, base, n)
-				}
-				#[cfg(not(feature = "unsafe"))]
-				open.slice(range, n, base)
+				proof_with!(Tracked(&lock.tail.open.tracked_borrow().snapshot()));
+				segment::share(&mut open.shared, &open.segment, range, base, n)
 			}
 		}
 	}
 }
 
-#[cfg(feature = "unsafe")]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Guard<'_, Option<Bytes>> {
 	/// TRUSTED: mutex dereference.

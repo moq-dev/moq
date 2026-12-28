@@ -58,7 +58,6 @@ mod bench;
 mod map;
 use map::Map;
 mod tally;
-#[cfg(feature = "async")]
 pub(crate) use tally::{Delta, Members};
 mod tokens;
 
@@ -553,7 +552,6 @@ impl State {
 }
 
 /// A route consumer's last observed members. Unrestricted is the root member.
-#[cfg(feature = "async")]
 pub(crate) struct View {
 	epoch: u64,
 	grant_epoch: Option<u64>,
@@ -562,7 +560,7 @@ pub(crate) struct View {
 	pub(crate) limit: Members,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl From<&Permit> for View {
 	fn from(permit: &Permit) -> Self {
 		Self {
@@ -575,7 +573,6 @@ impl From<&Permit> for View {
 	}
 }
 
-#[cfg(feature = "async")]
 pub(crate) struct Changes {
 	pub(crate) granted: Delta,
 	pub(crate) limit: Delta,
@@ -624,7 +621,7 @@ impl Permit {
 	}
 
 	/// The paths `scope` holds that the limit allows too: what the peer may offer us there.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn limiting(&self, scope: Prefixes) -> Prefixes {
 		match &self.limit {
 			Some(limit) => scope.intersect(limit),
@@ -1054,7 +1051,6 @@ impl Link {
 	}
 
 	/// Queue signed extras before the driver can send a request. They never enter State::tokens.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn signed(&self, extras: &[Token]) {
 		self.with_state(|state, id| {
 			let link = attached(&mut state.links, id);
@@ -1656,7 +1652,6 @@ impl Link {
 	}
 
 	/// Read changes against this consumer's last observation, under the epoch lock.
-	#[cfg(feature = "async")]
 	pub(crate) fn poll_changes(&self, direction: Direction, view: &mut View, waiter: &kio::Waiter) -> Poll<Changes> {
 		let state = ready_or!(self.poll_epoch(view.epoch, waiter));
 		let link = &state.links[&self.id()];
@@ -1681,7 +1676,6 @@ impl Link {
 	}
 
 	/// Seed the reader and its cursors from the same version of the link.
-	#[cfg(feature = "async")]
 	pub(crate) fn view(&self, direction: Direction) -> View {
 		self.read(|link, _| {
 			let (granted, limit) = link.parts(direction);
@@ -1699,7 +1693,6 @@ impl Link {
 
 	/// Whether the scope set for the peer leaves out no path in either direction, as when
 	/// none was set and only the origin handles bound it.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn admits_whole(&self) -> bool {
 		[Direction::Publish, Direction::Subscribe]
 			.into_iter()
@@ -1873,7 +1866,6 @@ pub struct Credential {
 	presented: std::sync::Arc<Presented>,
 }
 
-#[cfg(any(test, feature = "async"))]
 impl Credential {
 	/// The id the session presents this credential under.
 	pub(crate) fn id(&self) -> u64 {
@@ -1910,7 +1902,6 @@ impl Credential {
 	/// Wait for the credential to end for good: a peer's refusal or revocation as
 	/// [`Error::Session`], `Error::Stream(StreamError::Cancel)` when the peer closed it without one, or the
 	/// handle's end. A session ending is not one: the next session presents it again.
-	#[cfg(feature = "async")]
 	pub async fn closed(&self) -> Error {
 		kio::wait(|waiter| self.poll_closed(waiter)).await
 	}
@@ -1939,7 +1930,7 @@ impl Credential {
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when neither the session nor its requests can carry a token
 	/// (moq-lite without AUTH, or a peer that takes no tokens in band), the peer's refusal as
 	/// [`Error::Session`], or the handle's end.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_answered(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		self.poll_answer(waiter).map(|answer| answer.map(drop))
 	}
@@ -2108,7 +2099,7 @@ impl Watch {
 	///
 	/// Once nothing will change it again: the handle ended, or for a token's watch, the
 	/// token ended for good.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Grant>>> {
 		let selector = self.selector;
 		let mut changed = None;
@@ -2147,7 +2138,7 @@ pub struct Requests {
 
 impl Requests {
 	/// The next token the peer presents, or `None` once the handle ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<Request>> {
 		self.queue.poll_next(waiter)
 	}
@@ -2478,7 +2469,6 @@ impl Request {
 
 	/// Wait for the peer to withdraw this unanswered token, end the route request it rode on,
 	/// or close the session.
-	#[cfg(feature = "async")]
 	pub async fn closed(&self) -> Error {
 		kio::wait(|waiter| poll_closed(self.issue(), waiter)).await
 	}
@@ -2948,7 +2938,6 @@ impl Issued {
 	/// replacing it, or for its stream or the session to end.
 	///
 	/// The future holds the issue, not the grant, so dropping the grant still ends it.
-	#[cfg(feature = "async")]
 	pub fn closed(&self) -> impl Future<Output = Error> + Send + 'static {
 		let issue = self.issue.clone();
 		kio::wait(move |waiter| poll_closed(&issue, waiter))
@@ -3479,5 +3468,5 @@ impl Enforce {
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod request_token_tests;

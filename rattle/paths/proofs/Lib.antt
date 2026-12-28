@@ -1,0 +1,325 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Agreement
+use Rattle.paths.specs as specs
+use Rattle.paths.crate.needs as needs
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌, ℕ, zero, suc, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Str use before_suffix, before_ascii, after_ascii, test_in, boundary_in_whole
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_length, took_first
+from Rattle.core.specs.Lemmas.Traits.Listing use backwards, counts_while
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at
+from Rattle.core.specs.Text.Str use IsBoundary
+from Rattle.core.specs.Text.Str.Pattern use IsAmong, EndIs, NoneStarts
+from Rattle.core.specs.Text.Utf8 use AreScalars, encode, encode_all, IsFirst
+from Rattle.paths.specs use segment, escape, decode
+from Rattle.paths.specs.Lemmas.Segments use
+    end_names, has_name, joined_append, next_empty, next_name, onto_done, onto_first, start_names
+from native.List use drop_left, take, length, drop, get_elem?, lengths, length-eq-zero_iff, get_elem?-eq-none
+from std.Bool use true, false
+from std.List use append_assoc, append-nil, ◌++◌, List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌, ap, sym, refl, ◌∙◌
+
+at_offset : (xs : List ℕ) (n i : ℕ) → get_elem? (drop n xs) i ≡ get_elem? xs (n + i)
+at_offset xs zero i = ap (get_elem? xs) omega
+at_offset [] (suc _) _ = refl
+at_offset (x ∷ xs) (suc n) i =
+    let step : suc (n + i) ≡ suc n + i = omega in
+    at_offset xs n i ∙ ap (get_elem? (x ∷ xs)) step
+
+in_suffix : (xs : List ℕ) (n i : ℕ) → IsBoundary xs n → IsBoundary (drop n xs) i → IsBoundary xs (n + i)
+in_suffix xs n zero start _ =
+    let same : n ≡ n + 0 = omega in
+    rw same at start
+in_suffix xs n (suc i) start cut =
+    (grind (start.0, cut.0, lengths), λ b _ e. cut.1 b omega (at_offset xs n (suc i) ∙ e))
+
+pub ruleset default_tactic = (auto, length-eq-zero_iff, get_elem?-eq-none)
+
+pub impl-Iterator-for-Parts-a-next-index-then-not-escaped-requires {𝓁} : needs.impl-Iterator-for-Parts-a-next-index-then-not-escaped-requires-goal {𝓁}
+impl-Iterator-for-Parts-a-next-index-then-not-escaped-requires k =
+    let cuts = rw k.in-Some.is at k.find.ensures.boundaries in
+    let one : cuts.1 ≡ 1 = grind only (cuts.2.3, cuts.2.4) in
+    let cut = rw (one, k.index.ensures.value) at cuts.3 in
+    let whole = in_suffix _ _ _ k.loop-i.invariant.0 cut in
+    let same : k.loop-i.from + (k.in-Some.field-0 + 1) ≡ k.at.result + 1 = omega in
+    rw same at whole
+
+pub impl-Iterator-for-Parts-a-next-index-then-not-escaped-2-requires {𝓁} : needs.impl-Iterator-for-Parts-a-next-index-then-not-escaped-2-requires-goal {𝓁}
+impl-Iterator-for-Parts-a-next-index-then-not-escaped-2-requires k =
+    let cuts = rw k.in-Some.is at k.find.ensures.boundaries in
+    let cut = rw k.index.ensures.value at cuts.0 in
+    let whole = in_suffix _ _ _ k.loop-i.invariant.0 cut in
+    rw (sym k.at.is) at whole
+
+pub impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-requires {𝓁} : needs.impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-requires-goal {𝓁}
+impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-requires k =
+    let cuts = rw k.in-Some.is at k.rfind.ensures.boundaries in
+    let cut = rw k.index.ensures.value at cuts.0 in
+    boundary_in_whole _ _ _ cut k.loop-at.invariant
+
+pub impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-2-requires {𝓁} : needs.impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-2-requires-goal {𝓁}
+impl-DoubleEndedIterator-for-Parts-next_back-index-then-not-escaped-2-requires k =
+    let cuts = rw k.in-Some.is at k.rfind.ensures.boundaries in
+    let one : cuts.1 ≡ 1 = grind only (cuts.2.3, cuts.2.4) in
+    let cut = rw (one, k.index.ensures.value) at cuts.3 in
+    boundary_in_whole _ _ _ cut k.loop-at.invariant
+
+pub impl-DoubleEndedIterator-for-Parts-next_back-loop-at-preserved {𝓁} : needs.impl-DoubleEndedIterator-for-Parts-next_back-loop-at-preserved-goal {𝓁}
+impl-DoubleEndedIterator-for-Parts-next_back-loop-at-preserved k =
+    let cuts = rw k.in-Some.is at k.rfind.ensures.boundaries in
+    let cut = rw k.index.ensures.value at cuts.0 in
+    boundary_in_whole _ _ _ cut k.loop-at.invariant
+
+pub strip-strip_prefix-index-requires {𝓁} : needs.strip-strip_prefix-index-requires-goal {𝓁}
+strip-strip_prefix-index-requires known =
+    let slash : get_elem? known.in_ok-rest.field-0.now 0 ≡ some 47 =
+        grind (known.first.ensures.value, known.copied-next.ensures, known.in-Some.is, known.if-not-ends_segment.is,
+            known.ends_segment.ensures.value, known.as_bytes.ensures.same) in
+    after_ascii known.in_ok-rest.field-0.now 0 47 (test_in known.as_bytes.ensures.is_utf8) slash omega
+
+pub escaped-returns {𝓁} : needs.escaped-returns-goal {𝓁}
+escaped-returns k =
+    let n = counts_while specs.backslash specs.run k.count.ensures.value k.take_while.ensures.value
+        (backwards k.rev.ensures.value k.iter.ensures.value) (grind default_tactic) in
+    grind (n.0, k.index.ensures.value)
+
+pub strip-odd-returns {𝓁} : needs.strip-odd-returns-goal {𝓁}
+strip-odd-returns k =
+    let n = counts_while specs.backslash specs.run k.count.ensures.value k.take_while.ensures.value
+        (backwards k.rev.ensures.value k.bytes.ensures.value) (grind default_tactic) in
+    grind n.0
+
+pub round_trip : (xs : List ℕ) → decode false (escape xs) ≡ xs
+round_trip [] = refl
+round_trip (c ∷ cs) = grind (round_trip cs)
+
+pub one_segment : (xs : List ℕ) → segment false (encode_all (escape xs)) ≡ true
+one_segment [] = refl
+one_segment (c ∷ cs) = grind (one_segment cs)
+
+-- Search reports no slash in the skipped range. Every ASCII slash is
+-- necessarily on a boundary, so this also excludes byte-level separators.
+clear_until : (xs : List ℕ) (start n : ℕ)
+    → specs.Clear xs start
+    → NoneStarts (EndIs IsFirst λ c. c ≡ 47) (drop start xs) 0 n
+    → specs.Clear xs (start + n)
+clear_until xs start n prior skipped i lt (slash, even) =
+    let cases : (i < start) ⊎ (start ≤ i) = omega in
+    elim cases [
+      | inl early ↦ prior i early (slash, even)
+      | inr later ↦
+          let j = i - start in
+          let same : start + j ≡ i = omega in
+          let found = at_offset xs start j ∙ ap (get_elem? xs) same ∙ slash in
+          skipped j omega omega (before_ascii _ _ _ found omega) 47 (drop (suc j) (drop start xs))
+            (inl omega, drop_at (drop start xs) j found) refl
+    ]
+
+include_escape : (xs : List ℕ) (i : ℕ)
+    → specs.Clear xs i → specs.escaped (take i xs) ≡ true → specs.Clear xs (i + 1)
+include_escape xs i prior odd j lt (slash, even) =
+    let cases : (j < i) ⊎ (j ≡ i) = omega in
+    elim cases [
+      | inl early ↦ prior j early (slash, even)
+      | inr same ↦ absurd (grind only (same, odd, even))
+    ]
+
+pub impl-Iterator-for-Parts-a-next-loop-i-preserved {𝓁} : needs.impl-Iterator-for-Parts-a-next-loop-i-preserved-goal {𝓁}
+impl-Iterator-for-Parts-a-next-loop-i-preserved k =
+    let cuts = rw k.in-Some.is at k.find.ensures.boundaries in
+    let one : cuts.1 ≡ 1 = grind only (cuts.2.3, cuts.2.4) in
+    let cut = rw (one, k.index.ensures.value) at cuts.3 in
+    let whole = in_suffix _ _ _ k.loop-i.invariant.0 cut in
+    let same : k.loop-i.from + (k.in-Some.field-0 + 1) ≡ k.from.result = omega in
+    let found = rw k.in-Some.is at k.find.ensures.value in
+    let skipped = rw k.index.ensures.value at found.3.2 in
+    let clear = clear_until _ _ _ k.loop-i.invariant.1 skipped in
+    let end : k.loop-i.from + length found.0 ≡ k.at.result = omega only (found.4, k.at.is) in
+    let odd = include_escape _ _ (rw end at clear) (grind (k.escaped.ensures.value, k.as_bytes-bytes.ensures.same)) in
+    (rw same at whole, rw (sym k.from.is) at odd)
+
+pub impl-Iterator-for-Parts-a-next-returns-then-not-escaped {𝓁} :
+    needs.impl-Iterator-for-Parts-a-next-returns-then-not-escaped-goal {𝓁}
+impl-Iterator-for-Parts-a-next-returns-then-not-escaped k =
+    let xs = k.in_ok-self.field-0.now in
+    let found = rw k.in-Some.is at k.find.ensures.value in
+    let skipped = rw k.index.ensures.value at found.3.2 in
+    let clear = clear_until _ _ _ k.loop-i.invariant.1 skipped in
+    let end : k.loop-i.from + length found.0 ≡ k.at.result = omega only (found.4, k.at.is) in
+    let cuts = rw k.in-Some.is at k.find.ensures.boundaries in
+    let slash : get_elem? k.index.result.now k.in-Some.field-0 ≡ some 47 =
+        grind only (cuts.2.2.1, cuts.2.3, at_drop k.index.result.now k.in-Some.field-0) in
+    let sep : specs.Separator xs k.at.result =
+        (grind (slash, at_offset xs k.loop-i.from k.in-Some.field-0),
+         grind (k.escaped.ensures.value, k.as_bytes-bytes.ensures.same)) in
+    let split : specs.Split xs k.index-then-not-escaped-2.result.now (some k.index-then-not-escaped.result.now) =
+        (k.at.result, rw end at clear, sep, k.index-then-not-escaped-2.ensures.value, k.index-then-not-escaped.ensures.value) in
+    grind (split, k.in_ok-self.is, k.end-self)
+
+pub impl-Iterator-for-Parts-a-next-returns {𝓁} : needs.impl-Iterator-for-Parts-a-next-returns-goal {𝓁}
+impl-Iterator-for-Parts-a-next-returns k =
+    let xs = k.in_ok-self.field-0.now in
+    let skipped = rw (k.in-None.is, k.index.ensures.value) at k.find.ensures.value in
+    let clear = clear_until _ _ _ k.loop-i.invariant.1 skipped in
+    let all : specs.Clear xs (length xs) = λ i lt. clear i (grind (lengths, lt)) in
+    grind (all, k.in_ok-self.is, k.end-self)
+
+-- If the fast path sees no match, no character to transform can occur.
+absent : (p : ℕ → Type 0) (text : List ℕ)
+    → NoneStarts (EndIs IsFirst p) text 0 (length text + 1)
+    → (front cs : List ℕ) → AreScalars cs → text ≡ front ++ encode_all cs
+    → (c : ℕ) (tail : List ℕ) → cs ≡ c ∷ tail → ¬ (p c)
+absent p text missing front _ scalars same c tail cons =
+    let eq = rw cons at same in
+    let suf = rw cons at scalars in
+    let at : drop (length front) text ≡ encode_all (c ∷ tail) =
+        ap (drop (length front)) eq ∙ drop_left front _ in
+    let fits : length front ≤ length text = grind only (lengths, eq) in
+    let cut = before_suffix text (length front) fits (test_in (c ∷ tail, suf, at)) in
+    missing (length front) omega omega cut c (encode_all tail) (suf.0, at)
+
+plain : (p : ℕ → Type 0) (f : List ℕ → List ℕ) → f [] ≡ []
+    → ((c : ℕ) (cs : List ℕ) → ¬ (p c) → f (c ∷ cs) ≡ c ∷ f cs)
+    → (text : List ℕ) → NoneStarts (EndIs IsFirst p) text 0 (length text + 1)
+    → specs.Converts f text text
+plain p f empty step text missing cs (scalar, same) =
+    same ∙ ap encode_all (sym (walk [] cs scalar same))
+  where
+    walk : (front xs : List ℕ) → AreScalars xs → text ≡ front ++ encode_all xs → f xs ≡ xs
+    walk _ [] _ _ = empty
+    walk front (c ∷ xs) ok eq =
+        let not_here = absent p text missing front (c ∷ xs) ok eq c xs refl in
+        let later = walk (front ++ encode c) xs ok.1 (eq ∙ sym (append_assoc front (encode c) (encode_all xs))) in
+        step c xs not_here ∙ ap (λ ys. c ∷ ys) later
+
+only_empty : (xs : List ℕ) → encode_all xs ≡ [] → xs ≡ []
+only_empty [] _ = refl
+only_empty (c ∷ _) e = absurd (grind only (e, lengths, encode_length c))
+
+finish : (f : List ℕ → List ℕ) (input out rest : List ℕ) → f [] ≡ []
+    → specs.Progress f input out rest → rest ≡ [] → specs.Converts f input out
+finish f input out rest empty progress done cs encoded =
+    let (left, valid, equation) = progress cs encoded in
+    let gone = only_empty left (sym valid.1 ∙ done) in
+    grind only (equation, gone, empty, append-nil out)
+
+pub unescape-returns-then-not-contains {𝓁} : needs.unescape-returns-then-not-contains-goal {𝓁}
+unescape-returns-then-not-contains k =
+    plain (λ c. c ≡ 92) (decode false) refl (λ c cs h. grind only h) _
+        (rw k.if-not-contains.is at k.contains.ensures.value)
+
+pub escape-returns-then-not-contains {𝓁} : needs.escape-returns-then-not-contains-goal {𝓁}
+escape-returns-then-not-contains k =
+    plain (IsAmong (92 ∷ 47 ∷ [])) escape refl
+        (λ c cs h.
+            let a : ¬ (c ≡ 92) = λ eq. h (0, grind only eq) in
+            let b : ¬ (c ≡ 47) = λ eq. h (1, grind only eq) in
+            grind only (a, b))
+        _ (rw k.if-not-contains.is at k.contains.ensures.value)
+
+pub unescape-returns {𝓁} : needs.unescape-returns-goal {𝓁}
+unescape-returns k =
+    finish (decode false) _ _ _ refl k.loop-chars.invariant (rw k.in-None.is at k.next.ensures.value).lower.2
+
+pub escape-returns {𝓁} : needs.escape-returns-goal {𝓁}
+escape-returns k =
+    finish escape _ _ _ refl k.loop-c.invariant (rw k.in-None.is at k.next.ensures.value).lower.2
+
+pub escape-loop-c-preserved {𝓁} : needs.escape-loop-c-preserved-goal {𝓁}
+escape-loop-c-preserved k cs input =
+    let (xs, valid, eq) = k.loop-c.invariant cs input in
+    let c = k.in-Some.field-0 in
+    let first = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (left, ok, rest, cons) = took_first xs c k.borrow-next.new valid.0 (rw valid.1 at first) in
+    let out = k.loop-c.out in
+    let tail = encode_all (escape left) in
+    let push = k.push-2.ensures.value in
+    (left, (ok, rest), grind (eq, cons, push, k.if-matches.branch, k.matches!match-c.branch,
+        append_assoc out (encode c) tail, append_assoc out (encode 92) (encode c ++ tail),
+        append_assoc k.if-matches.out (encode c) tail))
+
+pub unescape-loop-chars-preserved {𝓁} : needs.unescape-loop-chars-preserved-goal {𝓁}
+unescape-loop-chars-preserved k cs input =
+    let (xs, valid, eq) = k.loop-chars.invariant cs input in
+    let c = k.in-Some.field-0 in
+    let first = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let (more, ok, rest, cons) = took_first xs c k.borrow-next.new valid.0 (rw valid.1 at first) in
+    let out = k.loop-chars.out in
+    elim k.match-c.branch [
+      | inl way ↦
+          let second = way.next-in_92.ensures.value in
+          elim way.after-match-next-in_92.branch [
+            | inl pair ↦
+                let other = pair.in-Some-next.field-0 in
+                let took = (rw pair.in-Some-next.is at second).lower in
+                let (left, scalar, end, two) = took_first more other way.borrow-next-in_92.new ok (rw rest at took) in
+                (left, (scalar, way.chars-is ∙ end), grind (eq, cons, two, way.in_92.is, pair.push.ensures.value,
+                  append_assoc out (encode other) (encode_all (decode false left))))
+            | inr last ↦
+                let done = (rw last.in-None-next.is at second).lower in
+                let gone = only_empty more (sym rest ∙ done.2) in
+                ([], (tt, way.chars-is ∙ done.0 ∙ done.2), grind (eq, cons, gone, way.in_92.is))
+          ]
+      | inr normal ↦
+          (more, (ok, normal.chars-is ∙ rest), grind (eq, cons, normal.in_default.is, normal.push-in_default.ensures.value,
+             append_assoc out (encode c) (encode_all (decode false more))))
+    ]
+
+-- Compose the two postconditions on the bytes of the same encoded string.
+escaped_scalars : (cs : List ℕ) → AreScalars cs → AreScalars (escape cs)
+escaped_scalars [] _ = tt
+escaped_scalars (c ∷ cs) valid = grind (valid.0, escaped_scalars cs valid.1)
+
+pub codec : (input encoded output : List ℕ)
+    → specs.Converts escape input encoded → specs.Converts (decode false) encoded output
+    → (cs : List ℕ) → AreScalars cs → input ≡ encode_all cs
+    → (output ≡ input) × (segment false encoded ≡ true)
+codec _ _ _ quote read cs valid same =
+    let encoded = quote cs (valid, same) in
+    let decoded = read (escape cs) (escaped_scalars cs valid, encoded) in
+    (decoded ∙ ap encode_all (round_trip cs) ∙ sym same, rw (sym encoded) at (one_segment cs))
+
+pub parts-returns-clause-cuts {𝓁} : needs.parts-returns-clause-cuts-goal {𝓁}
+parts-returns-clause-cuts k =
+    ap specs.names_left (k.then_some.ensures.value ∙ grind only (k.is_empty.ensures.value)) ∙ start_names k.args.path.now
+
+pub normalize-loop-part-preserved {𝓁} : needs.normalize-loop-part-preserved-goal {𝓁}
+normalize-loop-part-preserved k =
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let empty : length k.in-Some.field-0.now ≡ 0 = grind only (k.is_empty.ensures.value, k.if-is_empty.is) in
+    ap (specs.onto k.loop-part.out) (sym (next_empty _ _ _ step empty)) ∙ k.loop-part.invariant
+
+pub normalize-loop-part-preserved-2 {𝓁} : needs.normalize-loop-part-preserved-2-goal {𝓁}
+normalize-loop-part-preserved-2 k =
+    let part = k.in-Some.field-0.now in
+    let left = specs.names_left k.borrow-next.new.rest in
+    let step = (rw k.in-Some.is at k.next.ensures.value).lower in
+    let full : ¬ (length part ≡ 0) = λ is. grind only (k.is_empty.ensures.value, k.if-is_empty.is, is) in
+    let before = ap (specs.onto k.loop-part.out) (sym (next_name _ _ _ step full)) ∙ k.loop-part.invariant in
+    elim k.if-not-is_empty.branch [
+      | inl way ↦
+          let more : ¬ (length k.loop-part.out ≡ 0) =
+              λ is. grind only (k.is_empty-2.ensures.value, way.if-not-is_empty.is, is) in
+          let out : k.borrow-push_str.new ≡ k.loop-part.out ++ 47 ∷ part =
+              k.push_str.ensures.value ∙ ap (λ it. it ++ part) (way.out-is ∙ way.push.ensures.value)
+                ∙ append_assoc k.loop-part.out (47 ∷ []) part in
+          ap (λ it. specs.onto it left) out
+            ∙ sym (joined_append k.loop-part.out left part (has_name k.loop-part.out more)) ∙ before
+      | inr way ↦
+          let none : k.loop-part.out ≡ [] =
+              (length-eq-zero_iff _).0 (grind only (k.is_empty-2.ensures.value, way.if-not-is_empty.is)) in
+          let out : k.borrow-push_str.new ≡ part =
+              k.push_str.ensures.value ∙ ap (λ it. it ++ part) (way.out-is ∙ none) in
+          ap (λ it. specs.onto it left) out ∙ sym (onto_first left part (has_name part full))
+            ∙ (λ at. specs.onto (sym none at) (part ∷ left)) ∙ before
+    ]
+
+pub normalize-returns {𝓁} : needs.normalize-returns-goal {𝓁}
+normalize-returns k =
+    let step = (rw k.in-None.is at k.next.ensures.value).lower in
+    sym (onto_done k.loop-part.out) ∙ ap (specs.onto k.loop-part.out) (sym (end_names _ _ step)) ∙ k.loop-part.invariant

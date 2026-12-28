@@ -325,7 +325,6 @@ impl Release {
 	///
 	/// Each object is written `delay` after its PCR time; late objects are dropped, unless they
 	/// show the source paused, which re-anchors the clock (see [`Release`]).
-	#[cfg(feature = "async")]
 	pub async fn new(mut source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
 		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
 		let catalog = source.catalog(catalog_format).await?;
@@ -442,7 +441,7 @@ impl Release {
 	/// The next run of packets, at its time: whole TS packets, verbatim but for a run declaring a
 	/// switch of publisher (see [`Release`]), stamped with the PCR time of its first byte. Returns
 	/// `None` once the track, or a catalog that never named one, ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Frame>>> {
 		let poll = self.poll_run(waiter);
 		if poll.is_pending() {

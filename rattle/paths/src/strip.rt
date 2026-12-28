@@ -1,0 +1,43 @@
+/// Both paths must already be normalized.
+/// `path` with `prefix` and its trailing delimiter removed, or `None` when
+/// `prefix` isn't a segment-aligned prefix of `path`.
+pub fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str>
+    ensures {
+        elim result [
+          | Some rest ↦ specs.aligned path.now prefix.now × (rest.now ≡ specs.suffix path.now prefix.now)
+          | None ↦ ¬ (specs.aligned path.now prefix.now)
+        ]
+    }
+{
+	if prefix.is_empty() {
+		return Some(path);
+	}
+
+	let rest = path.strip_prefix(prefix)?;
+	let next = rest.as_bytes().first().copied();
+	if !ends_segment(next, odd(prefix)) {
+		return None;
+	}
+	match next {
+		None => Some(""),
+		Some(_) => Some(&rest[1..]),
+	}
+}
+
+/// Whether a prefix ends at a segment of the path that starts with its bytes, whose next byte this is.
+///
+/// A prefix ending in a lone `\` escapes the `/` after it, so it ends inside a segment.
+pub fn ends_segment(next: Option<u8>, escaped: bool) -> bool
+    ensures { result ≡ elim next [ None ↦ true | Some byte ↦ eqb byte 47 && not escaped ] }
+{
+	match next {
+		None => true,
+		Some(byte) => byte == b'/' && !escaped,
+	}
+}
+
+fn odd(prefix: &str) -> bool
+    ensures { result ≡ specs.escaped prefix.now }
+{
+	prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}

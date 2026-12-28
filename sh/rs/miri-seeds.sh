@@ -48,10 +48,10 @@ mkdir -p .tmp
 out=$(mktemp .tmp/miri-seeds.XXXXXX)
 trap 'rm -f "$out"' EXIT
 run() {
-    local package=$1 features=$2 count
-    shift 2
+    local package=$1 count
+    shift
     count=$#
-    cargo miri test --locked -p "$package" --features "$features" --lib -- --exact "$@" 2>&1 | tee "$out"
+    cargo miri test --locked -p "$package" --lib -- --exact "$@" 2>&1 | tee "$out"
     # Seeds run in parallel, so their result lines can interleave: match loosely.
     grep -Eq "ok\. $count passed" "$out" || {
         echo "rs: expected $count tests per seed in $package: $*" >&2
@@ -62,9 +62,9 @@ run() {
 echo "seeds 0..$seeds"
 miri_seeds="-Zmiri-many-seeds=0..$seeds"
 # Stacked Borrows with leak checking.
-MIRIFLAGS="$miri_seeds" run kio '' "${kio_tests[@]}"
-MIRIFLAGS="$miri_seeds" run moq-net async "${net_tests[@]}"
+MIRIFLAGS="$miri_seeds" run kio "${kio_tests[@]}"
+MIRIFLAGS="$miri_seeds" run moq-net "${net_tests[@]}"
 
 # Tree Borrows and no leak check for the global collector, as in sh/rs/miri.sh.
 epoch_flags="$miri_seeds -Zmiri-tree-borrows -Zmiri-ignore-leaks"
-MIRIFLAGS="$epoch_flags" run kio '' log::trace::concurrent_readers_see_every_entry
+MIRIFLAGS="$epoch_flags" run kio log::trace::concurrent_readers_see_every_entry

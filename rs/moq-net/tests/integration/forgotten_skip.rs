@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay whose live readers folded, or which forgot, what a wider reader asks back hands it over
 //! rather than leaving an ordered reader waiting until the track ends. Mirrored in
 //! js/net/src/lite/forgotten_skip.test.ts.

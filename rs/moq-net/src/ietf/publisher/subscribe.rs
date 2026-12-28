@@ -2375,7 +2375,7 @@ impl Publisher {
 	///
 	/// Resolves only once the peer's SETUP arrives, because the extension changes the
 	/// NAMESPACE encoding: nothing can be advertised until we know whether the peer speaks it.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub(in crate::ietf::publisher) fn poll_peer(&self, waiter: &kio::Waiter) -> Poll<cluster::Peer> {
 		self.peer_setup.poll_get(waiter).map(|peer| peer.cluster)
 	}
@@ -2776,7 +2776,7 @@ impl Publisher {
 
 	/// Ready once no token verification holds `credit`'s request any more, or the session
 	/// closes.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub(in crate::ietf::publisher) fn poll_released(
 		&self,
 		waiter: &kio::Waiter,

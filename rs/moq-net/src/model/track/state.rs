@@ -178,7 +178,7 @@ pub(super) struct Drifting {
 	pub(super) own_end: bool,
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 impl Producer {
 	/// Why the track gave `key` up, if it did.
 	pub(crate) fn refusal(&self, key: u64) -> Option<Error> {

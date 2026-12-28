@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A reader stalled before its first read, behind a relay serving it one stream at a time,
 //! loses none of the groups its budget covers: they wait at the relay for stream credit.
 

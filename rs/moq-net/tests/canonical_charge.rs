@@ -51,10 +51,10 @@ fn measure(build: impl FnOnce() -> CanonicalStorage) -> (usize, u64) {
 }
 
 /// A frame's bill matches its heap whether it was streamed in chunks or handed over
-/// whole, in every storage backend.
+/// whole.
 #[test]
 fn chunked_canonical_charge_tracks_real_memory() {
-	// One-time setup, including lock-order classes for both storage paths, stays out of the measurement.
+	// One-time setup, including lock-order classes for each fixture, stays out of the measurement.
 	drop(CanonicalStorage::new(FRAMES, 1));
 	drop(CanonicalStorage::chunked(FRAMES));
 	let (whole_heap, whole_charged) = measure(|| CanonicalStorage::new(FRAMES, 1));

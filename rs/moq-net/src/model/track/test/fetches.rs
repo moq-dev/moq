@@ -6,7 +6,6 @@ use super::*;
 /// upstream may serve it never depends on whether TRACK_INFO landed first; only a track known
 /// compressed widens it to the whole group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_bounded_fetch_keeps_its_cap_until_the_track_is_known_compressed() {
 	let bounded = FetchOptions {
 		options: group::Fetch::default(),
@@ -33,7 +32,6 @@ async fn a_bounded_fetch_keeps_its_cap_until_the_track_is_known_compressed() {
 /// A fetch limited to the first frames asks its publisher for no more, and the copy that answers it
 /// serves only fetches asking no further: one of more frames, or of the whole group, asks again.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_frame_limit_fills_a_copy_of_those_frames_alone() {
 	let producer = track_producer("test", Info::timed().with_max_age(None));
 	let requests = producer.requests();
@@ -104,7 +102,6 @@ async fn a_frame_limit_fills_a_copy_of_those_frames_alone() {
 /// A copy filled up to its limit never says where the group ends: more frames may follow. One the
 /// group ended within does.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_copy_filled_to_its_limit_declares_no_end() {
 	for (frames, whole) in [(2, false), (1, true)] {
 		let producer = track_producer("test", Info::timed().with_max_age(None));
@@ -192,7 +189,6 @@ fn a_refusal_releases_the_live_edge_a_fill_cached() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_cache_hit() {
 	let producer = track_producer("test", Info::timed());
 
@@ -215,7 +211,6 @@ async fn fetch_cache_hit() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_group_given_up() {
 	for skip in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -243,7 +238,6 @@ async fn fetch_group_given_up() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_group_refills_old_and_evicted() {
 	for old in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -264,7 +258,6 @@ async fn fetch_group_refills_old_and_evicted() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_miss_signals_dynamic() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -292,7 +285,6 @@ async fn fetch_miss_signals_dynamic() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_miss_rejects() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -308,7 +300,6 @@ async fn fetch_miss_rejects() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_miss_drop_rejects() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -324,7 +315,6 @@ async fn fetch_miss_drop_rejects() {
 /// A request stays wanted while any joined fetch waits, and once the last leaves it
 /// is withdrawn: a later fetch starts a fresh request instead of joining it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_request_unused_once_every_fetch_leaves() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -355,7 +345,6 @@ async fn fetch_request_unused_once_every_fetch_leaves() {
 /// A [`Requests`] handler doesn't keep its track open: dropping the last producer ends the
 /// track for its readers, and a handler waiting on a fill learns the track ended.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_held_fill_handler_doesnt_keep_a_dropped_track_open() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -374,7 +363,6 @@ async fn a_held_fill_handler_doesnt_keep_a_dropped_track_open() {
 /// A fetch queued for a handler when the last producer drops ends rather than waiting on a
 /// handler that will never serve it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_queued_fetch_ends_with_its_dropped_track() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -387,14 +375,12 @@ async fn a_queued_fetch_ends_with_its_dropped_track() {
 
 /// A fetch whose waker polls it inline, as a waker may. Polling reads the track, so a wake under
 /// the track lock hangs.
-#[cfg(feature = "async")]
 struct Inline {
 	fetch: Mutex<kio::Pending<Fetching>>,
 	/// Whether each inline poll was answered.
 	polls: Mutex<Vec<bool>>,
 }
 
-#[cfg(feature = "async")]
 impl std::task::Wake for Inline {
 	fn wake(self: Arc<Self>) {
 		self.wake_by_ref();
@@ -406,7 +392,6 @@ impl std::task::Wake for Inline {
 	}
 }
 
-#[cfg(feature = "async")]
 impl Inline {
 	/// A pending fetch of `group`, and the waiter it is parked on.
 	fn parked(consumer: &Consumer, group: u64) -> (Arc<Self>, kio::Waiter) {
@@ -423,7 +408,6 @@ impl Inline {
 
 /// Dropping the last fill handler ends a fetch it queued with the track unlocked.
 #[test]
-#[cfg(feature = "async")]
 fn dropping_the_last_handler_wakes_its_queued_fetch_unlocked() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -439,7 +423,7 @@ fn dropping_the_last_handler_wakes_its_queued_fetch_unlocked() {
 
 /// Saying the store holds more wakes the reads parked on it with the track unlocked.
 #[test]
-#[cfg(all(feature = "async", feature = "_archive"))]
+#[cfg(feature = "_archive")]
 fn storing_through_wakes_a_queued_fetch_unlocked() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -455,7 +439,7 @@ fn storing_through_wakes_a_queued_fetch_unlocked() {
 /// The live edge and a time past an open group's end stand where an archive says it stores them,
 /// while the group itself reads as open until it finishes there.
 #[kio::test]
-#[cfg(all(feature = "async", feature = "_archive"))]
+#[cfg(feature = "_archive")]
 async fn a_stored_group_places_times_before_it_is_written() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
@@ -493,7 +477,6 @@ async fn a_stored_group_places_times_before_it_is_written() {
 /// A finished track's handler stops too once its last producer drops, so a fill loop over a
 /// finished track exits rather than outliving it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fill_handler_exits_once_a_finished_track_drops() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -509,7 +492,6 @@ async fn a_fill_handler_exits_once_a_finished_track_drops() {
 /// A fetch abandoned before any handler took it is withdrawn from the queue too, so
 /// no handler serves it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_abandoned_while_queued_never_reaches_the_handler() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -524,7 +506,6 @@ async fn fetch_abandoned_while_queued_never_reaches_the_handler() {
 /// The withdrawal happens as the last caller leaves, not when the handler notices: a
 /// fetch arriving before the handler drops the abandoned request is not failed with it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_after_the_last_caller_left_is_not_dropped() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -551,7 +532,6 @@ async fn fetch_after_the_last_caller_left_is_not_dropped() {
 /// A handler that accepts after every caller left still caches the group, so a fetch
 /// that queued a fresh request meanwhile resolves from it and that request is moot.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_accept_after_withdrawal_caches_the_group() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -590,7 +570,6 @@ fn fetching_is_unwind_safe() {
 /// A fetch that hits the cache holds the group until polled, so a handler that aborts
 /// the group once nobody wants it (an abandoned upstream fetch) leaves it alone.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_hit_keeps_the_group_wanted() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -613,7 +592,6 @@ async fn fetch_hit_keeps_the_group_wanted() {
 
 /// A bounded FIN is local to its request, never proof that the original group ended.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn bounded_transport_copies_never_answer_whole_fetches() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -670,7 +648,6 @@ async fn bounded_transport_copies_never_answer_whole_fetches() {
 
 /// Tail starts replace one backfill slot rather than retaining a copy per peer range.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn bounded_tail_refills_coalesce_behind_a_live_copy() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -712,7 +689,6 @@ async fn bounded_tail_refills_coalesce_behind_a_live_copy() {
 /// A bounded fill that a later, disjoint one displaces from the cache still answers the
 /// fetch that asked for it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_displaced_bounded_fill_still_answers_its_fetch() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -747,7 +723,6 @@ async fn a_displaced_bounded_fill_still_answers_its_fetch() {
 /// A copy cut short at the back never displaces a fetched one that reaches the group's
 /// end, so whole-group readers keep it, and it still answers its own fetch.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_bounded_fill_never_displaces_a_whole_tail() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -787,7 +762,6 @@ async fn a_bounded_fill_never_displaces_a_whole_tail() {
 /// A track abort ends every copy still being written, including one the cache never held
 /// or has since displaced: its reader gets the abort and its writer fails.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_abort_ends_uncached_copies() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -850,7 +824,6 @@ async fn a_track_abort_ends_uncached_copies() {
 /// A track abort keeps a finished bounded copy for the reader still draining it, as it
 /// does a finished whole group.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_track_abort_keeps_a_finished_bounded_copy() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -884,7 +857,6 @@ async fn a_track_abort_keeps_a_finished_bounded_copy() {
 /// A finished bounded copy below the declared end is nothing in flight, so an abort after
 /// the end is reached still ends the track cleanly.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_bounded_copy_lets_the_end_settle() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -917,7 +889,6 @@ async fn a_finished_bounded_copy_lets_the_end_settle() {
 /// A copy cut short at the back never answers a whole-group reader: a live group the
 /// publisher aborted stays a hole, whatever bounded copy of it remains.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_back_cut_copy_never_answers_a_whole_group_reader() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -963,7 +934,6 @@ async fn a_back_cut_copy_never_answers_a_whole_group_reader() {
 
 /// Queued ranges widen before dispatch; a taken cap does not promise an unseen suffix.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn bounded_fetches_widen_before_dispatch_and_split_after() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -985,7 +955,6 @@ async fn bounded_fetches_widen_before_dispatch_and_split_after() {
 /// wider fetch arriving before the handler writes misses instead of being handed a
 /// reader that would skip the head it asked for.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn accepted_group_starts_at_the_request() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1010,7 +979,6 @@ async fn accepted_group_starts_at_the_request() {
 /// Once a group nobody wanted is aborted, a later fetch misses rather than reading
 /// the abort, and queues a fresh request.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_misses_an_abandoned_group() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1033,7 +1001,6 @@ async fn fetch_misses_an_abandoned_group() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_reject_does_not_poison_retry() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1058,7 +1025,6 @@ async fn fetch_reject_does_not_poison_retry() {
 /// someone who asked for the whole group would silently hand back a tail, so it is a
 /// miss and the fetch goes upstream instead.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_ignores_a_group_that_starts_too_late() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1109,7 +1075,6 @@ async fn fetch_ignores_a_group_that_starts_too_late() {
 /// already asks for that group from its first frame, whichever arrives first: the source
 /// may hold only the later frames, so the fetch asks for them on its own, and a fill
 /// asking more of the group never widens it.
-#[cfg(feature = "async")]
 fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1190,7 +1155,6 @@ fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_suffix_fetch_and_wider_fill_keep_their_starts() {
 	for fetch_first in [false, true] {
 		a_suffix_fetch_keeps_its_start(fetch_first);
@@ -1201,7 +1165,6 @@ fn a_suffix_fetch_and_wider_fill_keep_their_starts() {
 /// says nothing of the group's earlier frames, nor of the group to another request, so a
 /// whole-group fetch after it still asks the source, which delivers the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -1248,7 +1211,6 @@ fn a_dropped_suffix_fill_refuses_only_its_own_fetch() {
 
 /// A source holding groups `0..4`, each from frame `held[group]` of its 4, answering every
 /// fill it takes: what it has, and a refusal for a group asked from a frame it lacks.
-#[cfg(feature = "async")]
 fn answer_from(fill: &FillGroups, held: &[u64; 4]) {
 	for key in fill.start().group..fill.end().min(4) {
 		let from = fill.frame_start(key);
@@ -1267,7 +1229,6 @@ fn answer_from(fill: &FillGroups, held: &[u64; 4]) {
 	}
 }
 
-#[cfg(feature = "async")]
 proptest::proptest! {
 	/// Fetches from any frame, a history reader, and a source taking and answering fills
 	/// in any interleaving: every fetch reads what it would alone, its group from its start
@@ -1338,7 +1299,6 @@ proptest::proptest! {
 /// own: a source may hold the group's later frames and not its earlier ones, so no fetch
 /// moves another's start. One from the same frame joins.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_from_another_frame_asks_its_own() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1399,7 +1359,6 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_coalesces_concurrent() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1433,7 +1392,6 @@ async fn fetch_coalesces_concurrent() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_coalesced_reject_fails_all() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1455,7 +1413,6 @@ async fn fetch_coalesced_reject_fails_all() {
 }
 
 #[kio::test]
-#[cfg(feature = "async")]
 async fn fetch_queued_fails_when_handlers_leave() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -1476,7 +1433,6 @@ async fn fetch_queued_fails_when_handlers_leave() {
 /// with no fill handler, and a group at or past the final key, which can never exist, so no
 /// handler is asked for it.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetch_nothing_can_answer_is_not_found() {
 	for ended in [false, true] {
 		let producer = track_producer("test", Info::timed());
@@ -1497,7 +1453,6 @@ fn a_fetch_nothing_can_answer_is_not_found() {
 /// as it is requested, even one its track then refuses, and as a subscription and viewer
 /// too once a change makes it live.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 	let registry = stats::Registry::new(stats::Config::new());
 	let scope = registry

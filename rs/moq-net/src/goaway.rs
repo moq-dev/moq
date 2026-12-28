@@ -8,7 +8,6 @@ use std::task::Poll;
 
 #[doc(inline)]
 pub use kixel_net::goaway::Goaway;
-#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use kixel_net::goaway::{Deadline, Draining, GoingAway};
 
 use crate::{Error, Result};

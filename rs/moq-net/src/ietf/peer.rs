@@ -92,8 +92,7 @@ impl PeerSetup {
 	///
 	/// The peer MUST send exactly one, so this resolves once that stream is read, and never
 	/// if the peer sends none; the caller is a session task, cancelled when the driver drops.
-	#[cfg(feature = "async")]
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_get(&self, waiter: &kio::Waiter) -> std::task::Poll<Peer> {
 		let slot = std::task::ready!(self.slot.poll(waiter, |peer| match peer.is_some() {
 			true => std::task::Poll::Ready(()),
@@ -103,5 +102,5 @@ impl PeerSetup {
 	}
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod tests;

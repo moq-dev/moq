@@ -25,12 +25,10 @@ use track::{Backend, dispatch};
 
 #[path = "listing.rs"]
 mod listing;
-// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-#[cfg(feature = "async")]
-pub(crate) use listing::Owner;
-pub(crate) use listing::TracksUpdate;
+// `Owner`: sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 pub use listing::{Kind, Listed, Lister, Tracks, TracksEvent};
 pub(super) use listing::{ListOnAccept, Unlist};
+pub(crate) use listing::{Owner, TracksUpdate};
 
 /// A collection of media tracks that can be published and subscribed to.
 ///
@@ -651,7 +649,6 @@ impl Producer {
 	/// [`Self::create_datagrams`] for a track no listing ever names, as a session's datagram
 	/// track riding a stream track's subscription, which serves a request rather than the
 	/// broadcast's inventory.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn create_unlisted_datagrams(
 		&self,
 		name: impl Into<Arc<str>>,
@@ -695,7 +692,7 @@ impl Producer {
 	}
 
 	/// Simulate a subscriber committing a received track, including its relay metadata.
-	#[cfg(any(all(test, feature = "async"), feature = "_fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn received_track(&self, name: &str, info: track::Info) -> Option<track::Producer> {
 		Some(self.reserve_track(name)?.stage(info).commit())
 	}
@@ -941,7 +938,6 @@ impl Drop for Alive {
 
 /// Whether a path request still names the source that handed out its track.
 #[derive(Clone, Default)]
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) enum RequestValidity {
 	#[default]
 	Unrestricted,
@@ -958,12 +954,10 @@ pub(crate) enum RequestValidity {
 }
 
 impl RequestValidity {
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn token(route: Option<kio::Consumer<()>>) -> Self {
 		route.map(Self::Route).unwrap_or_default()
 	}
 
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn for_source(route: &crate::origin::Claim, path: &crate::Path) -> Self {
 		route
 			.request_validity(path)
@@ -995,7 +989,6 @@ impl RequestValidity {
 	/// [`Self::check`] for a request already sent but not yet answered: only another
 	/// identity taking the path refuses it. A withdrawal leaves it to its answer, as
 	/// moq-lite has the publisher conclude in-flight requests.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn check_unanswered(&self, waiter: &kio::Waiter) -> Result<(), crate::Error> {
 		match self {
 			Self::Period(_, answering, _) if answering.poll_closed(waiter).is_ready() => {
@@ -1024,11 +1017,9 @@ impl Producer {
 ///
 /// A peer's retraction and a dead session end the source the same way: a broadcast
 /// carries no end cause past this hop. Shared by the lite and IETF subscribers.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct SourceGuard(Producer);
 
 impl SourceGuard {
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub fn new(producer: Producer, kinds: bool) -> Self {
 		let mut state = producer.state.lock();
 		state.relayed = true;
@@ -1054,7 +1045,6 @@ impl Drop for SourceGuard {
 
 /// Every handler a session's source answers with, registered before the source is served,
 /// so nothing its requester asks of it first fails `NotFound` or lists as synced.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct SourceHandlers {
 	pub tracks: Requests,
 	pub datagrams: DatagramRequests,
@@ -1062,7 +1052,6 @@ pub(crate) struct SourceHandlers {
 }
 
 impl SourceHandlers {
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn new(tracks: Requests) -> Self {
 		Self {
 			datagrams: tracks.datagrams(),
@@ -1200,7 +1189,7 @@ impl Requests {
 	///
 	/// Returns [`Error::Closed`] once the broadcast has ended, so a serving loop
 	/// knows to stop and release its handle.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_requested_track(&mut self, waiter: &kio::Waiter) -> Poll<Result<track::Request, Error>> {
 		let request = ready!(self.poll_pending(
 			waiter,
@@ -1272,7 +1261,6 @@ impl Requests {
 
 	/// What a request to the peer for this source must still hold when it goes out, for
 	/// an operation on a track the source already handed out.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn validity(&self) -> &RequestValidity {
 		&self.alive.validity
 	}
@@ -1293,7 +1281,7 @@ impl Requests {
 	}
 
 	/// Resolves once the broadcast ends, by [`Producer::close`] or every producer dropping.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.alive.token.poll_closed(waiter)
 	}
@@ -1324,7 +1312,7 @@ impl DatagramRequests {
 	/// The next datagram track a consumer asks for, to accept or reject.
 	///
 	/// Returns [`Error::Closed`] once the broadcast has ended.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_requested(&mut self, waiter: &kio::Waiter) -> Poll<Result<datagram::Request, Error>> {
 		if self.alive.validity.check(waiter).is_err() {
 			self.alive.close();
@@ -1547,7 +1535,6 @@ impl Consumer {
 
 	/// [`Self::datagrams`] for a reader held to answer a peer's lookup: it adds demand, but
 	/// counts no subscription until its priority is set.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn datagrams_lookup(&self, name: &str) -> Result<datagram::Consumer, Error> {
 		self.datagrams_inner(name, false)
 	}
@@ -1596,7 +1583,6 @@ impl Consumer {
 	/// Join the datagram track `name` if one is published or already asked for, asking no
 	/// handler for it otherwise. The reader adds no demand until `set_priority` is called:
 	/// an existing stream subscription already carries this forwarding work.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn datagrams_live(&self, name: &str) -> Option<datagram::Consumer> {
 		self.datagrams_observe(name, self.stats.track(name), false)
 	}
@@ -1638,7 +1624,6 @@ impl Consumer {
 	/// A session always answers a lookup, and a moq-lite 05/06 one subscribes to the stream
 	/// track of the same name to answer one, so a lite-05/06 publisher only asks a local one
 	/// for a name's datagram track before its stream track answers.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn has_local_datagrams(&self) -> bool {
 		let state = self.state.lock();
 		match state.datagram_front.clone() {
@@ -1654,7 +1639,6 @@ impl Consumer {
 	/// apart: a local one, or a moq-lite 07 peer's. The others carry a name's two kinds on one
 	/// subscription, so a datagram beside a stream track of that name may be the same
 	/// subscription's.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn distinguishes_kinds(&self) -> bool {
 		let state = self.state.lock();
 		match state.datagram_front.clone() {
@@ -1668,7 +1652,6 @@ impl Consumer {
 
 	/// Whether a producer serves the stream track `name`, here or at the source an origin
 	/// serves this broadcast from, rather than a request still waiting for an answer.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn publishes_track(&self, name: &str) -> bool {
 		let mut state = self.state.lock();
 		if BroadcastState::live_track(&mut state, &track::Key::payload(name))
@@ -1780,7 +1763,7 @@ impl Consumer {
 	///
 	/// The poll composes close-detection into a larger one without spawning a task
 	/// per broadcast.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.alive.poll_closed(waiter)
 	}
@@ -1933,7 +1916,7 @@ impl Demand {
 	///
 	/// So `while !demand.wanted_changed().await? {}` waits for a reader, and
 	/// `while demand.wanted_changed().await? {}` waits for the last one to leave.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_wanted_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool, Error>> {
 		if self.alive.poll_closed(waiter).is_ready() {
 			return Poll::Ready(Err(Error::Dropped));

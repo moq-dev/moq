@@ -204,7 +204,6 @@ pub(crate) fn decode_properties(body: &[u8], framing: super::Framing) -> Result<
 
 /// Decode the END_OF_GROUP record's body on a track `framing` describes. It is a status
 /// object, so it may not carry properties.
-#[cfg(feature = "async")]
 pub(crate) fn decode_end(body: &[u8], framing: super::Framing) -> Result<Decoded, DecodeError> {
 	let decoded = decode_properties(body, framing)?;
 	if decoded.properties.block.is_some() {
@@ -215,7 +214,6 @@ pub(crate) fn decode_end(body: &[u8], framing: super::Framing) -> Result<Decoded
 
 /// A group stream's object records on egress, sent before each frame of a track with a
 /// Version on a session that negotiated the extension.
-#[cfg(feature = "async")]
 #[derive(Default)]
 pub(crate) struct Records {
 	/// Whether the Group State is written, which waits for the group's relay state.
@@ -224,7 +222,6 @@ pub(crate) struct Records {
 	prior: Option<u64>,
 }
 
-#[cfg(feature = "async")]
 impl Records {
 	/// Buffer the Group State for a stream serving `group` from its current index, once the
 	/// ingest has settled its relay state. Call before any record.
@@ -370,7 +367,7 @@ mod tests;
 /// `link`. The client (downstream) and server (upstream) each offer the `ietf` extension per
 /// `offer`, as naming a node does over a link. Returns the downstream origin once it learned of
 /// `broadcast`, and the sessions to hold.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) async fn test_hop(
 	upstream: &crate::origin::Producer,
 	broadcast: &str,
@@ -444,5 +441,5 @@ pub(crate) async fn test_hop(
 	(downstream, sessions)
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod hop_tests;

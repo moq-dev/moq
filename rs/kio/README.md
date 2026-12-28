@@ -11,8 +11,7 @@
 Poll-native async shared state, a deterministic clock and simulator, and state-machine
 macros.
 
-Every wait is a `poll_*` method first, so the default build compiles no `async` code;
-the `async` feature adds `async fn` wrappers that await them. Producers and consumers share state and park on predicates over it,
+Every wait is a `poll_*` method first, with an `async fn` wrapper that awaits it. Producers and consumers share state and park on predicates over it,
 alongside a FIFO queue and a poll-driven task set. `clock` is the time those waits run on, and its `sim` feature
 runs a test on a deterministic executor whose time jumps instead of sleeping. The
 `model` feature checks a pure state machine by visiting every state it can reach. For
@@ -28,11 +27,6 @@ kio::clock::sim::run(async {
     assert_eq!(kio::clock::now() - start, Duration::from_secs(1));
 });
 ```
-
-With `default-features = false`, the deprecated `log` uses a mutex and reference-counted
-entries. The default `unsafe` feature also enables the Linux exact-replay hook and
-`Clock::suspended` on the host clock. Without it, `sim` still supports seeded runs, but excludes
-`Replay` and `replayable!`, and the host clock reports no suspend time.
 
 `Lock` is a cloneable, non-poisoning mutex. `Mutex` is its inline counterpart for
 state that does not need a shared handle. Both participate in the debug lock-order

@@ -1,0 +1,96 @@
+-- What a valid path is, by one walk over its bytes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, list_cmp, list_eq, nat_cmp
+from Rattle.kixel_net.types use path-Scan as Scan
+from Rattle.paths.specs use bare, ends, escapes
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub start : Scan
+start = record { escaping = false; after_slash = true; bad_escape = false; empty = false; separators = 0 }
+
+abbrev pub step : Scan → ℕ → Scan
+step at byte = record {
+  escaping = eqb byte 92 && not at.escaping;
+  after_slash = eqb byte 47;
+  bad_escape = at.bad_escape || (at.escaping && (not (eqb byte 47) && not (eqb byte 92)));
+  empty = at.empty || (eqb byte 47 && at.after_slash);
+  separators = cond (eqb byte 47 && not at.escaping) (at.separators + 1) at.separators;
+}
+
+unfoldable pub scan : Scan → List ℕ → Scan
+scan at [] = at
+scan at (byte ∷ rest) = scan (step at byte) rest
+
+-- Each `\` escapes a `\` or a `/`, and no `/` is first, last or beside another.
+abbrev pub IsClean : Scan → Type 0
+IsClean at =
+    (at.bad_escape ≡ false) × (at.escaping ≡ false) × (at.empty ≡ false) × (at.after_slash ≡ false)
+
+-- A path of any depth.
+abbrev pub IsPath : List ℕ → Type 0
+IsPath text = (length text ≤ 4096) × ((length text ≡ 0) ⊎ IsClean (scan start text))
+
+-- At most 32 segments.
+abbrev pub IsShallow : List ℕ → Type 0
+IsShallow text = (scan start text).separators < 32
+
+-- ---- Prefixes
+
+-- Whether a text starts with this one.
+abbrev pub starts : (start text : List ℕ) → Bool
+starts [] _ = true
+starts (_ ∷ _) [] = false
+starts (x ∷ start) (y ∷ text) = eqb x y && starts start text
+
+-- What the paths below a path start with. 47 is `/`.
+abbrev pub floor : List ℕ → List ℕ
+floor [] = []
+floor (x ∷ rest) = x ∷ (rest ++ [ 47 ])
+
+-- A path lies below another if it starts with that one's floor. The root is no path below itself, and nothing lies below
+-- a text that ends in a `\` that escapes, since that escapes the floor's `/`.
+abbrev pub under : (above text : List ℕ) → Bool
+under [] [] = false
+under [] (_ ∷ _) = true
+under (x ∷ rest) text = not (ends false (x ∷ rest)) && starts (floor (x ∷ rest)) text
+
+-- It is that path, or lies below it.
+abbrev pub within : (above text : List ℕ) → Bool
+within above text = list_eq eqb above text || under above text
+
+-- What is above each `/` that no `\` escapes, and then the whole text. `front` is what came before.
+abbrev pub ended : List ℕ → List (List ℕ)
+ended [] = []
+ended (first ∷ front) = [ first ∷ front ]
+
+abbrev pub heads_on : (escaping : Bool) → (front text : List ℕ) → List (List ℕ)
+heads_on _ front [] = ended front
+heads_on escaping front (byte ∷ rest) =
+    cond (bare escaping byte) (front ∷ heads_on (escapes escaping byte) (front ++ [ byte ]) rest)
+      (heads_on (escapes escaping byte) (front ++ [ byte ]) rest)
+
+-- A path and all above it, the root first.
+abbrev pub heads : List ℕ → List (List ℕ)
+heads text = [] ∷ heads_on false [] text
+
+-- What a list of borrowed texts reads.
+abbrev pub texts : List (RefValue (List ℕ)) → List (List ℕ)
+texts list = map (λ (it : RefValue (List ℕ)). it.now) list
+
+-- ---- The order of paths
+
+abbrev pub text_cmp : List ℕ → List ℕ → Ordering
+text_cmp = list_cmp nat_cmp
+
+-- A path has one field, so it is ordered as its text is.
+pub then_equal : (it : Ordering) → it ≡ and_then it Equal
+then_equal Less = refl
+then_equal Equal = refl
+then_equal Greater = refl

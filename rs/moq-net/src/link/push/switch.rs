@@ -83,7 +83,7 @@ impl Listener {
 	}
 
 	/// The next track pushed to the prefix, past those whose publisher already hung up.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_accept(&self, waiter: &kio::Waiter) -> Poll<Incoming> {
 		loop {
 			match ready!(self.queue.poll_pop(waiter)) {
@@ -295,7 +295,7 @@ impl Switch {
 	///
 	/// One that stops listening keeps the tracks it took: only [`Publish::poll_closed`] says those
 	/// are over.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_listening(&self, path: &Path, was: bool, waiter: &kio::Waiter) -> Poll<bool> {
 		self.node.poll_routable(path, was, waiter)
 	}
@@ -305,7 +305,7 @@ impl Switch {
 	/// Ready once the way is known, at once unless the claims behind a route are still arriving,
 	/// and [refused](RefuseCode::UNROUTABLE) when nobody listens yet. The track's own name says
 	/// nothing: the listener goes by the offer's.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_publish(
 		&self,
 		offer: &Offer,
@@ -434,14 +434,14 @@ impl Port {
 
 	/// Ready once the peer sent every claim it held as the link started, so a link this one
 	/// replaces is no longer the only way to any, or once it sends no more.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.edge.poll_synced(waiter)
 	}
 
 	/// Ready while nothing is under way over the link, in this service or another, so closing it
 	/// cuts nothing.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.exit.work.poll_idle(waiter)
 	}
@@ -482,7 +482,6 @@ impl Timers {
 	}
 
 	/// Fire them on the runtime's clock, for as long as this is polled.
-	#[cfg(feature = "async")]
 	pub async fn run(mut self) -> std::convert::Infallible {
 		kio::clock::drive(move |now, waiter| Ok::<_, std::convert::Infallible>(self.poll(now, waiter))).await
 	}

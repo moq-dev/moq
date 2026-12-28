@@ -37,7 +37,7 @@
 //! holds its peer's initial announcements, or until its handover ends.
 
 mod dials;
-#[cfg(all(feature = "async", feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub mod model;
 mod redirect;
 #[cfg(test)]

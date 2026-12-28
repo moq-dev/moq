@@ -640,7 +640,7 @@ impl Track {
 	}
 
 	/// Wait until playback trails the reference by something other than `seen`, returning the new delay.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_delay_changed(&self, waiter: &kio::Waiter, seen: Duration) -> Poll<Duration> {
 		let mut delay = seen;
 		let _ = std::task::ready!(self.clock.changed.poll(waiter, |_| {
@@ -804,7 +804,7 @@ impl Consumer {
 	/// clock that schedules differently. A change made before the call, even
 	/// while no wait was pending, resolves it at once; changes that cancel out
 	/// before the call do not.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_changed(&self, waiter: &kio::Waiter, seen: Schedule) -> Poll<Schedule> {
 		self.poll_schedule(waiter, seen, State::schedule)
 	}
@@ -820,7 +820,7 @@ impl Consumer {
 	}
 
 	/// Wait for a change to picture deadlines, including cancellation of a rise.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_video_changed(&self, waiter: &kio::Waiter, seen: VideoSchedule) -> Poll<VideoSchedule> {
 		self.poll_schedule(waiter, seen, State::video)
 	}

@@ -13,13 +13,8 @@ rust-version.workspace = true
 keywords = ["quic", "moq", "webtransport", "json", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
-[package.metadata.docs.rs]
-features = ["async"]
-
 [features]
 default = []
-# Generated async wrappers for the poll methods. Enable where you `.await` them.
-async = ["kio/async", "moq-net/async"]
 # Exposes the merge-patch diff to the codec bench, through the `bench` module. Off by
 # default.
 bench = []
@@ -40,8 +35,6 @@ tracing = { workspace = true }
 futures-util = { workspace = true }
 json-patch = "6"
 klaw = { workspace = true }
-# Compile the generated wrappers used by the tests.
-moq-json = { path = ".", features = ["async"] }
 pollster = { workspace = true }
 proptest = { workspace = true, features = ["handle-panics"] }
 # A raw record skips the formatter's container hooks, which the nesting tests cover.

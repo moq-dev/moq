@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay-to-relay route stream that falls behind under announce churn stays open.
 //!
 //! Relay `A` peers with relay `B` over moq-lite-07 with a small stream buffer, and `B`'s

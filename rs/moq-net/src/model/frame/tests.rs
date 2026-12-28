@@ -411,7 +411,6 @@ fn growing_buffer_reads_across_threads() {
 }
 
 /// The segment a buffer is writing into, wherever its storage keeps it.
-#[cfg(feature = "unsafe")]
 fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 	let segment = match buf.content.storage.get() {
 		Some(FrameStorage::Fixed { segment, .. }) => segment.clone(),
@@ -425,7 +424,6 @@ fn open_segment(buf: &FrameBuf) -> Weak<Segment> {
 /// Readers reading up to the same published length share one owner of its segment, so
 /// a read allocates per publication rather than per reader. Growth drops that owner,
 /// so the old segment lives only as long as the slices already cut from it.
-#[cfg(feature = "unsafe")]
 #[test]
 fn readers_share_one_owner_per_publication() {
 	for (size, grow) in [(16, false), (16, true), (SEGMENT + 16, false), (SEGMENT + 16, true)] {
@@ -535,8 +533,8 @@ fn budget_returns_reservations() {
 	assert!(budget.reserve(100).is_some());
 }
 
-/// The native feature matrix compares this trace with and without `unsafe`.
-/// Charges vary by layout, so compare admission and release, not byte counts.
+/// Runs a frame through growth, a conflicting copy, a streamed read, and eviction.
+/// Charges vary by layout, so it checks admission and release, not byte counts.
 #[test]
 fn storage_trace() {
 	use std::task::{Wake, Waker};
@@ -620,9 +618,4 @@ fn storage_trace() {
 		.join(&crate::Path::new("映").unwrap())
 		.unwrap();
 	assert_eq!(path.as_str(), "é/映");
-	if let Some(dir) = std::env::var_os("STORAGE_TRACE_DIR") {
-		let trace =
-			format!("{capacities:?} {prefix:?} {conflict:?} {sealed:?} {chunks:?} {overflow:?} {evicted:?} {path}\n");
-		std::fs::write(std::path::PathBuf::from(dir).join("model"), trace).unwrap();
-	}
 }

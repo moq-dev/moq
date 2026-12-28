@@ -6,13 +6,9 @@ use futures_util::FutureExt;
 use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
-#[cfg(feature = "async")]
 mod reader_model;
-#[cfg(feature = "async")]
 mod release_model;
-#[cfg(feature = "async")]
 mod roamed;
-#[cfg(feature = "async")]
 mod stale_model;
 
 #[test]
@@ -143,7 +139,6 @@ fn history(logical: &track::RouteProducer) -> track::Subscriber {
 }
 
 /// `copy`'s arrival of group `key` from frame `start` on.
-#[cfg(feature = "async")]
 fn received(copy: &track::Producer, key: u64, start: u64) -> group::Producer {
 	match copy.create_group_at(group::Info { start: key }, start, 0..0) {
 		Ok(track::Received::Group(group)) => group,
@@ -195,7 +190,6 @@ fn ts(ms: u64) -> Timestamp {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_tracks_abort_wakes_its_handed_out_group_and_keeps_finished_history() {
 	for routed in [false, true] {
 		let (_routes, logical, source) = served();
@@ -298,7 +292,6 @@ async fn a_failed_route_waits_for_a_reordered_group_header() {
 /// concludes on it, before the eviction or while the flight is pending, replaces nothing, so the
 /// frame keeps its flight. One that fails the track ends the frame.
 #[test]
-#[cfg(feature = "async")]
 fn a_routed_frame_evicted_while_arriving_resumes_on_a_flight() {
 	#[derive(Clone, Debug)]
 	enum Front {
@@ -377,7 +370,6 @@ fn a_routed_frame_evicted_while_arriving_resumes_on_a_flight() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_frame_finishes_from_a_retained_copy_after_conclusion() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -712,7 +704,6 @@ fn a_concluded_track_has_not_ended() {
 /// them is accounted for, and whether a group is left unread, as a plain reader of the
 /// serving copy does.
 #[test]
-#[cfg(feature = "async")]
 #[expect(
 	clippy::single_range_in_vec_init,
 	reason = "the runs and accounted groups are lists, here one"
@@ -794,7 +785,6 @@ fn a_finished_routed_track_reads_on_when_a_drained_time_range_widens() {
 /// An ordered read that ran out under a lowered cap passes only what lies below it, on a
 /// front's reader as on a plain one: raising the cap reads the rest of a finished track.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_ended_under_a_cap_reads_on_once_it_rises() {
 	let subscription = Subscription::default()
 		.with_ranges([track::Range::groups(0..3)])
@@ -864,7 +854,6 @@ fn a_front_reader_counts_the_groups_its_budget_skips() {
 /// A verdict from the copy serving now ends the group, though the replaced copy it moved
 /// off still holds the rest: only a newer route or a delivery failure looks past it.
 #[test]
-#[cfg(feature = "async")]
 fn the_serving_copys_verdict_stands_over_a_replaced_copy_holding_the_group() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -894,7 +883,6 @@ fn the_serving_copys_verdict_stands_over_a_replaced_copy_holding_the_group() {
 /// waits for that copy: it reads on once the copy is spliced, and ends where it closed
 /// once the stage is dropped.
 #[test]
-#[cfg(feature = "async")]
 fn a_short_group_waits_for_a_staged_replacement() {
 	for spliced in [true, false] {
 		let (routes, front, a) = served();
@@ -937,7 +925,6 @@ fn a_short_group_waits_for_a_staged_replacement() {
 /// reader waiting on the stage. A cache ceiling under that budget names the verdict, since
 /// upstream may still hold the group.
 #[test]
-#[cfg(feature = "async")]
 #[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_cut_group_goes_stale_while_its_track_restages() {
 	for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
@@ -987,7 +974,6 @@ fn a_cut_group_goes_stale_while_its_track_restages() {
 /// subscription reset alone leaves the route serving, so the close stands. Mirrors the JS
 /// `a short group after its settled copy aborts`.
 #[test]
-#[cfg(feature = "async")]
 fn a_short_group_waits_for_a_replacement_after_its_settled_copy_fails() {
 	let (_routes, front, a) = served();
 	let mut sub = subscribe(&front, HOUR);
@@ -1037,7 +1023,6 @@ fn a_short_group_waits_for_a_replacement_after_its_settled_copy_fails() {
 /// A replacement that holds none of a short group is asked for the rest, which continues
 /// the group; a refusal leaves it to the replacement's subscription.
 #[test]
-#[cfg(feature = "async")]
 fn a_short_group_the_replacement_lacks_is_fetched() {
 	for answered in [true, false] {
 		let (routes, front, a) = served();
@@ -1076,7 +1061,6 @@ fn a_short_group_the_replacement_lacks_is_fetched() {
 /// its own: a refused fetch of the rest is no verdict while the group may still land
 /// there, which reads it on once it does, or ends it where that copy closed it.
 #[test]
-#[cfg(feature = "async")]
 fn a_short_group_a_nested_replacement_lacks_reads_on_once_it_lands() {
 	for whole in [true, false] {
 		let (routes, front, a) = served();
@@ -1197,7 +1181,6 @@ impl Handover {
 /// to look for more is reset showing none, whether a frame read or an end check meets it.
 /// Mirrors the JS `a clean close stands once the copy adopted past it ...`.
 #[test]
-#[cfg(feature = "async")]
 fn a_clean_close_stands_once_the_replacement_is_reset() {
 	for end_check in [false, true] {
 		let mut test = handover(HOUR, true);
@@ -1213,7 +1196,6 @@ fn a_clean_close_stands_once_the_replacement_is_reset() {
 
 /// As above, once the copy adopted closes the group below the first close instead.
 #[test]
-#[cfg(feature = "async")]
 fn a_clean_close_stands_once_the_replacement_closes_below_it() {
 	let mut test = handover(HOUR, true);
 	let next = copy();
@@ -1238,7 +1220,6 @@ async fn a_clean_close_stands_once_the_replacement_goes_stale() {
 
 /// Capping a reader at a close it looked past, then lifting the cap, keeps the close.
 #[test]
-#[cfg(feature = "async")]
 fn a_clean_close_stands_past_a_cap_lifted_later() {
 	let mut test = handover(HOUR, true);
 	let (_b, group) = test.adopt(1);
@@ -1312,7 +1293,6 @@ async fn a_replacement_showing_more_overrules_a_clean_close() {
 /// A serving copy that starts past the close shows the group runs on, though the reader cannot
 /// continue there: the group fails instead of passing off what it read as whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_replacement_starting_past_a_clean_close_fails_the_group() {
 	for shed in [false, true] {
 		let mut test = handover(HOUR, true);
@@ -1336,7 +1316,6 @@ fn a_replacement_starting_past_a_clean_close_fails_the_group() {
 
 /// A group no copy closed fails as the copy adopted once it stalled does.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_group_fails_with_its_replacement() {
 	let mut test = handover(HOUR, false);
 	let (_b, group) = test.adopt(1);
@@ -1348,7 +1327,6 @@ fn a_stalled_group_fails_with_its_replacement() {
 /// A close stands across every copy adopted since that shows nothing past it, and gives way to
 /// one that does, whose end is then the group's.
 #[test]
-#[cfg(feature = "async")]
 fn a_clean_close_stands_across_a_chain_of_replacements() {
 	for more in [false, true] {
 		let mut test = handover(HOUR, true);
@@ -1469,7 +1447,6 @@ fn a_recovered_group_follows_the_nested_replacement() {
 /// nothing of a finished one. The reader reads the group on from the part the new copy
 /// gets, every frame once.
 #[test]
-#[cfg(feature = "async")]
 fn a_switch_resumes_the_newest_group_past_the_frames_held() {
 	let (routes, track, a) = served();
 	let mut sub = history(&track);
@@ -1520,7 +1497,6 @@ fn a_switch_resumes_the_newest_group_past_the_frames_held() {
 /// at, so the old route stops sending it there, and the reader still reads each frame once:
 /// one already in flight on the old route, then the rest from the new one.
 #[test]
-#[cfg(feature = "async")]
 fn a_switch_caps_the_replaced_copy_at_the_frame_the_new_one_resumes() {
 	let (routes, track, a) = served();
 	let mut sub = subscribe(&track, Duration::from_secs(10));
@@ -1584,7 +1560,6 @@ fn a_switch_caps_the_replaced_copy_at_the_frame_the_new_one_resumes() {
 /// landed on it since leaves the cap where it was, and a head first held since stops a copy
 /// asked for the group whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_later_switch_only_narrows_a_replaced_copys_cap() {
 	let (routes, track, a) = served();
 	let mut sub = subscribe(&track, HOUR);
@@ -1634,7 +1609,6 @@ fn a_later_switch_only_narrows_a_replaced_copys_cap() {
 /// A copy asked past the frames a reader held of a group adopts them once the rest lands,
 /// so a reader joining after the copy that held them is gone reads the group whole.
 #[test]
-#[cfg(feature = "async")]
 fn a_resumed_copy_holds_the_group_whole_for_a_later_reader() {
 	let (routes, track, a) = served();
 	let mut holder = subscribe(&track, HOUR);
@@ -1662,7 +1636,6 @@ fn a_resumed_copy_holds_the_group_whole_for_a_later_reader() {
 /// Otherwise a reader moving on before the switch lends the next group's head instead,
 /// and the copy caches the group the query resumed without its head.
 #[test]
-#[cfg(feature = "async")]
 fn a_query_resuming_a_new_copy_lends_it_the_head() {
 	let (routes, track, a) = served();
 	let mut holder = subscribe(&track, HOUR);
@@ -1710,7 +1683,6 @@ async fn a_stalled_group_parks_when_the_routes_close() {
 /// A slice that inflates to other than its declared size fails a plain read of the
 /// logical track, instead of resuming it from the copy that failed, forever.
 #[test]
-#[cfg(feature = "async")]
 fn a_malformed_compressed_frame_fails_the_read() {
 	let info = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
 	let routes = Producer::new();
@@ -1746,7 +1718,6 @@ fn a_malformed_compressed_frame_fails_the_read() {
 /// Once the failed route's compressed head is reclaimed, a replacement holding only the
 /// rest cannot be inflated, so the plain read fails with the route's error.
 #[test]
-#[cfg(feature = "async")]
 fn a_compressed_group_without_its_head_fails_the_read() {
 	let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
 	let broadcast = Arc::new(broadcast::Info {
@@ -1794,7 +1765,6 @@ fn a_compressed_group_without_its_head_fails_the_read() {
 /// A resumed group that the serving route gives up or aborts ends with that route's
 /// error, even with no successor or later writes and its fetch still unanswered.
 #[test]
-#[cfg(feature = "async")]
 fn a_resumed_group_ends_with_the_serving_routes_verdict() {
 	for (fails, abort) in [(false, false), (true, false), (false, true), (true, true)] {
 		let (routes, logical, a) = served();
@@ -1842,7 +1812,6 @@ fn a_resumed_group_ends_with_the_serving_routes_verdict() {
 /// aborts before the reader polls again. Asked of the route whose copy failed, the answer
 /// arrives only through the fetch, not that copy's subscription.
 #[test]
-#[cfg(feature = "async")]
 fn an_answered_fetch_outlives_the_serving_routes_abort() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -1872,7 +1841,6 @@ fn an_answered_fetch_outlives_the_serving_routes_abort() {
 /// A group whose copy fails after the front let go of it, with no route left to come, ends
 /// with that failure.
 #[test]
-#[cfg(feature = "async")]
 fn a_failed_group_ends_once_no_route_will_serve_it() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -1889,7 +1857,6 @@ fn a_failed_group_ends_once_no_route_will_serve_it() {
 /// A failed group's own route refusing the rest ends it with that refusal, unless the
 /// refusal is itself a route failure: then it waits for the next route.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
 	for verdict in [true, false] {
 		let routes = Producer::new();
@@ -1935,7 +1902,6 @@ fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
 /// the rest, but one that failed instead gives no verdict: a third route, staged meanwhile, still
 /// continues the group (moq-dev/moq#14238).
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_group_ends_with_its_finished_route_but_outlives_a_failed_one() {
 	for finished in [true, false] {
 		let (routes, logical, a) = served();
@@ -1983,7 +1949,6 @@ fn a_stalled_group_ends_with_its_finished_route_but_outlives_a_failed_one() {
 /// A group below where the route that took over starts is still the replaced copy's to finish: that
 /// route finishing the track and refusing the group says nothing of what is in flight there.
 #[test]
-#[cfg(feature = "async")]
 fn a_stalled_group_below_its_finished_route_reads_on_from_the_replaced_one() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -2016,7 +1981,6 @@ fn a_stalled_group_below_its_finished_route_reads_on_from_the_replaced_one() {
 /// again, which could only replace the withdrawal's cause with a refusal. It keeps that
 /// cause once no route will come.
 #[test]
-#[cfg(feature = "async")]
 fn an_unroutable_group_waits_for_another_route() {
 	for (fetched, concluded) in [(false, false), (true, false), (false, true), (true, true)] {
 		let routes = Producer::new();
@@ -2070,7 +2034,6 @@ fn an_unroutable_group_waits_for_another_route() {
 /// gets its content back: a refusal that may pass waits for news of the route, which neither
 /// replaces the copy nor wakes anything else.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_cut_twice_asks_the_third_route_again_on_news() {
 	for refusal in [Error::Stream(StreamError::Unroutable), Error::IdleTimeout] {
 		let (routes, logical, a) = served();
@@ -2135,7 +2098,6 @@ fn a_group_cut_twice_asks_the_third_route_again_on_news() {
 /// route has news, however often it was still between routes, which costs no attempt. News from
 /// before the loss counts too: it may have overtaken the reset.
 #[test]
-#[cfg(feature = "async")]
 fn an_evicted_group_asks_its_route_again_on_news() {
 	for (fetched, reset, staged) in [
 		(false, StreamError::TooFarBehind, false),
@@ -2193,7 +2155,6 @@ fn an_evicted_group_asks_its_route_again_on_news() {
 /// A request that fails on a route still serving is no loss of that route, so no news follows:
 /// it is asked once more at once, and failing again is the route's verdict.
 #[test]
-#[cfg(feature = "async")]
 fn a_request_failing_on_a_serving_route_is_asked_once_more() {
 	for (fetched, recovers) in [(false, false), (true, false), (false, true), (true, true)] {
 		let routes = Producer::new();
@@ -2242,7 +2203,6 @@ fn a_request_failing_on_a_serving_route_is_asked_once_more() {
 /// delivery failure: no next route will come. It waits while the fetch is unanswered, or
 /// while the subscription may still deliver the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_concluded_tracks_group_ends_once_the_serving_route_refuses_the_rest() {
 	for dropped in [true, false] {
 		let (routes, logical, a) = served();
@@ -2283,7 +2243,6 @@ fn a_concluded_tracks_group_ends_once_the_serving_route_refuses_the_rest() {
 /// A fetched group whose route dies after the front finished the track continues on the
 /// copy the front serves next, and fails, rather than waiting, once the front concluded.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_tracks_fetch_moves_off_a_dying_route() {
 	for rerouted in [true, false] {
 		let routes = Producer::new();
@@ -2325,7 +2284,6 @@ fn a_finished_tracks_fetch_moves_off_a_dying_route() {
 /// A fetch limited to the first frames asks the next route for those left of them alone, and once
 /// it has them, losing its route costs it nothing.
 #[test]
-#[cfg(feature = "async")]
 fn a_limited_fetch_moves_routes_up_to_its_limit() {
 	let (routes, logical, a) = served();
 	let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
@@ -2364,7 +2322,6 @@ fn a_limited_fetch_moves_routes_up_to_its_limit() {
 /// copy rerouted after the end does not, and to the rerouted copy only once that one
 /// failed.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_tracks_fetch_goes_to_its_last_copy_first() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -2848,7 +2805,6 @@ fn a_reader_stays_on_the_copy_its_track_finished_on() {
 /// failed, though the track ended cleanly: the copy's session died, or it refused the recovery and
 /// serves on. It stays on that copy rather than chase another route.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_tracks_failed_recovery_fails_its_reader() {
 	let session = || Error::Stream(StreamError::Session(SessionError::Cancel));
 	for (aborts, err) in [
@@ -2904,7 +2860,6 @@ fn a_finished_tracks_failed_recovery_fails_its_reader() {
 /// A finished track its publisher still serves history of, but lacks some, as an archive whose
 /// store can't read an object, fails its reader at once: no other route is coming to replace it.
 #[test]
-#[cfg(feature = "async")]
 fn a_served_finished_tracks_lost_history_fails_its_reader() {
 	for finished in [true, false] {
 		let routes = Producer::new();
@@ -2932,7 +2887,6 @@ fn a_served_finished_tracks_lost_history_fails_its_reader() {
 /// its own. That failing on a finished track fails the read too, bounded or not, unless the
 /// reader moves off the history or its source says that it is gone.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_tracks_failed_backfill_fails_its_reader() {
 	#[derive(Clone, Copy, Debug)]
 	enum Then {
@@ -3005,7 +2959,6 @@ fn a_finished_tracks_failed_backfill_fails_its_reader() {
 
 /// A route failing to recover a group that the route before it delivered costs the reader nothing.
 #[test]
-#[cfg(feature = "async")]
 fn a_finished_copy_lacking_a_group_the_reader_has_ends_it_cleanly() {
 	for ordered in [false, true] {
 		let waiter = kio::Waiter::noop();
@@ -3047,7 +3000,6 @@ fn a_finished_copy_lacking_a_group_the_reader_has_ends_it_cleanly() {
 /// A front's reader whose ranges leave the history its serving copy failed to recover is owed
 /// none of it, as one reading that copy directly is not.
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_that_left_a_finished_copys_failed_history_ends_cleanly() {
 	for raises in [false, true] {
 		let waiter = kio::Waiter::noop();
@@ -3090,7 +3042,6 @@ fn unaccepted(routes: &Producer) -> track::RouteRequest {
 /// A stage withdrawn with none after it takes no fetch, and withdrawing or splicing an
 /// older stage leaves a newer one in place for the next fetch.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetch_goes_only_to_a_stage_still_in_place() {
 	let routes = Producer::new();
 	let logical = unaccepted(&routes);
@@ -3148,7 +3099,6 @@ fn an_unserved_track_fails_its_fetch_with_the_fronts_error() {
 /// Once the front concludes with no copy served, a fetch still at a staged copy ends: with
 /// that copy's refusal if it refused, else as not found.
 #[test]
-#[cfg(feature = "async")]
 fn a_concluded_track_ends_a_fetch_at_its_stage() {
 	for refused in [true, false] {
 		let routes = Producer::new();
@@ -3188,7 +3138,6 @@ fn a_concluded_track_ends_a_fetch_at_its_stage() {
 /// A fetch the serving copy fails to deliver, while its route still serves, waits for the
 /// next route rather than ending with that failure.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetch_the_serving_copy_fails_to_deliver_asks_the_next_route() {
 	let routes = Producer::new();
 	let a = copy();
@@ -3396,7 +3345,6 @@ async fn a_held_header_ages_out_while_the_reader_pauses() {
 
 /// A fetched group raises the switch boundary but never joins the live arrivals.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_held_header_ages_out_past_a_fetched_group() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -3591,7 +3539,6 @@ async fn a_held_back_stale_run_new_terms_supersede_is_not_reported() {
 }
 
 /// Every drop of `run` that settles `sub`, looked up one at a time as a lowered start walks them.
-#[cfg(feature = "async")]
 fn settled_drops(sub: &track::Subscriber, mut run: std::ops::Range<u64>) -> Vec<(std::ops::Range<u64>, track::Hole)> {
 	let mut settled = Vec::new();
 	while let Poll::Ready(Some((open, hole))) = sub.next_settled_drop(run.clone(), &kio::Waiter::noop()) {
@@ -3604,7 +3551,6 @@ fn settled_drops(sub: &track::Subscriber, mut run: std::ops::Range<u64>) -> Vec<
 /// A lowered start owes a front's reader none of the serving copy's route failures: as the
 /// drop poll judges them, another route may still deliver those groups.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_owes_no_route_failure() {
 	let (_routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -3621,7 +3567,6 @@ fn a_lowered_start_owes_no_route_failure() {
 /// A lowered start owes a front's reader no drop the serving copy recorded once its route
 /// failed: as the drop poll judges it, another route may still deliver those groups.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_owes_no_drop_from_a_failed_route() {
 	let (_routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -3637,7 +3582,6 @@ fn a_lowered_start_owes_no_drop_from_a_failed_route() {
 /// serving copy never learned, as its skip poll would report them.
 #[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_owes_a_let_go_copys_skips() {
 	let (routes, logical, a) = served_by(wire_copy());
 	let mut sub = unlimited(&logical);
@@ -3657,7 +3601,6 @@ fn a_lowered_start_owes_a_let_go_copys_skips() {
 /// route failure: the failure is no verdict, so passing it never steps over the skip.
 #[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_owes_a_kept_skip_inside_a_route_failure() {
 	let (routes, logical, a) = served_by(wire_copy());
 	let mut sub = unlimited(&logical);
@@ -3678,7 +3621,6 @@ fn a_lowered_start_owes_a_kept_skip_inside_a_route_failure() {
 /// copy's route failures lie inside it: what the skip settles covers their keys too.
 #[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_owes_a_kept_skip_whole_across_route_failures() {
 	let (routes, logical, a) = served_by(wire_copy());
 	let mut sub = unlimited(&logical);
@@ -3696,7 +3638,6 @@ fn a_lowered_start_owes_a_kept_skip_whole_across_route_failures() {
 /// A lowered start waits on a route yet to answer rather than taking its silence as no drop:
 /// the stretch is named once the route answers.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_waits_on_a_route_yet_to_answer() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -3716,7 +3657,6 @@ fn a_lowered_start_waits_on_a_route_yet_to_answer() {
 /// copy's stale verdicts that do not settle the reader, scanning those verdicts only up to each
 /// next skip.
 #[test]
-#[cfg(feature = "async")]
 fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
 	let (routes, logical, a) = served_by(wire_copy());
 	let mut sub = unlimited(&logical);
@@ -3738,7 +3678,6 @@ fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
 /// serve it from its head: a newer route's copy that joined partway into the group never
 /// hides the whole one an older copy holds.
 #[test]
-#[cfg(feature = "async")]
 fn a_fronts_delivery_starts_at_a_group_any_copy_serves_whole() {
 	let (routes, logical, a) = served();
 	let newest_first = Subscription::default().with_ranges([track::Range::ALL.with_order(track::Order::Descending)]);
@@ -3773,7 +3712,6 @@ fn a_fronts_delivery_starts_at_a_group_any_copy_serves_whole() {
 /// below it, on a front through the copy that gave it up: nothing new landed, so only a
 /// rescan finds it.
 #[test]
-#[cfg(feature = "async")]
 fn an_untold_run_is_reported_again_after_a_rescan() {
 	for routed in [false, true] {
 		let (_routes, logical, a) = served();
@@ -3807,7 +3745,6 @@ fn a_parked_copy_holds_back_nothing_past_the_last_sequence() {
 /// A route returning to serve resumes the boundary group past the frames another copy now
 /// holds from its first, though it was asked for none of them before.
 #[test]
-#[cfg(feature = "async")]
 fn a_returning_route_resumes_past_the_head_held_since() {
 	let (routes, track, a) = served();
 	let mut sub = subscribe(&track, HOUR);
@@ -3826,7 +3763,6 @@ fn a_returning_route_resumes_past_the_head_held_since() {
 }
 
 /// Read a fetched group from frame 0, which must already be cached.
-#[cfg(feature = "async")]
 fn read_cached(track: &track::Consumer, key: u64) -> Vec<Vec<u8>> {
 	let mut group = track
 		.fetch_group(key, None)
@@ -3839,7 +3775,6 @@ fn read_cached(track: &track::Consumer, key: u64) -> Vec<Vec<u8>> {
 /// The replacement adopts the head the failed route received, so its cache holds the
 /// whole group, as on a relay that never saw the route change.
 #[test]
-#[cfg(feature = "async")]
 fn a_failed_route_hands_its_head_to_the_replacement() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -3881,7 +3816,6 @@ fn a_failed_route_hands_its_head_to_the_replacement() {
 /// A fetched reader whose copy shed the frame it reads next gets `Evicted`, rather than
 /// recovering onto the same copy again.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_reader_past_a_shed_front_gets_evicted() {
 	let routes = Producer::new();
 	let a = copy();
@@ -3905,7 +3839,6 @@ fn a_fetched_reader_past_a_shed_front_gets_evicted() {
 /// A group first read while only one copy existed is still backed by a later copy that
 /// holds it, so a failure continues from that copy instead of waiting out the budget.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_read_from_a_single_route_keeps_its_backup() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -3949,7 +3882,6 @@ fn a_group_read_from_a_single_route_keeps_its_backup() {
 
 /// A front's reader reports the serving copy's largest only within its cap.
 #[test]
-#[cfg(feature = "async")]
 fn largest_honours_the_cap_on_the_serving_copy() {
 	let (_routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -3965,7 +3897,6 @@ fn largest_honours_the_cap_on_the_serving_copy() {
 /// A front's reader whose start time is past the serving copy's edge starts at the group
 /// containing it, so it reports that copy's largest, as a plain reader of the copy does.
 #[test]
-#[cfg(feature = "async")]
 fn largest_honours_the_subscription_start_on_the_serving_copy() {
 	let (_routes, logical, a) = served();
 	let subscription = Subscription::default().with_max(HOUR).with_range(8..);
@@ -4064,7 +3995,6 @@ fn largest_waits_for_a_serving_copy() {
 /// Where the live feed starts waits for a serving copy, and wakes when one is served. With
 /// none left to come, it is unknown.
 #[test]
-#[cfg(feature = "async")]
 fn the_live_start_waits_for_a_serving_copy() {
 	for served in [true, false] {
 		let routes = Producer::new();
@@ -4101,7 +4031,6 @@ fn write(track: &track::Producer, key: u64) {
 /// As a plain read does, one through a front that refused every group behind the one waiting for a
 /// stream wakes for a better one landing on its route.
 #[test]
-#[cfg(feature = "async")]
 fn a_refused_front_read_wakes_for_a_group_that_outranks_the_waiting_one() {
 	let (_routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(1));
@@ -4176,7 +4105,6 @@ fn drain(sub: &mut track::Subscriber, ordered: bool) -> Vec<u64> {
 /// follows it. The reader's window spans every copy, not just the serving one, which starts
 /// at the switch's boundary.
 #[test]
-#[cfg(feature = "async")]
 fn a_replaced_copys_stale_gap_stands_once_the_read_widens() {
 	for (switched, widened) in [(true, true), (true, false), (false, false)] {
 		let case = format!("switched={switched} widened={widened}");
@@ -4234,7 +4162,6 @@ fn a_replaced_copys_stale_gap_stands_once_the_read_widens() {
 /// replaced, and asks for it again once the reader widens past the budget that gave it up. An
 /// ordered read never goes back.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_asks_again_for_a_stale_group_it_folded_past() {
 	let budget = Duration::from_secs(5);
 	for ordered in [false, true] {
@@ -4299,7 +4226,6 @@ fn a_front_asks_again_for_a_stale_group_it_folded_past() {
 /// A front brings back what a finite budget skipped below a resumed copy's floor once its reader
 /// widens to an unlimited one, though the track's max age clamps both alike.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_widened_to_unlimited_gets_what_the_floor_skipped() {
 	for ordered in [false, true] {
 		for finite in [20, 30, 60] {
@@ -4340,7 +4266,6 @@ fn a_front_widened_to_unlimited_gets_what_the_floor_skipped() {
 /// The floor is its copy's alone: a front that folded past what it skipped reads those groups from
 /// a later route without one, once its reader widens past the budget it skipped them under.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_widened_after_a_switch_gets_what_the_floor_skipped() {
 	for (max, below) in [(5, vec![]), (60, vec![0, 1000, 2000])] {
 		let routes = Producer::new();
@@ -4386,7 +4311,6 @@ fn a_front_widened_after_a_switch_gets_what_the_floor_skipped() {
 /// front folded past. A later copy with a lower floor gives back only what lies at or above that
 /// one, and an unlimited budget the rest.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_widened_on_a_floored_copy_waits_for_one_with_a_lower_floor() {
 	// A copy resumed at 8000 past a gap after `cached`, its last group before that.
 	let resumed_past = |cached: &[u64]| {
@@ -4846,7 +4770,6 @@ fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
 /// A front's ordered read that ends past a group its copy gave up, as one missing its head
 /// with no fill to ask, returns that gap before the end.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_returns_the_gap_its_copy_gave_up_before_ending() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -4893,7 +4816,6 @@ fn a_lowered_range_reoffers_the_unread_cached_groups() {
 /// resume point, so nothing below it lands live: only the backfill's answer says what the
 /// added range, already placed below the resume point, holds.
 #[test]
-#[cfg(feature = "async")]
 fn a_history_range_added_beside_an_unbounded_one_keeps_its_backfill() {
 	const K: u64 = 1_000_000;
 	let (routes, logical, a) = served_by(received_copy());
@@ -5021,7 +4943,6 @@ fn a_late_group_on_a_parked_route_asks_it_nothing() {
 /// The fold counted every key below the resume point, but no range judged the time
 /// the edit adds. Only the replacement can place it at the containing group.
 #[test]
-#[cfg(feature = "async")]
 fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 	let (routes, logical, a) = served();
 	let latest = Subscription::default().with_ranges([track::Range::from(crate::track::Start::LATEST)]);
@@ -5100,7 +5021,6 @@ fn a_bounded_nested_read_ends_once_its_window_is_handed_out() {
 /// A key-order read holding a copy's cursor on a group outside its window, for a group the
 /// window still owes below it, wakes when that group lands on the copy.
 #[test]
-#[cfg(feature = "async")]
 fn a_key_order_read_holding_a_copy_wakes_when_the_owed_group_lands() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -5136,7 +5056,6 @@ fn a_key_order_read_holding_a_copy_wakes_when_the_owed_group_lands() {
 /// A bounded read whose whole window was handed out has nothing to judge it by while no
 /// route serves: it ends once one serves again.
 #[test]
-#[cfg(feature = "async")]
 fn a_read_range_waits_for_a_route_to_end() {
 	let (routes, logical, a) = served();
 	let subscription = Subscription::default().with_max(HOUR).with_range(0..2);
@@ -5299,7 +5218,6 @@ fn copies(routes: &Producer) -> usize {
 /// own key, though a time start sits at that route's resume point and its cache holds the
 /// group under where the route's backfill was asked from.
 #[test]
-#[cfg(feature = "async")]
 fn a_lost_drain_under_a_backfill_is_asked_with_a_time_start_at_the_resume_point() {
 	let (routes, logical, a) = served_by(received_copy());
 	let ranges = Subscription::default().with_ranges([
@@ -5329,7 +5247,6 @@ fn a_lost_drain_under_a_backfill_is_asked_with_a_time_start_at_the_resume_point(
 /// is asked of the serving route after all: what the reader gets never depends on what a
 /// copy happens to hold.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_a_draining_copy_loses_is_backfilled() {
 	for debt in [false, true] {
 		let (routes, logical, a) = served();
@@ -5363,7 +5280,6 @@ fn a_group_a_draining_copy_loses_is_backfilled() {
 /// left to drain and lost is asked of the serving route before one above it goes out, and read
 /// first when that route's cache holds it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_asks_for_a_lost_drain_before_passing_it() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -5390,7 +5306,6 @@ fn an_ordered_read_asks_for_a_lost_drain_before_passing_it() {
 /// the resume point, or from that feed, once asked from below it. Its fill giving the group
 /// up passes it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 	// Whether the replaced copy lost 2 before the switch, and how the serving route answers.
 	#[derive(Debug, Clone, Copy)]
@@ -5473,7 +5388,6 @@ fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 /// bounded read asks for its head, before an ordered read hands out the group above: the
 /// feed already counts it as arrived.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_bounded_read_waits_for_a_lost_groups_head() {
 	let (routes, logical, a) = served_by(received_copy());
 	let bounded = Subscription::default()
@@ -5513,7 +5427,6 @@ fn an_ordered_bounded_read_waits_for_a_lost_groups_head() {
 /// A group a replaced copy lost is waited for before an ordered read passes it while the
 /// serving route has yet to answer the subscription asking for it.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_waits_for_a_lost_group_while_the_serving_route_is_unanswered() {
 	for nested in [false, true] {
 		let (routes, logical, a) = served_by(received_copy());
@@ -5547,7 +5460,6 @@ fn an_ordered_read_waits_for_a_lost_group_while_the_serving_route_is_unanswered(
 /// Split the ordered check at the point between the fill parking and the outer
 /// reader deciding whether it may hand out 3. The feed already counts 2 as arrived.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_landing_during_the_backfill_check_reopens_the_read() {
 	for nested in [false, true] {
 		let inner = Producer::new();
@@ -5571,7 +5483,6 @@ fn a_group_landing_during_the_backfill_check_reopens_the_read() {
 /// A front's ordered read parked before handing out 3, since a fill still owes 2, holds 3 back:
 /// an outer front that knows 2 was skipped counts 3 as owed rather than pass it.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_owes_a_group_it_holds_behind_a_fill() {
 	let (routes, logical, a) = served_by(received_copy());
 	let mut sub = subscribe(&logical, HOUR);
@@ -5599,7 +5510,6 @@ fn a_front_owes_a_group_it_holds_behind_a_fill() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_rechecks_a_drain_lost_to_a_route_failure() {
 	for nested in [false, true] {
 		let (routes, logical, a) = served_by(received_copy());
@@ -5669,7 +5579,6 @@ fn a_replaced_copy_let_go_open_has_a_group_it_gave_up_asked_again() {
 /// out before an ordered read hands out the group above: the reserved group is handed out as it
 /// is, where the JS take gives it up and asks the serving route instead.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_reads_a_drain_its_copy_got_again_without_its_head() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -5697,7 +5606,6 @@ fn an_ordered_read_reads_a_drain_its_copy_got_again_without_its_head() {
 /// whether the copy is let go (even by a poll of the read's drops, before any group poll) or a
 /// read of another of its groups keeps it.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_group_a_draining_copy_gives_up_is_backfilled() {
 	let cases = [
 		(false, false, false),
@@ -5748,7 +5656,6 @@ async fn a_group_a_draining_copy_gives_up_is_backfilled() {
 /// A replaced copy holding a group without its head gives it up under a bounded window, so
 /// the switch asks the serving route for that group rather than leave it to the copy.
 #[test]
-#[cfg(feature = "async")]
 fn a_switch_backfills_a_group_the_replaced_copy_holds_without_its_head() {
 	let (routes, logical, a) = served();
 	let mut sub = logical
@@ -5944,7 +5851,6 @@ fn an_idle_resumed_read_parks_for_the_task_polling_it() {
 /// A group read past where the copy continuing it closes it short fails with the verdict
 /// of the route that took over from that copy, when that route gave the group up.
 #[test]
-#[cfg(feature = "async")]
 fn a_short_close_below_the_frames_read_fails_with_the_next_routes_verdict() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -5979,7 +5885,6 @@ fn a_short_close_below_the_frames_read_fails_with_the_next_routes_verdict() {
 /// A drop poll with nothing to report still lets go of a replaced copy once the last
 /// group handed out from it is dropped: nothing wakes the parked group read for that.
 #[test]
-#[cfg(feature = "async")]
 fn a_drop_poll_lets_go_a_replaced_copy_once_its_group_is_dropped() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, HOUR);
@@ -6001,7 +5906,6 @@ fn a_drop_poll_lets_go_a_replaced_copy_once_its_group_is_dropped() {
 /// A group still read from a replaced copy keeps that copy, even once the copy neither
 /// caches it nor may land it again within its grace, until the read lets it go.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_keeps_its_replaced_copy_until_it_is_dropped() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -6230,7 +6134,6 @@ fn edited_ranges_reach_every_copy_as_given_whole() {
 /// while they need the live feed. A change of feed, which only a whole ask carries, keys
 /// its ranges by position again.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_subscription_follows_its_readers_terms_edit_by_edit() {
 	let (routes, logical, a) = served();
 	let mut terms = Subscription::default().with_max(HOUR).ordered(track::Order::Ascending);
@@ -6592,7 +6495,6 @@ async fn a_backfill_waits_for_the_group_holding_a_time_under_its_floor() {
 /// widened while the serving copy has yet to answer, so its cache places nothing: the
 /// backfill asked from below its resume point places the start.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_places_a_time_start_its_serving_copy_raised() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -6625,7 +6527,6 @@ fn a_backfill_places_a_time_start_its_serving_copy_raised() {
 /// waiting on a group past the live edge: the raised start's backfill is asked without
 /// waiting for that range to place.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_places_a_raised_start_beside_a_waiting_range() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -6722,7 +6623,6 @@ fn a_held_raised_start_waits_for_a_range_beside_it() {
 /// past the resume point: the backfill, capped under it, places only the start, and the
 /// read ends at the range's own end.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_places_a_raised_start_under_an_end_past_the_resume_point() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -6795,7 +6695,6 @@ fn a_replaced_copys_refusal_leaves_the_read_to_the_serving_copy() {
 /// A failed copy's late group waits for the window to place while a range still waits on
 /// the copy continuing the track, though a range already placed holds the group.
 #[test]
-#[cfg(feature = "async")]
 fn a_failed_copys_group_a_placed_range_holds_waits_for_the_window() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -6831,7 +6730,6 @@ fn a_failed_copys_group_a_placed_range_holds_waits_for_the_window() {
 /// replacement behind an inner front: the backfill through it places the start as a plain
 /// copy's would, so the read ends once the range is read.
 #[test]
-#[cfg(feature = "async")]
 fn a_raised_start_behind_an_inner_front_places_through_it() {
 	let routes = Producer::new();
 	let front = logical(&routes);
@@ -6878,7 +6776,6 @@ fn a_raised_start_behind_an_inner_front_places_through_it() {
 /// serving copy: the replaced copy still lands a late group under its cap that the serving
 /// copy, whose feed starts past it, never will.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_through_an_inner_front_waits_on_a_copy_it_replaced() {
 	let routes = Producer::new();
 	let front = logical(&routes);
@@ -6916,7 +6813,6 @@ fn a_backfill_through_an_inner_front_waits_on_a_copy_it_replaced() {
 /// it. The copy replacing it starts past the time: an anchored one leaves the start
 /// waiting, and another reaches back past every group it holds.
 #[test]
-#[cfg(feature = "async")]
 fn an_unplaced_time_start_waits_on_a_replaced_copy() {
 	for anchored in [true, false] {
 		let (routes, front, b) = served_by(wire_copy());
@@ -6957,7 +6853,6 @@ fn an_unplaced_time_start_waits_on_a_replaced_copy() {
 /// the reader waits for that group, as a plain cursor does. Once read, the skipped group is
 /// waited for on no copy, whether or not the serving copy's START lies past it.
 #[test]
-#[cfg(feature = "async")]
 fn an_unplaced_time_start_waits_below_its_time_on_a_replaced_copy() {
 	for started in [true, false] {
 		let (routes, front, b) = served_by(wire_copy());
@@ -6990,7 +6885,6 @@ fn an_unplaced_time_start_waits_below_its_time_on_a_replaced_copy() {
 /// through an inner front: the inner front's reader is the one whose time start is
 /// unplaced when it replaces its copy.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_through_an_inner_front_waits_on_a_copy_replaced_before_placing() {
 	let routes = Producer::new();
 	let front = logical(&routes);
@@ -7041,7 +6935,6 @@ fn a_backfill_through_an_inner_front_waits_on_a_copy_replaced_before_placing() {
 /// A backfill's group that a range already placed holds goes out though another range
 /// still waits on its anchors.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_group_a_placed_range_holds_goes_out_beside_a_waiting_range() {
 	let routes = Producer::new();
 	let front = logical(&routes);
@@ -7096,7 +6989,6 @@ fn a_replaced_copy_at_the_last_key_has_no_overflow_cap() {
 /// against one whose copy already caches groups past the held one, so a cursor that
 /// skips ahead cannot hide the stall.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn an_untimed_group_no_route_continues_is_given_up_by_wall_clock() {
 	// No publisher max age, so only the subscription's budget gives the group up.
 	let info = || crate::track::Info::default().with_max_age(None);
@@ -7534,7 +7426,6 @@ impl std::task::Wake for Wake {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_parked_group_wakes_when_the_route_changes() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -7550,7 +7441,6 @@ fn a_parked_group_wakes_when_the_route_changes() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_repeated_parked_group_read_does_not_settle_the_route_again() {
 	let (routes, logical, a) = served();
 	write(&a, 10);
@@ -7583,7 +7473,6 @@ fn a_repeated_parked_group_read_does_not_settle_the_route_again() {
 
 /// A reader holding group 2, which its quiet route never finishes, after the front
 /// switched to `copy`, a replacement that starts past it.
-#[cfg(feature = "async")]
 struct Held {
 	group: group::Consumer,
 	copy: track::Producer,
@@ -7600,11 +7489,9 @@ struct Held {
 	),
 }
 
-#[cfg(feature = "async")]
 impl Held {
 	/// `groups` are the replacement's `(key, first timestamp)`, written before the
 	/// switch is noticed, so its subscription has passed the held group.
-	#[cfg(feature = "async")]
 	fn new(groups: &[(u64, Option<u64>)]) -> Self {
 		let (routes, logical, a) = served();
 		let mut sub = subscribe(&logical, Duration::from_millis(100));
@@ -7677,7 +7564,6 @@ impl Held {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_group_no_route_continues_wakes_when_its_successor_is_stamped() {
 	let mut held = Held::new(&[(3, None), (4, Some(4000))]);
 	// Group 2 ends where group 3 begins, so this is when it is known to be 1s behind.
@@ -7691,7 +7577,6 @@ fn a_group_no_route_continues_wakes_when_its_successor_is_stamped() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_group_no_route_continues_wakes_when_the_edge_passes_it() {
 	let mut held = Held::new(&[(3, Some(3000))]);
 	let mut newer = held.group(4);
@@ -7706,7 +7591,6 @@ fn a_group_no_route_continues_wakes_when_the_edge_passes_it() {
 /// The held group sits below everything the replacement holds, so a landing at the
 /// top must not forget it before an older group lands as its new successor.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_no_route_continues_wakes_when_an_older_successor_lands() {
 	let mut held = Held::new(&[(4, Some(4000))]);
 	let mut edge = held.group(5);
@@ -7726,7 +7610,6 @@ fn a_group_no_route_continues_wakes_when_an_older_successor_lands() {
 /// The replacement passed the held group, so it looked lost, but its subscription
 /// can still deliver it out of order: that landing is the continuation.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_no_route_continues_wakes_when_it_lands_late() {
 	let mut held = Held::new(&[(3, Some(3000))]);
 	let _newer = held.group(4);
@@ -7738,7 +7621,6 @@ fn a_group_no_route_continues_wakes_when_it_lands_late() {
 /// A nested fetch starts on the copy the inner front ended on, but the frame
 /// header comes from its new route. Only the latter can age the stalled payload.
 #[test]
-#[cfg(feature = "async")]
 fn a_recovered_frame_ages_on_the_copy_that_delivered_its_header() {
 	let outer_routes = Producer::new();
 	let outer = logical(&outer_routes);
@@ -7784,7 +7666,6 @@ fn a_recovered_frame_ages_on_the_copy_that_delivered_its_header() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_half_read_frame_waits_for_the_replacement_header() {
 	for arrives in [true, false] {
 		let (routes, logical, a) = served();
@@ -7945,7 +7826,6 @@ fn the_fronts_subscription_resumes_at_the_lowest_boundary_when_one_reader_keeps_
 /// A group moved onto another copy wakes when the reader's local cap rises over groups that
 /// expire it.
 #[test]
-#[cfg(feature = "async")]
 fn a_recovered_group_wakes_when_the_readers_cap_rises() {
 	let (routes, logical, a) = served();
 	let mut sub = subscribe(&logical, Duration::from_secs(2));
@@ -7978,7 +7858,6 @@ fn a_recovered_group_wakes_when_the_readers_cap_rises() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_pending_fetch_wakes_and_moves_to_the_new_route() {
 	let routes = Producer::new();
 	let a = copy();
@@ -8001,7 +7880,6 @@ fn a_pending_fetch_wakes_and_moves_to_the_new_route() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn sparse_object_ids_refuse_ordinal_recovery() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -8067,7 +7945,6 @@ fn sparse_object_ids_refuse_ordinal_recovery() {
 }
 
 /// A replacement copy that joined past a gap, holding the group from Object 6.
-#[cfg(feature = "async")]
 fn joined_past_a_gap(objects: &[(u64, &'static [u8])]) -> track::Producer {
 	let b = copy();
 	let mut group = b.create_empty(group::Info { start: 0 }).unwrap();
@@ -8104,7 +7981,6 @@ fn joined_past_a_gap(objects: &[(u64, &'static [u8])]) -> track::Producer {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn a_replacement_past_a_gap_refuses_ordinal_recovery() {
 	// A half-read Object 0 must not continue with Object 6's bytes.
 	let (routes, front, a) = served();
@@ -8269,7 +8145,6 @@ fn a_fetched_group_wakes_when_the_route_changes() {
 /// As [`a_fetched_group_outlives_its_delivery_giving_up`], mid-frame: the rest's request
 /// losing the header again consumes the last attempt, even at the same offset.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_frame_bounds_repeated_delivery_loss() {
 	let resets = [
 		StreamError::Old,
@@ -8331,7 +8206,6 @@ fn a_fetched_frame_bounds_repeated_delivery_loss() {
 
 /// A legacy DROP may be the only notice of a reset. Only the routed reader can fill.
 #[test]
-#[cfg(feature = "async")]
 fn a_legacy_drop_recovers_without_a_reset() {
 	for bounded in [false, true] {
 		let routes = Producer::new();
@@ -8370,7 +8244,6 @@ fn a_legacy_drop_recovers_without_a_reset() {
 
 /// A fill may lose its stream before the reader wakes to take it.
 #[test]
-#[cfg(feature = "async")]
 fn a_preempted_unread_fill_gets_one_more_attempt() {
 	let routes = Producer::new();
 	let a = copy();
@@ -8401,7 +8274,6 @@ fn a_preempted_unread_fill_gets_one_more_attempt() {
 
 /// A fetch a fill answers asked under no budget, so the publisher's too old ends it unasked.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_group_a_fill_delivers_ends_on_its_stale_reset() {
 	let routes = Producer::new();
 	let a = copy();
@@ -8424,7 +8296,6 @@ fn a_fetched_group_a_fill_delivers_ends_on_its_stale_reset() {
 /// delivery giving up on it, as too old, by preempting it as too far behind, or past its
 /// delivery timeout. Progress does not replenish the two recovery attempts.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_group_outlives_its_delivery_giving_up() {
 	let resets = [
 		StreamError::Old,
@@ -8489,7 +8360,6 @@ fn a_fetched_group_outlives_its_delivery_giving_up() {
 /// for the rest, as the route would answer that reader's own request; a reader no wider
 /// takes the verdict without asking.
 #[test]
-#[cfg(feature = "async")]
 fn a_copys_stale_reset_stands_only_for_a_reader_no_wider() {
 	for (reader, dropped) in [
 		("bounded", false),
@@ -8548,7 +8418,6 @@ fn a_copys_stale_reset_stands_only_for_a_reader_no_wider() {
 /// failing too old ends the read: the route is not asked again. Mirrors "a fetched group's
 /// stale reset stands" in `js/net/src/resume.test.ts`.
 #[test]
-#[cfg(feature = "async")]
 fn a_fetched_groups_stale_reset_stands() {
 	let routes = Producer::new();
 	let logical = logical(&routes);
@@ -8583,7 +8452,6 @@ fn a_fetched_groups_stale_reset_stands() {
 /// is no fetch: its group resetting OLD under the narrower budget asks the route once for the
 /// remaining frames.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_fetched_from_another_route_stands_on_its_stale_reset() {
 	for (failure, live) in [
 		(StreamError::Old, false),
@@ -8660,7 +8528,6 @@ fn only_delivery_codes_are_a_route_failing() {
 /// A failure judging the group repeats on every copy from its route, so it ends a read or
 /// fetched group once without asking that route again.
 #[test]
-#[cfg(feature = "async")]
 fn a_verdict_is_never_asked_of_its_own_route() {
 	let verdicts = [
 		Error::WrongSize,
@@ -8703,7 +8570,6 @@ fn a_verdict_is_never_asked_of_its_own_route() {
 /// A live join, as the first copy resolved it, stays once a route switch lets that copy
 /// go.
 #[test]
-#[cfg(feature = "async")]
 fn the_floor_outlives_the_first_copy() {
 	let (routes, logical, a) = served();
 	write(&a, 4);
@@ -8744,7 +8610,6 @@ fn ending_the_front_releases_a_pending_fetch() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn held_read_preferences_follow_the_reader() {
 	enum Read {
 		Group(Box<group::Consumer>),
@@ -9185,7 +9050,6 @@ async fn a_widening_reopens_a_skip_after_the_route_leaves() {
 /// its serving copy gave up under a narrower budget and asks its fill again, while a gap it
 /// already returned stays settled across widening and route switches.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_widened_front_ordered_reader_asks_stale_give_ups_again() {
 	let waiter = kio::Waiter::noop();
 	let read = |ordered: &mut track::Ordered| -> Vec<String> {
@@ -9280,7 +9144,6 @@ async fn a_widened_front_ordered_reader_asks_stale_give_ups_again() {
 /// when that copy's own fill aged out as stale under a narrower live join while an earlier
 /// history range held the gap buffered.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_widened_front_ordered_reader_asks_its_copys_aged_fill_again() {
 	let waiter = kio::Waiter::noop();
 	let read = |ordered: &mut track::Ordered| -> Vec<String> {
@@ -9362,7 +9225,6 @@ async fn a_widened_front_ordered_reader_asks_its_copys_aged_fill_again() {
 /// Rejudging a queued stale drop that overlaps an unreturned final gap must not delete
 /// the final gap waiting in `Ordered::gaps`.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_widened_front_rejudge_preserves_an_unreturned_final_gap() {
 	let waiter = kio::Waiter::noop();
 	let read = |ordered: &mut track::Ordered| -> Vec<String> {
@@ -9404,7 +9266,6 @@ async fn a_widened_front_rejudge_preserves_an_unreturned_final_gap() {
 /// While a route switch's new copy is still pending (or unresolved), rejudge keeps the track's
 /// `max_age` clamp instead of falsely withdrawing a buffered OLD gap and re-asking upstream.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_route_switch_keeps_the_tracks_max_age_clamp_while_pending() {
 	let waiter = kio::Waiter::noop();
 	let read = |ordered: &mut track::Ordered| -> Vec<String> {
@@ -10140,7 +10001,6 @@ fn a_skip_between_overlapping_placements_ends_the_read() {
 /// pool shrinks under the gaps its publisher reported, it folds what it settled from
 /// there, rather than end with [`Error::Lagged`].
 #[test]
-#[cfg(feature = "async")]
 fn a_reader_folds_from_the_oldest_group_it_read() {
 	const BASE: u64 = 1_000_000;
 	const GAP: u64 = 100;
@@ -10190,7 +10050,6 @@ fn a_reader_folds_from_the_oldest_group_it_read() {
 /// that gave way for credit is, is reported again once it goes stale: the copy that settled
 /// it on hand-out takes that back too.
 #[test]
-#[cfg(feature = "async")]
 fn a_group_given_back_and_gone_stale_is_reported() {
 	let (pool, _routes, source, mut sub) = front_reader();
 	let waiter = kio::Waiter::noop();
@@ -10219,7 +10078,6 @@ fn a_group_given_back_and_gone_stale_is_reported() {
 /// A group a front's publisher holds while it waits for stream credit stays out of its
 /// copies' folds under a debt too, so giving it back can still untell it there.
 #[test]
-#[cfg(feature = "async")]
 fn a_held_group_stays_above_the_copies_folds() {
 	let (pool, _routes, source, mut sub) = front_reader();
 	let waiter = kio::Waiter::noop();
@@ -10246,7 +10104,6 @@ fn a_held_group_stays_above_the_copies_folds() {
 /// A pending time start protects the last known group that may contain its time, including after
 /// a newer group arrives beyond that time.
 #[test]
-#[cfg(feature = "async")]
 fn a_pending_history_start_keeps_its_known_time_floor() {
 	let (pool, _routes, source, mut sub) = front_reader();
 	source.anchored();
@@ -10298,7 +10155,6 @@ fn a_pending_history_start_keeps_its_known_time_floor() {
 
 /// A front's reader with a 1 s budget on a roomy pool, the received copy serving it, and the
 /// routes and logical track to keep alive beside them.
-#[cfg(feature = "async")]
 fn front_reader() -> (crate::cache::Pool, impl Sized, track::Producer, track::Subscriber) {
 	let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
 	let broadcast = Arc::new(broadcast::Info {
@@ -10326,7 +10182,6 @@ fn front_reader() -> (crate::cache::Pool, impl Sized, track::Producer, track::Su
 /// `copy.sub`'s `reported` coalesces with declared skips and both copy and logical records
 /// stay bounded.
 #[test]
-#[cfg(feature = "async")]
 fn a_front_reader_on_a_sparse_live_track_keeps_a_bounded_record() {
 	const BASE: u64 = 1_000_003;
 	const SPACING: u64 = 17;
@@ -10375,7 +10230,6 @@ fn a_front_reader_on_a_sparse_live_track_keeps_a_bounded_record() {
 /// declared skips under pool debt, and if it later begins polling drops, those compacted
 /// skips are still emitted rather than silently dropped.
 #[test]
-#[cfg(feature = "async")]
 fn an_unlimited_front_reader_compacts_sparse_delivered_runs_under_debt() {
 	const BASE: u64 = 1_000_003;
 	const SPACING: u64 = 17;
@@ -10470,7 +10324,6 @@ fn an_unlimited_front_reader_compacts_sparse_delivered_runs_under_debt() {
 /// with no SUBSCRIBE_SKIP: before or after the group above them lands, either returned as a
 /// gap before that group.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported() {
 	const BASE: u64 = 1_000_003;
 	const SPACING: u64 = 17;
@@ -10559,7 +10412,6 @@ fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported
 /// declared skips must compact both the inner and outer logical delivery records as each
 /// group is taken, before the serving cache expires those skip proofs.
 #[test]
-#[cfg(feature = "async")]
 fn nested_fronts_compact_fresh_skips_with_short_retention() {
 	nested_fronts_compact_fresh_skips(1_000_003);
 }
@@ -10567,12 +10419,10 @@ fn nested_fronts_compact_fresh_skips_with_short_retention() {
 /// From key 0, a debt fold raises each front's floor over the handed-out prefix, which must
 /// not make a copy that never polled drops start reporting what it hands out.
 #[test]
-#[cfg(feature = "async")]
 fn nested_fronts_from_key_zero_compact_fresh_skips() {
 	nested_fronts_compact_fresh_skips(0);
 }
 
-#[cfg(feature = "async")]
 fn nested_fronts_compact_fresh_skips(base: u64) {
 	const SPACING: u64 = 17;
 	let outer_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1));
@@ -10663,7 +10513,6 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 /// arrival order, so it must report even a run it passed for the outer front's `reported`
 /// record to coalesce it.
 #[test]
-#[cfg(feature = "async")]
 fn nested_fronts_coalesce_superseded_keys_between_groups() {
 	const BASE: u64 = 1_000_003;
 	const SPACING: u64 = 17;
@@ -10759,7 +10608,6 @@ fn nested_fronts_coalesce_superseded_keys_between_groups() {
 /// accounted for, whether or not the wire was told of the groups handed out. Under the reader's
 /// own budget, not the bound that judged them: one with none has no wider budget to ask with.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_newer_group_gives_up_the_missing_ones_it_ages_out() {
 	for (max_delay, asked) in [(None, Duration::MAX), (Some(HOUR), HOUR)] {
 		let routes = Producer::new();
@@ -10793,7 +10641,6 @@ async fn a_newer_group_gives_up_the_missing_ones_it_ages_out() {
 /// A capped reader reports none of the keys it already passed of an ordinary drop crossing
 /// the cap: only a superseded run an arrival-order reader passed untold goes out again.
 #[test]
-#[cfg(feature = "async")]
 fn a_capped_reader_reports_no_passed_keys_of_a_drop_crossing_the_cap() {
 	for key_order in [false, true] {
 		let routes = Producer::new();
@@ -10868,7 +10715,6 @@ async fn viewer_lag_tracks_only_the_serving_copy_across_splices() {
 }
 
 #[test]
-#[cfg(feature = "async")]
 fn metadata_completion_follows_a_short_copy_with_unread_headers() {
 	let (routes, front, a) = served();
 	let mut sub = crate::meta::Consumer::new(front.consume())
@@ -11050,7 +10896,6 @@ async fn an_ended_tracks_stalled_group_still_expires_for_its_publisher() {
 /// track closes, ends the read from the track's own end: the group refused past it keeps
 /// the serving copy from draining, so waiting on the copy would park the read for good.
 #[test]
-#[cfg(feature = "async")]
 fn a_closed_front_ends_a_read_holding_a_group_its_join_never_placed() {
 	let (_routes, logical, a) = served_by(received_copy());
 	let consumer = logical.consume();
@@ -11104,7 +10949,6 @@ fn a_closed_front_ends_a_read_holding_a_group_its_join_never_placed() {
 /// history, served by a replacement, offers none of it below what the read returned. A
 /// group the read holds behind its gap goes out next.
 #[test]
-#[cfg(feature = "async")]
 fn an_ordered_read_never_goes_back_over_folded_history() {
 	for held in [true, false] {
 		let (routes, logical, a) = served();
@@ -11261,7 +11105,6 @@ fn mirrored_tallies_match_a_walk() {
 
 /// An ordered reader of a route that dies once it delivered group 0, part of 1 if `cut`, and all
 /// of 2, having read 0.
-#[cfg(feature = "async")]
 fn died_above_a_lost_group(routes: &Producer, max_delay: Duration, cut: bool) -> (track::Producer, track::Ordered) {
 	let logical = logical(routes);
 	let a = received_copy();
@@ -11285,7 +11128,6 @@ fn died_above_a_lost_group(routes: &Producer, max_delay: Duration, cut: bool) ->
 /// No route replaces a dead one within the reader's budget: the group it lost is a gap below the
 /// one held back for it.
 #[test]
-#[cfg(feature = "async")]
 fn a_dead_route_the_budget_gives_up_on_leaves_a_gap() {
 	for cut in [false, true] {
 		let routes = Producer::new();
@@ -11299,7 +11141,6 @@ fn a_dead_route_the_budget_gives_up_on_leaves_a_gap() {
 /// The route replacing a dead one never answers for the group it lost, and the budget runs out:
 /// that is a gap too.
 #[test]
-#[cfg(feature = "async")]
 fn a_backfill_the_budget_gives_up_on_leaves_a_gap() {
 	for looked in [false, true] {
 		let routes = Producer::new();
@@ -11321,7 +11162,6 @@ fn a_backfill_the_budget_gives_up_on_leaves_a_gap() {
 
 /// With no route left, a group the last one lost is a gap below what it still held.
 #[test]
-#[cfg(feature = "async")]
 fn the_last_routes_lost_group_is_a_gap() {
 	for cut in [false, true] {
 		let routes = Producer::new();
@@ -11340,7 +11180,6 @@ fn the_last_routes_lost_group_is_a_gap() {
 /// waited for: not while no route replaces it, not once none is left, and not once the next one
 /// serves, whichever copy the reader still holds.
 #[test]
-#[cfg(feature = "async")]
 fn a_whole_groups_span_is_no_gap_once_its_route_dies() {
 	#[derive(Clone, Copy, Debug)]
 	enum Then {
@@ -11405,7 +11244,6 @@ fn a_whole_groups_span_is_no_gap_once_its_route_dies() {
 /// in flight unseen, which only the next route can say, so the whole one waits for it rather than
 /// be taken for the track's first.
 #[test]
-#[cfg(feature = "async")]
 fn a_first_group_waits_for_the_next_route_to_rule_out_a_lower_one() {
 	let (routes, logical, a) = served_by(received_copy());
 	let mut sub = history(&logical).ordered();
@@ -11424,7 +11262,6 @@ fn a_first_group_waits_for_the_next_route_to_rule_out_a_lower_one() {
 /// The last route dies before anything was handed out. The track may just start at the lowest
 /// group it sent, so nothing below that is a gap, while one cut short is.
 #[test]
-#[cfg(feature = "async")]
 fn a_first_group_is_a_gap_only_once_it_arrived() {
 	for cut in [false, true] {
 		let (routes, logical, a) = served_by(received_copy());
@@ -11453,7 +11290,6 @@ fn a_first_group_is_a_gap_only_once_it_arrived() {
 /// copy go. The next route has none of the first group, and says so as the group above lands: the
 /// first is a gap, however the route puts it.
 #[test]
-#[cfg(feature = "async")]
 fn a_first_group_lost_with_its_copy_is_a_gap() {
 	for dropped in [false, true] {
 		let (routes, logical, a) = served_by(received_copy());
@@ -11497,7 +11333,6 @@ fn a_first_group_lost_with_its_copy_is_a_gap() {
 /// A front's reader ends with a retryable error once its route leaves more starts between its
 /// groups unnamed than a reader may remember, and a new subscription reads on.
 #[test]
-#[cfg(feature = "async")]
 fn unnamed_gaps_past_the_limit_end_a_front_reader() {
 	let limit = crate::model::record::MAX_GAPS as u64;
 	let routes = Producer::new();
@@ -11555,7 +11390,6 @@ fn unnamed_gaps_past_the_limit_end_a_front_reader() {
 /// Only the serving copy accounts for a gap: once a route failed over, what the old copy counted
 /// as accounted for stays open for the new route to deliver.
 #[test]
-#[cfg(feature = "async")]
 fn only_the_serving_copy_accounts_for_a_gap() {
 	use crate::model::record::Gap;
 	let routes = Producer::new();
@@ -11610,7 +11444,6 @@ fn only_the_serving_copy_accounts_for_a_gap() {
 /// interleave with its drop polls while the publisher expires the groups: one it is told nothing
 /// of, its subscriber waits on for good.
 #[test]
-#[cfg(feature = "async")]
 fn a_wire_is_told_of_every_key_that_expires_as_it_reads() {
 	const STEP: u64 = 100;
 	let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -11697,21 +11530,17 @@ fn a_wire_is_told_of_every_key_that_expires_as_it_reads() {
 	}
 }
 
-#[cfg(feature = "async")]
 const GAP_BUDGET: Duration = Duration::from_millis(300);
 /// How long each route serves: [`GAP_BUDGET`] runs out during the second.
-#[cfg(feature = "async")]
 const FLAP: Duration = Duration::from_millis(200);
 
 /// Let `duration` pass, then collect `pool` as its driver does, waking what waits on a deadline.
-#[cfg(feature = "async")]
 async fn pass(pool: &crate::cache::Pool, duration: Duration) {
 	kio::clock::sleep(duration).await;
 	pool.poll(crate::model::clock::wall(), &kio::Waiter::noop());
 }
 
 /// A route's received copy cached in `pool`, as every route of one origin is.
-#[cfg(feature = "async")]
 fn pooled_copy(pool: &crate::cache::Pool) -> track::Producer {
 	let broadcast = broadcast::Info {
 		pool: pool.clone(),
@@ -11724,7 +11553,6 @@ fn pooled_copy(pool: &crate::cache::Pool) -> track::Producer {
 
 /// A route replacing the one that lost group 1: it repeats group 2 and leaves the fill below
 /// unanswered.
-#[cfg(feature = "async")]
 fn repeats_the_successor(routes: &Producer, pool: &crate::cache::Pool) -> (track::Producer, track::Requests) {
 	let mut copy = pooled_copy(pool);
 	let fills = copy.requests();
@@ -11735,14 +11563,12 @@ fn repeats_the_successor(routes: &Producer, pool: &crate::cache::Pool) -> (track
 }
 
 /// Fail `copy` as a lost session does.
-#[cfg(feature = "async")]
 fn lose(copy: track::Producer) {
 	copy.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 		.unwrap();
 }
 
 /// Answer the fill waiting on `fills` with group `key`, which still owes the rest until dropped.
-#[cfg(feature = "async")]
 fn answer(fills: &track::Requests, key: u64) -> track::FillGroups {
 	let fill = fills.expect_fill(format_args!("the route is asked for group {key}"));
 	let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
@@ -11754,7 +11580,6 @@ fn answer(fills: &track::Requests, key: u64) -> track::FillGroups {
 /// Routes that each repeat only the lost group's successor share one budget for it: the reader
 /// passes it once the whole wait reaches the budget, however fresh the route serving then.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn failing_routes_share_one_budget_for_a_lost_group() {
 	for cut in [false, true] {
 		let routes = Producer::new();
@@ -11780,7 +11605,6 @@ async fn failing_routes_share_one_budget_for_a_lost_group() {
 /// A route that answers for the lost group within what is left of its budget still delivers it in
 /// order, and a reader with a wider budget, or none, waits its own out.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_later_route_fills_a_lost_group_within_the_readers_own_budget() {
 	for (max, flaps) in [(Some(GAP_BUDGET), 1), (Some(10 * FLAP), 6), (None, 20)] {
 		let routes = Producer::new();
@@ -11807,7 +11631,6 @@ async fn a_later_route_fills_a_lost_group_within_the_readers_own_budget() {
 
 /// Moving the reader's `max` judges the wait again from where it started, not from the change.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_moved_budget_judges_a_lost_groups_wait_from_its_start() {
 	for widened in [Some(5 * FLAP), None] {
 		let routes = Producer::new();
@@ -11831,7 +11654,6 @@ async fn a_moved_budget_judges_a_lost_groups_wait_from_its_start() {
 /// A hole in the feed of the route serving now is that route's own: after the gap the switch left
 /// runs out, the hole is still waited for on its own clock.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_hole_in_the_next_routes_feed_keeps_its_own_budget() {
 	let routes = Producer::new();
 	let (a, mut sub) = died_above_a_lost_group(&routes, GAP_BUDGET, true);
@@ -11856,7 +11678,6 @@ async fn a_hole_in_the_next_routes_feed_keeps_its_own_budget() {
 /// A route's backfill brings a group between two lost ones and never the first: once the budget for
 /// the first runs out across routes, the one it brought still goes out ahead of the successor.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_backfilled_group_behind_an_expired_gap_is_not_passed() {
 	let (routes, logical, a) = served_by(received_copy());
 	let mut sub = subscribe(&logical, GAP_BUDGET).ordered();
@@ -11885,7 +11706,6 @@ async fn a_backfilled_group_behind_an_expired_gap_is_not_passed() {
 /// reader's own range bounds it or a switch capped the copy: it ends as a plain read of the copy
 /// does. One reaching below still meets the group the route lost, until another route settles.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_read_past_what_a_settled_route_lost_ends() {
 	for start in [0, 1] {
 		for (end, switched) in [

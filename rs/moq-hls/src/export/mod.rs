@@ -412,7 +412,7 @@ impl Broadcaster {
 	}
 
 	/// Ready once the source broadcast closes, so a pool can evict a dead broadcaster.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.broadcast.poll_closed(waiter)
 	}
@@ -447,7 +447,7 @@ impl Broadcaster {
 
 	/// Ready once at least one rendition has a playable media playlist or a settled failure.
 	/// How long to wait is the caller's policy: wrap this in a timeout as needed.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_ready(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.renditions.poll_ready(waiter)
 	}
@@ -456,7 +456,7 @@ impl Broadcaster {
 	/// renditions and every include has settled its catalog and broadcast bindings. An offline
 	/// include or referenced broadcast waits for an announcement only if nothing else can be listed. Players keep their
 	/// first master, so serve it once ready or after a bounded wait chosen by the caller.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let own = self.renditions.poll_advertised(waiter);
 		let Some(include) = &self.include else { return own };

@@ -1,0 +1,51 @@
+//! Typed bandwidth rates in bits per second.
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// A rate, in bits per second.
+#[derive(Copy, Clone, Drop, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Rate {
+    bps: u64,
+}
+
+impl Rate {
+    /// No bandwidth at all.
+    pub const ZERO: Rate = Rate { bps: 0 };
+
+    /// A rate in bits per second, the unit every wire and codec API here uses.
+    pub const fn from_bps(bps: u64) -> Rate
+        ensures { result.bps ≡ bps }
+    {
+        Rate { bps }
+    }
+
+    /// A rate in kilobits (1000 bits) per second, saturating.
+    pub const fn from_kbps(kbps: u64) -> Rate {
+        Rate { bps: kbps.saturating_mul(1_000) }
+    }
+
+    /// A rate in megabits (1000 kilobits) per second, saturating.
+    pub const fn from_mbps(mbps: u64) -> Rate {
+        Rate { bps: mbps.saturating_mul(1_000_000) }
+    }
+
+    /// This rate in bits per second, for handing to a codec or FFI that wants a plain integer.
+    pub const fn as_bps(self) -> u64
+        ensures { result ≡ self.bps }
+    {
+        self.bps
+    }
+
+    /// This rate scaled by `factor`, saturating at both ends. A `NaN` scales to nothing.
+    pub fn scaled(self, factor: f64) -> Rate {
+        let bps: MaybeNan<f64> = self.bps.cast();
+        let scaled = bps * MaybeNan::new(factor.max(0.0));
+        Rate { bps: scaled.cast() }
+    }
+
+    /// The absolute difference between two rates.
+    pub const fn abs_diff(self, other: Rate) -> Rate {
+        Rate { bps: self.bps.abs_diff(other.bps) }
+    }
+}

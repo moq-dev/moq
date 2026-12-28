@@ -49,7 +49,6 @@ pub(crate) fn status_defined(status: u64) -> bool {
 }
 
 /// Refuse properties on a status object, such as END_OF_GROUP, which may not carry any.
-#[cfg(feature = "async")]
 pub(super) fn check_status(properties: &Properties) -> Result<(), Error> {
 	match properties.is_empty() {
 		true => Ok(()),

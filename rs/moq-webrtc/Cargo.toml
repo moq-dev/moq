@@ -40,7 +40,7 @@ kuic = { workspace = true, optional = true }
 kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
 moq-crypto = { workspace = true, features = ["provider"] }
-moq-mux = { workspace = true, features = ["async"] }
+moq-mux = { workspace = true }
 moq-net = { workspace = true, features = ["_loopback"] }
 # `RedactedUrl` keeps a dialed URL's query token and userinfo out of the logs.
 moq-tokio = { workspace = true }

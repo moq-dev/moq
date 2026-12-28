@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! One upstream subscription carries the aggregate priority of the subscribers it serves,
 //! and follows it as they come and go, directly and through a relay.
 

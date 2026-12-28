@@ -66,8 +66,8 @@ The compression level is a publisher choice.
 
 # Declaring Compression {#declare}
 Compression is declared at the transport layer, alongside each object's inflated size.
-From moq-lite-07, {{moql}} carries a Compression codec id in TRACK_INFO.
-On payload subscriptions, each FRAME carries an Inflated Size if and only if `Compression != none`.
+From moq-lite-07, {{moql}} declares it in the Track's properties: a Compression codec id in TRACK_INFO, or from moq-lite-08 the Deflate flag of Track Info.
+Each frame sent with its payload then carries an Inflated Size, and no other frame does.
 A consumer MUST NOT infer compression from payload bytes, and MUST treat an object whose inflated length differs from its declared inflated size as malformed and abandon the subgroup.
 On {{moql}}, if the Group Stream is still open when the receiver detects the mismatch, it MUST reset that stream with `WRONG_SIZE` (`0x37`).
 

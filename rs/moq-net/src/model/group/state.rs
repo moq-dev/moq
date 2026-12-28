@@ -289,7 +289,6 @@ pub(in crate::model) struct GroupState {
 	// so each join's Largest Object resumes the derivation instead of redoing it (see
 	// [`Consumer::last_object_edge`]). A frame's ID never changes once derived: frames are
 	// immutable and each ID depends only on those before it. A mutex so a read guard fills it.
-	#[cfg(feature = "async")]
 	pub(super) timed_last: Mutex<Option<(usize, u64)>>,
 }
 
@@ -438,7 +437,7 @@ impl Extent {
 	}
 
 	/// The frames it holds.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(in crate::model) fn frames(&self) -> std::ops::Range<u64> {
 		self.start as u64..self.end as u64
 	}
@@ -536,7 +535,6 @@ pub(super) struct Relay {
 }
 
 /// The IETF header state that cannot be inferred from a plain frame list.
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 #[derive(Clone, Debug)]
 pub(crate) struct Wire {
 	/// Object IDs differ from the public frame ordinals, so ordinal recovery cannot stitch.
@@ -553,7 +551,6 @@ pub(crate) struct Wire {
 	pub last: Option<u64>,
 }
 
-#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Wire {
 	/// Whether every Object ID this copy lacks is accounted for, so a FETCH of any part of it
 	/// gets what upstream would answer.
@@ -737,7 +734,6 @@ impl GroupState {
 	///
 	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
 	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
-	#[cfg(feature = "async")]
 	pub(super) fn timed_ids(&self, start: u64) -> Option<impl Iterator<Item = u64> + '_> {
 		// Timestamp IDs skip ticks with no gap mark, so only a relayed copy from the group's
 		// first object whose IDs match the derived ones vouches for holding every frame.
@@ -758,7 +754,6 @@ impl GroupState {
 
 	/// The moq-timestamp Object ID of frame `last`, as [`Self::timed_ids`] derives it, resumed
 	/// from the last one derived.
-	#[cfg(feature = "async")]
 	pub(super) fn timed_id(&self, start: u64, last: usize) -> Option<u64> {
 		// The same proof `timed_ids` asks for.
 		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
@@ -1553,7 +1548,6 @@ impl GroupState {
 
 	/// The relay state once the ingest has settled it, which it does before the first frame,
 	/// the end object, or the close: a group is visible before its header is read.
-	#[cfg(feature = "async")]
 	pub(super) fn poll_wire(&self) -> Poll<Result<Option<Wire>>> {
 		let settled = self.wrote
 			|| self.partial.is_some()
@@ -1567,7 +1561,6 @@ impl GroupState {
 
 	/// Whether the pool evicted this copy before its ingest settled the relay state, so nothing
 	/// here says whether the group has any.
-	#[cfg(feature = "async")]
 	pub(super) fn lost_wire(&self) -> bool {
 		// A finished group settled its state, evicted since or not.
 		matches!(self.outcome, Outcome::Aborted(Abort::Evicted))

@@ -32,7 +32,7 @@ pub(super) use plan::*;
 mod ingest;
 use crate::tail::{Reading, Settle, Tail};
 use crate::util::Later;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use ingest::GroupIngest;
 pub(super) use ingest::*;
 

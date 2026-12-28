@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! The cases a 2026-11-15 audit of lite-07's route layer found neither a model nor a test
 //! for, on real sessions with time mocked.
 //!

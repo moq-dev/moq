@@ -369,7 +369,6 @@ impl Ledger {
 	}
 
 	/// The next accounted run starting at or above `key`.
-	#[cfg(feature = "async")]
 	pub fn next_run_start(&self, key: u64) -> Option<u64> {
 		self.runs.range(key..).next().map(|(&start, _)| start)
 	}
@@ -405,7 +404,6 @@ impl Ledger {
 }
 
 // What only a subscription tail and its track's live arrivals use: gap timing, and a proven tail.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Ledger {
 	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
 	/// grace or pool pressure, so it never claims a group it did not account for.

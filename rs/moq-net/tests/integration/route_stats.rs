@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay counts what its route layer does under each peer's label, alike over moq-lite-07 and
 //! over a Kixel link.
 //!

@@ -21,14 +21,13 @@ pub trait Driver {
 }
 
 /// Run a driver to completion on the ambient runtime, sleeping until each deadline.
-#[cfg(feature = "async")]
 pub fn run<D: Driver>(driver: D) -> impl Future<Output = Error> {
 	let mut driver = Box::new(driver);
 	kio::clock::drive(move |now, waiter| driver.poll(now, waiter))
 }
 
 /// A deadline queue attached to the deterministic test clock.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) fn sim() -> Deadlines {
 	let deadlines = Deadlines::new(kio::clock::now());
 	kio::clock::sim::attach(&deadlines);

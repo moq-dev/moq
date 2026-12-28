@@ -108,7 +108,7 @@ impl Identities {
 	///
 	/// Returns each identity as it comes online or takes over, and `None` once the path goes
 	/// offline. Fails as [`poll_event`](Self::poll_event) does.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_net::broadcast::Consumer>>> {
 		loop {
 			return Poll::Ready(Ok(match ready!(self.poll_event(waiter))? {
@@ -124,7 +124,7 @@ impl Identities {
 	///
 	/// Fails once the origin closes, and with any resolution failure, such as a handler refusing
 	/// the path; the call after a refusal waits for the serving route to change.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Event>> {
 		let (following, phase) = match &mut self.0 {
 			Feed::Following { following, phase } => (following, phase),

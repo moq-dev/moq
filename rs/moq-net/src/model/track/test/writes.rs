@@ -116,7 +116,6 @@ fn a_refused_end_reclaims_its_group_at_once() {
 /// A copy failed by a frame another copy holds differently tells the track at once, as an
 /// abort does, once the track lock frame 0's check read under is released.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_conflicting_copy_is_reclaimed_at_once() {
 	let at = |millis| Timestamp::from_millis(millis).unwrap();
 	let producer = received_producer(Info::timed());
@@ -182,7 +181,6 @@ async fn dropped_group_writer_resumes_past_its_abandoned_group() {
 /// No group holds the reserved key, so its fetch fails at once rather than parking
 /// until every handler goes.
 #[test]
-#[cfg(feature = "async")]
 fn the_reserved_key_misses_with_a_handler() {
 	let producer = track_producer("test", None);
 	let dynamic = producer.requests();
@@ -195,7 +193,6 @@ fn the_reserved_key_misses_with_a_handler() {
 /// Group `u64::MAX` is reserved, so every group fits an exclusive range: neither a create
 /// nor an append reaches it, and an inclusive bound there withholds nothing.
 #[test]
-#[cfg(feature = "async")]
 fn the_reserved_key_is_refused() {
 	let producer = track_producer("test", Info::timed());
 	let mut consumer = producer.subscribe(replay()).ordered();

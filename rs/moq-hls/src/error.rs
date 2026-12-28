@@ -206,20 +206,15 @@ pub enum Error {
 
 impl Error {
 	/// The HTTP status the origin answered with, if it answered with one at all.
-	/// Without the `async` feature there is no HTTP client, so this always returns `None`.
 	///
 	/// The import loop consults it: a `503` on a playlist fetch is worth another pass, a `404` is
 	/// the origin's settled answer. Nothing else here is classified; a failure with no status falls
 	/// through to the backoff budget.
 	pub fn status(&self) -> Option<u16> {
-		#[cfg(feature = "async")]
-		if let Self::Http(err) = self {
-			return err
-				.downcast_ref::<reqwest::Error>()?
-				.status()
-				.map(|status| status.as_u16());
-		}
-		None
+		let Self::Http(err) = self else { return None };
+		err.downcast_ref::<reqwest::Error>()?
+			.status()
+			.map(|status| status.as_u16())
 	}
 
 	/// Whether the source denied access to a broadcast or track, which a server answers with `403`.
@@ -243,7 +238,6 @@ impl Error {
 	/// another attempt: request timeout, rate limit, and the gateway/overload statuses. Every other
 	/// status, `404` and `403` included, is settled, as is a playlist that had already ended when
 	/// the import joined it. A failure with no answer at all is left to the backoff budget.
-	#[cfg(feature = "async")]
 	pub(crate) fn settled(&self) -> bool {
 		match self {
 			Self::PlaylistEnded => true,
@@ -258,7 +252,6 @@ impl Error {
 ///
 /// Every variant naming a resource stores it through here rather than redacting at display, so
 /// its `Debug` print is as safe as its `Display`.
-#[cfg(feature = "async")]
 pub(crate) fn redact(url: &url::Url) -> url::Url {
 	let mut url = url.clone();
 	// Fails only for a URL that cannot carry userinfo at all, such as `file:`.
@@ -271,7 +264,6 @@ pub(crate) fn redact(url: &url::Url) -> url::Url {
 
 impl Error {
 	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
-	#[cfg(feature = "async")]
 	pub(crate) fn http(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a playlist or segment URL
 		// routinely carries a signed token in its query.
@@ -308,7 +300,6 @@ mod tests {
 		assert!(!Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)).is_denied());
 	}
 
-	#[cfg(feature = "async")]
 	#[tokio::test]
 	async fn http_error_redacts_url() {
 		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,

@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A timed track keeps every frame's timestamp, ties and gaps included, across relays that
 //! speak any mix of moq-transport drafts and moq-lite-07: every draft carries the time in its
 //! Object IDs (moq-timestamp), so no hop depends on which draft its neighbors speak.

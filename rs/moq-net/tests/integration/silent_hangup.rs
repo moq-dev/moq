@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A publisher that reconnects, ends its track and leaves, while the session it left stays
 //! silent: the reader learns the end from the new session, never from the old one timing out.
 //! Mirrors the JS `reconnect.test.ts`.

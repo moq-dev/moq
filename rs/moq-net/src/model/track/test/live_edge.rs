@@ -3,7 +3,6 @@
 use super::*;
 
 /// An empty group raises the largest at its head, so its first frame names nothing newer.
-#[cfg(feature = "async")]
 #[kio::test]
 async fn largest_streams_groups_and_frames_and_coalesces() {
 	let producer = track_producer("test", Info::default());
@@ -109,7 +108,6 @@ fn skipping_the_largest_settles_the_reader_at_the_end() {
 /// A copy a transport bound cut short finishes only its own range, so the largest group
 /// may still grow and the stream stays open past the end.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_finished_bounded_copy_keeps_the_largest_open() {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
@@ -224,7 +222,6 @@ fn largest_ends_at_the_declared_end() {
 	drop(producer);
 }
 
-#[cfg(feature = "async")]
 #[kio::test]
 async fn largest_starts_with_the_sources_report() {
 	let producer = track_producer("test", Info::default());
@@ -564,7 +561,6 @@ fn largest_goes_live_at_the_answer_not_the_frames_ahead_of_it() {
 /// group below it, held or arriving after the drop, while with none the answered feed stays
 /// unresolved: no history is made up.
 #[test]
-#[cfg(feature = "async")]
 fn a_dropped_aborted_successor_releases_a_history_group() {
 	for (held, late) in [(true, false), (false, true), (false, false)] {
 		let mut producer = track_producer("test", Info::timed().with_max_age(None));

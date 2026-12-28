@@ -32,14 +32,12 @@ pub(super) enum Feed {
 
 /// Where a group's writer waits for its fastest reader between frames, watched without the writer;
 /// see [`Producer::poll_paced`].
-#[cfg(feature = "async")]
 pub(crate) struct Gate {
 	pub(super) handle: Handle,
 	pub(super) source: Feed,
 	pub(super) window: u64,
 }
 
-#[cfg(feature = "async")]
 impl Gate {
 	/// Poll until the writer may go on to its next frame.
 	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -114,22 +112,19 @@ impl std::ops::Deref for Producer {
 }
 
 impl Producer {
-	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.handle.wire()
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn set_wire(&self, wire: Wire) -> Result<()> {
 		self.handle.set_wire(wire)
 	}
 
-	#[cfg(feature = "async")]
 	pub(crate) fn mark_gap(&self, id: u64, gap: Option<u64>) -> Result<()> {
 		self.handle.mark_gap(id, gap)
 	}
 
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(crate) fn set_end_object(&self, fields: super::super::object::Fields) -> Result<()> {
 		self.handle.set_end_object(fields)
 	}
@@ -194,7 +189,6 @@ impl Producer {
 			pace: pace.clone(),
 			held: AtomicBool::new(false),
 			returned: OnceLock::new(),
-			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
 		let state = kio::Producer::new(SendCell::new(group_state));
@@ -248,7 +242,6 @@ impl Producer {
 	/// Check this group's span as one a session receives, before its first frame.
 	///
 	/// TEMPORARY MIGRATION, delete in 0.23; see [`track::Rule::Received`].
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn mark_received(&self) {
 		if let Ok(mut state) = modify(&self.handle.state) {
 			state.rule = track::Rule::Received;
@@ -263,7 +256,6 @@ impl Producer {
 	}
 
 	/// Bill nothing written to it, as a copy of a group its session already received.
-	#[cfg(feature = "async")]
 	pub(crate) fn unmetered(&mut self) {
 		self.stats = stats::Meter::default();
 	}
@@ -281,7 +273,6 @@ impl Producer {
 	}
 
 	/// A recovery shares the feed's cache but its frames are history.
-	#[cfg(feature = "async")]
 	pub(crate) fn historical(&mut self) {
 		self.source = Feed::History;
 		self.timing = stats::Timing::default();
@@ -294,7 +285,6 @@ impl Producer {
 
 	/// Whether the parent track compresses and this is no metadata copy, so a received frame
 	/// arrives as a stored slice with its inflated size ([`frame::Header::inflated`]).
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
 		self.handle.compressed()
 	}
@@ -939,7 +929,6 @@ impl Producer {
 		self.handle.abandon();
 	}
 
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model) fn frame_abort_received(&mut self, err: Error) {
 		let _ = self.handle.abort_received(err);
 	}
@@ -1113,7 +1102,7 @@ impl Producer {
 	/// for a frame larger than the window, and one whose next frame was shed has fallen off
 	/// the group and is not waited on. Writing without waiting never fails: the group sheds
 	/// its front instead.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_ready(&self, waiter: &kio::Waiter, frame: &frame::Info) -> Poll<()> {
 		ready!(self.poll_paced(waiter, frame.size, super::super::pace::LOCAL));
 		// A closed group reports `Closed`, which is ready too.
@@ -1140,7 +1129,6 @@ impl Producer {
 	/// Whether a frame costing `size` fits the live tail beside every byte the fastest reader has
 	/// yet to take, so a paced writer may still admit it without shedding any of those. Never for
 	/// a flight once the pool has no room for it.
-	#[cfg(feature = "async")]
 	pub(crate) fn fits(&self, size: u64) -> bool {
 		let tail = self.handle.flight_window(self.source, admit(0));
 		!self.handle.alive.pace.ahead(size, tail)
@@ -1148,7 +1136,6 @@ impl Producer {
 
 	/// The pace gate at the frame boundary after what is written now, which outlives this writer
 	/// moving on to its next frame.
-	#[cfg(feature = "async")]
 	pub(crate) fn gate(&self, window: u64) -> Gate {
 		Gate {
 			handle: self.handle.clone(),
@@ -1160,7 +1147,6 @@ impl Producer {
 	/// How many more bytes the writer, `partial` bytes into a frame it has not committed, may
 	/// take before [`Self::poll_paced`] holds it at `window`, or `None` once nothing would;
 	/// see [`super::super::pace::Pace::room`].
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, partial: u64, window: u64) -> Option<u64> {
 		self.handle.room(self.source, partial, window)
 	}
@@ -1198,7 +1184,7 @@ impl Producer {
 
 	/// Resolves once the group's outcome is final: `Ok` once finished, or the abort error,
 	/// including eviction.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		self.handle.poll_closed(waiter)
 	}

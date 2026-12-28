@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A lite-07 publisher, a relay, and two viewers, the way the interop replacement round
 //! drives them: the publisher writes group 66, a viewer fetches group 67, which the publisher
 //! serves only from a fill, and a viewer then subscribes from time 66.

@@ -28,7 +28,6 @@ use std::task::Waker;
 
 use super::cache;
 use super::group::{ENTRY_HEAP, Entry, Log, MAX_CACHE_BYTES};
-#[cfg(any(test, feature = "async"))]
 use crate::transport::ReceiveWindow;
 use crate::util::SendCell;
 
@@ -45,7 +44,6 @@ pub(crate) const LOCAL: u64 = 2 * 1024 * 1024;
 /// stream may hold under `receive`, the windows its transport grants, capped at [`AHEAD`].
 ///
 /// A transport that reports no window never pauses a stream, so its window is moot.
-#[cfg(any(test, feature = "async"))]
 pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 	receive.map_or(AHEAD, |receive| {
 		let stream = receive.stream.min(AHEAD);
@@ -429,6 +427,6 @@ impl Pace {
 mod tests;
 
 // Share the finite environment with kuic's lease model without a dependency cycle.
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 #[path = "../../../kuic/src/connection/streams/lease/budget.rs"]
 pub(crate) mod budget;

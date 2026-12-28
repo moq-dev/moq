@@ -42,11 +42,11 @@ Standing rules across all child quests:
 - **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2wasmgc`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
 - **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.2.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
-Execution waves (no `## Required` on this `README.md` so `spec-lite08.md` starts immediately in parallel with `moq-auth-rattle`):
+Execution waves:
 
 - **Wave 1 (Spec & Rattle foundations, parallel):**
-  1. [Specify moq-lite-08 and kixel-00 MoQ split SUBSCRIBE/FETCH wire protocol](/quest/0.23/moq-net-redesign/spec-lite08.md) (`[M]`, ready immediately on any host)
-  2. [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) (`[M]`, requires `moq-auth-rattle/foundation-crates.md`)
+  1. Done: [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md) specify the split SUBSCRIBE/FETCH wire protocol
+  2. [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) (`[M]`)
 - **Wave 2 (Isolated core Rattle engine crates):**
   3. [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) (`[M]`, parallel)
   4. [Implement sharded GroupCache and FetchCoalescer with 1x backbone deduplication in Rattle](/quest/0.23/moq-net-redesign/group-cache.md) (`[M]`, parallel)
@@ -79,7 +79,6 @@ Public API: breaking in `0.23` (`moq-net`, `moq-wire`, `@moq/net`, and workspace
 
 ## Related
 
-- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.23/moq-auth-rattle/README.md) - provides standalone `snek-v0.2.0` and foundation crates (`kio`, `paths`, `kixel_net`)
 - [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - flips `[kixel]` default on, migrates `moq-transcode` timing, and deletes `#13406` `KNOWN` after cutover
 - [Dynamic origin scoping and broadcast ownership](/quest/0.23/origin-scope/README.md) - public `origin::Scope` / `origin::View` / `moq-relay` auth migration backed by `rattle/route_node`
 - [Port kixel-00-wip link control and Service::MoqPush to native Rattle](/quest/0.24/rattle-kixel-push/README.md) - `0.24` Rattle `kixel` link driver and `Service::MoqPush` building on these graduated crates

@@ -4,16 +4,7 @@
 //!
 //! Specification: [<https://github.com/moq-dev/drafts>]
 
-#![cfg_attr(
-	not(feature = "async"),
-	expect(
-		dead_code,
-		unused_imports,
-		reason = "private codec entry points remain testable when their session callers are absent"
-	)
-)]
-
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod accounting_model;
 mod announce;
 mod auth;
@@ -30,40 +21,34 @@ mod group;
 mod identity;
 pub(crate) mod ietf;
 mod info;
-#[cfg(feature = "async")]
 pub(crate) mod link;
 pub mod message;
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod meta_tests;
 mod parameters;
 mod path;
 pub(crate) mod priority;
 mod probe;
-#[cfg(feature = "async")]
 mod publisher;
-#[cfg(all(feature = "async", feature = "_kixel"))]
+#[cfg(feature = "_kixel")]
 pub(crate) mod push;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub use publisher::{CoverageBench, UpdateBench};
-#[cfg(all(feature = "async", feature = "_fuzz"))]
+#[cfg(feature = "_fuzz")]
 pub use publisher::{GrantBench, RequestBench};
-#[cfg(feature = "async")]
 pub(crate) mod replay;
-#[cfg(feature = "async")]
 mod session;
 mod setup;
 mod stream;
 mod subscribe;
-#[cfg(feature = "async")]
 mod subscriber;
-#[cfg(all(feature = "async", feature = "_fuzz"))]
+#[cfg(feature = "_fuzz")]
 pub use subscriber::{ClaimBench, ClaimShape};
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) mod test_transport;
 mod track;
 mod tracks;
 mod version;
-#[cfg(feature = "async")]
 mod via;
 
 pub use announce::*;
@@ -78,28 +63,24 @@ pub use message::Message;
 pub use parameters::*;
 pub use path::*;
 pub use probe::*;
-#[cfg(feature = "async")]
 use publisher::*;
-#[cfg(feature = "async")]
 pub(super) use session::*;
 pub use setup::*;
 pub use stream::*;
 pub use subscribe::*;
-#[cfg(feature = "async")]
 use subscriber::*;
 // A link's push service moves groups without a session.
-#[cfg(all(feature = "async", feature = "_kixel"))]
+#[cfg(feature = "_kixel")]
 pub(crate) use publisher::GroupWriter;
 // So does its ingest, which the fuzz harness drives directly too.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz", feature = "_kixel")))]
+#[cfg(any(test, feature = "_fuzz", feature = "_kixel"))]
 pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;
 pub use version::Version;
-#[cfg(feature = "async")]
 use via::{Answers, Hear, Tell, poll_past};
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 pub(crate) use publisher::accounting_model::scheduled;
 
 #[cfg(test)]

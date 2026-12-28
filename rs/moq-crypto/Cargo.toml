@@ -73,7 +73,7 @@ webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 # A real file watcher reports on its own thread, so the rotation test waits on the host clock.
-kio = { path = "../kio", features = ["async", "runtime"] }
+kio = { path = "../kio", features = ["runtime"] }
 pem = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 tempfile = { workspace = true }

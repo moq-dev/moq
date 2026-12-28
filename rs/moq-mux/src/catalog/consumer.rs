@@ -55,7 +55,6 @@ impl<E: CatalogExt> Consumer<E> {
 	}
 
 	/// Subscribe to the catalog track advertised by `format`.
-	#[cfg(feature = "async")]
 	pub async fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Result<Self, crate::Error> {
 		let mut subscribing = Subscribing::new(broadcast, format);
 		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
@@ -65,7 +64,6 @@ impl<E: CatalogExt> Consumer<E> {
 	/// every one in order rather than only the newest.
 	///
 	/// For an export without a max delay, which applies each snapshot as its media reaches it.
-	#[cfg(feature = "async")]
 	pub async fn history(
 		broadcast: &moq_net::broadcast::Consumer,
 		format: CatalogFormat,

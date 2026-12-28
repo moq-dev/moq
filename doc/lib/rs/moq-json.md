@@ -17,7 +17,7 @@ JSON over [`moq-net`](/lib/rs/moq-net) tracks in three modes (see [hang data tra
 Enable `Compression::Deflate` on the track info for smaller payloads. Every write takes an explicit `Timestamp`, and consumers yield `Timed<T>` (`value` + `at`). Pass `consumer::Config::delay` on a snapshot consumer if syncing updates with delayed media playout. A value that deltas grow past `max_size` (default 32 MiB) costs its group, which is skipped; lower it when the publisher is untrusted.
 
 ```bash
-cargo add moq-json --features async
+cargo add moq-json
 ```
 
 TypeScript twin: [`@moq/json`](/lib/js/json). API: [docs.rs/moq-json](https://docs.rs/moq-json).

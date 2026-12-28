@@ -1,0 +1,108 @@
+-- What the contracts say. `Segments` is about whole paths, and this about one step.
+pub mod Allows
+pub mod Lemmas
+pub mod Segments
+unfoldable pub from Segments use *
+pub from Rattle.core.specs.Traits.Iterator.Ending use endless
+pub from Rattle.std.specs.Borrow use contents
+from Rattle.core.specs.Text.Utf8 use Encodes, encode_all
+from std.List use ◌++◌
+from native.List use take, drop, length, get_elem?, lengths, get_elem?-eq-none
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.paths.types use Parts
+from RattleOwnership.References use RefValue
+from std.Option use some, none, Option
+from std.Path use ◌≡◌, ap
+from std.Logic use Lift, ◌⊎◌
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌+◌, ◌%◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌, reverse
+
+abbrev pub backslash : ℕ → Bool
+backslash b = eqb b 92
+
+abbrev pub run : List ℕ → ℕ
+run [] = 0
+run (b ∷ rest) = cond (backslash b) (1 + run rest) 0
+
+abbrev pub escaped : List ℕ → Bool
+escaped bytes = eqb (run (reverse bytes) % 2) 1
+
+-- The codec on character lists. A backslash puts the decoder in quoted mode
+-- for exactly one character, even when that character is itself a backslash.
+abbrev pub special : ℕ → Bool
+special c = backslash c || eqb c 47
+
+abbrev pub escape : List ℕ → List ℕ
+escape [] = []
+escape (c ∷ cs) = cond (special c) (92 ∷ c ∷ escape cs) (c ∷ escape cs)
+
+abbrev pub decode : Bool → List ℕ → List ℕ
+decode _ [] = []
+decode true (c ∷ cs) = c ∷ decode false cs
+decode false (c ∷ cs) = cond (backslash c) (decode true cs) (c ∷ decode false cs)
+
+abbrev pub segment : Bool → List ℕ → Bool
+segment true [] = false
+segment false [] = true
+segment true (c ∷ cs) = cond (special c) (segment false cs) false
+segment false (c ∷ cs) = cond (backslash c) (segment true cs) (cond (eqb c 47) false (segment false cs))
+
+-- A byte prefix is aligned at the end, or just before an unescaped slash.
+abbrev pub aligned : List ℕ → List ℕ → Type 0
+aligned path prefix =
+    (length prefix ≡ 0) ⊎
+    ((take (length prefix) path ≡ prefix) ×
+      ((length (drop (length prefix) path) ≡ 0) ⊎
+       ((get_elem? (drop (length prefix) path) 0 ≡ some 47) × (escaped prefix ≡ false))))
+
+abbrev pub suffix : List ℕ → List ℕ → List ℕ
+suffix path prefix = cond (eqb (length prefix) 0) path (drop 1 (drop (length prefix) path))
+
+-- A separator is the slash immediately after an even run of backslashes.
+abbrev pub Separator : List ℕ → ℕ → Type 0
+Separator xs i = (get_elem? xs i ≡ some 47) × (escaped (take i xs) ≡ false)
+
+abbrev pub Clear : List ℕ → ℕ → Type 0
+Clear xs end = (i : ℕ) → i < end → ¬ (Separator xs i)
+
+abbrev pub Split : List ℕ → List ℕ → Option (List ℕ) → Type 0
+Split xs part none = (part ≡ xs) × Clear xs (length xs)
+Split xs part (some tail) =
+    (i : ℕ) × Clear xs i × Separator xs i × (part ≡ take i xs) × (tail ≡ drop (i + 1) xs)
+
+abbrev pub Converts : (List ℕ → List ℕ) → List ℕ → List ℕ → Type 0
+Converts f input output =
+    (cs : List ℕ) → Encodes cs input → output ≡ encode_all (f cs)
+
+abbrev pub Progress : (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ → Type 0
+Progress f input out rest =
+    (cs : List ℕ) → Encodes cs input →
+    (left : List ℕ) × Encodes left rest × (encode_all (f cs) ≡ out ++ encode_all (f left))
+
+-- What the iterator over the parts gives, from the text that is left.
+abbrev pub Yields : Option (RefValue (List ℕ)) → Option (RefValue (List ℕ)) → Option (RefValue (List ℕ)) → Type 0
+Yields none item after = (item ≡ none) × (after ≡ none)
+Yields (some _) none _ = ⊥
+Yields (some s) (some head) none = Split s.now head.now none
+Yields (some s) (some head) (some tail) = Split s.now head.now (some tail.now)
+
+abbrev pub left : Option (RefValue (List ℕ)) → ℕ
+left none = 0
+left (some s) = suc (length s.now)
+
+-- Each part but the last takes its separator, so there are at most one more than bytes.
+abbrev pub parts_left {ℓ} : Remaining (λ (before : Parts) item after. Lift {0, ℓ} (Yields before.rest item after.rest))
+parts_left = record {
+  at_most = λ it. left it.rest;
+  shrinks = λ before x after step _. shorter before.rest x after.rest step.lower;
+}
+  where
+    shorter : (before : Option (RefValue (List ℕ))) (x : RefValue (List ℕ)) (after : Option (RefValue (List ℕ)))
+        → Yields before (some x) after → left after < left before
+    shorter none _ _ (is, _) = absurd (grind only is)
+    shorter (some s) _ none _ = omega
+    shorter (some s) _ (some tail) (i, _, (slash, _), _, is) =
+        let inside : i < length s.now = grind (get_elem?-eq-none, slash) in
+        grind (ap length is, lengths, inside)

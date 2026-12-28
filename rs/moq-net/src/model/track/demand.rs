@@ -1,5 +1,4 @@
 //! Incremental demand, separate from the track's cached content.
-#[cfg(any(feature = "async", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
@@ -39,7 +38,6 @@ impl SubscriptionsLock {
 
 	/// Whether a guard is out, as a waker running under it would see.
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn is_held(&self) -> bool {
 		self.held.load(Ordering::SeqCst) > 0
 	}
@@ -149,7 +147,6 @@ pub(crate) struct Audience(u64);
 impl Audience {
 	/// A connection no subscription counts for yet.
 	// Only sessions adopt an audience.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn new() -> Self {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self(NEXT.fetch_add(1, Ordering::Relaxed))

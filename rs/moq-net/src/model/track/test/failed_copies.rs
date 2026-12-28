@@ -179,7 +179,6 @@ async fn a_conflicting_live_copy_sets_no_bar_for_the_next_group() {
 
 /// Group 3 failed after `frames` frames with a duplicate still held for it, and a reader of it
 /// having taken frame 0, the rest being its prefetch.
-#[cfg(feature = "async")]
 fn failed_with_a_hold(producer: &Producer, frames: u64) -> (group::Consumer, Hold) {
 	let mut subscriber = producer.subscribe(None);
 	let Ok(Received::Group(mut first)) = producer.create_group_at(group::Info { start: 3 }, 0, 0..0) else {
@@ -204,7 +203,6 @@ fn failed_with_a_hold(producer: &Producer, frames: u64) -> (group::Consumer, Hol
 /// frame but not past those continues it, and one starting past both does not. A reader the
 /// re-offer's end answered no longer keeps the track wanted.
 #[test]
-#[cfg(feature = "async")]
 fn a_failed_copy_finishes_on_its_held_reoffer() {
 	// (frames in the failed copy, where the re-offer starts, whether it continues the reader)
 	for (frames, start, continues) in [(1, 0, true), (2, 2, true), (2, 3, false)] {

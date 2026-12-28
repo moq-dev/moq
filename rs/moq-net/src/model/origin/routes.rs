@@ -578,7 +578,6 @@ pub struct Routes {
 
 	// Holds the waiter a `Stream` poll registered; disjoint from `state` so the
 	// borrow never collides with the body's.
-	#[cfg(feature = "async")]
 	park: kio::Park,
 
 	// Held updates (see [`Config::update_hold`]): the hold, the clock it counts
@@ -596,17 +595,7 @@ pub struct Routes {
 impl Routes {
 	#[cfg(test)]
 	pub(super) async fn expect_next(&mut self) -> RouteEvent {
-		#[cfg(feature = "async")]
-		{
-			return kio::wait(|waiter| self.poll_next(waiter)).await.expect("no next");
-		}
-		#[cfg(not(feature = "async"))]
-		{
-			kio::wait(|waiter| self.poll_next(waiter))
-				.now_or_never()
-				.expect("next should not block")
-				.expect("no next")
-		}
+		kio::wait(|waiter| self.poll_next(waiter)).await.expect("no next")
 	}
 
 	#[cfg(test)]
@@ -709,7 +698,6 @@ impl Routes {
 			state,
 			stats,
 			guards: HashMap::new(),
-			#[cfg(feature = "async")]
 			park: kio::Park::default(),
 			update_hold,
 			retracted: HashMap::new(),
@@ -823,9 +811,9 @@ impl Routes {
 	/// this cursor's root, or `None` once the cursor is closed.
 	///
 	/// A retraction is only delivered for a previously announced prefix, and a
-	/// repeated announcement for the same prefix is a metadata update. With the
-	/// `async` feature, the consumer is also a `futures_util::Stream` of the same events.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	/// repeated announcement for the same prefix is a metadata update. The consumer
+	/// is also a `futures_util::Stream` of the same events.
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<RouteEvent>> {
 		self.poll_next_with_lost(waiter).map(|opt| opt.map(|(event, _)| event))
 	}
@@ -976,7 +964,6 @@ impl Routes {
 	}
 }
 
-#[cfg(feature = "async")]
 impl futures_util::Stream for Routes {
 	type Item = RouteEvent;
 

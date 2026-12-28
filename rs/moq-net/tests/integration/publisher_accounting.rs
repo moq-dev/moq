@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A publisher accounts for every group start, and a reader learns the same groups and gaps
 //! whether it reads the publisher directly, through a cold relay copy, or through a copy a
 //! latest-group reader warmed first.

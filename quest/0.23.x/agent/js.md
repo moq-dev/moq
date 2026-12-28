@@ -24,7 +24,7 @@ Decided 2026-12-24 (maintainer, `/quest-import` of
   voice turn-end flush into
   `Audio.Encoder.flush()` (done),
   folding the public played-audio PCM output tap into
-  [`/quest/0.24/browser-wasm-aec.md`](/quest/0.24/browser-wasm-aec.md), and
+  [`/quest/0.23.x/browser-audio-tap-and-system-aec.md`](/quest/0.23.x/browser-audio-tap-and-system-aec.md) (split out of [`/quest/0.23.x/browser-wasm-aec.md`](/quest/0.23.x/browser-wasm-aec.md)), and
   dropping codec backend name stats (rejected: keeping
   `@moq/publish`/`@moq/watch` browser-only without Node/Bun support in the
   agent quest, or creating a standalone headless audio package).
@@ -112,5 +112,5 @@ the MoQ-native agent track format alongside `rs/moq-agent`.
 
 ## Related
 
-- [Browser Acoustic Echo Cancellation via wasm32 Sonora AEC3 AudioWorklet](/quest/0.24/browser-wasm-aec.md) - sibling split and `## Closes` owner for `#13805` (public played-audio PCM output tap)
+- [Public played-audio PCM output tap and system AEC mode](/quest/0.23.x/browser-audio-tap-and-system-aec.md) - sibling split and `## Closes` owner for `#13805` (public played-audio PCM output tap)
 - [#13805](https://github.com/moq-dev/moq/issues/13805) - source issue (Node/Bun headless audio support)

@@ -736,7 +736,6 @@ impl TrackState {
 
 	/// Whether ranked delivery should skip group `key`. Live-join retention applies when a
 	/// subscriber hands out a group, while ranking still skips groups that drift past its budget.
-	#[cfg(feature = "async")]
 	pub(in crate::model::track) fn is_stale_for_rank(
 		&self,
 		key: u64,

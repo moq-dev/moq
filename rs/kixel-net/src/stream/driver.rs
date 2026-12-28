@@ -283,7 +283,6 @@ impl<S: Session> Driver<S> {
 	}
 
 	/// Run them until none is left on a closed link, on the runtime's clock.
-	#[cfg(feature = "async")]
 	pub async fn run(self) {
 		// A session's streams need not be `Unpin`.
 		let mut driver = Box::new(self);

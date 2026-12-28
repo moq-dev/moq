@@ -203,7 +203,7 @@ impl<T: Serialize> Snapshot<T> {
 
 	/// Wait for a joiner to want a fresh group, then restate the value in one; see
 	/// [`moq_json::snapshot::Producer::poll_refresh`].
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<crate::Result<()>> {
 		self.inner.poll_refresh(waiter).map_err(Into::into)
 	}
@@ -346,7 +346,6 @@ impl<T: DeserializeOwned> Consumer<T> {
 	///
 	/// Errors if the entry declares a mode this build doesn't implement, which is a track a consumer
 	/// must skip rather than guess at.
-	#[cfg(feature = "async")]
 	pub async fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
 		let mut subscribing = Subscribing::from_track(track, config)?;
 		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
@@ -362,7 +361,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	}
 
 	/// Get the next value, or `None` once the track ends.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> std::task::Poll<crate::Result<Option<Timed<T>>>> {
 		let result = match &mut self.inner {
 			Inner::Snapshot(consumer) => consumer.poll_next(waiter),
@@ -377,7 +376,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 
 	/// Skip to the newest snapshot state; stream mode returns `UnsupportedMode` rather than
 	/// discard records from a lossless stream.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_latest(&mut self, waiter: &kio::Waiter) -> std::task::Poll<crate::Result<Option<Timed<T>>>> {
 		match &mut self.inner {
 			Inner::Snapshot(consumer) => consumer.poll_latest(waiter).map(|result| result.map_err(Into::into)),
@@ -393,7 +392,6 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 	/// field names a sibling broadcast is followed rather than silently read from the catalog's own.
 	///
 	/// Errors if the entry declares a mode this build doesn't implement.
-	#[cfg(feature = "async")]
 	pub async fn subscribe<T: DeserializeOwned>(&self, source: &crate::Source) -> crate::Result<Consumer<T>> {
 		let mut subscribing = Subscribing::from_entry(self, source)?;
 		kio::wait(|waiter| subscribing.poll_ok(waiter)).await

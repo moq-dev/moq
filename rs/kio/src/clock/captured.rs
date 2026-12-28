@@ -115,9 +115,9 @@ impl Clock {
 	///
 	/// Its growth between two reads is how long the host slept between them, so adding it to the
 	/// instants' difference measures elapsed time across a suspend. Linux, Android and Apple
-	/// report how long the host slept. Other platforms, and builds without the default `unsafe`
-	/// feature, report zero for the host. A paused runtime also reads the host's suspend time.
-	/// Two reads taken within nanoseconds of each other can differ by that much.
+	/// report how long the host slept. Other platforms report zero for the host. A paused runtime
+	/// also reads the host's suspend time. Two reads taken within nanoseconds of each other can
+	/// differ by that much.
 	///
 	/// # Panics
 	///
@@ -258,10 +258,7 @@ mod tests {
 
 	/// The raw clock read agrees with std's reading of the same clock.
 	#[test]
-	#[cfg(all(
-		feature = "unsafe",
-		any(target_os = "linux", target_os = "android", target_vendor = "apple")
-	))]
+	#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 	#[cfg_attr(miri, ignore = "reads the host's wall clock, which Miri isolates")]
 	fn the_raw_host_clock_matches_std() {
 		use crate::clock::{Wall, runtime};

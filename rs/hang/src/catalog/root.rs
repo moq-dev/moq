@@ -480,7 +480,6 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	/// timestamp builds a [`Consumer`](super::Consumer) with its playout delay.
 	///
 	/// Fails here, not on the first read, when the catalog track is refused or missing.
-	#[cfg(feature = "async")]
 	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
 		let track = broadcast.track(Catalog::DEFAULT_NAME)?;
 		// Resolved on the consumer's own subscription, so a refusal fails here with no extra request.

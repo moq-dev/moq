@@ -210,7 +210,7 @@ impl Encode<Version> for Parameters {
 
 impl Parameters {
 	/// An endpoint keeps only the last value for repeated unknown Setup Options.
-	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn endpoint_options(&mut self) -> bool {
 		let before = self.vars.len() + self.bytes.len();
 		// Types follow delta order, so equal keys are adjacent. Keep the last in each run.

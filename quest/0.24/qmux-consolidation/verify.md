@@ -27,4 +27,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Unify QMux and kuic sans-IO connection state machines](/quest/0.24/qmux-consolidation/core.md) - models and tests the unified state machines
+- [Unify QMux and kuic sans-IO connection state machines](/quest/0.23.x/qmux-kuic-core.md) - models and tests the unified state machines

@@ -172,7 +172,7 @@ module() {
 # Each domain file registers its modules and defines their runners (see step). A
 # change to one selects just the modules it registers, so what is not here
 # never widens a run to everything.
-for domain in rust js ffi nix gh docs lint; do
+for domain in rust js ffi rattle nix gh docs lint; do
     # shellcheck source=/dev/null
     source "$domains/$domain.sh"
 done
@@ -206,8 +206,10 @@ done
 # other flake.lock change keeps flake.lock, and every module it selects.
 cat "$changed" >"$selecting"
 flake_moved=
+moved_inputs=
 if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
-    flake_moved=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
+    moved_inputs=$(python3 sh/flake-inputs.py "$CHANGED_BASE")
+    flake_moved=$moved_inputs
     declare -A narrow=()
     for each in "${flake[@]}"; do
         for input in $each; do narrow[$input]=1; done
@@ -219,11 +221,11 @@ if [[ -z "$all" ]] && grep -qx 'flake\.lock' "$changed"; then
     [[ -z "$flake_moved" ]] || grep -vx 'flake\.lock' "$changed" >"$selecting" || true
 fi
 
-# True when the module reads a narrow flake.lock input the change moved.
+# True when the module reads a flake.lock input the change moved, alone or with others.
 reads_moved_input() {
     local input
     for input in ${flake[$1]-}; do
-        [[ " $flake_moved " != *" $input "* ]] || return 0
+        [[ " $moved_inputs " != *" $input "* ]] || return 0
     done
     return 1
 }

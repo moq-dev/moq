@@ -51,6 +51,7 @@ jobs:
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `c sanitize` and `cpp sanitize` run c/moq's and cpp/moq's probes under ASan, LSan, and
         # UBSan, with negative controls proving each sanitizer still fires (see sh/sanitize.sh).
+        # `rattle` proves the Rattle crates and checks that the public store still has their MIR.
         include:
           # One runner, since both build the same moq-net test binary.
           - batch: seeds
@@ -73,6 +74,14 @@ jobs:
           - batch: sanitizers
             recipe: c sanitize, cpp sanitize
             shell: .#ffi
+            runner: ubuntu-24.04
+          # Each architecture proves with a compiler and standard library of its own.
+          - batch: rattle-arm64
+            recipe: rattle
+            shell: .#rs
+          - batch: rattle-x64
+            recipe: rattle
+            shell: .#rs
             runner: ubuntu-24.04
     steps: &test-steps
       - name: Checkout

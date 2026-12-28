@@ -149,7 +149,7 @@ impl<T> Consumer<T> {
 	}
 
 	/// Resolves once the channel is closed.
-	#[cfg_attr(feature = "async", kio_macros::wrapper)]
+	#[kio_macros::wrapper]
 	#[cfg_attr(feature = "sim", track_caller)]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<()> {
 		self.state.poll_closed(waiter)
@@ -161,7 +161,6 @@ impl<T> Consumer<T> {
 	/// channel closes first. Unlike [`poll`](Self::poll) this hands back no [`Ref`], so
 	/// no lock guard can be held across a later `.await`; call [`read`](Self::read) if
 	/// you need the final state.
-	#[cfg(feature = "async")]
 	pub async fn wait<F, R>(&self, mut f: F) -> Result<R, Closed>
 	where
 		F: FnMut(&Ref<'_, T>) -> Poll<R> + Unpin,

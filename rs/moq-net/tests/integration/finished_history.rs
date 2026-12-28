@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A publisher that caches only its newest group and serves the rest from its history, as an
 //! archive does: a live join reaching back reads that history over a session as it does beside
 //! the publisher, rather than starting at the first group cached.

@@ -232,7 +232,6 @@ fn an_idle_copy_judges_its_answer_against_the_ended_feed() {
 
 /// Whether an idle copy holding group 2 with objects `ids`, then its END_OF_GROUP at `end` if
 /// any, takes an answer whose largest is `object` of that group.
-#[cfg(feature = "async")]
 fn idle_answered(ids: &[u64], end: Option<u64>, object: u64) -> (Producer, bool) {
 	use super::super::super::object::Fields;
 	let fields = |id| Fields {
@@ -284,7 +283,6 @@ fn idle_answered(ids: &[u64], end: Option<u64>, object: u64) -> (Producer, bool)
 /// Largest names a moq-transport object by its ID, which a sparse group's frame count
 /// does not give. It never counts the END_OF_GROUP a publisher sends past a group's last
 /// object, so the answer to a group held with its terminal object is the object before it.
-#[cfg(feature = "async")]
 #[test]
 fn an_idle_copy_judges_its_answer_by_object_id() {
 	for (object, ok) in [(50, false), (100, true)] {
@@ -309,7 +307,6 @@ fn an_idle_copy_judges_its_answer_by_object_id() {
 
 /// A timed copy held from mid-group whose timestamp Object IDs skip the ticks between frames
 /// is not sparse on any draft: its IDs are the ones its timestamps derive.
-#[cfg(feature = "async")]
 #[test]
 fn a_mid_group_timed_copy_is_not_sparse_when_its_ids_skip() {
 	for version in [
@@ -418,7 +415,6 @@ fn a_live_join_starts_at_the_answered_edge() {
 /// waits on that answer, since a publisher starting before it names no start for the
 /// join, for good.
 #[test]
-#[cfg(feature = "async")]
 fn a_placed_join_waits_on_an_unanswered_one_to_start() {
 	let join = Range::from(Start::live(Some(Duration::from_secs(1))));
 	let mut both = Subscription::default().with_ranges([join, join]);
@@ -458,7 +454,6 @@ fn a_placed_join_waits_on_an_unanswered_one_to_start() {
 /// arrived, places a join at the oldest group held, even while the last group still fills: no
 /// answer comes, and its read ends with the feed.
 #[test]
-#[cfg(feature = "async")]
 fn a_complete_received_copy_places_a_join_past_every_group() {
 	let past = Subscription::default().with_ranges([Range::from(Start::live(Some(Duration::from_secs(1))))]);
 	let mut producer = track_producer("test", Info::default());
@@ -476,7 +471,6 @@ fn a_complete_received_copy_places_a_join_past_every_group() {
 
 /// A bounded history subscription can settle without ever asking for the final group.
 #[test]
-#[cfg(feature = "async")]
 fn a_live_reader_fills_the_tail_beyond_a_settled_history_read() {
 	let info = Info::timed();
 	let mut producer = track_producer("test", info.clone());
@@ -510,7 +504,6 @@ fn a_live_reader_fills_the_tail_beyond_a_settled_history_read() {
 /// can land on another thread between a read settling its window and walking the track: the
 /// join then places at the group the walk passed, rather than the read ending without it.
 #[test]
-#[cfg(feature = "async")]
 fn a_read_finding_the_end_places_its_waiting_join_first() {
 	for ordered in [false, true] {
 		let mut producer = track_producer("test", Info::default());
@@ -569,7 +562,6 @@ fn a_read_finding_the_end_places_its_waiting_join_first() {
 /// says so: the read probes again under the placed window, so a fill asks for the evicted
 /// group the join covers rather than the read ending without it.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_placed_as_probing_ends_asks_for_what_it_covers() {
 	for ordered in [false, true] {
 		let mut producer = track_producer("test", Info::default());
@@ -613,7 +605,6 @@ fn a_join_placed_as_probing_ends_asks_for_what_it_covers() {
 /// An untimed copy whose upstream reports no starts, such as a moq-transport one, places a
 /// join at the oldest group held while its feed runs: no answer comes to wait for.
 #[test]
-#[cfg(feature = "async")]
 fn an_unanswered_copy_places_a_join_past_every_group_at_once() {
 	let past = Subscription::default().with_ranges([Range::from(Start::live(Some(Duration::from_secs(1))))]);
 	let producer = track_producer("test", Info::default());
@@ -633,7 +624,6 @@ fn an_unanswered_copy_places_a_join_past_every_group_at_once() {
 /// places every join, a later one at once and without asking anything more. Mirrors JS
 /// `track: one answer places every live join of a received copy`.
 #[test]
-#[cfg(feature = "async")]
 fn one_answer_places_every_live_join_of_a_received_copy() {
 	let join = |max| Subscription::default().with_ranges([Range::from(Start::live(max))]);
 	let placed = |subscriber: &mut Subscriber| subscriber.resolved_range(0).map(|resolved| resolved.start);
@@ -677,7 +667,6 @@ fn one_answer_places_every_live_join_of_a_received_copy() {
 /// at once while one reaching back waits. Mirrors JS
 /// `track: a join at the latest group needs no answer about older ones`.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_at_the_latest_group_needs_no_answer_about_older_ones() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -702,7 +691,6 @@ fn a_join_at_the_latest_group_needs_no_answer_about_older_ones() {
 /// an answer of its own, unless one answered already reaches as far as the join does. Mirrors JS
 /// `track: a join waits for the live edge once no answered range follows it`.
 #[test]
-#[cfg(feature = "async")]
 fn a_join_waits_for_the_live_edge_once_no_answered_range_follows_it() {
 	use crate::track::Latest;
 	let producer = track_producer("test", Info::timed());
@@ -738,10 +726,8 @@ fn a_join_waits_for_the_live_edge_once_no_answered_range_follows_it() {
 }
 
 /// Each way a reader waits on its live join, as a poll of it that parks until then.
-#[cfg(feature = "async")]
 type JoinWait = (&'static str, fn(&mut Subscriber, &kio::Waiter) -> bool);
 
-#[cfg(feature = "async")]
 const JOIN_WAITS: [JoinWait; 4] = [
 	("group", |reader, waiter| reader.poll_recv_group(waiter).is_pending()),
 	("start", |reader, waiter| reader.poll_start(waiter).is_pending()),
@@ -753,7 +739,6 @@ const JOIN_WAITS: [JoinWait; 4] = [
 ];
 
 /// A lite-07 copy holding group 9, whose upstream has yet to say how far back it reaches.
-#[cfg(feature = "async")]
 fn answering_copy() -> Producer {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
@@ -765,7 +750,6 @@ fn answering_copy() -> Producer {
 
 /// An upstream saying how far back it reaches wakes a reader waiting on it, however it waits.
 #[test]
-#[cfg(feature = "async")]
 fn an_answer_wakes_a_waiting_joiner() {
 	for (name, wait) in JOIN_WAITS {
 		let producer = answering_copy();
@@ -787,7 +771,6 @@ fn an_answer_wakes_a_waiting_joiner() {
 
 /// A joiner whose upstream never answers wakes when the track ends, finished or dropped.
 #[test]
-#[cfg(feature = "async")]
 fn an_unanswered_joiner_wakes_when_the_track_ends() {
 	for (name, wait) in JOIN_WAITS {
 		for finished in [true, false] {
@@ -809,7 +792,6 @@ fn an_unanswered_joiner_wakes_when_the_track_ends() {
 /// rather than waiting forever on an answer that won't come.
 /// Mirrors JS `track: a declared end resolves an unanswered live join`.
 #[test]
-#[cfg(feature = "async")]
 fn a_settled_end_resolves_an_unanswered_live_join() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -837,7 +819,6 @@ fn a_settled_end_resolves_an_unanswered_live_join() {
 /// end is declared, though a group below that end is still owed. Mirrors JS
 /// `track: a received copy keeps a join answer past its declared end`.
 #[test]
-#[cfg(feature = "async")]
 fn a_received_copy_keeps_a_join_answer_past_its_declared_end() {
 	let mut producer = track_producer("test", Info::timed());
 	producer.received();
@@ -860,7 +841,6 @@ fn a_received_copy_keeps_a_join_answer_past_its_declared_end() {
 /// the end is declared or not, rather than wait on groups. Mirrors JS
 /// `track: a bounded join answered empty delivers nothing past a declared end`.
 #[test]
-#[cfg(feature = "async")]
 fn a_bounded_join_answered_empty_delivers_nothing() {
 	for ended in [false, true] {
 		let mut producer = track_producer("test", Info::timed());

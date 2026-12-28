@@ -100,7 +100,6 @@ fn a_keyframe_burst_is_held_whole() {
 /// A reader that stalls past [`MAX_AGE`] resumes live: what expired is skipped and
 /// dropped, never queued ahead of fresh datagrams.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_stalled_consumer_resumes_live() {
 	let mut producer = Info::default().produce("dg");
 	let mut stalled = producer.consume();
@@ -130,7 +129,6 @@ async fn a_stalled_consumer_resumes_live() {
 /// A writer on a worker whose ambient clock is a stale `Deadlines` sample still stamps a
 /// fresh datagram: the track stamps and ages on the clock it captured, read live.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_stale_worker_clock_never_ages_a_fresh_datagram() {
 	let mut producer = Info::default().produce("dg");
 	let mut consumer = producer.consume();
@@ -151,7 +149,6 @@ async fn a_stale_worker_clock_never_ages_a_fresh_datagram() {
 /// A read that finds nothing fresh still drops an expired burst, so an idle track with
 /// readers doesn't hold it until its next write, and wakes no parked reader doing so.
 #[kio::test]
-#[cfg(feature = "async")]
 async fn a_read_finding_nothing_fresh_drops_the_expired_burst() {
 	struct Count(std::sync::atomic::AtomicUsize);
 	impl std::task::Wake for Count {

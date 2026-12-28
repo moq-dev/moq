@@ -1,8 +1,6 @@
 //! moq-lite's session close boundary.
 
-#[cfg(feature = "async")]
-use crate::Error;
-use crate::SessionError;
+use crate::{Error, SessionError};
 
 /// The code to close a moq-lite session with.
 pub(crate) fn to_session_code(error: &SessionError) -> u32 {
@@ -15,7 +13,6 @@ pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 }
 
 /// Close the session at the violation and return the same verdict to the task.
-#[cfg(feature = "async")]
 pub(super) fn protocol_violation(session: &crate::driver::Transport, reason: impl std::fmt::Display) -> Error {
 	use crate::transport::poll::Session as _;
 	tracing::warn!(%reason, "MoQ Lite protocol violation");
@@ -23,7 +20,6 @@ pub(super) fn protocol_violation(session: &crate::driver::Transport, reason: imp
 	Error::ProtocolViolation
 }
 
-#[cfg(feature = "async")]
 impl<T> crate::coding::Recv<T> {
 	/// A truncated Announce Stream loses routing state and ends the session.
 	pub(super) fn announce(self) -> Self {

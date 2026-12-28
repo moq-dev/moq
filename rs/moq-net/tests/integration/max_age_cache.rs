@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! A relay's cache trusts the publisher's max age: a group it holds is served without asking
 //! upstream while the max age says it is fresh. One it cannot judge, held with neither a
 //! successor nor a live feed that would bring one, expires by its arrival

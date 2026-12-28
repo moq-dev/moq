@@ -71,7 +71,6 @@ impl ProbeLevel {
 	/// [`Increase`](Self::Increase) additionally needs a sender, a transport
 	/// [`Probe`](crate::transport::Probe), since the session probes to the peer's
 	/// target through it. Without one a peer's target could never be honored.
-	#[cfg(feature = "async")]
 	pub fn detect(session: &crate::driver::Transport) -> Self {
 		use crate::transport::Metrics as _;
 		use crate::transport::poll::Session as _;
@@ -346,7 +345,6 @@ fn target_byte(bytes: &[u8], i: usize) -> bool {
 
 /// URL parsing leaves some delimiters raw, and a Unix target is form-decoded.
 /// Preserve existing percent escapes while quoting bytes outside the request-target grammar.
-#[cfg(feature = "async")]
 pub(crate) fn encode_target(target: String) -> String {
 	use std::fmt::Write as _;
 	let bytes = target.as_bytes();

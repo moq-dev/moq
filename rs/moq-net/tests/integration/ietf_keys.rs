@@ -1,5 +1,3 @@
-#![cfg(feature = "async")]
-
 //! moq-transport carries group keys verbatim as Group IDs through a relay on every
 //! supported draft.
 

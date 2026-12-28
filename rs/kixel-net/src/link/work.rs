@@ -22,13 +22,13 @@ impl Work {
 	}
 
 	/// Ready while nothing is under way.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.poll_idle_changed(waiter, false).map(drop)
 	}
 
 	/// Ready with whether nothing is under way, once that differs from `idle`.
-	#[cfg_attr(feature = "async", kio::wrapper)]
+	#[kio::wrapper]
 	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		let changed = self.0.poll(waiter, |count| match (**count == 0) != idle {
 			true => Poll::Ready(()),
