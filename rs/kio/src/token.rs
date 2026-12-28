@@ -1,5 +1,5 @@
 //! Spike for moq-dev/moq#13169: polls that return what they wait on instead of
-//! registering it. Never merged, so hidden from the docs and exempt from semver.
+//! registering it. Never merged or published, so exempt from semver.
 //!
 //! A poll here takes no waker. It returns [`Poll::Pending`] with a [`WaitToken`] naming
 //! the target, the generation it judged, and a [`WaitKey`] the target can decide by
