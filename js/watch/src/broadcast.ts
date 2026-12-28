@@ -41,12 +41,12 @@ interface Coverage {
 function watchCovered(origin: Moq.Origin.Reader, path: Moq.Path.Valid): Coverage & { close: () => void } {
 	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
 	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
-	// ignores the internal `exact` correct, if slower.
+	// ignores the internal `lookup` correct, if slower.
 	const covered = new Signal(false);
 	const exact = new Signal(false);
 	let announced: Moq.Announce.Consumer;
 	try {
-		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
+		announced = origin.announced(path, { hidden: true, covering: true, lookup: true });
 	} catch {
 		// A path no session can ask about, such as one past the wire limits, is never covered.
 		return { covered, exact, synced: new Signal(true), close: () => {} };

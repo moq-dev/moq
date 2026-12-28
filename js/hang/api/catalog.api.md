@@ -560,7 +560,7 @@ export interface Skipped {
 	include: Record<string, number>;
 	json: Record<string, number>;
 	text: Record<string, number>;
-	thumbnail?: Record<string, number>;
+	thumbnail: Record<string, number>;
 	version: number;
 	video: Record<string, number>;
 }

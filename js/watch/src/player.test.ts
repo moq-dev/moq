@@ -31,6 +31,7 @@ test.each(["table", "consumer", "structural"] as const)("Player borrows a %s ori
 			request: consumer.request.bind(consumer),
 			follow: consumer.follow.bind(consumer),
 			announced: consumer.announced.bind(consumer),
+			routes: consumer.routes.bind(consumer),
 		},
 	};
 	const name = Path.from("live.hang");

@@ -221,7 +221,7 @@ test("ietf subscribe takes one round trip", async () => {
 			const connectedMs = now().since(start).asMillis();
 			// Before the server's SETUP arrives, auth acceptance is still pending.
 			expect(wireOf(client).auth.accepted.peek()).toBe(false);
-			const remote = defined(client.consumeBroadcast?.(Path.from("live/cam")));
+			const remote = client.consumeBroadcast(Path.from("live/cam"));
 			const track = remote.track("video").subscribe();
 			await track.info();
 			const elapsedMs = now().since(start).asMillis();

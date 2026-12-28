@@ -197,7 +197,7 @@ export interface Skipped {
 	/** Skipped text renditions. */
 	text: Record<string, number>;
 	/** Skipped still image renditions. */
-	thumbnail?: Record<string, number>;
+	thumbnail: Record<string, number>;
 	/** Skipped JSON tracks. */
 	json: Record<string, number>;
 	/** Skipped binary tracks. */

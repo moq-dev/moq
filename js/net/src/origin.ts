@@ -2166,14 +2166,8 @@ export interface Reader {
 	/** The available broadcasts at or beneath `prefix`, as a live stream; see {@link Consumer.announced}. */
 	announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 
-	/**
-	 * Every change to the routes at or beneath `prefix`; see {@link Consumer.routes}.
-	 *
-	 * {@link Consumer} and {@link Producer} both have it. It is optional only so implementations
-	 * of this interface written against 0.22.x still compile; it becomes required at the next
-	 * breaking release.
-	 */
-	routes?(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
+	/** Every change to the routes at or beneath `prefix`; see {@link Consumer.routes}. */
+	routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 }
 
 /**
@@ -3750,9 +3744,9 @@ export class Consumer implements Reader {
 	 */
 	wireRoutes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): announce.WireRoutes {
 		const producer = new announce.Producer();
-		const reach: Reach = options?.exact ? "above" : options?.covering ? "both" : "beneath";
+		const reach: Reach = options?.lookup ? "above" : options?.covering ? "both" : "beneath";
 		let listed = this.#scope.listed(prefix);
-		// An exact listing asks what could serve the path itself, which a scope reaching only
+		// A lookup asks what could serve the path itself, which a scope reaching only
 		// beneath it never lets this handle request: nothing to list or wait on.
 		if (reach === "above" && !this.#scope.allows(prefix)) listed = new Path.Prefixes();
 		void producer.closed.then(this.#state.watch(listed.toArray().map((member) => member.text as Path.Valid)));
@@ -3825,7 +3819,7 @@ export class Consumer implements Reader {
 		// this scope may ask for, as the rows a peer is told keep it.
 		const sharing = (from: Path.Valid, { only, alone }: Filing) => scope.shares(from, only, alone);
 		// A row above the listed members serves the listing only through them: from each one
-		// beneath it, an exact listing asking for that member itself.
+		// beneath it, a lookup asking for that member itself.
 		// A member is never beneath another, so a named path has none beneath it. Otherwise the members
 		// beneath it are the sorted run starting `path/`, looked up rather than scanned per row.
 		const above = (path: Path.Valid, filing: Filing) => {

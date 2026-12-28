@@ -3332,7 +3332,7 @@ test("a listing updated per changed path matches one built from scratch", async 
 	const listings = (origin: Producer) => [
 		origin.consume().wireRoutes(),
 		origin.consume().wireRoutes(Path.from("a/b"), { covering: true }),
-		origin.consume().wireRoutes(Path.from("a/b"), { exact: true }),
+		origin.consume().wireRoutes(Path.from("a/b"), { lookup: true }),
 		origin.consume().wireRoutes(Path.from("a"), { hidden: true }),
 		origin
 			.scope(Path.from("a"), Path.Prefixes.parse(["b"]))
@@ -3346,7 +3346,7 @@ test("a listing updated per changed path matches one built from scratch", async 
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
 			.consume()
 			.wireRoutes(Path.from("a"), { covering: true }),
-		origin.consume().wireRoutes(Path.from("a/b/c"), { exact: true }),
+		origin.consume().wireRoutes(Path.from("a/b/c"), { lookup: true }),
 	];
 	const view = async (stream: ReturnType<Producer["wireRoutes"]>) => {
 		const value = new Map<Path.Valid, WireRoute>();
@@ -3526,7 +3526,7 @@ test("signals notify on a new epoch of the same route identity", async () => {
 	const route = WireRoute.normalize({ identity: Identity.random(), epoch: 1n });
 	const first = routeInfo(route);
 	const next = routeInfo({ ...route, epoch: 2n });
-	const token = new Signal(defined(first.incarnation));
+	const token = new Signal(first.incarnation);
 	const info = new Signal(first);
 	let observedToken: Incarnation | undefined;
 	let observedRoute: typeof first | undefined;
@@ -3537,7 +3537,7 @@ test("signals notify on a new epoch of the same route identity", async () => {
 		observedRoute = value;
 	});
 
-	token.set(defined(next.incarnation));
+	token.set(next.incarnation);
 	info.set(next);
 	await yieldNow();
 	expect(observedToken).toBe(next.incarnation);
@@ -3562,7 +3562,7 @@ test("a resolution matches its route incarnation", async () => {
 		const close = serve(origin, path, () => source.consume(), { identity, epoch, cost, hops: [PEER] });
 		const event = defined(await routes.next());
 		expect(event.kind).toBe(kind);
-		const token = defined(routeInfo(event.route).incarnation);
+		const token = routeInfo(event.route).incarnation;
 		expect(tokens.has(token)).toBe(false);
 		tokens.add(token);
 		const request = origin.consume().request(path);
@@ -4085,11 +4085,11 @@ test("a follower syncs with just the initial sets covering its path", () => {
 	origin.close();
 });
 
-test("an exact listing reports only what could serve its path, and waits only on sets above it", async () => {
+test("a lookup listing reports only what could serve its path, and waits only on sets above it", async () => {
 	const origin = new Producer();
 	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());
 	const held = ["room", "room/cam", "room/cam/viewer.echo", "other"].map((name) => origin.route(Path.from(name), {}));
-	const announced = origin.consume().announced(Path.from("room/cam"), { exact: true });
+	const announced = origin.consume().announced(Path.from("room/cam"), { lookup: true });
 	const seen = [(await announced.next())?.prefix, (await announced.next())?.prefix];
 	expect(seen.sort()).toEqual([Path.from("room"), Path.from("room/cam")]);
 	// Asking for more releases the initial set; nothing beneath the path follows.
@@ -4117,7 +4117,7 @@ test("an exact listing reports only what could serve its path, and waits only on
 
 	// A reader scoped beneath the path can never request it, so nothing there counts.
 	const narrow = origin.scope(Path.empty(), Path.Prefixes.parse(["room/cam/viewer.echo"]));
-	const none = narrow.announced(Path.from("room/cam"), { exact: true });
+	const none = narrow.announced(Path.from("room/cam"), { lookup: true });
 	let listed = false;
 	const first = none.next().then((entry) => {
 		listed = entry !== undefined;
@@ -4743,7 +4743,7 @@ test("a listing rooted beneath an exact claim shows it where it serves a listed 
 		for (const [name, at, options] of [
 			["covering", Path.empty(), { covering: true }],
 			["plain", Path.empty(), {}],
-			["exact", Path.from("b"), { exact: true }],
+			["lookup", Path.from("b"), { lookup: true }],
 		] as const) {
 			const view = await announcedView(reader, at, options);
 			shown[name] = [...view.peek().keys()];
@@ -4751,8 +4751,8 @@ test("a listing rooted beneath an exact claim shows it where it serves a listed 
 		}
 		// A claim made here is also filed at `room/a/b` itself; a peer's only at `room`.
 		const expected = peer
-			? { covering: [Path.empty()], plain: [], exact: [Path.empty()] }
-			: { covering: [Path.from("b")], plain: [Path.from("b")], exact: [Path.from("b")] };
+			? { covering: [Path.empty()], plain: [], lookup: [Path.empty()] }
+			: { covering: [Path.from("b")], plain: [Path.from("b")], lookup: [Path.from("b")] };
 		expect({ peer, shown }).toEqual({ peer, shown: expected });
 		handle.close();
 		origin.close();
@@ -4773,7 +4773,7 @@ test("a listing beneath an exact broadcast does not show it", async () => {
 		const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
 		await settle();
 		const shown: string[][] = [];
-		for (const options of [{ covering: true }, { exact: true }]) {
+		for (const options of [{ covering: true }, { lookup: true }]) {
 			const view = await announcedView(origin, Path.from("room/a"), options);
 			shown.push([...view.peek().keys()]);
 			await view.close();
@@ -4797,7 +4797,7 @@ test("a listing beneath an exact route does not show it as it arrives", async ()
 			const lister = rooted ? origin.scope(Path.from("room/private"), Path.Prefixes.all()) : origin;
 			const at = rooted ? Path.empty() : Path.from("room/private");
 			const views = await Promise.all(
-				[{ covering: true }, { exact: true }].map((options) => announcedView(lister, at, options)),
+				[{ covering: true }, { lookup: true }].map((options) => announcedView(lister, at, options)),
 			);
 			const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
 			await settle();
@@ -4996,14 +4996,14 @@ test("an exact scope lists only its paths between nested ones", async () => {
 	origin.close();
 });
 
-// An exact listing at one of an exact scope's paths shows what could serve that path, though the
+// A lookup listing at one of an exact scope's paths shows what could serve that path, though the
 // scope covers nothing beneath it.
-test("an exact listing at an exact path shows what serves it", async () => {
+test("a lookup listing at an exact path shows what serves it", async () => {
 	const origin = new Producer();
 	const room = publish(origin, Path.from("room"));
 	const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);
 	await settle();
-	expect([...(await announcedView(exact, Path.from("room"), { exact: true })).peek().keys()]).toEqual([
+	expect([...(await announcedView(exact, Path.from("room"), { lookup: true })).peek().keys()]).toEqual([
 		Path.from("room"),
 	]);
 	room.close();
@@ -5057,13 +5057,13 @@ test("a listing rooted beneath a peer's exact claim shows it as it arrives", asy
 	}
 });
 
-// An exact listing of `room/a` asks for `room/a` itself, which a peer's claim on `room` through
+// A lookup listing of `room/a` asks for `room/a` itself, which a peer's claim on `room` through
 // exact `room` and `room/a/b` does not serve, though it serves `room/a/b` beneath it.
-test("an exact listing beneath a peer's exact claim does not show it", async () => {
+test("a lookup listing beneath a peer's exact claim does not show it", async () => {
 	for (const order of ["before", "after"] as const) {
 		const origin = new Producer();
 		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
-		const open = () => announcedView(origin, Path.from("room/a"), { exact: true });
+		const open = () => announcedView(origin, Path.from("room/a"), { lookup: true });
 		const early = order === "before" ? await open() : undefined;
 		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
 		await settle();
@@ -5112,7 +5112,7 @@ test("a prefix scope keeps a covering root claim", async () => {
 // claim at the reader's root serves nothing at `room/x`, a claim made here or a peer's alike.
 test("a listing beneath its root shows no exact claim that serves only the root", async () => {
 	for (const source of ["claim", "peer"] as const) {
-		for (const options of [{ exact: true }, { covering: true }]) {
+		for (const options of [{ lookup: true }, { covering: true }]) {
 			for (const order of ["before", "after"] as const) {
 				const origin = new Producer();
 				const exact = origin.scopeExact(Path.empty(), [Path.from("room")]);

@@ -12,7 +12,7 @@ import { acceptable } from "./connect.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
-import type { Opened, Session } from "./session.ts";
+import type { Session } from "./session.ts";
 import { protocolOf, type WebTransportLike } from "./transport.ts";
 
 /** Options for {@link Connection.accept}. */
@@ -103,7 +103,7 @@ async function acceptInner(
 	transport: WebTransportLike,
 	url: URL,
 	props: Omit<AcceptProps, "transport" | "url">,
-): Promise<Opened> {
+): Promise<Session> {
 	// Before reading the protocol, which a qmux session settles by the time its parameters arrive.
 	const liveness = await Liveness.watch(transport);
 	const protocol = protocolOf(transport);
@@ -131,7 +131,7 @@ async function acceptNegotiated(
 	url: URL,
 	wiring: SessionProps,
 	accepted?: readonly Lite.Version[],
-): Promise<Opened> {
+): Promise<Session> {
 	// The SETUP keeps lite-02's framing whichever version it offers.
 	const stream = await Stream.accept(transport, Lite.Version.DRAFT_02);
 	if (!stream) throw new Error("no incoming bidi stream for SETUP");

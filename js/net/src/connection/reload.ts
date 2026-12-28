@@ -18,7 +18,7 @@ import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { afterDial, DEFAULT_HANDOVER, dialed, type Goaway, type Handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
-import type { Opened } from "./session.ts";
+import type { Session } from "./session.ts";
 import { egress, type Probe, type Sample, sampling } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, type TokenStatus, Verdict } from "./tokens.ts";
@@ -38,7 +38,7 @@ const PROBE_MAX = Duration.secs(300);
 /** What the live session's race settles with once `handover()` asks for a successor. */
 const HANDOVER = Symbol("handover");
 
-type Live = { connection: Opened; connected: Instant };
+type Live = { connection: Session; connected: Instant };
 
 /** The optional browser Network Information API used to observe interface changes. */
 type NetworkInformation = EventTarget & { readonly type?: string };
@@ -50,7 +50,7 @@ type BrowserNavigator = { readonly onLine?: boolean; readonly connection?: Netwo
  * replacement serves.
  */
 type Draining = {
-	connection: Opened;
+	connection: Session;
 	next?: URL;
 	// Runs the handover window while a replacement serves.
 	window: { start(): void; stop(): void };
@@ -317,7 +317,7 @@ export class Reload {
 	readonly error: Getter<Error | undefined>;
 
 	/** The currently established session, or undefined while disconnected. */
-	established = new Signal<Opened | undefined>(undefined);
+	established = new Signal<Session | undefined>(undefined);
 
 	/**
 	 * The current connection's PROBE estimates, spanning reconnects.
@@ -419,10 +419,10 @@ export class Reload {
 	#draining: Draining | undefined;
 
 	// Sessions this loop ended that are still draining, each until its close settles.
-	#ending = new Map<Opened, Promise<void>>();
+	#ending = new Map<Session, Promise<void>>();
 	// Sessions whose peer finished announcing, still delivering what they owe until they close.
 	// Not in #ending: only the loop's close ends one gracefully, moving it there.
-	#lingering = new Set<Opened>();
+	#lingering = new Set<Session>();
 
 	// The current run of migrations. A redirect back to an endpoint that already sent us away is
 	// a loop, however healthy each session looked. Reset when a session ends without a GOAWAY,
@@ -509,7 +509,7 @@ export class Reload {
 			// closing a lite-07 session resets its Announce Stream first: that says nothing of
 			// whether their origin ended them, so hold from the departure until another session
 			// serves or the loop stops.
-			let departed: { from: Opened; release: Dispose } | undefined;
+			let departed: { from: Session; release: Dispose } | undefined;
 			this.#signals.run((effect) => {
 				const serving = effect.get(this.established);
 				if (effect.get(this.enabled) && !serving) {
@@ -739,7 +739,7 @@ export class Reload {
 
 					this.#setDialing(true);
 					this.#verdict.dialing();
-					let connection: Opened;
+					let connection: Session;
 					const reusing = reached;
 					reached = undefined;
 					// A dial signing now takes the latest tokens: it is the successor any handover
@@ -1037,7 +1037,7 @@ export class Reload {
 	 * Never resolves for a session on another transport, where WebTransport is unsupported, or
 	 * once `signal` aborts.
 	 */
-	async #probe(connection: Opened, dialing: URL, signal: AbortSignal): Promise<Reached> {
+	async #probe(connection: Session, dialing: URL, signal: AbortSignal): Promise<Reached> {
 		const never = new Promise<never>(() => {});
 		if (connection.transport !== "websocket" || !webTransportDialedFor(dialing, this.#dial.webtransport))
 			return never;
@@ -1079,7 +1079,7 @@ export class Reload {
 	 * to go next and leave the old session serving until it drains. Returns false when the
 	 * redirect is refused, which ends the sequence rather than redialing.
 	 */
-	#migrate(connection: Opened, dialing: URL, drain: Goaway, ours = false): boolean {
+	#migrate(connection: Session, dialing: URL, drain: Goaway, ours = false): boolean {
 		// The pin is a WebTransport option. A WebSocket that won the race never used it.
 		const pinned = pinnedTransport(connection.transport, this.#pinned);
 
@@ -1134,7 +1134,7 @@ export class Reload {
 	 * ignored, since we are already leaving. No loop scoring:
 	 * the probe's backoff or the handover's pacing paces the sessions we leave.
 	 */
-	#follow(connection: Opened, dialing: URL, pinned: boolean, href: string): void {
+	#follow(connection: Session, dialing: URL, pinned: boolean, href: string): void {
 		void connection.draining.then((drain) => {
 			// The peer accepted the fallback session and asked us to move, so its GOAWAY establishes
 			// the URL as one off the live session does, while the sequence still targets it.
@@ -1174,7 +1174,7 @@ export class Reload {
 	 * deadline, unless the page is going away: nothing would run to finish them, and an abort
 	 * closes the transport now rather than leaving the browser to sever it.
 	 */
-	#end(connection: Opened): void {
+	#end(connection: Session): void {
 		if (this.#suspended.peek()) {
 			connection.abort();
 			return;
@@ -1192,7 +1192,7 @@ export class Reload {
 	 * session ends once the peer closes it, at the handover cap, when the configured URL changes
 	 * or goes, or with the loop, which closes it gracefully.
 	 */
-	#linger(connection: Opened): void {
+	#linger(connection: Session): void {
 		wireOf(connection).leave();
 		this.#lingering.add(connection);
 		const disarm = after(this.#goaway.handover, () => connection.abort());
@@ -1209,7 +1209,7 @@ export class Reload {
 	}
 
 	/** Serve `connection`, or nothing. */
-	#serve(connection: Opened | undefined): void {
+	#serve(connection: Session | undefined): void {
 		this.established.set(connection);
 		this.#report();
 	}
@@ -1254,7 +1254,7 @@ export class Reload {
 	 * handover window still bounds the wait, and is all that ends one which announced a broadcast
 	 * (quest/0.24/handover-outbound-announce-sync.md).
 	 */
-	#retireSynced(draining: Draining, successor: Opened): void {
+	#retireSynced(draining: Draining, successor: Session): void {
 		draining.unsettle?.();
 		const check = () => {
 			// A successor that closed hands serving back, so only one still serving retires it. Its

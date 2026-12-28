@@ -40,7 +40,7 @@ import {
 	VERSIONS,
 } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
-import type { Opened, Session } from "./session.ts";
+import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
 import { protocolOf, transportOf, type WebTransportLike } from "./transport.ts";
@@ -471,7 +471,7 @@ export function connect(props: ConnectProps): Promise<Session> {
  *
  * @internal
  */
-export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Session> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	if (props.setupToken !== undefined) {
 		if (props.tokens !== undefined) throw new TypeError("setupToken cannot be combined with tokens");
@@ -602,7 +602,7 @@ async function connectInner(
 	reached?: WebTransportLike,
 	signed = false,
 	setupDeadline?: { at: Instant; limit: Duration },
-): Promise<[Opened, Presentation]> {
+): Promise<[Session, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
 	const url = parse(dial.url).url;
@@ -773,7 +773,7 @@ async function connectTransport(
 	session: WebTransportLike,
 	wiring: Omit<SessionProps, "liveness">,
 	setup: Lite.Version[],
-): Promise<Opened> {
+): Promise<Session> {
 	const closed = session.closed.then(fromClose, error);
 	const terminal = closed.then((cause) => {
 		throw cause ?? new Error("session closed during SETUP");
@@ -822,7 +822,7 @@ async function negotiate(
 	session: WebTransportLike,
 	wiring: SessionProps,
 	setup: Lite.Version[],
-): Promise<Opened> {
+): Promise<Session> {
 	const protocol = protocolOf(session);
 	console.debug(show(parse(url)), "negotiated ALPN:", protocol ?? "(none)");
 	const alpn = await pinned(url, session, protocol, wiring);

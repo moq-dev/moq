@@ -101,7 +101,7 @@ export namespace Connection {
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: GetPromise<Error | null>;
-		consumeBroadcast?(path: Path.Valid | string): Broadcast.Consumer;
+		consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;
 		readonly draining: GetPromise<Connection.Goaway>;
 		readonly liveness: Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
