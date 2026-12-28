@@ -18,6 +18,9 @@ const HEIGHT: u32 = 360;
 const FPS: u32 = 15;
 
 /// Start `moq ... import testsrc` on `relay`, small enough for a debug build to encode live.
+///
+/// It inherits stderr, so reap it before the test returns: `kill_on_drop` does not wait for the exit,
+/// and nextest reports a pipe still open after the test as a leak.
 fn publish(relay: &super::Relay, flags: &[&str]) -> Child {
 	super::moq()
 		.args(relay.connect())
@@ -56,7 +59,7 @@ async fn the_pattern_survives_a_relay() {
 	let path = |name: &str| directory.path().join(name);
 	let relay = super::Relay::start(moq_relay::test_config()).await;
 	let duration = format!("--duration={}s", LENGTH.as_secs());
-	let _publisher = publish(&relay, &["--demand", &duration]);
+	let mut publisher = publish(&relay, &["--demand", &duration]);
 	let player = super::moq()
 		.args(relay.connect())
 		.args(["--broadcast", "test.hang", "play", "--delay=1s", "--stretch=0"])
@@ -72,6 +75,7 @@ async fn the_pattern_survives_a_relay() {
 		.spawn()
 		.expect("spawn the player");
 	exits(player).await;
+	publisher.kill().await.expect("kill the publisher");
 
 	let metrics = std::fs::read_to_string(path("out.ndjson")).unwrap();
 	let lines: Vec<serde_json::Value> = metrics
@@ -180,7 +184,7 @@ async fn the_pattern_plays_in_a_terminal() {
 	const COLS: u16 = 80;
 	const ROWS: u16 = 24;
 	let relay = super::Relay::start(moq_relay::test_config()).await;
-	let _publisher = publish(&relay, &["--audio=off"]);
+	let mut publisher = publish(&relay, &["--audio=off"]);
 
 	let (mut controller, terminal) = pty(COLS, ROWS);
 	let player = super::moq()
@@ -229,6 +233,7 @@ async fn the_pattern_plays_in_a_terminal() {
 
 	controller.write_all(b"q").unwrap();
 	let log = exits(player).await;
+	publisher.kill().await.expect("kill the publisher");
 	assert_eq!(
 		log.contains("Playing without sound"),
 		cfg!(not(feature = "play")),
