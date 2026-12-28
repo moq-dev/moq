@@ -25,6 +25,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 - PRs target `main`. In `additive`, `just api-diff --deny --changed=BASE` rejects published API breaks; `breaking` permits them. `release` is what ships (`RELEASE.md`).
 - Never break or drop published wire versions. Unpublished `-wip` versions may change, and the newest and previous relay releases must interoperate during rollouts. Mark temporary non-wire migration shims for deletion at the next bump.
 - Prefer `kodecs-*` crates in `moq-dev/kodecs` for media protocols.
+- When writing or migrating Rattle crates (`rattle/`), file GitHub issues for improvements you want in the Rattle language, compiler, stdlib, or prover on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/moq` crate/PR, concrete use-case, and any workaround).
 - `just check` and `just fix` cover the branch diff. Use the root flake's default dev shell, skipping nested `nix develop --command` when `$QUEST_DEV_SHELL` is this checkout's root and `flake.*`/`rust-toolchain.toml` are unchanged since the shell started; enter any other shell a command calls for.
 
 # Cross-Package Sync
@@ -35,7 +36,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md), check [VISION.md]
 
 # Upstreams & Downstreams
 
-- **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rind`, `kixel-ai/swole`, `kixel-ai/klaw`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
+- **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rattle`, `kixel-ai/snek`, `kixel-ai/rind`, `kixel-ai/swole`, `kixel-ai/klaw`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
 - **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet and dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
 Contributors can use [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) to put `quest` on `PATH`.
