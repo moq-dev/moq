@@ -51,7 +51,7 @@
     # `snek`, which fetches, proves, and translates the Rattle crates under rattle/. No
     # follows: like swole, it builds from the inputs its own CI tested. Bump it with
     # snek.toml, which names the same release (sh/rattle.sh).
-    rattle2.url = "github:kixel-ai/rattle2/snek-v0.2.0";
+    rattle2.url = "github:kixel-ai/rattle2/snek-v0.1.0";
   };
 
   outputs =
