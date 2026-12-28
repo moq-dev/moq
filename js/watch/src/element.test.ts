@@ -20,6 +20,21 @@ const registry = new Registry();
 const globals = stubGlobals({
 	HTMLElement: class extends FakeElement {
 		style = {};
+		#attributes = new Map<string, string>();
+		override getAttribute(name: string) {
+			return this.#attributes.get(name) ?? null;
+		}
+		override setAttribute(name: string, value: string) {
+			this.#attributes.set(name, value);
+		}
+		override removeAttribute(name: string) {
+			this.#attributes.delete(name);
+		}
+		toggleAttribute(name: string, enabled: boolean) {
+			if (enabled) this.setAttribute(name, "");
+			else this.removeAttribute(name);
+		}
+		addEventListener() {}
 		hasAttribute(_name: string): boolean {
 			return false;
 		}
@@ -28,6 +43,7 @@ const globals = stubGlobals({
 		}
 		appendChild(_node: unknown): void {}
 		ownerDocument = {
+			createElement: () => ({}),
 			defaultView: {
 				CSSStyleSheet: class {
 					replaceSync() {}
@@ -35,7 +51,7 @@ const globals = stubGlobals({
 			},
 		};
 		attachShadow() {
-			return { appendChild() {}, adoptedStyleSheets: [] };
+			return { appendChild() {}, adoptedStyleSheets: [], addEventListener() {} };
 		}
 	},
 	customElements: registry,
@@ -55,6 +71,7 @@ afterAll(() => globals[Symbol.dispose]());
 test("importing the entrypoint registers <moq-watch> before the import finishes", () => {
 	require("./element");
 	expect(registry.get("moq-watch")).toBeDefined();
+	expect(registry.get("moq-sync")).toBeDefined();
 });
 
 test("catalog formats refuse unknown values rather than selecting detection", () => {
@@ -420,5 +437,71 @@ test("the notice's Retry button redials the connection in use, the element's own
 		effect.close();
 		el.close();
 		lent.close();
+	}
+});
+
+test("<moq-sync> validates and reflects the shared delay and cap", async () => {
+	const { MoqSync } = await import("./element.ts");
+	const group = new MoqSync();
+	try {
+		expect(group.delay).toBe("auto");
+		expect(() => group.attributeChangedCallback("delay", null, "instant")).toThrow('delay="instant"');
+		for (const cap of ["0ms", "30s", "2"]) {
+			expect(() => group.attributeChangedCallback("cap", null, cap)).toThrow("cap");
+		}
+		group.attributeChangedCallback("cap", null, "2s");
+		group.setAttribute("delay", "instant");
+		group.connectedCallback();
+		await yieldNow();
+		expect(group.getAttribute("delay")).toBe("instant");
+		expect(group.cap).toEqual(Duration.secs(2));
+		group.delay = "auto";
+		await yieldNow();
+		expect(group.getAttribute("delay")).toBe("auto");
+		group.controls.delay.set(Duration.millis(450));
+		group.cap = Duration.secs(5);
+		await yieldNow();
+		expect(group.getAttribute("delay")).toBe("450ms");
+		expect(group.getAttribute("cap")).toBe("5000ms");
+	} finally {
+		group.close();
+	}
+});
+
+test("a refused member plays apart until corrected, and rejoins on remount", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch, MoqSync } = await import("./element.ts");
+	const errors: unknown[] = [];
+	using _globals = stubGlobals({ reportError: (error: unknown) => errors.push(error) });
+	const group = new MoqSync();
+	const watch = new MoqWatch();
+	try {
+		group.connectedCallback();
+		Object.assign(watch, { parentElement: group });
+		watch.delay = "instant";
+		watch.connectedCallback();
+		await yieldNow();
+		const state = watch.sync.out.timeline.peek();
+		expect(state.kind).toBe("apart");
+		expect(watch.getAttribute("out-of-sync")).toBe("");
+		expect(errors).toEqual([state.kind === "apart" && state.error]);
+		watch.delay = "auto";
+		await yieldNow();
+		expect(watch.getAttribute("out-of-sync")).toBeNull();
+		expect(watch.sync.out.timeline.peek().kind).toBe("joined");
+		const first = group.timeline;
+		group.close();
+		await yieldNow();
+		expect(watch.sync.out.timeline.peek().kind).toBe("none");
+		group.connectedCallback();
+		await yieldNow();
+		expect(group.timeline).not.toBe(first);
+		expect(watch.sync.in.timeline.peek()).toBe(group.timeline);
+		watch.disconnectedCallback();
+		await yieldNow();
+		expect(watch.sync.in.timeline.peek()).toBeUndefined();
+	} finally {
+		watch.close();
+		group.close();
 	}
 });

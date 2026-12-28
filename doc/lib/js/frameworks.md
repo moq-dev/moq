@@ -123,6 +123,7 @@ import type Publish from "@moq/publish/element";
 import type PublishSupport from "@moq/publish/support/element";
 import type PublishUI from "@moq/publish/ui";
 import type Watch from "@moq/watch/element";
+import type { MoqSync } from "@moq/watch/element";
 import type WatchSupport from "@moq/watch/support/element";
 import type WatchUI from "@moq/watch/ui";
 import type { DetailedHTMLProps, HTMLAttributes } from "react";
@@ -144,6 +145,7 @@ type SupportProps<T extends WatchSupport | PublishSupport> = ElementProps<T> & {
 declare module "react" {
 	namespace JSX {
 		interface IntrinsicElements {
+			"moq-sync": ElementProps<MoqSync> & { delay?: "auto" };
 			"moq-watch": MediaProps<Watch> & {
 				paused?: boolean;
 				volume?: number;
@@ -185,6 +187,11 @@ After `await customElements.whenDefined("moq-watch")`, use the ref for these set
   registration, and an absent `follow` defaults to true.
 - Assign `Duration` values from `@moq/clock` for `lookahead`, `stretch`, or a fixed delay
   such as `el.delay = Duration.millis(300)`. Only `"auto"` and `"instant"` work as JSX delays.
+
+For [synchronized players](/lib/js/watch#playing-in-step), wait for
+`customElements.whenDefined("moq-sync")` and use the group's ref to set
+`group.cap = Duration.secs(1)` or `group.delay = Duration.millis(200)`.
+The group accepts only `"auto"` as a JSX delay. Its `cap` property requires a `Duration`.
 
 ## Vue & Nuxt
 

@@ -16,8 +16,28 @@ import { Root } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
+import { Timeline } from "@moq/watch";
+import { TimelineDelay } from "@moq/watch";
 import { Video } from "@moq/watch";
 import { Wall } from "@moq/clock";
+
+export class MoqSync extends HTMLElement {
+	constructor();
+	attributeChangedCallback(name: "cap" | "delay", oldValue: null | string, newValue: null | string): void;
+	get cap(): Duration;
+	set cap(value: Duration);
+	close(): void;
+	connectedCallback(): void;
+	readonly controls: {
+		cap: Signal<Duration>;
+		delay: Signal<TimelineDelay>;
+	};
+	get delay(): TimelineDelay;
+	set delay(value: TimelineDelay);
+	disconnectedCallback(): void;
+	static observedAttributes: readonly ["delay", "cap"];
+	get timeline(): Timeline;
+}
 
 export default class extends HTMLElement {
 	constructor();

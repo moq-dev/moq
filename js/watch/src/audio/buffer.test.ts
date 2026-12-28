@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { type Getter, Signal } from "@moq/signals";
+import { Signal } from "@moq/signals";
 import { STRETCH, Sync } from "../sync.ts";
 import { AudioBuffer, Backpressure } from "./buffer.ts";
 import { target } from "./latency.ts";
@@ -553,7 +553,7 @@ function fake(
 	delay: number,
 	props: {
 		bound?: number;
-		clock?: { position(): number | undefined; out: { reference: Getter<number | undefined> } };
+		clock?: { position(): number | undefined; anchor(): number | undefined };
 	} = {},
 ) {
 	const sent: Message[] = [];
@@ -672,7 +672,7 @@ describe("AudioBuffer steering", () => {
 		const reference = new Signal<number | undefined>(0);
 		const clock = started();
 		const { buffer, sent, state, context } = fake(100, {
-			clock: { position: () => now?.asMillis(), out: { reference } },
+			clock: { position: () => now?.asMillis(), anchor: () => reference.peek() },
 		});
 		const report = (time: number, sounding: number, clock: number | undefined) => {
 			context.currentTime = time;
@@ -716,7 +716,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100, {
 			bound: 200,
-			clock: { position: () => position, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => position, anchor: () => 0 },
 		});
 		const signal = new AbortController().signal;
 		try {
@@ -747,7 +747,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state } = fake(100, {
 			bound: 200,
-			clock: { position: () => 3000, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => 3000, anchor: () => 0 },
 		});
 		const signal = new AbortController().signal;
 		try {
@@ -780,7 +780,7 @@ describe("AudioBuffer steering", () => {
 	it("pairs a clock short of media zero at its negative position", () => {
 		const clock = started();
 		const { buffer, sent, state, context } = fake(100, {
-			clock: { position: () => -120, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => -120, anchor: () => 0 },
 		});
 		try {
 			context.currentTime = 1;
@@ -798,7 +798,7 @@ describe("AudioBuffer steering", () => {
 	// Before the output has played anything there is no position to pair the clock with.
 	it("sends no clock until the output reports a position", () => {
 		const { buffer, sent, state } = fake(100, {
-			clock: { position: () => 1000, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => 1000, anchor: () => 0 },
 		});
 		try {
 			state(ms(0), false, 0);
@@ -871,7 +871,7 @@ describe("AudioBuffer steering", () => {
 	])("places the clock at the speaker when the output position is %s", (_, sounding) => {
 		const clock = started();
 		const { buffer, sent, state, context } = fake(300, {
-			clock: { position: () => 5000, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => 5000, anchor: () => 0 },
 		});
 		try {
 			context.baseLatency = 0.01;
@@ -990,7 +990,7 @@ describe("AudioBuffer steering", () => {
 	it("plays and reports the ring at presentation time under a pre-skip", () => {
 		const clock = started();
 		const { buffer, sent, state, context } = fake(100, {
-			clock: { position: () => 5000, out: { reference: new Signal<number | undefined>(0) } },
+			clock: { position: () => 5000, anchor: () => 0 },
 		});
 		try {
 			buffer.decoded(ms(5020), ms(6.5));

@@ -156,6 +156,7 @@ export type PlayerInput = {
 	broadcast: Getter<import("@moq/net").Broadcast.Consumer | undefined>;
 	connection: Getter<Connection | undefined>;
 	origin: Getter<Origin.Reader | undefined>;
+	timeline: Getter<Timeline | undefined>;
 	viewers: Getter<Viewers | undefined>;
 };
 
@@ -175,7 +176,9 @@ export type PlayerProps = FromBroadcast & {
 	viewers?: GetterInit<Viewers | undefined>;
 } & PlayerSettings;
 
-export type PlayerSettings = SignalInputs<Omit<PlayerControls, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: SignalInputs<PlayerControls[K]> };
+export type PlayerSettings = SignalInputs<Omit<PlayerControls, "audio" | "text" | "video" | "viewer">> & { [K in "audio" | "text" | "video" | "viewer"]?: SignalInputs<PlayerControls[K]> } & {
+	timeline?: GetterInit<Timeline | undefined>;
+};
 
 export type PlayerText = {
 	container: Signal<HTMLElement | undefined>;
@@ -209,10 +212,12 @@ export class Sync {
 }
 
 export type SyncInput = {
+	clock: Getter<import("@moq/hang/catalog").Clock | null | undefined>;
 	delay: Getter<Delay>;
 	lookahead: Getter<Duration>;
 	mode: Getter<Mode>;
 	stretch: Getter<Duration>;
+	timeline: Getter<Timeline | undefined>;
 };
 
 export type SyncOutput = {
@@ -220,10 +225,35 @@ export type SyncOutput = {
 	delay: Getter<Duration>;
 	instant: Getter<boolean>;
 	maxDelay: Getter<Duration>;
+	timeline: Getter<TimelineState>;
 	timestamp: Getter<Duration | undefined>;
 };
 
 export type SyncProps = Inputs<SyncInput>;
+
+export class Timeline {
+	constructor(props?: TimelineProps);
+	close(): void;
+	readonly in: Readonlys<TimelineInput>;
+}
+
+export type TimelineDelay = Duration | "auto";
+
+export type TimelineInput = {
+	cap: Getter<Duration>;
+	delay: Getter<TimelineDelay>;
+};
+
+export type TimelineProps = Inputs<TimelineInput>;
+
+export type TimelineState = {
+	error?: Error;
+	kind: "apart";
+} | {
+	kind: "joined";
+} | {
+	kind: "none";
+};
 
 export type Viewers = Pick<Bandwidth.Viewers, "watch">;
 

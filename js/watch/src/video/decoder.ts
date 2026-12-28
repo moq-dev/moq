@@ -311,6 +311,7 @@ export class Decoder {
 		});
 		this.#clock = this.sync.track({
 			target: this.#delay,
+			video: true,
 			lead: this.lead,
 			startup,
 			active: () => {
@@ -689,9 +690,13 @@ export class Decoder {
 		}, BUFFERING);
 	}
 
+	// Only the rendition on screen ends video's timeline: a pending one finishing before its first
+	// picture leaves the active one playing on the shared track.
 	#runEnded(effect: Effect): void {
 		const active = effect.get(this.#active);
-		effect.set(this.#out.ended, active !== undefined && effect.get(active.finish) === "played", false);
+		const played = active !== undefined && effect.get(active.finish) === "played";
+		effect.set(this.#out.ended, played, false);
+		if (played) this.#clock.finish();
 	}
 
 	// Count each stall, and how long it lasted, against the rendition on screen. Each active rendition
@@ -802,8 +807,8 @@ class Rendition {
 
 	// A cold join starts the shared max delay behind the live edge, which is also how late it may fall:
 	// the playout delay when live, and the delay plus the lookahead when buffered, so a reply written in
-	// one burst ahead of its playback starts at its opening. Its subscription and its consumer take the
-	// same delay.
+	// one burst ahead of its playback starts at its opening. A shared timeline rounds up only the
+	// subscription expiry so small changes in other players do not cause wire updates.
 	#delay: Getter<Container.Delay>;
 	// Oldest first while buffered; an update carries a toggle to the live subscription.
 	#order: Getter<Moq.Track.Order>;
@@ -995,7 +1000,7 @@ class Rendition {
 				...props,
 				seek,
 				place: this.#place,
-				delay: this.#delay,
+				delay: new Derived([this.sync.out.maxDelay, this.sync.out.budget], (min, max) => ({ min, max })),
 				order: this.#order,
 			});
 		if (!sub) return;

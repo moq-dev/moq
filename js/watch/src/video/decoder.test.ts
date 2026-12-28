@@ -13,6 +13,7 @@ import { AudioRingBuffer } from "../audio/ring-buffer.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { type Delay, Sync, Track } from "../sync.ts";
+import { Timeline } from "../timeline.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
@@ -257,6 +258,8 @@ async function guardedPlayback(
 		priority,
 		prefill,
 		mode,
+		timeline,
+		clock,
 	}: {
 		fields?: Partial<Catalog.VideoConfig>;
 		backup?: Promise<boolean>;
@@ -265,6 +268,8 @@ async function guardedPlayback(
 		priority?: Signal<number>;
 		prefill?: (track: Moq.Track.Producer) => void;
 		mode?: "dvr";
+		timeline?: Timeline;
+		clock?: Catalog.Clock;
 	} = {},
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
@@ -406,7 +411,7 @@ async function guardedPlayback(
 	const target = new Signal<Target | undefined>(undefined);
 	const source = new Source({ broadcast, target });
 	const delay = new Signal<Delay>(initial ?? (lookahead ? Duration.millis(100) : "instant"));
-	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead), mode });
+	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead), mode, timeline, clock });
 	// History asks for a timed track even though `feeds` supplies its media.
 	if (mode === "dvr") defined(mediaProducer.createTrack("video", { timescale: Moq.Time.Timescale.MILLI }));
 	const enabled = new Signal(true);
@@ -2409,6 +2414,31 @@ describe("Decoder stalls", () => {
 		}
 	});
 
+	it("a pending rendition finishing before its first picture leaves the active one live on the clock", async () => {
+		const { clock, feeds, playback, close } = await cold();
+		// Every track on the clock shares the audio track's class; only video's could finish here.
+		const finish = spyOn(Object.getPrototypeOf(playback.audio), "finish");
+		try {
+			feeds.push(0, sample(0n, 0));
+			await yieldNow();
+			// A quality switch subscribes to a rendition whose publisher finishes before it supplies a picture.
+			playback.switchRendition();
+			await yieldNow();
+			feeds.push(1, undefined);
+			await yieldNow();
+			expect(playback.decoder.out.ended.peek()).toBe(false);
+			expect(finish).not.toHaveBeenCalled();
+			// The active rendition finishing ends video's timeline once its last picture is due.
+			feeds.push(0, undefined);
+			for (let i = 0; i < 12; i++) await clock.advance(100);
+			await waitFor(playback.decoder.out.ended, (ended) => ended);
+			expect(finish).toHaveBeenCalledTimes(1);
+		} finally {
+			finish.mockRestore();
+			await close();
+		}
+	});
+
 	it("a declared end clears a stall already raised and stops its stalled time", async () => {
 		const { clock, feeds, playback, stalls, feedback, close } = await cold();
 		const stalled = () => playback.decoder.out.stats.peek()?.stalled.asMillis() ?? 0;
@@ -3628,6 +3658,68 @@ describe("live decode-ahead backpressure", () => {
 		} finally {
 			feeds.close();
 			playback.close();
+			clock.installed.close();
+		}
+	});
+});
+
+describe("Decoder in a group", () => {
+	// The existing decode-ahead limit keeps the gap to a slower player encoded, including
+	// when a decoder holds its first output for reordering.
+	it.each([
+		["at once", 0],
+		["after a fifth chunk", 4],
+	] as const)("holds a tile's wait for a slower one encoded, a codec answering %s", async (_, deferred) => {
+		const clock = manualAt(1000);
+		const group = new Timeline();
+		const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
+		const slow = new Sync({ timeline: group, clock: zero });
+		const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
+		const feeds = new Feeds();
+		const owed = Array.from({ length: deferred }, (_, i) => (Math.round((i * 1000) / 30) + 3000) * 1000);
+		const playback = await guardedPlayback("legacy", [], owed, false, 0, {
+			initial: "auto",
+			feeds,
+			timeline: group,
+			clock: zero,
+		});
+		// Clones of the poster and the frame on screen share their original GPU surface.
+		const held = () =>
+			new Set(playback.pictures.filter((picture) => !picture.closed).map((picture) => picture.timestamp)).size;
+		const shown = new Set<number>();
+		const unsubscribe = playback.decoder.out.timestamp.subscribe((timestamp) => {
+			if (timestamp !== undefined) shown.add(timestamp.asMillis());
+		});
+		try {
+			let most = 0;
+			const sent: number[] = [];
+			// Six seconds at 30 fps, a keyframe each second: the slow member receives each capture 3 s
+			// after the tile does.
+			for (let i = 0; i < 180; i++) {
+				const ms = Math.round((i * 1000) / 30);
+				feeds.push(0, sample(BigInt(Math.floor(i / 30)), (ms + 3000) * 1000, i % 30 === 0));
+				sent.push(ms + 3000);
+				behind.received(Duration.millis(ms));
+				await clock.advance(1000 / 30);
+				most = Math.max(most, held());
+			}
+			expect(playback.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+			expect(playback.sync.out.delay.peek().asMillis()).toBeGreaterThan(2900);
+			// It plays on: past its first picture by the 3 s it waited less the 6 s it received.
+			expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBeGreaterThan(5500);
+			// Four parked plus one displayed, including a codec emitting five at once on startup.
+			expect(most).toBe(5);
+			// Every frame from its first picture on presented in turn: decoding later drops none.
+			const last = Math.max(...shown);
+			expect([...shown].sort((a, b) => a - b)).toEqual(
+				sent.filter((ms) => ms >= Math.min(...shown) && ms <= last),
+			);
+		} finally {
+			unsubscribe();
+			feeds.close();
+			playback.close();
+			slow.close();
+			group.close();
 			clock.installed.close();
 		}
 	});

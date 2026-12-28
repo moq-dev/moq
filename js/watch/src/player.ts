@@ -3,7 +3,7 @@ import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
-import { Effect, type Getter, type GetterInit, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
+import { Effect, type Getter, type GetterInit, getter, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
 import { Rewind } from "./archive.ts";
 import * as Audio from "./audio/index.ts";
 import type { Broadcast, BroadcastReader, CatalogFormat } from "./broadcast.ts";
@@ -12,6 +12,7 @@ import { hasTail, videoEnabled } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom, type Viewers } from "./from.ts";
 import { type Delay, type Mode, STRETCH, Sync, validateDelay } from "./sync.ts";
 import * as Text from "./text/index.ts";
+import type { Timeline } from "./timeline.ts";
 import * as Video from "./video/index.ts";
 import { holdViewer } from "./viewer.ts";
 
@@ -25,6 +26,8 @@ export type PlayerInput = {
 	broadcast: Getter<Moq.Broadcast.Consumer | undefined>;
 	/** Where the player claims its slice of the receive estimate: the connection's, or the ones given. */
 	viewers: Getter<Viewers | undefined>;
+	/** Shared live playhead, aligned through each broadcast's catalog `sync.clock`. */
+	timeline: Getter<Timeline | undefined>;
 };
 
 /** The player's writable settings: set one any time, or pass a Signal to share it. */
@@ -129,6 +132,9 @@ export type PlayerText = {
  */
 export type PlayerSettings = SignalInputs<Omit<PlayerControls, "video" | "audio" | "viewer" | "text">> & {
 	[K in "video" | "audio" | "viewer" | "text"]?: SignalInputs<PlayerControls[K]>;
+} & {
+	/** Link players by passing the same timeline to each. Omit it to play independently. */
+	timeline?: GetterInit<Timeline | undefined>;
 };
 
 /** Constructor options for {@link Player}: one source, and its settings. */
@@ -190,7 +196,7 @@ export class Player {
 	 * see `out.broadcast`.
 	 */
 	readonly broadcast: Broadcast;
-	/** Shared audio, video, and caption clock. */
+	/** This player's audio, video, and caption clock, which links to the `timeline` input when set. */
 	readonly sync: Sync;
 	/** Selected caption rendition. */
 	readonly text: Text.Source;
@@ -221,7 +227,7 @@ export class Player {
 
 	constructor(props: PlayerProps) {
 		const { held, ...source } = resolveFrom(props);
-		this.in = source;
+		this.in = { ...source, timeline: getter(props.timeline) };
 		const delay = Signal.from(props.delay ?? "auto");
 		validateDelay(delay.peek());
 		const controls: PlayerControls = {
@@ -266,6 +272,13 @@ export class Player {
 			delay: controls.delay,
 			lookahead: controls.lookahead,
 			stretch: controls.stretch,
+			timeline: this.in.timeline,
+			// The live root catalog places every rendition, including those from includes.
+			// Distinguish a known missing clock from a catalog still on the way.
+			clock: this.#signals.computed((effect) => {
+				const catalog = effect.get(this.broadcast.out.catalog);
+				return catalog === undefined ? undefined : (catalog.sync?.clock ?? null);
+			}),
 		});
 		this.#signals.cleanup(() => this.sync.close());
 

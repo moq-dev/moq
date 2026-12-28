@@ -31,3 +31,5 @@ for await (const { value: root } of Catalog.watch(broadcast)) {
 	const captured = Catalog.wallClockTime(clock, Math.floor(frame.timestamp.asMicros()), 1_000_000);
 }
 ```
+
+To align live broadcasts on the same page, pass a shared [`Watch.Timeline`](/lib/js/watch#playing-in-step) to their players. Each uses its own catalog clock to place its frames.

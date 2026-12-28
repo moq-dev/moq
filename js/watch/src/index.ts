@@ -32,6 +32,14 @@ export { type Delay, type Mode, Sync, type SyncInput, type SyncOutput, type Sync
 export * as Text from "./text/index.ts";
 /** Thumbnail rendition selection and still reading. */
 export * as Thumbnail from "./thumbnail.ts";
+/** One wall-clock timeline several players share, as a camera wall. */
+export {
+	Timeline,
+	type TimelineDelay,
+	type TimelineInput,
+	type TimelineProps,
+	type TimelineState,
+} from "./timeline.ts";
 /** Video rendition selection, decoding, and rendering. */
 export * as Video from "./video/index.ts";
 

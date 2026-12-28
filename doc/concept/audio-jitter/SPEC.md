@@ -82,6 +82,14 @@ lets through.
 A frame the container will later discard *is* observed, which is also correct:
 it arrived, and when it arrived is the measurement.
 
+For [synchronized browser players](/lib/js/watch#playing-in-step), a small
+change in one player's target can move every player's delay. To avoid a
+subscription update from each one, the upstream expiry uses a budget rounded
+up in 1.5× steps starting at 100 ms. It drops only after the delay falls two
+steps below the current budget. This can fetch extra groups. Audio applies
+its own playback and observation allowances to that budget. Local consumers
+keep the exact deadlines, and the join still starts at the actual delay.
+
 ## Units and clocks
 
 Two implementations that disagree here produce different targets from the same
@@ -502,6 +510,11 @@ correct *immediately*, before the estimator has seen a full batch, which
 is the one thing a measurement cannot be.
 
 ## Across renditions
+
+Browser players on a shared `Timeline` use each catalog's `sync.clock` to put
+their media timestamps on the same capture clock. The group playhead paces
+all joined players directly. Each player's arrival reference and target tell
+the group which capture instants it can present within its delay cap.
 
 Every track plays from one clock, anchored on the earliest lateness any track
 has shown. The estimator measures each track against its own fastest frame, so a

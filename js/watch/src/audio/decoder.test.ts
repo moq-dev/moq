@@ -10,6 +10,7 @@ import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
+import { Timeline } from "../timeline.ts";
 import { observeIndicators } from "../ui/indicators.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
@@ -351,7 +352,7 @@ function feed() {
 	};
 }
 
-async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Container.MAX_AGE) {
+async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Container.MAX_AGE, timeline?: Timeline) {
 	// These cases test timeline handover after the optional decoder has loaded.
 	if (cmaf) await import("@moq/hang/cmaf");
 	const { push, finish, reading, buffered: queued } = feed();
@@ -410,12 +411,18 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	const source = new Source({ broadcast });
 	const lookahead = new Signal(Duration.millis(buffered ? 1000 : 0));
 	const stretch = new Signal(STRETCH);
-	const sync = new Sync({ delay, lookahead, stretch });
+	const sync = new Sync({
+		delay,
+		lookahead,
+		stretch,
+		timeline,
+		clock: timeline && Catalog.ClockSchema.parse({ wall: 0 }),
+	});
 	// The decoder's own switch, which a mute or pause turns off.
 	const decoding = new Signal(true);
 	const decoder = new Decoder({ source, sync, enabled: decoding });
 	await waitFor(reading, Boolean);
-	if (Duration.is(initial)) await waitFor(sync.out.delay, (value) => value.eq(initial));
+	if (!timeline && Duration.is(initial)) await waitFor(sync.out.delay, (value) => value.eq(initial));
 
 	// Enough frames to get past the legacy decoder's warm-up, so a handover would truncate.
 	const play = async (count = 6) => {
@@ -3011,6 +3018,55 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 	} finally {
 		remove.close();
 		playback.close();
+	}
+});
+
+it("keeps the ordered audio subscription steady as the group delay moves within one budget step", async () => {
+	const delay = new Signal(Duration.millis(140));
+	const timeline = new Timeline({ delay });
+	const subscribe = spyOn(Moq.Track.Consumer.prototype, "subscribe");
+	const playback = await play("auto", false, false, Container.MAX_AGE, timeline);
+	try {
+		await playback.play(12);
+		// The group uses a fixed delay, so the local auto mode opens no observer.
+		expect(subscribe).toHaveBeenCalledTimes(1);
+		const reader = subscribe.mock.results[0].value;
+		if (!(reader instanceof Moq.Track.Subscriber)) throw new Error("no audio subscription");
+		const asked = () => liveMax(reader.subscription.peek());
+		const budget = playback.sync.out.budget.peek();
+		expect(budget).toEqual(Duration.millis(150));
+		expect(asked()).toEqual(budget.add(STRETCH));
+		delay.set(Duration.millis(130));
+		await waitFor(playback.sync.out.delay, (value) => value.eq(delay.peek()));
+		await yieldNow();
+		expect(asked()).toEqual(budget.add(STRETCH));
+	} finally {
+		subscribe.mockRestore();
+		playback.close();
+		timeline.close();
+	}
+});
+
+// The coarse bound a group member asks upstream for moves with the group, but the ring's terms don't
+// depend on it: a change of it alone sends the ring no new latency, which would restart its smoothing.
+it("sends the ring no new latency when only the upstream bound moves", async () => {
+	const playback = await play(Duration.millis(100));
+	try {
+		await playback.play(12);
+		const worklet = worklets.at(-1);
+		if (!worklet) throw new Error("no worklet");
+		const post = worklet.port.postMessage;
+		let latencies = 0;
+		worklet.port.postMessage = (msg: Message) => {
+			if (msg.type === "latency") latencies++;
+			post(msg);
+		};
+		(playback.sync.out.budget as Signal<Duration>).set(Duration.millis(1500));
+		await yieldNow();
+		expect(latencies).toBe(0);
+	} finally {
+		playback.close();
+		await yieldNow();
 	}
 });
 

@@ -6,6 +6,7 @@ import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Player } from "./player.ts";
+import { Timeline } from "./timeline.ts";
 import type * as Video from "./video/index.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
@@ -16,6 +17,29 @@ beforeEach(() => {
 });
 afterEach(() => {
 	installed.close();
+});
+
+test("Player links to a timeline through its catalog clock, and plays apart without one", async () => {
+	const origin = new Origin.Producer();
+	const group = new Timeline();
+	const clock = { wall: Catalog.u53(1_000_000), timescale: 1_000_000 };
+	const timed = new Player({ origin, catalogFormat: "manual", catalog: { sync: { clock } }, timeline: group });
+	const untimed = new Player({ origin, catalogFormat: "manual", catalog: {}, timeline: group });
+	const alone = new Player({ origin, catalogFormat: "manual", catalog: { sync: { clock } } });
+	try {
+		await yieldNow();
+		expect(timed.sync.in.clock.peek()).toEqual(clock);
+		expect(timed.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+		// A catalog without a clock plays apart at once, before it subscribes at the group's delay.
+		expect(untimed.sync.in.clock.peek()).toBeNull();
+		expect(untimed.sync.out.timeline.peek()).toEqual({ kind: "apart" });
+		expect(alone.sync.in.timeline.peek()).toBeUndefined();
+		expect(alone.sync.out.timeline.peek()).toEqual({ kind: "none" });
+	} finally {
+		for (const player of [timed, untimed, alone]) player.close();
+		group.close();
+		origin.close();
+	}
 });
 
 test.each(["table", "consumer", "structural"] as const)("Player borrows a %s origin", async (role) => {

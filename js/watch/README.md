@@ -82,6 +82,7 @@ The simplest way to watch a stream:
 | `captions`       | string                     | off           | Text rendition to render. |
 | `catalog-format` | hang, msf, manual          | auto-detected | The catalog format; detected from the name suffix unless set. |
 | `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. Deprecated: 0.23.0 replaces it with `feedback`. |
+| `out-of-sync`    | boolean, set by the player | -             | Present while the player sits in a `<moq-sync>` but plays alone, out of step with it (see Playing in step). Read-only: the page styles it. |
 
 Set `mode="dvr"` on the element or pass `mode: "dvr"` to `Player` for a recording.
 Playback starts at the retained opening even when earlier groups have been pruned.
@@ -132,6 +133,15 @@ position relative to the viewport:
 - `always`: always download video, regardless of the canvas position or tab visibility.
 
 Only the distance mode suspends video while the tab is hidden; `always` keeps downloading.
+
+### Playing in step
+
+Wrap several `<moq-watch>` in a `<moq-sync>` to show the same capture instant in each, aligned
+through every broadcast's catalog `sync.clock`. It takes `delay` (`auto` or a duration, default
+`auto`) and `cap` (a duration, default `10s`). A member that can't stay in step within the cap, or
+plays media without a `sync.clock`, plays alone and carries an `out-of-sync` attribute. In
+JavaScript, pass one `Timeline` as each `Player`'s `timeline`, and read `player.sync.out.timeline`. See the
+[guide](https://doc.moq.dev/lib/js/watch#playing-in-step) for clock errors, refusals, and styling.
 
 ## JavaScript API
 
@@ -210,6 +220,7 @@ The player's corners are rounded by default. Set `border-radius` on the element 
 - **WebCodecs decoding**: Hardware-accelerated video and audio decoding
 - **Reactive state**: All properties are signals from `@moq/signals`
 - **Latency control**: A delay target plus optional buffering for future-dated frames
+- **Synchronized walls**: `<moq-sync>` plays sibling broadcasts on one wall-clock timeline
 - **Quality selection**: Switch between available renditions
 - **Custom tracks**: Unknown catalog sections pass through, and `broadcast.out.active` subscribes your own tracks
 

@@ -1,7 +1,34 @@
+import { Duration } from "@moq/clock";
+import { type Getter, Signal } from "@moq/signals";
+import type MoqWatch from "../../element.ts";
+import type { Delay, TimelineState } from "../../index.ts";
+
+/** A joined player whose controls keep the viewer's own delay until it plays apart. */
+export function delayControls(initial: Delay) {
+	const timeline = new Signal<TimelineState>({ kind: "joined" });
+	const delay = new Signal(initial);
+	const out: { timeline: Getter<TimelineState>; delay: Getter<Duration> } = {
+		timeline,
+		delay: new Signal(Duration.millis(300)),
+	};
+	const watch = {
+		controls: { delay },
+		sync: { out },
+		get delay() {
+			return delay.peek();
+		},
+		set delay(value: Delay) {
+			delay.set(value);
+		},
+	} as MoqWatch;
+	return { watch, timeline };
+}
+
 /** The few element features the overlay components build their markup from, without a DOM. */
 class FakeNode extends EventTarget {
 	children: FakeNode[] = [];
 	className = "";
+	disabled = false;
 	textContent = "";
 	style: Record<string, string> = {};
 	dataset: Record<string, string> = {};

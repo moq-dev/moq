@@ -271,6 +271,8 @@ export class Decoder {
 	// warmup reaches the start further back, to the media the decoder primes on. The subscription
 	// keeps groups longer than this as it joins: see subscribeMedia.
 	#delay = new Signal<Container.Delay>({});
+	// The same live join with a coarser expiry while following a group.
+	#upstream = new Signal<Container.Delay>({});
 
 	// The codec's frame duration: the catalog constant, refined by each frame's own duration.
 	#frame = new Signal<Duration | undefined>(undefined);
@@ -483,16 +485,24 @@ export class Decoder {
 		const join = budget.maxDelay;
 		const floor = join.saturatingSub(delay).isZero() ? Duration.ZERO : join;
 		// Expiry is relative to the live edge. Drop the late allowance on a stall, keeping on-time audio.
-		const readMax = holeWait(held, effect.get(this.#starved) ? Duration.ZERO : bound(budget)).max(floor);
+		const allowance = effect.get(this.#starved) ? Duration.ZERO : bound(budget);
+		const readMax = holeWait(held, allowance).max(floor);
 		// Keep the wider observer subscription separate from the playback deadline. The consumer
 		// must not retain an open group for the estimator's two-second observation window.
-		const observeMax = isAutoDelay(effect.get(this.sync.in.delay)) ? maxDelay(budget) : readMax;
+		// Coarsen the upstream expiry only. Keep the reader's precise hole deadline and the
+		// ring's latency independent of changes to the subscription budget.
+		const upstream = effect.get(this.sync.out.budget);
+		const wire = { delay: upstream.saturatingSub(join.saturatingSub(delay)), maxDelay: upstream };
+		const wireMax = holeWait(ring?.held(wire.delay) ?? wire.delay, allowance).max(floor);
+		const observeMax = isAutoDelay(effect.get(this.sync.policy)) ? maxDelay(wire) : readMax;
 		this.#delay.set({ min: join, max: readMax });
+		this.#upstream.set({ min: join.min(readMax), max: wireMax });
 		this.#observeMaxDelay.set(observeMax);
 		this.#readMaxDelay.set(readMax);
 	}
 
-	// The shared delay and max delay, and the stretch threshold the ring skips past.
+	// The shared delay and max delay, and the stretch threshold the ring skips past. Not the coarse
+	// bound asked upstream, which the ring's terms don't depend on.
 	#budget(effect: Effect): { delay: Duration; maxDelay: Duration; stretch: Duration } {
 		return {
 			delay: effect.get(this.sync.out.delay),
@@ -712,7 +722,7 @@ export class Decoder {
 		if (phase.kind === "failed") {
 			const selected = broadcast ? effect.get(broadcast.out.active)?.closed : undefined;
 			const limit = phase.failure.maxAge;
-			const delay = limit && effect.get(this.sync.in.delay);
+			const delay = limit && effect.get(this.sync.policy);
 			if (
 				(limit && (!Duration.is(delay) || !delay.gt(limit))) ||
 				failureMoved(phase.failure, { broadcast: selected, media: active?.closed, track, identity: key })
@@ -813,7 +823,7 @@ export class Decoder {
 				subscribeMedia(run, {
 					...props,
 					place,
-					delay: this.#delay,
+					delay: this.#upstream,
 					warmup: priming,
 					order,
 				});
@@ -829,7 +839,7 @@ export class Decoder {
 					const maxAge = info?.maxAge;
 					if (!maxAge || run.abort.aborted) return;
 					run.run((check) => {
-						const delay = check.get(this.sync.in.delay);
+						const delay = check.get(this.sync.policy);
 						if (!isAutoDelay(delay) && Duration.is(delay) && delay.gt(maxAge)) {
 							fail(
 								new RangeError(`playout delay ${delay.asMillis()}ms exceeds the track's max age`),
@@ -845,7 +855,7 @@ export class Decoder {
 			const observer = new Signal<Moq.Track.Subscriber | undefined>(undefined);
 			if (!history)
 				run.run((obs) => {
-					if (!isAutoDelay(obs.get(this.sync.in.delay))) return;
+					if (!isAutoDelay(obs.get(this.sync.policy))) return;
 					// One opened after the read caught up observes from what is being read, since its wider
 					// max would otherwise reach back for audio already played.
 					const caught = place.peek()?.settled ? attempt.reached : undefined;
@@ -1299,7 +1309,9 @@ export class Decoder {
 		const end = written();
 		this.#declare(end ?? 0);
 		if (end !== undefined) await this.#track.wait(Duration.micros(end), effect.abort);
-		if (!effect.abort.aborted) this.#finish.set("played");
+		if (effect.abort.aborted) return;
+		this.#finish.set("played");
+		this.#track.finish();
 	}
 
 	// Declare where the publisher's audio ends on the ring, at `end` in microseconds.

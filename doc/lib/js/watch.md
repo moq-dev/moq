@@ -40,8 +40,9 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `catalog-format` | `"hang"`, `"msf"`, or `"manual"` (auto-detected from name by default). |
 | `versions` | Comma-separated protocol version override. |
 | `echo` | Viewer name for publishing playback [feedback](/concept/stats#media-reports) when solicited by the catalog. Deprecated: 0.23.0 replaces it with `feedback`. |
+| `out-of-sync` | Read-only. Set when a player inside [`<moq-sync>`](#playing-in-step) plays independently. |
 
-Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens). Check `el.broadcast.out.status` (`connecting`, `offline`, `loading`, `live`, `error`, `unsupported`) and `el.video.out.error` / `el.audio.out.error` for state.
+Every setting mirrors a reactive JS property. Removing `<moq-watch>` suspends it; call `el.close()` to tear it down permanently. Assign `el.connection = sharedConnection` to share an existing `Moq.Connection` (for example one managing rotating tokens). Check `el.broadcast.out.status` (`connecting`, `offline`, `loading`, `live`, `error`, `unsupported`) and `el.video.out.error` / `el.audio.out.error` for state.
 
 ## WebGPU or Canvas2D
 
@@ -58,6 +59,40 @@ A failed video decoder restarts at the next keyframe. If it fails again, automat
 ## Feedback
 
 When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). You can also read the same metrics locally via `player.feedback()` and grade them with `Hang.Health.viewer`.
+
+## Playing in step
+
+Import `@moq/watch/element` and wrap the players in `<moq-sync>` to show the same capture instant across cameras.
+
+```html
+<moq-sync cap="1s" style="display: grid; grid-template-columns: 1fr 1fr">
+    <moq-watch url="https://relay.example.com/anon" name="site/gate.hang" muted><canvas></canvas></moq-watch>
+    <moq-watch url="https://relay.example.com/anon" name="site/yard.hang" muted><canvas></canvas></moq-watch>
+</moq-sync>
+```
+
+The nearest enclosing `<moq-sync>` groups players, including those in slots and shadow roots. It uses `display: contents` by default. Each broadcast's [`sync.clock`](/lib/js/hang#wall-clock) maps media timestamps to capture times. The publishers' clocks must agree. The viewer's wall clock never enters the comparison.
+
+The group replaces each member's delay, including automatic bounds, while they play together. With `delay="auto"` (the default), each player contributes its own jitter and presentation costs. A fixed duration like `delay="200ms"` replaces those costs. Faster paths hold the additional time needed to match slower ones. Each player keeps its own mute control.
+
+`cap` limits how far each player can trail its fastest arrival. Choose a positive duration up to the default of 10 seconds. The group picks the earliest playhead that fits the most players, favoring players already in step and then the first linked in a tie. An inaccurate publisher clock can shift playback within this cap. Suspended tiles stop holding the playhead back, and new arrivals can join without waiting for the whole group.
+
+A player missing a clock or outside the cap plays at its own delay and carries `out-of-sync` until it can rejoin. DVR mode, `delay="instant"` and nonzero `lookahead` are incompatible with the shared live clock. These players also play independently and report an error. A group delay larger than its cap prevents everyone from joining.
+
+For [programmatic playback](#without-the-element), pass the same `timeline` to each player, or use the element's `timeline` property to join an existing group.
+
+```ts
+import * as Moq from "@moq/net";
+import * as Watch from "@moq/watch";
+
+const timeline = new Watch.Timeline({ cap: Watch.Clock.Duration.secs(1) });
+const players = ["site/gate.hang", "site/yard.hang"].map((name, index) =>
+    new Watch.Player({ connection, name: Moq.Path.from(name), timeline, video: { canvas: canvases[index] } }),
+);
+// When done, close each player and then call timeline.close().
+```
+
+Read `player.sync.out.timeline` for the current state. Its `kind` is `joined` when the group delay applies (including startup), `apart` when the player runs independently within the group, or `none` without an open timeline. An `apart` state includes an `error` if the settings conflict. Closing a timeline releases its members to play independently.
 
 ## Binding from a framework
 
