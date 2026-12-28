@@ -30,6 +30,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
 | `paused`, `muted`, `volume` | Playback controls. |
 | `mode`, `archive` | `"live"` (default) or `"dvr"` to pause and seek, and the name of an archive for older history; see [Rewinding](#rewinding). |
+| `speed` | How fast [DVR playback](#playback-speed) moves: any positive finite number, `1` by default. Silent at any other speed. |
 | `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). Bound automatic delay with `delay-min` and `delay-max`. |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
@@ -268,6 +269,17 @@ el.mode = "live"; // back to the live edge
 ```
 
 `seek` takes a wall-clock `Clock.Wall`, placed by the catalog's `sync.clock`, or a media time as a `Clock.Duration` on the timeline `el.sync.now()` reports. The clock also aligns an archive whose timeline differs from the live one; without a clock on both, they are taken to share one. `el.out.broadcast` is the broadcast being played.
+
+## Playback speed
+
+In DVR mode, `speed` on `<moq-watch>` (`controls.speed` on it and on `Watch.Player`) sets how fast the playhead moves, without jumping when it changes. Audio downloads and plays only at `1`. `<moq-watch-ui>` offers a speed picker in its settings.
+
+- **Up to 4x** plays every picture, reading further ahead and taking a lighter rendition when bandwidth or the decoder falls short.
+- **Faster, or when even the lightest rendition can't keep up,** shows up to four pictures a second along the playhead: stills from the catalog's `thumbnail` track, or keyframes of the lightest rendition where no still covers it.
+
+A fast playhead that reaches the live edge, or the end of a finished recording, continues at normal speed with audio. `speed` keeps the value you set, and applies again after a seek, another broadcast or a new `speed`.
+
+Fast playback expects `moq-lite-07` (the default). An older relay can't send timestamps without their media, so finding the live edge there also downloads media the playhead passes over. It also doesn't say where the newest group stands, so speeding up within that group can step back to its start and return to normal speed early.
 
 ## Hosted assets
 

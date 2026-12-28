@@ -167,6 +167,7 @@ export type PlayerControls = {
 	mode: Signal<Mode>;
 	name: Signal<Path.Valid>;
 	paused: Signal<boolean>;
+	speed: Signal<number>;
 	stretch: Signal<Duration>;
 	text: Readonly<PlayerText>;
 	video: Readonly<PlayerVideo>;

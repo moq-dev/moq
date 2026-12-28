@@ -209,6 +209,36 @@ test("bounded delay properties and attributes use separate duration attributes",
 	}
 });
 
+test("speed is an attribute shared with the controls, positive and finite", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	expect(MoqWatch.observedAttributes).toContain("speed");
+	const el = new MoqWatch();
+	const reflected: [string, string | null][] = [];
+	el.setAttribute = (name, value) => void reflected.push([name, value]);
+	el.removeAttribute = (name) => void reflected.push([name, null]);
+	try {
+		expect(el.speed).toBe(1);
+		for (const value of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => (el.speed = value)).toThrow("speed");
+		}
+		el.attributeChangedCallback("speed", null, "2.5");
+		expect([el.speed, el.controls.speed.peek()]).toEqual([2.5, 2.5]);
+		for (const value of ["", "fast", "0", "-1", "Infinity", "2x"]) {
+			expect(() => el.attributeChangedCallback("speed", "2.5", value)).toThrow("speed");
+			expect(el.speed).toBe(2.5);
+		}
+		// Correcting the markup accepts it again.
+		el.attributeChangedCallback("speed", "2x", null);
+		expect(el.speed).toBe(1);
+		el.controls.speed.set(8);
+		await yieldNow();
+		expect(reflected).toContainEqual(["speed", "8"]);
+	} finally {
+		el.close();
+	}
+});
+
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");

@@ -3,19 +3,31 @@ import type { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
-import { Effect, type Getter, type GetterInit, getter, type Readonlys, Signal, type SignalInputs } from "@moq/signals";
+import {
+	Derived,
+	Effect,
+	type Getter,
+	type GetterInit,
+	getter,
+	type Readonlys,
+	Signal,
+	type SignalInputs,
+} from "@moq/signals";
 import { Rewind } from "./archive.ts";
 import * as Audio from "./audio/index.ts";
 import type { Broadcast, BroadcastReader, CatalogFormat } from "./broadcast.ts";
+import { type Edge, watchEdge } from "./edge.ts";
 import { collect } from "./feedback.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
 import { type FromBroadcast, type FromConnection, type FromOrigin, resolveFrom, type Viewers } from "./from.ts";
 import { observeQuality, type PlayerQuality } from "./quality.ts";
 import { observeState, type PlayerState } from "./state.ts";
-import { type Delay, type Mode, STRETCH, Sync, validateDelay } from "./sync.ts";
+import { checkSpeed, type Delay, type Mode, STRETCH, Sync, validateDelay, WHOLE_GROUP_SPEED } from "./sync.ts";
 import * as Text from "./text/index.ts";
+import * as Thumbnail from "./thumbnail.ts";
 import type { Timeline } from "./timeline.ts";
 import * as Video from "./video/index.ts";
+import { Skimmer } from "./video/skim.ts";
 import { holdViewer } from "./viewer.ts";
 
 /** Where a player reads from, whichever source it was given. */
@@ -51,6 +63,16 @@ export type PlayerControls = {
 	paused: Signal<boolean>;
 	/** Start at the live edge (default) or the oldest retained media on timed tracks. */
 	mode: Signal<Mode>;
+	/**
+	 * How fast DVR playback advances, positive and finite (default: 1). Live playback ignores it.
+	 *
+	 * Audio stops at any speed but 1. Video plays whole up to 4x, on a lighter rendition when the link
+	 * or decoder can't keep up; past that, or when no rendition can, it shows the catalog's thumbnail
+	 * stills along the playhead, or a keyframe of the smallest rendition where no still covers it.
+	 * Faster playback that catches up with the live edge or the end plays on at 1 until this changes,
+	 * or a seek, mode change or another broadcast moves the playhead.
+	 */
+	speed: Signal<number>;
 	/**
 	 * Path of a broadcast holding this one's history past the live broadcast's max age, relative to the
 	 * origin. DVR playback reads it for the times the live broadcast's cache let go of. Unused when
@@ -181,6 +203,9 @@ export type PlayerOutput = {
 
 export type { PlayerSecondaryError, PlayerState } from "./state.ts";
 
+// The live edge or end playback caught up with: the speed asked for then, and the timeline it played.
+type Caught = { speed: number; origin: number };
+
 /**
  * Owns the broadcast, synchronized media pipelines, and their download policy.
  *
@@ -224,9 +249,17 @@ export class Player {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<PlayerOutput>;
 
-	#videoEnabled = new Signal(false);
+	// Whether to show video, which skimming does without downloading it whole.
+	#videoWanted = new Signal(false);
+	#videoTarget = new Signal<Video.Target | undefined>(undefined);
 	#videoRate = new Signal<number | undefined>(undefined);
 	#audioEnabled = new Signal(false);
+	#speed = new Signal(1);
+	#caught = new Signal<Caught | undefined>(undefined);
+	#skimming = new Signal(false);
+	// Whether media is left past the playhead while a speed other than 1 leaves some of it undownloaded.
+	#rest = new Signal<"ahead" | "over" | undefined>(undefined);
+	#videoEnabled = new Derived([this.#videoWanted, this.#skimming], (wanted, skimming) => wanted && !skimming);
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
 	#starved = new Signal(false);
@@ -241,6 +274,8 @@ export class Player {
 		this.in = { ...source, timeline: getter(props.timeline) };
 		const delay = Signal.from(props.delay ?? "auto");
 		validateDelay(delay.peek());
+		const speed = Signal.from(props.speed ?? 1);
+		checkSpeed(speed.peek());
 		const controls: PlayerControls = {
 			name: Signal.from(props.name ?? Path.empty()),
 			enabled: Signal.from(props.enabled ?? true),
@@ -249,6 +284,7 @@ export class Player {
 			catalog: Signal.from(props.catalog),
 			paused: Signal.from(props.paused ?? false),
 			mode: Signal.from(props.mode ?? "live"),
+			speed,
 			archive: Signal.from(props.archive),
 			delay,
 			lookahead: Signal.from(props.lookahead ?? Duration.ZERO),
@@ -280,6 +316,7 @@ export class Player {
 
 		this.sync = new Sync({
 			mode,
+			speed: this.#speed,
 			delay: controls.delay,
 			lookahead: controls.lookahead,
 			stretch: controls.stretch,
@@ -292,6 +329,14 @@ export class Player {
 			}),
 		});
 		this.#signals.cleanup(() => this.sync.close());
+		this.#signals.run((effect) => {
+			const requested = checkSpeed(effect.get(speed));
+			const caught = effect.get(this.#caught);
+			const dvr = effect.get(mode) === "dvr";
+			const held = caught?.speed === requested && caught.origin === effect.get(this.sync.origin).id;
+			if (!held) this.#caught.set(undefined);
+			this.#speed.set(dvr && !held ? requested : 1);
+		});
 
 		this.#rewind = new Rewind({
 			origin: source.origin,
@@ -303,16 +348,17 @@ export class Player {
 			tail: this.#tail,
 			sync: this.sync,
 			starved: this.#starved,
-			media: { video: this.#videoEnabled, audio: this.#audioEnabled, audioTarget: controls.audio.target },
+			media: { video: this.#videoWanted, audio: this.#audioEnabled, audioTarget: controls.audio.target },
 			ended: this.#ended,
 		});
 		this.#signals.cleanup(() => this.#rewind.close());
 		this.broadcast = this.#rewind.live;
 		const playing = this.#rewind.playing;
 
+		this.#videoTarget.set(controls.video.target.peek());
 		const videoSource = new Video.Source({
 			broadcast: playing,
-			target: controls.video.target,
+			target: this.#videoTarget,
 			rate: this.#videoRate,
 		});
 		const audioSource = new Audio.Source({
@@ -335,7 +381,9 @@ export class Player {
 		});
 		const identity = this.#signals.computed((effect) => effect.get(effect.get(playing).out.active)?.closed);
 		this.#signals.run((effect) => {
-			if (effect.get(mode) === "dvr" && effect.get(identity)) this.sync.reset();
+			if (effect.get(mode) !== "dvr" || !effect.get(identity)) return;
+			this.sync.reset();
+			this.#caught.set(undefined);
 		});
 
 		this.video = new Video.Decoder({
@@ -355,10 +403,57 @@ export class Player {
 			this.audio.close();
 		});
 
+		this.#signals.run((effect) => this.#runEdge(effect, effect.get(playing), videoSource, audioSource));
+
+		// Video that can't keep up with a fast playhead gives way to a smaller rendition, then to skimming.
+		const strain = this.#signals.computed((effect) => {
+			const strained = effect.get(this.video.strained);
+			if (strained === undefined) return undefined;
+			// A later catalog may not offer it any more.
+			if (!Object.hasOwn(effect.get(videoSource.out.available), strained)) return undefined;
+			return { pixels: videoSource.under(effect, strained, effect.get(controls.video.target)) };
+		});
+		this.#signals.run((effect) => {
+			const target = effect.get(controls.video.target);
+			const pixels = effect.get(strain)?.pixels;
+			this.#videoTarget.set(
+				pixels === undefined ? target : { ...target, pixels: Math.min(target?.pixels ?? pixels, pixels) },
+				// The caller may have changed the same object in place.
+				true,
+			);
+		});
+
+		const stills = new Thumbnail.Source({ broadcast: playing, target: this.video.out.display });
+		this.#signals.cleanup(() => stills.close());
+		this.#signals.run((effect) => {
+			const strained = effect.get(strain);
+			const fast =
+				effect.get(this.#speed) > WHOLE_GROUP_SPEED ||
+				(strained !== undefined && strained.pixels === undefined);
+			// Playback starts, and restarts after a seek, on video, which anchors the clock.
+			const skimming =
+				fast &&
+				effect.get(this.sync.mode) === "dvr" &&
+				effect.get(this.sync.anchored) &&
+				effect.get(this.#videoWanted) &&
+				(effect.get(stills.out.track) !== undefined || effect.get(videoSource.lightest) !== undefined);
+			this.#skimming.set(skimming);
+		});
+		const skimmer = new Skimmer({
+			source: videoSource,
+			stills,
+			sync: this.sync,
+			decoder: this.video,
+			enabled: this.#skimming,
+			priority: controls.video.priority,
+		});
+		this.#signals.cleanup(() => skimmer.close());
+
 		this.emitter = new Audio.Emitter({
 			decoder: this.audio,
 			volume: controls.audio.volume,
-			muted: controls.audio.muted,
+			// What the ring still holds when the speed leaves 1 would chase a playhead it can't follow.
+			muted: new Derived([controls.audio.muted, this.#speed], (muted, speed) => muted || speed !== 1),
 			pan: controls.audio.pan,
 			paused,
 		});
@@ -387,13 +482,18 @@ export class Player {
 				? (effect.get(audioSource.out.config)?.bitrate ?? 0)
 				: 0,
 		);
+		// How many times over each second downloads the media's rate.
+		const pace = this.#signals.computed((effect) =>
+			Math.min(Math.max(effect.get(this.#speed), 1), WHOLE_GROUP_SPEED),
+		);
 		const max = this.#signals.computed((effect) => {
-			const video = effect.get(this.#videoEnabled);
+			// A skim returns to video, so it keeps the claim rather than probing its way back up.
+			const video = effect.get(this.#videoWanted);
 			if (!video && !effect.get(this.#audioEnabled)) return 0;
 			const override = effect.get(controls.viewer.max);
 			if (override !== undefined) return override;
 			const audio = effect.get(audioBitrate) ?? 0;
-			return video ? (effect.get(videoSource.out.ceiling) ?? 0) + audio : audio;
+			return video ? (effect.get(videoSource.out.ceiling) ?? 0) * (effect.get(pace) ?? 1) + audio : audio;
 		});
 		const grant = holdViewer(this.#signals, source.viewers, max);
 		const { video, audio, renderer } = this;
@@ -454,7 +554,7 @@ export class Player {
 			const videoConfigured = effect.get(video.source.out.config) !== undefined;
 			const catalog = effect.get(effect.get(playing).out.catalog);
 			const hasVideo = videoConfigured || catalog?.video !== undefined;
-			const primaryVideo = effect.get(this.#videoEnabled) && hasVideo && !playback.videoHidden;
+			const primaryVideo = effect.get(this.#videoWanted) && hasVideo && !playback.videoHidden;
 			const audioCanStart = catalog !== undefined && !primaryVideo && audible;
 			if (qualityFirst.peek() === undefined && (painted || audioCanStart)) qualityFirst.set(now());
 		});
@@ -475,12 +575,24 @@ export class Player {
 		// Video spends what the grant leaves after the audio it covers. A grant that excludes video,
 		// while video isn't downloading, says nothing about it, so selection holds its last rate.
 		this.#signals.run((effect) => {
-			const rate = effect.get(this.#videoEnabled) ? effect.get(grant) : undefined;
+			const rate = effect.get(this.#videoWanted) ? effect.get(grant) : undefined;
 			effect.set(
 				this.#videoRate,
-				rate === undefined ? undefined : Math.max(0, rate - (effect.get(audioBitrate) ?? 0)),
+				rate === undefined
+					? undefined
+					: Math.max(0, rate - (effect.get(audioBitrate) ?? 0)) / (effect.get(pace) ?? 1),
 			);
 		});
+
+		// Whether audio starts history's clock at a speed it is otherwise off at: there is no video to, or
+		// what there is ended before the origin.
+		const opens = (effect: Effect) => {
+			if (effect.get(mode) !== "dvr" || !effect.get(enabled) || effect.get(controls.audio.muted)) return false;
+			if (effect.get(this.sync.anchored) || effect.get(audioSource.out.track) === undefined) return false;
+			if (!effect.get(this.#videoEnabled) || effect.get(videoSource.out.track) === undefined) return true;
+			const exhausted = effect.get(this.video.exhausted);
+			return !!exhausted?.finished && exhausted.snapshot === effect.get(effect.get(playing).snapshot);
+		};
 
 		// History that nothing at its origin can start: startup released nothing (a packet's arrival, as
 		// an audio warmup's, only anchors the clock provisionally), and each
@@ -494,7 +606,10 @@ export class Player {
 			if (read === undefined) return;
 			const judged = [
 				{ enabled: effect.get(this.#videoEnabled), exhausted: effect.get(this.video.exhausted) },
-				{ enabled: effect.get(this.#audioEnabled), exhausted: effect.get(this.audio.exhausted) },
+				{
+					enabled: effect.get(this.#audioEnabled) || opens(effect),
+					exhausted: effect.get(this.audio.exhausted),
+				},
 			].map(({ enabled, exhausted }) => ({
 				enabled,
 				exhausted: exhausted?.snapshot === read ? exhausted : undefined,
@@ -515,12 +630,14 @@ export class Player {
 				!effect.get(this.sync.out.instant) &&
 				!effect.get(this.audio.out.error) &&
 				effect.get(audioSource.out.config) !== undefined;
-			const tail = hasTail(
-				video && !effect.get(this.video.out.ended),
-				audio && !effect.get(this.audio.out.ended),
-			);
+			// Another speed than 1 plays silently past audio, and skims past video, that is still to come.
+			const rest = effect.get(this.#rest);
+			const tail =
+				effect.get(this.#skimming) ||
+				rest === "ahead" ||
+				hasTail(video && !effect.get(this.video.out.ended), audio && !effect.get(this.audio.out.ended));
 			this.#tail.set(tail);
-			this.#ended.set((video || audio) && !tail);
+			this.#ended.set((video || audio || rest === "over") && !tail);
 		});
 
 		this.#signals.run((effect) => {
@@ -529,7 +646,9 @@ export class Player {
 		this.#signals.run((effect) => {
 			// Pausing history parks the ring and the subscriptions at the same playhead.
 			const audio =
-				effect.get(mode) === "dvr" ? !effect.get(controls.audio.muted) : effect.get(this.emitter.out.enabled);
+				effect.get(mode) === "dvr"
+					? (!effect.get(controls.audio.muted) && effect.get(this.#speed) === 1) || opens(effect)
+					: effect.get(this.emitter.out.enabled);
 			this.#audioEnabled.set(effect.get(enabled) && audio);
 		});
 		this.#signals.run((effect) => {
@@ -544,7 +663,72 @@ export class Player {
 				(effect.get(controls.video.canvas)
 					? !!effect.get(this.renderer.painted)
 					: effect.get(this.video.out.paced));
-			this.#videoEnabled.set(videoEnabled(active, visible, frozen, ready));
+			this.#videoWanted.set(videoEnabled(active, visible, frozen, ready));
+		});
+	}
+
+	// Follow where the media being played ends while history plays at another speed than 1, which stops
+	// some of its downloads. A faster playhead plays on at normal speed once it catches up with the media
+	// still being published, staying as far behind it as live playback would, or with the end.
+	#runEdge(effect: Effect, playing: BroadcastReader, video: Video.Source, audio: Audio.Source): void {
+		const speed = effect.get(this.#speed);
+		if (speed === 1 || !effect.get(this.sync.anchored)) return;
+		const origin = effect.get(this.sync.origin).id;
+		const wanted = {
+			video: effect.get(this.#videoWanted),
+			audio: effect.get(this.controls.enabled) && !effect.get(this.controls.audio.muted),
+		};
+		const follow = (id: string | undefined, config: Catalog.VideoConfig | Catalog.AudioConfig | undefined) => {
+			const active = config && playing.relativeBroadcast(effect, config.broadcast);
+			if (id === undefined || !active) return [];
+			const edge = new Signal<Edge>({ final: false });
+			watchEdge(effect, active.meta(Catalog.track(config, id)), this.controls.video.priority.peek(), edge);
+			return [edge];
+		};
+		// Hidden and muted media still paces the playhead, though nothing of it is left to play.
+		const every = !wanted.video && !wanted.audio;
+		const edges = [
+			...(wanted.video || every ? follow(effect.get(video.out.track), effect.get(video.out.config)) : []),
+			...(wanted.audio || every ? follow(effect.get(audio.out.track), effect.get(audio.out.config)) : []),
+		];
+		if (edges.length === 0) return;
+		if (!every) effect.set(this.#rest, "ahead", undefined);
+
+		// The furthest any of it reaches, since one kind can stop while another plays on. It is only the
+		// end once no later catalog can name more.
+		const reach = (): { at: Duration; final: boolean } | undefined => {
+			const known = edges.map((edge) => edge.peek());
+			const at = known.reduce<Duration | undefined>(
+				(far, { at }) => (far && at ? far.max(at) : (far ?? at)),
+				undefined,
+			);
+			const final = known.every((edge) => edge.final);
+			// One that finished says nothing of how far another still goes.
+			const open = known.some((edge) => !edge.final && edge.at);
+			if (at === undefined || (final ? !playing.settled.peek() : !open)) return undefined;
+			return { at, final };
+		};
+		const signal = effect.abort;
+		effect.spawn(async () => {
+			while (!signal.aborted) {
+				const known = reach();
+				// Slower playback never gains on the publisher.
+				if (!known || (speed < 1 && !known.final)) {
+					await effect.race([Signal.race(playing.settled, ...edges)]);
+					continue;
+				}
+				const at = known.final ? known.at : known.at.saturatingSub(this.sync.out.delay.peek());
+				if (!(await this.sync.waitForWindow(at, signal))) return;
+				// The publisher moved on meanwhile.
+				const latest = reach();
+				if (!latest || latest.at.gt(known.at) || latest.final !== known.final) continue;
+				if (known.final && !every) this.#rest.set("over");
+				if (speed < 1) return;
+				// The playhead overran it while the publisher stalled, or before it was known.
+				this.sync.clamp(at);
+				this.#caught.set({ speed, origin });
+				return;
+			}
 		});
 	}
 

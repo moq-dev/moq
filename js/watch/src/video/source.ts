@@ -175,6 +175,9 @@ export class Source {
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
+	/** The smallest rendition whatever the target asks for, else the cheapest among unsized ones. @internal */
+	readonly lightest: Getter<{ id: string; playback: PlaybackIdentity } | undefined>;
+
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
 	// The last broadcast seen by #runSupported, so switching broadcasts resets selection hysteresis.
@@ -207,6 +210,12 @@ export class Source {
 			rate: getter(props?.rate),
 		};
 
+		this.lightest = this.#signals.computed((effect) => {
+			const available = enabledRenditions(effect.get(this.#out.available));
+			const id = choose(effect.get(this.#out.catalog), available, { pixels: 0, bitrate: 0 }, undefined, NONE);
+			if (id === undefined) return undefined;
+			return { id, playback: playbackIdentity({ ...available[id], codec: this.#probe.codec(id) }) };
+		});
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runSupported.bind(this));
 		this.#signals.run(this.#runSelected.bind(this));
@@ -361,6 +370,24 @@ export class Source {
 		this.#failures.set({ path: key.path, active, renditions });
 		if (pinned(available, this.in.target.peek())) return false;
 		return Object.keys(available).some((id) => id !== key.id && !this.#skipped.has(id));
+	}
+
+	/**
+	 * The pixel cap under which selection moves off the rendition `id` to a smaller one, given the
+	 * caller's `target`, or undefined when nothing it may select is smaller.
+	 *
+	 * @internal
+	 */
+	under(effect: Effect, id: string, target: Target | undefined): number | undefined {
+		const available = enabledRenditions(effect.get(this.#out.available));
+		if (!Object.hasOwn(available, id) || pinned(available, target)) return undefined;
+		const area = (config: Catalog.VideoConfig) => (config.codedWidth ?? 0) * (config.codedHeight ?? 0);
+		const size = area(available[id]);
+		const pixels = Math.min(target?.pixels ?? size, size - 1);
+		if (pixels <= 0) return undefined;
+		const candidates = effect.get(this.#candidates);
+		const next = choose(effect.get(this.#out.catalog), candidates, { ...target, pixels }, undefined, NONE);
+		return next !== undefined && area(candidates[next]) > 0 && area(candidates[next]) < size ? pixels : undefined;
 	}
 
 	/** Forget which renditions failed, so selection may pick them again. @internal */

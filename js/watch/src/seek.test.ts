@@ -218,6 +218,51 @@ test("seeking reads the catalog in effect at the target, then follows it across 
 	);
 });
 
+test("faster playback keeps its speed across sessions, whose tracks end before the recording does", async () => {
+	await play(
+		(recording) => {
+			recording.session(0, 0);
+			recording.write(0, 6 * GOP);
+			recording.session(1, 6 * GOP);
+			recording.write(6 * GOP, 20 * GOP);
+		},
+		async ({ clock, device, player }) => {
+			await clock.advance(Duration.millis(DECODE));
+			player.controls.speed.set(2);
+			for (let at = 0; at < 8 * GOP; at += GOP) {
+				await watch(clock, device, GOP);
+				expect(player.sync.speed.peek()).toBe(2);
+			}
+			expect(player.sync.now()?.asMillis()).toBeGreaterThan(15 * GOP);
+		},
+	);
+});
+
+test.each([0.5, 2])("an audio-only recording at %dx is over only once the playhead reaches its end", async (speed) => {
+	await play(
+		(recording) => {
+			recording.session(0, 0, { video: false, audio: true });
+			recording.write(0, 4 * GOP);
+		},
+		async ({ clock, device, player }) => {
+			await clock.advance(Duration.millis(DECODE));
+			player.controls.speed.set(speed);
+			await watch(clock, device, (3 * GOP) / speed);
+			expect(player.sync.speed.peek()).toBe(speed);
+			expect(player.broadcast.out.status.peek()).toBe("live");
+			await watch(clock, device, (2 * GOP) / speed);
+			expect(player.broadcast.out.status.peek()).toBe("offline");
+			expect(player.sync.speed.peek()).toBe(Math.min(speed, 1));
+
+			// Nothing of that end outlasts it: normal speed plays on from a seek.
+			player.controls.speed.set(1);
+			player.seek(Duration.millis(GOP));
+			expect((await watch(clock, device, GOP)).audible.length).toBeGreaterThan(GOP / 2 / QUANTUM_MS);
+			expect(player.broadcast.out.status.peek()).toBe("live");
+		},
+	);
+});
+
 test("seeking into a gap or before the oldest group starts at the next group", async () => {
 	await play(
 		(recording) => {

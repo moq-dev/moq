@@ -8,6 +8,7 @@ import network from "./icons/network.svg?raw";
 import pause from "./icons/pause.svg?raw";
 import play from "./icons/play.svg?raw";
 import settings from "./icons/settings.svg?raw";
+import speed from "./icons/speed.svg?raw";
 import stats from "./icons/stats.svg?raw";
 import video from "./icons/video.svg?raw";
 import volumeHigh from "./icons/volume-high.svg?raw";
@@ -26,6 +27,7 @@ export {
 	pause,
 	play,
 	settings,
+	speed,
 	stats,
 	video,
 	volumeHigh,

@@ -7,6 +7,7 @@ import {
 	gauge,
 	icon,
 	settings as settingsIcon,
+	speed as speedIcon,
 	stats as statsIcon,
 	video as videoIcon,
 } from "../icons.ts";
@@ -15,11 +16,13 @@ import { statsTab } from "../stats.ts";
 import { captionsTab } from "./captions.ts";
 import { latencyTab } from "./latency.ts";
 import { qualityTab } from "./quality.ts";
+import { speedTab } from "./speed.ts";
 
 const TABS: { id: Tab; label: string; svg: string }[] = [
 	{ id: "quality", label: "Quality", svg: videoIcon },
 	{ id: "captions", label: "Captions", svg: captionsIcon },
 	{ id: "latency", label: "Latency", svg: gauge },
+	{ id: "speed", label: "Speed", svg: speedIcon },
 	{ id: "stats", label: "Stats", svg: statsIcon },
 ];
 
@@ -59,6 +62,12 @@ export function settingsPanel(parent: Effect, watch: MoqWatch, state: UiState): 
 	const body = DOM.create("div", { className: "panel-body", id: PANEL_ID });
 	body.setAttribute("role", "tabpanel");
 
+	// Only DVR playback has a speed.
+	parent.run((effect) => {
+		const dvr = effect.get(watch.controls.mode) === "dvr";
+		for (const { tab, btn } of tabButtons) if (tab.id === "speed") btn.style.display = dvr ? "" : "none";
+		if (!dvr && effect.get(state.tab) === "speed") state.tab.set("quality");
+	});
 	parent.run((effect) => {
 		const active = effect.get(state.tab);
 		body.setAttribute("aria-labelledby", `tab-${active}`);
@@ -80,7 +89,9 @@ export function settingsPanel(parent: Effect, watch: MoqWatch, state: UiState): 
 					? captionsTab(effect, watch)
 					: tab === "latency"
 						? latencyTab(effect, watch)
-						: statsTab(effect, watch);
+						: tab === "speed"
+							? speedTab(effect, watch)
+							: statsTab(effect, watch);
 		DOM.render(effect, body, content);
 	});
 

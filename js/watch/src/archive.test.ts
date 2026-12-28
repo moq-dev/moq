@@ -313,6 +313,35 @@ test("the end of the archive splices onto the live broadcast", async () => {
 	});
 });
 
+test.each([2, 8])("fast playback at %dx crosses from the archive to live, then keeps to its edge", async (speed) => {
+	const shift = 100 * GOP;
+	await rewind({ shift, recorded: [[0, 5 * GOP]], ended: true }, async ({ player, edge, watch }) => {
+		player.controls.speed.set(speed);
+		player.seek(Duration.millis(GOP));
+		const { pictures } = await watch(8 * GOP);
+		const played = since(pictures, RECORDED, 0);
+		expect(publishers(played)).toEqual([RECORDED, LIVE]);
+		expect(player.out.broadcast.peek()).toBe(player.broadcast);
+		// Caught up, so it plays at normal speed just behind the edge, with sound.
+		expect(player.controls.speed.peek()).toBe(speed);
+		expect(player.sync.speed.peek()).toBe(1);
+		expect(edge() - defined(player.sync.now()).asMillis()).toBeLessThan(GOP);
+		expect((await watch(GOP)).audible.length).toBeGreaterThan(GOP / 2 / QUANTUM_MS);
+	});
+});
+
+test("a seek past the max age finds the archive while skimming", async () => {
+	await rewind({}, async ({ player, watch }) => {
+		player.seek(Duration.millis(5 * GOP));
+		await watch(SETTLE);
+		player.controls.speed.set(8);
+		player.seek(Duration.millis(0));
+		const { pictures } = await watch(GOP / 2);
+		expect(publishers(since(pictures, RECORDED, 0))).toEqual([RECORDED]);
+		expect(player.out.broadcast.peek()).not.toBe(player.broadcast);
+	});
+});
+
 test("a shifted archive timeline stays aligned across seeks, archive switches, and live returns", async () => {
 	const shift = 100 * GOP;
 	await rewind({ shift, other: 300 * GOP }, async ({ player, mode, archive, edge, watch }) => {

@@ -569,6 +569,7 @@ export class BroadcastReader {
 	readonly #progress = new Signal<Progress>("absent");
 	// Whether the publisher finished the catalog, which it does only when it ends the broadcast.
 	readonly #finished = new Signal(false);
+	readonly #manual = new Signal(false);
 
 	// A failed catalog request ends the read.
 	readonly #requestError = new Signal<Error | undefined>(undefined);
@@ -616,6 +617,8 @@ export class BroadcastReader {
 	 * there to read. @internal
 	 */
 	readonly drained: Getter<boolean>;
+	/** Whether no later catalog is on its way: the publisher finished it, or the caller supplies it. @internal */
+	readonly settled: Getter<boolean>;
 
 	#signals: Effect;
 
@@ -639,6 +642,7 @@ export class BroadcastReader {
 			[this.#progress, this.#finished, this.#in.tail],
 			(progress, finished, tail) => progress === "live" && finished && !tail,
 		);
+		this.settled = new Derived([this.#finished, this.#manual], (finished, manual) => finished || manual);
 		this.#includeIds = this.#signals.computed((effect) => Object.keys(effect.get(this.#raw)?.include ?? {}));
 
 		this.#signals.run(this.#runBroadcast.bind(this));
@@ -898,6 +902,7 @@ export class BroadcastReader {
 		const format: CatalogFormat = catalogFormat ?? Catalog.detectFormat(name) ?? Catalog.DEFAULT_FORMAT;
 
 		if (format === "manual") {
+			effect.set(this.#manual, true, false);
 			// Parse the caller-supplied catalog into the effective output with the same schema and
 			// checks as a fetched one, minus the throw: this runs in the effect body, where an
 			// exception would surface as an unhandled error.

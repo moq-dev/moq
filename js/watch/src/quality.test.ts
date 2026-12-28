@@ -67,7 +67,9 @@ function fixture() {
 	});
 	const audioTimestamp = new Signal(Duration.millis(1_000));
 	const audioBlocked = new Signal(false);
+	const audioEnabled = new Signal(true);
 	const audio = {
+		in: { enabled: audioEnabled },
 		source: {
 			out: {
 				config: new Signal({ codec: "opus", sampleRate: 48_000, numberOfChannels: 2 }),
@@ -115,6 +117,7 @@ function fixture() {
 		active,
 		audioTimestamp,
 		audioBlocked,
+		audioEnabled,
 		renderer,
 		feedbackCalls: () => feedbackCalls,
 	};
@@ -309,6 +312,38 @@ test("quality waits for a held playhead to move before reporting skew", async ()
 		renderer.out.timestamp.set(Duration.millis(5_020));
 		await clock.advance(Duration.secs(1));
 		expect(quality.peek().avSkewMs).toBe(20);
+		stop();
+		parent.close();
+	} finally {
+		installed.close();
+	}
+});
+
+test("quality reports no skew against audio that is turned off", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		const { parent, quality, audioTimestamp, audioEnabled, renderer } = fixture();
+		const stop = quality.subscribe(() => {});
+		await yieldNow();
+		renderer.out.timestamp.set(Duration.millis(1_100));
+		audioTimestamp.set(Duration.millis(1_090));
+		await clock.advance(Duration.secs(1));
+		expect(quality.peek().avSkewMs).toBe(10);
+
+		audioEnabled.set(false);
+		// What the ring still held as it drained.
+		audioTimestamp.set(Duration.millis(1_110));
+		renderer.out.timestamp.set(Duration.millis(4_000));
+		await clock.advance(Duration.secs(1));
+		expect(quality.peek().avSkewMs).toBeUndefined();
+
+		audioEnabled.set(true);
+		await clock.advance(Duration.secs(1));
+		expect(quality.peek().avSkewMs).toBeUndefined();
+		audioTimestamp.set(Duration.millis(4_005));
+		await clock.advance(Duration.secs(1));
+		expect(quality.peek().avSkewMs).toBe(-5);
 		stop();
 		parent.close();
 	} finally {

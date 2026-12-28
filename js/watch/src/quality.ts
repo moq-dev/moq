@@ -142,6 +142,7 @@ type QualityVideo = {
 };
 
 type QualityAudio = {
+	in: { enabled: Getter<boolean> };
 	source: { out: { config: Getter<QualityAudioConfig | undefined>; track: Getter<string | undefined> } };
 	out: Pick<Audio.DecoderOutput, "stats" | "timestamp" | "blocked" | "stalled" | "jitter" | "buffered" | "ended">;
 	feedback(path: Moq.Path.Valid): Record<string, Received>;
@@ -372,13 +373,16 @@ class Observation {
 		this.#subscribe(
 			props.audio.out.timestamp,
 			() => {
-				this.#moved.audio = !props.audio.out.blocked.peek() && !props.audio.out.stalled.peek();
+				this.#moved.audio =
+					props.audio.in.enabled.peek() && !props.audio.out.blocked.peek() && !props.audio.out.stalled.peek();
 			},
 			false,
 		);
 		const audioHeld = () => {
 			this.#moved.audio = false;
 		};
+		// Muted, or at a DVR speed other than 1, audio stops where it was.
+		this.#subscribe(props.audio.in.enabled, audioHeld, false);
 		this.#subscribe(props.audio.out.blocked, audioHeld, false);
 		this.#subscribe(props.audio.out.stalled, audioHeld, false);
 		this.#subscribe(props.audio.out.ended, undefined, false);

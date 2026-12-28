@@ -1,5 +1,5 @@
 import { Distributor, type Fanout, rotateDimensions } from "@moq/browser/video";
-import { Duration, type Wall } from "@moq/clock";
+import { Duration, type Instant, now, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
@@ -26,6 +26,9 @@ import type { Source } from "./source.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
+
+// How long fast playback has to catch up before it counts as unsustainable.
+const SUSTAINED = Duration.secs(1);
 
 // Maximum decoded VideoFrames parked awaiting presentation plus chunks queued in the codec.
 // Leaves remaining playout delay or lookahead encoded so a high shared delay (e.g. audio NetEQ +
@@ -230,6 +233,8 @@ export class Decoder {
 	// A routed stream can return through a new session after its old handle closes.
 	// Standalone broadcasts have no route identity, but their clones share closed.
 	#stream?: Stream;
+	// The size video was last shown at, when the catalog names none.
+	#size?: { width: number; height: number };
 	// The newest picture shown, kept as history after the canvas clears. `holder` is the rendition that
 	// showed it while it is still on screen.
 	#picture?: { stream: Stream; timestamp: Duration; holder?: Rendition };
@@ -250,6 +255,22 @@ export class Decoder {
 	readonly #cause = new Signal<Cause>("network");
 	/** What the next picture waits on, which explains a stall while there is one. @internal */
 	readonly cause: Getter<Cause> = this.#cause;
+	readonly #still = new Signal(false);
+	/** Whether the current picture is a catalog still, which is upright already. @internal */
+	readonly still: Getter<boolean> = this.#still;
+	readonly #strained = new Signal<string | undefined>(undefined);
+	/**
+	 * The rendition whose pictures keep falling further behind a playhead faster than normal, for want
+	 * of bandwidth or decode rate, until the speed changes. @internal
+	 */
+	readonly strained: Getter<string | undefined> = this.#strained;
+	/**
+	 * Whether the picture due while this is disabled has not arrived, which stalls playback like a missing
+	 * frame does. @internal Written by the skimmer.
+	 */
+	readonly overdue = new Signal(false);
+	// The first late picture of the current run of them: when it showed, and how late.
+	#late?: { rendition: Rendition; at: Instant; by: Duration };
 
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
@@ -269,6 +290,54 @@ export class Decoder {
 		this.#picture = { stream: rendition.stream, timestamp, holder: rendition };
 		this.#frames.publish(frame);
 		this.#out.paced.set(true);
+		this.#strain(rendition, timestamp);
+	}
+
+	// Judge whether fast playback is sustainable by its pictures: one later than counts as buffering is
+	// only a hiccup, unless they are no less late a second on.
+	#strain(rendition: Rendition, timestamp: Duration): void {
+		const speed = this.sync.speed.peek();
+		const playhead = speed > 1 ? this.sync.now() : undefined;
+		const by = playhead?.saturatingSub(timestamp).div(speed);
+		if (this.sync.mode.peek() !== "dvr" || !by?.gt(BUFFERING)) {
+			this.#late = undefined;
+			return;
+		}
+		const at = now();
+		const first = this.#late;
+		if (first?.rendition === rendition) {
+			if (at.since(first.at).lt(SUSTAINED)) return;
+			if (by.ge(first.by)) this.#strained.set(rendition.track);
+		}
+		this.#late = { rendition, at, by };
+	}
+
+	/** The timestamp of the last picture shown on the current timeline. @internal */
+	shown(): Duration | undefined {
+		const picture = this.#picture;
+		return picture && this.#stream && sameStream(picture.stream, this.#stream) ? picture.timestamp : undefined;
+	}
+
+	/**
+	 * Show `frame`, which this takes over, in place of video while disabled, so playback resumes from
+	 * it. `still` marks a catalog still rather than a picture of a video rendition. @internal
+	 */
+	show(frame: VideoFrame, still: boolean): void {
+		if (this.in.enabled.peek() || !this.#stream) {
+			frame.close();
+			return;
+		}
+		const timestamp = Duration.micros(frame.timestamp);
+		this.#picture = { stream: this.#stream, timestamp };
+		this.#frames.publish(frame);
+		this.#out.paced.set(true);
+		this.#out.timestamp.set(timestamp);
+		this.#out.interlaced.set(!still && (this.source.lightest.peek()?.playback.decoder.interlaced ?? false));
+		this.#still.set(still);
+		this.#out.frame.update((prev) => {
+			prev?.close();
+			return frame;
+		});
 	}
 
 	#clearCurrentFrame(): void {
@@ -340,6 +409,16 @@ export class Decoder {
 		this.#signals.run(this.#runEnded.bind(this));
 		this.#signals.run(this.#runStalls.bind(this));
 		this.#signals.run(this.#runExhausted.bind(this));
+		this.#signals.run((effect) => {
+			effect.get(this.sync.speed);
+			// Another broadcast's renditions may share these names, not what they cost.
+			const broadcast = effect.get(this.source.in.broadcast);
+			if (broadcast) effect.get(broadcast.out.active);
+			effect.cleanup(() => {
+				this.#late = undefined;
+				this.#strained.set(undefined);
+			});
+		});
 	}
 
 	// A seek or a mode change reads other media, which may decode where the last didn't.
@@ -631,6 +710,7 @@ export class Decoder {
 			this.#picture = { stream: active.stream, timestamp, holder: active };
 			this.#out.timestamp.set(timestamp);
 			this.#out.interlaced.set(active.config.interlaced);
+			this.#still.set(false);
 			this.#out.frame.update((prev) => {
 				prev?.close();
 				return frame.clone();
@@ -682,10 +762,10 @@ export class Decoder {
 		const frame = effect.get(this.#out.frame);
 		if (!frame) return;
 
-		effect.set(
-			this.#out.display,
-			rotateDimensions({ width: frame.displayWidth, height: frame.displayHeight }, catalog.rotation),
-		);
+		const size = { width: frame.displayWidth, height: frame.displayHeight };
+		// A small still stretches over the video it stands in for.
+		if (!effect.get(this.#still)) this.#size = rotateDimensions(size, catalog.rotation);
+		effect.set(this.#out.display, this.#size ?? size);
 	}
 
 	#runBuffering(effect: Effect): void {
@@ -693,7 +773,7 @@ export class Decoder {
 		const active = enabled && effect.get(this.#active);
 		const ended = !!active && effect.get(active.ended) !== undefined;
 		const state = videoBuffering(enabled, ended, enabled && !ended && !!effect.get(this.#out.frame));
-		this.#out.stalled.set(state === "waiting");
+		this.#out.stalled.set(state === "waiting" || (!effect.get(this.in.enabled) && effect.get(this.overdue)));
 		if (state !== "watching") return;
 		effect.timer(() => {
 			this.#out.stalled.set(true);
@@ -888,6 +968,7 @@ class Rendition {
 	// stretch it was fed in. Pictures come out in presentation order, so it shows at the start once the
 	// next one passes the start from the same stretch, and never when the next one lands exactly on it.
 	#held?: { frame: VideoFrame; stretch?: number };
+	#showLast?: () => void;
 	// Cuts (gaps and declared ends) read so far, and the count each timestamp (in microseconds) was fed
 	// at while priming: two pictures fed at the same count have nothing cut between them.
 	#cuts = 0;
@@ -1075,6 +1156,14 @@ class Rendition {
 			}
 		};
 
+		// A read that joined a running playhead past the last picture shows that one: none comes after it.
+		this.#showLast = () => {
+			const held = this.#held;
+			if (!held || this.#refill?.priming || this.first.peek() !== undefined) return;
+			this.#held = undefined;
+			void present(held.frame, this.#generation);
+		};
+
 		const open = () => {
 			const decoder: VideoDecoder = new VideoDecoder({
 				output: async (frame: VideoFrame) => {
@@ -1085,15 +1174,15 @@ class Rendition {
 					const timestamp = Duration.micros(frame.timestamp);
 					const generation = this.#generation;
 					// Decode the group's preroll for references, but never promote it through the normal
-					// handoff slack before the switch point. A history startup holds the latest one, in
-					// case it is the picture showing at the start.
+					// handoff slack before the switch point. History holds the latest one, in case it is
+					// the picture showing at the start.
 					if (
 						generation === 0 &&
 						this.#start &&
 						timestamp.lt(this.#start) &&
 						frame.timestamp !== this.#cover
 					) {
-						if (this.#refill?.priming && !this.#late(timestamp)) this.#hold(frame);
+						if (this.#refill && !this.#late(timestamp)) this.#hold(frame);
 						else frame.close();
 						this.#wakeDecode();
 						return;
@@ -1413,6 +1502,7 @@ class Rendition {
 			effect.close();
 			return;
 		}
+		this.#showLast?.();
 		this.finish.set("read");
 		const last = this.#submitted;
 		if (last !== undefined) await this.clock.wait(last, effect.abort);

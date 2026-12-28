@@ -78,6 +78,16 @@ const FOLLOW = 2000;
 // Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
 const MAX_EASE = Duration.millis(500);
 
+/**
+ * The fastest historical playback still reads and decodes every group. Past it, video steps between
+ * pictures instead, so this also bounds how much further ahead a faster playhead reads.
+ * @internal
+ */
+export const WHOLE_GROUP_SPEED = 4;
+
+// How far ahead history reads at normal speed without a configured lookahead.
+const READ_AHEAD = Duration.secs(1);
+
 /** Join the live edge or play from the oldest retained media. */
 export type Mode = "live" | "dvr";
 
@@ -102,6 +112,12 @@ const SPREAD = FOLLOW / (SETTLE - 1);
 
 /** Signals the sync reads. */
 export type SyncInput = {
+	/**
+	 * How fast historical playback advances, positive and finite (default: 1). It only paces the clock:
+	 * `Player` drives it, and owns stopping audio, skimming, and the return to 1 at the live edge.
+	 * @internal
+	 */
+	speed: Getter<number>;
 	/** DVR paces retained media from its opening, independent of the live edge. Defaults to live. */
 	mode: Getter<Mode>;
 	/** How far playback trails the live edge. See {@link Delay}. */
@@ -200,7 +216,8 @@ export type SyncOutput = {
 
 	/**
 	 * Derived: `delay + lookahead`, the furthest a held frame may sit ahead of the playhead; "instant"
-	 * counts no lookahead, and DVR playback without one reads one second ahead. Feeds the transport
+	 * counts no lookahead, and DVR playback without one reads one second ahead. Faster DVR playback
+	 * scales it, up to the fastest speed that plays whole groups. Feeds the transport
 	 * subscription through its budget and the container consumer directly. Both join this far behind the
 	 * live edge. Always finite.
 	 */
@@ -304,6 +321,12 @@ type Window = { start: number; least: number; last?: number };
  */
 export type Phase = "idle" | "starting" | "playing";
 
+/** Return `speed`, or throw when it is not positive and finite. @internal */
+export function checkSpeed(speed: number): number {
+	if (Number.isFinite(speed) && speed > 0) return speed;
+	throw new RangeError(`speed must be a positive finite number: ${speed}`);
+}
+
 // The monotonic clock in milliseconds, the unit the reference offsets are kept in.
 const wall = (): number => millis(now());
 const millis = (at: Instant): number => at.since(Instant.ZERO).asMillis();
@@ -329,6 +352,9 @@ export class Clock {
 	readonly origin = new Signal<Origin>({ start: Duration.ZERO, id: 0 });
 	// The wall time at which playback was paused.
 	readonly paused = new Signal<number | undefined>(undefined);
+	// History playing at another speed than 1: the playhead was at `position` at wall time `at`, both in
+	// milliseconds. Unset at normal speed, which the reference describes.
+	readonly line = new Signal<{ at: number; position: number; speed: number } | undefined>(undefined);
 	// Whether the media consumers are released.
 	readonly playing = new Derived(
 		[this.phase, this.paused],
@@ -369,6 +395,7 @@ export class Clock {
 		validateDelay(delay.peek());
 		this.in = {
 			mode: getter<Mode>(props?.mode ?? "live"),
+			speed: getter(props?.speed ?? 1),
 			delay,
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
 			stretch: getter(props?.stretch ?? STRETCH),
@@ -451,7 +478,7 @@ export class Clock {
 		let current = this.out.reference.peek();
 		// History arrives as fast as storage can serve it. Only startup sets its origin.
 		if (this.in.mode.peek() === "dvr") {
-			if (current === undefined) this.out.reference.set(ref);
+			if (current === undefined) this.rebase(ref);
 			return false;
 		}
 		const zero = zeroOf(this.in.clock.peek());
@@ -615,11 +642,40 @@ export class Clock {
 		this.settle();
 	}
 
+	// Set history's reference, from which the playhead advances at the configured speed.
+	rebase(reference: number): void {
+		this.out.reference.set(reference);
+		this.line.set(undefined);
+		this.setSpeed(this.in.speed.peek());
+	}
+
+	// Change how fast history plays, from the playhead's current position.
+	setSpeed(speed: number): void {
+		const at = this.paused.peek() ?? wall();
+		const reference = this.out.reference.peek();
+		if (this.in.mode.peek() !== "dvr" || reference === undefined) return;
+		this.moveTo(this.playhead(at, reference), speed, at);
+	}
+
+	// Put history's playhead at `position` milliseconds at wall time `at`, advancing at `speed`.
+	moveTo(position: number, speed: number, at: number): void {
+		// Normal speed is what the reference alone describes, to audio as well.
+		if (speed === 1) this.out.reference.set(at - position - this.out.delay.peek().asMillis());
+		this.line.set(speed === 1 ? undefined : { at, position, speed });
+	}
+
+	// The playhead in milliseconds at wall time `at`, negative before media zero's turn.
+	playhead(at: number, reference: number): number {
+		const line = this.line.peek();
+		return line ? line.position + (at - line.at) * line.speed : at - reference - this.#presentation(at);
+	}
+
 	// Clear the reference so the next frame anchors a new timeline. Every parked frame belongs to
 	// the old one.
 	reset(): void {
 		this.#clearAnchors();
 		this.epoch.update((epoch) => epoch + 1);
+		this.line.set(undefined);
 		if (this.#pacing !== "manual") this.#pacing = "steady";
 		this.phase.set(this.out.buffered.peek() ? "starting" : "idle");
 		this.out.reference.set(undefined);
@@ -759,7 +815,7 @@ export class Clock {
 		const reference = this.out.reference.peek();
 		if (reference === undefined || this.phase.peek() === "starting") return undefined;
 		const at = this.paused.peek() ?? wall();
-		return Duration.millis(Math.max(0, at - reference - this.#presentation(at)));
+		return Duration.millis(Math.max(0, this.playhead(at, reference)));
 	}
 
 	// What a step of `position()` follows: the timeline's playhead while in step with one, which a move
@@ -776,7 +832,10 @@ export class Clock {
 		if (lock !== undefined) return wall() - lock;
 		const reference = this.out.reference.peek();
 		if (reference === undefined) return undefined;
-		return wall() - reference - this.out.delay.peek().asMillis();
+		const at = wall();
+		// Audio only plays at normal speed.
+		if (this.line.peek()) return this.playhead(at, reference);
+		return at - reference - this.out.delay.peek().asMillis();
 	}
 
 	async wait(part: Part | undefined, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
@@ -810,6 +869,7 @@ export class Clock {
 
 			// NOTE: This function runs in parallel for each frame.
 			const at = wall();
+			const line = this.line.peek();
 			const lead = part?.props.lead?.peek().asMillis() ?? 0;
 			const remaining = reference + timestamp.asMillis() - lead - at;
 			// The playhead eases at 1 - CAP onto a higher delay or 1 + CAP onto a lower one, then runs at
@@ -821,9 +881,11 @@ export class Clock {
 			const sleep =
 				lock !== undefined
 					? lock + timestamp.asMillis() - lead - at
-					: presentation > delay
-						? Math.max(remaining + delay, (remaining + presentation) / (1 + CAP))
-						: Math.min(remaining + delay, (remaining + presentation) / (1 - CAP));
+					: line
+						? line.at + (timestamp.asMillis() - line.position) / line.speed - lead - at
+						: presentation > delay
+							? Math.max(remaining + delay, (remaining + presentation) / (1 + CAP))
+							: Math.min(remaining + delay, (remaining + presentation) / (1 - CAP));
 
 			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot. A
 			// window wait only paces a read ahead, and a sub-millisecond sleep can round to a timer that
@@ -859,6 +921,7 @@ export class Clock {
 				this.closed.changed(wake),
 				this.phase.changed(wake),
 				this.paused.changed(wake),
+				this.line.changed(wake),
 				...(part ? [part.epoch.changed(wake)] : []),
 				...(part?.props.lead ? [part.props.lead.changed(wake)] : []),
 			];
@@ -973,6 +1036,8 @@ export class Sync {
 	readonly policy: Getter<Delay> = this.#policy;
 	/** Resolved playback mode, including the default. @internal */
 	readonly mode: Getter<Mode>;
+	/** Resolved historical playback speed, including the default. @internal */
+	readonly speed: Getter<number>;
 	/** When the historical clock was paused, if frozen. @internal */
 	readonly paused: Getter<number | undefined>;
 	/** Where historical playback opens. @internal */
@@ -992,6 +1057,7 @@ export class Sync {
 		this.#signals = new Effect();
 		this.in = this.#clock.in;
 		this.mode = this.#clock.in.mode;
+		this.speed = this.#clock.in.speed;
 		this.paused = this.#clock.paused;
 		this.origin = this.#clock.origin;
 		this.out = this.#clock.out;
@@ -1011,6 +1077,7 @@ export class Sync {
 			);
 		});
 		this.#signals.run(this.#runInstant.bind(this));
+		this.#signals.run(this.#runSpeed.bind(this));
 		this.#signals.run(this.#runLink.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
 		this.#signals.run(this.#runMaxDelay.bind(this));
@@ -1095,13 +1162,18 @@ export class Sync {
 		for (const part of clock.parts.peek()) {
 			if (part.anchor !== undefined) part.anchor += anchored - reference;
 		}
-		clock.out.reference.set(anchored);
+		if (this.mode.peek() === "dvr") clock.rebase(anchored);
+		else clock.out.reference.set(anchored);
 		clock.settle();
 		clock.phase.set("playing");
 	}
 
 	#runInstant(effect: Effect): void {
 		this.#clock.out.instant.set(effect.get(this.mode) === "live" && effect.get(this.in.delay) === "instant");
+	}
+
+	#runSpeed(effect: Effect): void {
+		this.#clock.setSpeed(checkSpeed(effect.get(this.speed)));
 	}
 
 	// Derive `buffered` / `maxDelay` from the resolved delay and the configured lookahead.
@@ -1113,8 +1185,15 @@ export class Sync {
 
 		const dvr = effect.get(this.mode) === "dvr";
 		out.buffered.set(dvr || !lookahead.isZero());
-		// Even with no configured live lookahead, history needs a finite read-ahead window.
-		out.maxDelay.set(delay.add(dvr && lookahead.isZero() ? Duration.secs(1) : lookahead));
+		if (!dvr) {
+			out.maxDelay.set(delay.add(lookahead));
+			return;
+		}
+		// Even with no configured live lookahead, history needs a finite read-ahead window. A faster
+		// playhead crosses it sooner, so it grows to last as long, up to the speed whole groups play at.
+		const scale = Math.min(Math.max(effect.get(this.speed), 1), WHOLE_GROUP_SPEED);
+		const ahead = lookahead.isZero() ? READ_AHEAD : lookahead;
+		out.maxDelay.set(delay.mul(scale).add(ahead.max(ahead.min(READ_AHEAD).mul(scale))));
 	}
 
 	// The step `budget` sits at while in step with a timeline, kept between runs for its hysteresis.
@@ -1208,6 +1287,14 @@ export class Sync {
 		clock.reset();
 	}
 
+	/** Move a historical playhead that ran past `timestamp`, the end of the media, back onto it. @internal */
+	clamp(timestamp: Duration): void {
+		const clock = this.#clock;
+		const now = this.now();
+		if (this.mode.peek() !== "dvr" || !now?.gt(timestamp)) return;
+		clock.moveTo(timestamp.asMillis(), this.speed.peek(), clock.paused.peek() ?? wall());
+	}
+
 	/** Freeze the historical clock, including outstanding presentation waits. @internal */
 	pause(paused: boolean): void {
 		const clock = this.#clock;
@@ -1216,6 +1303,7 @@ export class Sync {
 		if (!paused && since !== undefined) {
 			const elapsed = wall() - since;
 			clock.out.reference.update((ref) => (ref === undefined ? undefined : ref + elapsed));
+			clock.line.update((line) => line && { ...line, at: line.at + elapsed });
 			clock.paused.set(undefined);
 		}
 	}
