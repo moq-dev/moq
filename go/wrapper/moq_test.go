@@ -31,15 +31,15 @@ func newOrigin(t *testing.T) *moq.OriginProducer {
 	return origin
 }
 
-// newRoute creates an exact route on origin with its broadcast, kept reachable
-// until the test ends: the collector reclaiming it would retract the route.
+// newRoute creates an exact route on origin with its broadcast, retracted when
+// the test ends.
 func newRoute(t *testing.T, origin *moq.OriginProducer, path string, options moq.RouteOptions) (*moq.Route, *moq.BroadcastProducer) {
 	t.Helper()
 	route, err := origin.Route(path, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { runtime.KeepAlive(route) })
+	t.Cleanup(route.Cancel)
 	broadcast := route.Broadcast()
 	return route, broadcast
 }
@@ -92,7 +92,7 @@ func TestDynamicBroadcastRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.KeepAlive(served)
+	defer served.Cancel()
 	if served.Identity().Eq(dynamic.Identity()) {
 		t.Fatal("a job's route took its claim's identity")
 	}
@@ -1646,7 +1646,7 @@ func TestRequestCancelKeepsTheOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.KeepAlive(served)
+	defer served.Cancel()
 	select {
 	case err := <-resolved:
 		if err != nil {
@@ -2418,7 +2418,7 @@ func TestDynamicServesARequestUnderAPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.KeepAlive(served)
+	defer served.Cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

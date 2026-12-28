@@ -45,7 +45,7 @@ for try await event in try session.consume.announced(prefix: "live") {
 ```swift
 // Publish encoded frames, or raw pixels with the codec inside the binding (VideoToolbox).
 // opusInit, packet, pts, and rgba come from your encoder or capture source.
-// Hidden until the catalog is filled; hold the route while it should stay announced.
+// Hidden until the catalog is filled.
 let route = try session.publish.route(path: "my-stream.hang", hidden: true)
 let broadcast = route.broadcast
 let audio = try Media.TrackProducer.audio(broadcast: broadcast, initData: Media.AudioInit(format: .opus(), data: opusInit))

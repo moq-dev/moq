@@ -54,7 +54,7 @@ Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(roots = li
 // Publish encoded frames, or raw pixels with the codec inside the binding.
 // opusInit, packets, pts, and rgba come from your encoder or capture source.
 Moq.connect("https://relay.example.com") { moq ->
-    // Hidden until the catalog is filled; hold the route while it should stay announced.
+    // Hidden until the catalog is filled.
     val route = moq.route("my-stream.hang", RouteOptions(hidden = true))
     val broadcast = route.broadcast()
     val audio = dev.moq.media.TrackProducer.audio(broadcast, Named(null), AudioInit(format = AudioFormat.opus(), data = opusInit))

@@ -737,11 +737,12 @@ class SmokeTest {
     }
 
     @Test
-    fun `catalog handle closes with its broadcast`() {
+    fun `catalog handle ends with its broadcast`() {
         val broadcast = BroadcastProducer()
         val catalog = CatalogProducer(broadcast)
         catalog.setSection("app", "{\"value\":42}")
         catalog.now()
+        broadcast.end()
         broadcast.close()
         assertFailsWith<MoqException.Closed> { catalog.removeSection("app") }
         assertFailsWith<MoqException.Closed> { catalog.now() }
@@ -1358,7 +1359,7 @@ class SmokeTest {
     }
 
     @Test
-    fun `closing a route retracts it while its broadcast lives on`() = runTest {
+    fun `closing a route releases only its handle`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
             val consumer = origin.consume()
             val announced = consumer.announced(AnnounceConfig())
@@ -1368,10 +1369,27 @@ class SmokeTest {
                 consumer.request("live")
 
                 route.close()
-                assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                assertFailsWith<MoqException> { consumer.request("live") }
+                consumer.request("live")
                 broadcast.publishTrack("events", null)
                 broadcast.end()
+                assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                assertFailsWith<MoqException> { consumer.request("live") }
+            }
+        }
+    }
+
+    @Test
+    fun `cancelling a route retracts it under a live track`() = runTest {
+        OriginProducer(OriginConfig()).use { origin ->
+            val consumer = origin.consume()
+            val announced = consumer.announced(AnnounceConfig())
+            origin.route("live", RouteOptions()).use { route ->
+                val track = route.broadcast().use { it.publishTrack("events", null) }
+                assertIs<AnnounceEventPresent>(announced.nextRoute())
+                route.cancel()
+                assertIs<AnnounceEventAbsent>(announced.nextRoute())
+                assertFailsWith<MoqException> { consumer.request("live") }
+                track.close()
             }
         }
     }

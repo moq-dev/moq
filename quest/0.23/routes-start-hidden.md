@@ -30,7 +30,3 @@ Public API: breaking in every package above. Wire: none.
 ## Closes
 
 - [#12932](https://github.com/moq-dev/moq/issues/12932)
-
-## Related
-
-- [Keep a binding's broadcast live while any publishing handle is alive](/quest/0.23/ffi-route-ownership.md) - edits the same `MoqRoute` (`rs/moq-ffi/src/origin.rs:154` and its `MoqRoute::new` constructor)

@@ -112,7 +112,7 @@ class Server:
 
         origin = OriginProducer()
         async with Server("127.0.0.1:4443", tls_generate=["localhost"], publish=origin) as server:
-            route = origin.route("live")  # announced while held
+            route = origin.route("live")
             await server.serve()
 
     Or hand-roll the accept loop if you need per-request control::

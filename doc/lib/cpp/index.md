@@ -75,7 +75,7 @@ if (auto catalog = ok(catalogs->next().get())) {   // std::nullopt once the cata
 // session is connected as above; opus_init, packet, and rgba come from your
 // encoder or capture source.
 moq::RouteOptions options;
-options.hidden = true; // fill tracks before anyone finds it; hold the route to stay announced
+options.hidden = true; // fill tracks before anyone finds it
 auto route = ok(session->publish()->route("my-stream.hang", options));
 auto broadcast = route->broadcast();
 auto audio = ok(moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, {moq::AudioFormat::opus(), opus_init}));

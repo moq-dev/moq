@@ -178,7 +178,7 @@ class Client:
             state.inner.cancel()
 
     def route(self, path: str, *, hidden: bool = False, cost: int = 0, identity: StableIdentity | None = None) -> Route:
-        """Create a route at ``path`` owning a broadcast to fill; hold it to keep it announced.
+        """Create a route at ``path`` owning a broadcast to fill.
 
         See :meth:`OriginProducer.route`.
         """

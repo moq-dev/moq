@@ -57,7 +57,7 @@ import moq
 
 async def main():
     async with moq.Client("https://cdn.moq.dev/anon") as client:
-        # Hidden until announced; hold the route, since dropping it retracts the broadcast.
+        # Hidden until announced, so viewers find a filled catalog.
         route = client.route("my-stream", hidden=True)
         broadcast = route.broadcast
 
@@ -206,8 +206,8 @@ client = moq.Client(
   omitting it gives each container an independent offset. Timebases belong to one broadcast
   and do not keep it open.
 - `media.CatalogProducer(broadcast)` owns `set_video_properties`, `set_section`, and
-  `remove_section`. It holds the broadcast weakly; writes fail with `Error.Closed` after closing
-  or releasing the broadcast. `.now()` returns its current media time as a `Timestamp` and fixes
+  `remove_section`. It keeps the broadcast live while held; writes fail with `Error.Closed` once
+  the broadcast closes. `.now()` returns its current media time as a `Timestamp` and fixes
   the clock for subsequent producers.
 - `await media.CatalogConsumer.subscribe(broadcast)` streams catalog snapshots;
   `await media.catalog(broadcast)` reads one snapshot and releases its subscription.
@@ -269,7 +269,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
   - `.consume() → OriginConsumer`
   - `.route(path, *, hidden=False, cost=0, identity=None) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity by default. For a stable stream, pass `identity=moq.StableIdentity(id=camera, epoch=run)` to `.route()` or `.claim()`.
   - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
-- **`Route`**. An exact route on an origin, owning one broadcast. Hold it: dropping or cancelling it retracts it, and so does closing its broadcast.
+- **`Route`**. An exact route on an origin, owning one broadcast. It stays announced while any handle publishing on the broadcast is held (the route, the broadcast, its catalog, or a track producer or request handler); `.cancel()` retracts it at once, and closing its broadcast ends both.
   - `.broadcast → BroadcastProducer`. The broadcast the route owns.
   - `.identity → Identity`. The stream it serves, minted at creation unless one is named, kept across `withdraw()`, `announce()`, and cancellation.
   - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place; `announce`, `set_cost`, and `set_auth` raise `Closed` once the broadcast closed, and a job's `announce` and `set_cost` raise `Unroutable` when it would cost more than its visible claim at the claim's own prefix.

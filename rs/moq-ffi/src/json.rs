@@ -18,7 +18,7 @@ use crate::error::MoqError;
 use crate::ffi::{Poisonable, Polled};
 use crate::join::Join;
 use crate::media::MoqTimestamp;
-use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
+use crate::producer::{Adopted, Child, Hold, MoqBroadcastProducer, MoqTrackProducer};
 
 /// Options for a JSON snapshot producer (lossy latest-value mode).
 ///
@@ -130,6 +130,8 @@ pub struct MoqJsonSnapshotProducer {
 
 	/// Closed on finish or drop, which stops the refresh task.
 	alive: kio::Producer<()>,
+
+	hold: Hold,
 }
 
 impl MoqJsonSnapshotProducer {
@@ -168,6 +170,7 @@ impl Child for MoqJsonSnapshotProducer {
 		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -180,18 +183,14 @@ impl Drop for MoqJsonSnapshotProducer {
 }
 
 /// Refuse a track another broadcast created, whose catalog entry would advertise a track this
-/// broadcast does not carry. A finished track has left its family, so its owner cannot be
-/// checked, and it takes no new records anyway.
-fn same_broadcast(state: &crate::producer::BroadcastProducer, family: Option<&Children>) -> Result<(), MoqError> {
-	match family {
-		Some(family) if family.same(&state.children) => Ok(()),
-		Some(_) => Err(MoqError::Codec {
-			reason: "the track belongs to another broadcast".into(),
-		}),
-		None => Err(MoqError::Codec {
-			reason: "the track already finished".into(),
-		}),
-	}
+/// broadcast does not carry, or one that finished, which takes no new records.
+fn publishable(broadcast: &MoqBroadcastProducer, track: &Adopted<'_>) -> Result<(), MoqError> {
+	let reason = match Arc::ptr_eq(&broadcast.owner, track.owner) {
+		_ if track.finished => "the track already finished",
+		false => "the track belongs to another broadcast",
+		true => return Ok(()),
+	};
+	Err(MoqError::Codec { reason: reason.into() })
 }
 
 #[uniffi::export]
@@ -213,14 +212,14 @@ impl MoqJsonSnapshotProducer {
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default().with_deltas(config.deltas);
-		let this = track.adopt(|track, family| {
-			let producer = broadcast.with_state(|state| {
-				same_broadcast(state, family)?;
-				Ok(state.catalog.json_snapshot::<Value>(track, config)?)
-			})?;
+		let this = track.adopt(|track| {
+			publishable(broadcast, &track)?;
+			let producer =
+				broadcast.with_state(|state| Ok(state.catalog.json_snapshot::<Value>(track.raw, config)?))?;
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(producer))),
 				alive: kio::Producer::new(()),
+				hold: Hold::new(track.owner),
 			})
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
@@ -432,6 +431,7 @@ impl MoqJsonSnapshotConsumer {
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamProducer {
 	inner: std::sync::Mutex<Option<moq_mux::json::Stream<Value>>>,
+	hold: Hold,
 }
 
 impl Child for MoqJsonStreamProducer {
@@ -439,6 +439,7 @@ impl Child for MoqJsonStreamProducer {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().recover().take();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -464,13 +465,13 @@ impl MoqJsonStreamProducer {
 	pub fn new(broadcast: &MoqBroadcastProducer, track: &MoqTrackProducer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default();
-		track.adopt(|track, family| {
-			let producer = broadcast.with_state(|state| {
-				same_broadcast(state, family)?;
-				Ok(state.catalog.json_stream::<Value>(track, config)?)
-			})?;
+		track.adopt(|track| {
+			publishable(broadcast, &track)?;
+			let producer =
+				broadcast.with_state(|state| Ok(state.catalog.json_stream::<Value>(track.raw, config)?))?;
 			Ok(Self {
 				inner: std::sync::Mutex::new(Some(producer)),
+				hold: Hold::new(track.owner),
 			})
 		})
 	}
@@ -575,9 +576,7 @@ pub struct MoqJsonWindowProducer {
 	/// Closed on finish or drop, which stops the refresh task.
 	alive: kio::Producer<()>,
 
-	/// The broadcast's children, which keep the finished window so a late subscriber still finds
-	/// it. `None` when the track had already finished before this handle took it.
-	family: Option<Children>,
+	hold: Hold,
 }
 
 impl MoqJsonWindowProducer {
@@ -628,6 +627,7 @@ impl Child for MoqJsonWindowProducer {
 		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -651,16 +651,16 @@ impl MoqJsonWindowProducer {
 	pub fn new(track: &MoqTrackProducer, config: MoqJsonWindowConfig) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = config.try_into()?;
-		let this = track.adopt(|track, family| {
-			if track.info().timescale.is_none() {
+		let this = track.adopt(|Adopted { raw, owner, .. }| {
+			if raw.info().timescale.is_none() {
 				return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 			}
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(moq_json::window::Producer::new(
-					track, config,
+					raw, config,
 				)))),
 				alive: kio::Producer::new(()),
-				family: family.cloned(),
+				hold: Hold::new(owner),
 			})
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
@@ -710,12 +710,10 @@ impl MoqJsonWindowProducer {
 	/// The broadcast keeps the finished window until it ends, so a late subscriber still finds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
+		let owner = self.hold.owner()?;
 		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
-		let finished = producer.finish()?;
-		if let Some(family) = &self.family {
-			family.keep(finished);
-		}
+		owner.keep(producer.finish()?);
 		Ok(())
 	}
 }

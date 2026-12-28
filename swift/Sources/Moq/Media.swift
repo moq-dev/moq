@@ -124,10 +124,10 @@ public enum Media {
     /// A catalog rendition's group start and fetch delivery options.
     public typealias GroupConfig = MoqMediaGroupConfig
 
-    /// Updates a catalog without keeping its broadcast open.
+    /// Updates a catalog, keeping its broadcast live while held as a track producer does.
     public final class CatalogProducer: Sendable {
         let ffi: MoqMediaCatalogProducer
-        /// Construct a weak catalog handle for this broadcast.
+        /// Construct a catalog handle for this broadcast.
         public init(broadcast: BroadcastProducer) throws { ffi = try MoqMediaCatalogProducer(broadcast: broadcast.ffi) }
 
         /// Read the broadcast clock, fixing it for subsequent media producers.

@@ -94,7 +94,7 @@ async fn release_ends_on_demand(
 }
 
 /// The microphone a test publishes: mono 48 kHz PCM encoded to Opus in 20 ms frames.
-fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
+pub(super) fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
 	crate::audio::MoqAudioProducerOptions {
 		input: crate::audio::MoqAudioEncoderInput {
 			format: crate::audio::MoqAudioSampleFormat::f32(),
@@ -114,7 +114,7 @@ fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
 }
 
 /// The camera a test publishes: 320x240 RGBA at 30 fps, encoded by openh264.
-fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
+pub(super) fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 	crate::video::MoqVideoProducerOptions {
 		input: crate::video::MoqVideoEncoderInput {
 			format: crate::video::MoqVideoPixelFormat::rgba(),

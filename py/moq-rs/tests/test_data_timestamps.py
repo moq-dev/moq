@@ -82,7 +82,7 @@ async def test_json_timestamp_round_trip(mode: str, timestamp: moq.Timestamp):
     broadcast.close()
 
 
-def test_catalog_now_uses_a_weak_broadcast_handle():
+def test_catalog_now_fails_once_the_broadcast_closes():
     broadcast = moq.BroadcastProducer()
     catalog = moq.media.CatalogProducer(broadcast)
     assert catalog.now().scale == 1_000_000

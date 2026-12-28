@@ -71,7 +71,7 @@ import (
 // opusInit, packets, pts (90 kHz ticks), and rgba come from your encoder or capture source.
 // Hidden until the catalog is filled.
 route, _ := client.Route("my-stream.hang", moq.RouteOptions{Hidden: true})
-defer route.Cancel() // Keeps the route reachable: once collected, it is retracted.
+defer route.Cancel()
 broadcast := route.Broadcast()
 audio, _ := moqmedia.NewAudioTrackProducer(broadcast, moqmedia.Named{}, moqmedia.AudioInit{Format: moqmedia.OpusAudioFormat(), Data: opusInit})
 for i, packet := range packets { // 20 ms of Opus each

@@ -77,8 +77,10 @@ export CGO_ENABLED=1 GOFLAGS=-mod=mod
 # add only a link of docs/'s samples, which call the API vet already checked.
 echo "go check: go vet ./..."
 go vet ./...
-echo "go check: go test -race ./..."
-go test -race ./...
+# Uncached: Go's test cache does not key on the linked libmoq_ffi.a, so a change only to Rust would
+# replay the last pass.
+echo "go check: go test -race -count=1 ./..."
+go test -race -count=1 ./...
 # Only the interop runs start this client, so a binding change that breaks it must fail here.
 echo "go check: building the interop client..."
 bash "$WORKSPACE_DIR/test/interop/clients/go/build.sh" "$FFI_PKG" "$WRAPPER_PKG" \

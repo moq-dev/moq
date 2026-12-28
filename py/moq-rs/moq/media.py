@@ -184,7 +184,7 @@ class Catalog:
 
 
 class CatalogProducer:
-    """Update a broadcast's catalog without keeping the broadcast open."""
+    """Update a broadcast's catalog, keeping the broadcast live while held as a track producer does."""
 
     def __init__(self, broadcast: BroadcastProducer) -> None:
         self._inner = MoqMediaCatalogProducer(broadcast._inner)

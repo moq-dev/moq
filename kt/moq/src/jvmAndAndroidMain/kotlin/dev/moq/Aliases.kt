@@ -91,8 +91,10 @@ typealias OriginProducer = uniffi.moq.MoqOriginProducer
 
 /**
  * An exact route on an origin, owning one broadcast (`broadcast()` to fill it). `announce`,
- * `withdraw`, `setCost`, and `setAuth` advertise it. Closing or cancelling it retracts it, as does
- * ending its broadcast; a broadcast handle alone does not keep it announced.
+ * `withdraw`, `setCost`, and `setAuth` advertise it. It stays announced while any handle publishing
+ * on its broadcast is open: the route, the broadcast, its catalog, or any track producer or request
+ * handler. `close()` (or `use { }`) only releases this handle, so call `cancel()` to retract the
+ * route at once, or the broadcast's `end()` to end both.
  */
 typealias Route = uniffi.moq.MoqRoute
 

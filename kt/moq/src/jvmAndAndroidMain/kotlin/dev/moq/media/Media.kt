@@ -100,7 +100,7 @@ typealias Dimensions = uniffi.moq.MoqDimensions
  */
 typealias DecodeStart = uniffi.moq.MoqDecodeStart
 
-/** A weak catalog handle that closes with its broadcast. */
+/** A catalog handle, which keeps its broadcast live while open and fails once that ends. */
 typealias CatalogProducer = uniffi.moq.MoqMediaCatalogProducer
 
 /** A named or requested track target for an importer. */

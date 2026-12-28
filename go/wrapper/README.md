@@ -117,7 +117,7 @@ a container from chunks split anywhere, such as a byte stream, into its own trac
 Share `NewTimebase(broadcast)` in its `ContainerInit` for containers on one source
 timeline; omitting it gives each an independent offset. Timebases belong to one broadcast and do not keep it open. Call `Close` to
 release the timebase handle on the calling goroutine.
-`NewCatalogProducer` holds its broadcast weakly and owns catalog properties and sections.
+`NewCatalogProducer` owns catalog properties and sections, and keeps its broadcast live as a track producer does.
 `NewCatalogConsumer`, `NewTrackConsumer`, and `FetchGroup` read
 catalog snapshots, live media, and one fetched media group. The last two take a `Rendition`
 (`VideoRendition` or `AudioRendition`: a catalog ID and its config) and follow its broadcast
@@ -152,7 +152,7 @@ import (
 )
 
 route, _ := client.Route("room", moq.RouteOptions{Hidden: true})
-defer route.Cancel() // Keeps the route reachable: once collected, it is retracted.
+defer route.Cancel()
 broadcast := route.Broadcast()
 // Every JSON write is stamped, so the track is timed. JSON is small and repetitive, so
 // compress it on the wire.

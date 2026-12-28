@@ -1,6 +1,7 @@
 """Local pub/sub tests: no network required."""
 
 import asyncio
+import gc
 import json
 import struct
 from dataclasses import replace
@@ -2043,7 +2044,7 @@ async def test_an_identity_pins_request_and_follow():
     route.broadcast.close()
 
 
-async def test_the_route_keeps_its_broadcast_announced():
+async def test_the_route_or_its_broadcast_keeps_the_path_announced():
     origin = moq.OriginProducer()
     consumer = origin.consume()
     route = origin.route("live")
@@ -2053,23 +2054,49 @@ async def test_the_route_keeps_its_broadcast_announced():
     del broadcast
     await asyncio.wait_for(consumer.request("live"), timeout=5.0)
 
-    # Dropping the route retracts it; its broadcast lives on for its other handles.
+    # Nor does dropping the route, while its broadcast is held.
     broadcast = route.broadcast
     del route
-    with pytest.raises(moq.Error.Protocol):
-        await asyncio.wait_for(consumer.request("live"), timeout=5.0)
+    await asyncio.wait_for(consumer.request("live"), timeout=5.0)
     broadcast.publish_track("data")
     broadcast.close()
+    with pytest.raises(moq.Error.Protocol):
+        await asyncio.wait_for(consumer.request("live"), timeout=5.0)
 
-    # Cancelling retracts it too, and later calls fail.
+    # Cancelling retracts it under a live track, and later calls fail.
     cancelled = origin.route("cancelled")
+    track = cancelled.broadcast.publish_track("data")
     await asyncio.wait_for(consumer.request("cancelled"), timeout=5.0)
     cancelled.cancel()
     with pytest.raises(moq.Error.Protocol):
         await asyncio.wait_for(consumer.request("cancelled"), timeout=5.0)
     with pytest.raises(moq.Error.Cancelled):
         cancelled.announce()
+    track.close()
     cancelled.broadcast.close()
+
+
+async def test_a_track_returned_alone_keeps_its_broadcast_live():
+    """A helper that returns only its track once took the path offline while writes succeeded (#12937)."""
+    origin = moq.OriginProducer()
+    consumer = origin.consume()
+
+    def start() -> moq.TrackProducer:
+        return origin.route("live").broadcast.publish_track("data")
+
+    track = start()
+    gc.collect()
+    live = await asyncio.wait_for(consumer.request("live"), timeout=5.0)
+    reader = await asyncio.wait_for(live.subscribe_track("data"), timeout=5.0)
+    track.append_group(b"hello", moq.Timestamp.unscaled(0)).finish_at(1)
+    frame = await asyncio.wait_for(reader.read_frame(), timeout=5.0)
+    assert frame is not None and frame.payload == b"hello"
+
+    # It was the last handle publishing, so dropping it retracts the route.
+    del track
+    gc.collect()
+    with pytest.raises(moq.Error.Protocol):
+        await asyncio.wait_for(consumer.request("live"), timeout=5.0)
 
 
 async def test_a_closed_route_leaves_its_replacement_alone():

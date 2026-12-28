@@ -85,7 +85,7 @@ func ExampleClient_Route() {
 	}
 	defer client.Close()
 
-	// Hidden until the catalog is filled; hold the route while it should stay announced.
+	// Hidden until the catalog is filled.
 	route, err := client.Route("me/mic", moq.RouteOptions{Hidden: true})
 	if err != nil {
 		log.Fatal(err)

@@ -72,7 +72,7 @@ import asyncio, moq
 async def main():
     # opus_init_bytes, payload, pts, and rgba come from your encoder or capture source.
     async with moq.Client("https://cdn.moq.dev/anon") as client:
-        # Hidden until announced, so viewers find a filled catalog. Hold the route: dropping it retracts it.
+        # Hidden until announced, so viewers find a filled catalog.
         route = client.route("my-stream.hang", hidden=True)
         broadcast = route.broadcast
 

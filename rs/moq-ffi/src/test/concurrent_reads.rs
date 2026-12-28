@@ -222,7 +222,10 @@ fn broadcast_close_allows_inline_reader_reentry() {
 	let (done, resumed) = std::sync::mpsc::channel();
 	let inline = Arc::new(Inline(std::sync::Mutex::new(Box::pin(async move {
 		assert!(reader.read_frame().await.is_err());
-		assert!(callback.state.try_lock().is_ok(), "broadcast locked during reader wake");
+		assert!(
+			callback.owner.state.try_lock().is_ok(),
+			"broadcast locked during reader wake"
+		);
 		assert!(matches!(callback.consume(), Err(MoqError::Closed)));
 		callback.close().unwrap();
 		done.send(std::thread::current().id()).unwrap();

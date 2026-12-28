@@ -24,7 +24,8 @@ internal constructor(
      * Create a route at exactly [path], owning a new broadcast to fill.
      *
      * Visible at once unless [options] is `hidden`: then fill `broadcast()` and advertise it with
-     * `announce()`. Hold the route while it should stay announced: closing it retracts it, and the
+     * `announce()`. It stays announced while any handle publishing on its broadcast is open:
+     * [Route]'s `close()` only releases that handle, its `cancel()` retracts it at once, and the
      * broadcast's `end()` ends both.
      */
     fun route(path: String, options: RouteOptions = RouteOptions()): Route =

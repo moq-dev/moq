@@ -42,7 +42,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `video-remove-openh264-decode`, `wgpu-31`,
   `capture-list`,
   `ffi-client-config-enums`, `ffi-catalog-standard-sections`,
-  `ffi-refused-error`, `ffi-route-ownership`, `ffi-video-encoder-preset-color`,
+  `ffi-refused-error`, `ffi-video-encoder-preset-color`,
   `ffi-video-estimate-and-c-implementation-tokens`, `route-health-standby-bindings`,
   `reconnect-mode-enum`.
 

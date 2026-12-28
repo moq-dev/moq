@@ -154,7 +154,6 @@ func benchThroughput(b *testing.B, c benchCase) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	b.Cleanup(func() { runtime.KeepAlive(route) })
 	broadcast := route.Broadcast()
 	b.Cleanup(func() { _ = broadcast.Close() })
 	tracks := make([]*moq.TrackProducer, c.publishers)

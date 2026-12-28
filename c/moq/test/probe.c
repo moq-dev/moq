@@ -494,7 +494,7 @@ int main(int argc, char **argv)
 	/* Publisher: a server whose origin serves one broadcast with one track. */
 	moq_origin_config origin_config = moq_origin_config_default();
 	moq_origin_producer *origin = moq_origin_producer_new(&origin_config);
-	/* Hidden until its track exists; the route keeps it announced while it is held. */
+	/* Hidden until its track exists. */
 	moq_route_options route_options = moq_route_options_default();
 	route_options.hidden = true;
 	moq_identity *camera = NULL;

@@ -563,7 +563,6 @@ pub struct MoqVideoProducer {
 	/// The allocator the producer reserves against, `None` when published without one. Held
 	/// so the reservation's registry outlives extra bandwidth handles.
 	bandwidth: Option<Arc<MoqAllocator>>,
-	children: crate::producer::Children,
 }
 
 /// A video producer's phase under its one lock, and the signal a close stops a call with.
@@ -572,13 +571,17 @@ struct VideoState {
 	/// Closed by the handle's close or its broadcast's. A call in flight holds the producer, and with it the track,
 	/// so the close can't release it directly: it stops the call, whose lease then drops it.
 	stop: kio::Producer<()>,
+	/// Here rather than on the handle, so a call that outlives it keeps the broadcast live until it
+	/// releases the producer.
+	hold: crate::producer::Hold,
 }
 
 impl VideoState {
-	fn new(producer: moq_video::encode::Producer) -> Self {
+	fn new(producer: moq_video::encode::Producer, owner: &Arc<crate::producer::Owner>) -> Self {
 		Self {
 			phase: std::sync::Mutex::new(VideoPhase::Idle(Box::new(producer))),
 			stop: kio::Producer::new(()),
+			hold: crate::producer::Hold::new(owner),
 		}
 	}
 }
@@ -749,6 +752,7 @@ impl crate::producer::Child for VideoState {
 		// inline that calls back into this handle.
 		drop(phase);
 		drop(released);
+		self.hold.release();
 	}
 }
 
@@ -891,13 +895,13 @@ impl MoqVideoProducer {
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
 	pub async fn finish(&self) -> Result<(), MoqError> {
-		let children = self.children.clone();
 		self.lease()?
 			.call(|mut lease| async move {
 				// A failed drain already ended the track, so readers see the failure rather than a
 				// truncated stream that looks complete.
 				let finished = lease.take().finish().await?;
-				children.keep(finished);
+				// `Closed` once a close stopped this call, which then releases the track.
+				lease.phase.hold.owner()?.keep(finished);
 				Ok::<_, MoqError>(())
 			})
 			.await
@@ -957,7 +961,7 @@ impl MoqVideoProducer {
 		request: Option<Arc<crate::producer::MoqTrackRequest>>,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		let broadcast = catalog.broadcast()?;
+		let owner = catalog.owner();
 
 		let MoqVideoProducerOptions {
 			input,
@@ -984,23 +988,21 @@ impl MoqVideoProducer {
 
 		// Out of the broadcast's lock, which the probe and the encoder open would hold for as
 		// long as the codec takes to start.
-		let (target, catalog, children) = broadcast
-			.with_state(|state| Ok((state.broadcast.clone(), state.catalog.clone(), state.children.clone())))?;
+		let (target, catalog) = owner.with_state(|state| Ok((state.broadcast.clone(), state.catalog.clone())))?;
 		let producer = match request {
 			None => opening(async move { moq_video::encode::Producer::new(&target, catalog, options).await }).await?,
 			Some(request) => {
-				let (request, answering) = request.take_in(&children)?;
+				let (request, answering) = request.take_in(owner)?;
 				answering.settle(opening(moq_video::encode::Producer::requested(request, catalog, options)).await)?
 			}
 		};
 		let _guard = crate::ffi::enter();
-		let phase = children.adopt(Arc::new(VideoState::new(producer)))?;
+		let phase = owner.adopt(Arc::new(VideoState::new(producer, owner)))?;
 		Ok(Arc::new(MoqVideoProducer {
 			phase,
 			format: input.format.0,
 			size,
 			bandwidth,
-			children: children.clone(),
 		}))
 	}
 }
@@ -1653,6 +1655,36 @@ mod rung_tests {
 		let low = publish("low", 500_000, None).await.unwrap();
 		let high = publish("high", 2_000_000, Some(low.clone())).await.unwrap();
 		Ladder { broadcast, low, high }
+	}
+
+	/// A call still in flight when its handle drops keeps the broadcast announced until it releases
+	/// the producer, and a close lets go at once though the call still holds it.
+	#[tokio::test]
+	async fn a_call_in_flight_keeps_the_broadcast_announced() {
+		let origin = crate::origin::MoqOriginProducer::new(Default::default());
+		let consumer = origin.consume();
+		for closed in [false, true] {
+			let route = origin.route("live".into(), Default::default()).unwrap();
+			let catalog = crate::media::MoqMediaCatalogProducer::new(route.broadcast()).unwrap();
+			let options = MoqVideoProducerOptions {
+				input: input(),
+				output: output(500_000),
+				track: None,
+				bandwidth: None,
+				lower: None,
+			};
+			let video = MoqVideoProducer::open(&catalog, options).await.unwrap();
+			drop((route, catalog));
+			let call = video.lease().unwrap();
+			if closed {
+				video.close();
+			}
+			drop(video);
+			assert_eq!(consumer.request("live".into(), None).await.is_err(), closed);
+			drop(call);
+			let resolved = consumer.request("live".into(), None).await;
+			assert!(resolved.is_err(), "the route outlived the call");
+		}
 	}
 
 	async fn priority(broadcast: &crate::producer::MoqBroadcastProducer, track: &str) -> i8 {

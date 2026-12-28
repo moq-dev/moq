@@ -486,8 +486,8 @@ int main(int argc, char **argv)
 	// It prints the message Rust's Display gives.
 	CHECK(fingerprints.error().to_string() == "bind: not listening; call listen() first");
 
-	// Publisher: a server whose origin serves one broadcast with one track. The route, created
-	// hidden until its track exists, keeps the broadcast announced while it is held.
+	// Publisher: a server whose origin serves one broadcast with one track. The route is
+	// hidden until its track exists.
 	auto origin = moq::OriginProducer::init({});
 	moq::RouteOptions hidden;
 	hidden.hidden = true;

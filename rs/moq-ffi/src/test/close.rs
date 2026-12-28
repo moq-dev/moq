@@ -425,7 +425,7 @@ async fn a_track_is_adopted_by_one_writer() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("json".into(), Some(timed_info())).unwrap();
 	let config = || MoqJsonSnapshotConfig { deltas: false };
-	let failed = track.adopt::<MoqJsonSnapshotProducer>(|_, _| {
+	let failed = track.adopt::<MoqJsonSnapshotProducer>(|_| {
 		assert!(matches!(
 			MoqJsonSnapshotProducer::new(&broadcast, &track, config()),
 			Err(MoqError::Closed)
@@ -568,7 +568,7 @@ async fn data_tracks_from_another_broadcast_are_refused() {
 			result.err()
 		);
 	}
-	// A finished track has left its broadcast, so its owner can't be checked.
+	// A finished track takes no new records, so it is refused on its own broadcast too.
 	let finished = broadcast.publish_track("done".into(), Some(timed_info())).unwrap();
 	finished.finish().unwrap();
 	assert!(matches!(

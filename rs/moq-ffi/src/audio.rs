@@ -524,7 +524,7 @@ pub struct MoqAudioProducer {
 	reservation: std::sync::Mutex<Option<Arc<moq_net::bandwidth::Reservation>>>,
 	/// Held so the reservation's registry outlives extra bandwidth handles.
 	_bandwidth: Option<Arc<MoqAllocator>>,
-	children: crate::producer::Children,
+	hold: crate::producer::Hold,
 }
 
 // Closed with its broadcast before its finish, the track is released as a drop would.
@@ -536,6 +536,7 @@ impl crate::producer::Child for MoqAudioProducer {
 			self.reservation.lock().recover().take();
 		}
 		drop(producer);
+		self.hold.release();
 	}
 }
 
@@ -605,6 +606,7 @@ impl MoqAudioProducer {
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
+		let owner = self.hold.owner()?;
 		// Held through the flush, so a racing broadcast close waits it out instead of
 		// missing a track that still publishes.
 		let mut inner = self.inner.lock().checked()?;
@@ -613,7 +615,7 @@ impl MoqAudioProducer {
 		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
-		self.children.keep(producer.finish()?);
+		owner.keep(producer.finish()?);
 		Ok(())
 	}
 }
@@ -663,7 +665,7 @@ impl MoqAudioProducer {
 		options: MoqAudioProducerOptions,
 	) -> Result<Arc<MoqAudioProducer>, MoqError> {
 		let _guard = crate::ffi::runtime().enter();
-		let broadcast = catalog.broadcast()?;
+		let owner = catalog.owner();
 
 		let MoqAudioProducerOptions {
 			input,
@@ -700,21 +702,22 @@ impl MoqAudioProducer {
 			options.bandwidth = bandwidth.inner().clone();
 		}
 
-		let (producer, children) = match request {
-			None => broadcast.with_state(|state| {
-				let producer =
-					moq_audio::encode::Producer::new(&state.broadcast, state.catalog.clone(), input, &options)?;
-				Ok((producer, state.children.clone()))
+		let producer = match request {
+			None => owner.with_state(|state| {
+				Ok(moq_audio::encode::Producer::new(
+					&state.broadcast,
+					state.catalog.clone(),
+					input,
+					&options,
+				)?)
 			})?,
 			Some(request) => {
-				let (catalog, children) =
-					broadcast.with_state(|state| Ok((state.catalog.clone(), state.children.clone())))?;
-				let producer = request.answer_in(&children, |request| {
+				let catalog = owner.with_state(|state| Ok(state.catalog.clone()))?;
+				request.answer_in(owner, |request| {
 					Ok(moq_audio::encode::Producer::requested(
 						request, catalog, input, &options,
 					)?)
-				})?;
-				(producer, children)
+				})?
 			}
 		};
 
@@ -725,11 +728,11 @@ impl MoqAudioProducer {
 			.as_ref()
 			.map(|bandwidth| Arc::new(bandwidth.inner().reserve(&producer.demand(), producer.bitrate())));
 
-		children.adopt(Arc::new(MoqAudioProducer {
+		owner.adopt(Arc::new(MoqAudioProducer {
 			inner: std::sync::Mutex::new(Some(producer)),
 			reservation: std::sync::Mutex::new(reservation),
 			_bandwidth: bandwidth,
-			children: children.clone(),
+			hold: crate::producer::Hold::new(owner),
 		}))
 	}
 }
