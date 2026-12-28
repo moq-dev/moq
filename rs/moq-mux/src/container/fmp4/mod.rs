@@ -540,14 +540,6 @@ fn trun_duration(duration: Timestamp, timescale: moq_net::Timescale) -> Result<u
 	u32::try_from(ticks).map_err(|_| Error::SampleDurationTooLarge(u64::try_from(ticks).unwrap_or(u64::MAX)))
 }
 
-/// Synthesize a CMAF `Trak` for a video rendition that has no init segment.
-///
-/// Used by the fMP4 exporter when its source is a `Container::Legacy` or `Loc`
-/// track. H.264/H.265 need a configuration record (`description`). When the
-/// catalog codec string determined that record, it lists no parameter sets and
-/// the sample entry is avc3 or hev1; the sets stay in the samples. A record built
-/// from the bitstream still carries them. VP8 carries no out-of-band config, so
-/// `description` is `None` for it.
 /// The colour an ISOBMFF `colr` box signals. `nclx` carries H.273 code points and a range,
 /// QuickTime's `nclc` the code points alone, and an ICC profile none at all. A code point past 255
 /// has no H.273 meaning, so it is refused.
@@ -701,6 +693,26 @@ fn fill_pasp(codec: &mut mp4_atom::Codec, config: &VideoConfig) {
 	.map(|(h_spacing, v_spacing)| mp4_atom::Pasp { h_spacing, v_spacing });
 }
 
+/// Whether an H.264 or H.265 rendition's synthesized sample entry is the in-band one (avc3, hev1)
+/// rather than avc1 or hvc1, given the catalog's `in_band` and whether the record lists no
+/// parameter sets.
+///
+/// It is when the samples may still carry parameter sets: a catalog record passes the samples
+/// through as they are, and a record listing none leaves them there. A record built from the first
+/// keyframe strips them from the samples.
+fn samples_keep_parameter_sets(config: &VideoConfig, in_band: bool, empty: bool) -> bool {
+	let catalog_record = config.description.as_ref().is_some_and(|d| !d.is_empty());
+	in_band && (catalog_record || empty)
+}
+
+/// Synthesize a CMAF `Trak` for a video rendition that has no init segment.
+///
+/// Used by the fMP4 exporter when its source is a `Container::Legacy` or `Loc`
+/// track. H.264/H.265 need a configuration record (`description`). When the
+/// catalog codec string determined that record, it lists no parameter sets and
+/// the sample entry is avc3 or hev1; the sets stay in the samples. A record built
+/// from the bitstream carries them instead, so the entry is avc1 or hvc1. VP8
+/// carries no out-of-band config, so `description` is `None` for it.
 pub(crate) fn synthesize_video_trak(
 	track_id: u32,
 	timescale: u64,
@@ -744,13 +756,8 @@ pub(crate) fn synthesize_video_trak(
 		VideoCodec::H264(h264) => {
 			let mut cursor = std::io::Cursor::new(require_description()?);
 			let avcc = mp4_atom::Avcc::decode_body(&mut cursor).map_err(Error::mp4)?;
-			// avc3 when the samples may still carry parameter sets: a catalog record
-			// passes the samples through as they are, and empty lists are the in-band
-			// entry. A record built from the first keyframe strips them from the
-			// samples, so it stays avc1.
-			let catalog_record = config.description.as_ref().is_some_and(|d| !d.is_empty());
 			let empty = avcc.sequence_parameter_sets.is_empty() && avcc.picture_parameter_sets.is_empty();
-			if h264.in_band && (catalog_record || empty) {
+			if samples_keep_parameter_sets(config, h264.in_band, empty) {
 				mp4_atom::Codec::from(mp4_atom::Avc3 {
 					visual,
 					avcc,
@@ -769,8 +776,8 @@ pub(crate) fn synthesize_video_trak(
 		VideoCodec::H265(h265) => {
 			let mut cursor = std::io::Cursor::new(require_description()?);
 			let hvcc = mp4_atom::Hvcc::decode_body(&mut cursor).map_err(Error::mp4)?;
-			// `in_band` (catalog) ↔ hev1 sample entry; otherwise hvc1.
-			if h265.in_band {
+			let empty = hvcc.arrays.iter().all(|array| array.nalus.is_empty());
+			if samples_keep_parameter_sets(config, h265.in_band, empty) {
 				mp4_atom::Codec::from(mp4_atom::Hev1 {
 					visual,
 					hvcc,

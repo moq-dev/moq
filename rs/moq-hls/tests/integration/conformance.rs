@@ -21,6 +21,7 @@ use bytes::Bytes;
 use moq_hls::Server;
 use moq_hls::export::renditions;
 
+use crate::server::avc;
 use crate::support::*;
 
 /// The media's length, and where `video1` changes resolution.
@@ -1042,4 +1043,107 @@ fn master_selects_one_automatic_rendition_per_language() {
 	assert_eq!(stream.audio.as_ref(), Some(&master.alternatives[0].group_id));
 	assert_eq!(stream.bandwidth, 2_160_000);
 	assert_eq!(stream.resolution.as_ref().unwrap().to_string(), "1280x720");
+}
+
+/// The first sample entry's fourcc in an init segment.
+fn sample_entry(init: &[u8]) -> String {
+	// An `stsd` holds its version, flags and entry count, then each entry's size and fourcc.
+	let stsd = init.windows(4).position(|name| name == b"stsd").expect("an stsd");
+	String::from_utf8(init[stsd + 16..stsd + 20].to_vec()).unwrap()
+}
+
+/// The master's `CODECS` names the sample entry of the init its variant maps, which Apple's
+/// `mediastreamvalidator` requires, and keeps the catalog's profile and level.
+#[tokio::test(start_paused = true)]
+async fn master_codecs_match_the_served_init() {
+	use moq_mux::codec::{h264::Avc1, h265::Hvc1};
+
+	const HEVC: [&[u8]; 3] = [
+		&[
+			0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+			0x03, 0x00, 0x5d, 0x95, 0x98, 0x09,
+		],
+		&[
+			0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x5d,
+			0xa0, 0x02, 0x80, 0x80, 0x2d, 0x16, 0x59, 0x59, 0xa4, 0x93, 0x2b, 0xc0, 0x5a, 0x02, 0x00, 0x00, 0x03, 0x00,
+			0x02, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x10,
+		],
+		&[0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40],
+	];
+	let avc = avc::avc1().description.unwrap();
+	let avc: [&[u8]; 2] = [&avc[8..36], &avc[39..]];
+
+	let annexb = |nals: &[&[u8]]| -> Bytes {
+		let nals = nals.iter().flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat());
+		nals.collect::<Vec<_>>().into()
+	};
+	let length_prefixed = |nals: &[&[u8]]| -> Bytes {
+		let nals = (nals.iter()).flat_map(|nal| [&(nal.len() as u32).to_be_bytes()[..], nal].concat());
+		nals.collect::<Vec<_>>().into()
+	};
+	let mut avcc = Avc1::new();
+	avcc.transform(annexb(&avc)).unwrap();
+	let mut hvcc = Hvc1::new();
+	hvcc.transform(annexb(&HEVC)).unwrap();
+	let (avcc, hvcc) = (avcc.avcc().unwrap(), hvcc.hvcc().unwrap());
+
+	// A keyframe's slice, then a delta's.
+	let avc_slices: [&[u8]; 2] = [&[0x65, 0x88, 0x84, 0x21], &[0x41, 0x9a, 0x21, 0x6c]];
+	let hevc_slices: [&[u8]; 2] = [&[0x26, 0x01, 0xaf, 0x08], &[0x02, 0x01, 0xd0, 0x11]];
+	for (catalog, description, served) in [
+		("avc3.64000a", None, "avc1.64000a"),
+		("avc3.64000a", Some(avcc), "avc3.64000a"),
+		("avc1.64000a", Some(avcc), "avc1.64000a"),
+		("hev1.1.6.L93.90", None, "hvc1.1.6.L93.90"),
+		("hev1.1.6.L93.90", Some(hvcc), "hev1.1.6.L93.90"),
+		("hvc1.1.6.L93.90", Some(hvcc), "hvc1.1.6.L93.90"),
+	] {
+		let hevc = catalog.starts_with('h');
+		let in_band = !catalog.starts_with("avc1") && !catalog.starts_with("hvc1");
+		let context = format!("{catalog}, described: {}", description.is_some());
+		let mut config = hang::catalog::VideoConfig::new(catalog.parse::<hang::catalog::VideoCodec>().unwrap());
+		(config.coded_width, config.coded_height) = if hevc {
+			(Some(1280), Some(720))
+		} else {
+			(Some(64), Some(48))
+		};
+		config.framerate = Some(30.0);
+		config.description = description.cloned();
+
+		let pair = Pair::connect().await;
+		let mut publisher = Publisher::with_video(&pair.publisher, "live", Default::default(), config);
+		for second in 0..13 {
+			let keyframe = second % 2 == 0;
+			let slice = if hevc { hevc_slices } else { avc_slices }[usize::from(!keyframe)];
+			let mut nals: Vec<&[u8]> = Vec::new();
+			if keyframe && in_band {
+				nals.extend(if hevc { &HEVC[..] } else { &avc[..] });
+			}
+			nals.push(slice);
+			let payload = match description {
+				Some(_) => length_prefixed(&nals),
+				None => annexb(&nals),
+			};
+			let timestamp = moq_net::Timestamp::from_secs(second).unwrap();
+			let frame = moq_mux::container::Frame::new(timestamp, payload).with_keyframe(keyframe);
+			publisher.media.as_mut().unwrap().write(frame).unwrap();
+		}
+
+		let app = pair.server().router();
+		let uri = media_uri(&app, "live").await;
+		let master = listed(&app, "/live/master.m3u8", TRACK).await;
+		let master = m3u8_rs::parse_master_playlist_res(master.as_bytes()).unwrap();
+		let codecs = master.variants[0].codecs.as_deref().expect("a CODECS attribute");
+		assert_eq!(codecs, served, "{context}");
+
+		let playlist = listed(&app, &uri, "#EXT-X-MAP").await;
+		let map = playlist
+			.lines()
+			.find_map(|line| line.strip_prefix("#EXT-X-MAP:"))
+			.unwrap();
+		let map = attribute(map, "URI").expect("an init URI").trim_matches('"');
+		let init = get(&app, &uri.replace("media.m3u8", map)).await;
+		assert_eq!(init.status(), StatusCode::OK, "{context}: {map}");
+		assert_eq!(codecs.split('.').next(), Some(&*sample_entry(init.body())), "{context}");
+	}
 }

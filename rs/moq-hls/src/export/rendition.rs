@@ -93,7 +93,8 @@ pub struct Rendition {
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
 	pub height: Option<u32>,
-	/// RFC 6381 codec string for the master playlist `CODECS` attribute.
+	/// RFC 6381 codec string for the master playlist `CODECS` attribute, naming the sample entry
+	/// its init segment carries.
 	pub codec: String,
 
 	config: Config,

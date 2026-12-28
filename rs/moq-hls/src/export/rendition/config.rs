@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
+use moq_mux::container::fmp4::Muxer;
 
 use super::super::playlist::Part;
 use super::super::{grid, master, renditions, segments};
@@ -29,7 +30,7 @@ fn default_bandwidth(kind: Kind) -> u64 {
 pub(super) const MIN_SEGMENT_GROUPS: u64 = 1024;
 
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
-/// [`Muxer`](moq_mux::container::fmp4::Muxer) it builds reads, so a segment URL names the same bytes on every edge, whenever the
+/// [`Muxer`] it builds reads, so a segment URL names the same bytes on every edge, whenever the
 /// edge built the rendition. Fields a publisher edits in place never reach the bytes.
 #[derive(Clone)]
 pub(super) enum Config {
@@ -390,6 +391,7 @@ impl Rendition {
 		let container = Arc::new(moq_mux::catalog::hang::Wire::try_from(config)?);
 		let media = Media::bind(source, config, track, fanout.lazy, fanout.named)?;
 		let normalized = normalize_video(config);
+		let codec = Muxer::video(&normalized)?.codec()?;
 		Ok(Self {
 			tag: tag(track, interval, &normalized),
 			container,
@@ -398,7 +400,7 @@ impl Rendition {
 			metadata: RwLock::new(config.into()),
 			width: config.coded_width,
 			height: config.coded_height,
-			codec: config.codec.to_string(),
+			codec,
 			config: Config::Video(normalized),
 			source: source.clone(),
 			target_duration: target_duration(grid::segment_length(interval)),

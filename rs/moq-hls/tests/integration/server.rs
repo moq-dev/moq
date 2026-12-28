@@ -1,7 +1,7 @@
 //! The HTTP serve path and the export's lookups, through the public API.
 
 #[path = "../fixtures/avc.rs"]
-mod avc;
+pub(super) mod avc;
 
 use std::time::Duration;
 

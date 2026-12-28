@@ -441,6 +441,44 @@ impl Muxer {
 		Ok(Some(super::encode_init(ftyp, traks, trexs)?))
 	}
 
+	/// The RFC 6381 codec string of the media this muxer serves, such as for an HLS `CODECS`
+	/// attribute: the catalog's, naming the H.264 or H.265 sample entry [`init`](Self::init) writes.
+	///
+	/// The catalog says how the track carries its parameter sets, while a muxer moves them into the
+	/// init when the catalog has no config record, so `avc3.42c01f` is served as `avc1.42c01f`. Known
+	/// before any group is [`read`](Self::read).
+	pub fn codec(&self) -> crate::Result<String> {
+		let config = match &self.kind {
+			Kind::Video(config) => config,
+			Kind::Audio(config) => return Ok(config.codec.to_string()),
+		};
+		let mut codec = config.codec.clone();
+		if let CatalogContainer::Cmaf { init, .. } = &config.container {
+			let mut traks = Vec::new();
+			extract_init(init, TRACK_ID, None, &mut None, &mut traks, &mut Vec::new())?;
+			let entry = traks.first().and_then(|trak| trak.mdia.minf.stbl.stsd.codecs.first());
+			match (&mut codec, entry) {
+				(VideoCodec::H264(h264), Some(mp4_atom::Codec::Avc1(_))) => h264.in_band = false,
+				(VideoCodec::H264(h264), Some(mp4_atom::Codec::Avc3(_))) => h264.in_band = true,
+				(VideoCodec::H265(h265), Some(mp4_atom::Codec::Hvc1(_))) => h265.in_band = false,
+				(VideoCodec::H265(h265), Some(mp4_atom::Codec::Hev1(_))) => h265.in_band = true,
+				_ => {}
+			}
+		} else {
+			// The transform builds a record only once it holds every parameter set, so it is never empty.
+			match &mut codec {
+				VideoCodec::H264(h264) => {
+					h264.in_band = super::samples_keep_parameter_sets(config, h264.in_band, false);
+				}
+				VideoCodec::H265(h265) => {
+					h265.in_band = super::samples_keep_parameter_sets(config, h265.in_band, false);
+				}
+				_ => {}
+			}
+		}
+		Ok(codec.to_string())
+	}
+
 	/// Encode frames as one moof+mdat fragment.
 	///
 	/// The `tfdt` base decode time is the first frame's presentation timestamp (at the
@@ -1151,5 +1189,97 @@ mod tests {
 				"TOC duration, not the fallback"
 			);
 		}
+	}
+
+	/// `codec` names the sample entry `init` writes, for every way a track carries its parameter
+	/// sets: H.265 follows H.264, and a CMAF init's own entry wins over the catalog's string.
+	#[test]
+	fn codec_names_the_served_sample_entry() {
+		use crate::codec::{h264, h265};
+
+		let annexb = |nals: &[&[u8]]| -> Bytes {
+			let nals = nals.iter().flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat());
+			nals.collect::<Vec<_>>().into()
+		};
+		let entry = |init: &Bytes| {
+			let mut traks = Vec::new();
+			extract_init(init, TRACK_ID, None, &mut None, &mut traks, &mut Vec::new()).unwrap();
+			match &traks[0].mdia.minf.stbl.stsd.codecs[..] {
+				[mp4_atom::Codec::Avc1(_)] => "avc1",
+				[mp4_atom::Codec::Avc3(_)] => "avc3",
+				[mp4_atom::Codec::Hvc1(_)] => "hvc1",
+				[mp4_atom::Codec::Hev1(_)] => "hev1",
+				other => panic!("unexpected sample entries: {other:?}"),
+			}
+		};
+
+		let mut avc = h264::Avc1::new();
+		let avc_sets = annexb(&[h264::fixtures::SPS_ANAMORPHIC, h264::fixtures::PPS]);
+		avc.transform(avc_sets.clone()).unwrap();
+		let mut hevc = h265::Hvc1::new();
+		let hevc_sets = annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS]);
+		hevc.transform(hevc_sets.clone()).unwrap();
+
+		for (out_of_band, in_band, suffix, record, sets) in [
+			("avc1", "avc3", "42c01f", avc.avcc().unwrap(), &avc_sets),
+			("hvc1", "hev1", "1.6.L93.90", hevc.hvcc().unwrap(), &hevc_sets),
+		] {
+			for (catalog, description, served) in [
+				// The sets move into the init, whatever the catalog says.
+				(in_band, None, out_of_band),
+				(in_band, Some(Bytes::new()), out_of_band),
+				(out_of_band, None, out_of_band),
+				// The samples pass through beside the catalog's record.
+				(in_band, Some(record.clone()), in_band),
+				(out_of_band, Some(record.clone()), out_of_band),
+			] {
+				let context = format!("{catalog} {description:?}");
+				let mut config = VideoConfig::new(format!("{catalog}.{suffix}").parse::<VideoCodec>().unwrap());
+				(config.coded_width, config.coded_height) = (Some(320), Some(240));
+				config.description = description;
+				let mut muxer = Muxer::video(&config).unwrap();
+				let codec = muxer.codec().unwrap();
+				assert_eq!(codec, format!("{served}.{suffix}"), "{context}");
+				if let Some(transform) = muxer.transform.as_mut() {
+					transform.transform(sets.clone(), true).unwrap();
+					muxer.description = transform.codec_private().cloned();
+				}
+				let init = muxer.init().unwrap().expect("a record and dimensions");
+				assert_eq!(entry(&init), served, "{context}");
+				assert_eq!(muxer.codec().unwrap(), codec, "known before any media: {context}");
+
+				// The same init passed through under the other string.
+				for catalog in [in_band, out_of_band] {
+					let mut cmaf = config.clone();
+					cmaf.codec = format!("{catalog}.{suffix}").parse().unwrap();
+					cmaf.description = Some(record.clone());
+					cmaf.container = CatalogContainer::Cmaf { init: init.clone() };
+					let muxer = Muxer::video(&cmaf).unwrap();
+					assert_eq!(muxer.codec().unwrap(), codec, "cmaf {catalog}: {context}");
+					assert_eq!(
+						entry(&muxer.init().unwrap().unwrap()),
+						served,
+						"cmaf {catalog}: {context}"
+					);
+				}
+			}
+
+			// A record listing no sets leaves them in the samples, as the live export declares.
+			let mut config = VideoConfig::new(format!("{in_band}.{suffix}").parse::<VideoCodec>().unwrap());
+			(config.coded_width, config.coded_height) = (Some(320), Some(240));
+			let empty = match &config.codec {
+				VideoCodec::H264(codec) => h264::catalog_avcc(codec),
+				VideoCodec::H265(codec) => h265::catalog_hvcc(codec),
+				_ => unreachable!(),
+			}
+			.unwrap();
+			let trak = synthesize_video_trak(TRACK_ID, 90_000, &config, Some(&empty)).unwrap();
+			let init = crate::container::fmp4::encode_init(None, vec![trak], Vec::new()).unwrap();
+			assert_eq!(entry(&init), in_band);
+		}
+
+		assert_eq!(video_muxer().codec().unwrap(), "vp8");
+		let audio = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		assert_eq!(Muxer::audio(&audio).unwrap().codec().unwrap(), "opus");
 	}
 }

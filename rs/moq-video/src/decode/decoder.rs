@@ -829,11 +829,30 @@ mod tests {
 		}
 	}
 
-	/// An Annex-B H.265 track exported to fMP4 and imported back is a CMAF hev1
-	/// track: length-prefixed samples, parameter sets in band. The decoder reads the
-	/// framing from the container and hands the backend start-coded NAL units.
+	/// An Annex-B H.265 track whose codec string determines its record exports to fMP4 as a CMAF
+	/// hev1 track: length-prefixed samples, parameter sets in band.
 	#[tokio::test(start_paused = true)]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
+		let mut config = hev1_catalog(true);
+		let hang::catalog::VideoCodec::H265(h265) = &mut config.codec else {
+			unreachable!("an H.265 catalog")
+		};
+		// Only Main fixes the chroma and depth a record states. The framing never reads the SPS,
+		// which says Main 10.
+		h265.profile_idc = 1;
+		h265.profile_compatibility_flags = [0x60, 0, 0, 0];
+		cmaf_round_trip_reaches_the_backend_as_annexb(config, true).await;
+	}
+
+	/// One whose record is read from the stream exports as hvc1, its parameter sets in the init.
+	#[tokio::test(start_paused = true)]
+	async fn hvc1_cmaf_round_trip_reaches_the_backend_as_annexb() {
+		cmaf_round_trip_reaches_the_backend_as_annexb(hev1_catalog(true), false).await;
+	}
+
+	/// Export `config`'s track to fMP4 and import it back as CMAF, declared `in_band`. The decoder
+	/// reads the framing from the container and hands the backend start-coded NAL units.
+	async fn cmaf_round_trip_reaches_the_backend_as_annexb(mut config: hang::catalog::VideoConfig, in_band: bool) {
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
 		tokio::spawn(moq_net::clock::run(driver));
 		let source = origin.route("test", Default::default()).unwrap();
@@ -844,7 +863,6 @@ mod tests {
 			.broadcast()
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut config = hev1_catalog(true);
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
 		source_catalog
@@ -888,7 +906,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H265(h265) = &config.codec else {
 			panic!("expected H.265, got {}", config.codec);
 		};
-		assert!(h265.in_band, "the export writes hev1");
+		assert_eq!(h265.in_band, in_band, "the export writes {}", config.codec);
 		assert!(matches!(config.container, hang::catalog::Container::Cmaf { .. }));
 
 		let track = subscriber
