@@ -529,7 +529,7 @@ async fn json_window_reads_a_lost_group_again() {
 		ranges: Some(vec![range]),
 		..moq_subscription_defaults()
 	};
-	let _urgent = kio::clock::timeout(TIMEOUT, remote.subscribe_track("urgent".into(), Some(asked)))
+	let urgent_reader = kio::clock::timeout(TIMEOUT, remote.subscribe_track("urgent".into(), Some(asked)))
 		.await
 		.expect("the subscription answers")
 		.unwrap();
@@ -544,13 +544,14 @@ async fn json_window_reads_a_lost_group_again() {
 		let value = index.to_string();
 		assert_eq!(event.event, MoqJsonWindowEvent::Push { index, value });
 
-		// Their streams take the window's, and give it back. The memory transport has no send
-		// groups, so the window's is only ranked below the first once the second opens (#14770).
-		for at in [2 * index, 2 * index + 1] {
-			let group = urgent.append_group(frame(us(at), b"now")).unwrap();
-			group.finish().unwrap();
-			kio::clock::sleep(Duration::from_millis(1)).await;
-		}
+		// Its stream takes the window's, and gives it back.
+		let group = urgent.append_group(frame(us(index), b"now")).unwrap();
+		group.finish().unwrap();
+		kio::clock::timeout(TIMEOUT, urgent_reader.recv_group())
+			.await
+			.expect("the urgent group takes the window's stream")
+			.unwrap()
+			.expect("an open track");
 	}
 	window.finish().unwrap();
 	let group = raw.recv_group().await.unwrap().expect("the window's group");

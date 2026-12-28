@@ -1468,11 +1468,24 @@ impl poll::SendStream for SendStream {
 		})
 	}
 
+	/// Lowering a listed stream lets the opens already waiting for credit preempt it.
 	fn set_priority(&mut self, priority: i64) {
-		if let Sender::Listed(listing) = &self.0 {
-			listing.listed.lock().priority = priority;
+		match &mut self.0 {
+			Sender::Own(held) => held.stream.set_priority(priority),
+			Sender::Listed(listing) => {
+				let lowered = {
+					let mut state = listing.listed.lock();
+					let lowered = state.status == Status::Open && priority < state.priority;
+					state.priority = priority;
+					state.stream.stream.set_priority(priority);
+					lowered
+				};
+				// The line locks each listed stream, so this one must be unlocked first.
+				if lowered {
+					listing.lines.lowered();
+				}
+			}
 		}
-		self.with(|held| held.stream.set_priority(priority))
 	}
 
 	fn set_group(&mut self, group: &Group) {

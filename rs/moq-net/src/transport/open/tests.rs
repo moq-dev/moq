@@ -207,6 +207,65 @@ fn a_waiting_open_resets_the_lowest_stream() {
 	assert!(matches!(open(&mut next, 4), Poll::Ready(Ok(_))));
 }
 
+/// A stream lowered below an open already waiting for credit is reset at once, without another
+/// poll of the open, which then takes the credit the reset returns.
+#[kio::test]
+async fn lowering_a_stream_makes_room_for_a_waiting_open() {
+	use super::super::{Error as _, memory, poll::RecvStream as _, poll::SendStream as _, poll::Session as _};
+
+	let (a, b) = memory::pair({
+		let mut config = memory::Config::default();
+		config.max_concurrent_uni_streams = Some(2);
+		config
+	});
+	let session = boxed::Session::new(a);
+	let noop = kio::Waiter::noop();
+	let open = |open: &mut Open, waiter: &kio::Waiter, priority| {
+		session.poll_open_group(open, waiter, SendOptions { group: None, priority }, 7)
+	};
+	let [mut low, mut kept] = [(); 2].map(|()| {
+		let Poll::Ready(Ok(stream)) = open(&mut Open::default(), &noop, 255) else {
+			panic!("credit is free");
+		};
+		stream
+	});
+	let wakes = Arc::new(Wakes::default());
+	let writer = kio::Waiter::new(wakes.clone().into());
+	while low.poll_write(&writer, &[0; 1024]).is_ready() {}
+	assert!(kept.poll_write(&noop, b"group").is_ready());
+
+	let mut urgent = Open::default();
+	let mut opened = std::pin::pin!(kio::wait(|waiter| open(&mut urgent, waiter, 255)));
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), &mut opened).await.is_err(),
+		"nothing ranks below the open"
+	);
+	assert!(!low.preempted());
+
+	low.set_priority(254);
+	assert!(low.preempted());
+	assert!(
+		wakes.0.load(Ordering::SeqCst) > 0,
+		"the parked writer learns of the reset"
+	);
+	let Poll::Ready(Err(err)) = low.poll_write(&noop, b"more") else {
+		panic!("the reset stream fails its writer");
+	};
+	assert_eq!(err.stream_error(), Some(7));
+	kept.set_priority(253);
+	assert!(!kept.preempted(), "one reset in flight per waiting open");
+
+	let Poll::Ready(Ok(mut recv)) = b.poll_accept_uni(&noop) else {
+		panic!("the peer accepts the stream");
+	};
+	while let Poll::Ready(Ok(Some(_))) = recv.poll_read_chunk(&noop, 1024) {}
+	drop((low, recv));
+	kio::clock::timeout(Duration::from_secs(1), opened)
+		.await
+		.expect("the reset returned the credit")
+		.unwrap();
+}
+
 /// A reset's credit taken by a later, higher open leaves the open that reset still owed
 /// one, so the next open to arrive can make room again.
 #[test]
