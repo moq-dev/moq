@@ -268,6 +268,17 @@ pub fn producer<T>(value: T, level: fn(&T) -> [u64; TOPICS]) -> Producer<T> {
 	Producer::from_channel(Channel::with_levels(value, level))
 }
 
+/// Poll for a level from the producing side, or the closed state, once: with nowhere to keep
+/// what it registered, polling again takes the topic's lock to find it.
+pub fn poll_level<T>(
+	producer: &Producer<T>,
+	waiter: &Waiter,
+	topic: usize,
+	level: u64,
+) -> std::task::Poll<Result<u64, Closed>> {
+	park(producer.state.poll_level(topic, level), waiter)
+}
+
 /// Waits for a [`producer`]'s level, waking for no other write.
 pub struct Level<T> {
 	consumer: Consumer<T>,

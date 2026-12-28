@@ -1037,6 +1037,26 @@ pub(super) enum Backend<C, R> {
 // Groups and routes both point to tracks. Prove Send and Sync once at channel
 // creation so the session driver's proof needn't traverse that recursive graph.
 pub(crate) type TrackState = SendCell<State<CacheState>>;
+/// The [`kio::token`] topic of a [`TrackState`] that says how far the track ended:
+/// [`ENDED_DECLARED`], then [`ENDED_ABORTED`]. An abort keeps a declared end, so it never falls.
+const TOPIC_ENDED: usize = 0;
+const ENDED_DECLARED: u64 = 1;
+const ENDED_ABORTED: u64 = 2;
+
+/// What waiters of a [`TrackState`] can wait for without waking on every group.
+///
+/// The drops ledger's revision is not one, though it looks like the drop scan's whole input: the
+/// scan first settles the reader's window, which the upstream's answers and the live edge move too.
+/// Keyed on the ledger alone, `an_answer_wakes_a_waiting_joiner` never woke.
+fn levels(state: &TrackState) -> [u64; kio::token::TOPICS] {
+	let ended = match (state.outcome.aborted(), state.declared()) {
+		(Some(_), _) => ENDED_ABORTED,
+		(None, Some(_)) => ENDED_DECLARED,
+		(None, None) => 0,
+	};
+	[ended, 0]
+}
+
 pub(super) type RoutedState = SendCell<State<super::resume::Consumer>>;
 pub(super) type Active = Backend<kio::Consumer<TrackState>, kio::Consumer<RoutedState>>;
 pub(super) type Passive = Backend<kio::ConsumerPassive<TrackState>, kio::ConsumerPassive<RoutedState>>;

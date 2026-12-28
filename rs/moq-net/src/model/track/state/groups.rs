@@ -182,7 +182,7 @@ impl TrackState {
 			broadcast.frames.clone(),
 			broadcast.edges.clone(),
 		);
-		let state = kio::Producer::new(SendCell::new(State {
+		let new = SendCell::new(State {
 			#[cfg(debug_assertions)]
 			reuse: Default::default(),
 			meta,
@@ -193,7 +193,8 @@ impl TrackState {
 			outcome: Default::default(),
 			subscriptions: Default::default(),
 			data: CacheState::default(),
-		}));
+		});
+		let state = kio::token::producer(new, super::levels);
 		let mut new = state.write().ok().expect("a new track is open");
 		new.cache.attach(state.downgrade());
 		let cache = new.cache.clone();

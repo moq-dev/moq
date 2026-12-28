@@ -1447,17 +1447,18 @@ pub(super) fn poll_requested(
 	// No fill queued: an abort ends the handler loop with its error, and the channel closing,
 	// as the last producer leaving does, ends it cleanly, unless the handlers go on serving the
 	// track's history, settled before it closed: the fills wake the handler for the next.
-	match state.poll_ref(waiter, |state| match state.outcome.aborted() {
-		Some(err) => Poll::Ready(err.clone()),
-		None => Poll::Pending,
-	}) {
-		Poll::Ready(Ok(err)) => Poll::Ready(Err(err)),
-		Poll::Ready(Err(closed)) => match closed.outcome.aborted() {
-			Some(err) => Poll::Ready(Err(err.clone())),
-			None if closed.serves_history() => Poll::Pending,
-			None => Poll::Ready(Ok(None)),
-		},
-		Poll::Pending => Poll::Pending,
+	std::task::ready!(kio::token::poll_level(
+		state,
+		waiter,
+		super::TOPIC_ENDED,
+		super::ENDED_ABORTED
+	))
+	.ok();
+	let state = state.read();
+	match state.outcome.aborted() {
+		Some(err) => Poll::Ready(Err(err.clone())),
+		None if state.serves_history() => Poll::Pending,
+		None => Poll::Ready(Ok(None)),
 	}
 }
 

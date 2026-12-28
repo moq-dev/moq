@@ -413,7 +413,7 @@ pub(super) struct Cursor {
 	pub(super) reached: Option<u64>,
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
 	/// wake: one the track has not changed since skips the lock. Made on the first poll.
-	pub(super) finished: Option<Box<kio::Watch<TrackState>>>,
+	pub(super) finished: Option<Box<kio::token::Level<TrackState>>>,
 	/// The time starts this cursor's window waits on that it counts in the demand's asks.
 	pub(super) asked: Asked,
 }
@@ -2366,17 +2366,22 @@ impl Cursor {
 
 	/// Poll for the track's declared end, or the error it was cut short with.
 	///
-	/// Through a [`kio::Watch`]: the end and the abort are plain fields of the track, so an
-	/// unchanged version proves the answer unchanged. [`Self::poll`]'s tail watch is no loss
+	/// Through a [`kio::token::Level`]: only a declared end or an abort answers, so a group
+	/// landing never wakes this. [`Self::poll`]'s tail watch is no loss
 	/// here: a pending answer means no end, and the tail only waits once one is declared.
 	pub(super) fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<Position>> {
 		let watch = self
 			.finished
-			.get_or_insert_with(|| Box::new(kio::Watch::new(self.state.clone())));
-		Poll::Ready(match ready!(watch.poll(waiter, |state| state.poll_finished())) {
-			Ok(res) => res,
-			Err(state) => Err(state.outcome.aborted().cloned().unwrap_or(Error::Dropped)),
-		})
+			.get_or_insert_with(|| Box::new(kio::token::Level::new(self.state.clone(), super::TOPIC_ENDED)));
+		let closed = ready!(watch.poll(waiter, super::ENDED_DECLARED)).is_err();
+		let state = self.state.read();
+		match state.poll_finished() {
+			Poll::Pending => {
+				debug_assert!(closed, "a declared end was taken back");
+				Poll::Ready(Err(Error::Dropped))
+			}
+			finished => finished,
+		}
 	}
 
 	/// Whether a group read in `walk` order would park again at once; see [`idle`].
