@@ -39,7 +39,7 @@ join(pid)
     "refuses": """
 held = asyncio.run(use())
 if (pid := os.fork()) == 0:
-    refused(lambda: moq_ffi.MoqClient(moq_ffi.MoqClientConfig()))
+    refused(lambda: moq_ffi.MoqClient(moq_ffi.MoqClientConfig(mode=moq_ffi.MoqReconnectMode.ONCE())))
     refused(lambda: asyncio.run(use()))
     refused(held[0].consume)
     refused(lambda: asyncio.run(held[0].consume().request("fork")))

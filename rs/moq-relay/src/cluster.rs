@@ -148,14 +148,15 @@ pub(crate) struct Shared {
 	tunnels: Option<crate::kixel::Tunnels>,
 }
 
-/// Where a relay's stats live on its origin.
+/// Where a relay's stats live beneath each level on its origin.
 #[derive(Clone, Debug)]
 pub(crate) struct StatsPaths {
-	/// The top-level prefix. Only cluster peers may publish there; client sessions
-	/// cannot, whatever their grant, since the registry leaves that subtree unmetered.
+	/// The prefix every node's are under. Only cluster links may publish there, at any depth;
+	/// client sessions cannot, whatever their grant, since the registry leaves it unmetered.
 	pub prefix: Path,
-	/// Whether each root's view is mounted read-only at `<root>/<prefix>`.
-	pub roots: bool,
+	/// This node's own, which no session may publish.
+	pub own: Path,
+	/// Whether `own` names the node, rather than one that any unnamed relay shares.
 	pub named: bool,
 }
 
@@ -488,11 +489,15 @@ impl Cluster {
 	/// linked as [`origin::Link::Peer`] when the grant names a cluster peer and
 	/// [`origin::Link::Upstream`] when that peer is upstream.
 	/// Nothing is published beneath the grant's mounts, nor a hidden path beneath its
-	/// hidden exclusions.
+	/// hidden exclusions, nor, while this relay publishes stats, at any path it does. Of the stats
+	/// other relays publish, only a link carries any.
 	pub fn publisher(&self, token: &auth::Granted) -> Option<origin::Producer> {
 		let mut origin = self.mounted(token)?;
-		if let Some(stats) = self.shared.stats_paths.as_ref().filter(|_| token.link.is_none()) {
-			origin = origin.exclude(&stats.prefix).ok()?;
+		if let Some(stats) = &self.shared.stats_paths {
+			origin = match token.link {
+				Some(_) => origin.exclude_nested_exact(&stats.own).ok()?,
+				None => origin.exclude_nested(&stats.prefix).ok()?,
+			};
 		}
 		for prefix in &token.exclude_hidden {
 			origin = origin.exclude_hidden(token.root.join(prefix).ok()?).ok()?;

@@ -3,20 +3,85 @@ package dev.moq
 // Re-export the UniFFI types under `dev.moq` so consumers import `dev.moq.*`
 // only, never `uniffi.moq.*`. The generated bindings prefix everything with
 // `Moq`; dropping that prefix is the kind of per-language convention a generic
-// moq-ffi can't apply itself. These are typealiases, not wrappers: the values
-// are the exact same objects, so every FFI method and the extensions in
-// Flows.kt / Errors.kt apply unchanged.
+// moq-ffi can't apply itself. Most entries are typealiases. The client wrapper
+// below keeps the frozen Kotlin configuration API source-compatible.
 
 // Session + connection handles. `Server` is not aliased: `dev.moq.Server` is the
 // listen facade (see Server.kt), which exposes the raw handle as `server`.
 /** A MoQ client built from a [ClientConfig]: connect it to a relay. */
-typealias Client = uniffi.moq.MoqClient
+class Client : AutoCloseable {
+    private val inner: uniffi.moq.MoqClient
+
+    constructor(config: ClientConfig) {
+        inner = uniffi.moq.MoqClient(config.ffi())
+    }
+
+    // Keep settings-UI callers that obtain the generated defaults source-compatible.
+    constructor(config: uniffi.moq.MoqClientConfig) {
+        inner = uniffi.moq.MoqClient(config)
+    }
+
+    suspend fun connect(url: String): Session = inner.connect(url)
+
+    fun cancel() = inner.cancel()
+
+    override fun close() = inner.close()
+}
 
 /**
  * Client configuration: bind address, versions, tokens, TLS, QUIC, WebSocket, reconnect pacing, and
- * origins.
+ * origins. The frozen Kotlin wrapper keeps its `once` and `backoff` settings and maps them onto the
+ * generated reconnect mode when it constructs the native client.
  */
-typealias ClientConfig = uniffi.moq.MoqClientConfig
+data class ClientConfig(
+    var bind: String? = null,
+    var versions: List<String> = emptyList(),
+    var tokens: List<String> = emptyList(),
+    var timeout: java.time.Duration? = null,
+    var timeoutUnlimited: Boolean = false,
+    var race: java.time.Duration? = null,
+    var resolutionDelay: java.time.Duration? = null,
+    var tls: ClientTls = ClientTls(),
+    var quic: QuicConfig = QuicConfig(),
+    var websocket: WebSocketConfig = WebSocketConfig(),
+    var once: Boolean = false,
+    var backoff: Backoff = Backoff(),
+    var implementation: String? = null,
+    var publish: OriginProducer? = null,
+    var consume: OriginProducer? = null,
+) {
+    internal fun ffi(): uniffi.moq.MoqClientConfig =
+        uniffi.moq.MoqClientConfig(
+            bind = bind,
+            versions = versions,
+            tokens = tokens,
+            timeout = timeout,
+            timeoutUnlimited = timeoutUnlimited,
+            race = race,
+            resolutionDelay = resolutionDelay,
+            tls = tls,
+            quic = quic,
+            websocket = websocket,
+            mode =
+                if (once) {
+                    uniffi.moq.MoqReconnectMode.Once
+                } else {
+                    uniffi.moq.MoqReconnectMode.Redial(
+                        backoff = backoff,
+                        goaway =
+                            uniffi.moq.MoqHandover(
+                                redirect = uniffi.moq.MoqRedirect.SAME_HOST,
+                                handover = null,
+                            ),
+                        restart = uniffi.moq.MoqRestart.REDIAL,
+                    )
+                },
+            healthy = null,
+            implementation = implementation,
+            publish = publish,
+            consume = consume,
+        )
+}
 
 /** The credentials a [Client] presents, replaceable while it runs. */
 typealias Tokens = uniffi.moq.MoqTokens

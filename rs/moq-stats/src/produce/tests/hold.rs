@@ -17,14 +17,15 @@ fn scoped(registry: &Registry, root: &str) -> moq_net::stats::Session {
 }
 
 /// Rows that end while held leave the registry on the next drain, and the totals announced
-/// at the release still carry them. The node's broadcast and each root's view wait alike, and
+/// at the release still carry them. Every level's view waits, and
 /// a root whose session leaves and returns meanwhile keeps its counters.
 #[tokio::test(start_paused = true)]
 async fn a_held_publisher_drains_but_announces_nothing() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
-	let config = Config::new(origin.clone()).with_roots(true);
+	let config = Config::new(origin.clone());
 	let (producer, mut publisher) = Producer::new(config).unwrap();
+	hold_whole(producer.registry());
 	let hold = publisher.hold();
 	tokio::spawn(publisher.run());
 	let registry = producer.registry();
@@ -53,7 +54,7 @@ async fn a_held_publisher_drains_but_announces_nothing() {
 		.map(|(path, active, _)| (path.as_str(), *active))
 		.collect();
 	paths.sort_unstable();
-	assert_eq!(paths, [(".stats/node", true), (".stats/root/acme/node", true)]);
+	assert_eq!(paths, [(".stats/node", true), ("acme/.stats/node", true)]);
 	for path in paths.iter().map(|(path, _)| *path) {
 		let stats = origin.consume().request(path, None).await.expect("resolve");
 		let mut totals: Reader<TotalsFrame> = Reader::new(stats.track(crate::TOTALS_TRACK).unwrap());
@@ -71,6 +72,7 @@ async fn ending_while_held_announces_nothing() {
 		let origin = produce_origin();
 		let mut events = origin.consume().with_hidden(true).routes();
 		let (producer, mut publisher) = Producer::new(Config::new(origin.clone())).unwrap();
+		hold_whole(producer.registry());
 		let hold = publisher.hold();
 		let publisher = tokio::spawn(publisher.run());
 		drive_tick().await;

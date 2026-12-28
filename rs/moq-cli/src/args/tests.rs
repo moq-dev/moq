@@ -29,7 +29,9 @@ fn accept(line: &str) -> Result<(), String> {
 	let cli = parse(line).map_err(|err| err.to_string())?;
 	let checked = cli.validate().and_then(|()| match cli.stages.as_slice() {
 		[stage @ (Command::Auth(_) | Command::Completion(_) | Command::Repair(_))] => cli.reject(stage.name()),
-		[Command::Fetch(_)] => cli.dial_only("fetch", &["--broadcast"]),
+		[Command::Fetch(_)] => cli
+			.one_shot("fetch")
+			.and_then(|()| cli.dial_only("fetch", &["--broadcast"])),
 		[Command::Play(play)] => cli
 			.unserved()
 			.and_then(|()| cli.moq.validate())
@@ -562,10 +564,10 @@ fn verbs_refuse_flags_they_never_read() {
 	let dial_side = [
 		"--connect https://relay",
 		"--connect-tls-insecure",
-		"--connect-backoff-initial 2s",
 		"--quic-idle-timeout 10s",
 		"--broadcast room",
 	];
+	let reconnect_side = ["--connect-backoff-initial 2s", "--connect-goaway-redirect follow"];
 	for verb in [
 		"auth generate --algorithm ES256",
 		"completion bash",
@@ -583,6 +585,10 @@ fn verbs_refuse_flags_they_never_read() {
 	}
 	for flag in dial_side {
 		accept(&format!("{flag} fetch data")).unwrap();
+	}
+	for flag in reconnect_side {
+		let err = accept(&format!("{flag} fetch data")).unwrap_err();
+		assert!(err.contains(argv(flag)[1]), "{flag} fetch: {err}");
 	}
 }
 

@@ -29,10 +29,9 @@ async fn settle() {
 async fn finish_publishes_the_final_counters_and_ends() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
-	let config = Config::new(origin.clone())
-		.with_node(Path::from_static("sjc"))
-		.with_roots(true);
+	let config = Config::new(origin.clone()).with_node(Path::from_static("sjc"));
 	let (producer, publisher) = Producer::new(config).unwrap();
+	hold_whole(producer.registry());
 	let publisher = tokio::spawn(publisher.run());
 	let clone = producer.clone();
 	let session = || {
@@ -85,16 +84,16 @@ async fn finish_publishes_the_final_counters_and_ends() {
 async fn the_final_drain_passes_the_last_one() {
 	let origin = produce_origin();
 	let (producer, publisher) = Producer::new(Config::new(origin.clone())).unwrap();
+	hold_whole(producer.registry());
 	let Publisher(Run::Idle(task, ..)) = publisher else {
 		panic!("not yet run");
 	};
-	let mut drain = Drain::new(*task).expect("announced");
+	let mut drain = Drain::new(*task);
 	let now = kio::clock::now();
 	drain.collect();
 	drain.publish(now);
-	let totals = |drain: &Drain| {
-		drain
-			.node
+	let totals = |drain: &mut Drain| {
+		node(&mut drain.top)
 			.totals
 			.output
 			.as_ref()
@@ -103,17 +102,24 @@ async fn the_final_drain_passes_the_last_one() {
 			.largest
 			.expect("a group")
 	};
-	let first = totals(&drain);
+	let first = totals(&mut drain);
 
 	let _session = producer
 		.registry()
 		.tier(Tier::default())
 		.session(moq_net::stats::SessionInfo::new(Path::from_static("acme")));
 	// The next frame opens a group, as one for a joiner does.
-	drain.node.totals.output.as_mut().unwrap().snapshot.encoder.reset();
+	node(&mut drain.top)
+		.totals
+		.output
+		.as_mut()
+		.unwrap()
+		.snapshot
+		.encoder
+		.reset();
 	drain.collect();
 	drain.publish_final(now);
-	assert_eq!(totals(&drain), first + 1);
+	assert_eq!(totals(&mut drain), first + 1);
 }
 
 /// A producer finished before its publisher first runs announces nothing, and neither a
@@ -123,6 +129,7 @@ async fn finish_before_the_first_poll_announces_nothing() {
 	let origin = produce_origin();
 	let mut events = origin.consume().with_hidden(true).routes();
 	let (producer, publisher) = Producer::new(Config::new(origin.clone())).unwrap();
+	hold_whole(producer.registry());
 	producer.finish();
 	publisher.run().await;
 	settle().await;

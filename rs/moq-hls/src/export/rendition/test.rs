@@ -5,7 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hang::catalog::{AudioConfig, VideoConfig};
 
-use super::super::{grid, playlist::Part, renditions, segments};
+use super::super::{grid, renditions, segments};
 use super::config::{DEFAULT_AUDIO_BITRATE, MIN_SEGMENT_GROUPS};
 use super::fetch::{Fetch, Size};
 use super::follow::Follow;
@@ -62,7 +62,8 @@ impl Rendition {
 	}
 
 	/// The open segment and the parts it lists.
-	pub(crate) fn open_parts(&self) -> Option<(u64, Vec<Part>)> {
+	#[cfg(feature = "server")]
+	pub(crate) fn open_parts(&self) -> Option<(u64, Vec<super::super::playlist::Part>)> {
 		let open = self.live.window().open?;
 		Some((open.segment, open.parts))
 	}

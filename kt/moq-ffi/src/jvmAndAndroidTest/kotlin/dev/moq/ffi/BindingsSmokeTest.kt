@@ -9,6 +9,7 @@ import uniffi.moq.MoqClientConfig
 import uniffi.moq.MoqException
 import uniffi.moq.MoqOriginConfig
 import uniffi.moq.MoqOriginProducer
+import uniffi.moq.MoqReconnectMode
 
 /**
  * Validates the native lib loads and the raw UniFFI surface is usable, with no dependency on the
@@ -17,7 +18,7 @@ import uniffi.moq.MoqOriginProducer
 class BindingsSmokeTest {
     @Test
     fun `client constructs and connect fails fast on a bad url`() = runTest {
-        MoqClient(MoqClientConfig()).use { client ->
+        MoqClient(MoqClientConfig(mode = MoqReconnectMode.Once)).use { client ->
             client.cancel()
             assertFailsWith<MoqException> {
                 client.connect("https://localhost:0/test")

@@ -36,7 +36,17 @@ fn session(registry: &Registry, label: &'static str) -> moq_net::stats::Session 
 	registry.tier(Tier::default()).session(info)
 }
 
-/// A drain of `registry` to `.stats/node` on `origin` at depth 0, unless `edit` changes the task.
+/// The publisher of the whole node's view.
+fn node(top: &mut Option<View>) -> &mut NodePublisher {
+	top.as_mut()
+		.expect("the empty level is held")
+		.node
+		.as_mut()
+		.expect("announced")
+}
+
+/// A drain of `registry` to `.stats/node` on `origin` at depth 0, unless `edit` changes the task,
+/// with that broadcast announced.
 fn new_drain(registry: Registry, origin: origin::Producer, edit: impl FnOnce(&mut Task)) -> Drain {
 	let mut task = Task {
 		registry,
@@ -46,12 +56,14 @@ fn new_drain(registry: Registry, origin: origin::Producer, edit: impl FnOnce(&mu
 		depth: 0,
 		linger: DEFAULT_LINGER,
 		interval: Duration::from_secs(1),
-		roots: false,
 		observer: None,
 		hold: None,
 	};
 	edit(&mut task);
-	Drain::new(task).unwrap()
+	hold_whole(&task.registry);
+	let mut drain = Drain::new(task);
+	drain.collect();
+	drain
 }
 
 /// Dropping a track nobody wants ends it cleanly, and a reader that joined a served track
@@ -353,12 +365,12 @@ async fn reheld_wire_presence_refreshes_two_relay_caches() {
 				tokio::task::yield_now().await;
 				drain.collect();
 				drain.publish(Instant::now());
-				if drain.node.presence.is_empty() {
+				if node(&mut drain.top).presence.is_empty() {
 					break;
 				}
 			}
 			assert!(
-				drain.node.presence.is_empty(),
+				node(&mut drain.top).presence.is_empty(),
 				"relays must release upstream demand while retaining their idle cache"
 			);
 			assert!(
@@ -368,7 +380,9 @@ async fn reheld_wire_presence_refreshes_two_relay_caches() {
 				edge_cache.used()
 			);
 		}
-		let total = drain.node.totals.sums.tiers[&Tier::default()].current.sessions;
+		let total = node(&mut drain.top).totals.sums.tiers[&Tier::default()]
+			.current
+			.sessions;
 		assert_eq!(
 			(total.wire_tx, total.wire_rx),
 			(1_307, 2_614),
@@ -802,6 +816,7 @@ async fn a_publisher_run_after_its_producer_dropped_announces_nothing() {
 	let mut events = origin.consume().with_hidden(true).routes();
 
 	let (stale, publisher) = Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
+	hold_whole(stale.registry());
 	drop(stale);
 
 	let _newer = node_producer(&origin);
@@ -820,8 +835,8 @@ async fn a_publisher_run_after_its_producer_dropped_announces_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_publisher_finishes_its_tracks() {
 	let origin = produce_origin();
-	let (_producer, publisher) =
-		Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
+	let (producer, publisher) = Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
+	hold_whole(producer.registry());
 	let task = tokio::spawn(publisher.run());
 	drive_tick().await;
 	let (_, broadcast) = announced(&origin).await;
@@ -964,9 +979,7 @@ fn bucketed_producer(linger: Duration) -> (Producer, origin::Producer) {
 #[tokio::test(start_paused = true)]
 async fn each_root_sees_only_its_own_subtree() {
 	let origin = produce_origin();
-	let producer = crate::produce::spawned(Producer::new(
-		Config::new(origin.clone()).with_roots(true).with_linger(Duration::ZERO),
-	));
+	let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone()).with_linger(Duration::ZERO)));
 	let registry = producer.registry();
 	let session = |root: &'static str, label: &'static str| {
 		registry
@@ -979,11 +992,7 @@ async fn each_root_sees_only_its_own_subtree() {
 	let _top = session("", "z");
 	drive_tick().await;
 
-	let view = |root: &str| {
-		let prefix = crate::root_prefix(&Path::from_static(".stats"), &Path::new(root).unwrap()).unwrap();
-		format!("{prefix}/node")
-	};
-	assert_eq!(view("a/b"), ".stats/root/a\\/b/node", "a root is one segment");
+	let view = |root: &str| format!("{root}/.stats/node");
 	let follow = async |path: String| {
 		let broadcast = origin.consume().request(path.as_str(), None).await.expect("announced");
 		let mut bucket = crate::Consumer::new(broadcast).bucket(Path::empty()).unwrap();
@@ -993,7 +1002,7 @@ async fn each_root_sees_only_its_own_subtree() {
 	let mut a = follow(view("a")).await;
 	let mut ab = follow(view("a/b")).await;
 	let mut c_view = follow(view("c")).await;
-	// The empty root's view is the node's own broadcast, which sees everything.
+	// The empty level's view sees everything.
 	let mut top = follow(".stats/node".to_string()).await;
 	for (path, bytes) in [("a/live", 1), ("a/b/cam", 2), ("c/live", 4), ("d/live", 8)] {
 		moq_net::fuzz::bump_publisher_bytes(registry, Path::from_static(path), &Tier::default(), bytes);
@@ -1289,7 +1298,7 @@ async fn an_idle_presence_or_prefix_track_is_held_then_reclaimed() {
 	let mut tick = || {
 		drain.collect();
 		drain.publish(kio::clock::now());
-		(drain.node.presence.len(), drain.node.prefixes.len())
+		(node(&mut drain.top).presence.len(), node(&mut drain.top).prefixes.len())
 	};
 	let broadcast = origin.consume().request(".stats/node", None).await.expect("resolve");
 
@@ -1338,11 +1347,11 @@ async fn an_idle_presence_or_prefix_track_is_held_then_reclaimed() {
 	// as the drain drops the track, shares that drain's timestamp: it opens no group there,
 	// rather than reuse the released hold's identity.
 	let label = moq_net::Path::from_static("");
-	let last = drain.node.retired[&presence_track(label.clone())];
+	let last = node(&mut drain.top).retired[&presence_track(label.clone())];
 	let mut stamp = drain.stamp(kio::clock::now());
 	stamp.timestamp = Timestamp::from_millis(last).unwrap();
-	drain.node.adopt_presence(&drain.report, label.clone(), None, stamp);
-	let held = &drain.node.presence[&label].output.snapshot;
+	node(&mut drain.top).adopt_presence(&drain.report, label.clone(), None, stamp);
+	let held = &node(&mut drain.top).presence[&label].output.snapshot;
 	assert_eq!((held.largest, held.opened), (Some(last), None), "no group yet");
 
 	// The next drain opens its group, and drops rather than skips the keys below it, where a
@@ -1359,7 +1368,11 @@ async fn an_idle_presence_or_prefix_track_is_held_then_reclaimed() {
 	tokio::time::advance(Duration::from_secs(1)).await;
 	drain.collect();
 	drain.publish(kio::clock::now());
-	let first = drain.node.presence[&label].output.snapshot.largest.expect("a group");
+	let first = node(&mut drain.top).presence[&label]
+		.output
+		.snapshot
+		.largest
+		.expect("a group");
 	assert!(first > last);
 	let mut items = Vec::new();
 	for _ in 0..2 {
@@ -1607,10 +1620,8 @@ async fn steady_drain_collects_without_allocating() {
 			let _held = hold.then(|| {
 				let tick = drain.tick;
 				let stamp = drain.stamp(kio::clock::now());
-				drain
-					.node
-					.adopt_prefix(&drain.report, Path::from_static("room0"), None, tick, stamp);
-				drain.node.prefixes["room0"]
+				node(&mut drain.top).adopt_prefix(&drain.report, Path::from_static("room0"), None, tick, stamp);
+				node(&mut drain.top).prefixes["room0"]
 					.output
 					.snapshot
 					.track
@@ -1632,7 +1643,7 @@ async fn steady_drain_collects_without_allocating() {
 				"depth {depth}, {broadcasts} broadcasts x {tiers} tiers, held prefix {hold}"
 			);
 			if hold {
-				assert_eq!(drain.node.prefixes.len(), 1, "still held");
+				assert_eq!(node(&mut drain.top).prefixes.len(), 1, "still held");
 			}
 		}
 	}
@@ -1842,7 +1853,7 @@ async fn an_oversize_bucket_leaves_other_buckets_readable() {
 		task.depth = 1;
 		task.linger = Duration::ZERO;
 	});
-	let stats = crate::Consumer::new(drain.node.route.broadcast().consume());
+	let stats = crate::Consumer::new(node(&mut drain.top).route.broadcast().consume());
 
 	let _acme = session(&registry, "acme");
 	let _big = session(&registry, "big");

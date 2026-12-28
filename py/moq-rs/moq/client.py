@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from moq_ffi import (
     MoqClient,
     MoqClientConfig,
     MoqCongestionControl,
+    MoqHandover,
     MoqIdleTimeouts,
+    MoqReconnectMode,
+    MoqRedirect,
+    MoqRestart,
     moq_idle_timeout_defaults,
     moq_versions,
 )
@@ -23,6 +27,35 @@ from .types import Identity, StableIdentity
 
 CongestionControl = MoqCongestionControl
 IdleTimeouts = MoqIdleTimeouts
+Redirect = MoqRedirect
+Handover = MoqHandover
+Restart = MoqRestart
+
+
+class ReconnectMode:
+    """Reconnect policy constructors for :class:`Client`.
+
+    ``ONCE()`` ends after the first session. ``REDIAL`` accepts the ergonomic
+    :class:`Backoff` record and defaults to the standard GOAWAY and restart policies.
+    The raw generated values remain available from :mod:`moq_ffi`.
+    """
+
+    ONCE: type[MoqReconnectMode] = cast(type[MoqReconnectMode], MoqReconnectMode.ONCE)
+
+    @staticmethod
+    def REDIAL(
+        backoff: Backoff | None = None,
+        goaway: Handover | None = None,
+        restart: Restart = Restart.REDIAL,
+    ) -> MoqReconnectMode:
+        return cast(
+            MoqReconnectMode,
+            MoqReconnectMode.REDIAL(
+                backoff=(backoff or Backoff())._ffi(),
+                goaway=goaway or Handover(redirect=Redirect.SAME_HOST),
+                restart=restart,
+            ),
+        )
 
 
 class _Connected(NamedTuple):
@@ -77,9 +110,9 @@ class Client:
     capacity (``TOO_MANY_REQUESTS``) is retried with backoff.
 
     Once established, the session reconnects with backoff when the transport drops, and
-    broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot
-    dial, or a :class:`Backoff` to tune the retry pacing; watch
-    :meth:`Session.state_changed` for the disconnect/reconnect transitions.
+    broadcasts consumed through it ride out the gap. Pass ``mode=ReconnectMode.ONCE()``
+    for a one-shot dial, or ``mode=ReconnectMode.REDIAL(backoff=...)`` to tune retry
+    pacing. Watch :meth:`Session.state_changed` for the disconnect/reconnect transitions.
 
     ``versions`` restricts the protocol versions offered, most preferred first, spelled
     like ``"moq-lite-03"``; empty offers every supported version, which :func:`versions` lists.
@@ -114,8 +147,8 @@ class Client:
         tls: ClientTls | None = None,
         quic: QuicConfig | None = None,
         websocket: WebSocketConfig | None = None,
-        once: bool = False,
-        backoff: Backoff | None = None,
+        mode: MoqReconnectMode | None = None,
+        healthy: timedelta | None = None,
         implementation: str | None = None,
         publish: OriginProducer | None = None,
         consume: OriginProducer | None = None,
@@ -134,8 +167,8 @@ class Client:
             tls=(tls or ClientTls())._ffi(),
             quic=(quic or QuicConfig())._ffi(),
             websocket=(websocket or WebSocketConfig())._ffi(),
-            once=once,
-            backoff=(backoff or Backoff())._ffi(),
+            mode=mode or ReconnectMode.REDIAL(),
+            healthy=healthy,
             implementation=_implementation(implementation),
             publish=None if publish is None else publish._inner,
             consume=None if consume is None else consume._inner,
@@ -232,8 +265,8 @@ def connect(
     tls: ClientTls | None = None,
     quic: QuicConfig | None = None,
     websocket: WebSocketConfig | None = None,
-    once: bool = False,
-    backoff: Backoff | None = None,
+    mode: MoqReconnectMode | None = None,
+    healthy: timedelta | None = None,
     implementation: str | None = None,
     publish: OriginProducer | None = None,
     consume: OriginProducer | None = None,
@@ -257,8 +290,8 @@ def connect(
         tls=tls,
         quic=quic,
         websocket=websocket,
-        once=once,
-        backoff=backoff,
+        mode=mode,
+        healthy=healthy,
         implementation=implementation,
         publish=publish,
         consume=consume,

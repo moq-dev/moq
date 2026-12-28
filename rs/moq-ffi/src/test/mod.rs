@@ -1,7 +1,6 @@
 use super::origin::*;
 use super::producer::*;
 use super::server::{MoqServer, MoqServerConfig, MoqServerTls, MoqTransport};
-use super::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::consumer::MoqFetchGroupOptions;
 use crate::consumer::MoqGroupConsumer;
@@ -21,6 +20,7 @@ use crate::session::{
 	MoqBackoff, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqWebSocketConfig, moq_client_defaults,
 	moq_versions,
 };
+use crate::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
 use moq_net::frame::Frame;
 
 use std::future::Future;
@@ -617,7 +617,7 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 		tls: insecure_tls(),
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();

@@ -268,7 +268,7 @@ impl Relay {
 				let workers = sockets.workers(server, worker);
 				Some(workers.with_context(|| {
 					format!(
-						"failed to start the QUIC workers at {}",
+						"failed to start the QUIC workers at {} (set runtime.workers = \"shared\" if reuseport steering is unavailable)",
 						config
 							.listen
 							.config

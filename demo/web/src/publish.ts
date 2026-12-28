@@ -22,7 +22,7 @@ import "@moq/publish/support/element"; // defines <moq-publish-support>
 import { formatBitrate, formatFps, graph } from "./viz";
 
 // Injected by Vite (see justfile). Defaults to the local relay.
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443";
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? "http://localhost:4443/demo";
 
 const $ = <T extends HTMLElement>(id: string): T => {
 	const el = document.getElementById(id);

@@ -21,9 +21,9 @@ pub use kixel_net::auth::{EmptyToken, Token};
 /// ones they replace only after every new one has its answer, so the grant never narrows in
 /// between.
 ///
-/// [`Reconnect::with_tokens`](crate::Reconnect::with_tokens) presents them on every dial,
-/// whose [`Attempt::client`](crate::reconnect::Attempt::client) builds each session on
-/// [`handle`](Self::handle); aborting the handle ends the policy.
+/// [`Reconnect::new`](crate::Reconnect::new) presents them on every dial, whose
+/// [`Attempt::client`](crate::reconnect::Attempt::client) builds each session on [`handle`](Self::handle);
+/// aborting the handle ends the policy.
 ///
 /// With [per-dial signing](crate::Reconnect::with_dials), each set belongs only to the
 /// session it was signed for. Clones observe the latest dial's set.

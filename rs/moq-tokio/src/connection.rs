@@ -1517,7 +1517,7 @@ impl Connection {
 		let task_running = std::sync::Arc::downgrade(&running);
 		let task = Detached::spawn(async move {
 			let shared = &*running;
-			let reconnect = !client.policy.once;
+			let reconnect = !matches!(client.policy.mode, moq_net::reconnect::Mode::Once);
 			// Isolated inside `shared`, so a panic still records a terminal error
 			// instead of closing the channels as if the caller had stopped it.
 			let res = crate::panic::isolate(Self::run(shared, client, policy, addrs, pending))
@@ -1776,10 +1776,14 @@ impl Connection {
 		tokens: &moq_net::auth::Tokens,
 		dials: Option<Dials>,
 	) -> crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>> {
-		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
-			.map_err(|_| Error::BackoffHealthy)?
-			.with_target_switch(client.target_switch)
-			.with_tokens(tokens.clone());
+		let policy = moq_net::Reconnect::new(
+			client.policy,
+			addrs.as_slice().to_vec(),
+			tokens.clone(),
+			kio::clock::now(),
+		)
+		.map_err(|_| Error::BackoffHealthy)?
+		.with_target_switch(client.target_switch);
 		Ok(match dials {
 			Some(dials) => policy.with_dials(dials),
 			None => policy,

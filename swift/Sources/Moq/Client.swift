@@ -69,8 +69,13 @@ public final class Client: Sendable {
                 tls: tls,
                 quic: quic,
                 websocket: websocket,
-                once: once,
-                backoff: backoff,
+                mode: once
+                    ? .once
+                    : .redial(
+                        backoff: backoff,
+                        goaway: MoqHandover(redirect: .sameHost, handover: nil),
+                        restart: .redial
+                    ),
                 implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi

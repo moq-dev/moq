@@ -38,7 +38,13 @@ async def main() -> int:
 
     accept_task = asyncio.create_task(accept_one())
 
-    client = moq.MoqClient(moq.MoqClientConfig(bind="127.0.0.1:0", tls=moq.MoqClientTls(insecure=True)))
+    client = moq.MoqClient(
+        moq.MoqClientConfig(
+            bind="127.0.0.1:0",
+            tls=moq.MoqClientTls(insecure=True),
+            mode=moq.MoqReconnectMode.ONCE(),
+        )
+    )
 
     client_session = await client.connect(f"https://{addr}")
     server_session = await accept_task

@@ -71,6 +71,8 @@ pub struct PeerLinkConfig {
 	pub handover: Duration,
 	/// How to handle every GOAWAY. Defaults to [`moq_net::reconnect::Restart::Handoff`].
 	pub restart: moq_net::reconnect::Restart,
+	/// How long a session must stay up to count as healthy. Defaults to 1 s.
+	pub healthy: Duration,
 	/// Deadline for each dial and handshake. `None` waits indefinitely.
 	pub timeout: Option<Duration>,
 }
@@ -78,10 +80,14 @@ pub struct PeerLinkConfig {
 impl Default for PeerLinkConfig {
 	fn default() -> Self {
 		let config = moq_net::reconnect::Config::default();
+		let moq_net::reconnect::Mode::Redial { backoff, goaway, .. } = config.mode else {
+			unreachable!()
+		};
 		Self {
-			backoff: config.backoff,
-			handover: config.goaway.handover,
+			backoff,
+			handover: goaway.handover,
 			restart: moq_net::reconnect::Restart::Handoff,
+			healthy: config.healthy,
 			timeout: config.timeout,
 		}
 	}
@@ -122,10 +128,15 @@ impl PeerLink {
 
 		let mut shutdown = self.serving.shutdown.clone();
 		let mut reconnect = moq_net::reconnect::Config::default();
-		reconnect.backoff = config.backoff;
-		reconnect.goaway.handover = config.handover;
-		reconnect.restart = config.restart;
+		let mut goaway = moq_net::reconnect::Handover::default();
+		goaway.handover = config.handover;
+		reconnect.mode = moq_net::reconnect::Mode::Redial {
+			backoff: config.backoff,
+			goaway,
+			restart: config.restart,
+		};
 		reconnect.timeout = config.timeout;
+		reconnect.healthy = config.healthy;
 		let mut policy = moq_net::Reconnect::<_, PeerError>::direct(reconnect, vec![()], kio::clock::now())?
 			.with_retry_from_startup(true);
 		let mut established = false;

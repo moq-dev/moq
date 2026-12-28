@@ -609,7 +609,7 @@ async fn session_transport_reports_websocket_fallback() {
 			delay: Some(Duration::ZERO),
 			..Default::default()
 		},
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -647,7 +647,7 @@ async fn session_state_reports_an_accepted_session() {
 			enabled: Some(false),
 			..Default::default()
 		},
-		backoff: fast_backoff(),
+		mode: crate::session::redial_mode(fast_backoff()),
 		..Default::default()
 	})
 	.unwrap();
@@ -774,7 +774,7 @@ async fn client_reconnects_and_resumes_announcements() {
 		bind: Some("127.0.0.1:0".into()),
 		consume: Some(client_origin.clone()),
 		// Fast retries so the test doesn't wait out the default backoff.
-		backoff: fast_backoff(),
+		mode: crate::session::redial_mode(fast_backoff()),
 		..Default::default()
 	})
 	.unwrap();
@@ -885,7 +885,7 @@ async fn one_shot_client_close_surfaces_through_closed() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -941,7 +941,7 @@ async fn rejected_session_fails_the_connect() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -1016,7 +1016,7 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		backoff: fast_backoff(),
+		mode: crate::session::redial_mode(fast_backoff()),
 		..Default::default()
 	})
 	.unwrap();
@@ -1104,7 +1104,7 @@ async fn one_shot_peers() -> (Arc<MoqSession>, Arc<MoqSession>, Arc<MoqServer>) 
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -1163,7 +1163,7 @@ async fn cancelling_the_client_aborts_its_first_dial() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		websocket: MoqWebSocketConfig {
 			enabled: Some(false),
 			delay: None,

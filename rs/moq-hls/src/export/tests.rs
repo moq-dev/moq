@@ -5,6 +5,7 @@ mod coarse;
 mod cursor;
 mod lineage;
 mod metadata;
+#[cfg(feature = "server")]
 mod part_windows;
 mod parts;
 mod sparse;
@@ -491,6 +492,7 @@ async fn a_held_track_follows_its_rendition() {
 	assert!(second.demand().wanted(), "the new track is held");
 }
 
+#[cfg(feature = "server")]
 #[tokio::test]
 async fn an_opt_in_rendition_starts_on_media_demand() {
 	let origin = produce_origin();
@@ -1995,6 +1997,7 @@ async fn live_fmp4_segments(version: Option<&str>, late: bool) {
 			let media = rendition.numbered(&row.tag, row.segment).await.unwrap();
 			assert!(media.is_some(), "listed segment {} must have media", row.segment);
 		}
+		#[cfg(feature = "server")]
 		part_windows::listed_as_cut(&rendition, &format!("{kind:?}, {version:?}")).await;
 		let mut cursor = rendition.segments();
 		let segment = kio::clock::timeout(Duration::from_secs(5), cursor.next())

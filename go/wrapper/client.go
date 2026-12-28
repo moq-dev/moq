@@ -209,6 +209,14 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 	if err != nil {
 		return ffi.MoqClientConfig{}, err
 	}
+	mode := ffi.MoqReconnectMode(ffi.MoqReconnectModeRedial{
+		Backoff: backoff,
+		Goaway:  ffi.MoqHandover{Redirect: ffi.MoqRedirectSameHost},
+		Restart: ffi.MoqRestartRedial,
+	})
+	if c.Once {
+		mode = ffi.MoqReconnectModeOnce{}
+	}
 	cfg := ffi.MoqClientConfig{
 		Bind:             str(c.Bind),
 		Versions:         c.Versions,
@@ -228,8 +236,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		},
 		Quic:           quic,
 		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
-		Once:           c.Once,
-		Backoff:        backoff,
+		Mode:           mode,
 		Implementation: productTokens(c.Implementation),
 	}
 	if c.Publish != nil {

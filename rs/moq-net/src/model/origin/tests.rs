@@ -5061,6 +5061,79 @@ async fn hidden_paths_are_never_published_or_served_beneath_an_excluded_prefix()
 	pending.await.expect("resolves a plain path beneath the prefix");
 }
 
+/// A name excluded wherever it occurs is neither published nor served at any depth, even through
+/// a covering claim, while reads and names merely spelled alike are unaffected.
+#[kio::test]
+async fn a_nested_exclusion_covers_every_depth() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let limited = producer.exclude_nested(".stats").unwrap();
+	for path in [".stats", ".stats/node/a", "room/.stats", "room/a/.stats/node/a/1"] {
+		assert!(limited.route(path, RouteOptions::default()).is_err(), "route {path}");
+		assert!(limited.claim(path, RouteOptions::default()).is_err(), "claim {path}");
+	}
+	let rooted = limited.scope("room/.stats", &Prefixes::all()).unwrap();
+	assert!(
+		rooted.route("node/a", RouteOptions::default()).is_err(),
+		"the root counts"
+	);
+	let _alike = ["room/x.stats", ".statsish/node", r"room\/.stats/node"]
+		.map(|path| limited.route(path, RouteOptions::default()).unwrap());
+
+	let server = limited.claim("room", RouteOptions::default()).unwrap();
+	assert!(
+		consumer.request("room/.stats/node/a", None).await.is_err(),
+		"a claim served it"
+	);
+	let pending = consumer.request("room/alice", None);
+	queued(&server).await.serve(broadcast::Info::new().produce());
+	pending.await.expect("resolves outside the excluded names");
+
+	let _stats = producer.route("room/.stats/node/a", RouteOptions::default()).unwrap();
+	let read = limited.consume().request("room/.stats/node/a", None).await;
+	read.expect("reads are unaffected");
+}
+
+/// A name excluded exactly is refused at any depth, but not what lies beneath or beside it, and
+/// the handle still exchanges routes with a relay, as one with any other exclusion does not.
+#[kio::test]
+async fn a_nested_exact_exclusion_leaves_the_rest() {
+	let producer = Config {
+		node: Some(node(1).into()),
+		proxy: true,
+		..Default::default()
+	}
+	.produce();
+	let consumer = producer.consume();
+	let limited = (producer.clone().with_link(Link::Peer))
+		.exclude_nested_exact(".stats/node/a")
+		.unwrap();
+	for path in [".stats/node/a", "room/.stats/node/a", "room/x/.stats/node/a"] {
+		assert!(limited.route(path, RouteOptions::default()).is_err(), "route {path}");
+		assert!(limited.claim(path, RouteOptions::default()).is_err(), "claim {path}");
+	}
+	let beside = [
+		"room/.stats/node/a/1",
+		"room/.stats/node/b",
+		"room/.stats/fn/a",
+		"x.stats/node/a",
+	];
+	let _beside = beside.map(|path| limited.route(path, RouteOptions::default()).unwrap());
+
+	let server = limited.claim("room", RouteOptions::default()).unwrap();
+	assert!(
+		consumer.request("room/.stats/node/a", None).await.is_err(),
+		"a claim served it"
+	);
+	let pending = consumer.request("room/.stats/node/c", None);
+	queued(&server).await.serve(broadcast::Info::new().produce());
+	pending.await.expect("a sibling resolves through the claim");
+
+	assert!(limited.plain() && consumer.node_id(&limited).is_some());
+	let nested = limited.exclude_nested(".stats").unwrap();
+	assert!(!nested.plain() && consumer.node_id(&nested).is_none());
+}
+
 #[kio::test]
 async fn served_requests_coalesce() {
 	let producer = origin(1).produce();
@@ -10268,7 +10341,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		prefix: prefix.clone(),
 		below: 0,
 		unserved: Arc::from([]),
-		hidden: Arc::from([]),
+		withheld: Default::default(),
 		exact: Exact::default(),
 		alone: false,
 		hops: Hops::new(),
@@ -10443,11 +10516,21 @@ proptest::proptest! {
 					1 => Arc::from([Path::from_static(".stats")]),
 					_ => Arc::from([]),
 				},
-				hidden: match seed[4] / 12 % 4 {
-					0 => Arc::from([Path::from_static("a/b")]),
-					1 => Arc::from([Path::from_static("other")]),
-					_ => Arc::from([]),
-				},
+				withheld: Arc::new(match seed[4] / 12 % 4 {
+					0 => Withheld {
+						hidden: vec![Path::from_static("a/b")],
+						..Default::default()
+					},
+					1 => Withheld {
+						hidden: vec![Path::from_static("other")],
+						..Default::default()
+					},
+					2 => Withheld {
+						nested: vec![Path::from_static("c")],
+						..Default::default()
+					},
+					_ => Withheld::default(),
+				}),
 				exact: match seed[4] / 48 % 3 {
 					0 => Exact::Only(Arc::from([Path::from_static("a/b")])),
 					_ => Exact::default(),

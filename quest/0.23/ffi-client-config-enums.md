@@ -5,7 +5,7 @@
 Eliminate the silent loopback trap and paired `*_unlimited` runtime conflict bags across `rs/moq-ffi` and active language wrappers (`py/`, `cpp/`, `c/`; keeping frozen `swift/`, `kt/`, and `go/` compiling):
 
 1. **Explicit `MoqSessionOrigins` (ending silent loopback on client and server)**: replace `(publish, consume)` on `MoqClientConfig`, `MoqServerConfig`, and `MoqRequest::accept` (which currently share `crate::origin::resolve_pair` and silently create one shared loopback origin when both are `None`) with `MoqSessionOrigins::{Separate { publish, consume }, Shared { origin }}`, defaulting to `Separate { publish: None, consume: None }` (never silent loopback, consistent across client and server).
-2. **`MoqBound` enum (replacing every `*_unlimited` pair)**: replace `(timeout, timeout_unlimited)`, `(idle_timeout, idle_timeout_unlimited)`, and `MoqBackoff`'s `(max, max_unlimited)` (and delete the runtime `bound(...)` conflict validator at `rs/moq-ffi/src/session.rs:213-223`) with `MoqBound::{Default, Duration { value: Duration }, Unlimited}` (coordinating with [reconnect-mode-enum](/quest/0.23/reconnect-mode-enum.md)).
+2. **`MoqBound` enum (replacing every `*_unlimited` pair)**: replace `(timeout, timeout_unlimited)`, `(idle_timeout, idle_timeout_unlimited)`, and `MoqBackoff`'s `(max, max_unlimited)` (and delete the runtime `bound(...)` conflict validator at `rs/moq-ffi/src/session.rs:213-223`) with `MoqBound::{Default, Duration { value: Duration }, Unlimited}`.
 
 Non-goals: turning `MoqClientTls` into clunky nested C/C++ tagged unions (`MoqTlsTrust` / `MoqTlsIdentity` were deliberately dropped so flat ergonomic TLS options stay clean in C/C++/Python wrappers), or patching retiring `rs/libmoq`.
 
@@ -26,7 +26,3 @@ Steps:
    - Mark the PR title with `!`, document breaking migrations under `## Impact` for `MIGRATE.md`, and run `just check` and `just test interop --all`.
 
 Public API: breaking in `moq-ffi` and active SDK wrappers (`py/`, `cpp/`, `c/`; compile-compat updates in frozen `swift/`, `kt/`, `go/`). Wire: none.
-
-## Related
-
-- [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md) - sibling `0.23` `moq-ffi` reconnect config enum cleanup

@@ -1,7 +1,7 @@
 //! 1:1 byte-stream tunnels and datagram flows between the relay's clients, and tracks one pushes to
 //! another, over the `kixel-00-wip` protocol.
 //!
-//! Off by default. Once [enabled](Config::enabled), the relay offers kixel links ahead of every MoQ
+//! Off by default. Once [enabled](field@Config::enabled), the relay offers kixel links ahead of every MoQ
 //! version, on its listeners and to its cluster peers. A link carries its peer's MoQ session and
 //! its tunnels and flows at once, and a peer that takes none still gets the session. A grant's
 //! `dial` and `accept` say who may open either where, and `publish` and `subscribe` grant none.

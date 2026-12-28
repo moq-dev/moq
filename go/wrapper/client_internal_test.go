@@ -16,8 +16,14 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClientConfig{}.ffi() failed: %v", err)
 	}
-	// The wrapper's own product token is the one field it always sets.
-	if !reflect.DeepEqual(got, ffi.MoqClientConfig{Implementation: &implementation}) {
+	// The wrapper supplies its own product token and the native default redial policy.
+	if !reflect.DeepEqual(got, ffi.MoqClientConfig{
+		Implementation: &implementation,
+		Mode: ffi.MoqReconnectModeRedial{
+			Goaway:  ffi.MoqHandover{Redirect: ffi.MoqRedirectSameHost},
+			Restart: ffi.MoqRestartRedial,
+		},
+	}) {
 		t.Errorf("ClientConfig{}.ffi() = %+v, want the native defaults", got)
 	}
 

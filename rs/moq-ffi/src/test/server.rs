@@ -272,7 +272,7 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();
@@ -509,7 +509,7 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		let client = MoqClient::new(MoqClientConfig {
 			tls: insecure_tls(),
 			bind: Some("127.0.0.1:0".into()),
-			once: true,
+			mode: crate::session::MoqReconnectMode::Once,
 			..Default::default()
 		})
 		.unwrap();
@@ -587,7 +587,7 @@ async fn request_accept_cancelled_after_cancel() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		once: true,
+		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
 	})
 	.unwrap();

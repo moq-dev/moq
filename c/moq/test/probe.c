@@ -391,6 +391,8 @@ static void minted_identity(void)
 	moq_task_free(task);
 
 	moq_client_config client_config = moq_client_config_default();
+	CHECK(client_config.mode.tag == MOQ_RECONNECT_MODE_REDIAL);
+	CHECK(client_config.mode.redial.goaway.redirect == MOQ_REDIRECT_SAME_HOST);
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
 	client_config.implementation = MOQ_IMPLEMENTATION;
