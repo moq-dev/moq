@@ -12,7 +12,7 @@ use std::io::Write as _;
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
 use common::*;
-use moq_net::transport::poll::{SendOptions, Session as _};
+use kixel_net::transport::poll::{SendOptions, Session as _};
 use qmux::{Session, Version};
 use tokio::net::TcpListener;
 

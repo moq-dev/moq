@@ -54,9 +54,10 @@ before executing it.
 - One-time for `0.23` ([#13641](https://github.com/moq-dev/moq/issues/13641)):
   right after `release` merges into `main`, run `just version --group kuic
   0.2.0` (so published `moq-net` `0.22` crates cannot resolve the paused-only
-  eviction in `kuic`), and delete the `release` branch's `cfg(any())` `moq-net`
-  guard in `rs/kuic/Cargo.toml` along with its `sh/rs/select.sh` case in the
-  same PR.
+  eviction in `kuic`). `main` already dropped the `cfg(any())` `moq-net` guard
+  in `rs/kuic/Cargo.toml` and its `sh/rs/select.sh` case, so keep both deleted
+  through that merge. Move `qmux` to `0.9.0` (its public types now name
+  `kixel-net`, not `moq-net`) and `kixel-net` to `0.2.0` in the same PR.
 - Advance the shared minor with `just version <v>.0` and verify with
   `just version`. `just version` skips every package off the shared minor (`version.json`
   `exemptions` and `groups`): check each against its registry by hand, move a

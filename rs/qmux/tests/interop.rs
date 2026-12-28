@@ -6,7 +6,7 @@
 //! each way where records carry them, and an application close.
 
 use bytes::{Bytes, BytesMut};
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use qmux::{Protocol, Session, Version};
 use web_transport_trait::{RecvStream as _, SendStream as _, Session as _};
 

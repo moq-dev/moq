@@ -9,7 +9,7 @@
 //!
 //! The crate root holds the transport-independent session API: [`Session`] and its
 //! [`SendStream`] / [`RecvStream`] halves, which implement
-//! [`moq_net::transport::poll`], the [`Driver`] that runs a session over the transport it
+//! [`kixel_net::transport::poll`], the [`Driver`] that runs a session over the transport it
 //! owns, plus the [`Config`], [`Version`], and [`Error`] types they share.
 //!
 //! Every constructor returns a `(Session, Driver)` pair. The driver is one future that reads
@@ -82,9 +82,9 @@ pub use kuic::{Limits, LimitsError};
 #[non_exhaustive]
 pub struct Pacer {
 	/// Limit on bytes arriving from the peer, including framing.
-	pub receive: moq_net::bandwidth::Limit,
+	pub receive: kixel_net::bandwidth::Limit,
 	/// Limit on bytes sent to the peer, including framing.
-	pub send: moq_net::bandwidth::Limit,
+	pub send: kixel_net::bandwidth::Limit,
 }
 pub use session::{RecvStream, SendGroup, SendStream, Session};
 pub use socket::{SharedSocketStats, SocketBytes, SocketStats};

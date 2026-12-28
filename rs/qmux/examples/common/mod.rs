@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use bytes::{Bytes, BytesMut};
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use qmux::{RecvStream, SendStream, Session, Version};
 
 pub const PROTOCOL: &str = "qmux-interop";

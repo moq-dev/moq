@@ -8,7 +8,7 @@ with draft-01 and draft-00 peers.
 Use `Session::connect` or `Session::accept` with a transport. The `tcp`, `tls`,
 `unix`, and `ws` modules provide TCP, TLS, Unix socket, and WebSocket transports;
 `transport::Stream` wraps another Tokio byte stream. Sessions implement
-`moq_net::transport::poll` for MoQ's protocol layer.
+`kixel_net::transport::poll`, which `moq-net` runs over.
 
 Every constructor returns the session with its `Driver`: one future that owns the
 socket, reads and writes it, and runs the session's timers. Spawn it on any

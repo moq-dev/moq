@@ -73,7 +73,7 @@ fn transport(
 			full: false,
 			closed: false,
 		},
-		moq_net::transport::Address::Uri,
+		kixel_net::transport::Address::Uri,
 	);
 	if let Some(ping) = ping {
 		transport = transport.with_ping(ping);

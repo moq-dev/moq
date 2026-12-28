@@ -6,7 +6,7 @@ use std::{
 };
 
 use kio::clock::{self, Instant};
-use moq_net::bandwidth::{Cap, Limit};
+use kixel_net::bandwidth::{Cap, Limit};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::Pacer;

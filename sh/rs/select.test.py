@@ -1025,10 +1025,11 @@ class SelectTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path), {"kio-macros"})
 
-    def test_a_version_pairing_dependency_rebuilds_nothing(self):
-        # kuic names moq-net under `cfg(any())` only so Cargo resolves the two together.
-        self.assertNotIn("kuic", self.selected_crates("rs/moq-net/src/lib.rs"))
-        self.assertIn("moq-net", self.selected_crates("rs/kio/src/lib.rs"))
+    def test_the_transports_sit_below_moq_net(self):
+        # qmux and kuic take their shared types from kixel-net, so a moq-net edit rebuilds neither.
+        crates = self.selected_crates("rs/moq-net/src/lib.rs")
+        self.assertTrue({"qmux", "kuic"}.isdisjoint(crates))
+        self.assertIn("qmux", self.selected_crates("rs/kixel-net/src/lib.rs"))
 
     def test_a_dev_dependency_stops_at_its_dependent(self):
         # hang's tests run on moq-tokio, but hang's library and its dependents do not.

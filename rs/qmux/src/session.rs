@@ -11,13 +11,13 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
+use kixel_net::transport::{self as net, Address, poll};
 use kuic::stream::{Dir, Id as StreamId};
 use kuic::{
 	Side, VarInt,
 	connection::{Error as ConnectionError, mux},
 	datagram, recv, send,
 };
-use moq_net::transport::{self as net, Address, poll};
 
 use crate::transport::Transport;
 use crate::{Config, Driver, Error, SharedSocketStats};
@@ -279,7 +279,7 @@ impl Session {
 	///
 	/// Use [Self::pacer] for rate caps. This refuses a rate cap (only
 	/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), a receive window below
-	/// moq-net's [`MIN_RECEIVE_WINDOW`](net::MIN_RECEIVE_WINDOW), and limits a peer would refuse.
+	/// [`MIN_RECEIVE_WINDOW`](net::MIN_RECEIVE_WINDOW), and limits a peer would refuse.
 	/// A window only grows at once: credit already granted cannot be taken back.
 	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), Error> {
 		crate::config::check_limits(&limits)?;
@@ -492,16 +492,16 @@ impl poll::Session for Session {
 	fn poll_liveness(
 		&self,
 		waiter: &kio::Waiter,
-		last: moq_net::transport::Liveness,
-	) -> Poll<moq_net::transport::Liveness> {
-		let stale = last == moq_net::transport::Liveness::Stale;
+		last: kixel_net::transport::Liveness,
+	) -> Poll<kixel_net::transport::Liveness> {
+		let stale = last == kixel_net::transport::Liveness::Stale;
 		self.inner
 			.lock()
 			.conn
 			.poll_stale(waiter, stale)
 			.map(|stale| match stale {
-				true => moq_net::transport::Liveness::Stale,
-				false => moq_net::transport::Liveness::Live,
+				true => kixel_net::transport::Liveness::Stale,
+				false => kixel_net::transport::Liveness::Live,
 			})
 	}
 }
@@ -518,8 +518,8 @@ impl net::Metrics for Metrics {
 		self.rtt
 	}
 
-	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
-		self.rate.map(moq_net::bandwidth::Rate::from_bps)
+	fn estimated_send_rate(&self) -> Option<kixel_net::Rate> {
+		self.rate.map(kixel_net::Rate::from_bps)
 	}
 
 	fn streams_evicted(&self) -> Option<u64> {

@@ -46,7 +46,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 - [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) - provides native `moq-lite-08` and `kixel-00` Rattle adapters
 - [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) - provides permanent `moq-lite-01..07` compatibility
 - [Implement isolated moq-transport adapter with opaque ext property proxying](/quest/0.23/moq-net-redesign/wire-ietf.md) - provides client and relay-edge `moq-transport` adapter
-- [Decouple qmux from moq-net via kixel-net::bandwidth and remove kuic cfg(any()) hack](/quest/0.23/qmux-decouple-from-moq-net.md) - removes inverted `qmux -> moq-net` edge before splitting `moq-wire`
 
 ## Related
 

@@ -77,11 +77,11 @@ pub(crate) struct WsTransport<T> {
 	/// Where received records are copied, so each pins no more than the session counts.
 	read: BytesMut,
 	socket_stats: Option<crate::SharedSocketStats>,
-	address: moq_net::transport::Address,
+	address: kixel_net::transport::Address,
 }
 
 impl<T: WsStream> WsTransport<T> {
-	pub(crate) fn new(ws: T, address: moq_net::transport::Address) -> Self {
+	pub(crate) fn new(ws: T, address: kixel_net::transport::Address) -> Self {
 		Self {
 			ws,
 			pacer: None,
@@ -275,7 +275,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 		self.socket_stats.clone()
 	}
 
-	fn address(&self) -> moq_net::transport::Address {
+	fn address(&self) -> kixel_net::transport::Address {
 		self.address
 	}
 }

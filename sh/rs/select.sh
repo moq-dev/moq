@@ -140,10 +140,9 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    # The unifier is a build input, not a dependent. A cfg(any()) dependency
-    # only pairs versions and matches no target.
+    # The unifier is a build input, not a dependent.
     edges=$(jq --binary -r '.packages[] | select(.name != "workspace-features") | .name as $name
-        | .dependencies[] | select(.target != "cfg(any())") | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+        | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency

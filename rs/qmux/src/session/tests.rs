@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
+use kixel_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::watch;
 
@@ -197,7 +197,7 @@ async fn every_version_carries_a_session() {
 #[tokio::test(start_paused = true)]
 async fn reading_returns_flow_control_credit() {
 	let mut small = config(Version::QMux02);
-	small.limits.receive_window = std::num::NonZeroU64::new(moq_net::transport::MIN_RECEIVE_WINDOW);
+	small.limits.receive_window = std::num::NonZeroU64::new(kixel_net::transport::MIN_RECEIVE_WINDOW);
 	small.limits.stream_receive_window = std::num::NonZeroU64::new(16 * 1024);
 	let (client, server) = pair(config(Version::QMux02), small).await;
 
@@ -223,7 +223,7 @@ async fn reading_returns_flow_control_credit() {
 /// that has not looked for the same time.
 #[tokio::test(start_paused = true)]
 async fn a_writer_out_of_credit_counts_one_stall() {
-	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let window = kixel_net::transport::MIN_RECEIVE_WINDOW;
 	let mut small = config(Version::QMux02);
 	small.limits.receive_window = std::num::NonZeroU64::new(window);
 	small.limits.stream_receive_window = std::num::NonZeroU64::new(window);
@@ -402,7 +402,7 @@ impl Transport for Gated {
 
 #[tokio::test(start_paused = true)]
 async fn shorter_ping_deadline_wakes_a_flush_blocked_driver() {
-	use moq_net::transport::Liveness;
+	use kixel_net::transport::Liveness;
 
 	let mut config = config(Version::QMux02);
 	config.rtt_interval = None;
@@ -1159,7 +1159,7 @@ async fn a_finished_driver_releases_the_socket_stats() {
 			"{finish}: still held"
 		);
 		assert_eq!(
-			moq_net::transport::Metrics::rtt(&clone.metrics()),
+			kixel_net::transport::Metrics::rtt(&clone.metrics()),
 			Some(Duration::from_millis(42)),
 			"{finish}"
 		);
@@ -1260,7 +1260,7 @@ async fn oversized_lease_keeps_the_reset_code_and_reliable_bytes() {
 /// connection credit until the caller abandons the group.
 #[tokio::test(start_paused = true)]
 async fn abandoning_a_paused_group_returns_its_reliable_prefix_credit() {
-	let window = moq_net::transport::MIN_RECEIVE_WINDOW;
+	let window = kixel_net::transport::MIN_RECEIVE_WINDOW;
 	let mut cfg = config(Version::QMux02);
 	cfg.limits.receive_window = std::num::NonZeroU64::new(window);
 	cfg.limits.stream_receive_window = std::num::NonZeroU64::new(window);

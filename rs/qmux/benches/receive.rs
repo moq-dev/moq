@@ -11,7 +11,7 @@
 use std::fmt;
 
 use bytes::{Buf, Bytes};
-use moq_net::transport::poll::{Lease as _, RecvStream as _, SendStream as _, Session as _};
+use kixel_net::transport::poll::{Lease as _, RecvStream as _, SendStream as _, Session as _};
 use qmux::{Config, RecvStream, SendStream, Session, Version, transport::Stream};
 use swole::bench;
 use tokio::task::JoinSet;

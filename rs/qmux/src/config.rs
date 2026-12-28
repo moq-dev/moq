@@ -223,7 +223,7 @@ impl Config {
 
 /// Refuse limits a peer would refuse, a rate cap (only
 /// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
-/// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
+/// the largest unit a session assembles: incomplete messages hold leased credit, so a
 /// smaller one could stall the session.
 pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
@@ -232,10 +232,10 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 		return Err(crate::Error::InvalidConfig("use Session::pacer for rate caps"));
 	}
 	if let Some(window) = limits.receive_window
-		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
+		&& window.get() < kixel_net::transport::MIN_RECEIVE_WINDOW
 	{
 		return Err(crate::Error::ReceiveWindowTooSmall(
-			moq_net::transport::MIN_RECEIVE_WINDOW,
+			kixel_net::transport::MIN_RECEIVE_WINDOW,
 		));
 	}
 	Ok(())
@@ -287,7 +287,7 @@ mod tests {
 			assert!(matches!(refused, Err(crate::Error::InvalidConfig(_))), "edit {index}");
 		}
 
-		let min = moq_net::transport::MIN_RECEIVE_WINDOW;
+		let min = kixel_net::transport::MIN_RECEIVE_WINDOW;
 		let mut config = Config::default();
 		// More streams than a peer would accept.
 		config.limits.max_streams = std::num::NonZeroU64::new((1 << 60) + 1);

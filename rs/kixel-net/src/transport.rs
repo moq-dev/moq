@@ -350,6 +350,13 @@ impl ReceiveWindow {
 	}
 }
 
+/// The smallest connection receive window a transport that leases may offer: 1 MiB.
+///
+/// A session keeps each unit it is still assembling leased, and a unit larger than the
+/// window can never complete, so no protocol may assemble a unit that, with its framing,
+/// exceeds this.
+pub const MIN_RECEIVE_WINDOW: u64 = 1024 * 1024;
+
 /// Limits to change on a live session with [`poll::Session::set_limits`]. Each `None` leaves
 /// its limit as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
