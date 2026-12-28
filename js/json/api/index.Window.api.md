@@ -53,6 +53,11 @@ export namespace Window {
 		get window(): T[];
 	}
 	export type Event<T> = {
+		checkpoint: {
+			index: number;
+			records: T[];
+		};
+	} | {
 		pop: Window.Span;
 	} | {
 		push: {

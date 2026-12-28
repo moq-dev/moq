@@ -39,7 +39,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	chat.push(&"hello", start)?;
 	let _chat = chat.finish()?;
 	let event = events.next().await?.ok_or("missing chat message")?;
-	assert!(matches!(event.value, window::Event::Push { value, .. } if value == "hello"));
+	assert!(matches!(event.value, window::Event::Checkpoint { records, .. } if records == ["hello"]));
 	Ok(())
 }
 

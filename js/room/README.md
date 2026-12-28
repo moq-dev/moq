@@ -107,10 +107,10 @@ const producer = Chat.Producer.create(broadcast);
 producer.send("hello");
 
 const consumer = Chat.Consumer.subscribe(broadcast.consume());
-const event = await consumer.next(); // { value: push, pop, or skip, at: when it was sent }
+const event = await consumer.next(); // { value: { checkpoint: { index: 0, records: ["hello"] } }, at }
 // Call producer.close() and consumer.close() when done.
 ```
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.html).
 
-Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat uses uncompressed JSON strings, a retained ten-second window with push/pop/skip events; it is not compatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.
+Room members start unmuted, like `@moq/watch`'s `Player`; call `member.muted.set(true)` to silence one. Chat retains ten seconds of uncompressed JSON strings. It delivers the initial messages and catch-up batches as one `checkpoint` each. A reader keeping up sees each subsequent message as a `push`, with `pop` for expired messages and `skip` for missed ones. Chat is incompatible with the raw UTF-8 iroh-live track. Empty normalized identities are rejected by `claims`.

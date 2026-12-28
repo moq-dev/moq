@@ -1583,17 +1583,37 @@ impl Consume {
 		mut consumer: moq_json::window::Consumer<serde_json::Value>,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		use moq_json::{Timed, window::Event};
+
+		// C gets one callback per record. Check for cancellation between them too.
+		let mut checkpoint = None;
 		loop {
 			// `biased` so a pending close always wins over a ready event.
 			let event = tokio::select! {
 				biased;
 				_ = &mut close => return Ok(()),
-				next = consumer.next() => match next? {
+				next = async {
+					if let Some(batch) = &mut checkpoint {
+						if let Some(event) = Iterator::next(batch) {
+							return Ok(Some(event));
+						}
+						checkpoint = None;
+					}
+					consumer.next().await
+				} => match next? {
 					Some(event) => event,
 					None => return Ok(()),
 				},
 			};
 
+			if let Event::Checkpoint { index, records } = event.value {
+				checkpoint = Some(
+					(index..)
+						.zip(records)
+						.map(move |(index, value)| Timed::new(Event::Push { index, value }, event.at)),
+				);
+				continue;
+			}
 			let event = JsonWindowEvent::new(event)?;
 			let event_id = State::lock().consume.json_window_event.insert(event)?;
 			callback.call(Ok(event_id));

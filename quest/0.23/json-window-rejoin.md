@@ -85,4 +85,3 @@ Rejoining therefore requires opening a new sibling `Subscriber` on the same unde
 ## Related
 
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - narrows `Start::Live` to `{ max }` in `0.23` (the live-anchor clamping branch in `window::Consumer` follows it)
-- [Atomic Checkpoint variant on Window Event across moq-json and @moq/json](/quest/0.23/json-window-checkpoint-event.md) - edits the same Rust and JS window consumer and decoder files in `0.23`

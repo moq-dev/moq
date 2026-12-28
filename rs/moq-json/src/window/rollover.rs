@@ -56,6 +56,7 @@ impl Window {
 
 				// The first header adopts its offset. Thereafter every unseen index is
 				// either available now or permanently skipped, even if already evicted.
+				let initial = observed.is_none();
 				let old = observed
 					.replace(published.clone())
 					.unwrap_or(published.start..published.start);
@@ -73,13 +74,27 @@ impl Window {
 				if old.end < available {
 					events.push(Event::Skip(old.end..available));
 				}
-				for index in old.end.max(available)..published.end {
+				let index = old.end.max(available);
+				if !initial && events.is_empty() && published.end == index + 1 {
 					events.push(Event::Push { index, value: index });
+				} else if index < published.end {
+					events.push(Event::Checkpoint {
+						index,
+						records: (index..published.end).collect(),
+					});
 				}
 				let actual: Vec<_> = std::iter::from_fn(|| decoder.next_event()).collect();
 				let mut next = old.end;
 				for event in &actual {
 					match event {
+						Event::Checkpoint { index, records } => {
+							if *index < next
+								|| records.is_empty() || (*index..).zip(records).any(|(i, value)| i != *value)
+							{
+								return Err("StrictIndexOrder");
+							}
+							next = index + records.len() as u64;
+						}
 						Event::Push { index, value } => {
 							if *index < next || index != value {
 								return Err("StrictIndexOrder");

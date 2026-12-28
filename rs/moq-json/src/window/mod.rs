@@ -37,10 +37,13 @@
 //!
 //! # What a reader is told
 //!
-//! A reader gets [`Event::Push`] when a record arrives, [`Event::Pop`] when a contiguous range
-//! leaves, and [`Event::Skip`] when a range was dropped before this reader saw it. A reader that
-//! keeps up sees pushes and pops; one that falls a group behind learns from the header's offset which
-//! records it will never get, rather than silently missing them.
+//! The first header delivers its records together in [`Event::Checkpoint`], even when the first
+//! write happens after the reader joins. An empty header delivers no records. Each subsequent
+//! append yields [`Event::Push`], even when it opens a group.
+//!
+//! A reader catching up sees [`Event::Pop`] for records that left the window, then [`Event::Skip`]
+//! for records it missed. If the header also adds records, or adds several records at once,
+//! it delivers just the unseen suffix in one checkpoint. The consumer's `at` is the header time.
 //!
 //! # Choosing a layer
 //!

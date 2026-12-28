@@ -16,7 +16,7 @@ export const TRACK = "chat";
 export const PRIORITY = 10;
 /** How long a published message stays in the window. */
 export const HISTORY = Duration.secs(10);
-/** A message entering, leaving, or missed from the window. */
+/** A batch of retained messages, a live append, or a range of expired or missed messages. */
 export type Event = Json.Window.Event<string>;
 
 /** Track settings for the latest chat window, timed in milliseconds since each message is stamped when sent. */
@@ -75,6 +75,10 @@ export class Producer {
 	}
 }
 
+function isMessage(value: unknown): value is string {
+	return typeof value === "string";
+}
+
 /** Reads changes to a participant's retained chat window. */
 export class Consumer {
 	#track: Track.Subscriber;
@@ -102,8 +106,13 @@ export class Consumer {
 		const next = await this.#consumer.next();
 		if (!next) return undefined;
 		const { value: event, at } = next;
+		if ("checkpoint" in event) {
+			const { index, records } = event.checkpoint;
+			if (!records.every(isMessage)) throw new Error("chat record must be a string");
+			return { value: { checkpoint: { index, records } }, at };
+		}
 		if ("push" in event) {
-			if (typeof event.push.value !== "string") throw new Error("chat record must be a string");
+			if (!isMessage(event.push.value)) throw new Error("chat record must be a string");
 			return { value: { push: { index: event.push.index, value: event.push.value } }, at };
 		}
 		return { value: event, at };

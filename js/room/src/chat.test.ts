@@ -14,7 +14,7 @@ test("chat expires ten-second history and late readers only see retained message
 	try {
 		producer.send("first");
 		const first = await consumer.next();
-		expect(first?.value).toEqual({ push: { index: 0, value: "first" } });
+		expect(first?.value).toEqual({ checkpoint: { index: 0, records: ["first"] } });
 		// A sent message carries its send time.
 		expect(first?.at).toBeDefined();
 		await clock.advance(HISTORY.sub(Duration.nanos(1)));
@@ -24,8 +24,11 @@ test("chat expires ten-second history and late readers only see retained message
 		await clock.advance(Duration.nanos(1));
 		expect((await popped)?.value).toEqual({ pop: { start: 0, end: 1 } });
 		producer.send("second");
+		expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: "second" } });
+		producer.send("third");
+		expect((await consumer.next())?.value).toEqual({ push: { index: 2, value: "third" } });
 		const late = Consumer.subscribe(broadcast.consume());
-		expect((await late.next())?.value).toEqual({ push: { index: 1, value: "second" } });
+		expect((await late.next())?.value).toEqual({ checkpoint: { index: 1, records: ["second", "third"] } });
 		producer.close();
 		expect(await late.next()).toBeUndefined();
 		late.close();
@@ -43,10 +46,14 @@ test("chat rejects non-string window records and propagates track failures", asy
 	const track = defined(broadcast.createTrack(TRACK, info()));
 	const consumer = Consumer.subscribe(broadcast.consume());
 	try {
-		track.writeFrame({
-			payload: new TextEncoder().encode('{"offset":0,"records":[42]}'),
-			timestamp: Time.Timestamp.now(),
+		const timestamp = Time.Timestamp.now();
+		const group = track.appendGroup({
+			payload: new TextEncoder().encode('{"offset":0,"records":["valid",42]}'),
+			timestamp,
 		});
+		group.writeFrame({ payload: new TextEncoder().encode('{"push":false}'), timestamp });
+		group.finish();
+		await expect(consumer.next()).rejects.toThrow("chat record must be a string");
 		await expect(consumer.next()).rejects.toThrow("chat record must be a string");
 		track.close();
 		await expect(consumer.next()).rejects.toBeInstanceOf(NetError.Dropped);

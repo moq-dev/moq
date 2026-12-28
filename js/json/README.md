@@ -11,7 +11,7 @@ JSON publishing over [Media over QUIC](https://moq.dev/) tracks, in three modes:
 
 - **`Snapshot`**: lossy. One JSON value updated over time; a newer group supersedes the older ones, and a consumer reads every state it receives or skips to the most recent.
 - **`Stream`**: lossless. An ordered append-log of self-contained records; every record is preserved and delivered in order, nothing is ever superseded.
-- **`Window`**: bounded. A sliding sequence of records that can be joined in the middle and reports pushes, pops, and skips.
+- **`Window`**: bounded. A sliding sequence of records that can be joined in the middle and reports checkpoints, pushes, pops, and skips.
 
 Pick `Snapshot` when consumers care about "what is the value now" (a catalog, a status document), `Stream` when they care about every record (an event log, a media timeline), and `Window` when only a bounded recent sequence matters.
 
@@ -68,7 +68,7 @@ for await (const { value, at } of consumer) {
 
 ### Window: recent records
 
-Push records at the back and retire them from the front. A late reader gets the current window. With a bounded checkpoint it also learns which records it missed.
+Push records at the back and retire them from the front. A reader gets the first header's records in one `checkpoint`, even when it subscribed before the first write. After that, single appends arrive as `push` events. A header that adds multiple records or also reports a `pop` or `skip` delivers its unseen records together. Read `checkpoint.records.at(-1)` for the newest one. The batch shares the header's timestamp (`at`).
 
 ```ts
 import { Window, next } from "@moq/json";

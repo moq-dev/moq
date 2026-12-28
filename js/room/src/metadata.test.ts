@@ -340,7 +340,7 @@ test("replacing the active broadcast with the same catalog drops old metadata an
 	try {
 		old.update("Alice", true);
 		old.chat.send("old");
-		expect((await chat.next())?.value).toEqual({ push: { index: 0, value: "old" } });
+		expect((await chat.next())?.value).toEqual({ checkpoint: { index: 0, records: ["old"] } });
 		await flush();
 		expect(metadata.user.name.peek()).toBe("Alice");
 		expect(metadata.preview.peek()).toEqual({ video: true });
@@ -360,7 +360,7 @@ test("replacing the active broadcast with the same catalog drops old metadata an
 
 		replacement.update("Bob", false);
 		replacement.chat.send("new");
-		expect((await chat.next())?.value).toEqual({ push: { index: 0, value: "new" } });
+		expect((await chat.next())?.value).toEqual({ checkpoint: { index: 0, records: ["new"] } });
 		await flush();
 		expect(metadata.user.name.peek()).toBe("Bob");
 		expect(metadata.preview.peek()).toEqual({ video: false });

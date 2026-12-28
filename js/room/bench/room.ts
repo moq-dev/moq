@@ -70,7 +70,9 @@ for (const participants of [4, 16, 64]) {
 				chat.send(text);
 				const received = await Promise.all(viewers.map(({ reader }) => reader.next()));
 				messages += performance.now() - sent;
-				for (const event of received) assert.deepEqual(event?.value, { push: { index: i, value: text } });
+				const expected =
+					i === 0 ? { checkpoint: { index: i, records: [text] } } : { push: { index: i, value: text } };
+				for (const event of received) assert.deepEqual(event?.value, expected);
 
 				const guest = Path.from(`guest-${i}`);
 				const join = performance.now();

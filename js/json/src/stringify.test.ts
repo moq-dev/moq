@@ -171,7 +171,7 @@ test("producers publish only records their consumers read", async () => {
 		const windows = new Window.Consumer<unknown>({ track: windowTrack.subscribe() });
 		const events: unknown[] = [];
 		for (let event = await windows.next(); event; event = await windows.next()) events.push(event.value);
-		expect(events, name).toEqual([{ push: { index: 0, value: 0 } }, { push: { index: 1, value: 1 } }]);
+		expect(events, name).toEqual([{ checkpoint: { index: 0, records: [0] } }, { push: { index: 1, value: 1 } }]);
 
 		// A log missing a record ends unfinished rather than with a frame its reader rejects. The
 		// reader holds the log's group first: the aborted group leaves the cache, so a later one

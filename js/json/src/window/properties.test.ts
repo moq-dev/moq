@@ -99,6 +99,7 @@ function check(config: Config, steps: Step[], join: number): void {
 			if (g < startGroup || (mode === "lagging" && g > 0 && g < groups.length - 1 && encoded.drop)) continue;
 			const group = decoder.group();
 			for (const [f, frame] of encoded.frames.entries()) {
+				const initial = floor === undefined;
 				floor ??= frame.offset;
 				const expected: Event<Json>[] = ranges(timeline.filter((index) => index < frame.offset)).map((pop) => ({
 					pop,
@@ -114,19 +115,33 @@ function check(config: Config, steps: Step[], join: number): void {
 				}
 				for (const skip of ranges(missing)) expected.push({ skip });
 				for (const index of missing) notified.add(index);
+				const unseen: Json[] = [];
 				for (const [i, value] of frame.records.entries()) {
 					const index = frame.offset + i;
 					if (index >= start && !notified.has(index)) {
-						expected.push({ push: { index, value } });
+						unseen.push(value);
 						notified.add(index);
 					}
+				}
+				const index = end - unseen.length;
+				if (!initial && expected.length === 0 && unseen.length === 1) {
+					expected.push({ push: { index, value: unseen[0] as Json } });
+				} else if (unseen.length) {
+					expected.push({ checkpoint: { index, records: unseen } });
 				}
 				group.decode(frame.payload);
 				const events: Event<Json>[] = [];
 				for (let event = decoder.next(); event; event = decoder.next()) events.push(event);
 				expect(events).toEqual(expected);
 				for (const event of events) {
-					if ("push" in event) {
+					if ("checkpoint" in event) {
+						for (const [i, value] of event.checkpoint.records.entries()) {
+							const index = event.checkpoint.index + i;
+							expect(received.has(index)).toBe(false);
+							received.add(index);
+							contents.set(index, value);
+						}
+					} else if ("push" in event) {
 						expect(received.has(event.push.index)).toBe(false);
 						received.add(event.push.index);
 						contents.set(event.push.index, event.push.value);
@@ -137,7 +152,7 @@ function check(config: Config, steps: Step[], join: number): void {
 					}
 				}
 				timeline = frame.records.map((_, i) => frame.offset + i);
-				expect(decoder.offset).toBe(frame.offset);
+				expect(decoder.range).toEqual({ start: frame.offset, end });
 				for (const [index, value] of contents) {
 					expect(index).toBeGreaterThanOrEqual(frame.offset);
 					expect(index).toBeLessThan(end);

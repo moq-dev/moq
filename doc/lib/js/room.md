@@ -78,7 +78,12 @@ function read(effect: Effect, remote: Remote) {
     effect.cleanup(() => chat.close());
     effect.spawn(async () => {
         for (let next; (next = await chat.next()); ) {
-            if ("push" in next.value) console.log(remote.user.name.peek(), next.value.push.value);
+            const name = remote.user.name.peek();
+            if ("checkpoint" in next.value) {
+                for (const message of next.value.checkpoint.records) console.log(name, message);
+            } else if ("push" in next.value) {
+                console.log(name, next.value.push.value);
+            }
         }
     });
 }

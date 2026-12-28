@@ -42,14 +42,19 @@ fn a_timed_track_refuses_a_timestamp_it_cannot_carry() {
 	assert_eq!(largest(&mut track), Some(100), "a refused op rolled the group");
 
 	let _finished = producer.finish().unwrap();
-	let pushed: Vec<_> = drain(&mut consumer(track))
-		.into_iter()
-		.filter_map(|event| match event {
-			Event::Push { value, .. } => Some(value),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(pushed, vec![rec(1), rec(2)]);
+	assert_eq!(
+		drain(&mut consumer(track)),
+		vec![
+			Event::Checkpoint {
+				index: 0,
+				records: vec![rec(1)]
+			},
+			Event::Push {
+				index: 1,
+				value: rec(2)
+			},
+		]
+	);
 }
 
 #[test]
@@ -70,9 +75,9 @@ fn events_carry_their_frames_timestamp() {
 		events,
 		vec![
 			(
-				Event::Push {
+				Event::Checkpoint {
 					index: 0,
-					value: rec(1)
+					records: vec![rec(1)]
 				},
 				at(100)
 			),
@@ -96,22 +101,13 @@ fn events_carry_their_frames_timestamp() {
 	let events: Vec<_> = drain_timed(&mut late).into_iter().map(|e| (e.value, e.at)).collect();
 	assert_eq!(
 		events,
-		vec![
-			(
-				Event::Push {
-					index: 1,
-					value: rec(2)
-				},
-				at(400)
-			),
-			(
-				Event::Push {
-					index: 2,
-					value: rec(3)
-				},
-				at(400)
-			),
-		]
+		vec![(
+			Event::Checkpoint {
+				index: 1,
+				records: vec![rec(2), rec(3)]
+			},
+			at(400)
+		)]
 	);
 }
 
@@ -146,7 +142,7 @@ fn dropping_a_finished_window_still_drains() {
 		Poll::Ready(next) => next.unwrap().map(|event| event.value),
 		Poll::Pending => panic!("expected a window event or its end"),
 	};
-	assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
+	assert!(matches!(next(), Some(Event::Checkpoint { index: 0, .. })));
 
 	drop(producer.finish().unwrap());
 	assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
@@ -218,9 +214,9 @@ fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
 			.unwrap();
 		assert_eq!(
 			drain(&mut consumer),
-			vec![Event::Push {
+			vec![Event::Checkpoint {
 				index: 0,
-				value: rec(0)
+				records: vec![rec(0)]
 			}]
 		);
 		match skip {
@@ -252,19 +248,18 @@ fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
 /// restates what was missed, at the publisher's indices.
 #[test]
 fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
-	let push = |index: u64, value: &str| Event::Push {
-		index,
-		value: json!(value),
+	let first = || {
+		vec![Event::Checkpoint {
+			index: 0,
+			records: vec![json!("A")],
+		}]
 	};
 	let header = r#"{"offset":0,"records":["A"]}"#;
 	for (frames, before) in [
 		// A repeated key, malformed JSON, and an op that cannot apply.
-		(
-			vec![header, r#"{"push":{"a":1,"a":2}}"#, r#"{"push":"B"}"#],
-			vec![push(0, "A")],
-		),
-		(vec![header, r#"{"push":"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
-		(vec![header, r#"{"pop":2}"#, r#"{"push":"B"}"#], vec![push(0, "A")]),
+		(vec![header, r#"{"push":{"a":1,"a":2}}"#, r#"{"push":"B"}"#], first()),
+		(vec![header, r#"{"push":"#, r#"{"push":"B"}"#], first()),
+		(vec![header, r#"{"pop":2}"#, r#"{"push":"B"}"#], first()),
 		// A refused header leaves a later header-shaped frame unread too.
 		(
 			vec![
@@ -299,8 +294,28 @@ fn consumer_resumes_at_a_checkpoint_after_a_refused_frame() {
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
 
-		let missed = [push(0, "A"), push(1, "X"), push(2, "B"), push(3, "C")];
-		assert_eq!(drain(&mut consumer), missed[before.len()..], "{frames:?}");
+		let missed = if before.is_empty() {
+			Event::Checkpoint {
+				index: 0,
+				records: vec![json!("A"), json!("X"), json!("B")],
+			}
+		} else {
+			Event::Checkpoint {
+				index: 1,
+				records: vec![json!("X"), json!("B")],
+			}
+		};
+		assert_eq!(
+			drain(&mut consumer),
+			[
+				missed,
+				Event::Push {
+					index: 3,
+					value: json!("C")
+				}
+			],
+			"{frames:?}"
+		);
 		assert_eq!(consumer.range(), 0..4);
 		// The refusal never ends the reader: only the track does.
 		assert!(matches!(

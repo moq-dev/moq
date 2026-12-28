@@ -12,7 +12,7 @@ JSON over [`moq-net`](/lib/rs/moq-net) tracks in three modes (see [hang data tra
 
 - **`snapshot`**: lossy latest value using RFC 7396 merge-patch deltas. `next()` yields each state in order (skipping superseded groups); `latest()` jumps to the newest. Set `refresh` on the track (e.g. ratio `8`) and drive `Producer::refresh()` so late joiners get a fresh snapshot.
 - **`stream`**: lossless append log in one group (32 MiB retained tail; records over 32 MiB are rejected). A reader that joins after the front was dropped, or falls behind it, fails with `Evicted`, so use `window` for logs that outgrow it.
-- **`window`**: bounded sliding window of records that late joiners can enter mid-stream (raw tracks only).
+- **`window`**: bounded sliding window of records that late joiners can enter mid-stream (raw tracks only). The first header delivers its records in one nonempty `Event::Checkpoint { index, records }`. Live appends yield `Event::Push`. A catch-up header reports any `Pop` and `Skip` before batching unseen records in a checkpoint.
 
 Enable `Compression::Deflate` on the track info for smaller payloads. Every write takes an explicit `Timestamp`, and consumers yield `Timed<T>` (`value` + `at`). Pass `consumer::Config::delay` on a snapshot consumer if syncing updates with delayed media playout. A value that deltas grow past `max_size` (default 32 MiB) costs its group, which is skipped; lower it when the publisher is untrusted.
 

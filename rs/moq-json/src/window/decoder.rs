@@ -12,11 +12,20 @@ use crate::{Error, Result};
 
 /// One change to the window, as the consumer sees it.
 ///
-/// A record is `Push`ed when it first reaches this consumer. Contiguous ranges are `Pop`ped when
-/// they leave the window or `Skip`ped when they were dropped before this consumer saw them.
+/// The first header delivers its records as one [`Checkpoint`](Self::Checkpoint), even if the
+/// first write happened after subscription. Subsequent single appends are [`Push`](Self::Push)
+/// events, including those that open a group.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Event<T> {
+	/// The unseen suffix of the initial header or a catch-up header. Any pops and skips come first.
+	Checkpoint {
+		/// Absolute index of the first record in this batch.
+		index: u64,
+		/// Consecutive records, oldest first. Always nonempty.
+		records: Vec<T>,
+	},
+
 	/// This record joined the window, at this absolute index.
 	Push {
 		/// Absolute index assigned to the record.
@@ -31,12 +40,6 @@ pub enum Event<T> {
 	/// These records existed but will never be delivered: they were pushed and dropped while this
 	/// consumer was behind.
 	Skip(std::ops::Range<u64>),
-}
-
-/// An event ready to return, or a header's unseen records waiting to become push events.
-enum Queued<T> {
-	Event(Event<T>),
-	Push { index: u64, records: std::vec::IntoIter<T> },
 }
 
 /// Decodes one MoQ group's frames while borrowing the continuous window state.
@@ -76,8 +79,7 @@ impl From<Error> for Refused {
 /// Reconstructs window events from frame payloads.
 ///
 /// The track-free core of [`Consumer`](super::Consumer). It tracks indices, not contents: it knows
-/// where the window starts and how far it has delivered, which is all it needs to turn a header into
-/// the pushes, pops, and skips the reader has not already been told about.
+/// where the window starts and how far it has delivered, so only unseen records reach the reader.
 ///
 /// Group rolls are invisible here on purpose. A header restates the window, and this decoder emits
 /// only what is new, so a reader sees one continuous stream of edits no matter how often the
@@ -86,15 +88,12 @@ pub struct Decoder<T> {
 	/// Absolute index of the window's front, once a group header has positioned us.
 	front: u64,
 
-	/// Records currently in the window.
-	len: u64,
-
 	/// Next index to deliver, or `None` before the first header. A fresh consumer adopts the first
 	/// header's offset rather than skipping everything that came before it.
 	delivered: Option<u64>,
 
 	/// Events produced by the frames decoded so far, oldest first.
-	events: VecDeque<Queued<T>>,
+	events: VecDeque<Event<T>>,
 
 	/// Reused key buffers for refusing a frame that repeats a key.
 	check: crate::strict::Scratch,
@@ -105,7 +104,6 @@ impl<T> Decoder<T> {
 	pub fn new(_config: Config) -> Self {
 		Self {
 			front: 0,
-			len: 0,
 			delivered: None,
 			events: VecDeque::new(),
 			check: Default::default(),
@@ -126,24 +124,12 @@ impl<T> Decoder<T> {
 	/// end of anything: [`Group::decode`] refills it. Deliberately not [`Iterator`], whose
 	/// `None` a caller would reasonably read as exhausted.
 	pub fn next_event(&mut self) -> Option<Event<T>> {
-		match self.events.pop_front()? {
-			Queued::Event(event) => Some(event),
-			Queued::Push { index, mut records } => {
-				let value = records.next().expect("queued push batch is not empty");
-				if !records.as_slice().is_empty() {
-					self.events.push_front(Queued::Push {
-						index: index + 1,
-						records,
-					});
-				}
-				Some(Event::Push { index, value })
-			}
-		}
+		self.events.pop_front()
 	}
 
 	/// Absolute index of the oldest record in the window, and of the next to arrive.
 	pub fn range(&self) -> std::ops::Range<u64> {
-		self.front..self.front + self.len
+		self.front..self.delivered.unwrap_or(0)
 	}
 }
 
@@ -167,7 +153,7 @@ impl<T: DeserializeOwned> Decoder<T> {
 	}
 
 	/// Apply a logical window range and its decodable suffix.
-	fn apply_header(&mut self, offset: u64, start: u64, records: Vec<T>) -> Result<()> {
+	fn apply_header(&mut self, offset: u64, start: u64, mut records: Vec<T>) -> Result<()> {
 		if offset > MAX_INDEX {
 			return Err(Error::Json("window offset exceeds the safe integer range".into()));
 		}
@@ -180,103 +166,62 @@ impl<T: DeserializeOwned> Decoder<T> {
 			.filter(|end| *end <= MAX_INDEX)
 			.ok_or_else(|| Error::Json("window range exceeds the safe integer range".into()))?;
 
-		let delivered = match self.delivered {
-			// First position: adopt the publisher's offset rather than skipping all of history.
-			None => {
-				if offset < start {
-					self.events.push_back(Queued::Event(Event::Skip(offset..start)));
-				}
-				offset
+		if let Some(delivered) = self.delivered {
+			if offset < self.front || end < delivered {
+				return Err(Error::Json("window header moved backwards".into()));
 			}
-			Some(delivered) => {
-				if offset < self.front || end < delivered {
-					return Err(Error::Json("window header moved backwards".into()));
-				}
-
-				// Records that left the window while we were away. Those we had delivered are pops; those
-				// we never saw are skips. Keep each gap compact: the offset is untrusted and may jump by
-				// far more indices than a consumer could materialize individually.
-				let popped = self.front..delivered.min(offset);
-				if !popped.is_empty() {
-					self.events.push_back(Queued::Event(Event::Pop(popped)));
-				}
-				let skipped = delivered..start;
-				if !skipped.is_empty() {
-					self.events.push_back(Queued::Event(Event::Skip(skipped)));
-				}
-				delivered
+			let popped = self.front..delivered.min(offset);
+			if !popped.is_empty() {
+				self.events.push_back(Event::Pop(popped));
 			}
-		};
-
-		// Keep the unseen tail as one batch and materialize each push only when the caller asks for it.
-		let skip = usize::try_from(delivered.saturating_sub(start))
-			.map_err(|_| Error::Json("window length exceeds usize".into()))?;
-		let mut records = records.into_iter();
-		if skip > 0 {
-			records.nth(skip - 1);
 		}
-		if !records.as_slice().is_empty() {
-			self.events.push_back(Queued::Push {
-				index: start + skip as u64,
-				records,
-			});
+		// Adopt the first offset. Keep even an arbitrarily large gap in one span.
+		let delivered = self.delivered.unwrap_or(offset);
+		if delivered < start {
+			self.events.push_back(Event::Skip(delivered..start));
+		}
+
+		// A roll can carry an ordinary append, including every push with ops disabled.
+		let index = delivered.max(start);
+		if self.delivered == Some(index) && offset == self.front && end == index + 1 {
+			let value = records.pop().expect("the header added one record");
+			self.events.push_back(Event::Push { index, value });
+		} else if index < end {
+			// The overlap fits in the decoded vector since index < end = start + records.len().
+			records.drain(..(index - start) as usize);
+			self.events.push_back(Event::Checkpoint { index, records });
 		}
 
 		self.front = offset;
-		self.len = end - offset;
-		self.delivered = Some(delivered.max(end));
+		self.delivered = Some(end);
 		Ok(())
 	}
 
 	/// One record joined the back.
 	fn apply_push(&mut self, record: T) -> Result<()> {
-		let delivered = self.delivered.expect("group header positioned the decoder");
-
-		let index = self
-			.front
-			.checked_add(self.len)
-			.ok_or_else(|| Error::Json("window range exceeds u64".into()))?;
+		let index = self.delivered.expect("group header positioned the decoder");
 		let end = index
 			.checked_add(1)
 			.filter(|end| *end <= MAX_INDEX)
 			.ok_or_else(|| Error::Json("window range exceeds the safe integer range".into()))?;
-		self.len = end - self.front;
-
-		if index >= delivered {
-			self.events
-				.push_back(Queued::Event(Event::Push { index, value: record }));
-			self.delivered = Some(end);
-		}
+		self.events.push_back(Event::Push { index, value: record });
+		self.delivered = Some(end);
 
 		Ok(())
 	}
 
 	/// Records left the front.
 	fn apply_pop(&mut self, count: u64) -> Result<()> {
-		let delivered = self.delivered.expect("group header positioned the decoder");
-		if count > self.len {
+		let len = self.delivered.expect("group header positioned the decoder") - self.front;
+		if count > len {
 			return Err(Error::Json(format!(
-				"pop of {count} exceeds the {} record(s) in the window",
-				self.len
+				"pop of {count} exceeds the {len} record(s) in the window"
 			)));
 		}
-
-		let end = self
-			.front
-			.checked_add(count)
-			.ok_or_else(|| Error::Json("window range exceeds u64".into()))?;
-		let popped = self.front..delivered.min(end);
-		if !popped.is_empty() {
-			self.events.push_back(Queued::Event(Event::Pop(popped)));
+		if count > 0 {
+			self.events.push_back(Event::Pop(self.front..self.front + count));
+			self.front += count;
 		}
-		let skipped = delivered.max(self.front)..end;
-		if !skipped.is_empty() {
-			self.events.push_back(Queued::Event(Event::Skip(skipped)));
-		}
-
-		self.front = end;
-		self.len -= count;
-		self.delivered = Some(delivered.max(self.front));
 
 		Ok(())
 	}

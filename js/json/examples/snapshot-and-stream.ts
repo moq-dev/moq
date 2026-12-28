@@ -39,7 +39,7 @@ export async function roundTrip(): Promise<void> {
 	const windowReader = new Window.Consumer<Message>({ track: windowTrack.subscribe() });
 	window.push({ message: "hello" }, Moq.Time.Timestamp.now());
 	const event = await windowReader.next();
-	if (!event || !("push" in event.value) || event.value.push.value.message !== "hello")
+	if (!event || !("checkpoint" in event.value) || event.value.checkpoint.records[0]?.message !== "hello")
 		throw new Error("window round trip failed");
 	window.finish();
 	windowReader.close();

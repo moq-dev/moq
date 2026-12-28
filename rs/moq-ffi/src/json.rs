@@ -793,7 +793,20 @@ impl MoqJsonWindowTimed {
 /// Consumes a sliding window of JSON records, yielding each push, pop, and skip in order.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowConsumer {
-	reads: Polled<(moq_json::window::Consumer<Value>, Join)>,
+	reads: Polled<WindowReads>,
+}
+
+struct WindowReads {
+	consumer: moq_json::window::Consumer<Value>,
+	_join: Join,
+	// The bindings deliver one push per record, all at the header's timestamp.
+	checkpoint: Option<WindowCheckpoint>,
+}
+
+struct WindowCheckpoint {
+	index: u64,
+	records: std::vec::IntoIter<Value>,
+	at: moq_net::Timestamp,
 }
 
 #[uniffi::export]
@@ -808,7 +821,12 @@ impl MoqJsonWindowConsumer {
 		let (track, join, driver) = track.take()?;
 		let consumer = moq_json::window::Consumer::<Value>::new(track, Default::default());
 		Ok(Arc::new(Self {
-			reads: Polled::new((consumer, join)).supervised(driver),
+			reads: Polled::new(WindowReads {
+				consumer,
+				_join: join,
+				checkpoint: None,
+			})
+			.supervised(driver),
 		}))
 	}
 
@@ -816,9 +834,42 @@ impl MoqJsonWindowConsumer {
 	///
 	/// Group rolls never surface: a restated record this reader already has yields nothing.
 	pub async fn next(&self) -> Result<Option<MoqJsonWindowTimed>, MoqError> {
+		use moq_json::{Timed, window::Event};
+
 		let event = self
 			.reads
-			.wait(|(consumer, _), waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|reads, waiter| {
+				loop {
+					if let Some(batch) = &mut reads.checkpoint {
+						let value = batch.records.next().expect("nonempty window checkpoint");
+						let push = Timed::new(
+							Event::Push {
+								index: batch.index,
+								value,
+							},
+							batch.at,
+						);
+						batch.index += 1;
+						if batch.records.len() == 0 {
+							reads.checkpoint = None;
+						}
+						return Poll::Ready(Ok(Some(push)));
+					}
+					let next = ready!(reads.consumer.poll_next(waiter))?;
+					let Some(Timed {
+						value: Event::Checkpoint { index, records },
+						at,
+					}) = next
+					else {
+						return Poll::Ready(Ok(next));
+					};
+					reads.checkpoint = Some(WindowCheckpoint {
+						index,
+						records: records.into_iter(),
+						at,
+					});
+				}
+			})
 			.await?;
 		MoqJsonWindowTimed::new(event)
 	}
