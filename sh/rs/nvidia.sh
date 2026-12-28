@@ -91,5 +91,5 @@ missing=$(ldd "${loaded[@]}" "$icd_path" | awk '/=> not found/ {print $1}' | sor
 
 # Each test opens its own CUDA context, so one per CPU thread exhausts an 8 GB GPU.
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-4}"
-just rs test -p moq-video -p moq-transcode --features moq-video/openh264,moq-video/render --lib \
+just rs test -p moq-video -p moq-transcode --features moq-video/nvidia,moq-transcode/nvidia,moq-video/openh264,moq-video/render --lib \
     --run-ignored only -E 'test(/::nvidia::/)'

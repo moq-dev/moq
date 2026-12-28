@@ -35,7 +35,7 @@ TARGET=$(
             --config 'profile.harness.inherits="release"' \
             --config 'profile.harness.lto=false' \
             --config 'profile.harness.codegen-units=16' \
-            -p moq-transcode --features openh264 --example video-quality >&2 &&
+            -p moq-transcode --features openh264,nvidia,v4l2,vaapi --example video-quality >&2 &&
         cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])'
 )
 harness_stage bin/video-quality "$TARGET/harness/examples/video-quality"

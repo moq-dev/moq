@@ -11,7 +11,7 @@
 //!
 //! ```sh
 //! ffmpeg -f lavfi -i "mandelbrot=size=1280x720:rate=30" -t 10 -pix_fmt yuv420p src.yuv
-//! cargo run --release -p moq-video --example encode-presets -- src.yuv 1280x720 30 3000000 nvenc h264
+//! cargo run --release -p moq-video --features nvidia --example encode-presets -- src.yuv 1280x720 30 3000000 nvenc h264
 //! ffmpeg -i src.yuv.nvenc-h264-balanced.h264 -s 1280x720 -f rawvideo -pix_fmt yuv420p \
 //!     -i src.yuv.nvenc-h264-balanced.h264.yuv -lavfi "[0:v][1:v]psnr;[0:v][1:v]ssim" -f null -
 //! ```

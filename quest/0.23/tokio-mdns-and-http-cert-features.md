@@ -41,6 +41,5 @@ Public API: breaking in `moq-tokio` (gates `moq_tokio::mdns` behind `mdns` and `
 
 ## Related
 
-- [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` feature-default cleanup
 - [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - sibling `0.23` `moq-tokio` API cleanup
 - [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

@@ -93,9 +93,12 @@ for target in aarch64-apple-darwin aarch64-apple-ios; do
     done
 done
 
-# The Vulkan Video shader compiler stays out of default builds.
+# Hardware codecs and the Vulkan Video shader compiler stay out of default
+# builds. Each native backend is selected explicitly below.
 defaults=$(tree -p moq-video)
-forbid_crate "$defaults" naga "moq-video defaults"
+for crate in kodecs-nvenc kodecs-v4l kodecs-vaapi naga; do
+    forbid_crate "$defaults" "$crate" "moq-video defaults"
+done
 if [[ $(uname -s) == Linux ]]; then
     run cargo nextest run --locked -p moq-video --no-default-features --features vulkan-video -E 'test(/::vulkan::codec::/)'
 fi
@@ -152,6 +155,11 @@ transcode_native=$(tree -p moq-transcode --no-default-features --features nvidia
 require_crate "$transcode_native" kodecs-nvenc "moq-transcode native-only"
 for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
+done
+
+transcode_defaults=$(tree -p moq-transcode)
+for crate in kodecs-nvenc kodecs-v4l kodecs-vaapi; do
+    forbid_crate "$transcode_defaults" "$crate" "moq-transcode defaults"
 done
 
 check -p moq-watch --no-default-features

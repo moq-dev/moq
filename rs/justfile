@@ -200,7 +200,7 @@ media-defaults:
 # the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
-    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets "$@" -- -D warnings
+    bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 clippy --locked -p moq-video --all-targets --features mediacodec "$@" -- -D warnings
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType

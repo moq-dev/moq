@@ -221,8 +221,9 @@ Public entry points:
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
-Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
+The default feature set is empty. Enable `mediacodec`, `nvidia`, `v4l2`, or
+`vaapi` explicitly for the hardware backends your build uses. Enable
+`vulkan-video` for Vulkan Video encoding of external images on Linux.
 Every build includes the pure-Rust `kodecs-h264` software H.264 decoder.
 Software H.264 encoding is opt-in: `openh264` selects the faster vendored C++
 OpenH264 encoder/decoder (enable it wherever a GPU-less host is expected), and
@@ -366,7 +367,8 @@ playout clock or split latency into network and decode time.
 Common feature sets:
 
 ```bash
-cargo add moq-video                                      # native defaults, no OpenH264 or renderer
+cargo add moq-video                                      # platform codecs on Apple/Windows, software H.264 decode elsewhere
+cargo add moq-video --features nvidia,vaapi              # add selected Linux hardware backends
 cargo add moq-video --features openh264                  # add the faster OpenH264 software fallback
 cargo add moq-video --no-default-features --features openh264  # software H.264 only
 cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only

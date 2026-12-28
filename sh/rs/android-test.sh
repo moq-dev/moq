@@ -39,4 +39,4 @@ for arg in "$@"; do
     [[ $arg == -- ]] && break
     build+=("$arg")
 done
-exec "${ndk_test[@]}" -p moq-video ${build[@]+"${build[@]}"} -- encode::backend::mediacodec::
+exec "${ndk_test[@]}" -p moq-video --features mediacodec ${build[@]+"${build[@]}"} -- encode::backend::mediacodec::

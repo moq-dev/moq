@@ -2,6 +2,23 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Hardware codec features are opt-in ([#14740](https://github.com/moq-dev/moq/pull/14740))
+
+The `default` feature set is now empty. Add the backend features your build
+uses to the dependency, such as `nvidia` or `v4l2`, and add the matching
+`moq-video` features when depending on that crate directly. `openh264`, the
+software fallback, remains opt-in:
+
+```toml
+moq-transcode = { version = "0.23", features = ["nvidia", "vaapi"] }
+```
+
+Existing `default-features = false` declarations can stay in place while
+callers migrate to explicit feature lists. This keeps hardware codec stacks
+out of consumers that do not use native transcoding.
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

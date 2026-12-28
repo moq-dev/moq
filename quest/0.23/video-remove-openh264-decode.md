@@ -4,7 +4,7 @@
 
 Remove Cisco `openh264` as a software H.264 decoder backend in `moq-video` (deleting `rs/moq-video/src/decode/backend/openh264.rs` and `rs/moq-video/src/decode/backend/openh264/output_order.rs` including `relabel_sps`, 1,175 LOC) and remove `"openh264"` from `moq_video::decode::NAMES` and `decode::Backend::Named("openh264")`, so pure-Rust `kodecs-h264` is the sole software H.264 decoder while `openh264` remains available for software H.264 encoding until `kodecs-h264-encode` matches its performance.
 
-Non-goals: removing `openh264` software encoding, the `openh264` / `openh264-sys2` crates, or `LICENSE-OPENH264` (all still required by `rs/moq-video/src/encode/backend/openh264.rs`), or changing `moq-video`'s `default` feature set (tracked in [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md)).
+Non-goals: removing `openh264` software encoding, the `openh264` / `openh264-sys2` crates, or `LICENSE-OPENH264` (all still required by `rs/moq-video/src/encode/backend/openh264.rs`), or changing `moq-video`'s `default` feature set, which is handled by the sibling feature-default cleanup.
 
 ## Plan
 
@@ -68,7 +68,3 @@ Public API: breaking (`"openh264"` removed from `moq_video::decode::NAMES` and r
 ## Closes
 
 - [#14342](https://github.com/moq-dev/moq/issues/14342)
-
-## Related
-
-- [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` `moq-video` Cargo feature cleanup

@@ -4,6 +4,22 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Hardware codec features are opt-in ([#14740](https://github.com/moq-dev/moq/pull/14740))
+
+The `default` feature set is now empty. Add the backend features your build
+uses to the dependency, such as `mediacodec`, `nvidia`, `v4l2`, or `vaapi`.
+`openh264`, `capture`, `render`, and the other optional features remain
+opt-in. Builds that previously relied on the default hardware codecs should
+name those features explicitly:
+
+```toml
+moq-video = { version = "0.23", features = ["nvidia", "vaapi"] }
+```
+
+This keeps device and driver stacks out of consumers that only decode with the
+pure-Rust software paths. Existing `default-features = false` declarations can
+stay in place while callers migrate to explicit feature lists.
+
 ### `frame::vulkan::Slot::new` and `Slot::publish` are `unsafe` ([#14744](https://github.com/moq-dev/moq/pull/14744))
 
 Wrap each call in `unsafe` and uphold the contract in its `# Safety` section, which is unchanged:

@@ -14,19 +14,18 @@ keywords = ["quic", "moq", "webtransport", "media", "video"]
 categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 
 [package.metadata.docs.rs]
-features = ["capture", "render", "kodecs-h264-encode", "vulkan-video"]
+features = ["capture", "render", "kodecs-h264-encode", "vulkan-video", "nvidia", "v4l2", "vaapi"]
 
 [features]
 # Keep expensive builds opt-in, along with features that need libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
 # it turns it on. Nightly runs `just rs features` to cover opt-in features.
-# Hardware codecs come first, so OpenH264 (vendored C++, the software fallback)
-# is opt-in: development and CI lint without it, and release builds turn it on
-# explicitly. Workspace consumers opt out at the root manifest
-# (`default-features = false`) and pick per crate, so the relay and the language
-# bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+# Hardware codecs and OpenH264 (vendored C++, the software fallback) are opt-in.
+# Development and CI select the backends they exercise, while release builds
+# turn on the backends they ship. The empty default keeps every consumer from
+# compiling device stacks unless it explicitly asks for them.
+default = []
 # Enable either source family independently, or both as in moq-cli.
 capture = ["capture-camera", "capture-screen"]
 # V4L2 (Linux), AVFoundation (macOS and iOS), Media Foundation (Windows).
@@ -100,7 +99,7 @@ kodecs-h264-encode = ["kodecs-h264/encode"]
 # and VP9 profile 0); anything else is refused rather than converted.
 vpx = ["dep:libvpx-native-sys"]
 # Intel/AMD VAAPI hardware codecs (Linux): the H.264 and H.265 encoders and
-# decoders, the AV1 encoder, and the GPU resize. On by default, like `nvidia`:
+# decoders, the AV1 encoder, and the GPU resize. Opt-in like `nvidia`:
 # kodecs-vaapi checks its libva bindings in, so the build needs nothing beyond
 # cargo, and libva is dlopen'd at runtime, so the binary carries no NEEDED libva
 # and still starts on a libva-less host, where automatic backend selection falls
@@ -117,8 +116,8 @@ vaapi = ["dep:ash", "dep:kodecs-vaapi"]
 # on `/dev/video11` produced Constrained Baseline 640x360 that plays back
 # correctly, and the decoder played a 640x360 stream for a minute without a
 # failure and is what automatic selection picks on that board. Costs the build
-# nothing (kodecs-v4l checks its bindings in), so it is on by default beside
-# `vaapi` and `nvidia`, and stays a feature as one vendor's hardware path that a
+# nothing (kodecs-v4l checks its bindings in), so it stays opt-in beside
+# `vaapi` and `nvidia`, and remains a feature as one vendor's hardware path that a
 # consumer can build alone. A host with no M2M codec node fails at open, so
 # automatic backend selection falls through to the next
 # encoder or decoder; `Backend::Named("openh264")` sidesteps it on a board whose

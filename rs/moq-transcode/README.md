@@ -33,10 +33,11 @@ uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.
 
-The features mirror `moq-video`: `nvidia`, `vaapi`, and `v4l2` are on by default
-along with pure-Rust `kodecs-h264` H.264 decoding, while software H.264 encoding
+The features mirror `moq-video`: the default feature set is empty, so add
+`nvidia`, `vaapi`, or `v4l2` explicitly for hardware backends. Pure-Rust
+`kodecs-h264` H.264 decoding is always enabled, while software H.264 encoding
 is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
-`--features openh264` on a GPU-less host; a software-only build can use
+`--features openh264` on a GPU-less host. A software-only build can use
 `--no-default-features --features openh264`. That feature also makes `openh264`
 the preferred software decoder. It starts only at IDR pictures, so open-GOP
 groups are aborted; set `Config::decoder`'s backend to `Named("kodecs-h264")` to
@@ -166,7 +167,7 @@ Publish something first (e.g. `moq import capture` from
 [`moq-cli`](https://doc.moq.dev/bin/cli)), then:
 
 ```bash
-cargo run -p moq-transcode --example transcode -- \
+cargo run -p moq-transcode --features openh264,nvidia,vaapi,v4l2 --example transcode -- \
     --url http://localhost:4443/anon --source my-broadcast
 ```
 
