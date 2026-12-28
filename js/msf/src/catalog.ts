@@ -2,127 +2,150 @@ import * as Json from "@moq/json";
 import type * as Moq from "@moq/net";
 import * as z from "zod/mini";
 
+/**
+ * A field schema for every named member of `T`. An object literal that `satisfies Shape<T>` declares
+ * exactly the members its hand-written type does, so the two can't drift: an annotation alone would
+ * accept an optional member the schema silently drops.
+ */
+type Shape<T> = { [K in keyof T as string extends K ? never : K]-?: z.ZodMiniType<T[K]> };
+
 /** Zod schema for a track's wire packaging. Accepts known values or any future string. */
-export const PackagingSchema = z.union([
+export const PackagingSchema: z.ZodMiniType<Packaging, Packaging> = z.union([
 	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts", "mpeg2ts"]),
 	z.string(),
 ]);
 
 /** How a track's frames are packaged on the wire (e.g. "loc" or "cmaf"). */
-export type Packaging = z.infer<typeof PackagingSchema>;
+export type Packaging = string;
 
 /** Zod schema for a track's role. Accepts known values or any future string. */
-export const RoleSchema = z.union([
+export const RoleSchema: z.ZodMiniType<Role, Role> = z.union([
 	z.enum(["video", "audio", "audiodescription", "caption", "subtitle", "signlanguage"]),
 	z.string(),
 ]);
 
 /** The semantic role a track plays in the presentation (e.g. "video", "audio", "caption"). */
-export type Role = z.infer<typeof RoleSchema>;
+export type Role = string;
 
 // Shared track fields. This is the version-agnostic shape callers see: init data
 // is exposed inline via `initData`, regardless of how it was carried on the wire.
 const trackShape = {
-	/** The track name, unique and case-sensitive. */
 	name: z.string(),
-	/** The track's absolute namespace; absent inherits the catalog's namespace. */
 	namespace: z.optional(z.string()),
-	/** How the track's objects are packaged on the wire. */
 	packaging: PackagingSchema,
-	/** MPEG-2 TS carriage mode. */
 	mpeg2tsMode: z.optional(z.string()),
-	/** MPEG-2 TS source packet size in bytes. */
 	mpeg2tsPacketSize: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
-	/** MPEG-2 TS program number, or the reference program of a multiplex. */
 	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
-	/** PID carrying the reference program clock. */
 	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
-	/** Whether every group's first object contains a random access point. */
 	mpeg2tsRandomAccess: z.optional(z.boolean()),
-	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
 	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
+	isLive: z.optional(z.boolean()),
+	role: z.optional(RoleSchema),
+	label: z.optional(z.string()),
+	lang: z.optional(z.string()),
+	codec: z.optional(z.string()),
+	width: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	height: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	framerate: z.optional(z.number()),
+	samplerate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	channelConfig: z.optional(z.string()),
+	bitrate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+	initData: z.optional(z.string()),
+	renderGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	altGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	maxGrpSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
+	maxObjSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
+	jitter: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+	delay: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+} satisfies Shape<Track>;
+
+/** Zod schema describing a single track entry in an MSF catalog. */
+export const TrackSchema: z.ZodMiniType<Track, Track> = z.object(trackShape);
+
+/** A single track in an MSF catalog, including its codec and media properties. */
+export type Track = {
+	/** The track name, unique and case-sensitive. */
+	name: string;
+	/** The track's absolute namespace; absent inherits the catalog's namespace. */
+	namespace?: string | undefined;
+	/** How the track's objects are packaged on the wire. */
+	packaging: Packaging;
+	/** MPEG-2 TS carriage mode. */
+	mpeg2tsMode?: string | undefined;
+	/** MPEG-2 TS source packet size in bytes. */
+	mpeg2tsPacketSize?: number | undefined;
+	/** MPEG-2 TS program number, or the reference program of a multiplex. */
+	mpeg2tsProgramNumber?: number | undefined;
+	/** PID carrying the reference program clock. */
+	mpeg2tsPcrPid?: number | undefined;
+	/** Whether every group's first object contains a random access point. */
+	mpeg2tsRandomAccess?: boolean | undefined;
+	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
+	mpeg2tsMuxRate?: number | undefined;
 	/**
 	 * Whether the track is live. draft-00 marks it required but omits it on mediatimeline and
 	 * eventtimeline tracks, so its absence is accepted rather than refusing the whole catalog.
 	 */
-	isLive: z.optional(z.boolean()),
+	isLive?: boolean | undefined;
 	/** The content role the track plays. */
-	role: z.optional(RoleSchema),
+	role?: Role | undefined;
 	/** A human-readable label for the track. */
-	label: z.optional(z.string()),
+	label?: string | undefined;
 	/** The BCP-47 language tag of the track. */
-	lang: z.optional(z.string()),
+	lang?: string | undefined;
 	/** The WebCodecs codec string. */
-	codec: z.optional(z.string()),
+	codec?: string | undefined;
 	/** The video frame width in pixels. */
-	width: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	width?: number | undefined;
 	/** The video frame height in pixels. */
-	height: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	height?: number | undefined;
 	/** The video frame rate, in frames per second. */
-	framerate: z.optional(z.number()),
+	framerate?: number | undefined;
 	/** The audio sample rate in Hz. */
-	samplerate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	samplerate?: number | undefined;
 	/** The audio channel configuration. */
-	channelConfig: z.optional(z.string()),
+	channelConfig?: string | undefined;
 	/** The bitrate in bits per second. */
-	bitrate: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+	bitrate?: number | undefined;
 	/** Resolved base64 initialization data (draft-01's initRef indirection is resolved away). */
-	initData: z.optional(z.string()),
+	initData?: string | undefined;
 	/** Tracks sharing a render group play together, synchronized. */
-	renderGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	renderGroup?: number | undefined;
 	/** Tracks sharing an alternate group are alternatives to switch between, such as qualities. */
-	altGroup: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff_ffff))),
+	altGroup?: number | undefined;
 	/** The highest SAP type any group starts with (CMSF 3.5.2); 1 means every group starts with a closed-GOP IDR. */
-	maxGrpSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
+	maxGrpSapStartingType?: number | undefined;
 	/** The highest SAP type any object starts with (CMSF 3.5.2); 1 means every object starts with a closed-GOP IDR. */
-	maxObjSapStartingType: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xff))),
-
+	maxObjSapStartingType?: number | undefined;
 	/**
 	 * Non-standard: maximum delay (ms) between consecutive frames on this track.
 	 * The player's buffer must be at least this large to avoid underruns.
 	 * Mirrors the `jitter` field in the hang catalog.
 	 */
-	jitter: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
-
+	jitter?: number | undefined;
 	/**
 	 * Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
 	 * Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
 	 * A rendition cannot trail the earliest by a negative amount, so that is malformed.
 	 */
-	delay: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
-
+	delay?: number | undefined;
 	/** The longest any group of this track lasts, in milliseconds (draft-ietf-moq-msf-02 §5.2.26). */
-	maxGroupDuration: z.optional(z.number().check(z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER))),
+	maxGroupDuration?: number | undefined;
 };
-
-/** Zod schema describing a single track entry in an MSF catalog. */
-export const TrackSchema = z.object(trackShape);
-
-/** A single track in an MSF catalog, including its codec and media properties. */
-export type Track = z.infer<typeof TrackSchema>;
 
 /** The default MSF catalog track name. */
 export const DEFAULT_NAME = "catalog";
 
 const metadata = {
-	/** When the catalog was generated, in Unix epoch milliseconds. */
 	generatedAt: z.optional(z.int().check(z.nonnegative())),
-	/** Whether the broadcast has finished and no more tracks will appear. */
 	isComplete: z.optional(z.boolean()),
 };
 
 /** Zod schema for the top-level MSF catalog: a version-agnostic snapshot of tracks. */
-export const CatalogSchema = z.object({
+export const CatalogSchema: z.ZodMiniType<Catalog, Catalog> = z.object({
 	...metadata,
-	/** The broadcast's tracks. */
 	tracks: z.array(TrackSchema),
-	/**
-	 * The application extension: root members beyond the ones MSF defines, kept
-	 * verbatim. An extension adds a section here, e.g. the `mpegts` section of
-	 * draft-lcurley-moq-mpegts. Mirrors `Catalog::ext` in `moq-msf`, which is typed;
-	 * here it stays an untyped map, so members this build has never seen survive a
-	 * decode/encode round trip unchanged.
-	 */
 	ext: z.optional(
 		z.pipe(
 			// A record parser drops `__proto__`; every own extension member is application data.
@@ -140,10 +163,25 @@ export const CatalogSchema = z.object({
 			z.transform((value) => Object.assign(Object.create(null), value) as Record<string, unknown>),
 		),
 	),
-});
+} satisfies Shape<Catalog>);
 
 /** The MSF catalog: a snapshot of the available tracks. */
-export type Catalog = z.infer<typeof CatalogSchema>;
+export type Catalog = {
+	/** When the catalog was generated, in Unix epoch milliseconds. */
+	generatedAt?: number | undefined;
+	/** Whether the broadcast has finished and no more tracks will appear. */
+	isComplete?: boolean | undefined;
+	/** The broadcast's tracks. */
+	tracks: Track[];
+	/**
+	 * The application extension: root members beyond the ones MSF defines, kept
+	 * verbatim. An extension adds a section here, e.g. the `mpegts` section of
+	 * draft-lcurley-moq-mpegts. Mirrors `Catalog::ext` in `moq-msf`, which is typed;
+	 * here it stays an untyped map, so members this build has never seen survive a
+	 * decode/encode round trip unchanged.
+	 */
+	ext?: Record<string, unknown> | undefined;
+};
 
 /** Root member names MSF itself defines, which an extension section must not reuse. */
 const RESERVED_ROOT = ["version", "generatedAt", "isComplete", "tracks", "initDataList"];

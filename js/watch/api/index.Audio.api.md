@@ -71,7 +71,7 @@ export namespace Audio {
 	};
 	export type SourceOutput = {
 		available: Getter<Record<string, AudioConfig>>;
-		catalog: Getter<import("@moq/hang/catalog").Audio | undefined>;
+		catalog: Getter<Hang.Catalog.Audio | undefined>;
 		config: Getter<AudioConfig | undefined>;
 		error: Getter<Error | undefined>;
 		track: Getter<string | undefined>;

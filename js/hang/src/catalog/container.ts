@@ -13,9 +13,16 @@ const KNOWN_KINDS = ["legacy", "cmaf", "loc", "raw", "cts"];
  * schema. Without that, a malformed known container (`{"kind":"cmaf"}` with no `init`) would
  * fall through to this arm, still report as CMAF, and hand decoders an undefined init segment.
  */
-export const UnknownContainerSchema = z.pipe(
+export const UnknownContainerSchema: z.ZodMiniType<
+	Extract<
+		Container,
+		{
+			/** The unknown kind. */
+			kind: "unknown";
+		}
+	>
+> = z.pipe(
 	z.looseObject({
-		/** A container kind this build doesn't know. */
 		kind: z.string().check(
 			z.refine((kind) => !KNOWN_KINDS.includes(kind), {
 				message: "recognized container kind must match its own schema",
@@ -26,9 +33,7 @@ export const UnknownContainerSchema = z.pipe(
 	// `kind: string` arm would widen the discriminant and stop `kind === "cmaf"` from
 	// narrowing. `raw` keeps the original object, including its real `kind`.
 	z.transform((raw) => ({
-		/** Marks a container this build doesn't know, which must be ignored rather than decoded. */
 		kind: "unknown" as const,
-		/** The container as received, including its real `kind`, so a republish preserves it. */
 		raw,
 	})),
 );
@@ -50,29 +55,23 @@ export const UnknownContainerSchema = z.pipe(
  * Anything else parses as {@link UnknownContainerSchema} instead of throwing, so one rendition
  * using a future container does not take down the rest of the catalog.
  */
-export const ContainerSchema = z._default(
+export const ContainerSchema: z.ZodMiniType<Container> = z._default(
 	z.union([
 		z.discriminatedUnion("kind", [
 			z.object({
-				/** The default hang container: a varint timestamp in microseconds, then the codec payload. */
 				kind: z.literal("legacy"),
 			}),
 			z.object({
-				/** Fragmented MP4: each frame is a complete moof+mdat fragment. */
 				kind: z.literal("cmaf"),
-				/** The base64-encoded init segment (ftyp+moov). */
 				init: z.base64(),
 			}),
 			z.object({
-				/** The Low Overhead Container: a small property block, then the codec payload. */
 				kind: z.literal("loc"),
 			}),
 			z.object({
-				/** No header: the payload is the codec frame and its PTS is the transport timestamp. */
 				kind: z.literal("raw"),
 			}),
 			z.object({
-				/** A varint composition time offset in the track's timescale, then the codec payload; PTS is the transport timestamp plus the offset. */
 				kind: z.literal("cts"),
 			}),
 		]),
@@ -88,7 +87,39 @@ export const ContainerSchema = z._default(
  * unrecognized container arrives as `{ kind: "unknown", raw }` rather than widening `kind`,
  * so tolerating a future container costs no type safety here.
  */
-export type Container = z.infer<typeof ContainerSchema>;
+export type Container =
+	| {
+			/** The default hang container: a varint timestamp in microseconds, then the codec payload. */
+			kind: "legacy";
+	  }
+	| {
+			/** Fragmented MP4: each frame is a complete moof+mdat fragment. */
+			kind: "cmaf";
+			/** The base64-encoded init segment (ftyp+moov). */
+			init: string;
+	  }
+	| {
+			/** The Low Overhead Container: a small property block, then the codec payload. */
+			kind: "loc";
+	  }
+	| {
+			/** No header: the payload is the codec frame and its PTS is the transport timestamp. */
+			kind: "raw";
+	  }
+	| {
+			/** A varint composition time offset in the track's timescale, then the codec payload; PTS is the transport timestamp plus the offset. */
+			kind: "cts";
+	  }
+	| {
+			/** Marks a container this build doesn't know, which must be ignored rather than decoded. */
+			kind: "unknown";
+			/** The container as received, including its real `kind`, so a republish preserves it. */
+			raw: {
+				[key: string]: unknown;
+				/** A container kind this build doesn't know. */
+				kind: string;
+			};
+	  };
 
 /** The CMAF variant of {@link Container}, carrying the base64 init segment. */
 export type CmafContainer = Extract<

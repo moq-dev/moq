@@ -8,7 +8,9 @@
 import { Prefixes } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
+import type { Shape } from "./shape.ts";
 import {
+	type Access,
 	AccessSchema,
 	boundedList,
 	decodeGrants,
@@ -25,7 +27,7 @@ import {
 export { type Access, AccessSchema, PrefixListSchema, TokenIdSchema } from "./wire.ts";
 
 /** A value parsed by {@link TokenIdSchema}. */
-export type TokenId = z.output<typeof TokenIdSchema>;
+export type TokenId = string;
 
 /** Parse a list of prefix texts into a reduced set; a wildcard throws `InvalidPrefix`. */
 export function prefixes(texts: readonly string[] | undefined): Prefixes {
@@ -71,7 +73,7 @@ export const ScopeWireSchema = z.strictObject({
  * Parsed keys and public keys write bare prefixes. {@link Scope.allows} also reads 0.22
  * scopes. Empty `push` and `listen` lists are dropped for verifiers that predate them.
  */
-export const ScopeSchema = z.pipe(
+export const ScopeSchema: z.ZodMiniType<Scope> = z.pipe(
 	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
 		z.refine(
 			(data) => [data.publish, data.subscribe, data.push, data.listen].some((role) => paths(role).length > 0),
@@ -89,35 +91,39 @@ export const ScopeSchema = z.pipe(
 );
 
 /** A value parsed by {@link ScopeSchema}. */
-export type Scope = z.output<typeof ScopeSchema>;
+export type Scope = {
+	/** The root that every role is relative to; empty when the key omits it. */
+	root: string;
+	/** Prefixes this key may grant to publishers, relative to `root`. */
+	publish?: string[] | undefined;
+	/** Prefixes this key may grant to subscribers, relative to `root`. */
+	subscribe?: string[] | undefined;
+	/** Prefixes this key may grant to those who push tracks to a listener, relative to `root`. */
+	push?: string[] | undefined;
+	/** Prefixes this key may grant to those who listen for pushed tracks, relative to `root`. */
+	listen?: string[] | undefined;
+};
 
 /**
  * {@link Claims} as this library names them, the one definition of their fields. The wire
  * spells the times and ID as the registered `exp`, `iat`, `nbf`, and `jti`, which
  * {@link ClaimsSchema} reads. {@link SigningKey.sign} parses with it, so a misspelled field,
  * such as the wire's `exp` or a legacy `put`, is refused.
+ *
+ * @internal
  */
 export const ClaimsFieldsSchema = z
 	.strictObject({
-		/** The root that every role is relative to. Defaults to the empty string. */
 		root: z._default(z.string(), ""),
-		/** What the holder may publish, relative to `root`, optionally with a bitrate cap. */
 		publish: z.optional(AccessSchema),
-		/** What the holder may subscribe to, relative to `root`, optionally with a bitrate cap. */
 		subscribe: z.optional(AccessSchema),
-		/** Where the holder may push tracks to a listener, relative to `root`. Never implied by another role. */
 		push: z.optional(PrefixListSchema),
-		/** Where the holder may listen for pushed tracks, relative to `root`. Never implied by another role. */
 		listen: z.optional(PrefixListSchema),
-		/** When the token expires (`exp`), as a whole unix timestamp in seconds. */
 		expires: z.optional(UnixSecondsSchema),
-		/** When the token was issued (`iat`), as a whole unix timestamp in seconds. Informational. */
 		issued: z.optional(UnixSecondsSchema),
-		/** The time before which the token is refused (`nbf`), as a whole unix timestamp in seconds. */
 		notBefore: z.optional(UnixSecondsSchema),
-		/** The token's identifier (`jti`), which its issuer may record to revoke it. */
 		id: z.optional(TokenIdSchema),
-	})
+	} satisfies Shape<Claims>)
 	.check(
 		// Emptiness, not just presence: `publish: []` grants nothing, and the Rust crate
 		// rejects such a token as useless. Checking `!== undefined` here would mint
@@ -138,7 +144,26 @@ export const ClaimsFieldsSchema = z
  * and `listen` refuses a token naming either. The times and ID are written
  * as the registered `exp`, `iat`, `nbf`, and `jti` claims.
  */
-export type Claims = z.output<typeof ClaimsSchema>;
+export type Claims = {
+	/** The root that every role is relative to; empty when the token omits it. */
+	root: string;
+	/** What the holder may publish, relative to `root`, optionally with a bitrate cap. */
+	publish?: Access | undefined;
+	/** What the holder may subscribe to, relative to `root`, optionally with a bitrate cap. */
+	subscribe?: Access | undefined;
+	/** Where the holder may push tracks to a listener, relative to `root`. Never implied by another role. */
+	push?: string[] | undefined;
+	/** Where the holder may listen for pushed tracks, relative to `root`. Never implied by another role. */
+	listen?: string[] | undefined;
+	/** When the token expires (`exp`), as a whole unix timestamp in seconds. */
+	expires?: number | undefined;
+	/** When the token was issued (`iat`), as a whole unix timestamp in seconds. Informational. */
+	issued?: number | undefined;
+	/** The time before which the token is refused (`nbf`), as a whole unix timestamp in seconds. */
+	notBefore?: number | undefined;
+	/** The token's identifier (`jti`), which its issuer may record to revoke it. */
+	id?: string | undefined;
+};
 
 /** {@link Claims} as {@link SigningKey.sign} takes them: `root` may be omitted, meaning the empty root. */
 export type ClaimsInput = Omit<Claims, "root"> & {
@@ -203,7 +228,7 @@ export const ClaimsWireSchema = z.strictObject({
  * `issued`, `notBefore`, and `id`. The registered `iss` and `sub` claims are read and
  * dropped; any other field fails verification.
  */
-export const ClaimsSchema = z.pipe(
+export const ClaimsSchema: z.ZodMiniType<Claims> = z.pipe(
 	z.pipe(
 		ClaimsWireSchema,
 		// Fed to the strict fields, so a claim misnamed here is refused rather than dropped.

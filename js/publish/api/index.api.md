@@ -110,13 +110,7 @@ export class Rendition<Config> {
 	readonly join: Signal<Duration | undefined>;
 	readonly kind: Kind;
 	readonly name: string;
-	readonly stats: Signal<undefined | {
-		bitrate?: null | number | undefined;
-		bytes?: number | undefined;
-		frames?: number | undefined;
-		keyframes?: number | undefined;
-		skipped?: number | undefined;
-	}>;
+	readonly stats: Signal<Stats.RenditionInput | undefined>;
 	readonly track: Getter<Track.Producer | undefined>;
 }
 

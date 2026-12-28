@@ -1,223 +1,132 @@
 # `@moq/hang/catalog`
 
 ```ts
-import { $ZodTypeInternals } from "zod/v4/core";
+import { $ZodLooseShape } from "zod/v4/core";
 import { $brand } from "zod/mini";
-import { $loose } from "zod/v4/core";
-import { $strip } from "zod/v4/core";
 import { Broadcast } from "@moq/net";
 import { Duration } from "@moq/clock";
 import { Path } from "@moq/net";
 import { Timed } from "@moq/net";
 import { Wall } from "@moq/clock";
-import { ZodMiniArray } from "zod/mini";
-import { ZodMiniBase64 } from "zod/mini";
-import { ZodMiniBoolean } from "zod/mini";
-import { ZodMiniCustom } from "zod/mini";
-import { ZodMiniDefault } from "zod/mini";
-import { ZodMiniDiscriminatedUnion } from "zod/mini";
-import { ZodMiniEnum } from "zod/mini";
-import { ZodMiniInt } from "zod/mini";
-import { ZodMiniInt32 } from "zod/mini";
-import { ZodMiniLiteral } from "zod/mini";
-import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
-import { ZodMiniOptional } from "zod/mini";
-import { ZodMiniPipe } from "zod/mini";
-import { ZodMiniString } from "zod/mini";
-import { ZodMiniTransform } from "zod/mini";
 import { ZodMiniType } from "zod/mini";
-import { ZodMiniUnion } from "zod/mini";
-import { infer } from "zod/mini";
+import { output } from "zod/mini";
 
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
 };
 
-export type Audio = infer<typeof AudioSchema>;
+export type Audio = {
+	renditions: Record<string, AudioConfig>;
+};
 
-export type AudioConfig = infer<typeof AudioConfigSchema>;
+export type AudioConfig = {
+	autoselect?: boolean | undefined;
+	bitrate?: U53 | undefined;
+	broadcast?: RelativeBroadcast | undefined;
+	codec: string;
+	container: Container;
+	delay?: U53 | undefined;
+	description?: Hex | undefined;
+	enabled?: boolean | undefined;
+	jitter?: U53 | undefined;
+	label?: string | undefined;
+	lang?: string | undefined;
+	layout?: string | undefined;
+	numberOfChannels: U53;
+	preference?: number | undefined;
+	sampleRate: U53;
+	track?: string | undefined;
+	warmup?: U53 | undefined;
+};
 
-export const AudioConfigSchema: ZodMiniObject<{
-	autoselect: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	codec: ZodMiniString<string>;
-	container: ZodMiniDefault<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-		kind: ZodMiniLiteral<"legacy">;
-	}, $strip>, ZodMiniObject<{
-		init: ZodMiniBase64;
-		kind: ZodMiniLiteral<"cmaf">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"loc">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"raw">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"cts">;
-	}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-		kind: ZodMiniString<string>;
-	}, $loose>, ZodMiniTransform<{
-		kind: "unknown";
-		raw: {
-			[x: string]: unknown;
-			kind: string;
-		};
-	}, {
-		[x: string]: unknown;
-		kind: string;
-	}>>]>>;
-	delay: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	description: ZodMiniOptional<ZodMiniType<string, string, $ZodTypeInternals<string, string>>>;
-	enabled: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	label: ZodMiniOptional<ZodMiniString<string>>;
-	lang: ZodMiniOptional<ZodMiniString<string>>;
-	layout: ZodMiniOptional<ZodMiniString<string>>;
-	numberOfChannels: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-	preference: ZodMiniOptional<ZodMiniInt32>;
-	sampleRate: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-	warmup: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-}, $strip>;
+export const AudioConfigSchema: ZodMiniType<AudioConfig>;
 
-export const AudioSchema: ZodMiniObject<{
-	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		autoselect?: boolean | undefined;
-		bitrate?: U53 | undefined;
-		broadcast?: RelativeBroadcast | undefined;
-		codec: string;
-		container: {
-			init: string;
-			kind: "cmaf";
-		} | {
-			kind: "cts";
-		} | {
-			kind: "legacy";
-		} | {
-			kind: "loc";
-		} | {
-			kind: "raw";
-		} | {
-			kind: "unknown";
-			raw: {
-				[x: string]: unknown;
-				kind: string;
-			};
-		};
-		delay?: U53 | undefined;
-		description?: string | undefined;
-		enabled?: boolean | undefined;
-		jitter?: U53 | undefined;
-		label?: string | undefined;
-		lang?: string | undefined;
-		layout?: string | undefined;
-		numberOfChannels: U53;
-		preference?: number | undefined;
-		sampleRate: U53;
-		track?: string | undefined;
-		warmup?: U53 | undefined;
-	}>, Record<string, unknown>>>;
-}, $strip>;
+export const AudioSchema: ZodMiniType<Audio>;
 
-export type Binary = infer<typeof BinarySchema>;
+export type Binary = {
+	tracks: Record<string, BinaryConfig>;
+};
 
-export type BinaryConfig = infer<typeof BinaryConfigSchema>;
+export type BinaryConfig = {
+	[key: string]: unknown;
+	bitrate?: U53 | undefined;
+	broadcast?: RelativeBroadcast | undefined;
+	delay?: U53 | undefined;
+	jitter?: U53 | undefined;
+	mime?: string | undefined;
+	mode: Mode;
+	track?: string | undefined;
+};
 
-export const BinaryConfigSchema: ZodMiniObject<{
-	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	delay: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	mime: ZodMiniOptional<ZodMiniString<string>>;
-	mode: ZodMiniString<string>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-}, $loose>;
+export const BinaryConfigSchema: ZodMiniType<BinaryConfig>;
 
-export const BinarySchema: ZodMiniObject<{
-	tracks: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		[x: string]: unknown;
-		bitrate?: U53 | undefined;
-		broadcast?: RelativeBroadcast | undefined;
-		delay?: U53 | undefined;
-		jitter?: U53 | undefined;
-		mime?: string | undefined;
-		mode: string;
-		track?: string | undefined;
-	}>, Record<string, unknown>>>;
-}, $strip>;
+export const BinarySchema: ZodMiniType<Binary>;
 
-export type Clock = infer<typeof ClockSchema>;
+export type Clock = {
+	timescale: number;
+	wall: U53;
+};
 
-export const ClockSchema: ZodMiniObject<{
-	timescale: ZodMiniDefault<ZodMiniNumber<number>>;
-	wall: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-}, $strip>;
+export const ClockSchema: ZodMiniType<Clock>;
 
 export type CmafContainer = Extract<Container, {
 	kind: "cmaf";
 }>;
 
-export type Color = infer<typeof ColorSchema>;
+export type Color = {
+	contentLight?: undefined | {
+		maxCll: number;
+		maxFall: number;
+	};
+	mastering?: undefined | {
+		blue: {
+			x: number;
+			y: number;
+		};
+		green: {
+			x: number;
+			y: number;
+		};
+		maxLuminance: number;
+		minLuminance: number;
+		red: {
+			x: number;
+			y: number;
+		};
+		white: {
+			x: number;
+			y: number;
+		};
+	};
+	matrix?: U8 | undefined;
+	primaries?: U8 | undefined;
+	range?: "full" | "limited" | undefined;
+	transfer?: U8 | undefined;
+};
 
-export const ColorSchema: ZodMiniObject<{
-	contentLight: ZodMiniOptional<ZodMiniObject<{
-		maxCll: ZodMiniNumber<number>;
-		maxFall: ZodMiniNumber<number>;
-	}, $strip>>;
-	mastering: ZodMiniOptional<ZodMiniObject<{
-		blue: ZodMiniObject<{
-			x: ZodMiniNumber<number>;
-			y: ZodMiniNumber<number>;
-		}, $strip>;
-		green: ZodMiniObject<{
-			x: ZodMiniNumber<number>;
-			y: ZodMiniNumber<number>;
-		}, $strip>;
-		maxLuminance: ZodMiniNumber<number>;
-		minLuminance: ZodMiniNumber<number>;
-		red: ZodMiniObject<{
-			x: ZodMiniNumber<number>;
-			y: ZodMiniNumber<number>;
-		}, $strip>;
-		white: ZodMiniObject<{
-			x: ZodMiniNumber<number>;
-			y: ZodMiniNumber<number>;
-		}, $strip>;
-	}, $strip>>;
-	matrix: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-	primaries: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-	range: ZodMiniOptional<ZodMiniEnum<{
-		full: "full";
-		limited: "limited";
-	}>>;
-	transfer: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-}, $strip>;
+export const ColorSchema: ZodMiniType<Color>;
 
-export type Container = infer<typeof ContainerSchema>;
-
-export const ContainerSchema: ZodMiniDefault<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-	kind: ZodMiniLiteral<"legacy">;
-}, $strip>, ZodMiniObject<{
-	init: ZodMiniBase64;
-	kind: ZodMiniLiteral<"cmaf">;
-}, $strip>, ZodMiniObject<{
-	kind: ZodMiniLiteral<"loc">;
-}, $strip>, ZodMiniObject<{
-	kind: ZodMiniLiteral<"raw">;
-}, $strip>, ZodMiniObject<{
-	kind: ZodMiniLiteral<"cts">;
-}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-	kind: ZodMiniString<string>;
-}, $loose>, ZodMiniTransform<{
+export type Container = {
+	init: string;
+	kind: "cmaf";
+} | {
+	kind: "cts";
+} | {
+	kind: "legacy";
+} | {
+	kind: "loc";
+} | {
+	kind: "raw";
+} | {
 	kind: "unknown";
 	raw: {
-		[x: string]: unknown;
+		[key: string]: unknown;
 		kind: string;
 	};
-}, {
-	[x: string]: unknown;
-	kind: string;
-}>>]>>;
+};
+
+export const ContainerSchema: ZodMiniType<Container>;
 
 export const DEFAULT_FORMAT: Format;
 
@@ -226,11 +135,11 @@ export class DuplicateRendition extends Error {
 	readonly id: string;
 }
 
-export type Echo = infer<typeof EchoSchema>;
+export type Echo = {
+	path: RelativeBroadcast;
+};
 
-export const EchoSchema: ZodMiniObject<{
-	path: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
-}, $strip>;
+export const EchoSchema: ZodMiniType<Echo>;
 
 export class EscapingBroadcast extends Error {
 	constructor(broadcast: RelativeBroadcast);
@@ -248,46 +157,38 @@ export const Hex: {
 
 export type Hex = string;
 
-export type Include = infer<typeof IncludeSchema>;
+export type Include = {
+	broadcast: RelativeBroadcast;
+};
 
-export const IncludeSchema: ZodMiniObject<{
-	broadcast: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
-}, $strip>;
+export const IncludeSchema: ZodMiniType<Include>;
 
-export type Json = infer<typeof JsonSchema>;
+export type Json = {
+	tracks: Record<string, JsonConfig>;
+};
 
-export type JsonConfig = infer<typeof JsonConfigSchema>;
+export type JsonConfig = {
+	[key: string]: unknown;
+	bitrate?: U53 | undefined;
+	broadcast?: RelativeBroadcast | undefined;
+	delay?: U53 | undefined;
+	jitter?: U53 | undefined;
+	mode: Mode;
+	schema?: string | undefined;
+	track?: string | undefined;
+};
 
-export const JsonConfigSchema: ZodMiniObject<{
-	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	delay: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	mode: ZodMiniString<string>;
-	schema: ZodMiniOptional<ZodMiniString<string>>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-}, $loose>;
+export const JsonConfigSchema: ZodMiniType<JsonConfig>;
 
-export const JsonSchema: ZodMiniObject<{
-	tracks: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		[x: string]: unknown;
-		bitrate?: U53 | undefined;
-		broadcast?: RelativeBroadcast | undefined;
-		delay?: U53 | undefined;
-		jitter?: U53 | undefined;
-		mode: string;
-		schema?: string | undefined;
-		track?: string | undefined;
-	}>, Record<string, unknown>>>;
-}, $strip>;
+export const JsonSchema: ZodMiniType<Json>;
 
 export type KnownMode = "snapshot" | "stream";
 
 export const MOQ_EPOCH_UNIX_MILLIS: 1577836800000;
 
-export type Mode = infer<typeof ModeSchema>;
+export type Mode = string;
 
-export const ModeSchema: ZodMiniString<string>;
+export const ModeSchema: ZodMiniType<Mode, Mode>;
 
 export const Orientation: {
 	of: (width: number, height: number) => "landscape" | "portrait" | undefined;
@@ -302,257 +203,54 @@ export const PRIORITY: {
 	readonly video: 60;
 };
 
-export type PassthroughTrack = infer<typeof PassthroughTrackSchema>;
+export type PassthroughTrack = {
+	[key: string]: unknown;
+	pcrPid?: number | undefined;
+	randomAccess: boolean;
+	track: string;
+};
 
-export const PassthroughTrackSchema: ZodMiniObject<{
-	pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
-	randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
-	track: ZodMiniString<string>;
-}, $loose>;
+export const PassthroughTrackSchema: ZodMiniType<PassthroughTrack>;
 
-export type Projection = infer<typeof ProjectionSchema>;
-
-export const ProjectionSchema: ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-	kind: ZodMiniLiteral<"rectilinear">;
-}, $strip>, ZodMiniObject<{
-	fov: ZodMiniOptional<ZodMiniNumber<number>>;
-	kind: ZodMiniLiteral<"equirectangular">;
-}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-	kind: ZodMiniString<string>;
-}, $loose>, ZodMiniTransform<{
+export type Projection = {
+	fov?: number | undefined;
+	kind: "equirectangular";
+} | {
+	kind: "rectilinear";
+} | {
 	kind: "unknown";
 	raw: {
-		[x: string]: unknown;
+		[key: string]: unknown;
 		kind: string;
 	};
-}, {
-	[x: string]: unknown;
-	kind: string;
-}>>]>;
+};
+
+export const ProjectionSchema: ZodMiniType<Projection>;
 
 export type RelativeBroadcast = string & {
 	__brand: "Relative";
 };
 
-export type Root = infer<typeof RootSchema>;
+export type Root = {
+	[key: string]: unknown;
+	audio?: Audio | undefined;
+	binary?: Binary | undefined;
+	echo?: Echo | undefined;
+	include?: Record<string, Include> | undefined;
+	json?: Json | undefined;
+	mpegts?: undefined | {
+		[key: string]: unknown;
+		passthrough?: PassthroughTrack | undefined;
+	};
+	stats?: Stats | undefined;
+	sync?: Timeline | undefined;
+	text?: Text | undefined;
+	thumbnail?: Thumbnail | undefined;
+	version?: number | undefined;
+	video?: Video | undefined;
+};
 
-export const RootSchema: ZodMiniObject<{
-	audio: ZodMiniOptional<ZodMiniObject<{
-		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			autoselect?: boolean | undefined;
-			bitrate?: U53 | undefined;
-			broadcast?: RelativeBroadcast | undefined;
-			codec: string;
-			container: {
-				init: string;
-				kind: "cmaf";
-			} | {
-				kind: "cts";
-			} | {
-				kind: "legacy";
-			} | {
-				kind: "loc";
-			} | {
-				kind: "raw";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			delay?: U53 | undefined;
-			description?: string | undefined;
-			enabled?: boolean | undefined;
-			jitter?: U53 | undefined;
-			label?: string | undefined;
-			lang?: string | undefined;
-			layout?: string | undefined;
-			numberOfChannels: U53;
-			preference?: number | undefined;
-			sampleRate: U53;
-			track?: string | undefined;
-			warmup?: U53 | undefined;
-		}>, Record<string, unknown>>>;
-	}, $strip>>;
-	binary: ZodMiniOptional<ZodMiniObject<{
-		tracks: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			[x: string]: unknown;
-			bitrate?: U53 | undefined;
-			broadcast?: RelativeBroadcast | undefined;
-			delay?: U53 | undefined;
-			jitter?: U53 | undefined;
-			mime?: string | undefined;
-			mode: string;
-			track?: string | undefined;
-		}>, Record<string, unknown>>>;
-	}, $strip>>;
-	echo: ZodMiniOptional<ZodMiniObject<{
-		path: ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>;
-	}, $strip>>;
-	include: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		broadcast: RelativeBroadcast;
-	}>, Record<string, unknown>>>>;
-	json: ZodMiniOptional<ZodMiniObject<{
-		tracks: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			[x: string]: unknown;
-			bitrate?: U53 | undefined;
-			broadcast?: RelativeBroadcast | undefined;
-			delay?: U53 | undefined;
-			jitter?: U53 | undefined;
-			mode: string;
-			schema?: string | undefined;
-			track?: string | undefined;
-		}>, Record<string, unknown>>>;
-	}, $strip>>;
-	mpegts: ZodMiniOptional<ZodMiniObject<{
-		passthrough: ZodMiniOptional<ZodMiniObject<{
-			pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
-			randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
-			track: ZodMiniString<string>;
-		}, $loose>>;
-	}, $loose>>;
-	stats: ZodMiniOptional<ZodMiniObject<{
-		track: ZodMiniString<string>;
-	}, $strip>>;
-	sync: ZodMiniOptional<ZodMiniObject<{
-		clock: ZodMiniOptional<ZodMiniObject<{
-			timescale: ZodMiniDefault<ZodMiniNumber<number>>;
-			wall: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		}, $strip>>;
-		interval: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	}, $strip>>;
-	text: ZodMiniOptional<ZodMiniObject<{
-		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			broadcast?: RelativeBroadcast | undefined;
-			channel?: string | undefined;
-			container: {
-				init: string;
-				kind: "cmaf";
-			} | {
-				kind: "cts";
-			} | {
-				kind: "legacy";
-			} | {
-				kind: "loc";
-			} | {
-				kind: "raw";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			delay?: U53 | undefined;
-			format: string;
-			jitter?: U53 | undefined;
-			label?: string | undefined;
-			lang?: string | undefined;
-			role: string;
-			track?: string | undefined;
-		}>, Record<string, unknown>>>;
-	}, $strip>>;
-	thumbnail: ZodMiniOptional<ZodMiniObject<{
-		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			broadcast?: RelativeBroadcast | undefined;
-			height: U53;
-			mime: string;
-			track?: string | undefined;
-			width: U53;
-		}>, Record<string, unknown>>>;
-	}, $strip>>;
-	version: ZodMiniOptional<ZodMiniNumber<number>>;
-	video: ZodMiniOptional<ZodMiniObject<{
-		display: ZodMiniOptional<ZodMiniObject<{
-			height: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-			width: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		}, $strip>>;
-		flip: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			bitrate?: U53 | undefined;
-			broadcast?: RelativeBroadcast | undefined;
-			codec: string;
-			codedHeight?: U53 | undefined;
-			codedWidth?: U53 | undefined;
-			color?: undefined | {
-				contentLight?: undefined | {
-					maxCll: number;
-					maxFall: number;
-				};
-				mastering?: undefined | {
-					blue: {
-						x: number;
-						y: number;
-					};
-					green: {
-						x: number;
-						y: number;
-					};
-					maxLuminance: number;
-					minLuminance: number;
-					red: {
-						x: number;
-						y: number;
-					};
-					white: {
-						x: number;
-						y: number;
-					};
-				};
-				matrix?: U8 | undefined;
-				primaries?: U8 | undefined;
-				range?: "full" | "limited" | undefined;
-				transfer?: U8 | undefined;
-			};
-			container: {
-				init: string;
-				kind: "cmaf";
-			} | {
-				kind: "cts";
-			} | {
-				kind: "legacy";
-			} | {
-				kind: "loc";
-			} | {
-				kind: "raw";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			delay?: U53 | undefined;
-			description?: string | undefined;
-			displayAspectHeight?: U53 | undefined;
-			displayAspectWidth?: U53 | undefined;
-			enabled?: boolean | undefined;
-			framerate?: number | undefined;
-			interlaced?: boolean | undefined;
-			jitter?: U53 | undefined;
-			label?: string | undefined;
-			optimizeForLatency?: boolean | undefined;
-			preference?: number | undefined;
-			projection?: undefined | {
-				fov?: number | undefined;
-				kind: "equirectangular";
-			} | {
-				kind: "rectilinear";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			reorder?: U8 | undefined;
-			stereo?: string | undefined;
-			track?: string | undefined;
-		}>, Record<string, unknown>>>;
-		rotation: ZodMiniOptional<ZodMiniNumber<number>>;
-	}, $strip>>;
-}, $loose>;
+export const RootSchema: ZodMiniType<Root>;
 
 export interface Skipped {
 	audio: Record<string, number>;
@@ -565,131 +263,72 @@ export interface Skipped {
 	video: Record<string, number>;
 }
 
-export type Stats = infer<typeof StatsSchema>;
+export type Stats = {
+	track: string;
+};
 
-export const StatsSchema: ZodMiniObject<{
-	track: ZodMiniString<string>;
-}, $strip>;
+export const StatsSchema: ZodMiniType<Stats, Stats>;
 
 export const TRACK: "catalog.json";
 
-export type Text = infer<typeof TextSchema>;
+export type Text = {
+	renditions: Record<string, TextConfig>;
+};
 
-export type TextConfig = infer<typeof TextConfigSchema>;
+export type TextConfig = {
+	broadcast?: RelativeBroadcast | undefined;
+	channel?: string | undefined;
+	container: Container;
+	delay?: U53 | undefined;
+	format: string;
+	jitter?: U53 | undefined;
+	label?: string | undefined;
+	lang?: string | undefined;
+	role: TextRole;
+	track?: string | undefined;
+};
 
-export const TextConfigSchema: ZodMiniObject<{
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	channel: ZodMiniOptional<ZodMiniString<string>>;
-	container: ZodMiniDefault<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-		kind: ZodMiniLiteral<"legacy">;
-	}, $strip>, ZodMiniObject<{
-		init: ZodMiniBase64;
-		kind: ZodMiniLiteral<"cmaf">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"loc">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"raw">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"cts">;
-	}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-		kind: ZodMiniString<string>;
-	}, $loose>, ZodMiniTransform<{
-		kind: "unknown";
-		raw: {
-			[x: string]: unknown;
-			kind: string;
-		};
-	}, {
-		[x: string]: unknown;
-		kind: string;
-	}>>]>>;
-	delay: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	format: ZodMiniString<string>;
-	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	label: ZodMiniOptional<ZodMiniString<string>>;
-	lang: ZodMiniOptional<ZodMiniString<string>>;
-	role: ZodMiniDefault<ZodMiniString<string>>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-}, $strip>;
+export const TextConfigSchema: ZodMiniType<TextConfig>;
 
-export const TextFormatSchema: ZodMiniString<string>;
+export const TextFormatSchema: ZodMiniType<string, string>;
 
-export type TextRole = infer<typeof TextRoleSchema>;
+export type TextRole = string;
 
-export const TextRoleSchema: ZodMiniString<string>;
+export const TextRoleSchema: ZodMiniType<TextRole, TextRole>;
 
-export const TextSchema: ZodMiniObject<{
-	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		broadcast?: RelativeBroadcast | undefined;
-		channel?: string | undefined;
-		container: {
-			init: string;
-			kind: "cmaf";
-		} | {
-			kind: "cts";
-		} | {
-			kind: "legacy";
-		} | {
-			kind: "loc";
-		} | {
-			kind: "raw";
-		} | {
-			kind: "unknown";
-			raw: {
-				[x: string]: unknown;
-				kind: string;
-			};
-		};
-		delay?: U53 | undefined;
-		format: string;
-		jitter?: U53 | undefined;
-		label?: string | undefined;
-		lang?: string | undefined;
-		role: string;
-		track?: string | undefined;
-	}>, Record<string, unknown>>>;
-}, $strip>;
+export const TextSchema: ZodMiniType<Text>;
 
 export const Thumbnail: {
 	select: (renditions: Record<string, ThumbnailConfig> | undefined, box: ThumbnailBox | undefined, supported: (mime: string) => boolean) => [string, ThumbnailConfig] | undefined;
 };
 
-export type Thumbnail = infer<typeof ThumbnailSchema>;
+export type Thumbnail = {
+	renditions: Record<string, ThumbnailConfig>;
+};
 
 export type ThumbnailBox = {
 	height?: number;
 	width?: number;
 };
 
-export type ThumbnailConfig = infer<typeof ThumbnailConfigSchema>;
+export type ThumbnailConfig = {
+	broadcast?: RelativeBroadcast | undefined;
+	height: U53;
+	mime: string;
+	track?: string | undefined;
+	width: U53;
+};
 
-export const ThumbnailConfigSchema: ZodMiniObject<{
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	height: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-	mime: ZodMiniString<string>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-	width: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-}, $strip>;
+export const ThumbnailConfigSchema: ZodMiniType<ThumbnailConfig>;
 
-export const ThumbnailSchema: ZodMiniObject<{
-	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		broadcast?: RelativeBroadcast | undefined;
-		height: U53;
-		mime: string;
-		track?: string | undefined;
-		width: U53;
-	}>, Record<string, unknown>>>;
-}, $strip>;
+export const ThumbnailSchema: ZodMiniType<Thumbnail>;
 
-export type Timeline = infer<typeof TimelineSchema>;
+export type Timeline = {
+	clock?: Clock | undefined;
+	interval?: U53 | undefined;
+};
 
-export const TimelineSchema: ZodMiniObject<{
-	clock: ZodMiniOptional<ZodMiniObject<{
-		timescale: ZodMiniDefault<ZodMiniNumber<number>>;
-		wall: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-	}, $strip>>;
-	interval: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-}, $strip>;
+export const TimelineSchema: ZodMiniType<Timeline>;
 
 export class TooLarge extends Error {
 	constructor(limit: number);
@@ -706,49 +345,40 @@ export class TooManyRenditions extends Error {
 	readonly limit: number;
 }
 
-export type Transcript = infer<typeof TranscriptSchema>;
+export type Transcript = {
+	end: number;
+	entities?: undefined | {
+		confidence?: number | undefined;
+		label: string;
+		value: string;
+		words: {
+			end: number;
+			start: number;
+		};
+	}[];
+	final: boolean;
+	id: number;
+	lang?: string | undefined;
+	speaker?: number | undefined;
+	start: number;
+	text: string;
+	words?: undefined | {
+		confidence?: number | undefined;
+		end: number;
+		speaker?: number | undefined;
+		start: number;
+		text: string;
+	}[];
+};
 
-export const TranscriptSchema: ZodMiniObject<{
-	end: ZodMiniNumber<number>;
-	entities: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
-		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
-		label: ZodMiniString<string>;
-		value: ZodMiniString<string>;
-		words: ZodMiniObject<{
-			end: ZodMiniInt;
-			start: ZodMiniInt;
-		}, $strip>;
-	}, $strip>>>;
-	final: ZodMiniBoolean<boolean>;
-	id: ZodMiniInt;
-	lang: ZodMiniOptional<ZodMiniString<string>>;
-	speaker: ZodMiniOptional<ZodMiniInt>;
-	start: ZodMiniNumber<number>;
-	text: ZodMiniString<string>;
-	words: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
-		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
-		end: ZodMiniNumber<number>;
-		speaker: ZodMiniOptional<ZodMiniInt>;
-		start: ZodMiniNumber<number>;
-		text: ZodMiniString<string>;
-	}, $strip>>>;
-}, $strip>;
+export const TranscriptSchema: ZodMiniType<Transcript, Transcript>;
 
 export type U53 = number & $brand<"u53">;
 
 export type U8 = number & $brand<"u8">;
 
-export const UnknownContainerSchema: ZodMiniPipe<ZodMiniObject<{
-	kind: ZodMiniString<string>;
-}, $loose>, ZodMiniTransform<{
+export const UnknownContainerSchema: ZodMiniType<Extract<Container, {
 	kind: "unknown";
-	raw: {
-		[x: string]: unknown;
-		kind: string;
-	};
-}, {
-	[x: string]: unknown;
-	kind: string;
 }>>;
 
 export class UnsupportedVersion extends Error {
@@ -760,287 +390,49 @@ export const VERSION: 4;
 
 export const Video: {
 	expectedBitrate: (config: VideoConfig) => number | undefined;
-	orientation: (section: {
-		display?: {
-			height: U53;
-			width: U53;
-		};
-		flip?: boolean;
-		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-			bitrate?: U53 | undefined;
-			broadcast?: RelativeBroadcast | undefined;
-			codec: string;
-			codedHeight?: U53 | undefined;
-			codedWidth?: U53 | undefined;
-			color?: undefined | {
-				contentLight?: undefined | {
-					maxCll: number;
-					maxFall: number;
-				};
-				mastering?: undefined | {
-					blue: {
-						x: number;
-						y: number;
-					};
-					green: {
-						x: number;
-						y: number;
-					};
-					maxLuminance: number;
-					minLuminance: number;
-					red: {
-						x: number;
-						y: number;
-					};
-					white: {
-						x: number;
-						y: number;
-					};
-				};
-				matrix?: U8 | undefined;
-				primaries?: U8 | undefined;
-				range?: "full" | "limited" | undefined;
-				transfer?: U8 | undefined;
-			};
-			container: {
-				init: string;
-				kind: "cmaf";
-			} | {
-				kind: "cts";
-			} | {
-				kind: "legacy";
-			} | {
-				kind: "loc";
-			} | {
-				kind: "raw";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			delay?: U53 | undefined;
-			description?: string | undefined;
-			displayAspectHeight?: U53 | undefined;
-			displayAspectWidth?: U53 | undefined;
-			enabled?: boolean | undefined;
-			framerate?: number | undefined;
-			interlaced?: boolean | undefined;
-			jitter?: U53 | undefined;
-			label?: string | undefined;
-			optimizeForLatency?: boolean | undefined;
-			preference?: number | undefined;
-			projection?: undefined | {
-				fov?: number | undefined;
-				kind: "equirectangular";
-			} | {
-				kind: "rectilinear";
-			} | {
-				kind: "unknown";
-				raw: {
-					[x: string]: unknown;
-					kind: string;
-				};
-			};
-			reorder?: U8 | undefined;
-			stereo?: string | undefined;
-			track?: string | undefined;
-		}>, Record<string, unknown>>>;
-		rotation?: number;
-	}, config: VideoConfig) => "landscape" | "portrait" | undefined;
+	orientation: (section: Video, config: VideoConfig) => "landscape" | "portrait" | undefined;
 	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
 	typicalBitrate: (pixels: number, framerate: number, codec: string) => number;
 };
 
-export type Video = infer<typeof VideoSchema>;
+export type Video = {
+	display?: undefined | {
+		height: U53;
+		width: U53;
+	};
+	flip?: boolean | undefined;
+	renditions: Record<string, VideoConfig>;
+	rotation?: number | undefined;
+};
 
-export type VideoConfig = infer<typeof VideoConfigSchema>;
+export type VideoConfig = {
+	bitrate?: U53 | undefined;
+	broadcast?: RelativeBroadcast | undefined;
+	codec: string;
+	codedHeight?: U53 | undefined;
+	codedWidth?: U53 | undefined;
+	color?: Color | undefined;
+	container: Container;
+	delay?: U53 | undefined;
+	description?: Hex | undefined;
+	displayAspectHeight?: U53 | undefined;
+	displayAspectWidth?: U53 | undefined;
+	enabled?: boolean | undefined;
+	framerate?: number | undefined;
+	interlaced?: boolean | undefined;
+	jitter?: U53 | undefined;
+	label?: string | undefined;
+	optimizeForLatency?: boolean | undefined;
+	preference?: number | undefined;
+	projection?: Projection | undefined;
+	reorder?: U8 | undefined;
+	stereo?: string | undefined;
+	track?: string | undefined;
+};
 
-export const VideoConfigSchema: ZodMiniObject<{
-	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
-	codec: ZodMiniString<string>;
-	codedHeight: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	codedWidth: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	color: ZodMiniOptional<ZodMiniObject<{
-		contentLight: ZodMiniOptional<ZodMiniObject<{
-			maxCll: ZodMiniNumber<number>;
-			maxFall: ZodMiniNumber<number>;
-		}, $strip>>;
-		mastering: ZodMiniOptional<ZodMiniObject<{
-			blue: ZodMiniObject<{
-				x: ZodMiniNumber<number>;
-				y: ZodMiniNumber<number>;
-			}, $strip>;
-			green: ZodMiniObject<{
-				x: ZodMiniNumber<number>;
-				y: ZodMiniNumber<number>;
-			}, $strip>;
-			maxLuminance: ZodMiniNumber<number>;
-			minLuminance: ZodMiniNumber<number>;
-			red: ZodMiniObject<{
-				x: ZodMiniNumber<number>;
-				y: ZodMiniNumber<number>;
-			}, $strip>;
-			white: ZodMiniObject<{
-				x: ZodMiniNumber<number>;
-				y: ZodMiniNumber<number>;
-			}, $strip>;
-		}, $strip>>;
-		matrix: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-		primaries: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-		range: ZodMiniOptional<ZodMiniEnum<{
-			full: "full";
-			limited: "limited";
-		}>>;
-		transfer: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-	}, $strip>>;
-	container: ZodMiniDefault<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-		kind: ZodMiniLiteral<"legacy">;
-	}, $strip>, ZodMiniObject<{
-		init: ZodMiniBase64;
-		kind: ZodMiniLiteral<"cmaf">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"loc">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"raw">;
-	}, $strip>, ZodMiniObject<{
-		kind: ZodMiniLiteral<"cts">;
-	}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-		kind: ZodMiniString<string>;
-	}, $loose>, ZodMiniTransform<{
-		kind: "unknown";
-		raw: {
-			[x: string]: unknown;
-			kind: string;
-		};
-	}, {
-		[x: string]: unknown;
-		kind: string;
-	}>>]>>;
-	delay: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	description: ZodMiniOptional<ZodMiniType<string, string, $ZodTypeInternals<string, string>>>;
-	displayAspectHeight: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	displayAspectWidth: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
-	enabled: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	framerate: ZodMiniOptional<ZodMiniNumber<number>>;
-	interlaced: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
-	label: ZodMiniOptional<ZodMiniString<string>>;
-	optimizeForLatency: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	preference: ZodMiniOptional<ZodMiniInt32>;
-	projection: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-		kind: ZodMiniLiteral<"rectilinear">;
-	}, $strip>, ZodMiniObject<{
-		fov: ZodMiniOptional<ZodMiniNumber<number>>;
-		kind: ZodMiniLiteral<"equirectangular">;
-	}, $strip>], "kind">, ZodMiniPipe<ZodMiniObject<{
-		kind: ZodMiniString<string>;
-	}, $loose>, ZodMiniTransform<{
-		kind: "unknown";
-		raw: {
-			[x: string]: unknown;
-			kind: string;
-		};
-	}, {
-		[x: string]: unknown;
-		kind: string;
-	}>>]>>;
-	reorder: ZodMiniOptional<ZodMiniType<U8, number, $ZodTypeInternals<U8, number>>>;
-	stereo: ZodMiniOptional<ZodMiniString<string>>;
-	track: ZodMiniOptional<ZodMiniString<string>>;
-}, $strip>;
+export const VideoConfigSchema: ZodMiniType<VideoConfig>;
 
-export const VideoSchema: ZodMiniObject<{
-	display: ZodMiniOptional<ZodMiniObject<{
-		height: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		width: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-	}, $strip>>;
-	flip: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
-		bitrate?: U53 | undefined;
-		broadcast?: RelativeBroadcast | undefined;
-		codec: string;
-		codedHeight?: U53 | undefined;
-		codedWidth?: U53 | undefined;
-		color?: undefined | {
-			contentLight?: undefined | {
-				maxCll: number;
-				maxFall: number;
-			};
-			mastering?: undefined | {
-				blue: {
-					x: number;
-					y: number;
-				};
-				green: {
-					x: number;
-					y: number;
-				};
-				maxLuminance: number;
-				minLuminance: number;
-				red: {
-					x: number;
-					y: number;
-				};
-				white: {
-					x: number;
-					y: number;
-				};
-			};
-			matrix?: U8 | undefined;
-			primaries?: U8 | undefined;
-			range?: "full" | "limited" | undefined;
-			transfer?: U8 | undefined;
-		};
-		container: {
-			init: string;
-			kind: "cmaf";
-		} | {
-			kind: "cts";
-		} | {
-			kind: "legacy";
-		} | {
-			kind: "loc";
-		} | {
-			kind: "raw";
-		} | {
-			kind: "unknown";
-			raw: {
-				[x: string]: unknown;
-				kind: string;
-			};
-		};
-		delay?: U53 | undefined;
-		description?: string | undefined;
-		displayAspectHeight?: U53 | undefined;
-		displayAspectWidth?: U53 | undefined;
-		enabled?: boolean | undefined;
-		framerate?: number | undefined;
-		interlaced?: boolean | undefined;
-		jitter?: U53 | undefined;
-		label?: string | undefined;
-		optimizeForLatency?: boolean | undefined;
-		preference?: number | undefined;
-		projection?: undefined | {
-			fov?: number | undefined;
-			kind: "equirectangular";
-		} | {
-			kind: "rectilinear";
-		} | {
-			kind: "unknown";
-			raw: {
-				[x: string]: unknown;
-				kind: string;
-			};
-		};
-		reorder?: U8 | undefined;
-		stereo?: string | undefined;
-		track?: string | undefined;
-	}>, Record<string, unknown>>>;
-	rotation: ZodMiniOptional<ZodMiniNumber<number>>;
-}, $strip>;
+export const VideoSchema: ZodMiniType<Video>;
 
 export type WatchConfig = {
 	delay?: Duration;
@@ -1055,6 +447,8 @@ export function containerSupported(container: Container): boolean;
 export function detectFormat(name: string): Format | undefined;
 
 export function encode(root: Root): Root;
+
+export function extend<S extends $ZodLooseShape>(sections: S): ZodMiniType<Root & output<ZodMiniObject<S>>>;
 
 export function modeSupported(mode: Mode): mode is KnownMode;
 

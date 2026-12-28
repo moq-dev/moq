@@ -15,7 +15,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 ```
 
-- **Catalog**: Zod schemas (`Catalog.RootSchema`, extensible via `z.extend`), live watching (`Catalog.watch(broadcast, { delay })`), and rendition ranking (`Catalog.Video.ranked`, `Catalog.Audio.ranked`).
+- **Catalog**: Zod schemas (`Catalog.RootSchema`, and `Catalog.extend({ ... })` to validate an app's own root sections), live watching (`Catalog.watch(broadcast, { delay })`), and rendition ranking (`Catalog.Video.ranked`, `Catalog.Audio.ranked`).
 - **Containers**: `Container.Legacy`, `Container.Loc`, and optional `@moq/hang/cmaf` for fMP4 decoding.
 - **Codec helpers**: `Catalog.Aac`, `Catalog.Opus`, and `Catalog.Hex`.
 

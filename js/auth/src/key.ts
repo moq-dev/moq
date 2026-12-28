@@ -5,26 +5,27 @@ import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
 import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
+import type { Shape } from "./shape.ts";
 import { boundToken, encodeClaims } from "./wire.ts";
 
 /**
  * A validated key identifier (kid). At most 128 alphanumeric, hyphen, or underscore characters.
  */
-export const KeyIdSchema = z.string().check(
+export const KeyIdSchema: z.ZodMiniType<KeyId, KeyId> = z.string().check(
 	z.maxLength(128),
 	z.refine((value) => /^[A-Za-z0-9_-]+$/.test(value), {
 		message: "Key ID must contain only alphanumeric characters, hyphens, and underscores",
 	}),
 );
 /** A value parsed by {@link KeyIdSchema}. */
-export type KeyId = z.infer<typeof KeyIdSchema>;
+export type KeyId = string;
 
 /**
  * What a key may be used for: signing tokens, verifying them, or both.
  */
-export const OperationSchema = z.enum(["sign", "verify"]);
+export const OperationSchema: z.ZodMiniType<Operation, Operation> = z.enum(["sign", "verify"]);
 /** A value parsed by {@link OperationSchema}. */
-export type Operation = z.infer<typeof OperationSchema>;
+export type Operation = "sign" | "verify";
 
 const MIN_HMAC_SECRET_BYTES = 32;
 const HMAC_ALGORITHMS: ReadonlySet<Algorithm> = new Set(["HS256", "HS384", "HS512"]);
@@ -42,44 +43,28 @@ const Base64FieldSchema = z.string().check(
 );
 
 const BaseKeySchema = z.object({
-	/** The signing algorithm, which must suit the key type. */
 	alg: AlgorithmSchema,
-	/** The operations the key may perform; defaults to both, since RFC 7517 leaves an omitted `key_ops` unrestricted. */
 	key_ops: z._default(z.array(OperationSchema).check(z.minLength(1)), ["sign", "verify"]),
-	/** The key ID, written into each token's header, which must match it on verification. */
 	kid: z.optional(KeyIdSchema),
-	/** The ceiling on what tokens this key signs may grant; absent grants without bound. */
 	scope: z.optional(ScopeSchema),
-});
+} satisfies Shape<Omit<Jwk, "kty">>);
 
 const OctKeySchema = z.extend(BaseKeySchema, {
-	/** A symmetric HMAC secret. */
 	kty: z.literal("oct"),
-	/** The secret, at least 32 bytes. Base64url-encoded, unpadded. */
 	k: Base64FieldSchema,
 });
 
 const RsaKeySchema = z
 	.extend(BaseKeySchema, {
-		/** An RSA key. */
 		kty: z.literal("RSA"),
-		/** The modulus. Base64url-encoded, unpadded. */
 		n: Base64FieldSchema,
-		/** The public exponent. Base64url-encoded, unpadded. */
 		e: Base64FieldSchema,
-		/** The private exponent, absent on a public key. Base64url-encoded, unpadded. */
 		d: z.optional(Base64FieldSchema),
-		/** The first prime factor. Base64url-encoded, unpadded. */
 		p: z.optional(Base64FieldSchema),
-		/** The second prime factor. Base64url-encoded, unpadded. */
 		q: z.optional(Base64FieldSchema),
-		/** The first factor's CRT exponent. Base64url-encoded, unpadded. */
 		dp: z.optional(Base64FieldSchema),
-		/** The second factor's CRT exponent. Base64url-encoded, unpadded. */
 		dq: z.optional(Base64FieldSchema),
-		/** The first CRT coefficient. Base64url-encoded, unpadded. */
 		qi: z.optional(Base64FieldSchema),
-		/** Other primes for multi-prime RSA, which is unsupported, so always absent. */
 		oth: z.optional(z.never()),
 	})
 	.check(
@@ -101,38 +86,91 @@ const RsaKeySchema = z
 	);
 
 const EcKeySchema = z.extend(BaseKeySchema, {
-	/** An elliptic-curve key. */
 	kty: z.literal("EC"),
-	/** The curve, matching `alg`: P-256 for ES256, P-384 for ES384. */
 	crv: z.enum(["P-256", "P-384"]),
-	/** The public point's x coordinate. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
-	/** The public point's y coordinate. Base64url-encoded, unpadded. */
 	y: Base64FieldSchema,
-	/** The private scalar, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
 const OkpKeySchema = z.extend(BaseKeySchema, {
-	/** An octet key pair. */
 	kty: z.literal("OKP"),
-	/** The curve, always Ed25519. */
 	crv: z.literal("Ed25519"),
-	/** The public key. Base64url-encoded, unpadded. */
 	x: Base64FieldSchema,
-	/** The private key, absent on a public key. Base64url-encoded, unpadded. */
 	d: z.optional(Base64FieldSchema),
 });
 
 /** A JSON Web Key of any supported type: oct, RSA, EC, or OKP, with an algorithm and curve its type supports. */
-export const JwkSchema = z.discriminatedUnion("kty", [OctKeySchema, RsaKeySchema, EcKeySchema, OkpKeySchema]).check(
-	z.superRefine((key, ctx) => {
-		const message = keyIssue(key);
-		if (message) ctx.addIssue({ code: "custom", message });
-	}),
-);
+export const JwkSchema: z.ZodMiniType<Jwk> = z
+	.discriminatedUnion("kty", [OctKeySchema, RsaKeySchema, EcKeySchema, OkpKeySchema])
+	.check(
+		z.superRefine((key, ctx) => {
+			const message = keyIssue(key);
+			if (message) ctx.addIssue({ code: "custom", message });
+		}),
+	);
 /** A serializable JSON Web Key DTO. */
-export type Jwk = z.infer<typeof JwkSchema>;
+export type Jwk = {
+	/** The signing algorithm, which must suit the key type. */
+	alg: Algorithm;
+	/** The operations the key may perform; defaults to both, since RFC 7517 leaves an omitted `key_ops` unrestricted. */
+	key_ops: Operation[];
+	/** The key ID, written into each token's header, which must match it on verification. */
+	kid?: string | undefined;
+	/** The ceiling on what tokens this key signs may grant; absent grants without bound. */
+	scope?: Scope | undefined;
+} & (
+	| {
+			/** A symmetric HMAC secret. */
+			kty: "oct";
+			/** The secret, at least 32 bytes. Base64url-encoded, unpadded. */
+			k: string;
+	  }
+	| {
+			/** An RSA key. */
+			kty: "RSA";
+			/** The modulus. Base64url-encoded, unpadded. */
+			n: string;
+			/** The public exponent. Base64url-encoded, unpadded. */
+			e: string;
+			/** The private exponent, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+			/** The first prime factor. Base64url-encoded, unpadded. */
+			p?: string | undefined;
+			/** The second prime factor. Base64url-encoded, unpadded. */
+			q?: string | undefined;
+			/** The first factor's CRT exponent. Base64url-encoded, unpadded. */
+			dp?: string | undefined;
+			/** The second factor's CRT exponent. Base64url-encoded, unpadded. */
+			dq?: string | undefined;
+			/** The first CRT coefficient. Base64url-encoded, unpadded. */
+			qi?: string | undefined;
+			/** Other primes for multi-prime RSA, which is unsupported, so always absent. */
+			oth?: undefined;
+	  }
+	| {
+			/** An elliptic-curve key. */
+			kty: "EC";
+			/** The curve, matching `alg`: P-256 for ES256, P-384 for ES384. */
+			crv: "P-256" | "P-384";
+			/** The public point's x coordinate. Base64url-encoded, unpadded. */
+			x: string;
+			/** The public point's y coordinate. Base64url-encoded, unpadded. */
+			y: string;
+			/** The private scalar, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+	  }
+	| {
+			/** An octet key pair. */
+			kty: "OKP";
+			/** The curve, always Ed25519. */
+			crv: "Ed25519";
+			/** The public key. Base64url-encoded, unpadded. */
+			x: string;
+			/** The private key, absent on a public key. Base64url-encoded, unpadded. */
+			d?: string | undefined;
+	  }
+);
 // An asymmetric JWK's private parameters.
 const PRIVATE_FIELDS = ["d", "p", "q", "dp", "dq", "qi"] as const;
 
@@ -479,9 +517,7 @@ function ensureClaimsWithinScope(key: Jwk, claims: Claims): void {
 }
 
 /** Why the key's algorithm, curve, or secret can never work, or undefined when it can. */
-function keyIssue(
-	key: z.infer<typeof OctKeySchema | typeof RsaKeySchema | typeof EcKeySchema | typeof OkpKeySchema>,
-): string | undefined {
+function keyIssue(key: Jwk): string | undefined {
 	switch (key.kty) {
 		case "oct": {
 			if (!HMAC_ALGORITHMS.has(key.alg)) return `Algorithm ${key.alg} is incompatible with oct keys`;

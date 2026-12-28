@@ -1,32 +1,42 @@
 import * as z from "zod/mini";
+import type { Shape } from "../shape.ts";
 import { compareName } from "./compare.ts";
-import { RelativeBroadcastSchema } from "./path.ts";
+import type { U53 } from "./integers.ts";
+import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { countSchema, renditions } from "./section.ts";
 
 /** A complete image per group. Readers skip media types they cannot decode. */
-export const ThumbnailConfigSchema = z.object({
-	/** Another broadcast publishing this track, relative to the one serving the catalog; absent means the same broadcast. */
+export const ThumbnailConfigSchema: z.ZodMiniType<ThumbnailConfig> = z.object({
 	broadcast: z.optional(RelativeBroadcastSchema),
-	/** The track's name in its broadcast, when it differs from this entry's ID. Resolve it with `track`. */
 	track: z.optional(z.string()),
-	/** The image's media type, such as `image/jpeg`. */
 	mime: z.string(),
-	/** The image width in pixels. */
 	width: countSchema,
-	/** The image height in pixels. */
 	height: countSchema,
-});
+} satisfies Shape<ThumbnailConfig>);
 
 /** Alternative still image sizes and formats keyed by rendition ID. */
-export const ThumbnailSchema = z.object({
-	/** The thumbnail renditions, keyed by ID. */
+export const ThumbnailSchema: z.ZodMiniType<Thumbnail> = z.object({
 	renditions: renditions(ThumbnailConfigSchema),
-});
+} satisfies Shape<Thumbnail>);
 
 /** The catalog's still image section. */
-export type Thumbnail = z.infer<typeof ThumbnailSchema>;
+export type Thumbnail = {
+	/** The thumbnail renditions, keyed by ID. */
+	renditions: Record<string, ThumbnailConfig>;
+};
 /** One thumbnail track's image media type and dimensions in pixels. */
-export type ThumbnailConfig = z.infer<typeof ThumbnailConfigSchema>;
+export type ThumbnailConfig = {
+	/** Another broadcast publishing this track, relative to the one serving the catalog; absent means the same broadcast. */
+	broadcast?: RelativeBroadcast | undefined;
+	/** The track's name in its broadcast, when it differs from this entry's ID. Resolve it with `track`. */
+	track?: string | undefined;
+	/** The image's media type, such as `image/jpeg`. */
+	mime: string;
+	/** The image width in pixels. */
+	width: U53;
+	/** The image height in pixels. */
+	height: U53;
+};
 
 /** The pixel box a still is shown in. A missing side is unconstrained. */
 export type Box = {

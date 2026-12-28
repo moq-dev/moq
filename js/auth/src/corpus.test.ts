@@ -5,6 +5,7 @@ import { describe, expect, onTestFinished, test } from "bun:test";
 import { Manual } from "@moq/clock/test";
 import { Prefix } from "@moq/net/prefix";
 import * as jose from "jose";
+import * as z from "zod/mini";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema, RefusalDetailSchema, RefusalSchema } from "./contract.ts";
 import { Jwk } from "./key.ts";
@@ -149,11 +150,17 @@ describe("limits", () => {
 });
 
 describe("fields", () => {
-	const schemas: Record<string, { shape: Record<string, unknown> }> = {
+	// The public types hide the wire object, so read its keys from the schema behind them.
+	const fields = (schema: z.core.$ZodType): string[] => {
+		// The object the grant's checks and transform start from.
+		if (schema instanceof z.ZodMiniPipe) return fields(schema.def.in);
+		if (!(schema instanceof z.ZodMiniObject)) throw new Error("not an object schema");
+		return Object.keys(schema.shape).sort();
+	};
+	const schemas: Record<string, z.ZodMiniType> = {
 		scope: ScopeWireSchema,
 		claims: ClaimsWireSchema,
-		// The wire object the grant's checks and transform start from.
-		grant: GrantSchema._zod.def.in,
+		grant: GrantSchema,
 		publish: PublishObjectWireSchema,
 		access: CappedWireSchema,
 		refusal: RefusalSchema,
@@ -163,7 +170,7 @@ describe("fields", () => {
 	});
 	for (const [name, schema] of Object.entries(schemas)) {
 		test(name, () => {
-			expect(Object.keys(schema.shape).sort()).toEqual(corpus.fields[name]);
+			expect(fields(schema)).toEqual(corpus.fields[name]);
 		});
 	}
 });

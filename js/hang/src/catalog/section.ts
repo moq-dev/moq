@@ -16,6 +16,8 @@ export const SKIPPED = new WeakMap<object, Record<string, number>>();
  *
  * @param schema - one entry's schema.
  * @param kind - what an entry is, naming it in the issue (`rendition`, `include`).
+ *
+ * @internal
  */
 export function renditions<T extends z.ZodMiniType>(schema: T, kind = "rendition") {
 	return z.pipe(

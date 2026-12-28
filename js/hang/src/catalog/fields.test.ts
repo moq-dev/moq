@@ -2,6 +2,7 @@
 // rs/hang checks its serde structs against too, so a field added or renamed on one side fails both
 // languages' tests until the other side and the list match.
 import { expect, test } from "bun:test";
+import * as z from "zod/mini";
 import { AudioConfigSchema, AudioSchema } from "./audio.ts";
 import { BinaryConfigSchema, BinarySchema } from "./binary.ts";
 import { ClockSchema } from "./clock.ts";
@@ -32,7 +33,13 @@ const fixture = (await Bun.file(
 // Application extensions this package types, which the specification does not reserve.
 const EXTENSIONS = ["mpegts"];
 
-const schemas: Record<string, { shape: Record<string, unknown> }> = {
+// The public type hides the object, so read its keys from the schema behind it.
+function fields(schema: z.ZodMiniType): string[] {
+	if (!(schema instanceof z.ZodMiniObject)) throw new Error("not an object schema");
+	return Object.keys(schema.shape).sort();
+}
+
+const schemas: Record<string, z.ZodMiniType> = {
 	video: VideoSchema,
 	videoConfig: VideoConfigSchema,
 	display: DisplaySchema,
@@ -58,8 +65,8 @@ const schemas: Record<string, { shape: Record<string, unknown> }> = {
 };
 
 test("root fields", () => {
-	const root = Object.keys(RootSchema.shape).filter((key) => !EXTENSIONS.includes(key));
-	expect(root.sort()).toEqual(fixture.fields.root);
+	const root = fields(RootSchema).filter((key) => !EXTENSIONS.includes(key));
+	expect(root).toEqual(fixture.fields.root);
 });
 
 test("every listed object is checked", () => {
@@ -68,6 +75,6 @@ test("every listed object is checked", () => {
 
 for (const [name, schema] of Object.entries(schemas)) {
 	test(`${name} fields`, () => {
-		expect(Object.keys(schema.shape).sort()).toEqual(fixture.fields[name]);
+		expect(fields(schema)).toEqual(fixture.fields[name]);
 	});
 }

@@ -74,7 +74,7 @@ export namespace Video {
 	};
 	export type SourceOutput = {
 		available: Getter<Record<string, VideoConfig>>;
-		catalog: Getter<import("@moq/hang/catalog").Video | undefined>;
+		catalog: Getter<Hang.Catalog.Video | undefined>;
 		config: Getter<VideoConfig | undefined>;
 		error: Getter<Error | undefined>;
 		track: Getter<string | undefined>;

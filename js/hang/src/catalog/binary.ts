@@ -1,7 +1,8 @@
 import * as z from "zod/mini";
-import { u53Schema } from "./integers.ts";
-import { ModeSchema } from "./mode.ts";
-import { RelativeBroadcastSchema } from "./path.ts";
+import type { Shape } from "../shape.ts";
+import { type U53, u53Schema } from "./integers.ts";
+import { type Mode, ModeSchema } from "./mode.ts";
+import { type RelativeBroadcast, RelativeBroadcastSchema } from "./path.ts";
 import { renditions } from "./section.ts";
 
 /**
@@ -14,35 +15,16 @@ import { renditions } from "./section.ts";
  * A *loose* object: fields this build doesn't recognize pass through untouched, so an entry using
  * a future mode round-trips rather than losing the fields that describe it.
  */
-export const BinaryConfigSchema = z.looseObject({
-	/**
-	 * Optional reference to another broadcast that publishes this track, expressed
-	 * relative to the broadcast that served this catalog (e.g. "./source").
-	 * If unset, the track lives in the same broadcast as the catalog.
-	 */
+export const BinaryConfigSchema: z.ZodMiniType<BinaryConfig> = z.looseObject({
 	broadcast: z.optional(RelativeBroadcastSchema),
-	/**
-	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
-	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
-	 */
 	track: z.optional(z.string()),
 
-	/** Whether the track is a latest-value blob or an append log. Always stated. */
 	mode: ModeSchema,
 
-	/**
-	 * An optional media type for each payload (e.g. "image/jpeg"). Purely descriptive:
-	 * a consumer that doesn't recognize it can still read the track.
-	 */
 	mime: z.optional(z.string()),
 
-	/** The maximum bitrate of the track in bits per second, if known. */
 	bitrate: z.optional(u53Schema),
 
-	/**
-	 * The largest media span the publisher hands to the transport behind a payload's timestamp, in
-	 * whole milliseconds rounded up, with the same meaning as a video rendition's `jitter`.
-	 */
 	jitter: z.optional(
 		z.pipe(
 			u53Schema,
@@ -50,18 +32,13 @@ export const BinaryConfigSchema = z.looseObject({
 		),
 	),
 
-	/**
-	 * How far this track's payloads persistently trail what the broadcast's other tracks already
-	 * wrote, with the same meaning and encoding as a video rendition's `delay`. Only measured for
-	 * payloads that carry a capture time.
-	 */
 	delay: z.optional(
 		z.pipe(
 			u53Schema,
 			z.transform((value) => (value === 0 ? undefined : value)),
 		),
 	),
-});
+} satisfies Shape<BinaryConfig>);
 
 /**
  * Schema for the catalog `binary` section: a map of ID to config, where the ID is the track name unless the entry sets `track`.
@@ -69,12 +46,47 @@ export const BinaryConfigSchema = z.looseObject({
  * Not a rendition set: entries are distinct tracks, not alternatives to choose between. Resolve
  * the track to subscribe to with `track(config, id)`.
  */
-export const BinarySchema = z.object({
-	/** The binary tracks, keyed by ID. */
+export const BinarySchema: z.ZodMiniType<Binary> = z.object({
 	tracks: renditions(BinaryConfigSchema),
-});
+} satisfies Shape<Binary>);
 
 /** The catalog binary section: data tracks keyed by ID. */
-export type Binary = z.infer<typeof BinarySchema>;
+export type Binary = {
+	/** The binary tracks, keyed by ID. */
+	tracks: Record<string, BinaryConfig>;
+};
 /** How to read one binary track. */
-export type BinaryConfig = z.infer<typeof BinaryConfigSchema>;
+export type BinaryConfig = {
+	[key: string]: unknown;
+	/**
+	 * Optional reference to another broadcast that publishes this track, expressed
+	 * relative to the broadcast that served this catalog (e.g. "./source").
+	 * If unset, the track lives in the same broadcast as the catalog.
+	 */
+	broadcast?: RelativeBroadcast | undefined;
+	/**
+	 * The track's name in its broadcast, when it differs from this entry's ID (its key in the
+	 * catalog). Absent means the ID is the track name. Resolve it with `track`.
+	 */
+	track?: string | undefined;
+	/** Whether the track is a latest-value blob or an append log. Always stated. */
+	mode: Mode;
+	/**
+	 * An optional media type for each payload (e.g. "image/jpeg"). Purely descriptive:
+	 * a consumer that doesn't recognize it can still read the track.
+	 */
+	mime?: string | undefined;
+	/** The maximum bitrate of the track in bits per second, if known. */
+	bitrate?: U53 | undefined;
+	/**
+	 * The largest media span the publisher hands to the transport behind a payload's timestamp, in
+	 * whole milliseconds rounded up, with the same meaning as a video rendition's `jitter`.
+	 */
+	jitter?: U53 | undefined;
+	/**
+	 * How far this track's payloads persistently trail what the broadcast's other tracks already
+	 * wrote, with the same meaning and encoding as a video rendition's `delay`. Only measured for
+	 * payloads that carry a capture time.
+	 */
+	delay?: U53 | undefined;
+};

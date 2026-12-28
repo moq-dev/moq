@@ -1,149 +1,59 @@
 # `@moq/msf`
 
 ```ts
-import { $strip } from "zod/v4/core";
-import { ZodMiniArray } from "zod/mini";
-import { ZodMiniBoolean } from "zod/mini";
-import { ZodMiniCustom } from "zod/mini";
-import { ZodMiniEnum } from "zod/mini";
-import { ZodMiniInt } from "zod/mini";
-import { ZodMiniNumber } from "zod/mini";
-import { ZodMiniObject } from "zod/mini";
-import { ZodMiniOptional } from "zod/mini";
-import { ZodMiniPipe } from "zod/mini";
-import { ZodMiniString } from "zod/mini";
-import { ZodMiniTransform } from "zod/mini";
-import { ZodMiniUnion } from "zod/mini";
-import { infer } from "zod/mini";
+import { ZodMiniType } from "zod/mini";
 
-export type Catalog = infer<typeof CatalogSchema>;
+export type Catalog = {
+	ext?: Record<string, unknown> | undefined;
+	generatedAt?: number | undefined;
+	isComplete?: boolean | undefined;
+	tracks: Track[];
+};
 
-export const CatalogSchema: ZodMiniObject<{
-	ext: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, unknown>, Record<string, unknown>>>>;
-	generatedAt: ZodMiniOptional<ZodMiniInt>;
-	isComplete: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	tracks: ZodMiniArray<ZodMiniObject<{
-		altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
-		bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
-		channelConfig: ZodMiniOptional<ZodMiniString<string>>;
-		codec: ZodMiniOptional<ZodMiniString<string>>;
-		delay: ZodMiniOptional<ZodMiniNumber<number>>;
-		framerate: ZodMiniOptional<ZodMiniNumber<number>>;
-		height: ZodMiniOptional<ZodMiniNumber<number>>;
-		initData: ZodMiniOptional<ZodMiniString<string>>;
-		isLive: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-		jitter: ZodMiniOptional<ZodMiniNumber<number>>;
-		label: ZodMiniOptional<ZodMiniString<string>>;
-		lang: ZodMiniOptional<ZodMiniString<string>>;
-		maxGroupDuration: ZodMiniOptional<ZodMiniNumber<number>>;
-		maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
-		maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
-		mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
-		mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
-		mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
-		mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
-		mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
-		mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-		name: ZodMiniString<string>;
-		namespace: ZodMiniOptional<ZodMiniString<string>>;
-		packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
-			cmaf: "cmaf";
-			cts: "cts";
-			eventtimeline: "eventtimeline";
-			legacy: "legacy";
-			loc: "loc";
-			mediatimeline: "mediatimeline";
-			mpeg2ts: "mpeg2ts";
-			raw: "raw";
-		}>, ZodMiniString<string>]>;
-		renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;
-		role: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniEnum<{
-			audio: "audio";
-			audiodescription: "audiodescription";
-			caption: "caption";
-			signlanguage: "signlanguage";
-			subtitle: "subtitle";
-			video: "video";
-		}>, ZodMiniString<string>]>>;
-		samplerate: ZodMiniOptional<ZodMiniNumber<number>>;
-		width: ZodMiniOptional<ZodMiniNumber<number>>;
-	}, $strip>>;
-}, $strip>;
+export const CatalogSchema: ZodMiniType<Catalog, Catalog>;
 
 export const DEFAULT_NAME: "catalog";
 
-export type Packaging = infer<typeof PackagingSchema>;
+export type Packaging = string;
 
-export const PackagingSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
-	cmaf: "cmaf";
-	cts: "cts";
-	eventtimeline: "eventtimeline";
-	legacy: "legacy";
-	loc: "loc";
-	mediatimeline: "mediatimeline";
-	mpeg2ts: "mpeg2ts";
-	raw: "raw";
-}>, ZodMiniString<string>]>;
+export const PackagingSchema: ZodMiniType<Packaging, Packaging>;
 
-export type Role = infer<typeof RoleSchema>;
+export type Role = string;
 
-export const RoleSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
-	audio: "audio";
-	audiodescription: "audiodescription";
-	caption: "caption";
-	signlanguage: "signlanguage";
-	subtitle: "subtitle";
-	video: "video";
-}>, ZodMiniString<string>]>;
+export const RoleSchema: ZodMiniType<Role, Role>;
 
-export type Track = infer<typeof TrackSchema>;
+export type Track = {
+	altGroup?: number | undefined;
+	bitrate?: number | undefined;
+	channelConfig?: string | undefined;
+	codec?: string | undefined;
+	delay?: number | undefined;
+	framerate?: number | undefined;
+	height?: number | undefined;
+	initData?: string | undefined;
+	isLive?: boolean | undefined;
+	jitter?: number | undefined;
+	label?: string | undefined;
+	lang?: string | undefined;
+	maxGroupDuration?: number | undefined;
+	maxGrpSapStartingType?: number | undefined;
+	maxObjSapStartingType?: number | undefined;
+	mpeg2tsMode?: string | undefined;
+	mpeg2tsMuxRate?: number | undefined;
+	mpeg2tsPacketSize?: number | undefined;
+	mpeg2tsPcrPid?: number | undefined;
+	mpeg2tsProgramNumber?: number | undefined;
+	mpeg2tsRandomAccess?: boolean | undefined;
+	name: string;
+	namespace?: string | undefined;
+	packaging: Packaging;
+	renderGroup?: number | undefined;
+	role?: Role | undefined;
+	samplerate?: number | undefined;
+	width?: number | undefined;
+};
 
-export const TrackSchema: ZodMiniObject<{
-	altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
-	bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
-	channelConfig: ZodMiniOptional<ZodMiniString<string>>;
-	codec: ZodMiniOptional<ZodMiniString<string>>;
-	delay: ZodMiniOptional<ZodMiniNumber<number>>;
-	framerate: ZodMiniOptional<ZodMiniNumber<number>>;
-	height: ZodMiniOptional<ZodMiniNumber<number>>;
-	initData: ZodMiniOptional<ZodMiniString<string>>;
-	isLive: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	jitter: ZodMiniOptional<ZodMiniNumber<number>>;
-	label: ZodMiniOptional<ZodMiniString<string>>;
-	lang: ZodMiniOptional<ZodMiniString<string>>;
-	maxGroupDuration: ZodMiniOptional<ZodMiniNumber<number>>;
-	maxGrpSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
-	maxObjSapStartingType: ZodMiniOptional<ZodMiniNumber<number>>;
-	mpeg2tsMode: ZodMiniOptional<ZodMiniString<string>>;
-	mpeg2tsMuxRate: ZodMiniOptional<ZodMiniNumber<number>>;
-	mpeg2tsPacketSize: ZodMiniOptional<ZodMiniNumber<number>>;
-	mpeg2tsPcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
-	mpeg2tsProgramNumber: ZodMiniOptional<ZodMiniNumber<number>>;
-	mpeg2tsRandomAccess: ZodMiniOptional<ZodMiniBoolean<boolean>>;
-	name: ZodMiniString<string>;
-	namespace: ZodMiniOptional<ZodMiniString<string>>;
-	packaging: ZodMiniUnion<readonly [ZodMiniEnum<{
-		cmaf: "cmaf";
-		cts: "cts";
-		eventtimeline: "eventtimeline";
-		legacy: "legacy";
-		loc: "loc";
-		mediatimeline: "mediatimeline";
-		mpeg2ts: "mpeg2ts";
-		raw: "raw";
-	}>, ZodMiniString<string>]>;
-	renderGroup: ZodMiniOptional<ZodMiniNumber<number>>;
-	role: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniEnum<{
-		audio: "audio";
-		audiodescription: "audiodescription";
-		caption: "caption";
-		signlanguage: "signlanguage";
-		subtitle: "subtitle";
-		video: "video";
-	}>, ZodMiniString<string>]>>;
-	samplerate: ZodMiniOptional<ZodMiniNumber<number>>;
-	width: ZodMiniOptional<ZodMiniNumber<number>>;
-}, $strip>;
+export const TrackSchema: ZodMiniType<Track, Track>;
 
 export const VERSION: "draft-01";
 

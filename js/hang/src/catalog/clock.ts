@@ -1,6 +1,7 @@
 import { Wall } from "@moq/clock";
 import * as z from "zod/mini";
-import { u53Schema } from "./integers.ts";
+import type { Shape } from "../shape.ts";
+import { type U53, u53Schema } from "./integers.ts";
 
 /** The moq epoch (2020-01-01T00:00:00Z) in Unix-epoch milliseconds. */
 export const MOQ_EPOCH_UNIX_MILLIS = 1_577_836_800_000;
@@ -17,23 +18,26 @@ const clockTimescaleSchema = z.number().check(z.int(), z.positive(), z.lte(4_294
  * publisher fixes it once and never overwrites it: a discontinuity marker is a delivery event,
  * not a new epoch, and a system-clock adjustment never retimes it.
  */
-export const ClockSchema = z.object({
+export const ClockSchema: z.ZodMiniType<Clock> = z.object({
+	wall: u53Schema,
+
+	timescale: z._default(clockTimescaleSchema, 1_000_000),
+} satisfies Shape<Clock>);
+
+/** The broadcast's one continuous clock. */
+export type Clock = {
 	/**
 	 * The wall-clock time of PTS zero, in `timescale` units since the moq epoch. Must fit in a
 	 * JSON-safe integer so browsers read back exactly what the publisher wrote.
 	 */
-	wall: u53Schema,
-
+	wall: U53;
 	/**
 	 * Units per second for `wall`. Defaults to 1_000_000 (microseconds), the broadcast clock's
 	 * own timescale. Zero is refused: no timestamp can be expressed in it. Bounded to u32 so
 	 * Rust and JS accept the same catalogs.
 	 */
-	timescale: z._default(clockTimescaleSchema, 1_000_000),
-});
-
-/** The broadcast's one continuous clock. */
-export type Clock = z.infer<typeof ClockSchema>;
+	timescale: number;
+};
 
 /**
  * The wall-clock time of `pts`, given in `ptsTimescale` units per second, under the broadcast's

@@ -15,6 +15,7 @@
 import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import type { Claims } from "./claims.ts";
+import type { Publish } from "./contract.ts";
 
 /** The most segments a path may have. A prefix this deep has nothing beneath it. */
 export const MAX_SEGMENTS = 32;
@@ -42,7 +43,7 @@ export const boundedList = z.maxLength(1024, "more than 1024 prefixes");
  * A list of prefix texts, each validated by `Prefix.parse`. A member holding a `*` is refused
  * with the prefix that replaces it, since a grant takes no wildcard.
  */
-export const PrefixListSchema = z
+export const PrefixListSchema: z.ZodMiniType<string[], string[]> = z
 	.array(
 		z.string().check(
 			z.superRefine((text, ctx) => {
@@ -75,6 +76,8 @@ export function readPrefixes(texts: readonly string[] | undefined): string[] {
 /**
  * TEMPORARY MIGRATION (see {@link readPrefix}): a prefix list as a token, key scope, or grant
  * spells it, read as its prefixes.
+ *
+ * @internal
  */
 export const WirePrefixListSchema = z
 	.array(
@@ -117,17 +120,22 @@ const RateSchema = z.number().check(
  *
  * Mirrors `moq_auth::Access` in the Rust crate.
  */
-export const AccessSchema = z.union([
+export const AccessSchema: z.ZodMiniType<Access, Access> = z.union([
 	PrefixListSchema,
 	z.strictObject({
-		/** Prefixes the role reaches, relative to the root, each covering its subtree. */
 		path: PrefixListSchema,
-		/** The most the role may move, in bits per second. */
 		rate: RateSchema,
 	}),
 ]);
 /** A value parsed by {@link AccessSchema}. */
-export type Access = z.output<typeof AccessSchema>;
+export type Access =
+	| string[]
+	| {
+			/** Prefixes the role reaches, relative to the root, each covering its subtree. */
+			path: string[];
+			/** The most the role may move, in bits per second. */
+			rate: number;
+	  };
 
 /**
  * A capped role as a token or grant spells it. `corpus.test.ts` checks its keys against the
@@ -142,7 +150,11 @@ export const CappedWireSchema = z.strictObject({
 	rate: RateSchema,
 });
 
-/** TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes. */
+/**
+ * TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes.
+ *
+ * @internal
+ */
 export const WireAccessSchema = z.union([WirePrefixListSchema, CappedWireSchema]);
 
 /**
@@ -160,7 +172,11 @@ export const PublishObjectWireSchema = z.strictObject({
 	exclude_hidden: z.optional(WirePrefixListSchema),
 });
 
-/** TEMPORARY MIGRATION (see {@link readPrefix}): a grant's publish role as an auth server spells it, read as its prefixes. */
+/**
+ * TEMPORARY MIGRATION (see {@link readPrefix}): a grant's publish role as an auth server spells it, read as its prefixes.
+ *
+ * @internal
+ */
 export const WirePublishSchema = z.union([
 	WirePrefixListSchema,
 	PublishObjectWireSchema
@@ -171,12 +187,11 @@ export const WirePublishSchema = z.union([
 			}),
 		),
 ]);
-type WirePublish = z.output<typeof WirePublishSchema>;
 
 /**
  * Write a list unless capped or excluding, and each of `rate` and `exclude_hidden` only when set.
  */
-export function writtenPublish(publish: WirePublish): WirePublish {
+export function writtenPublish(publish: Publish): Publish {
 	if (Array.isArray(publish)) return publish;
 	const { path, rate, exclude_hidden } = publish;
 	const excluding = exclude_hidden !== undefined && exclude_hidden.length > 0;
@@ -269,7 +284,7 @@ export function encodeGrants<T extends { publish?: Access; subscribe?: Access; p
  *
  * Mirrors `moq_auth::TokenId` in the Rust crate.
  */
-export const TokenIdSchema = z
+export const TokenIdSchema: z.ZodMiniType<string, string> = z
 	.string()
 	.check(
 		z.minLength(1),
