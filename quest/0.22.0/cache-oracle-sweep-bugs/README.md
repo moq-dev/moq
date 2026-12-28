@@ -112,11 +112,12 @@ link to their merged PRs.
     (`[M]`, closes [#14661](https://github.com/moq-dev/moq/issues/14661)):
     bounded `Oldest..=end` reads still hang at warm relays with `capacity: 0`
     across single- and multi-hop chains (`Rule::Owed`).
-17. [aborted-successor-reported-edge-old](/quest/0.22.0/cache-oracle-sweep-bugs/aborted-successor-reported-edge-old.md)
+17. [aborted-successor-reported-edge-old](https://github.com/moq-dev/moq/pull/14695)
     (`[M]`, closes [#14668](https://github.com/moq-dev/moq/issues/14668)):
     cold and warm relays emit `SUBSCRIBE_OLD` for group `0` behind an aborted
-    `reported_largest` successor, matching `moq-lite-07`'s reported-largest
-    expiration rule while `check.rs::old_at` has no term for it (`Rule::Old`).
+    group that upstream reported as its largest (`Rule::Old`). The relays were
+    right: `moq-lite-07` ages a group by the reported largest, which the oracle
+    never read; the product did not change.
 
 The per-range completeness check from
 [#14377](https://github.com/moq-dev/moq/pull/14377) exposed the two history

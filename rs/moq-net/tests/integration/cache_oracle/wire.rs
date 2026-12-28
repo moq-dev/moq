@@ -64,7 +64,8 @@ pub struct Timed<T> {
 /// A message on the way back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-	Start(u64, Option<u64>),
+	/// The range, where it starts, and the largest group the sender named, if any.
+	Start(u64, Option<u64>, Option<u64>),
 	End(u64),
 	Drop(std::ops::Range<u64>),
 	Skip(std::ops::Range<u64>),
@@ -266,7 +267,15 @@ fn verdicts(events: &[WriteEvent], epoch: Instant) -> Vec<Timed<Verdict>> {
 			1 => Verdict::End(next()),
 			2 => Verdict::Drop(next()..next()),
 			3 => Verdict::Skip(next()..next()),
-			4 => Verdict::Start(next(), next().checked_sub(1)),
+			4 => {
+				let (id, start) = (next(), next().checked_sub(1));
+				let largest = match next() {
+					0 | 1 => None,
+					2 => Some(next()),
+					other => panic!("largest type {other}"),
+				};
+				Verdict::Start(id, start, largest)
+			}
 			5 => Verdict::Old(next()..next(), Duration::from_millis(next())),
 			other => panic!("answer type {other}"),
 		};
