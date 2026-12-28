@@ -25,8 +25,8 @@
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
 		"minimatch": "^11.0.8",
-		"postcss-selector-parser@6": "^7.1.7",
-		"vite@5": "^6.4.5"
+		"postcss-selector-parser@6": "^7.1.8",
+		"vite@5": "^6.4.6"
 	},
 	"private": true,
 	"scripts": {

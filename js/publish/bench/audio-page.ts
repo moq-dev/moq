@@ -6,12 +6,17 @@ import type { AudioFrame, Capture, Format } from "../src/audio/capture";
 import { Encoder } from "../src/audio/encoder";
 import { Broadcast } from "../src/broadcast";
 
+// The manual clock outruns the native codec, which live capture never does. Hold input this
+// far below the publisher's overload bound (32 for Opus), which drops frames past it.
+const MAX_PENDING = 8;
+
 // Observe the native queue's completion without adding a flush API to the publisher.
 const Native = AudioEncoder;
-const codecs = new Set<AudioEncoder>();
-globalThis.AudioEncoder = class extends Native {
+const codecs = new Set<Codec>();
+class Codec extends Native {
 	#pending = 0;
 	#flushing = false;
+	#progress = Promise.withResolvers<void>();
 
 	constructor(init: AudioEncoderInit) {
 		super({
@@ -22,10 +27,25 @@ globalThis.AudioEncoder = class extends Native {
 				// accounting intact and forwarding unexpected extra live chunks as usual.
 				if (this.#flushing && this.#pending === 0) return;
 				this.#pending--;
+				this.#wake();
 				init.output(chunk, metadata);
+			},
+			error: (error) => {
+				this.#wake();
+				init.error(error);
 			},
 		});
 		codecs.add(this);
+	}
+
+	#wake() {
+		this.#progress.resolve();
+		this.#progress = Promise.withResolvers();
+	}
+
+	/** Wait until the codec has room for another input, or no longer runs. */
+	async room(): Promise<void> {
+		while (this.state === "configured" && this.#pending >= MAX_PENDING) await this.#progress.promise;
 	}
 
 	override encode(data: AudioData): void {
@@ -44,7 +64,8 @@ globalThis.AudioEncoder = class extends Native {
 				this.#flushing = false;
 			});
 	}
-};
+}
+globalThis.AudioEncoder = Codec;
 const flush = () =>
 	Promise.all([...codecs].filter((codec) => codec.state === "configured").map((codec) => codec.flush()));
 
@@ -111,6 +132,7 @@ async function measure(tracks: number, seconds: number, onDemand: boolean) {
 		const frames = seconds * 100;
 		const start = performance.now();
 		for (let index = 0; index < frames; index++) {
+			await Promise.all([...codecs].map((codec) => codec.room()));
 			for (const feed of feeds) await feed.push({ timestamp: Duration.micros(index * 20_000), channels });
 			await clock.advance(Duration.millis(20));
 		}

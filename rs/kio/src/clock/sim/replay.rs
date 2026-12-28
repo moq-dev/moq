@@ -562,6 +562,7 @@ mod tests {
 	/// its next probe. The report names that first trace difference, then a's status and the
 	/// end of its log, which alone says why.
 	#[test]
+	#[cfg_attr(miri, ignore = "creates directories, which Miri isolates")]
 	fn a_divergence_carries_the_failed_replica_log() {
 		let root = tempfile::tempdir().unwrap();
 		let shared = "spawn 1 src/probe.rs:10:5\npoll 1\nprobe 1\nspawn 2 src/cleanup.rs:20:9\npoll 2\n";
@@ -596,6 +597,7 @@ mod tests {
 	/// A replica killed before its closing report still shows its status and last lines,
 	/// and one whose log is gone says so.
 	#[test]
+	#[cfg_attr(miri, ignore = "creates directories, which Miri isolates")]
 	fn a_failure_without_a_report_shows_a_bounded_tail() {
 		let root = tempfile::tempdir().unwrap();
 		let log: String = (0..LOG_TAIL * 2).map(|line| format!("line {line}\n")).collect();

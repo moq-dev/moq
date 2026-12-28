@@ -84,7 +84,7 @@ audit = ["pip-audit>=2.10.1"]
 build-constraint-dependencies = ["hatchling==1.32.0", "maturin==1.14.1"]
 
 [tool.uv.dependency-groups]
-docs = { requires-python = ">=3.12" }
+docs = { requires-python = ">=3.13" }
 
 # Tests span the native package and wrapper under py/. pytest resolves
 # its rootdir to this workspace root, so the shared asyncio config lives here.
