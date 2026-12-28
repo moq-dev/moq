@@ -53,6 +53,7 @@ pub(crate) const MAX_SEGMENT_GROUPS: u64 = 1 << 16;
 /// Also the first URL path component of a rendition (`/{broadcast}/{kind}/{name}/...`),
 /// so video and audio renditions that share a name don't collide.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
 pub enum Kind {
 	/// A video rendition.
 	Video,

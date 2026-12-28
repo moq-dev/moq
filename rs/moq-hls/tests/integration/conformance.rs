@@ -1023,3 +1023,35 @@ async fn covered_gap_keeps_open_parts_numbered() {
 		.collect();
 	assert_eq!(sequence, [0, 1, 2], "{body}");
 }
+/// A custom layout can advertise the same language choices as a live master.
+#[test]
+fn master_selects_one_automatic_rendition_per_language() {
+	use moq_hls::export::master::{self, AudioVariant, Playlist, VideoVariant};
+
+	let video = [VideoVariant::new("hd.m3u8", 2_000_000, "avc1.42c01f").with_resolution(Some(1280), Some(720))];
+	let audio = [
+		AudioVariant::new("English", "main.m3u8", 128_000, "mp4a.40.2").with_lang(Some("en".into())),
+		AudioVariant::new("English stereo", "stereo.m3u8", 160_000, "mp4a.40.2").with_lang(Some("EN".into())),
+		AudioVariant::new("French", "fr.m3u8", 128_000, "mp4a.40.2").with_lang(Some("fr".into())),
+	];
+	let text = master::render(Playlist::new(&video, &audio));
+	let master = m3u8_rs::parse_master_playlist_res(text.as_bytes()).unwrap();
+	let choices: Vec<_> = master
+		.alternatives
+		.iter()
+		.map(|a| (a.language.as_deref(), a.default, a.autoselect))
+		.collect();
+	assert_eq!(
+		choices,
+		[
+			(Some("en"), true, true),
+			(Some("EN"), false, false),
+			(Some("fr"), false, true)
+		]
+	);
+	assert_eq!(master.variants.len(), 1);
+	let stream = &master.variants[0];
+	assert_eq!(stream.audio.as_ref(), Some(&master.alternatives[0].group_id));
+	assert_eq!(stream.bandwidth, 2_160_000);
+	assert_eq!(stream.resolution.as_ref().unwrap().to_string(), "1280x720");
+}

@@ -94,6 +94,7 @@ fn uri_line(uri: &str) -> String {
 
 /// A video rendition entry for the master playlist.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct VideoVariant {
 	/// Media-playlist URI, relative to the master or absolute, including any query.
 	pub uri: String,
@@ -107,8 +108,29 @@ pub struct VideoVariant {
 	pub codec: String,
 }
 
+impl VideoVariant {
+	/// Create a variant without a declared resolution. Set both dimensions to advertise one.
+	pub fn new(uri: impl Into<String>, bandwidth: u64, codec: impl Into<String>) -> Self {
+		Self {
+			uri: uri.into(),
+			bandwidth,
+			width: None,
+			height: None,
+			codec: codec.into(),
+		}
+	}
+
+	/// Set the coded dimensions advertised in the `RESOLUTION` attribute.
+	pub fn with_resolution(mut self, width: Option<u32>, height: Option<u32>) -> Self {
+		self.width = width;
+		self.height = height;
+		self
+	}
+}
+
 /// An audio rendition entry for the master playlist.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AudioVariant {
 	/// Rendition name, rendered as the `NAME` attribute.
 	pub name: String,
@@ -120,16 +142,52 @@ pub struct AudioVariant {
 	pub codec: String,
 	/// Whether this rendition may be selected automatically.
 	pub autoselect: bool,
-}
-
-// AudioVariant is publicly constructible. Keep its live metadata alongside it
-// until the next breaking release can add a language field.
-pub(crate) struct LiveAudio {
-	pub variant: AudioVariant,
+	/// BCP-47 language tag, when known.
 	pub lang: Option<String>,
 }
 
-type Audio<'a> = (&'a AudioVariant, Option<&'a str>);
+impl AudioVariant {
+	/// Create an automatically selectable rendition without a declared language.
+	pub fn new(name: impl Into<String>, uri: impl Into<String>, bandwidth: u64, codec: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			uri: uri.into(),
+			bandwidth,
+			codec: codec.into(),
+			autoselect: true,
+			lang: None,
+		}
+	}
+
+	/// Set whether this rendition may be selected automatically.
+	pub fn with_autoselect(mut self, autoselect: bool) -> Self {
+		self.autoselect = autoselect;
+		self
+	}
+
+	/// Set the BCP-47 language tag advertised for this rendition.
+	pub fn with_lang(mut self, lang: Option<String>) -> Self {
+		self.lang = lang;
+		self
+	}
+}
+
+/// The renditions for [`render`]. By default all groups are empty.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct Playlist<'a> {
+	/// Video rendition entries.
+	pub video: &'a [VideoVariant],
+	/// Audio rendition entries.
+	pub audio: &'a [AudioVariant],
+}
+
+impl<'a> Playlist<'a> {
+	/// Create a playlist from its video and audio rendition entries.
+	pub fn new(video: &'a [VideoVariant], audio: &'a [AudioVariant]) -> Self {
+		Self { video, audio }
+	}
+}
 
 /// The renditions of one audio codec, which a variant can switch between.
 #[derive(Default)]
@@ -145,11 +203,15 @@ struct AudioGroup {
 
 impl AudioGroup {
 	/// Add a rendition if `room` holds its line. The first automatic rendition is default.
-	fn add(&mut self, (variant, lang): Audio<'_>, room: &mut limit::Room) -> bool {
+	fn add(&mut self, variant: &AudioVariant, room: &mut limit::Room) -> bool {
 		let opt_in = !variant.autoselect;
 		// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
 		// including the group of renditions with no declared language.
-		let language = lang.filter(|lang| !lang.trim().is_empty()).map(quoted_string);
+		let language = variant
+			.lang
+			.as_deref()
+			.filter(|lang| !lang.trim().is_empty())
+			.map(quoted_string);
 		let spoken = language.as_deref().map(str::to_ascii_lowercase);
 		let autoselect = if opt_in || self.languages.contains(&spoken) {
 			"NO"
@@ -162,7 +224,7 @@ impl AudioGroup {
 		} else {
 			quoted_string(&variant.name)
 		};
-		let name = self.labels.unique(label);
+		let (name, count) = self.labels.next(label);
 		let mut line = format!("NAME=\"{name}\",DEFAULT={default},AUTOSELECT={autoselect}");
 		if let Some(language) = language {
 			let _ = write!(line, ",LANGUAGE=\"{language}\"");
@@ -171,6 +233,7 @@ impl AudioGroup {
 		if !room.take(TAG + line.len()) {
 			return false;
 		}
+		self.labels.reserve(&name, count);
 		if !opt_in {
 			self.languages.insert(spoken);
 			self.has_autoselect = true;
@@ -186,21 +249,6 @@ impl AudioGroup {
 /// More than an entry takes besides its name, language, codecs and URI.
 const TAG: usize = 128;
 
-/// Render the multivariant playlist. The first automatic rendition in each audio codec group is default.
-///
-/// A `"` or control character in a name, codec, or URI is percent-encoded, as is a leading
-/// `#` on a variant's URI line, so none can break out of its attribute or line.
-///
-/// Lists at most 8 MiB, of which audio renditions take half: one whose entries don't fit in what is
-/// left is left out with a warning.
-pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
-	render_inner(video, audio.iter().map(|variant| (variant, None)))
-}
-
-pub(crate) fn render_live(video: &[VideoVariant], audio: &[LiveAudio]) -> String {
-	render_inner(video, audio.iter().map(|audio| (&audio.variant, audio.lang.as_deref())))
-}
-
 /// The `NAME`s an audio group uses, which must differ. A label already taken gains the fewest `~`
 /// that make it unique.
 ///
@@ -213,29 +261,49 @@ struct Labels {
 }
 
 impl Labels {
-	fn unique(&mut self, mut label: String) -> String {
+	fn next(&self, mut label: String) -> (String, usize) {
 		let text = label.trim_end_matches('~').len();
 		let count = label.len() - text;
 		label.truncate(text);
-		if !self.taken.contains_key(&label) {
-			self.taken.insert(label.clone(), HashMap::new());
-		}
-		let taken = self.taken.get_mut(&label).expect("inserted above");
+		let Some(taken) = self.taken.get(&label) else {
+			return (label + &"~".repeat(count), count);
+		};
 		let mut free = count;
 		while let Some(&next) = taken.get(&free) {
 			free = next;
 		}
+		label.extend(std::iter::repeat_n('~', free));
+		(label, count)
+	}
+
+	fn reserve(&mut self, label: &str, count: usize) {
+		let text = label.trim_end_matches('~').len();
+		let free = label.len() - text;
+		let label = &label[..text];
+		let taken = self.taken.entry(label.to_owned()).or_default();
 		// Point every count passed at the next one to try, so no later label walks them again.
 		let mut passed = count;
 		while let Some(next) = taken.insert(passed, free + 1) {
 			passed = next;
 		}
-		label.extend(std::iter::repeat_n('~', free));
+	}
+
+	#[cfg(test)]
+	fn unique(&mut self, label: String) -> String {
+		let (label, count) = self.next(label);
+		self.reserve(&label, count);
 		label
 	}
 }
 
-fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a>>) -> String {
+/// Render the multivariant playlist. The first automatic rendition in each audio codec group is default.
+///
+/// A `"` or control character in a name, language, codec, or URI is percent-encoded, as is a leading
+/// `#` on a variant's URI line, so none can break out of its attribute or line.
+///
+/// Lists at most 8 MiB, of which audio renditions take half. Entries that don't fit are omitted
+/// with a warning.
+pub fn render(playlist: Playlist<'_>) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
 	let _ = writeln!(out, "#EXT-X-VERSION:{VERSION}");
@@ -245,9 +313,8 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 	let mut room = limit::Room::new(limit::MASTER / 2);
 	let mut groups = BTreeMap::<&str, AudioGroup>::new();
 	let mut listed = Vec::new();
-	for audio in audio {
-		let (variant, _) = audio;
-		if groups.entry(&variant.codec).or_default().add(audio, &mut room) {
+	for variant in playlist.audio {
+		if groups.entry(&variant.codec).or_default().add(variant, &mut room) {
 			listed.push(variant);
 		}
 	}
@@ -274,7 +341,7 @@ fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a
 	let mut room = limit::Room::new(limit::MASTER.saturating_sub(out.len()));
 	let codecs: usize = groups.iter().map(|(_, _, codec, _)| codec.len()).sum();
 	let mut unplayable = true;
-	for variant in video {
+	for variant in playlist.video {
 		let (codec, uri) = (quoted_string(&variant.codec), uri_line(&variant.uri));
 		if !room.take(codecs + groups.len().max(1) * (TAG + codec.len() + uri.len())) {
 			continue;
@@ -338,44 +405,29 @@ mod tests {
 	use super::*;
 
 	fn video(name: &str, width: Option<u32>, height: Option<u32>) -> VideoVariant {
-		VideoVariant {
-			uri: rendition_uri("run", Kind::Video, name, None),
-			bandwidth: 2_500_000,
-			width,
-			height,
-			codec: "avc1.42c01f".into(),
-		}
+		VideoVariant::new(rendition_uri("run", Kind::Video, name, None), 2_500_000, "avc1.42c01f")
+			.with_resolution(width, height)
 	}
 
 	fn audio(name: &str, bandwidth: u64, codec: &str) -> AudioVariant {
-		AudioVariant {
-			name: name.into(),
-			uri: rendition_uri("run", Kind::Audio, name, None),
-			bandwidth,
-			codec: codec.into(),
-			autoselect: true,
-		}
+		AudioVariant::new(name, rendition_uri("run", Kind::Audio, name, None), bandwidth, codec)
 	}
 
 	#[test]
 	fn blank_audio_metadata_is_absent() {
-		let out = render_live(
-			&[],
-			&[LiveAudio {
-				variant: audio("  ", 128_000, "mp4a.40.2"),
-				lang: Some("  ".into()),
-			}],
-		);
+		let mut blank = audio("  ", 128_000, "mp4a.40.2");
+		blank.lang = Some("  ".into());
+		let out = render(Playlist::new(&[], &[blank]));
 		assert!(!out.contains("LANGUAGE="));
 		assert!(out.contains(r#"NAME="Audio""#));
 	}
 
 	#[test]
 	fn renders_video_and_audio() {
-		let out = render(
+		let out = render(Playlist::new(
 			&[video("video", Some(1280), Some(720))],
 			&[audio("audio", 128_000, "mp4a.40.2")],
-		);
+		));
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n"));
 		assert!(out.contains(
 			"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"@run/audio/audio/media.m3u8\"\n"
@@ -393,21 +445,21 @@ mod tests {
 		let mut main = audio("main", 128_000, "opus");
 		main.uri = "https://cdn.example/main/media.m3u8?jwt=abc".into();
 
-		let out = render(&[hd], &[main]);
+		let out = render(Playlist::new(&[hd], &[main]));
 		assert!(out.contains("\nhd/media.m3u8\n"));
 		assert!(out.contains("URI=\"https://cdn.example/main/media.m3u8?jwt=abc\""));
 	}
 
 	#[test]
 	fn separates_audio_codecs_into_accurate_variants() {
-		let out = render(
+		let out = render(Playlist::new(
 			&[video("video", Some(1280), Some(720))],
 			&[
 				audio("aac-low", 96_000, "mp4a.40.2"),
 				audio("aac-high", 128_000, "mp4a.40.2"),
 				audio("opus", 160_000, "opus"),
 			],
-		);
+		));
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-low\",DEFAULT=YES"));
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-high\",DEFAULT=NO"));
 		assert!(out.contains("GROUP-ID=\"aud-1\",NAME=\"opus\",DEFAULT=YES"));
@@ -420,7 +472,7 @@ mod tests {
 	fn opt_in_audio_does_not_create_a_video_group() {
 		let mut commentary = audio("commentary", 96_000, "opus");
 		commentary.autoselect = false;
-		let out = render(&[video("video", None, None)], &[commentary]);
+		let out = render(Playlist::new(&[video("video", None, None)], &[commentary]));
 		assert!(!out.contains("#EXT-X-MEDIA:"), "{out}");
 		assert!(out.contains("CODECS=\"avc1.42c01f\"\n"), "{out}");
 		assert!(!out.contains("AUDIO="), "{out}");
@@ -430,10 +482,10 @@ mod tests {
 	fn first_automatic_audio_is_default_after_opt_in() {
 		let mut commentary = audio("commentary", 96_000, "opus");
 		commentary.autoselect = false;
-		let out = render(
+		let out = render(Playlist::new(
 			&[video("video", None, None)],
 			&[commentary, audio("main", 128_000, "opus")],
-		);
+		));
 		assert!(out.contains("NAME=\"commentary\",DEFAULT=NO,AUTOSELECT=NO"), "{out}");
 		assert!(out.contains("NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES"), "{out}");
 	}
@@ -442,14 +494,14 @@ mod tests {
 	fn audio_only_skips_opt_in_when_automatic_audio_exists() {
 		let mut commentary = audio("commentary", 96_000, "opus");
 		commentary.autoselect = false;
-		let out = render(&[], &[commentary, audio("main", 128_000, "opus")]);
+		let out = render(Playlist::new(&[], &[commentary, audio("main", 128_000, "opus")]));
 		assert!(!out.contains("commentary/media.m3u8\n"), "{out}");
 		assert!(out.contains("main/media.m3u8\n"), "{out}");
 	}
 
 	#[test]
 	fn audio_only_is_playable() {
-		let out = render(&[], &[audio("audio", 128_000, "opus")]);
+		let out = render(Playlist::new(&[], &[audio("audio", 128_000, "opus")]));
 		assert!(out.contains("#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"opus\"\n"));
 		assert!(out.contains("\n@run/audio/audio/media.m3u8\n"));
 	}
@@ -479,7 +531,7 @@ mod tests {
 			assert_eq!(uri, format!("@{encoded}/video/hd/media.m3u8?jwt=abc"));
 			let mut variant = video("hd", None, None);
 			variant.uri = uri;
-			let playlist = render(&[variant], &[]);
+			let playlist = render(Playlist::new(&[variant], &[]));
 			let uri = playlist.lines().find(|line| !line.starts_with('#')).unwrap();
 			let url = url::Url::parse("https://example.com/live/master.m3u8")
 				.unwrap()
@@ -507,7 +559,7 @@ mod tests {
 		let mut variant = audio("音声\"\nINJECT\u{7f}\u{85}\u{1f3b5}", 128_000, "opus");
 		variant.uri = "a\"\n#EXT-X-INJECT".into();
 
-		let out = render(&[], &[variant]);
+		let out = render(Playlist::new(&[], &[variant]));
 
 		assert!(out.contains("NAME=\"音声%22%0AINJECT%7F%C2%85🎵\""), "{out}");
 		assert!(out.contains("URI=\"a%22%0A#EXT-X-INJECT\""));
@@ -517,7 +569,7 @@ mod tests {
 
 	#[test]
 	fn audio_names_stay_unique_after_quoting_and_catalog_qualification() {
-		let out = render(
+		let out = render(Playlist::new(
 			&[],
 			&[
 				audio("guest/main", 128_000, "opus"),
@@ -525,7 +577,7 @@ mod tests {
 				audio("a\"", 128_000, "opus"),
 				audio("a%22", 128_000, "opus"),
 			],
-		);
+		));
 		let names: Vec<_> = out
 			.lines()
 			.filter(|line| line.starts_with("#EXT-X-MEDIA:"))
@@ -540,7 +592,7 @@ mod tests {
 		let mut hd = video("hd", None, None);
 		hd.codec = "avc1\"\n#EXT-X-ENDLIST".into();
 		hd.uri = "#EXT-X-ENDLIST".into();
-		let out = render(&[hd], &[]);
+		let out = render(Playlist::new(&[hd], &[]));
 		assert!(
 			out.contains("CODECS=\"avc1%22%0A#EXT-X-ENDLIST\"\n%23EXT-X-ENDLIST\n"),
 			"{out}"
@@ -549,7 +601,7 @@ mod tests {
 
 		let mut main = audio("main", 128_000, "opus\"\n#EXT-X-ENDLIST");
 		main.uri = "#frag".into();
-		let out = render(&[], &[main]);
+		let out = render(Playlist::new(&[], &[main]));
 		assert!(out.contains("CODECS=\"opus%22%0A#EXT-X-ENDLIST\"\n%23frag\n"), "{out}");
 		assert!(!out.contains("\n#EXT-X-ENDLIST"), "{out}");
 	}

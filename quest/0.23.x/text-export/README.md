@@ -62,9 +62,8 @@ and `try-text-export` follow-up quests during backlog cleanup while keeping
 [text-export-stpp](/quest/0.23.x/text-export-stpp.md) (rejected: keeping
 speculative caption insertion and manual try-and-promote quests open in `0.23`).
 
-Public API: additive in `moq-hls` (after
-[hls-master-and-kind-extensible](/quest/0.23/hls-master-and-kind-extensible.md)
-marks `rendition::Kind` and `master::Playlist` `#[non_exhaustive]` in `0.23.0`),
+Public API: additive in `moq-hls`, whose `rendition::Kind` and `master::Playlist`
+are `#[non_exhaustive]` in `0.23.0`,
 `moq-mux`, and the CLI. Wire: none. Run `quest check` after every child-plan
 update and before the epic is considered complete.
 

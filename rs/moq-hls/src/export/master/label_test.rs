@@ -29,3 +29,12 @@ fn labels_take_the_first_free_name() {
 		assert_eq!(names, walked(&labels), "{labels:?}");
 	}
 }
+
+#[test]
+fn labels_compress_traversed_paths() {
+	let mut labels = Labels::default();
+	for expected in ["a", "a~", "a~~", "a~~~"] {
+		assert_eq!(labels.unique("a".to_owned()), expected);
+	}
+	assert_eq!(labels.taken["a"].get(&0), Some(&4));
+}

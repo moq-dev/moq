@@ -14,7 +14,9 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, limit, segments};
+use crate::export::{
+	Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, limit, master, segments,
+};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MP4: &str = "video/mp4";
@@ -287,7 +289,7 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	let mut playlist = crate::export::master::render_live(&video, &audio);
+	let mut playlist = master::render(master::Playlist::new(&video, &audio));
 	if let Some(offset) = start_info.and_then(|info| info.offset) {
 		const INDEPENDENT: &str = "#EXT-X-INDEPENDENT-SEGMENTS\n";
 		let at = playlist.find(INDEPENDENT).expect("master independence tag") + INDEPENDENT.len();

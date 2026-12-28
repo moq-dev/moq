@@ -402,7 +402,7 @@ impl Recording {
 		});
 		let listed: Vec<_> = listed.collect();
 		if self.master != listed {
-			write(&self.dir.join("master.m3u8"), self.render_master().as_bytes()).await?;
+			write(&self.dir.join("master.m3u8"), self.render_master()?.as_bytes()).await?;
 			self.master = listed;
 		}
 		Ok(())
@@ -414,30 +414,25 @@ impl Recording {
 	}
 
 	/// The master playlist over every rendition with a media playlist written.
-	fn render_master(&self) -> String {
+	fn render_master(&self) -> anyhow::Result<String> {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
 		for ((kind, name), slot) in self.written() {
 			let variant = slot.variant();
 			let codec = slot.codecs.iter().map(String::as_str).collect::<Vec<_>>().join(",");
 			match kind {
-				Kind::Video => video.push(master::VideoVariant {
-					uri: slot.uri.clone(),
-					bandwidth: variant.bandwidth,
-					width: variant.width,
-					height: variant.height,
-					codec,
-				}),
-				Kind::Audio => audio.push(master::AudioVariant {
-					name: name.clone(),
-					uri: slot.uri.clone(),
-					bandwidth: variant.bandwidth,
-					codec,
-					autoselect: variant.autoselect,
-				}),
+				Kind::Video => video.push(
+					master::VideoVariant::new(&slot.uri, variant.bandwidth, codec)
+						.with_resolution(variant.width, variant.height),
+				),
+				Kind::Audio => audio.push(
+					master::AudioVariant::new(name, &slot.uri, variant.bandwidth, codec)
+						.with_autoselect(variant.autoselect),
+				),
+				_ => anyhow::bail!("cannot record {} rendition {name}", kind.as_str()),
 			}
 		}
-		master::render(&video, &audio)
+		Ok(master::render(master::Playlist::new(&video, &audio)))
 	}
 
 	/// End every playlist with `EXT-X-ENDLIST`: the broadcast finished and every cursor drained.

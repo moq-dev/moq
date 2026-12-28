@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 
-use super::super::{grid, renditions, segments};
+use super::super::{grid, master, renditions, segments};
 use super::init::Building;
 use super::media::Media;
 use super::{Kind, MAX_SEGMENT_GROUPS, Rendition};
@@ -371,27 +371,16 @@ impl Rendition {
 	}
 
 	/// Take the language and label from the same catalog update.
-	pub(in crate::export) fn audio_variant(
-		&self,
-		uri: String,
-		include: Option<&str>,
-	) -> super::super::master::LiveAudio {
+	pub(in crate::export) fn audio_variant(&self, uri: String, include: Option<&str>) -> master::AudioVariant {
 		let bandwidth = self.bandwidth();
 		let metadata = self.metadata();
 		let name = metadata.label.clone().unwrap_or_else(|| match include {
 			Some(id) => format!("{id}/{}", self.name),
 			None => self.name.clone(),
 		});
-		super::super::master::LiveAudio {
-			variant: super::super::master::AudioVariant {
-				name,
-				uri,
-				bandwidth,
-				codec: self.codec.clone(),
-				autoselect: metadata.autoselect,
-			},
-			lang: metadata.lang.clone(),
-		}
+		master::AudioVariant::new(name, uri, bandwidth, &self.codec)
+			.with_autoselect(metadata.autoselect)
+			.with_lang(metadata.lang.clone())
 	}
 
 	/// Whether the catalog enables this rendition for the master. The media playlist serves either way.
