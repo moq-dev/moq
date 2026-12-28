@@ -38,6 +38,10 @@ probe mode and seed `1759502628`. Nightly's replay gate from
 three seeds. The broader random sweep still has the separate
 [#14495](https://github.com/moq-dev/moq/issues/14495) follow-up.
 
+Completed 2026-12-28 in [the io_uring soak fix](https://github.com/moq-dev/moq/pull/14856).
+The relay soak checks the UDP pools against their configured ceiling and
+keeps the 12 KiB/s live-heap limit on the remaining allocations.
+
 Completed 2026-12-28 in [#14850](https://github.com/moq-dev/moq/pull/14850).
 File playback drains queued audio and video when a publisher finishes and
 disconnects immediately. The broader [CLI test clock migration](/quest/0.24/strict-tests/cli.md)

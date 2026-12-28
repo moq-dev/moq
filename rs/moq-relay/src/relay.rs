@@ -855,7 +855,7 @@ impl Relay {
 		// identity rustls will not load fails here, and reporting ready first would
 		// release the units depending on a relay that is about to exit.
 		#[cfg(all(uring, feature = "jemalloc", unix))]
-		let worker_metrics = uring.as_ref().map(crate::uring::Workers::metrics);
+		let worker_heap = uring.as_ref().map(crate::uring::Workers::heap);
 		#[cfg(all(feature = "jemalloc", unix))]
 		let worker_runtimes = workers.as_ref().map(moq_tokio::worker::Workers::runtimes);
 
@@ -921,13 +921,16 @@ impl Relay {
 		#[cfg(all(feature = "jemalloc", unix))]
 		let jemalloc = async move {
 			#[cfg(uring)]
-			if let Some(workers) = worker_metrics {
-				return moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await;
+			if let Some(heap) = worker_heap {
+				return moq_tokio::jemalloc::run_with_workers(heap).await;
 			}
 			match worker_runtimes {
 				Some(workers) => {
-					let tasks = || workers.iter().map(|w| w.metrics().num_alive_tasks() as u64).sum();
-					moq_tokio::jemalloc::run_with_workers(tasks).await
+					moq_tokio::jemalloc::run_with_workers(|| {
+						let tasks = workers.iter().map(|w| w.metrics().num_alive_tasks() as u64).sum();
+						(tasks, None)
+					})
+					.await
 				}
 				None => moq_tokio::jemalloc::run().await,
 			}

@@ -307,7 +307,6 @@ fn grow_rx(rx: &mut Rx, config: &Config, metrics: &Counters) -> bool {
 		return false;
 	};
 	let added = usize::from(target) - rx.bufs.len();
-	metrics.rx_pool_bytes.add((added * config.rx_buffer_len) as u64);
 	while rx.bufs.len() < usize::from(target) {
 		let bid = rx.bufs.len() as u16;
 		rx.bufs.push(RxBuf {
@@ -326,6 +325,8 @@ fn grow_rx(rx: &mut Rx, config: &Config, metrics: &Counters) -> bool {
 	if let Some(ring) = &mut rx.ring {
 		ring.publish();
 	}
+	// A concurrent heap report may subtract the gauge as soon as it sees it.
+	metrics.rx_pool_bytes.add((added * config.rx_buffer_len) as u64);
 	true
 }
 
@@ -339,11 +340,11 @@ fn grow_tx(tx: &mut Tx, config: &Config, metrics: &Counters) -> bool {
 		return false;
 	};
 	let added = usize::from(target) - tx.bufs.len();
-	metrics.tx_pool_bytes.add((added * config.tx_buffer_len) as u64);
 	while tx.bufs.len() < usize::from(target) {
 		tx.free.push(tx.bufs.len() as u16);
 		tx.bufs.push(TxSlot::new(config.tx_buffer_len));
 	}
+	metrics.tx_pool_bytes.add((added * config.tx_buffer_len) as u64);
 	true
 }
 

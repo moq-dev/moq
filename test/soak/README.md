@@ -22,6 +22,17 @@ and resident bytes. Heap profiles sample sparsely
 The heap counters are exact regardless of that rate. The sampler also
 records Linux VmRSS, open descriptors and I/O counters.
 
+On io_uring, each worker's UDP receive and send pools grow in steps on demand.
+The heap line includes their combined requested bytes (`pool_bytes`), the
+bytes jemalloc charges after rounding each buffer to its size class
+(`pool_allocated`), and the charge at the configured ceilings (`pool_limit`).
+The judge subtracts `pool_allocated` from each live-heap sample before
+fitting the slope. It fails if the pools exceed their ceiling at any sample,
+including during warm-up. `samples.jsonl` keeps the raw heap and
+`report.json` shows the adjusted heap and the pool peak and limit.
+RSS stays unadjusted because only touched pages become resident.
+For Tokio and older binaries without pool fields the full heap is graded.
+
 ## Sensitivity
 
 Apply any patch in [mutations](mutations/) with `git apply`, run the test,

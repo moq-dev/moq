@@ -60,7 +60,7 @@ _kixel = []
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
 _test = ["kio/sim", "moq-tokio/_test", "web"]
-jemalloc = ["moq-tokio/jemalloc", "moq-uring?/_probe"]
+jemalloc = ["moq-tokio/jemalloc", "moq-uring?/_probe", "dep:tikv-jemalloc-sys"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
@@ -111,6 +111,8 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 # io-uring ships prebuilt kernel bindings for; build.rs sets `cfg(uring)` to match.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 moq-uring = { workspace = true, features = ["quic"], optional = true }
+# Price UDP buffers in the same size classes as jemalloc's allocated counter.
+tikv-jemalloc-sys = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The reuseport group and descriptor passing a handoff carries the sockets with.

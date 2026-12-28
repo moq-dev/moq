@@ -81,17 +81,36 @@ fn sampling() -> bool {
 /// `prof_active:true` is optional: without it the first signal starts sampling, so a process only
 /// pays for profiling once someone asks for it.
 pub async fn run() -> crate::Result<()> {
-	listen(|| None).await
+	listen(|| report(None, None, None, None)).await
 }
 
-/// Include the tasks of the relay's QUIC workers in each heap report, which the runtime this
-/// runs on does not count.
+/// The relay's UDP buffer pools across all QUIC workers.
 #[cfg(feature = "_relay")]
-pub async fn run_with_workers(tasks: impl Fn() -> u64) -> crate::Result<()> {
-	listen(|| Some(tasks())).await
+pub struct Pools {
+	/// Requested bytes, as reported by the workers' pool gauges.
+	pub bytes: u64,
+	/// Bytes charged to jemalloc's allocated counter, including size-class rounding.
+	pub allocated: u64,
+	/// The same charge with every pool at its configured ceiling.
+	pub limit: u64,
 }
 
-async fn listen(worker_tasks: impl Fn() -> Option<u64>) -> crate::Result<()> {
+/// Include the relay's QUIC worker tasks and, on io_uring, their UDP buffer pools.
+#[cfg(feature = "_relay")]
+pub async fn run_with_workers(workers: impl Fn() -> (u64, Option<Pools>)) -> crate::Result<()> {
+	listen(|| {
+		let (tasks, pools) = workers();
+		report(
+			Some(tasks),
+			pools.as_ref().map(|p| p.bytes),
+			pools.as_ref().map(|p| p.allocated),
+			pools.map(|p| p.limit),
+		);
+	})
+	.await
+}
+
+async fn listen(report: impl Fn()) -> crate::Result<()> {
 	crate::runtime::scope(async move {
 		// Register before inspecting jemalloc. SIGUSR1's default action is process
 		// termination, so even a build or configuration without profiling must own it.
@@ -110,7 +129,7 @@ async fn listen(worker_tasks: impl Fn() -> Option<u64>) -> crate::Result<()> {
 
 		loop {
 			sig.recv().await;
-			report(worker_tasks());
+			report();
 			dump(ready).await;
 			#[cfg(test)]
 			signal_handled().notify_one();
@@ -120,7 +139,7 @@ async fn listen(worker_tasks: impl Fn() -> Option<u64>) -> crate::Result<()> {
 }
 
 /// Log the bytes the application holds and the bytes jemalloc keeps resident for it.
-fn report(worker_tasks: Option<u64>) {
+fn report(worker_tasks: Option<u64>, pool_bytes: Option<u64>, pool_allocated: Option<u64>, pool_limit: Option<u64>) {
 	// The counters are a snapshot taken at the last epoch advance.
 	let stats =
 		tikv_jemalloc_ctl::epoch::advance().and_then(|_| Ok((stats::allocated::read()?, stats::resident::read()?)));
@@ -129,7 +148,16 @@ fn report(worker_tasks: Option<u64>) {
 			let tasks = tokio::runtime::Handle::try_current()
 				.ok()
 				.map(|handle| handle.metrics().num_alive_tasks());
-			tracing::info!(allocated, resident, tasks, worker_tasks, "jemalloc heap");
+			tracing::info!(
+				allocated,
+				resident,
+				tasks,
+				worker_tasks,
+				pool_bytes,
+				pool_allocated,
+				pool_limit,
+				"jemalloc heap"
+			);
 		}
 		Err(err) => tracing::error!(%err, "failed to read jemalloc stats"),
 	}

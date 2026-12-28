@@ -312,6 +312,40 @@ impl Workers {
 		self.metrics.clone()
 	}
 
+	/// Sample the workers after they have moved to their own threads.
+	#[cfg(feature = "jemalloc")]
+	pub fn heap(&self) -> impl Fn() -> (u64, Option<moq_tokio::jemalloc::Pools>) + use<> {
+		// jemalloc charges each buffer separately. In particular the recvmsg
+		// headers push a 64 KiB receive into the next size class.
+		let charge = |len: usize| {
+			assert_ne!(len, 0);
+			// SAFETY: a nonzero byte allocation with the default alignment.
+			unsafe { tikv_jemalloc_sys::nallocx(len, 0) as u64 }
+		};
+		let udp = self.udp.clone();
+		let rx = charge(udp.rx_buffer_len);
+		let tx = charge(udp.tx_buffer_len);
+		let workers = self.metrics();
+		// Each worker adopts one socket with these pool ceilings.
+		let limit = workers.len() as u64 * (u64::from(udp.rx_buffers_max) * rx + u64::from(udp.tx_buffers_max) * tx);
+		move || {
+			let mut tasks = 0;
+			let mut pools = moq_tokio::jemalloc::Pools {
+				bytes: 0,
+				allocated: 0,
+				limit,
+			};
+			for worker in &workers {
+				tasks += worker.tasks();
+				let snapshot = worker.snapshot();
+				pools.bytes += snapshot.rx_pool_bytes + snapshot.tx_pool_bytes;
+				pools.allocated += snapshot.rx_pool_bytes / udp.rx_buffer_len as u64 * rx
+					+ snapshot.tx_pool_bytes / udp.tx_buffer_len as u64 * tx;
+			}
+			(tasks, Some(pools))
+		}
+	}
+
 	/// The certificate every worker presents, for publishing its SHA-256
 	/// fingerprint.
 	///

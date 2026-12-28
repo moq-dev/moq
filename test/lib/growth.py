@@ -14,7 +14,8 @@ which have no heap to report, for their resident set and counters alone.
 
 `judge` fits each process's slope after warm-up with the Theil-Sen estimator, the median of the
 slopes between every pair of samples, which in-flight data swinging between samples (cached
-groups, receive buffers) moves far less than a least-squares fit. It fails naming the process
+groups, receive buffers) moves far less than a least-squares fit. For io_uring, it removes the
+bounded UDP buffer allocations from the live heap before fitting. It fails naming the process
 and measure whose slope exceeds its limit in bytes per second. Descriptor and task counts churn
 in a bounded band instead, so they fail only when the later half's floor rises above the earlier
 half's ceiling by more than their limit, in counts.
@@ -35,16 +36,20 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 READY = "jemalloc heap profiling"
 # How long a process may take to start answering SIGUSR1.
 READY_SECONDS = 30
-# The steady harness also accepts older binary overrides without task counts.
-HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?(?: worker_tasks=(\d+))?")
+# The steady harness also accepts older binary overrides without task counts or pools.
+HEAP = re.compile(
+    r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?(?: worker_tasks=(\d+))?"
+    r"(?: pool_bytes=(\d+))?(?: pool_allocated=(\d+))?(?: pool_limit=(\d+))?"
+)
+POOL_FIELDS = ("pool_bytes", "pool_allocated", "pool_limit")
 # How long a process may take to log its heap after SIGUSR1; it answers on its runtime, so a
 # busy process takes milliseconds.
 ANSWER_SECONDS = 10
 
 
 def heap_lines(text):
-    """Heap bytes and available runtime task counts from each complete report."""
-    fields = ("allocated", "resident", "tasks", "worker_tasks")
+    """Heap bytes, runtime task counts and any UDP pools from each complete report."""
+    fields = ("allocated", "resident", "tasks", "worker_tasks", *POOL_FIELDS)
     return [{key: int(v) for key, v in zip(fields, row) if v} for row in HEAP.findall(ANSI.sub("", text))]
 
 
@@ -192,6 +197,25 @@ def human(rate):
         rate /= 1024
 
 
+def check_pools(label, records, after, entry, failures):
+    """Check the absolute ceiling even during warm-up, before discounting any buffers."""
+    if not any(field in r for r in records for field in POOL_FIELDS):
+        return
+    for field in (*POOL_FIELDS, "allocated"):
+        if any(field not in r for r in records):
+            raise SystemExit(f"error: {label} missing {field} samples")
+    limit = records[0]["pool_limit"]
+    for r in records:
+        if r["pool_limit"] != limit or not 0 <= r["pool_bytes"] <= r["pool_allocated"] <= r["allocated"]:
+            raise SystemExit(f"error: {label} inconsistent pool accounting at {r['t']}s")
+    peak = max(r["pool_allocated"] for r in records)
+    if peak > limit:
+        failures.append(f"{label} pool_allocated peaked at {peak} bytes, over its {limit} byte limit")
+    for field in ("pool_bytes", "pool_allocated"):
+        entry[field] = {"first": after[0][field], "last": after[-1][field]}
+    entry["pool_allocated"].update(peak=peak, limit=limit)
+
+
 def judge(args):
     limits = {}
     for spec in args.max:
@@ -225,10 +249,15 @@ def judge(args):
             )
         span = after[-1]["t"] - after[0]["t"]
         entry = {"samples": len(after), "seconds": span}
+        if "allocated" in limits:
+            check_pools(label, records, after, entry, failures)
         for measure, limit in limits.items():
             if any(measure not in r for r in after):
                 raise SystemExit(f"error: {label} missing {measure} samples after warm-up")
-            points = [(r["t"], r[measure]) for r in after]
+            if measure == "allocated":
+                points = [(r["t"], r["allocated"] - r.get("pool_allocated", 0)) for r in after]
+            else:
+                points = [(r["t"], r[measure]) for r in after]
             slope = theil_sen(points)
             entry[measure] = {"slope": slope, "first": points[0][1], "last": points[-1][1]}
             if measure in COUNTS:

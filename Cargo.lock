@@ -4318,6 +4318,7 @@ dependencies = [
  "tempfile",
  "test-env",
  "thiserror 2.0.24",
+ "tikv-jemalloc-sys",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
