@@ -5,11 +5,11 @@
 Remove the two temporary `kuic` and `moq-auth`/`@moq/auth` rolling-upgrade compatibility shims that shipped to bridge pre-`0.22.4` rollouts and are explicitly marked for deletion at the next version cut, across both Rust and JS (`@moq/auth`) without breaking `0.22.4+ <-> 0.23` rolling upgrades:
 
 1. `kuic`'s legacy 3+5 `FxHasher` CID layout fallback (requiring `0.22.4+` / `kuic 0.1.4+` before upgrading to `0.23`).
-2. `moq-auth` / `@moq/auth`'s pre-`0.22` query-JWT attachment rewrite AND stop writing `peer: true` beside `link` (keeping the `peer` read alias one cycle longer for `0.22` auth servers, matching `/quest/0.23/grant-alias-delete.md`).
+2. `moq-auth` / `@moq/auth`'s pre-`0.22` query-JWT attachment rewrite AND stop writing `peer: true` beside `link` (keeping the `peer` read alias one cycle longer for `0.22` auth servers, matching `/quest/0.24/grant-alias-delete.md`).
 
 Note 2026-12-28 (`moq-net` Rattle redesign): the three former `moq-net`/`@moq/net` shims (relative `?path=room` Unix setup target, capped-recovery `Stall` grace timer, and `lite-06 -> lite-07` relay transit `Dominators` index) are folded directly into [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md) (`wire-lite08.md`, `wire-lite07-compat.md`, `cutover-rs.md`, `cutover-js.md`) so this quest runs immediately in parallel with zero legacy `moq-net` churn.
 
-Non-goals: deleting the `peer` *read* alias before `0.24` (doing so in `0.23` would break `0.22` auth servers talking to `0.23` relays); removing `#[deprecated]` APIs or escaped-slash / boundary-overlap shims already tracked in `/quest/0.23/remove-deprecated-apis.md`; removing the `foo/**` grant alias already tracked in `/quest/0.23/grant-alias-delete.md`; touching `rs/moq-net` or `js/net`.
+Non-goals: deleting the `peer` *read* alias before `0.24` (doing so in `0.23` would break `0.22` auth servers talking to `0.23` relays); removing `#[deprecated]` APIs or escaped-slash / boundary-overlap shims already tracked in `/quest/0.23/remove-deprecated-apis.md`; removing the `foo/**` grant alias already tracked in `/quest/0.24/grant-alias-delete.md`; touching `rs/moq-net` or `js/net`.
 
 ## Plan
 
@@ -21,7 +21,7 @@ Both shims exist solely for rolling upgrades from pre-`0.22.4` releases. `0.22.0
    - `kuic` sits in `version.json` `groups.rust.kuic`; deleting this internal rollout fallback requires no public API change on `kuic`, and bundling it here avoids a standalone `[XS]` PR (its earlier standalone quest was pruned as too small). Relays running `0.22.0..0.22.3` (`kuic 0.1.0..0.1.3`) must step through `0.22.4+` before `0.23` so stateless resets keep validating existing connections during rollout.
 2. **`moq-auth` and `@moq/auth` query-JWT attachment rewrite + step 1 of `peer` removal** (Cross-Package Sync across Rust and JS):
    - `rs/moq-auth/src/serve.rs:533-541`: delete the `(Some(_), None) => query_jwt(request)` rewrite branch so an attached credential without an in-band token fails directly with `Denial::MalformedToken` (`0.22.0+` relays already send attached credentials in `request.token`).
-   - **Two-step `peer` removal (matching `/quest/0.23/grant-alias-delete.md`)**: `0.22`'s `moq-auth` and `@moq/auth` write `peer: true` beside every `link`, and both readers reject unknown fields (`deny_unknown_fields` at `rs/moq-auth/src/wire.rs:361`, `z.strictObject` at `js/auth/src/contract.ts:291`), so deleting the *read* in `0.23` would break `0.22 auth server -> 0.23 relay` cluster links.
+   - **Two-step `peer` removal (matching `/quest/0.24/grant-alias-delete.md`)**: `0.22`'s `moq-auth` and `@moq/auth` write `peer: true` beside every `link`, and both readers reject unknown fields (`deny_unknown_fields` at `rs/moq-auth/src/wire.rs:361`, `z.strictObject` at `js/auth/src/contract.ts:291`), so deleting the *read* in `0.23` would break `0.22 auth server -> 0.23 relay` cluster links.
      - In `0.23` (this quest): stop *writing* `peer: true` in `rs/moq-auth/src/wire.rs:415` (`peer: None`) and `js/auth/src/contract.ts:433` (drop `peer: true` synthesis in `spelled`), update `test/mesh-replay/replay.py:682` to emit `{"link": "peer"}` without `"peer": True`, and update `js/auth/api/*.api.md` and tests.
      - Keep *reading* `peer: Option<bool>` in `rs/moq-auth/src/wire.rs:425-430` and `js/auth/src/contract.ts:368,406,432` during `0.23` so `0.23` relays still accept grants from `0.22` auth servers. Update their comments and add a `quest/0.24/` follow-up in the implementing PR to delete the `peer` read in `0.24`.
 
@@ -35,4 +35,4 @@ Public API: breaking wire/contract change in `moq-auth` and `@moq/auth` (stops e
 ## Related
 
 - [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - sibling `0.23` cleanup for `#[deprecated]`, escaped-slash, and boundary-overlap shims
-- [Delete foo/** grant alias in 0.23](/quest/0.23/grant-alias-delete.md) - sibling two-step `0.23`/`0.24` grant migration in `moq-auth` and `@moq/auth`
+- [Stop reading subtree patterns in grants](/quest/0.24/grant-alias-delete.md) - sibling two-step `0.23`/`0.24` grant migration in `moq-auth` and `@moq/auth`

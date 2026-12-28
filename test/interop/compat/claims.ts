@@ -1,20 +1,14 @@
 import { readFileSync } from "node:fs";
 
-/**
- * A grant member as a prefix. A pattern spells a subtree as `p/**`, the prefix `p`, and `**`, the
- * empty prefix, while a pattern without a wildcard names one exact path, written here as `=p`.
- */
-function prefix(pattern: string): string {
-	if (pattern === "**") return "";
-	if (pattern.endsWith("/**") && !pattern.slice(0, -3).includes("*")) return pattern.slice(0, -3);
-	if (pattern.includes("*")) throw new Error(`a wildcard grant: ${pattern}`);
-	return `=${pattern}`;
+/** TEMPORARY MIGRATION: normalize the subtree patterns 0.22 prints until the 0.24 cut. */
+function prefix(text: string): string {
+	if (text === "**") return "";
+	const bare = text.length > 3 && text.endsWith("/**") ? text.slice(0, -3) : text;
+	if (bare.includes("*")) throw new Error(`a wildcard grant: ${text}`);
+	return bare;
 }
 
-/**
- * The scope a supported Rust CLI printed, each grant as prefixes. Every supported CLI prints the
- * token's JSON payload, spelling each prefix as a subtree pattern.
- */
+/** The scope a supported Rust CLI printed, each grant as prefixes. */
 export function scope(text: string): [string | undefined, string[], string[]] {
 	const claims = JSON.parse(text);
 	const grant = (field: string) => {
@@ -28,7 +22,7 @@ export function scope(text: string): [string | undefined, string[], string[]] {
 /**
  * Verify the scope a compat token grants beneath `compat`: by default the `video` subtree to
  * publish and everything to subscribe, else `publish` and `subscribe`, each a comma-separated
- * list of prefixes. A verifier that read a prefix as one exact path fails it.
+ * list of prefixes.
  */
 export function verify(text: string, publish = "video", subscribe = "") {
 	const expected = ["compat", publish.split(","), subscribe.split(",")];

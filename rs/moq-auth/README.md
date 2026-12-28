@@ -13,9 +13,9 @@ owns its re-check and expiry clock through `due()`, `update()`, and `failed()`.
 
 Grants and claims name paths with prefixes: `foo` covers `foo` and everything
 beneath it, and the empty prefix is everything. A `Prefix` refuses a wildcard
-such as `foo/**` or `*`. Tokens, key scopes, and grants spell each prefix as the
-subtree pattern releases before 0.22 read, `foo/**` or `**`, and read that
-spelling back as the prefix; any other wildcard there is refused. A grant may also name
+such as `foo/**` or `*`. Tokens, key scopes, and grants write bare prefixes.
+For compatibility with 0.22, `publish` and `subscribe` also read `foo/**` as
+`foo` and `**` as `""`. Other wildcards are refused. A grant may also name
 where the session may `dial` and `accept` 1:1 tunnels, and grants, tokens, and
 key scopes where it may `push` tracks and `listen` for them; all four stay bare.
 

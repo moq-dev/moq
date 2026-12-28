@@ -19,7 +19,7 @@ import {
 	UnixSecondsSchema,
 	WireAccessSchema,
 	WirePrefixListSchema,
-	writtenScope,
+	withoutEmpty,
 } from "./wire.ts";
 
 export { type Access, AccessSchema, PrefixListSchema, TokenIdSchema } from "./wire.ts";
@@ -68,11 +68,8 @@ export const ScopeWireSchema = z.strictObject({
  * refused, as is a malformed root (see `Path.validate`). The stricter `Path.signable` applies
  * only where a scope is minted, so keys minted before it still load. Any other field is refused.
  *
- * TEMPORARY MIGRATION (see `wire.ts`): the parsed scope spells each prefix as the subtree pattern
- * a release before 0.22 reads, `foo/**` or `**`, as `GrantSchema` does. So a parsed key, and
- * `Key.public` and `KeySet.public` of any key, write a scope every verifier reads as the same
- * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling. `push` and
- * `listen` stay bare, and an empty one is dropped, since a verifier that predates them refuses the key.
+ * Parsed keys and public keys write bare prefixes. {@link Scope.allows} also reads 0.22
+ * scopes. Empty `push` and `listen` lists are dropped for verifiers that predate them.
  */
 export const ScopeSchema = z.pipe(
 	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
@@ -88,7 +85,7 @@ export const ScopeSchema = z.pipe(
 			}
 		}),
 	),
-	z.transform(writtenScope),
+	z.transform((scope) => withoutEmpty(scope, ["push", "listen"])),
 );
 
 /** A value parsed by {@link ScopeSchema}. */
@@ -200,8 +197,8 @@ export const ClaimsWireSchema = z.strictObject({
  * `root` is optional on the wire: a token scoped to the top-level path omits it, so
  * it defaults to the empty string to match the Rust `moq-auth` crate. Legacy `moq-token`
  * claims read too, each `put`/`get` prefix as the same prefix; signing always
- * writes `publish` and `subscribe`, each prefix spelled as the subtree pattern a release before
- * 0.22 reads (`foo/**`, `**`), and a member spelled that way reads back as its prefix. Any other
+ * writes bare `publish` and `subscribe` prefixes. The subtree patterns 0.22 writes
+ * (`foo/**`, `**`) read as `foo` and `""`. Any other
  * wildcard fails verification. `exp`, `iat`, `nbf`, and `jti` read as `expires`,
  * `issued`, `notBefore`, and `id`. The registered `iss` and `sub` claims are read and
  * dropped; any other field fails verification.
@@ -309,7 +306,7 @@ function authorize(claims: Claims, path: string): Permissions {
 function allows(scope: Scope, claims: Claims): boolean {
 	const covers = (granted: string[] | undefined, requested: string[] | undefined) => {
 		try {
-			// TEMPORARY MIGRATION (see `wire.ts`): a scope spells its prefixes as subtree patterns.
+			// TEMPORARY MIGRATION (see `wire.ts`): a caller may pass a 0.22 scope directly.
 			return prefixes(readPrefixes(granted)).rooted(scope.root).covers(prefixes(requested).rooted(claims.root));
 		} catch {
 			// A root too deep to place the prefixes beneath cannot be granted either way.

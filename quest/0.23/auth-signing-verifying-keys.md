@@ -12,7 +12,7 @@ Non-goals: changing JWT claims or HTTP auth wire JSON, or graduating `moq_auth`'
 
 ## Plan
 
-Decided 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit) and finalized 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduate from a spike into a settled `0.23.0` implementation quest across `rs/moq-auth` and `js/auth` (`@moq/auth`), and fold startup key-file pre-validation in `serve::Server::new` so bad key files (including legacy `/**` scopes when step 2 of [grant-alias-delete](/quest/0.23/grant-alias-delete.md) runs) fail loud with typed `KeyError` rather than masquerading as `Denial::UnknownKey` (rejected: keeping untyped `Key` alongside `SigningKey`/`VerifyingKey`; keeping lazy silent `UnknownKey` swallowing in `serve::Server::new`).
+Decided 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit) and finalized 2026-12-28 (maintainer, `0.23` audit & roadmap plan): ✅ graduate from a spike into a settled `0.23.0` implementation quest across `rs/moq-auth` and `js/auth` (`@moq/auth`), and fold startup key-file pre-validation in `serve::Server::new` so bad key files (including legacy `/**` scopes when step 2 of [grant-alias-delete](/quest/0.24/grant-alias-delete.md) runs) fail loud with typed `KeyError` rather than masquerading as `Denial::UnknownKey` (rejected: keeping untyped `Key` alongside `SigningKey`/`VerifyingKey`; keeping lazy silent `UnknownKey` swallowing in `serve::Server::new`).
 
 Steps:
 
@@ -36,5 +36,5 @@ Public API: breaking in `moq-auth` and `@moq/auth` (`Key`/`KeySet` replaced by `
 
 ## Related
 
-- [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - benefits from `serve::Server::new` loud key validation in step 2
+- [Stop reading subtree patterns in grants](/quest/0.24/grant-alias-delete.md) - benefits from `serve::Server::new` loud key validation in step 2
 - [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - builds on the settled `0.23` `moq-auth` API

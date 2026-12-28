@@ -177,8 +177,8 @@ impl Permissions {
 ///     .with_subscribe([moq_auth::Prefix::all()]);
 /// ```
 ///
-/// Grants are written as `publish` and `subscribe`, each prefix spelled as the subtree
-/// pattern a release before 0.22 reads (`alice/**`, `**`), and read back alike; any
+/// Grants are written as bare prefixes in `publish` and `subscribe`. The subtree
+/// patterns 0.22 writes (`alice/**`, `**`) read as `alice` and `""`. Any
 /// other wildcard fails verification. Legacy `moq-token` claims are read too: each
 /// `put`/`get` entry is the same prefix. A capped role is written as
 /// `{"path": [...], "rate": bps}`, which every older verifier refuses rather than drop

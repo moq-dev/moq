@@ -22,6 +22,7 @@ Every published package maintains a `MIGRATE.md` detailing API and CLI changes p
 ## 0.23 rollout checklist
 
 1. **Upgrade `moq-archive` readers before recorders**: 0.23 recorders write object version 3, which stores every group the source skipped so replays answer it as skipped. Readers need `moq-archive` 0.0.30 or `moq` 0.22.5; older ones refuse version 3 objects. If such a reader still serves a prefix, point the 0.23 recorder at a fresh prefix. Upgraded readers still read version 2 objects, including in a prefix that holds both.
+2. **Upgrade grant readers to at least 0.22 before deploying 0.23 writers.** Tokens, key scopes and auth server responses now write `foo` and `""` for the subtrees that 0.22 wrote as `foo/**` and `**`. Earlier readers treat bare prefixes as exact paths. Both 0.22 and 0.23 accept either spelling, so existing tokens and keys still work.
 
 ## 0.22 rollout checklist
 

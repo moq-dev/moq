@@ -202,10 +202,8 @@ test("a grant round trips and is validated", () => {
 		tier: "websocket",
 		label: "project/key/123",
 	});
-	// TEMPORARY MIGRATION (see `readPrefix` in wire.ts): spelled as a relay before 0.22 reads it,
-	// which parses back to itself.
-	expect(grant.publish).toEqual(["alice/**"]);
-	expect(grant.subscribe).toEqual(["**"]);
+	expect(grant.publish).toEqual(["alice"]);
+	expect(grant.subscribe).toEqual([""]);
 	expect(GrantSchema.parse(grant)).toEqual(grant);
 
 	expect(() => GrantSchema.parse({})).toThrow(/name something/);
@@ -225,7 +223,7 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 	for (const path of ["", ".svc", "a/*", "a\\\\b", deep, long]) {
 		expect(path).toBe(Path.from(path));
 		for (const fields of grants(path)) {
-			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: ["**"], ...fields });
+			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: [""], ...fields });
 		}
 	}
 	for (const path of ["/a", "a/", "a//b", "a\\b", "a\\", "a\\/", "a\\//b", "\ud800", `${deep}/b`, `${long}b`]) {
@@ -239,10 +237,7 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 test("a capped grant is typed as the relay reads it", () => {
 	// Typed, so a server cannot put the cap anywhere the relay would skip it.
 	const grant: Grant = { publish: { path: ["alice"], rate: 8_000_000 }, subscribe: [""] };
-	expect(GrantSchema.parse(JSON.parse(JSON.stringify(grant)))).toEqual({
-		publish: { path: ["alice/**"], rate: 8_000_000 },
-		subscribe: ["**"],
-	});
+	expect(GrantSchema.parse(JSON.parse(JSON.stringify(grant)))).toEqual(grant);
 	// A cap alone names nothing.
 	expect(() => GrantSchema.parse({ publish: { path: [], rate: 8000 } })).toThrow(/name something/);
 });
@@ -250,16 +245,16 @@ test("a capped grant is typed as the relay reads it", () => {
 test("hidden exclusions nest under publish, written as the Rust crate writes them", () => {
 	const parse = (publish: unknown) => GrantSchema.parse({ publish }).publish;
 	expect(parse({ path: [""], exclude_hidden: ["robot/d"] })).toEqual({
-		path: ["**"],
-		exclude_hidden: ["robot/d/**"],
+		path: [""],
+		exclude_hidden: ["robot/d"],
 	});
 	expect(parse({ path: [""], exclude_hidden: ["robot/d/**"], rate: 8000 })).toEqual({
-		path: ["**"],
+		path: [""],
 		rate: 8000,
-		exclude_hidden: ["robot/d/**"],
+		exclude_hidden: ["robot/d"],
 	});
-	// Neither capped nor excluding: the list a relay before 0.22 reads.
-	expect(parse({ path: [""], exclude_hidden: [] })).toEqual(["**"]);
+	// Neither capped nor excluding, so only the list is written.
+	expect(parse({ path: [""], exclude_hidden: [] })).toEqual([""]);
 	for (const grant of [
 		{ publish: { path: [""] } },
 		{ publish: [""], exclude_hidden: ["robot/d"] },
@@ -294,16 +289,16 @@ test("a push-only grant is useful, spelled as the Rust crate writes it", () => {
 		expect(GrantSchema.parse(grant)).toEqual(grant);
 	}
 	// An older relay refuses even an empty verb, so parsing drops it.
-	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a/**"] });
+	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a"] });
 });
 
 test("grant metadata passes through as given, and a refusal never echoes it", () => {
 	const metadata = JSON.parse('{"user":"alice","__proto__":"kept"}');
 	expect(JSON.stringify(GrantSchema.parse({ publish: [""], metadata }))).toBe(
-		'{"publish":["**"],"metadata":{"user":"alice","__proto__":"kept"}}',
+		'{"publish":[""],"metadata":{"user":"alice","__proto__":"kept"}}',
 	);
 	// A relay that predates the field refuses even an empty set, so parsing drops it.
-	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: ["**"] });
+	expect(GrantSchema.parse({ publish: [""], metadata: {} })).toEqual({ publish: [""] });
 
 	for (const bad of [
 		"secret",
@@ -338,7 +333,7 @@ test("peer is a temporary alias that must agree with link", () => {
 		],
 		[{ peer: false }, {}],
 	] as const) {
-		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: ["**"], ...read });
+		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: [""], ...read });
 	}
 	expect(() => GrantSchema.parse({ publish: [""], link: "upstream", peer: false })).toThrow(/not a peer/);
 });

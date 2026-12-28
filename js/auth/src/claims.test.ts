@@ -29,8 +29,7 @@ test("claims read legacy put/get prefixes as the same prefixes", () => {
 	const claims = ClaimsSchema.parse({ root: "demo", put: ["alice", "/a//b/"], get: "" });
 	expect(claims.publish).toEqual(["alice", "a/b"]);
 	expect(claims.subscribe).toEqual([""]);
-	// TEMPORARY MIGRATION (see `writtenScope` in wire.ts): a parsed scope is spelled as written.
-	expect(ScopeSchema.parse({ root: "demo", put: ["room"] }).publish).toEqual(["room/**"]);
+	expect(ScopeSchema.parse({ root: "demo", put: ["room"] }).publish).toEqual(["room"]);
 });
 
 // TEMPORARY MIGRATION (see `readPrefix` in wire.ts): released signers and auth servers spell a
@@ -46,11 +45,12 @@ test("every grant reads a subtree pattern as its prefix", () => {
 			path: [prefix],
 			rate: 8000,
 		});
-		// A parsed scope and grant spell their prefixes as written, which parses back the same.
-		const written = [prefix ? `${prefix}/**` : "**"];
-		expect(ScopeSchema.parse({ subscribe: [text] }).subscribe, text).toEqual(written);
-		expect(ScopeSchema.parse({ subscribe: [prefix] }).subscribe, text).toEqual(written);
-		expect(GrantSchema.parse({ publish: [text] }).publish, text).toEqual(written);
+		expect(ScopeSchema.parse({ subscribe: [text] }).subscribe, text).toEqual([prefix]);
+		expect(ScopeSchema.parse({ subscribe: [prefix] }).subscribe, text).toEqual([prefix]);
+		expect(GrantSchema.parse({ publish: [text], subscribe: [text] }), text).toEqual({
+			publish: [prefix],
+			subscribe: [prefix],
+		});
 	}
 });
 
@@ -99,26 +99,23 @@ test("claims refuse mixed encodings and wildcard legacy prefixes", () => {
 	expect(() => ScopeSchema.parse({ root: "demo", put: "room" })).toThrow();
 });
 
-// TEMPORARY MIGRATION (see `readPrefix` in wire.ts): spelled as the subtree patterns a release
-// before 0.22 reads.
 test("grants are written as publish and subscribe, never legacy put and get", () => {
 	expect(encodeGrants({ root: "live", publish: ["camera1"], subscribe: [""] })).toEqual({
 		root: "live",
-		publish: ["camera1/**"],
-		subscribe: ["**"],
+		publish: ["camera1"],
+		subscribe: [""],
 	});
 	expect(encodeGrants({ root: "live", publish: ["camera1"], subscribe: [] })).toEqual({
 		root: "live",
-		publish: ["camera1/**"],
+		publish: ["camera1"],
 	});
-	// Nothing lies beneath a prefix of the most segments a path holds, so it is written as its literal.
 	const deepest = Array(32).fill("a").join("/");
 	expect(encodeGrants({ publish: [deepest] })).toEqual({ publish: [deepest] });
 	expect(ClaimsSchema.parse(encodeGrants({ publish: [deepest] })).publish).toEqual([deepest]);
 });
 
 test("claims read the registered names and write them back", () => {
-	const wire = { root: "live", publish: ["**"], exp: 4102444800, iat: 1, nbf: 2, jti: "abc-123" };
+	const wire = { root: "live", publish: [""], exp: 4102444800, iat: 1, nbf: 2, jti: "abc-123" };
 	const claims = ClaimsSchema.parse(wire);
 	expect(claims).toEqual({
 		root: "live",
@@ -233,7 +230,6 @@ test("shared rate vectors parse and re-encode like Rust", async () => {
 
 test("a capped role keeps its cap in the role and never encodes as a prefix", () => {
 	for (const role of ["publish", "subscribe"] as const) {
-		// Subtrees alone would be written as legacy prefixes, which a cap must not be.
 		const claims = ClaimsSchema.parse({
 			publish: ["alice"],
 			subscribe: [""],
@@ -243,7 +239,7 @@ test("a capped role keeps its cap in the role and never encodes as a prefix", ()
 		const encoded = encodeGrants(claims);
 		expect(encoded).not.toHaveProperty("put");
 		expect(encoded).not.toHaveProperty("get");
-		expect(encoded[role]).toEqual({ path: ["alice/**"], rate: 8000 });
+		expect(encoded[role]).toEqual({ path: ["alice"], rate: 8000 });
 	}
 	expect(() => ClaimsSchema.parse({ publish: { path: [""], rate: 0 } })).toThrow(/rate must be a positive integer/);
 });
@@ -281,8 +277,8 @@ test("every role stands alone", () => {
 
 test("push and listen are written bare, and never when empty", () => {
 	const claims = ClaimsSchema.parse({ root: "live", publish: ["a"], push: ["in"], listen: [""] });
-	expect(JSON.stringify(encodeClaims(claims))).toBe('{"root":"live","push":["in"],"listen":[""],"publish":["a/**"]}');
+	expect(JSON.stringify(encodeClaims(claims))).toBe('{"root":"live","push":["in"],"listen":[""],"publish":["a"]}');
 	const empty = { publish: ["a"], push: [], listen: [] };
-	expect(encodeClaims(ClaimsSchema.parse(empty))).toEqual({ publish: ["a/**"] });
-	expect(ScopeSchema.parse(empty)).toEqual({ root: "", publish: ["a/**"] });
+	expect(encodeClaims(ClaimsSchema.parse(empty))).toEqual({ publish: ["a"] });
+	expect(ScopeSchema.parse(empty)).toEqual({ root: "", publish: ["a"] });
 });

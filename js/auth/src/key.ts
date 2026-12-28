@@ -5,7 +5,7 @@ import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
 import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
-import { boundToken, encodeClaims, writtenScope } from "./wire.ts";
+import { boundToken, encodeClaims } from "./wire.ts";
 
 /**
  * A validated key identifier (kid). At most 128 alphanumeric, hyphen, or underscore characters.
@@ -164,9 +164,8 @@ function toPublic(key: Key): PublicKey {
 	const copy: Record<string, unknown> = structuredClone(key);
 	for (const field of PRIVATE_FIELDS) delete copy[field];
 	copy.key_ops = ["verify"];
-	// TEMPORARY MIGRATION (see `wire.ts`): a scope typed by hand is spelled as a parsed one is, so
-	// a published key reads as the same subtrees as the tokens it verifies.
-	if (key.scope) copy.scope = writtenScope(key.scope);
+	// A caller may pass a 0.22 scope directly. Publish it with bare prefixes too.
+	if (copy.scope) copy.scope = ScopeSchema.parse(copy.scope);
 	return copy as PublicKey;
 }
 

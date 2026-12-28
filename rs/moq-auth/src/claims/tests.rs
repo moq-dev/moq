@@ -115,19 +115,17 @@ fn authorize_names_what_the_path_missed() {
 	assert!(matches!(err, crate::Error::NoAccess(_)), "{err}");
 }
 
-/// TEMPORARY MIGRATION (see `wire::alias`): prefixes are written as the subtree patterns a
-/// release before 0.22 reads.
 #[test]
-fn grants_are_written_as_subtree_patterns() {
+fn grants_are_written_as_bare_prefixes() {
 	let mut token = claims("live", &["camera1"], &["camera1", "camera2"]);
 	for (id, json) in [
 		(
 			None,
-			r#"{"root":"live","publish":["camera1/**"],"subscribe":["camera1/**","camera2/**"]}"#,
+			r#"{"root":"live","publish":["camera1"],"subscribe":["camera1","camera2"]}"#,
 		),
 		(
 			Some("abc-123"),
-			r#"{"root":"live","publish":["camera1/**"],"subscribe":["camera1/**","camera2/**"],"jti":"abc-123"}"#,
+			r#"{"root":"live","publish":["camera1"],"subscribe":["camera1","camera2"],"jti":"abc-123"}"#,
 		),
 	] {
 		token.id = id.map(|id| crate::TokenId::decode(id).unwrap());
@@ -135,8 +133,8 @@ fn grants_are_written_as_subtree_patterns() {
 		assert_eq!(serde_json::from_str::<Claims>(json).unwrap(), token);
 	}
 	for (subscribe, json) in [
-		(&[""][..], r#"{"root":"demo","publish":["room/**"],"subscribe":["**"]}"#),
-		(&[], r#"{"root":"demo","publish":["room/**"]}"#),
+		(&[""][..], r#"{"root":"demo","publish":["room"],"subscribe":[""]}"#),
+		(&[], r#"{"root":"demo","publish":["room"]}"#),
 	] {
 		let scope = Scope {
 			root: "demo".into(),
@@ -295,7 +293,7 @@ fn push_and_listen_are_written_bare() {
 	let token = claims("live", &["a"], &[])
 		.with_push(prefixes(&["in"]))
 		.with_listen(prefixes(&[""]));
-	let json = r#"{"root":"live","publish":["a/**"],"push":["in"],"listen":[""]}"#;
+	let json = r#"{"root":"live","publish":["a"],"push":["in"],"listen":[""]}"#;
 	assert_eq!(serde_json::to_string(&token).unwrap(), json);
 	assert_eq!(serde_json::from_str::<Claims>(json).unwrap(), token);
 }

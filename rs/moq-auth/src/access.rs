@@ -54,18 +54,6 @@ pub(crate) struct Capped<P> {
 }
 
 impl Access {
-	/// Write the role in its wire shape, with `path` standing in for its prefix list.
-	pub(crate) fn serialize_as<P: Serialize, S: serde::Serializer>(
-		&self,
-		path: P,
-		serializer: S,
-	) -> Result<S::Ok, S::Error> {
-		match self.rate {
-			None => path.serialize(serializer),
-			Some(rate) => Capped { path, rate }.serialize(serializer),
-		}
-	}
-
 	/// Read the role from its wire shape, its prefix list read as `P`.
 	pub(crate) fn deserialize_as<'de, P, D>(deserializer: D) -> Result<Self, D::Error>
 	where
@@ -100,7 +88,11 @@ impl Access {
 
 impl Serialize for Access {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		self.serialize_as(&self.path, serializer)
+		let path = &self.path;
+		match self.rate {
+			None => path.serialize(serializer),
+			Some(rate) => Capped { path, rate }.serialize(serializer),
+		}
 	}
 }
 

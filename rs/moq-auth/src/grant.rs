@@ -27,9 +27,8 @@ const MAX_METADATA_BYTES: usize = 4096;
 /// later may narrow the grant, and reading past it would widen the session. A server
 /// tells which fields a relay reads from [`Request::relay`](crate::Request::relay).
 ///
-/// Each `publish` and `subscribe` prefix is written as the subtree pattern a relay before
-/// 0.22 reads (`alice/**`, `**`), and read back alike, as [`Claims`](crate::Claims) are.
-/// `dial`, `accept`, `push`, and `listen` stay bare, since no such relay reads them.
+/// All roles write bare prefixes. As in [`Claims`](crate::Claims), `publish` and
+/// `subscribe` also read the subtree patterns 0.22 writes (`alice/**`, `**`).
 // Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
@@ -440,9 +439,9 @@ mod tests {
 		assert_eq!(json["revalidate"], 60);
 		assert_eq!(
 			json["publish"],
-			serde_json::json!({"path": ["alice/**"], "rate": 8_000_000, "exclude_hidden": ["alice/robot/**"]})
+			serde_json::json!({"path": ["alice"], "rate": 8_000_000, "exclude_hidden": ["alice/robot"]})
 		);
-		assert_eq!(json["subscribe"], serde_json::json!(["**"]));
+		assert_eq!(json["subscribe"], serde_json::json!([""]));
 		assert_eq!(json["link"], "upstream");
 		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
 	}
@@ -453,7 +452,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
 		);
 	}
 
@@ -490,7 +489,7 @@ mod tests {
 		grant.link = Some(Link::Peer);
 		assert_eq!(
 			serde_json::to_string(&grant).unwrap(),
-			r#"{"publish":["**"],"link":"peer","peer":true}"#
+			r#"{"publish":[""],"link":"peer","peer":true}"#
 		);
 	}
 
@@ -507,14 +506,14 @@ mod tests {
 				.clone()
 		};
 		let all = || Publish::new(prefixes(&[""]));
-		assert_eq!(write(all()), serde_json::json!(["**"]));
+		assert_eq!(write(all()), serde_json::json!([""]));
 		assert_eq!(
 			write(all().with_exclude_hidden(prefixes(&["robot/d"]))),
-			serde_json::json!({"path": ["**"], "exclude_hidden": ["robot/d/**"]})
+			serde_json::json!({"path": [""], "exclude_hidden": ["robot/d"]})
 		);
 		assert_eq!(
 			write(all().with_rate(crate::Rate::from_bps(8000).unwrap())),
-			serde_json::json!({"path": ["**"], "rate": 8000})
+			serde_json::json!({"path": [""], "rate": 8000})
 		);
 
 		// A bare prefix and its subtree pattern read alike, as built in process.
@@ -618,14 +617,14 @@ mod tests {
 		let mut grant = Grant::new(Prefixes::default(), prefixes(&[""]));
 		grant.mounts.insert(".svc".into(), ".svc/pid".into());
 		let json = serde_json::to_string(&grant).unwrap();
-		assert_eq!(json, r#"{"subscribe":["**"],"mounts":{".svc":".svc/pid"}}"#);
+		assert_eq!(json, r#"{"subscribe":[""],"mounts":{".svc":".svc/pid"}}"#);
 		assert_eq!(serde_json::from_str::<Grant>(&json).unwrap(), grant);
 	}
 
 	#[test]
 	fn empty_fields_are_omitted_and_defaulted() {
 		let grant = Grant::new(prefixes(&[""]), Prefixes::default());
-		assert_eq!(serde_json::to_string(&grant).unwrap(), r#"{"publish":["**"]}"#);
+		assert_eq!(serde_json::to_string(&grant).unwrap(), r#"{"publish":[""]}"#);
 		assert_eq!(serde_json::from_str::<Grant>(r#"{"publish":[""]}"#).unwrap(), grant);
 	}
 

@@ -46,7 +46,7 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 - [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/parked/auth-ml-dsa.md) - parked post-quantum crypto surface (crypto stays hand-written outside `rattle/moq_auth`)
 
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue
-- [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - modifies `wire.rs` / `wire.ts` if landed before or after cutover
+- [Stop reading subtree patterns in grants](/quest/0.24/grant-alias-delete.md) - modifies `wire.rs` / `wire.ts` if landed before or after cutover
 
 ## Hosts
 

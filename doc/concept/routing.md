@@ -30,7 +30,7 @@ Suppose two local relays (`local-a` and `local-b`) sit behind a firewall with no
 Each local relay dials out to the CDN. The CDN's auth server admits it as a peer scoped to `tenant-a`:
 
 ```json
-{ "publish": ["**"], "subscribe": ["**"], "root": "tenant-a", "link": "peer" }
+{ "publish": [""], "subscribe": [""], "root": "tenant-a", "link": "peer" }
 ```
 
 On `local-a`, mark the CDN link `upstream` and root it at `tenant-a` so paths match on both sides:

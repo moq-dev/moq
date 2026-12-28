@@ -9,8 +9,9 @@ contract, the relay flags, and worked examples, see the
 Grants and claims name paths with prefixes from `@moq/net/prefix`: `foo` is `foo`
 and everything beneath it, and the empty prefix `""` is everything. Signing takes
 no wildcard, so `foo/**`, `**`, and `cam-*` are refused. Tokens, a parsed key's
-scope, `Key.public`, and `GrantSchema`'s output spell each prefix as the subtree
-pattern releases before 0.22 read, `foo/**` or `**`, and read that spelling back. A role is an `Access`:
+scope, `Key.public`, and `GrantSchema`'s output use bare prefixes.
+For compatibility with 0.22, `publish` and `subscribe` also read `foo/**` as
+`foo` and `**` as `""`. A role is an `Access`:
 its prefixes, or `{"path": [...], "rate": bps}` with a bitrate cap, read and
 written as it is. A grant's `publish` is a `Publish`, whose object form may also name
 `exclude_hidden` prefixes beneath which the session publishes no hidden path. A grant may

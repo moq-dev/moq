@@ -18,7 +18,6 @@ import {
 	WireAccessSchema,
 	WirePublishSchema,
 	withoutEmpty,
-	writtenAccess,
 	writtenPublish,
 } from "./wire.ts";
 
@@ -99,9 +98,6 @@ export const TransportSchema = z.pipe(
 );
 /** A value parsed by {@link TransportSchema}. */
 export type Transport = z.infer<typeof TransportSchema>;
-
-// TEMPORARY MIGRATION: a grant's role, read through the alias and spelled as a release before 0.22 reads it.
-const WrittenAccessSchema = z.pipe(WireAccessSchema, z.transform(writtenAccess));
 
 /**
  * What an auth server's grant lets a session publish: prefixes, or an object of a `path` list
@@ -318,7 +314,7 @@ const GrantWireSchema = z.strictObject({
 	/** What the session may publish, relative to the root; see {@link PublishSchema}. */
 	publish: z.optional(PublishSchema),
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
-	subscribe: z.optional(WrittenAccessSchema),
+	subscribe: z.optional(WireAccessSchema),
 	/**
 	 * Where the session may dial 1:1 tunnels, as prefixes relative to the root. Never implied by
 	 * `publish` or `subscribe`, and written as bare prefixes (`svc`, never `svc/**`).
@@ -406,11 +402,8 @@ const GrantWireSchema = z.strictObject({
  * the grant, and a reader that skipped it would widen the session. Read the request's
  * `relay` before sending a field newer than the relay that asks.
  *
- * TEMPORARY MIGRATION: parsing spells each `publish` and `subscribe` prefix as the subtree
- * pattern a relay before 0.22 reads (`foo/**`, `**`), and reads one spelled that way back as its
- * prefix, while `dial`, `accept`, `push`, and `listen` stay bare and refuse it, so answer with
- * the parsed grant: such a relay reads a bare `foo` as the one path `foo`. Any other wildcard
- * is refused. Removed with `readPrefix` in `wire.ts` over the next two version migrations.
+ * All roles write bare prefixes. For compatibility with 0.22, `publish` and `subscribe`
+ * also read `foo/**` as `foo` and `**` as `""`. Other wildcards are refused.
  *
  * TEMPORARY(0.22): parsing reads a legacy `peer: true` as `link: "peer"`, and writes `peer: true`
  * beside any `link` for a relay before 0.22, as the Rust crate does; `peer: false` alone is dropped.

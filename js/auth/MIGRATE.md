@@ -2,6 +2,19 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Tokens, key scopes, and grants write bare prefixes
+
+Upgrade readers to at least 0.22 before deploying 0.23 writers. Earlier readers take
+bare prefixes as exact paths. `Key.sign`, `Key.public`, `ScopeSchema`, and `GrantSchema`
+now write `alice` for its subtree and `""` for everything under the root. A typed
+`Grant` or key with bare prefixes can be serialized directly.
+
+0.22 and 0.23 read both spellings. Existing tokens and keys still work. Before 0.24,
+replace `alice/**` with `alice` and `**` with `""` in key scopes and auth server responses,
+and reissue any tokens with those spellings that will still be valid then.
+
 ## 0.2 -> 0.22
 
 ### Auth roles are prefixes, with an optional bitrate cap

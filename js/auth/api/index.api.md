@@ -176,16 +176,10 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 	push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
 	revalidate: ZodMiniOptional<ZodMiniInt>;
 	root: ZodMiniOptional<ZodMiniString<string>>;
-	subscribe: ZodMiniOptional<ZodMiniPipe<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
+	subscribe: ZodMiniOptional<ZodMiniUnion<readonly [ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>, ZodMiniObject<{
 		path: ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>;
 		rate: ZodMiniNumber<number>;
-	}, $strict>]>, ZodMiniTransform<string[] | {
-		path: string[];
-		rate: number;
-	}, string[] | {
-		path: string[];
-		rate: number;
-	}>>>;
+	}, $strict>]>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strict>, ZodMiniTransform<{
 	accept?: string[] | undefined;

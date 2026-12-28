@@ -401,11 +401,11 @@ async fn test_legacy_scoped_key_signs_within_its_prefixes() {
 	assert!(key.verify(&key.sign(&inside).unwrap()).is_ok());
 	assert!(matches!(key.sign(&outside), Err(crate::Error::ScopeExceeded)));
 
-	// Written back as the subtree pattern every release reads it as (`wire::alias`).
+	// Written back with the current role name and the same bare prefix.
 	assert!(
 		serde_json::to_string(&key)
 			.unwrap()
-			.contains(r#""scope":{"root":"demo","publish":["room/**"]}"#)
+			.contains(r#""scope":{"root":"demo","publish":["room"]}"#)
 	);
 }
 

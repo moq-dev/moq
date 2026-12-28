@@ -10,9 +10,8 @@
  *
  * Grants and claims name paths with prefixes from `@moq/net/prefix`, re-exported here:
  * `foo` is `foo` and everything beneath it, and the empty prefix is everything. Signing
- * takes no wildcard: `foo/**` and `**` are refused, written `foo` and `""` instead. Until the
- * next two version migrations, a token, key scope, or parsed grant spells each prefix as the
- * subtree pattern releases before 0.22 read, `foo/**` or `**`, and reads that spelling back.
+ * takes no wildcard. Tokens, key scopes and grants write bare prefixes. For compatibility
+ * with 0.22, `publish` and `subscribe` also read `foo/**` as `foo` and `**` as `""`.
  *
  * @module
  */

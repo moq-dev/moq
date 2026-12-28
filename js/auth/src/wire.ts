@@ -5,8 +5,8 @@
  * `put` and `get`, which are still read as the same prefixes. A role with a bitrate cap is
  * written as an object, `{"path": [...], "rate": bps}`, which every older reader refuses
  * rather than drop the cap. `push` and `listen` are bare prefix lists: no older reader knows
- * them, and none takes a cap. Until the version migrations {@link readPrefix} names, a prefix
- * is written and read as the subtree pattern releases before 0.22 spell it. Must stay in
+ * them, and none takes a cap. Prefixes are written bare. {@link readPrefix} also reads the
+ * subtree patterns 0.22 writes. Must stay in
  * lockstep with `wire.rs` in the Rust `moq-auth` crate.
  *
  * @module
@@ -57,18 +57,9 @@ export const PrefixListSchema = z
 	.check(boundedList);
 
 /**
- * TEMPORARY MIGRATION: the prefix a grant member names, as releases before 0.22 spell it.
- * Mirrors `alias` in the Rust crate's `wire.rs`.
- *
- * Those releases read a member as a pattern: a bare `foo` is the one path `foo`, and `""` the
- * root alone. So every list one of them reads, in a token, a key scope, or an auth server's
- * grant, is written as the same subtrees in pattern form ({@link written}), and a member
- * spelled that way, `foo/**` or `**`, reads back as its prefix. Any other wildcard is still
- * refused, and nothing else takes the alias: `Key.sign`'s claims and the CLI's flags stay strict.
- *
- * Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first version migration after
- * 0.22 writes bare prefixes, and the one after it deletes the read, once tokens and key scopes
- * minted with `/**` have expired or been re-minted.
+ * TEMPORARY MIGRATION: 0.22 writes `foo/**` and `**` in tokens, key scopes and grants.
+ * Read those as bare prefixes until 0.24 (`quest/0.24/grant-alias-delete.md`).
+ * Signing and CLI flags stay strict. Mirrors `alias` in the Rust crate's `wire.rs`.
  */
 function readPrefix(text: string): Prefix {
 	const head = text === "**" ? "" : text.length > 3 && text.endsWith("/**") ? text.slice(0, -3) : text;
@@ -79,19 +70,6 @@ function readPrefix(text: string): Prefix {
 /** TEMPORARY MIGRATION (see {@link readPrefix}): the prefixes a list names, in either spelling. */
 export function readPrefixes(texts: readonly string[] | undefined): string[] {
 	return (texts ?? []).map((text) => readPrefix(text).text);
-}
-
-/**
- * TEMPORARY MIGRATION (see {@link readPrefix}): each prefix spelled as the subtree pattern a release
- * before 0.22 reads, `foo/**` or `**`, from either spelling. A prefix as deep as a path may be is its
- * literal, which a release reads as that one path: nothing lies beneath it.
- */
-function written(texts: readonly string[]): string[] {
-	return texts.map((text) => {
-		const prefix = readPrefix(text);
-		if (prefix.isEmpty) return "**";
-		return prefix.segments.length === MAX_SEGMENTS ? prefix.text : `${prefix.text}/**`;
-	});
 }
 
 /**
@@ -167,11 +145,6 @@ export const CappedWireSchema = z.strictObject({
 /** TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes. */
 export const WireAccessSchema = z.union([WirePrefixListSchema, CappedWireSchema]);
 
-/** TEMPORARY MIGRATION (see {@link readPrefix}): `access` with each prefix spelled as {@link written} does. */
-export function writtenAccess(access: Access): Access {
-	return Array.isArray(access) ? written(access) : { ...access, path: written(access.path) };
-}
-
 /**
  * A grant's publish role in its object form, as an auth server spells it. `corpus.test.ts` checks
  * its keys against the corpus `fields` list Rust checks too.
@@ -201,38 +174,18 @@ export const WirePublishSchema = z.union([
 type WirePublish = z.output<typeof WirePublishSchema>;
 
 /**
- * TEMPORARY MIGRATION (see {@link readPrefix}): `publish` with each prefix spelled as
- * {@link written} does, written as the Rust crate writes it: a list unless capped or excluding,
- * and each of `rate` and `exclude_hidden` only when set.
+ * Write a list unless capped or excluding, and each of `rate` and `exclude_hidden` only when set.
  */
 export function writtenPublish(publish: WirePublish): WirePublish {
-	if (Array.isArray(publish)) return written(publish);
+	if (Array.isArray(publish)) return publish;
 	const { path, rate, exclude_hidden } = publish;
 	const excluding = exclude_hidden !== undefined && exclude_hidden.length > 0;
-	if (rate === undefined && !excluding) return written(path);
+	if (rate === undefined && !excluding) return path;
 	return {
-		path: written(path),
+		path,
 		...(rate !== undefined && { rate }),
-		...(excluding && { exclude_hidden: written(exclude_hidden) }),
+		...(excluding && { exclude_hidden }),
 	};
-}
-
-/**
- * TEMPORARY MIGRATION (see {@link readPrefix}): a key scope with each prefix spelled as
- * {@link written} does, so a key's JWK reads as the same subtrees as the tokens it signs.
- */
-export function writtenScope<
-	T extends { publish?: string[]; subscribe?: string[]; push?: string[]; listen?: string[] },
->(scope: T): T {
-	const { publish, subscribe } = scope;
-	return withoutEmpty(
-		{
-			...scope,
-			...(publish && { publish: written(publish) }),
-			...(subscribe && { subscribe: written(subscribe) }),
-		},
-		["push", "listen"],
-	);
 }
 
 /** `value` without each of `fields` that is empty, for fields an older reader refuses even then. */
@@ -298,16 +251,12 @@ export function decodeGrants<T extends WireGrants>(wire: T, ctx: { issues: unkno
 	}
 }
 
-/**
- * Omit a role that grants nothing and carries no cap, as both libraries write it, and spell the
- * rest as {@link writtenAccess} does. `push` and `listen` stay bare.
- */
+/** Omit a role that grants nothing and carries no cap, as both libraries write it. */
 export function encodeGrants<T extends { publish?: Access; subscribe?: Access; push?: string[]; listen?: string[] }>(
 	grants: T,
 ): Omit<T, "publish" | "subscribe"> & { publish?: Access; subscribe?: Access } {
 	const { publish, subscribe, ...rest } = withoutEmpty(grants, ["push", "listen"]);
-	const kept = (access: Access | undefined) =>
-		access !== undefined && (!Array.isArray(access) || access.length > 0) ? writtenAccess(access) : undefined;
+	const kept = (access: Access | undefined) => (Array.isArray(access) && !access.length ? undefined : access);
 	const pub = kept(publish);
 	const sub = kept(subscribe);
 	return { ...rest, ...(pub && { publish: pub }), ...(sub && { subscribe: sub }) };

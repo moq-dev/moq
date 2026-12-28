@@ -2,6 +2,15 @@
 
 How to update your invocation and config for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `moq auth` writes bare prefixes
+
+Upgrade readers to at least 0.22 before deploying 0.23 writers. `generate`, `sign`,
+`verify`, and `serve` now write `alice` and `""` where 0.22 wrote `alice/**` and `**`.
+Both releases read either spelling as the same subtree. The flags are unchanged.
+See the [moq-auth migration guide](../moq-auth/MIGRATE.md) for existing tokens and keys.
+
 ## 0.22.8 -> 0.22.9
 
 ### `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start ([#13631](https://github.com/moq-dev/moq/pull/13631))
