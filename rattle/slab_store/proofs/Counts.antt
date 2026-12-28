@@ -1,0 +1,204 @@
+-- `store.rt` counts exactly the slabs that have readers.
+from RattleGenerated.Prelude use ThisTarget
+mod Counts ⦃this_target : ThisTarget⦄ where
+
+from Rattle.slab_store.crate.needs use
+    store-impl-StreamSlab-extend-invariant_of-self-then-published-len-goal,
+    store-impl-StreamSlab-extend-invariant_of-self-2-goal,
+    store-impl-StreamSlab-slice-invariant_of-self-then-readers-eq0-goal,
+    store-impl-StreamSlab-slice-invariant_of-self-in_err-offset-goal,
+    store-impl-StreamSlab-slice-invariant_of-self-in_err-readers-goal,
+    store-impl-StreamSlab-slice-invariant_of-self-2-goal,
+    store-impl-StreamSlab-release-invariant_of-self-then-readers-ne1-goal,
+    store-impl-StreamSlab-release-invariant_of-self-2-goal,
+    store-impl-StreamSlab-tail-invariant_of-self-goal,
+    store-impl-StreamSlab-publish-invariant_of-self-then-room-count-goal,
+    store-impl-StreamSlab-publish-invariant_of-self-in_err-readers-goal,
+    store-impl-StreamSlab-publish-invariant_of-self-2-goal,
+    store-impl-StreamSlab-write-invariant_of-self-goal,
+    store-impl-StreamSlab-discard-invariant_of-self-then-readers-ne0-goal,
+    store-impl-StreamSlab-discard-invariant_of-self-2-goal,
+    store-impl-StreamSlab-empty-invariant_of-self-then-readers-ne0-goal,
+    store-impl-StreamSlab-empty-invariant_of-self-else-zeros-goal,
+    store-impl-StreamSlab-empty-invariant_of-self-2-goal,
+    store-impl-StreamSlab-vacant-invariant_of-self-2-goal
+from Rattle.slab_store.specs.Lemmas.Lending use indexed, lent
+from Rattle.slab_store.crate.proofs.Readers use Counted, as_many, counted_one, not_all, one, one_more, recounted
+from Rattle.slab_store.specs use in_use
+from Rattle.slab_store.types use store-Slab
+from RattleGenerated.Prelude use None, Option, Some, inl, inr, length, refl, ℕ, [], ◌∷◌, ◌-◌, ◌+◌, ◌++◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub store-impl-StreamSlab-extend-invariant_of-self-then-published-len {𝓁} : store-impl-StreamSlab-extend-invariant_of-self-then-published-len-goal {𝓁}
+store-impl-StreamSlab-extend-invariant_of-self-then-published-len known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (elim known.after-if-published-offset-2.branch [ inl way ↦ ap (λ (it : store-Slab). it.readers) way.end-slab | inr way ↦ ap (λ (it : store-Slab). it.readers) way.end-slab ]) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-extend-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-extend-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-extend-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (known.write-count.ensures.readers) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-slice-invariant_of-self-then-readers-eq0 {𝓁} : store-impl-StreamSlab-slice-invariant_of-self-then-readers-eq0-goal {𝓁}
+store-impl-StreamSlab-slice-invariant_of-self-then-readers-eq0 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-slice-invariant_of-self-in_err-offset {𝓁} : store-impl-StreamSlab-slice-invariant_of-self-in_err-offset-goal {𝓁}
+store-impl-StreamSlab-slice-invariant_of-self-in_err-offset known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-slice-invariant_of-self-in_err-readers {𝓁} : store-impl-StreamSlab-slice-invariant_of-self-in_err-readers-goal {𝓁}
+store-impl-StreamSlab-slice-invariant_of-self-in_err-readers known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-slice-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-slice-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-slice-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let more : t.readers ≡ s.readers + 1 = grind in
+    let ones : one t ≡ one s = grind only (more, known.if-readers-eq0.is) in
+    let counted = recounted _ _ _ _ _ _ _ is (omega ones) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-release-invariant_of-self-then-readers-ne1 {𝓁} : store-impl-StreamSlab-release-invariant_of-self-then-readers-ne1-goal {𝓁}
+store-impl-StreamSlab-release-invariant_of-self-then-readers-ne1 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let less : t.readers ≡ s.readers - 1 = ap (λ (it : store-Slab). it.readers) known.end-slab ∙ known.saturating_sub-readers.ensures.value in
+    let ones : one t ≡ one s = grind only (less, known.if-readers-ne1.is) in
+    let counted = recounted _ _ _ _ _ _ _ is (omega ones) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-release-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-release-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-release-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.piece.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let before : one s ≡ 1 = grind only known.if-readers-ne1.is in
+    let after : one t ≡ 0 = ap one known.end-slab in
+    let some : 1 ≤ known.args.self.old.in_use =
+      omega (counted_one known.args.self.old.slabs known.args.piece.slab s is.0, before, known.ranges.self-invariant.counted) in
+    let counted = recounted _ _ _ _ _ _ _ is (omega (before, after, some, known.saturating_sub-in_use.ensures.value)) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-tail-invariant_of-self {𝓁} : store-impl-StreamSlab-tail-invariant_of-self-goal {𝓁}
+store-impl-StreamSlab-tail-invariant_of-self known =
+    let is = indexed known.borrow-writable.new.slabs known.borrow-deref_mut.new known.deref_mut-slab.result known.in_ok-index.field-0 known.element-value.value known.borrow-slab.new
+      known.deref_mut-slab.ensures.before known.deref_mut-slab.ensures.after known.element-value.is known.end-value in
+    let counted =
+      as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges-returned-self.self-invariant.counted, known.ranges-returned-self.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-publish-invariant_of-self-then-room-count {𝓁} : store-impl-StreamSlab-publish-invariant_of-self-then-room-count-goal {𝓁}
+store-impl-StreamSlab-publish-invariant_of-self-then-room-count known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (elim known.after-if-published-start-2.branch [ inl way ↦ ap (λ (it : store-Slab). it.readers) way.end-slab | inr way ↦ ap (λ (it : store-Slab). it.readers) way.end-slab ]) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-publish-invariant_of-self-in_err-readers {𝓁} : store-impl-StreamSlab-publish-invariant_of-self-in_err-readers-goal {𝓁}
+store-impl-StreamSlab-publish-invariant_of-self-in_err-readers known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-publish-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-publish-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-publish-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let more : t.readers ≡ s.readers + 1 = grind in
+    let fits : s.readers ≡ 0 → known.args.self.old.in_use + 1 < 2 ^ 32 =
+      λ none. omega (not_all known.args.self.old.slabs known.in_ok-self.field-0.slab s t is.0 none (more ∙ ap (λ n. n + 1) none), known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    let step : known.if-is_first.self-in_use + one s ≡ known.args.self.old.in_use + one t =
+      elim known.if-is_first.branch [
+        | inl way ↦ let none : s.readers ≡ 0 = grind only (known.is_first.is, way.if-is_first.is) in
+          grind only (more, none, fits none, way.saturating_add-in_use.ensures, way.self-in_use-is)
+        | inr way ↦ let some : s.readers ≢ 0 = grind only (known.is_first.is, way.if-is_first.is) in
+          grind only (more, some, way.self-in_use-is)
+        ] in
+    let counted = recounted _ _ _ _ _ _ _ is step (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-write-invariant_of-self {𝓁} : store-impl-StreamSlab-write-invariant_of-self-goal {𝓁}
+store-impl-StreamSlab-write-invariant_of-self known =
+    let is = indexed known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut-slab.result known.args.index known.element-value.value known.borrow-slab.new
+      known.deref_mut-slab.ensures.before known.deref_mut-slab.ensures.after known.element-value.is known.end-value in
+    let s = known.element-value.value in
+    let t = known.borrow-slab.new in
+    let more : t.readers ≡ s.readers + 1 = ap (λ (it : store-Slab). it.readers) known.end-slab ∙ known.write-len.ensures.readers in
+    let fits : s.readers ≡ 0 → known.args.self.old.in_use + 1 < 2 ^ 32 =
+      λ none. omega (not_all known.args.self.old.slabs known.args.index s t is.0 none (more ∙ ap (λ n. n + 1) none), known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    let step : known.if-readers-eq0.self-in_use + one s ≡ known.args.self.old.in_use + one t =
+      elim known.if-readers-eq0.branch [
+        | inl way ↦ grind only (more, way.if-readers-eq0.is, fits way.if-readers-eq0.is, way.saturating_add-in_use.ensures, way.self-in_use-is)
+        | inr way ↦ grind only (more, way.if-readers-eq0.is, way.self-in_use-is)
+        ] in
+    let counted = recounted _ _ _ _ _ _ _ is step (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-discard-invariant_of-self-then-readers-ne0 {𝓁} : store-impl-StreamSlab-discard-invariant_of-self-then-readers-ne0-goal {𝓁}
+store-impl-StreamSlab-discard-invariant_of-self-then-readers-ne0 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.index _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-discard-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-discard-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-discard-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.index _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-empty-invariant_of-self-then-readers-ne0 {𝓁} : store-impl-StreamSlab-empty-invariant_of-self-then-readers-ne0-goal {𝓁}
+store-impl-StreamSlab-empty-invariant_of-self-then-readers-ne0 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.index _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-empty-invariant_of-self-else-zeros {𝓁} : store-impl-StreamSlab-empty-invariant_of-self-else-zeros-goal {𝓁}
+store-impl-StreamSlab-empty-invariant_of-self-else-zeros known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.index _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-empty-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-empty-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-empty-invariant_of-self-2 known =
+    let is = lent _ known.args.self.old.slabs known.borrow-deref_mut.new known.deref_mut.result known.args.index _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let counted = as_many _ _ _ _ _ _ is (ap (λ (it : store-Slab). it.readers) known.end-slab) (known.ranges.self-invariant.counted, known.ranges.self-invariant.few) in
+    record { counted = counted.0; few = counted.1; }
+
+pub store-impl-StreamSlab-vacant-invariant_of-self-2 {𝓁} : store-impl-StreamSlab-vacant-invariant_of-self-2-goal {𝓁}
+store-impl-StreamSlab-vacant-invariant_of-self-2 known =
+    let mid = known.borrow-reuse-2.new.slabs in
+    let t = known.in_ok-slab.field-0 in
+    let grown : known.borrow-try_push-2.new ≡ mid ++ [ t ] =
+      grind (known.try_push-2.ensures.value, known.ok.ensures.value, known.in_ok-ok.is) in
+    let few : length mid + 1 < 2 ^ 32 = omega (known.len-index.ensures.value, known.if-index.is) in
+    let before = known.ranges-returned-self-2.self-invariant in
+    let counted = one_more mid t known.borrow-reuse-2.new.in_use (known.new-slab.ensures.value t known.in_ok-slab.is).2 few (before.counted, before.few) in
+    record { counted = counted.0 ∙ ap in_use (sym grown); few = subst (λ slabs. length slabs < 2 ^ 32) (sym grown) counted.1; }

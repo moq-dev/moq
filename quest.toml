@@ -32,6 +32,7 @@ prune_empty_epics = true
 paths = [
     "bench/cc-sim/Cargo.lock",
     "bench/fanout/session/Cargo.lock",
+    "rattle/parity/Cargo.lock",
     "rs/kio/verify/Cargo.lock",
     "rs/kongest/verify/Cargo.lock",
     "rs/moq-net/verify-verus/Cargo.lock",

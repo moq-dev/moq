@@ -1,0 +1,294 @@
+-- The route rule, as kixel-net's Agda proof states it (`verify/route-algebra/Increasing.agda` and `Route.agda`).
+--
+-- A route is what a node holds: its path begins with the node itself, each hop with the session that its node learned
+-- the route on. That is the reverse of an `Offer`'s path. A path names a marked identity only right before its node, so
+-- a loop is a relay met twice, and both ask only that.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, bool_cmp, int_cmp, is_eq, nat_cmp
+from Rattle.core.types use cmp-Reverse as Reverse
+from RattleOwnership.References use RefValue
+from Rattle.std.specs.Collections.BTree use BTreeMap, entries, has, lookup
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_route.types use
+    claim-Claim as Claim, offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer, offer-Role as Role, Endpoint, Routing, Scoped
+from RattleGenerated.Prelude use None, Option, Some, min
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ---- Paths
+
+abbrev pub relay : Hop → ℕ
+relay hop = hop.node.relay.id
+
+-- Whether a path crosses this relay, as either of its identities.
+abbrev pub crosses : (relay : ℕ) → List Hop → Bool
+crosses _ [] = false
+crosses it (hop ∷ rest) = eqb (relay hop) it || crosses it rest
+
+-- The lower of two priorities.
+abbrev pub lower : ℤ → ℤ → ℤ
+lower one other = cond (leb_ℤ one other) one other
+
+-- The node at the other end of a link, if routes are exchanged with it.
+abbrev pub routing : Role → Option NodeName
+routing role = elim role [ Routing node ↦ Some node | Scoped _ ↦ None | Endpoint ↦ None ]
+
+-- ---- The rule
+
+-- A route as `me` holds it over its session `session`, and as it offers it.
+abbrev pub held : (me : NodeName) → (session : ℕ) → Offer → Offer
+held me session offer = record {
+  path = offer.path ++ [ (record { node = me; session = session }) ];
+  draining = offer.draining;
+  priority = offer.priority;
+  cost = offer.cost;
+  marked = offer.marked;
+}
+
+-- What `me` offers a neighbour `to` of a route that it holds: never to a relay on it, nor from one marked link to
+-- another.
+abbrev pub onward : Offer → (me : NodeName) → (session : ℕ) → (to : ℕ) → (upstream : Bool) → Option Offer
+onward offer me session to upstream =
+    cond (crosses to offer.path || (offer.marked && upstream)) None (Some (held me session offer))
+
+-- The route to one of a node's own identities. The marked one leads through the node, over a marked link.
+abbrev pub seed : (origin : NodeName) → Offer
+seed origin = record {
+  path = cond origin.marked [ (record { node = origin; session = 0 }) ] [];
+  draining = false;
+  priority = pos 127;
+  cost = 0;
+  marked = origin.marked;
+}
+
+abbrev pub own : (me origin : NodeName) → (upstream : Bool) → Option Offer
+own me origin upstream = cond (origin.marked && upstream) None (Some (held me 0 (seed origin)))
+
+-- What a node knows that decides on a route: the nodes that drain, and whether a path crosses a closed session.
+pub record Known : Type 0 where
+  pub drains : NodeName → Bool
+  pub shut : List Hop → Bool
+
+abbrev pub drains_on : (drains : NodeName → Bool) → List Hop → Bool
+drains_on _ [] = false
+drains_on drains (hop ∷ rest) = drains hop.node || drains_on drains rest
+
+abbrev pub node_cmp : NodeName → NodeName → Ordering
+node_cmp one other =
+    and_then (and_then (nat_cmp one.relay.id other.relay.id) Equal) (and_then (bool_cmp one.marked other.marked) Equal)
+
+-- By a set of nodes that drain.
+abbrev pub drained : BTreeMap NodeName (Unit {0}) → NodeName → Bool
+drained nodes node = has (node_cmp node) nodes
+
+abbrev pub id_cmp : NodeId → NodeId → Ordering
+id_cmp one other = and_then (nat_cmp one.id other.id) Equal
+
+abbrev pub hop_cmp : Hop → Hop → Ordering
+hop_cmp one other = and_then (node_cmp one.node other.node) (and_then (nat_cmp one.session other.session) Equal)
+
+abbrev pub Floors : Type 0
+Floors = BTreeMap (NodeId × NodeId) ℕ
+
+abbrev pub pair_cmp : NodeId × NodeId → NodeId × NodeId → Ordering
+pair_cmp one other = and_then (id_cmp one.0 other.0) (id_cmp one.1 other.1)
+
+abbrev pub reaches : (session : ℕ) → Option ℕ → Bool
+reaches _ none = false
+reaches session (some highest) = leb session highest
+
+-- Whether a floor closes the session on which a hop learned the route from the node before it.
+abbrev pub below_floor : Floors → (far : Option NodeName) → Hop → Bool
+below_floor _ None _ = false
+below_floor floors (Some far) hop =
+    reaches hop.session (lookup (pair_cmp (hop.node.relay, far.relay)) (entries floors))
+
+-- Whether a path crosses a session that is known closed, by name or by a floor.
+abbrev pub shut_after : (dead : BTreeMap Hop NodeName) → Floors → (far : Option NodeName) → List Hop → Bool
+shut_after _ _ _ [] = false
+shut_after dead floors far (hop ∷ rest) =
+    has (hop_cmp hop) dead || (below_floor floors far hop || shut_after dead floors (Some hop.node) rest)
+
+-- What a node knows, as its maps have it.
+abbrev pub knows : (nodes : BTreeMap NodeName (Unit {0})) → (dead : BTreeMap Hop NodeName) → Floors → Known
+knows nodes dead floors = record { drains = drained nodes; shut = shut_after dead floors None }
+
+-- What a node makes of a route that a neighbour offers it over a link. The port's cost, priority and mark are its own.
+abbrev pub arrive : Known → (cost : ℕ) → (priority : ℤ) → (marks drains : Bool) → Offer → Option Offer
+arrive known cost priority marks drains offer =
+    cond ((leb 32 (length offer.path) || known.shut offer.path) || not (ltb (offer.cost + cost) (2 ^ 64))) None
+      (Some (record {
+        path = offer.path;
+        draining = (offer.draining || drains) || drains_on known.drains offer.path;
+        priority = lower offer.priority priority;
+        cost = offer.cost + cost;
+        marked = offer.marked || marks;
+      }))
+
+-- ---- Its algebra
+
+pub record Link : Type 0 where
+  pub cost : ℕ
+  pub priority : ℤ
+  -- The neighbour sent GOAWAY.
+  pub drains : Bool
+  pub known : Known
+  pub marked_here : Bool
+  pub marked_there : Bool
+  -- The receiver's number for the link's session.
+  pub session : ℕ
+
+-- `extend` of `Increasing.agda` with `refuses` and `marks` of `Route.agda`: the route that `me` holds across the link
+-- from a neighbour that holds this one. A link that is down has no `Link`.
+abbrev pub extend : Link → (me : NodeName) → Offer → Option Offer
+extend link me route =
+    cond (crosses me.relay.id route.path
+      || ((route.marked && link.marked_there)
+      || ((leb 32 (length route.path) || link.known.shut route.path)
+      || not (ltb (route.cost + link.cost) (2 ^ 64))))) None
+      (Some (record {
+        path = route.path ++ [ (record { node = me; session = link.session }) ];
+        draining = (route.draining || link.drains) || drains_on link.known.drains route.path;
+        priority = lower route.priority link.priority;
+        cost = route.cost + link.cost;
+        marked = route.marked || link.marked_here;
+      }))
+
+-- How routes rank, better first.
+abbrev pub rank_cmp : (draining : Bool) (priority : ℤ) (cost : ℕ) (draining' : Bool) (priority' : ℤ) (cost' : ℕ) → Ordering
+rank_cmp draining priority cost draining' priority' cost' =
+    and_then (bool_cmp draining draining') (and_then (int_cmp priority' priority) (nat_cmp cost cost'))
+
+abbrev pub route_cmp : Offer → Offer → Ordering
+route_cmp one other = rank_cmp one.draining one.priority one.cost other.draining other.priority other.cost
+
+-- Every route that nodes can hold, over any links, each with any knowledge of its own.
+pub data Walk : Offer → Type 0 where
+  starts : (me origin : NodeName) → me.marked ≡ false → me.relay.id ≡ origin.relay.id → Walk (held me 0 (seed origin))
+  crossed : (link : Link) (me : NodeName) (route next : Offer)
+      → Walk route → me.marked ≡ false → extend link me route ≡ Some next → Walk next
+
+abbrev pub same : NodeName → NodeName → Bool
+same one other = eqb one.relay.id other.relay.id && is_eq (bool_cmp one.marked other.marked)
+
+abbrev pub visits : NodeName → List Hop → Bool
+visits _ [] = false
+visits node (hop ∷ rest) = same hop.node node || visits node rest
+
+-- No node is on it twice.
+abbrev pub NoLoop : List Hop → Type 0
+NoLoop [] = Unit {0}
+NoLoop (hop ∷ rest) = (visits hop.node rest ≡ false) × NoLoop rest
+
+-- ---- Claims
+
+abbrev pub on_chain : (relay : ℕ) → List NodeId → Bool
+on_chain _ [] = false
+on_chain it (relay ∷ rest) = eqb relay.id it || on_chain it rest
+
+abbrev pub ends_with : (relay : ℕ) → List NodeId → Bool
+ends_with _ [] = false
+ends_with it (relay ∷ []) = eqb relay.id it
+ends_with it (_ ∷ (next ∷ rest)) = ends_with it (next ∷ rest)
+
+-- Whether a chain names neither this relay nor any relay twice, nor any that was seen.
+abbrev pub fresh : (seen : List NodeId) → (me : ℕ) → List NodeId → Bool
+fresh _ _ [] = true
+fresh seen me (relay ∷ rest) =
+    not (eqb relay.id me) && (not (on_chain relay.id seen) && fresh (seen ++ [ relay ]) me rest)
+
+abbrev pub takes : List NodeId → (me : ℕ) → (forwards : Bool) → Bool
+takes chain me forwards = not (leb (cond forwards 31 32) (length chain)) && fresh [] me chain
+
+abbrev pub stamped : List NodeId → (me : NodeId) → (forwards : Bool) → List NodeId
+stamped chain me forwards = cond (forwards && not (ends_with me.id chain)) (chain ++ [ me ]) chain
+
+-- 2 ^ 62 - 1, where every sum of a claim's costs stops.
+abbrev pub added : ℕ → ℕ → ℕ
+added cost more = min (cost + more) 4611686018427387903
+
+abbrev pub over : Claim → (route : Offer) → Claim
+over claim route = record {
+  item = claim.item;
+  cost = added route.cost claim.cost;
+  priority = lower route.priority claim.priority;
+  draining = route.draining || claim.draining;
+  unavailable = claim.unavailable;
+  chain = claim.chain;
+  marked = claim.marked || route.marked;
+}
+
+abbrev pub fits : List NodeId → (me : ℕ) → (forwards : Bool) → Bool
+fits chain me forwards = ltb (length chain) (cond (forwards && not (ends_with me chain)) 31 32)
+
+abbrev pub exported : Claim → (me : NodeId) → (forwards upstream : Bool) → Option Claim
+exported claim me forwards upstream =
+    cond ((upstream && claim.marked) || not (fits claim.chain me.id forwards)) None
+      (Some (record {
+        item = claim.item;
+        cost = claim.cost;
+        priority = claim.priority;
+        draining = claim.draining;
+        unavailable = claim.unavailable;
+        chain = stamped claim.chain me forwards;
+        marked = claim.marked;
+      }))
+
+abbrev pub adopted : Claim → (me : NodeId) → (forwards : Bool) → (cost : ℕ) → (priority : ℤ) → (marks : Bool) → Option Claim
+adopted claim me forwards cost priority marks =
+    cond (takes claim.chain me.id forwards)
+      (Some (record {
+        item = claim.item;
+        cost = added claim.cost cost;
+        priority = cond (ltb_ℤ priority claim.priority) priority claim.priority;
+        draining = claim.draining;
+        unavailable = claim.unavailable;
+        chain = stamped claim.chain me forwards;
+        marked = claim.marked || marks;
+      })) None
+
+abbrev pub claim_cmp : Claim → Claim → Ordering
+claim_cmp one other = rank_cmp one.draining one.priority one.cost other.draining other.priority other.cost
+
+-- No relay is on it twice.
+abbrev pub Once : List NodeId → Type 0
+Once [] = Unit {0}
+Once (relay ∷ rest) = (on_chain relay.id rest ≡ false) × Once rest
+
+-- ---- Orders
+
+abbrev pub last : List Hop → Option NodeName
+last [] = None
+last (hop ∷ []) = Some hop.node
+last (_ ∷ (next ∷ rest)) = last (next ∷ rest)
+
+abbrev pub is_via : ℕ → Option ℕ → Bool
+is_via _ None = false
+is_via via (Some current) = eqb current via
+
+-- How a candidate orders: its rank, whether it crossed a marked link, whether it isn't the one in use, its length, the
+-- neighbour, and the session with it.
+abbrev pub route_order : Best → (current : Option ℕ)
+    → (Bool × Reverse ℤ × ℕ) × Bool × Bool × ℕ × Option NodeName × ℕ
+route_order best current =
+    ((best.offer.draining, record { field-0 = best.offer.priority }, best.offer.cost),
+     best.offer.marked, not (is_via best.via current), length best.offer.path, last best.offer.path, best.via)
+
+abbrev pub joined : Claim → (route : Offer) → (Bool × Reverse ℤ × ℕ) × Bool
+joined claim route =
+    ((route.draining || claim.draining, record { field-0 = lower route.priority claim.priority },
+      added route.cost claim.cost),
+     claim.marked || route.marked)
+
+-- A node's own claim ranks as it stands, and names the node already. Another's ranks as it stands over the route to it.
+abbrev pub claim_order : Claim → Option (RefValue Offer) → (origin : NodeName) → (Bool × Reverse ℤ × ℕ) × Bool × ℕ × NodeName
+claim_order claim None origin =
+    ((claim.draining, record { field-0 = claim.priority }, claim.cost), claim.marked, length claim.chain, origin)
+claim_order claim (Some route) origin =
+    ((joined claim route.now).0, (joined claim route.now).1, length claim.chain + 1, origin)

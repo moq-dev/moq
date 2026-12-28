@@ -1,0 +1,388 @@
+//! The copies of a claim that stand at a node, which an end of it finds and holds back.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::{Identity, Path};
+use kixel_route::claim::{Of, given_of, of};
+use kixel_route::prefix::{below, within_set};
+use kixel_route::{Broadcast, Claim, Id, Key, NodeName};
+
+use crate::index::{copied, covering, file, unfile};
+use crate::router::Router;
+
+/// Who holds a copy of a claim at a node: a claimant it knows through a route, or a neighbour that gave it across a
+/// grant.
+#[derive(Clone, Copy, Drop, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holder {
+    Origin(NodeName),
+    Peer(Key),
+}
+
+impl Holder {
+    /// What `claim`, which it holds, is a copy of.
+    fn of(self, claim: &Claim) -> Option<Of> {
+        match self {
+            Holder::Origin(origin) => Some(of(claim, origin)),
+            Holder::Peer(_) => given_of(claim),
+        }
+    }
+
+    /// Whether `claim`, which it holds, comes from the relay its chain names first, the announcer: as that relay's own,
+    /// or as a neighbour gave it to announce here, at relay `me`. Only the holder ends it, so no end of a copy holds it
+    /// back.
+    fn announced(self, claim: &Claim, me: Id) -> bool {
+        let relay = match self {
+            Holder::Origin(origin) => origin.relay,
+            Holder::Peer(_) => me,
+        };
+        match claim.chain.first() {
+            Some(first) => *first == relay,
+            None => false,
+        }
+    }
+}
+
+/// The copies of an ended claim that stood when its end arrived: past a grant, each was announced again under another
+/// claimant, so its end comes later by its own way. Each is held back until its holder ends it; a holder ends its copy
+/// before it claims again, as a claimant's floors and a neighbour's stream order them, so a claim announced again is
+/// never held back.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Ended {
+    /// The newest epoch ended.
+    epoch: u64,
+    /// Who holds a copy.
+    holders: BTreeSet<Holder>,
+}
+
+/// A claim lost or ended, with what it was a copy of.
+#[derive(Clone, Drop)]
+pub struct Copy {
+    pub broadcast: Broadcast,
+    pub of: Of,
+    pub epoch: u64,
+}
+
+/// The claim presented at a path: its Identity, announcer, and own prefix.
+type Presented = (Identity, Id, Path);
+
+/// The claim that a copy of `of` at `broadcast` presents there, where that lies below the claim's own prefix. None for a
+/// claim exactly at its path, found there by the path alone, or one further Above than the path is deep, which is a copy
+/// of nothing.
+fn presented(broadcast: &Broadcast, of: Of) -> Option<Presented> {
+    let (path, identity) = broadcast;
+    let (announcer, above) = of;
+    if above == 0 {
+        return None;
+    }
+    let Ok(above) = usize::try_from(above) else { return None };
+    let depth = path.depth().checked_sub(above)?;
+    Some((identity.clone(), announcer, path.head(depth)?))
+}
+
+/// The live copies presented below the prefix of the claim they are of, by that claim and then by path. A copy held back
+/// ([`Ended`]) is not here, nor one held from the claim's announcer ([`Holder::announced`]). So an end finds each one it
+/// closes, and each it spares because whoever ended the claim still files it there ([`Router::withdraw`]).
+#[derive(Clone, Drop, Default)]
+pub struct Copies {
+    of: BTreeMap<Presented, BTreeMap<Path, BTreeSet<Holder>>>,
+}
+
+impl Copies {
+    fn insert(&mut self, broadcast: &Broadcast, of: Of, holder: Holder) {
+        if let Some(claim) = presented(broadcast, of) {
+            file(self.of.entry(claim).or_default(), broadcast.0.clone(), holder);
+        }
+    }
+
+    fn remove(&mut self, broadcast: &Broadcast, of: Of, holder: Holder) {
+        let Some(claim) = presented(broadcast, of) else { return };
+        let mut is_empty = false;
+        if let Some(paths) = self.of.get_mut(&claim) {
+            unfile(paths, &broadcast.0, &holder);
+            is_empty = paths.is_empty();
+        }
+        if is_empty {
+            self.of.remove(&claim);
+        }
+    }
+
+    /// `holder` holds `claim` of `broadcast` no more.
+    pub fn release(&mut self, broadcast: &Broadcast, claim: &Claim, holder: Holder) {
+        if let Some(of) = holder.of(claim) {
+            self.remove(broadcast, of, holder);
+        }
+    }
+}
+
+/// The claims one message lost: at each broadcast, what the claim was a copy of and its epoch, and the ones presented
+/// below their prefix by claim, as [`Copies`] files them.
+#[derive(Drop)]
+pub struct Lost {
+    at: BTreeMap<Broadcast, (Of, u64)>,
+    copies: BTreeMap<Presented, BTreeSet<Path>>,
+}
+
+impl Lost {
+    pub fn new(lost: Vec<Copy>) -> Lost {
+        let mut at = BTreeMap::new();
+        let mut copies = BTreeMap::new();
+        for copy in lost {
+            if let Some(claim) = presented(&copy.broadcast, copy.of) {
+                file(&mut copies, claim, copy.broadcast.0.clone());
+            }
+            at.insert(copy.broadcast, (copy.of, copy.epoch));
+        }
+        Lost { at, copies }
+    }
+}
+
+/// An ended claim, as [`Router::withdraw`] looks for its copies.
+#[derive(Drop)]
+struct End {
+    /// The claim's announcer, and how deep its prefix is.
+    by: Id,
+    base: usize,
+    epoch: u64,
+}
+
+impl End {
+    /// What a copy of it at `at` is a copy of: it sits as far above as `at` is deeper than its own prefix.
+    fn of(&self, at: &Path) -> Of {
+        (self.by, at.depth().saturating_sub(self.base) as u64)
+    }
+
+    /// Whether a claim at `at` is a copy of it, other than at the `spared` epoch.
+    fn covers(&self, at: &Path, by: Of, epoch: u64, spared: Option<u64>) -> bool {
+        by == self.of(at) && epoch <= self.epoch && Some(epoch) != spared
+    }
+}
+
+impl Router {
+    /// Hold back each copy standing now of the claim of `end.broadcast` its publisher ended, at no newer than its epoch,
+    /// at every path a copy is presented at: at or below the ended one's path, lowered by as many segments. Returns the
+    /// broadcasts where any stands. `lost` are the claims the same message lost: a copy among them ends with the claim,
+    /// held back or not.
+    ///
+    /// The end reaches only where its own presentation does: a claimant, such as a scoped neighbour's adopter, may present
+    /// a claim whose prefix lies outside what it may claim, so the prefix alone would let it end copies anywhere under it.
+    ///
+    /// The end spares, at and below each path where `origin`, which ended it, still files a copy that stands, the copies at
+    /// that filing's epoch: the claim is filed there too, as one origin's handles scoped to `room` and `room/a/b` file one
+    /// claim at both, so those are copies of a filing that has not ended. Should `origin` end that filing later, its own
+    /// end holds them back then. A copy this node adopted as presented at a prefix it asked for is no filing of its own
+    /// ([`Router::files`]).
+    pub(crate) fn withdraw(&mut self, origin: NodeName, end: &Copy, lost: &Lost) -> Vec<Broadcast> {
+        let mut held: Vec<Broadcast> = Vec::new();
+        let (path, identity) = &end.broadcast;
+        let (by, above) = end.of;
+        let Ok(above) = usize::try_from(above) else { return held };
+        let depth = path.depth();
+        let Some(base) = depth.checked_sub(above) else { return held };
+        let Some(prefix) = path.head(base) else { return held };
+        let copies = self.copies_of(&end.broadcast, &(identity.clone(), by, prefix), lost);
+        let end = End { by, base, epoch: end.epoch };
+        // The deepest filing of the claim that `origin` still holds and shows, at or above each path, spares the copies
+        // there at its epoch.
+        let mut all: Vec<(Broadcast, Vec<Holder>, Option<u64>)> = Vec::with_capacity(copies.len());
+        for (at, holders) in copies {
+            let mut spared: Option<u64> = None;
+            for head in covering(&at) {
+                if spared.is_some() || head.depth() < depth {
+                    break;
+                }
+                spared = self.filed_epoch(origin, &(head, identity.clone()), &end);
+            }
+            all.push(((at, identity.clone()), holders, spared));
+        }
+        for (here, holders, spared) in all {
+            let of = end.of(&here.0);
+            // The reader there showed a copy, a claim that stands, or one that went with this end: a lost claim that was
+            // no copy of the ended one waits out the debounce.
+            let gone: Option<bool> = match lost.at.get(&here) {
+                Some((by, epoch)) => Some(end.covers(&here.0, *by, *epoch, spared)),
+                None => None,
+            };
+            let mut standing: Vec<Holder> = Vec::new();
+            for holder in holders {
+                let Some(claim) = self.held_by(&here, holder) else { continue };
+                let Some(by) = holder.of(claim) else { continue };
+                if !holder.announced(claim, self.me().relay) && end.covers(&here.0, by, claim.item.epoch, spared) {
+                    standing.push(holder);
+                }
+            }
+            if standing.is_empty() {
+                // Nothing left to hold back, but the copy lost here ends with its claim.
+                if gone == Some(true) {
+                    self.ended.insert(here.clone());
+                    self.dirty.insert(here);
+                }
+                continue;
+            }
+            let records = self.withdrawn.entry(here.clone()).or_default();
+            let mut record = match records.remove(&of) {
+                Some(record) => record,
+                None => Ended { epoch: end.epoch, holders: BTreeSet::new() },
+            };
+            if record.epoch < end.epoch {
+                record.epoch = end.epoch;
+            }
+            for holder in standing {
+                record.holders.insert(holder);
+                self.copies.remove(&here, of, holder);
+            }
+            records.insert(of, record);
+            if gone != Some(false) {
+                self.ended.insert(here.clone());
+            }
+            self.dirty.insert(here.clone());
+            held.push(here);
+        }
+        held
+    }
+
+    /// Who holds a copy of `claim` at each path it may stand at. Beneath the ended one's path every copy is presented below
+    /// its own prefix, so the index has each that stands.
+    fn copies_of(&self, ended: &Broadcast, claim: &Presented, lost: &Lost) -> BTreeMap<Path, Vec<Holder>> {
+        let mut copies: BTreeMap<Path, Vec<Holder>> = BTreeMap::new();
+        if let Some(paths) = self.copies.of.get(claim) {
+            for (at, holders) in below(paths, &ended.0) {
+                copies.insert(at.clone(), copied(holders));
+            }
+        }
+        // A copy this message lost has no holder left to find it by.
+        if let Some(paths) = lost.copies.get(claim) {
+            for at in within_set(paths, &ended.0) {
+                if !copies.contains_key(at) {
+                    copies.insert(at.clone(), Vec::new());
+                }
+            }
+        }
+        let mut here: Vec<Holder> = Vec::new();
+        for origin in self.claimants_of(ended) {
+            here.push(Holder::Origin(origin));
+        }
+        if let Some(givers) = self.givers.get(ended) {
+            for peer in givers.keys() {
+                here.push(Holder::Peer(*peer));
+            }
+        }
+        copies.insert(ended.0.clone(), here);
+        copies
+    }
+
+    /// The epoch of the ended claim that `origin` still files and shows `here`.
+    fn filed_epoch(&self, origin: NodeName, here: &Broadcast, end: &End) -> Option<u64> {
+        let claim = self.known_claim(origin, here)?;
+        if of(claim, origin) == end.of(&here.0)
+            && claim.item.epoch <= end.epoch
+            && !self.stale_copy(here, claim, Holder::Origin(origin))
+            && self.files(origin, here, claim)
+        {
+            return Some(claim.item.epoch);
+        }
+        None
+    }
+
+    /// The claim of `broadcast` that `holder` holds.
+    fn held_by(&self, broadcast: &Broadcast, holder: Holder) -> Option<&Claim> {
+        match holder {
+            Holder::Origin(origin) => self.known_claim(origin, broadcast),
+            Holder::Peer(peer) => self.givers.get(broadcast)?.get(&peer),
+        }
+    }
+
+    /// Whether `origin` files `claim` of `broadcast` at its path rather than only a broader claim presented there. This
+    /// node's own copy given by neighbours is filed when a giver of the same claim, not held back, gave it inside a prefix
+    /// this node asked it for, where a claim stands for itself; one given only at a prefix asked for may be a broader claim
+    /// lowered to it. A neighbour gone takes what it was asked with it.
+    fn files(&self, origin: NodeName, broadcast: &Broadcast, claim: &Claim) -> bool {
+        if !self.is_self(origin) || claim.item.above == 0 || !self.sources.contains_key(broadcast) {
+            return true;
+        }
+        let by = of(claim, origin);
+        let Some(givers) = self.givers.get(broadcast) else { return false };
+        for (peer, given) in givers {
+            let is_inside = match self.peers.get(peer) {
+                Some(peer) => !peer.asked.contains_key(&broadcast.0),
+                None => false,
+            };
+            if is_inside
+                && given_of(given) == Some(by)
+                && given.item == claim.item
+                && !self.stale_copy(broadcast, given, Holder::Peer(*peer))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `origin`'s copy of an ended claim is held back already.
+    pub(crate) fn is_held_back(&self, origin: NodeName, copy: &Copy) -> bool {
+        let Some(held) = self.withdrawn.get(&copy.broadcast) else { return false };
+        match held.get(&copy.of) {
+            Some(ended) => ended.holders.contains(&Holder::Origin(origin)) && copy.epoch <= ended.epoch,
+            None => false,
+        }
+    }
+
+    /// `holder` now holds `now` of `broadcast`. It lets go of each ended claim that is no longer a copy of, another
+    /// announcer's claim, a newer epoch, or none, and an ended claim no copy of stands any more is forgotten. What it holds
+    /// that no end holds back is live, for a later end to find. A claimant's copy let go shows again.
+    pub(crate) fn unhold(&mut self, broadcast: &Broadcast, holder: Holder, now: Option<&Claim>) {
+        let mut by: Option<(Of, u64)> = None;
+        if let Some(claim) = now {
+            if let Some(of) = holder.of(claim) {
+                by = Some((of, claim.item.epoch));
+            }
+        }
+        let mut is_stale = false;
+        let mut is_freed = false;
+        let mut is_empty = false;
+        if let Some(held) = self.withdrawn.get_mut(broadcast) {
+            let mut over: Vec<Of> = Vec::new();
+            for (of, ended) in held.iter_mut() {
+                let is_still = match by {
+                    Some((by, epoch)) => by == *of && epoch <= ended.epoch,
+                    None => false,
+                };
+                if is_still {
+                    is_stale = is_stale || ended.holders.contains(&holder);
+                } else if ended.holders.remove(&holder) {
+                    is_freed = true;
+                }
+                if ended.holders.is_empty() {
+                    over.push(*of);
+                }
+            }
+            for of in over {
+                held.remove(&of);
+            }
+            is_empty = held.is_empty();
+        }
+        if is_empty {
+            self.withdrawn.remove(broadcast);
+        }
+        if is_freed {
+            if let Holder::Origin(_) = holder {
+                self.dirty.insert(broadcast.clone());
+            }
+        }
+        let Some(claim) = now else { return };
+        let Some((by, _)) = by else { return };
+        if !is_stale && !holder.announced(claim, self.me().relay) {
+            self.copies.insert(broadcast, by, holder);
+        }
+    }
+
+    /// Whether `claim` of `broadcast`, held by `holder`, is a copy of a claim its publisher ended that stood when the end
+    /// arrived ([`Ended`]): it would show a moment before its own end arrives by its own way.
+    pub(crate) fn stale_copy(&self, broadcast: &Broadcast, claim: &Claim, holder: Holder) -> bool {
+        let Some(held) = self.withdrawn.get(broadcast) else { return false };
+        let Some(by) = holder.of(claim) else { return false };
+        match held.get(&by) {
+            Some(ended) => ended.holders.contains(&holder) && claim.item.epoch <= ended.epoch,
+            None => false,
+        }
+    }
+}

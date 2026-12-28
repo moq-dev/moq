@@ -1,0 +1,9 @@
+-- The names that the crate's clauses use.
+
+pub mod Allows
+pub mod Coding
+pub mod Lemmas
+pub mod Varint
+pub from Coding use *
+pub from Rattle.moq_coding.types use coding-varint-Form as Form
+pub from Varint use *

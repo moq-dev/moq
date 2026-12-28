@@ -1,0 +1,166 @@
+//! What a node's announcement reader sees, and the events it logs as that changes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kixel_net::{Identity, Path};
+
+use crate::claim::{Attr, Broadcast};
+
+/// How a node's reader sees one announced claim.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// Claim attributes reported by the announcer.
+    pub item: Attr,
+    /// Whether the node has a usable route to the claim's origin through a neighbor certifying it.
+    pub available: bool,
+    /// Whether the claim sits at the root of a region its view was presented at, where it stands for whichever claim
+    /// covers that region.
+    pub presented: bool,
+}
+
+/// A change a node's announcement reader sees.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A new claim became visible.
+    Start,
+    /// The claim's attributes changed.
+    Update,
+    /// The origin withdrew the claim, as far as this node knows.
+    End,
+    /// The node let go of the claim: no usable or recovering route certifies it.
+    Offline,
+    /// The node stopped watching the claim.
+    Unwatched,
+    /// A previously unavailable claim gained a usable route.
+    Available,
+    /// A previously available claim lost its usable routes.
+    Unavailable,
+}
+
+/// A change the reader sees: `id` is the Identity the claim serves.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Event {
+    /// Identity the claim serves.
+    pub id: Identity,
+    /// Path the claim covers.
+    pub claim: Path,
+    /// Kind of visibility or availability change.
+    pub kind: Kind,
+    /// Current claim attributes.
+    pub item: Attr,
+}
+
+/// How the reader sees each claim, and the events not yet taken.
+#[derive(Clone, Drop)]
+pub struct Reader {
+    shown: BTreeMap<(Identity, Path), Shown>,
+    events: Vec<Event>,
+}
+
+impl Reader {
+    /// A reader that sees nothing.
+    pub fn new() -> Reader {
+        Reader { shown: BTreeMap::new(), events: Vec::new() }
+    }
+
+    /// Every claim currently visible to the reader.
+    pub fn shown(&self) -> &BTreeMap<(Identity, Path), Shown> {
+        &self.shown
+    }
+
+    /// How the reader sees `claim` of `id`.
+    pub fn get(&self, id: &Identity, claim: &Path) -> Option<Shown> {
+        match self.shown.get(&(id.clone(), claim.clone())) {
+            Some(shown) => Some(*shown),
+            None => None,
+        }
+    }
+
+    /// Take the events, in order.
+    pub fn events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The reader now sees each claim of `id` in `now` as it says, where `watched`, or everywhere without that. Log
+    /// each change. A claim no longer shown ended if `ended` says the origin withdrew it as far as this node knows, and
+    /// went offline if the node let go of it instead.
+    pub fn apply(
+        &mut self,
+        id: &Identity,
+        watched: Option<&BTreeSet<Path>>,
+        now: BTreeMap<Path, Option<Shown>>,
+        ended: &BTreeSet<Broadcast>,
+    ) {
+        let mut events: Vec<Event> = Vec::new();
+        for (claim, now_shown) in now.iter() {
+            let Some(was) = self.get(id, claim) else { continue };
+            match now_shown {
+                Some(shown) => {
+                    if was.item != shown.item {
+                        events.push(Event { id: id.clone(), claim: claim.clone(), kind: Kind::Update, item: shown.item });
+                    }
+                    if was.available != shown.available {
+                        let kind = if shown.available { Kind::Available } else { Kind::Unavailable };
+                        events.push(Event { id: id.clone(), claim: claim.clone(), kind, item: shown.item });
+                    }
+                }
+                None => {
+                    // A claim presented at a narrower region moved up to the claim it stood for, which is still shown.
+                    // That claim may have changed meanwhile, so a presented claim needs only something shown above it.
+                    // A claim its origin announced there is its own, whatever is above it.
+                    let moved = was.presented && self.shows_above(id, claim, &now);
+                    let is_watched = match watched {
+                        Some(watched) => watched.contains(claim),
+                        None => true,
+                    };
+                    let kind = if !is_watched {
+                        Kind::Unwatched
+                    } else if !moved && ended.contains(&(claim.clone(), id.clone())) {
+                        Kind::End
+                    } else {
+                        Kind::Offline
+                    };
+                    events.push(Event { id: id.clone(), claim: claim.clone(), kind, item: was.item });
+                }
+            }
+        }
+        for (claim, now_shown) in now.iter() {
+            if let Some(shown) = now_shown {
+                if self.get(id, claim).is_none() {
+                    events.push(Event { id: id.clone(), claim: claim.clone(), kind: Kind::Start, item: shown.item });
+                }
+            }
+        }
+        for event in events {
+            self.events.push(event);
+        }
+        for (claim, now_shown) in now {
+            let key = (id.clone(), claim);
+            match now_shown {
+                Some(shown) => {
+                    self.shown.insert(key, shown);
+                }
+                None => {
+                    self.shown.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Whether a claim of `id` strictly above `claim` is shown once `now` is.
+    fn shows_above(&self, id: &Identity, claim: &Path, now: &BTreeMap<Path, Option<Shown>>) -> bool {
+        for above in claim.ancestors() {
+            if above == *claim {
+                continue;
+            }
+            let is_shown = match now.get(&above) {
+                Some(shown) => shown.is_some(),
+                None => self.get(id, &above).is_some(),
+            };
+            if is_shown {
+                return true;
+            }
+        }
+        false
+    }
+}

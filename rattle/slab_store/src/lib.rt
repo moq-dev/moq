@@ -1,0 +1,4 @@
+//! Bytes in slabs, as a library for the slab cache and other Rattle crates.
+#![never_panics]
+
+pub mod store;

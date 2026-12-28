@@ -1,0 +1,214 @@
+//! What an announce stream carries, either way.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use kixel_net::Path;
+
+use crate::claim::{Broadcast, Claim};
+use crate::offer::{Hop, NodeName, Offer};
+use crate::prefix::within_set;
+use crate::{Error, Key, MAX_HOPS, Rev};
+
+/// A change to one claim.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The claim is live with these attributes.
+    Live(Claim),
+    /// The publisher withdrew it.
+    Ended,
+    /// Its announcer lost it without the publisher saying so, as when a session closes.
+    Lost,
+}
+
+impl Change {
+    /// Whether the claim is live.
+    pub fn is_live(&self) -> bool {
+        match self {
+            Change::Live(_) => true,
+            Change::Ended | Change::Lost => false,
+        }
+    }
+
+    /// Whether the publisher withdrew it.
+    pub fn is_ended(&self) -> bool {
+        match self {
+            Change::Ended => true,
+            Change::Live(_) | Change::Lost => false,
+        }
+    }
+
+    /// Whether its announcer lost it.
+    pub fn is_lost(&self) -> bool {
+        match self {
+            Change::Lost => true,
+            Change::Live(_) | Change::Ended => false,
+        }
+    }
+}
+
+/// An edit of the prefixes a node asks a neighbour for: the live ones it removes, then the ones it adds.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Edit {
+    /// Prefixes to stop watching.
+    pub remove: Vec<Path>,
+    /// Prefixes to start watching.
+    pub add: Vec<Path>,
+}
+
+impl Edit {
+    /// Applies this edit to `asks`, none of which is inside another. A refused edit leaves the entire set intact,
+    /// including any earlier edits still awaiting OK. A `routing` neighbour asks for the whole tree or nothing.
+    pub fn apply(&self, asks: &mut BTreeSet<Path>, routing: bool) -> Result<(), Error> {
+        let mut next = asks.clone();
+        for prefix in self.remove.iter() {
+            if !next.remove(prefix) {
+                return Err(Error::UnknownPrefix);
+            }
+        }
+        for prefix in self.add.iter() {
+            for head in prefix.heads() {
+                if next.contains(head) {
+                    return Err(Error::Nested);
+                }
+            }
+            if !within_set(&next, prefix).is_empty() {
+                return Err(Error::Nested);
+            }
+            next.insert(prefix.clone());
+        }
+        if routing && !next.is_empty() && !next.contains("") {
+            return Err(Error::Partial);
+        }
+        *asks = next;
+        Ok(())
+    }
+}
+
+/// A message on the announce stream, either way.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Msg {
+    /// A route to forwarding node `origin`, or its end.
+    Route {
+        /// Forwarding node the route leads to.
+        origin: NodeName,
+        /// New route offer, or `None` to withdraw it.
+        offer: Option<Offer>,
+    },
+    /// Changes to `origin`'s claims, complete as of its revision `floor`.
+    Claims {
+        /// Forwarding node owning these claims.
+        origin: NodeName,
+        /// Claim updates in this batch.
+        changes: Vec<(Broadcast, Change)>,
+        /// Revision floor certified by this batch.
+        floor: Rev,
+    },
+    /// The session `hop` names closed, which ends every route its sender offered through it. `far` is the node at its
+    /// other end.
+    Dead {
+        /// Closed hop (node and session number).
+        hop: Hop,
+        /// Peer node at the far end of the closed session.
+        far: NodeName,
+    },
+    /// `node` sent GOAWAY, as only an older relay says. The router checks it, ignores it, and never sends it.
+    Drain {
+        /// Draining node.
+        node: NodeName,
+    },
+    /// Claims with no route: an endpoint's own, or the closest claims across a scoped grant.
+    Announce {
+        /// Announced claim changes.
+        changes: Vec<(Broadcast, Change)>,
+    },
+    /// ANNOUNCE_REQUEST: an edit of what the sender asks for.
+    Ask(Edit),
+    /// The sender's oldest unanswered edit takes effect here, for both sides.
+    Edited,
+    /// The sender sent the initial set of `prefix`, which the receiver added.
+    Synced(Path),
+}
+
+/// A message the router has for a neighbour, with what a sender that coalesces it needs to know of the state the
+/// messages queued ahead of it leave the neighbour in.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Queued {
+    /// What to send.
+    pub msg: Msg,
+    /// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`] or [`Msg::Announce`], or the
+    /// route before it, for a [`Msg::Route`].
+    pub existed: Held,
+    /// What both sides drop at this edit.
+    pub clear: Clear,
+}
+
+impl Queued {
+    /// A message that drops nothing, and whose claims or route the neighbour did not hold.
+    pub fn new(msg: Msg) -> Queued {
+        Queued { msg, existed: Held::Uniform(false), clear: Clear::None }
+    }
+
+    /// A message whose every claim, or route, the neighbour held or didn't.
+    pub fn held(msg: Msg, held: bool) -> Queued {
+        Queued { msg, existed: Held::Uniform(held), clear: Clear::None }
+    }
+}
+
+/// What both sides drop at an `Edited`.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Clear {
+    /// Nothing.
+    None,
+    /// Every route.
+    Routes,
+    /// The claims within these prefixes.
+    Prefixes(Vec<Path>),
+}
+
+/// Whether the neighbour held each claim. All neighbours getting the same revision share its per-claim flags.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// All of them, or none.
+    Uniform(bool),
+    /// Each by itself.
+    Each(Arc<Vec<bool>>),
+}
+
+impl Held {
+    /// Whether it held this one. kixel-net panics past the last.
+    pub fn at(&self, index: usize) -> bool {
+        match self {
+            Held::Uniform(held) => *held,
+            Held::Each(flags) => match flags.get(index) {
+                Some(held) => *held,
+                None => false,
+            },
+        }
+    }
+}
+
+/// Where a request for a broadcast goes next.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Toward the forwarding node the request names.
+    Via(Key),
+    /// To the endpoint or scoped neighbour whose claim this node announces.
+    Local(Key),
+}
+
+/// Whether the rule could have built `changes`: no chain past the longest path, and no claim changed twice.
+pub fn well_built(changes: &[(Broadcast, Change)]) -> bool {
+    let mut seen: BTreeSet<&Broadcast> = BTreeSet::new();
+    for change in changes {
+        if let Change::Live(claim) = &change.1 {
+            if claim.chain.len() >= MAX_HOPS {
+                return false;
+            }
+        }
+        if !seen.insert(&change.0) {
+            return false;
+        }
+    }
+    true
+}

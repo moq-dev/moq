@@ -42,10 +42,6 @@ Public API: none. Wire: none.
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) - provides `rattle/kixel_{route,relay,node}` and `rattle/moq_coding`
-
 ## Related
 
 - [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) - uses `RouteNode::decide()` and feeds payload progress to `HealthMonitor`

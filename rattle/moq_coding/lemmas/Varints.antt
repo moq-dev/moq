@@ -1,0 +1,20 @@
+-- Which numbers each form can carry.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.moq_coding.specs.Varint use Fits, varint
+from Rattle.moq_coding.types use LeadingOnes, Quic, coding-varint-Form as Form
+from native.List use length
+from std.Path use ◌≡◌
+
+-- Both carry this one.
+pub small : (form : Form) (value : ℕ) → value < 0x4000000000000000 → Fits form value
+unfolding Fits
+small Quic value is_small = is_small
+small LeadingOnes value is_small = omega (is_small)
+
+-- Each number takes at least a byte.
+pub not_empty : (form : Form) (value : ℕ) → 1 ≤ length (varint form value)
+unfolding varint
+not_empty Quic value = grind auto
+not_empty LeadingOnes value = grind auto

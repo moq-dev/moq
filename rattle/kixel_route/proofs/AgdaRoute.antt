@@ -1,0 +1,1462 @@
+-- `Route.agda` and `Vectors.agda` of `rs/kixel-net/verify/route-algebra`, as `kixel-ai/rattle2`'s `just route-algebra`
+-- translated them. `Agda.antt` has what it uses.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌
+from Rattle.kixel_route.crate.proofs.Agda use
+    Edge, Ordered, Path, any, bool, first_of_two, is_empty, is_on, keyed, leads_to, lex, list, mapped, nat, newest,
+    second_of_two, unit, zipped
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from RattleGenerated.Prelude use max
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Extra : Type 0
+Extra = (List ℕ)
+
+abbrev pub e₀ : Extra
+e₀ = []
+
+pub record Valid : Type 0 where
+  pub lead : Unit {0}
+  pub draining : Bool
+  pub penalty : ℕ
+  pub cost : ℕ
+  pub marked : Bool
+  pub path : Path
+  pub extra : Extra
+
+abbrev pub route : (Unit {0}) → Bool → ℕ → ℕ → Bool → Path → Extra → Valid
+route v0 v1 v2 v3 v4 v5 v6 = record { lead = v0; draining = v1; penalty = v2; cost = v3; marked = v4; path = v5; extra = v6 }
+
+pub data Weight : Type 0 where
+  invalid : Weight
+  valid : Valid → Weight
+
+abbrev pub trivial : Weight
+trivial = (valid (route tt false 0 0 false [] e₀))
+
+pub record Floor : Type 0 where
+  pub near : ℕ
+  pub far : ℕ
+  pub session : ℕ
+
+abbrev pub floor : ℕ → ℕ → ℕ → Floor
+floor v0 v1 v2 = record { near = v0; far = v1; session = v2 }
+
+pub record Link : Type 0 where
+  pub up : Bool
+  pub cost : ℕ
+  pub penalty : ℕ
+  pub drains : Bool
+  pub draining : (List ℕ)
+  pub floors : (List Floor)
+  pub marked-here : Bool
+  pub marked-there : Bool
+  pub claimed : Bool
+  pub session : ℕ
+
+abbrev pub link : Bool → ℕ → ℕ → Bool → ((List ℕ)) → ((List Floor)) → Bool → Bool → Bool → ℕ → Link
+link v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 = record { up = v0; cost = v1; penalty = v2; drains = v3; draining = v4; floors = v5; marked-here = v6; marked-there = v7; claimed = v8; session = v9 }
+
+abbrev pub max-hops : ℕ
+max-hops = 32
+
+abbrev pub metric : ℕ
+metric = 18446744073709551615
+
+abbrev pub policy-rise : (Link → (Unit {0} → Unit {0}))
+policy-rise = (λ it4. (λ it5. it5))
+
+abbrev pub policy-drains : (Link → Bool)
+policy-drains = (λ (it : Link). it.drains)
+
+abbrev pub is_in : (ℕ → ((List ℕ) → Bool))
+is_in n ns = (any (λ (it : ℕ). (eqb n it)) ns)
+
+abbrev pub marks : (Link → (Edge → (Path → Bool)))
+marks f it6 p = (any (λ (it : ℕ). (is_in it f.draining)) (it6.1 ∷ (mapped second_of_two p)))
+
+abbrev pub policy-marks : (Link → (Edge → (Path → Bool)))
+policy-marks = marks
+
+abbrev pub policy-penalty : (Link → ℕ)
+policy-penalty = (λ (it : Link). it.penalty)
+
+abbrev pub policy-cost : (Link → ℕ)
+policy-cost = (λ (it : Link). it.cost)
+
+abbrev pub policy-marked : (Link → Bool)
+policy-marked = (λ (it : Link). it.marked-here)
+
+abbrev pub policy-tag : (Link → (Edge → (Valid → Extra)))
+policy-tag = (λ it7. (λ it8. (λ it9. (it7.session ∷ it9.extra))))
+
+abbrev pub key : (Valid → (Unit {0} × (Bool × (ℕ × (ℕ × (Bool × (Path × Extra)))))))
+key v = (v.lead, (v.draining, (v.penalty, (v.cost, (v.marked, (v.path, v.extra))))))
+
+abbrev pub OC : Ordered (Unit {0})
+OC = unit
+
+abbrev pub OE : (Ordered Extra)
+OE = (list nat)
+
+mod _ (relay mark : (ℕ → ℕ)) where
+
+  abbrev pub closed : ((List Floor) → ((Edge × ℕ) → Bool))
+  closed fs it2 = (any (λ (it3 : Floor). ((eqb (relay it2.0.0) it3.near) && ((eqb (relay it2.0.1) it3.far) && (leb it2.1 it3.session)))) fs)
+
+  abbrev pub refuses : (Link → (Edge → (Valid → Bool)))
+  refuses f _ v = ((not f.up) || (((is_empty v.path) && (not f.claimed)) || ((v.marked && f.marked-there) || ((leb max-hops (suc (length v.path))) || ((ltb metric (f.cost + v.cost)) || (any (closed f.floors) (zipped v.path v.extra)))))))
+
+  abbrev pub policy-refuses : (Link → (Edge → (Valid → Bool)))
+  policy-refuses = refuses
+
+  abbrev pub extend : (Link → (Edge → (Weight → Weight)))
+  extend f e invalid = invalid
+  extend f it1 (valid v) = (cond (leads_to (it1.0, it1.1) v.path) (cond (is_on it1.0 v.path) invalid (cond (policy-refuses f (it1.0, it1.1) v) invalid (valid (route (policy-rise f v.lead) (v.draining || ((policy-drains f) || (policy-marks f (it1.0, it1.1) v.path))) (max (policy-penalty f) v.penalty) ((policy-cost f) + v.cost) (v.marked || (policy-marked f)) ((it1.0, it1.1) ∷ v.path) (policy-tag f (it1.0, it1.1) v))))) (cond (is_on it1.0 v.path) invalid invalid))
+
+  abbrev pub OP : (Ordered Path)
+  OP = (keyed (mapped (λ (it11 : Edge). (it11.0, ((relay it11.1), ((mark it11.1), it11.1))))) (list (lex nat (lex nat (lex nat nat)))))
+
+  abbrev pub OT : (Ordered (Path × Extra))
+  OT = (lex OP OE)
+
+  abbrev pub OL : (Ordered (Path × Extra))
+  OL = (keyed (λ it10. ((length (first_of_two it10)), it10)) (lex nat OT))
+
+  abbrev pub OK : (Ordered (Unit {0} × (Bool × (ℕ × (ℕ × (Bool × (Path × Extra)))))))
+  OK = (lex OC (lex bool (lex nat (lex nat (lex bool OL)))))
+
+  abbrev pub OV : (Ordered Valid)
+  OV = (keyed key OK)
+
+  -- `_⊕_`
+  abbrev pub least : Weight → Weight → Weight
+  least invalid other = other
+  least (valid one) invalid = valid one
+  least (valid one) (valid other) = cond (OV.below one other) (valid one) (valid other)
+
+abbrev pub named-relay : ℕ → ℕ
+named-relay = (λ (it : ℕ). (it % 1000))
+
+abbrev pub named-mark : ℕ → ℕ
+named-mark = (λ (it : ℕ). (it / 1000))
+
+case-1 : (extend named-relay named-mark (link true 0 0 false (4 ∷ []) [] true false true 0) (1, 1001) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 0 0 true ((1, 1001) ∷ []) (0 ∷ [])))
+case-1 = refl
+
+case-2 : (extend named-relay named-mark (link true 0 0 false [] ((floor 2 2 2) ∷ ((floor 4 5 0) ∷ ((floor 7 5 0) ∷ []))) true false false 0) (1, 1001) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-2 = refl
+
+case-3 : (extend named-relay named-mark (link true 1 255 false (3 ∷ []) [] true true true 1) (1, 6) (valid (route tt false 127 4 true ((6, 7) ∷ ((7, 5) ∷ ((5, 4) ∷ []))) (2 ∷ (2 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-3 = refl
+
+case-4 : (extend named-relay named-mark (link true 4 255 true [] ((floor 3 4 0) ∷ ((floor 3 7 1) ∷ [])) true false false 1) (1, 2) (valid (route tt true 128 1 false ((2, 1) ∷ ((1, 5) ∷ ((5, 3) ∷ ((3, 6) ∷ [])))) (2 ∷ (2 ∷ (1 ∷ (3 ∷ [])))))))
+    ≡ invalid
+case-4 = refl
+
+case-5 : (extend named-relay named-mark (link true 1 122 false [] ((floor 6 6 3) ∷ []) true false false 1) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 122 1 true ((1, 4) ∷ ((4, 1004) ∷ [])) (1 ∷ (0 ∷ []))))
+case-5 = refl
+
+case-6 : (extend named-relay named-mark (link true 1 0 false (3 ∷ []) ((floor 3 3 1) ∷ []) false true false 1) (1, 3) (valid (route tt false 255 6 true ((3, 6) ∷ ((6, 7) ∷ ((7, 2) ∷ []))) (3 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-6 = refl
+
+case-7 : (extend named-relay named-mark (link true 3 127 false (2 ∷ (6 ∷ [])) ((floor 2 2 1) ∷ ((floor 2 5 0) ∷ [])) true false true 3) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 127 3 true ((1, 2) ∷ []) (3 ∷ [])))
+case-7 = refl
+
+case-8 : (extend named-relay named-mark (link true 3 122 false [] [] false true true 3) (1, 4) (valid (route tt false 122 1 false ((4, 3) ∷ ((3, 7) ∷ ((7, 1) ∷ ((1, 6) ∷ [])))) (1 ∷ (2 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-8 = refl
+
+case-9 : (extend named-relay named-mark (link true 4 0 true [] [] true true false 1) (1, 2) (valid (route tt true 128 1 false ((2, 7) ∷ ((7, 5) ∷ ((5, 4) ∷ []))) (3 ∷ (1 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 128 5 true ((1, 2) ∷ ((2, 7) ∷ ((7, 5) ∷ ((5, 4) ∷ [])))) (1 ∷ (3 ∷ (1 ∷ (2 ∷ []))))))
+case-9 = refl
+
+case-10 : (extend named-relay named-mark (link true 2 127 false (3 ∷ []) ((floor 6 5 1) ∷ []) true false true 1) (1, 6) (valid (route tt false 127 5 false ((6, 4) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 127 7 true ((1, 6) ∷ ((6, 4) ∷ [])) (1 ∷ (2 ∷ []))))
+case-10 = refl
+
+case-11 : (extend named-relay named-mark (link true 3 255 true (2 ∷ (7 ∷ [])) ((floor 2 5 1) ∷ ((floor 5 7 0) ∷ ((floor 7 1 2) ∷ []))) true true true 1) (1, 6) (valid (route tt false 122 1 true ((6, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-11 = refl
+
+case-12 : (extend named-relay named-mark (link true 1 0 true [] ((floor 5 6 0) ∷ []) false true true 3) (1, 6) (valid (route tt true 255 6 true ((6, 5) ∷ ((5, 7) ∷ ((7, 2) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-12 = refl
+
+case-13 : (extend named-relay named-mark (link true 3 128 true (5 ∷ []) [] true false true 2) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 128 3 true ((1, 2) ∷ []) (2 ∷ [])))
+case-13 = refl
+
+case-14 : (extend named-relay named-mark (link true 3 128 false [] ((floor 3 5 3) ∷ ((floor 3 7 1) ∷ [])) false false true 1) (1, 6) (valid (route tt false 122 9 true ((6, 3) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt false 128 12 true ((1, 6) ∷ ((6, 3) ∷ [])) (1 ∷ (1 ∷ []))))
+case-14 = refl
+
+case-15 : (extend named-relay named-mark (link true 4 122 true (4 ∷ []) ((floor 3 5 3) ∷ ((floor 5 1 3) ∷ ((floor 7 3 3) ∷ []))) false true true 2) (1, 3) (valid (route tt true 127 8 false ((3, 4) ∷ ((4, 6) ∷ [])) (3 ∷ (3 ∷ [])))))
+    ≡ (valid (route tt true 127 12 false ((1, 3) ∷ ((3, 4) ∷ ((4, 6) ∷ []))) (2 ∷ (3 ∷ (3 ∷ [])))))
+case-15 = refl
+
+case-16 : (extend named-relay named-mark (link true 2 255 false (3 ∷ (7 ∷ [])) ((floor 2 5 3) ∷ ((floor 3 1 0) ∷ ((floor 5 6 3) ∷ []))) true false false 3) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-16 = refl
+
+case-17 : (extend named-relay named-mark (link true 1 255 false (2 ∷ []) ((floor 4 3 0) ∷ ((floor 4 4 0) ∷ [])) false false true 3) (1, 5) (valid (route tt true 122 8 false ((5, 2) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 255 9 false ((1, 5) ∷ ((5, 2) ∷ [])) (3 ∷ (1 ∷ []))))
+case-17 = refl
+
+case-18 : (extend named-relay named-mark (link true 4 122 true (3 ∷ []) [] false false true 1) (1, 7) (valid (route tt true 127 11 false ((7, 5) ∷ ((5, 4) ∷ ((4, 3) ∷ []))) (2 ∷ (3 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 127 15 false ((1, 7) ∷ ((7, 5) ∷ ((5, 4) ∷ ((4, 3) ∷ [])))) (1 ∷ (2 ∷ (3 ∷ (1 ∷ []))))))
+case-18 = refl
+
+case-19 : (extend named-relay named-mark (link true 2 128 true [] ((floor 4 1 3) ∷ []) false false true 1) (1, 6) (valid (route tt true 0 8 false ((6, 5) ∷ ((5, 7) ∷ ((7, 4) ∷ []))) (1 ∷ (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 128 10 false ((1, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 4) ∷ [])))) (1 ∷ (1 ∷ (3 ∷ (3 ∷ []))))))
+case-19 = refl
+
+case-20 : (extend named-relay named-mark (link true 2 0 false (5 ∷ (7 ∷ [])) ((floor 3 1 1) ∷ ((floor 6 5 0) ∷ [])) true true true 2) (1, 6) (valid (route tt false 128 7 false ((6, 1) ∷ ((1, 5) ∷ [])) (2 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-20 = refl
+
+case-21 : (extend named-relay named-mark (link true 1 127 true (4 ∷ []) ((floor 4 6 3) ∷ []) false false true 3) (1, 7) (valid (route tt false 122 5 false ((7, 2) ∷ ((2, 1002) ∷ [])) (2 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt true 127 6 false ((1, 7) ∷ ((7, 2) ∷ ((2, 1002) ∷ []))) (3 ∷ (2 ∷ (0 ∷ [])))))
+case-21 = refl
+
+case-22 : (extend named-relay named-mark (link true 2 0 true (6 ∷ []) ((floor 4 4 2) ∷ ((floor 5 3 1) ∷ [])) false false true 2) (1, 3) (valid (route tt false 127 0 true ((3, 1) ∷ ((1, 4) ∷ ((4, 1004) ∷ []))) (1 ∷ (1 ∷ (0 ∷ []))))))
+    ≡ invalid
+case-22 = refl
+
+case-23 : (extend named-relay named-mark (link true 3 128 false [] [] false false false 3) (1, 2) (valid (route tt false 255 10 false ((2, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt false 255 13 false ((1, 2) ∷ ((2, 7) ∷ ((7, 1007) ∷ []))) (3 ∷ (1 ∷ (0 ∷ [])))))
+case-23 = refl
+
+case-24 : (extend named-relay named-mark (link true 4 122 false (5 ∷ []) ((floor 6 6 2) ∷ []) false true true 1) (1, 7) (valid (route tt false 122 2 false ((7, 2) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 122 6 false ((1, 7) ∷ ((7, 2) ∷ [])) (1 ∷ (2 ∷ []))))
+case-24 = refl
+
+case-25 : (extend named-relay named-mark (link true 2 127 false [] ((floor 4 6 0) ∷ []) false false true 2) (1, 4) (valid (route tt false 127 8 false ((4, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ []))) (2 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ invalid
+case-25 = refl
+
+case-26 : (extend named-relay named-mark (link true 4 0 false (2 ∷ (6 ∷ [])) ((floor 4 2 3) ∷ ((floor 4 6 0) ∷ [])) true true true 1) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 0 4 true ((1, 2) ∷ []) (1 ∷ [])))
+case-26 = refl
+
+case-27 : (extend named-relay named-mark (link true 2 0 false (4 ∷ []) [] false false false 1) (1, 4) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-27 = refl
+
+case-28 : (extend named-relay named-mark (link true 4 0 false (4 ∷ []) ((floor 6 4 1) ∷ []) true true true 3) (1, 7) (valid (route tt false 128 0 false ((7, 5) ∷ ((5, 6) ∷ [])) (1 ∷ (1 ∷ [])))))
+    ≡ (valid (route tt false 128 4 true ((1, 7) ∷ ((7, 5) ∷ ((5, 6) ∷ []))) (3 ∷ (1 ∷ (1 ∷ [])))))
+case-28 = refl
+
+case-29 : (extend named-relay named-mark (link true 1 127 false (5 ∷ []) ((floor 5 4 2) ∷ []) false true true 3) (1, 4) (valid (route tt true 122 4 false ((4, 34) ∷ ((34, 38) ∷ ((38, 24) ∷ ((24, 32) ∷ ((32, 39) ∷ ((39, 41) ∷ ((41, 2) ∷ ((2, 15) ∷ ((15, 31) ∷ ((31, 35) ∷ ((35, 27) ∷ ((27, 28) ∷ ((28, 29) ∷ ((29, 22) ∷ ((22, 12) ∷ ((12, 13) ∷ ((13, 6) ∷ ((6, 11) ∷ ((11, 36) ∷ ((36, 14) ∷ ((14, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ ((5, 33) ∷ ((33, 18) ∷ ((18, 9) ∷ ((9, 8) ∷ ((8, 26) ∷ ((26, 16) ∷ ((16, 37) ∷ [])))))))))))))))))))))))))))))) (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ [])))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 127 5 false ((1, 4) ∷ ((4, 34) ∷ ((34, 38) ∷ ((38, 24) ∷ ((24, 32) ∷ ((32, 39) ∷ ((39, 41) ∷ ((41, 2) ∷ ((2, 15) ∷ ((15, 31) ∷ ((31, 35) ∷ ((35, 27) ∷ ((27, 28) ∷ ((28, 29) ∷ ((29, 22) ∷ ((22, 12) ∷ ((12, 13) ∷ ((13, 6) ∷ ((6, 11) ∷ ((11, 36) ∷ ((36, 14) ∷ ((14, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ ((5, 33) ∷ ((33, 18) ∷ ((18, 9) ∷ ((9, 8) ∷ ((8, 26) ∷ ((26, 16) ∷ ((16, 37) ∷ []))))))))))))))))))))))))))))))) (3 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ [])))))))))))))))))))))))))))))))))
+case-29 = refl
+
+case-30 : (extend named-relay named-mark (link true 1 122 false (3 ∷ (4 ∷ [])) ((floor 5 6 0) ∷ ((floor 7 2 2) ∷ [])) false false false 2) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-30 = refl
+
+case-31 : (extend named-relay named-mark (link true 2 127 true (3 ∷ []) ((floor 5 1 1) ∷ []) false false false 1) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-31 = refl
+
+case-32 : (extend named-relay named-mark (link true 2 127 false (6 ∷ []) ((floor 3 2 3) ∷ ((floor 5 3 0) ∷ [])) true false true 3) (1, 2) (valid (route tt false 127 7 false ((2, 7) ∷ ((7, 3) ∷ [])) (2 ∷ (1 ∷ [])))))
+    ≡ (valid (route tt false 127 9 true ((1, 2) ∷ ((2, 7) ∷ ((7, 3) ∷ []))) (3 ∷ (2 ∷ (1 ∷ [])))))
+case-32 = refl
+
+case-33 : (extend named-relay named-mark (link true 2 0 false [] ((floor 4 1 2) ∷ ((floor 4 4 2) ∷ [])) false true false 3) (1, 4) (valid (route tt false 122 2 false ((4, 7) ∷ ((7, 2) ∷ ((2, 5) ∷ []))) (3 ∷ (2 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt false 122 4 false ((1, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 5) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))
+case-33 = refl
+
+case-34 : (extend named-relay named-mark (link true 1 128 false [] ((floor 2 4 2) ∷ ((floor 4 2 2) ∷ ((floor 6 4 2) ∷ []))) false false true 2) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 1 true ((1, 7) ∷ ((7, 1007) ∷ [])) (2 ∷ (0 ∷ []))))
+case-34 = refl
+
+case-35 : (extend named-relay named-mark (link true 4 0 true (5 ∷ []) [] false false true 3) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 0 4 false ((1, 6) ∷ []) (3 ∷ [])))
+case-35 = refl
+
+case-36 : (extend named-relay named-mark (link true 2 122 true [] ((floor 2 2 0) ∷ ((floor 3 3 2) ∷ ((floor 5 6 3) ∷ []))) false false true 3) (1, 2) (valid (route tt false 255 6 false ((2, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 4) ∷ [])))) (2 ∷ (3 ∷ (2 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt true 255 8 false ((1, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 4) ∷ []))))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ [])))))))
+case-36 = refl
+
+case-37 : (extend named-relay named-mark (link true 4 128 false (5 ∷ []) ((floor 4 6 0) ∷ ((floor 6 4 3) ∷ [])) false false false 1) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 4 true ((1, 4) ∷ ((4, 1004) ∷ [])) (1 ∷ (0 ∷ []))))
+case-37 = refl
+
+case-38 : (extend named-relay named-mark (link true 1 122 true (3 ∷ (4 ∷ [])) ((floor 2 7 1) ∷ ((floor 3 6 0) ∷ ((floor 5 3 1) ∷ []))) false false true 1) (1, 6) (valid (route tt false 128 6 true ((6, 23) ∷ ((23, 7) ∷ ((7, 24) ∷ ((24, 40) ∷ ((40, 22) ∷ ((22, 28) ∷ ((28, 31) ∷ ((31, 26) ∷ ((26, 38) ∷ ((38, 19) ∷ ((19, 27) ∷ ((27, 2) ∷ ((2, 16) ∷ ((16, 15) ∷ ((15, 18) ∷ ((18, 29) ∷ ((29, 35) ∷ ((35, 5) ∷ ((5, 3) ∷ ((3, 41) ∷ ((41, 13) ∷ ((13, 8) ∷ ((8, 17) ∷ ((17, 33) ∷ ((33, 21) ∷ ((21, 11) ∷ ((11, 32) ∷ ((32, 4) ∷ ((4, 25) ∷ ((25, 34) ∷ ((34, 30) ∷ []))))))))))))))))))))))))))))))) (3 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ invalid
+case-38 = refl
+
+case-39 : (extend named-relay named-mark (link true 4 122 false [] ((floor 3 1 3) ∷ []) false false true 1) (1, 4) (valid (route tt false 122 1 false ((4, 3) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 122 5 false ((1, 4) ∷ ((4, 3) ∷ [])) (1 ∷ (2 ∷ []))))
+case-39 = refl
+
+case-40 : (extend named-relay named-mark (link true 1 255 true (3 ∷ []) ((floor 4 7 3) ∷ []) false false false 3) (1, 7) (valid (route tt true 122 0 true ((7, 1) ∷ []) (3 ∷ []))))
+    ≡ invalid
+case-40 = refl
+
+case-41 : (extend named-relay named-mark (link true 4 128 false (2 ∷ []) ((floor 4 3 2) ∷ ((floor 5 3 0) ∷ [])) true true true 1) (1, 3) (valid (route tt false 127 7 false ((3, 4) ∷ ((4, 2) ∷ [])) (3 ∷ (1 ∷ [])))))
+    ≡ (valid (route tt true 128 11 true ((1, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ []))) (1 ∷ (3 ∷ (1 ∷ [])))))
+case-41 = refl
+
+case-42 : (extend named-relay named-mark (link true 4 0 false (2 ∷ (4 ∷ [])) ((floor 7 4 2) ∷ []) true false false 1) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-42 = refl
+
+case-43 : (extend named-relay named-mark (link true 2 0 false (7 ∷ []) ((floor 2 7 3) ∷ ((floor 3 6 0) ∷ ((floor 4 6 3) ∷ []))) false true true 3) (1, 7) (valid (route tt false 128 0 false ((7, 5) ∷ ((5, 1005) ∷ [])) (3 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt true 128 2 false ((1, 7) ∷ ((7, 5) ∷ ((5, 1005) ∷ []))) (3 ∷ (3 ∷ (0 ∷ [])))))
+case-43 = refl
+
+case-44 : (extend named-relay named-mark (link true 4 127 false (5 ∷ []) ((floor 5 7 3) ∷ []) false true true 3) (1, 3) (valid (route tt false 127 10 false ((3, 4) ∷ ((4, 2) ∷ ((2, 7) ∷ ((7, 6) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt false 127 14 false ((1, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 7) ∷ ((7, 6) ∷ []))))) (3 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+case-44 = refl
+
+case-45 : (extend named-relay named-mark (link true 4 127 false (2 ∷ (5 ∷ [])) ((floor 5 7 3) ∷ []) true false true 2) (1, 7) (valid (route tt true 255 0 false ((7, 3) ∷ ((3, 1003) ∷ [])) (3 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt true 255 4 true ((1, 7) ∷ ((7, 3) ∷ ((3, 1003) ∷ []))) (2 ∷ (3 ∷ (0 ∷ [])))))
+case-45 = refl
+
+case-46 : (extend named-relay named-mark (link true 4 127 false [] ((floor 7 6 3) ∷ []) true true true 2) (1, 3) (valid (route tt true 127 4 false ((3, 7) ∷ ((7, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 127 8 true ((1, 3) ∷ ((3, 7) ∷ ((7, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ []))))) (2 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+case-46 = refl
+
+case-47 : (extend named-relay named-mark (link true 4 128 false (4 ∷ (7 ∷ [])) ((floor 2 2 1) ∷ ((floor 3 7 3) ∷ [])) true false false 2) (1, 6) (valid (route tt true 0 5 false ((6, 3) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 128 9 true ((1, 6) ∷ ((6, 3) ∷ [])) (2 ∷ (1 ∷ []))))
+case-47 = refl
+
+case-48 : (extend named-relay named-mark (link true 3 0 false (3 ∷ (6 ∷ [])) [] true false true 3) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 0 3 true ((1, 6) ∷ []) (3 ∷ [])))
+case-48 = refl
+
+case-49 : (extend named-relay named-mark (link true 2 128 false [] ((floor 4 1 2) ∷ []) false false true 2) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 128 2 false ((1, 3) ∷ []) (2 ∷ [])))
+case-49 = refl
+
+case-50 : (extend named-relay named-mark (link true 2 122 true [] [] true true true 3) (1, 4) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 122 2 true ((1, 4) ∷ []) (3 ∷ [])))
+case-50 = refl
+
+case-51 : (extend named-relay named-mark (link true 3 128 false (6 ∷ []) ((floor 5 6 1) ∷ []) true false true 1) (1, 2) (valid (route tt true 122 8 false ((2, 5) ∷ ((5, 6) ∷ ((6, 3) ∷ []))) (3 ∷ (3 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 128 11 true ((1, 2) ∷ ((2, 5) ∷ ((5, 6) ∷ ((6, 3) ∷ [])))) (1 ∷ (3 ∷ (3 ∷ (2 ∷ []))))))
+case-51 = refl
+
+case-52 : (extend named-relay named-mark (link true 4 255 false (4 ∷ (6 ∷ [])) ((floor 3 4 0) ∷ []) false false true 2) (1, 5) (valid (route tt false 128 2 false ((5, 2) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 255 6 false ((1, 5) ∷ ((5, 2) ∷ [])) (2 ∷ (2 ∷ []))))
+case-52 = refl
+
+case-53 : (extend named-relay named-mark (link true 3 127 false [] ((floor 2 1 1) ∷ []) false true false 3) (1, 4) (valid (route tt false 0 6 true ((4, 6) ∷ ((6, 3) ∷ ((3, 7) ∷ ((7, 1) ∷ [])))) (2 ∷ (3 ∷ (3 ∷ (3 ∷ [])))))))
+    ≡ invalid
+case-53 = refl
+
+case-54 : (extend named-relay named-mark (link true 1 122 true (5 ∷ []) ((floor 4 2 2) ∷ ((floor 5 5 0) ∷ [])) false false true 1) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 122 1 false ((1, 7) ∷ []) (1 ∷ [])))
+case-54 = refl
+
+case-55 : (extend named-relay named-mark (link true 3 128 false (7 ∷ []) ((floor 7 7 1) ∷ []) false false true 1) (1, 2) (valid (route tt true 128 6 true ((2, 4) ∷ ((4, 3) ∷ ((3, 6) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 128 9 true ((1, 2) ∷ ((2, 4) ∷ ((4, 3) ∷ ((3, 6) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (1 ∷ []))))))
+case-55 = refl
+
+case-56 : (extend named-relay named-mark (link true 2 0 false (4 ∷ (6 ∷ [])) [] false true true 1) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 0 2 false ((1, 3) ∷ []) (1 ∷ [])))
+case-56 = refl
+
+case-57 : (extend named-relay named-mark (link true 1 255 true (6 ∷ []) ((floor 2 5 2) ∷ ((floor 3 7 1) ∷ ((floor 5 1 0) ∷ []))) false true true 2) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 1 false ((1, 3) ∷ []) (2 ∷ [])))
+case-57 = refl
+
+case-58 : (extend named-relay named-mark (link true 4 122 false (3 ∷ []) ((floor 3 7 2) ∷ ((floor 6 4 2) ∷ [])) false false true 1) (1, 7) (valid (route tt false 127 1 true ((7, 4) ∷ ((4, 2) ∷ ((2, 6) ∷ []))) (2 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt false 127 5 true ((1, 7) ∷ ((7, 4) ∷ ((4, 2) ∷ ((2, 6) ∷ [])))) (1 ∷ (2 ∷ (1 ∷ (3 ∷ []))))))
+case-58 = refl
+
+case-59 : (extend named-relay named-mark (link true 2 0 false (2 ∷ (5 ∷ [])) ((floor 6 1 1) ∷ []) true true true 3) (1, 7) (valid (route tt false 128 0 true ((7, 3) ∷ ((3, 5) ∷ [])) (2 ∷ (3 ∷ [])))))
+    ≡ invalid
+case-59 = refl
+
+case-60 : (extend named-relay named-mark (link true 3 122 false [] ((floor 2 5 3) ∷ []) false true true 3) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 122 3 false ((1, 7) ∷ []) (3 ∷ [])))
+case-60 = refl
+
+case-61 : (extend named-relay named-mark (link true 4 127 true (4 ∷ (7 ∷ [])) [] false false false 3) (1, 4) (valid (route tt true 0 2 true ((4, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ ((7, 3) ∷ [])))) (1 ∷ (3 ∷ (1 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt true 127 6 true ((1, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ ((7, 3) ∷ []))))) (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ [])))))))
+case-61 = refl
+
+case-62 : (extend named-relay named-mark (link true 4 122 false [] ((floor 4 7 2) ∷ []) false true true 3) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-62 = refl
+
+case-63 : (extend named-relay named-mark (link true 2 128 false (5 ∷ []) ((floor 3 7 0) ∷ ((floor 7 3 0) ∷ [])) false false false 3) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-63 = refl
+
+case-64 : (extend named-relay named-mark (link true 3 0 false (5 ∷ []) ((floor 3 3 1) ∷ ((floor 5 2 3) ∷ [])) false true true 2) (1, 4) (valid (route tt false 128 7 true ((4, 2) ∷ ((2, 5) ∷ [])) (1 ∷ (3 ∷ [])))))
+    ≡ invalid
+case-64 = refl
+
+case-65 : (extend named-relay named-mark (link true 4 122 false (5 ∷ []) [] true false false 2) (1, 6) (valid (route tt true 127 6 false ((6, 3) ∷ ((3, 4) ∷ ((4, 7) ∷ []))) (2 ∷ (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 127 10 true ((1, 6) ∷ ((6, 3) ∷ ((3, 4) ∷ ((4, 7) ∷ [])))) (2 ∷ (2 ∷ (3 ∷ (3 ∷ []))))))
+case-65 = refl
+
+case-66 : (extend named-relay named-mark (link true 4 255 true (5 ∷ []) ((floor 3 6 0) ∷ ((floor 6 4 0) ∷ ((floor 6 6 2) ∷ []))) true false false 3) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 255 4 true ((1, 7) ∷ ((7, 1007) ∷ [])) (3 ∷ (0 ∷ []))))
+case-66 = refl
+
+case-67 : (extend named-relay named-mark (link true 4 122 false [] ((floor 2 6 0) ∷ ((floor 6 2 2) ∷ [])) false true true 3) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-67 = refl
+
+case-68 : (extend named-relay named-mark (link true 4 128 false (3 ∷ (6 ∷ [])) ((floor 6 5 2) ∷ ((floor 7 4 1) ∷ [])) false false true 1) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 4 true ((1, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ []))))
+case-68 = refl
+
+case-69 : (extend named-relay named-mark (link true 4 127 true [] ((floor 7 7 0) ∷ []) true false true 3) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-69 = refl
+
+case-70 : (extend named-relay named-mark (link true 4 122 false (4 ∷ []) ((floor 4 2 0) ∷ ((floor 6 7 0) ∷ [])) true true true 3) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 122 4 true ((1, 3) ∷ []) (3 ∷ [])))
+case-70 = refl
+
+case-71 : (extend named-relay named-mark (link true 1 0 false [] ((floor 3 3 3) ∷ ((floor 3 7 0) ∷ ((floor 7 4 0) ∷ []))) false true true 1) (1, 2) (valid (route tt true 255 9 false ((2, 5) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt true 255 10 false ((1, 2) ∷ ((2, 5) ∷ [])) (1 ∷ (2 ∷ []))))
+case-71 = refl
+
+case-72 : (extend named-relay named-mark (link true 4 127 false (3 ∷ []) ((floor 4 1 1) ∷ []) false false false 3) (1, 5) (valid (route tt true 0 8 false ((5, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ ((6, 7) ∷ [])))) (2 ∷ (1 ∷ (3 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-72 = refl
+
+case-73 : (extend named-relay named-mark (link true 2 127 false (3 ∷ []) ((floor 5 6 3) ∷ ((floor 7 2 3) ∷ [])) false false true 2) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 127 2 true ((1, 2) ∷ ((2, 1002) ∷ [])) (2 ∷ (0 ∷ []))))
+case-73 = refl
+
+case-74 : (extend named-relay named-mark (link true 4 122 false [] ((floor 4 6 0) ∷ ((floor 7 2 1) ∷ [])) false true true 1) (1, 3) (valid (route tt false 122 1 false ((3, 5) ∷ ((5, 6) ∷ [])) (1 ∷ (1 ∷ [])))))
+    ≡ (valid (route tt false 122 5 false ((1, 3) ∷ ((3, 5) ∷ ((5, 6) ∷ []))) (1 ∷ (1 ∷ (1 ∷ [])))))
+case-74 = refl
+
+case-75 : (extend named-relay named-mark (link true 3 127 true [] [] false false false 2) (1, 3) (valid (route tt false 128 7 false ((3, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ []))) (1 ∷ (1 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 128 10 false ((1, 3) ∷ ((3, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (2 ∷ []))))))
+case-75 = refl
+
+case-76 : (extend named-relay named-mark (link true 4 0 false (3 ∷ []) [] true false false 3) (1, 7) (valid (route tt true 0 3 false ((7, 1) ∷ ((1, 2) ∷ [])) (3 ∷ (3 ∷ [])))))
+    ≡ invalid
+case-76 = refl
+
+case-77 : (extend named-relay named-mark (link true 3 255 true (2 ∷ (4 ∷ [])) ((floor 3 2 1) ∷ ((floor 3 6 3) ∷ [])) true true true 1) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 3 true ((1, 5) ∷ []) (1 ∷ [])))
+case-77 = refl
+
+case-78 : (extend named-relay named-mark (link true 2 0 false [] ((floor 3 3 3) ∷ ((floor 6 3 1) ∷ ((floor 7 5 3) ∷ []))) false false true 1) (1, 5) (valid (route tt true 255 2 false ((5, 3) ∷ ((3, 6) ∷ ((6, 4) ∷ []))) (1 ∷ (2 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 255 4 false ((1, 5) ∷ ((5, 3) ∷ ((3, 6) ∷ ((6, 4) ∷ [])))) (1 ∷ (1 ∷ (2 ∷ (2 ∷ []))))))
+case-78 = refl
+
+case-79 : (extend named-relay named-mark (link true 3 0 false (4 ∷ []) [] false false false 2) (1, 6) (valid (route tt false 128 0 false ((6, 2) ∷ ((2, 3) ∷ ((3, 1) ∷ ((1, 5) ∷ [])))) (1 ∷ (3 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-79 = refl
+
+case-80 : (extend named-relay named-mark (link true 3 0 true (4 ∷ []) ((floor 5 7 1) ∷ []) true true true 1) (1, 5) (valid (route tt false 127 2 true ((5, 7) ∷ ((7, 2) ∷ ((2, 3) ∷ []))) (3 ∷ (1 ∷ (2 ∷ []))))))
+    ≡ invalid
+case-80 = refl
+
+case-81 : (extend named-relay named-mark (link true 3 127 false (5 ∷ (7 ∷ [])) [] false true false 3) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-81 = refl
+
+case-82 : (extend named-relay named-mark (link true 1 128 false [] ((floor 4 1 0) ∷ ((floor 5 3 2) ∷ [])) false false true 3) (1, 3) (valid (route tt false 127 5 true ((3, 7) ∷ ((7, 4) ∷ ((4, 1004) ∷ []))) (2 ∷ (3 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 128 6 true ((1, 3) ∷ ((3, 7) ∷ ((7, 4) ∷ ((4, 1004) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (0 ∷ []))))))
+case-82 = refl
+
+case-83 : (extend named-relay named-mark (link true 2 128 false (5 ∷ []) ((floor 5 3 2) ∷ []) false false true 1) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 128 2 false ((1, 3) ∷ []) (1 ∷ [])))
+case-83 = refl
+
+case-84 : (extend named-relay named-mark (link true 1 122 false (4 ∷ []) ((floor 4 4 2) ∷ ((floor 6 2 0) ∷ [])) true true true 3) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 122 1 true ((1, 6) ∷ []) (3 ∷ [])))
+case-84 = refl
+
+case-85 : (extend named-relay named-mark (link true 1 127 false (4 ∷ (5 ∷ [])) ((floor 7 4 0) ∷ ((floor 7 5 0) ∷ [])) false true true 3) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 127 1 false ((1, 2) ∷ []) (3 ∷ [])))
+case-85 = refl
+
+case-86 : (extend named-relay named-mark (link true 2 0 true (7 ∷ []) ((floor 2 5 0) ∷ ((floor 3 3 3) ∷ [])) false false true 2) (1, 6) (valid (route tt false 127 11 false ((6, 5) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 127 13 false ((1, 6) ∷ ((6, 5) ∷ [])) (2 ∷ (1 ∷ []))))
+case-86 = refl
+
+case-87 : (extend named-relay named-mark (link true 1 0 false (7 ∷ []) ((floor 2 6 0) ∷ ((floor 4 2 0) ∷ ((floor 4 4 0) ∷ []))) false false true 3) (1, 6) (valid (route tt false 128 3 true ((6, 1) ∷ ((1, 2) ∷ ((2, 4) ∷ []))) (3 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-87 = refl
+
+case-88 : (extend named-relay named-mark (link true 1 255 false (4 ∷ []) ((floor 6 5 1) ∷ ((floor 6 7 1) ∷ [])) true false true 1) (1, 6) (valid (route tt false 122 11 false ((6, 7) ∷ ((7, 3) ∷ ((3, 2) ∷ []))) (2 ∷ (3 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt false 255 12 true ((1, 6) ∷ ((6, 7) ∷ ((7, 3) ∷ ((3, 2) ∷ [])))) (1 ∷ (2 ∷ (3 ∷ (2 ∷ []))))))
+case-88 = refl
+
+case-89 : (extend named-relay named-mark (link true 2 122 false (4 ∷ []) ((floor 5 7 3) ∷ []) false true false 2) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-89 = refl
+
+case-90 : (extend named-relay named-mark (link true 4 122 true (7 ∷ []) ((floor 2 1 3) ∷ []) false false true 3) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 122 4 true ((1, 4) ∷ ((4, 1004) ∷ [])) (3 ∷ (0 ∷ []))))
+case-90 = refl
+
+case-91 : (extend named-relay named-mark (link true 1 122 true (6 ∷ []) ((floor 2 3 1) ∷ ((floor 4 6 1) ∷ ((floor 6 6 0) ∷ []))) true false true 1) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 122 1 true ((1, 2) ∷ ((2, 1002) ∷ [])) (1 ∷ (0 ∷ []))))
+case-91 = refl
+
+case-92 : (extend named-relay named-mark (link true 3 127 true (3 ∷ []) [] false false true 2) (1, 3) (valid (route tt false 255 1 true ((3, 5) ∷ ((5, 1) ∷ ((1, 4) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-92 = refl
+
+case-93 : (extend named-relay named-mark (link true 3 255 false [] ((floor 3 2 3) ∷ ((floor 5 5 2) ∷ [])) false false true 1) (1, 7) (valid (route tt false 122 9 true ((7, 2) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 255 12 true ((1, 7) ∷ ((7, 2) ∷ [])) (1 ∷ (2 ∷ []))))
+case-93 = refl
+
+case-94 : (extend named-relay named-mark (link true 4 128 false (2 ∷ (6 ∷ [])) [] false true true 3) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-94 = refl
+
+case-95 : (extend named-relay named-mark (link true 3 128 true (5 ∷ []) ((floor 2 3 1) ∷ ((floor 2 5 1) ∷ ((floor 7 6 2) ∷ []))) false false false 1) (1, 6) (valid (route tt false 0 5 false ((6, 5) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 128 8 false ((1, 6) ∷ ((6, 5) ∷ [])) (1 ∷ (1 ∷ []))))
+case-95 = refl
+
+case-96 : (extend named-relay named-mark (link true 4 128 false [] [] true false false 2) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-96 = refl
+
+case-97 : (extend named-relay named-mark (link true 3 127 false (6 ∷ []) ((floor 3 2 2) ∷ []) true false true 2) (1, 3) (valid (route tt false 122 2 true ((3, 2) ∷ ((2, 6) ∷ ((6, 1) ∷ []))) (3 ∷ (2 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-97 = refl
+
+case-98 : (extend named-relay named-mark (link true 3 127 false (2 ∷ []) [] false false false 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 127 3 true ((1, 6) ∷ ((6, 1006) ∷ [])) (1 ∷ (0 ∷ []))))
+case-98 = refl
+
+case-99 : (extend named-relay named-mark (link true 2 255 true [] ((floor 2 6 2) ∷ ((floor 5 2 0) ∷ [])) false false true 3) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 2 false ((1, 6) ∷ []) (3 ∷ [])))
+case-99 = refl
+
+case-100 : (extend named-relay named-mark (link true 2 0 false (6 ∷ (7 ∷ [])) [] false false true 2) (1, 4) (valid (route tt false 128 10 false ((4, 2) ∷ ((2, 6) ∷ ((6, 7) ∷ []))) (2 ∷ (2 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 128 12 false ((1, 4) ∷ ((4, 2) ∷ ((2, 6) ∷ ((6, 7) ∷ [])))) (2 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))
+case-100 = refl
+
+case-101 : (extend named-relay named-mark (link true 3 127 true (4 ∷ []) ((floor 2 1 0) ∷ ((floor 3 1 0) ∷ ((floor 3 4 0) ∷ []))) true false true 2) (1, 7) (valid (route tt true 0 9 false ((7, 2) ∷ ((2, 1) ∷ [])) (2 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-101 = refl
+
+case-102 : (extend named-relay named-mark (link true 2 122 false (4 ∷ (5 ∷ [])) [] true false true 1) (1, 5) (valid (route tt false 127 3 false ((5, 4) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt true 127 5 true ((1, 5) ∷ ((5, 4) ∷ [])) (1 ∷ (2 ∷ []))))
+case-102 = refl
+
+case-103 : (extend named-relay named-mark (link true 3 0 true (4 ∷ (5 ∷ [])) ((floor 2 3 0) ∷ ((floor 4 7 3) ∷ [])) false true true 2) (1, 5) (valid (route tt false 255 4 false ((5, 4) ∷ ((4, 6) ∷ [])) (3 ∷ (1 ∷ [])))))
+    ≡ (valid (route tt true 255 7 false ((1, 5) ∷ ((5, 4) ∷ ((4, 6) ∷ []))) (2 ∷ (3 ∷ (1 ∷ [])))))
+case-103 = refl
+
+case-104 : (extend named-relay named-mark (link true 2 0 false (5 ∷ []) ((floor 7 5 3) ∷ []) false true true 3) (1, 7) (valid (route tt false 127 0 false ((7, 29) ∷ ((29, 2) ∷ ((2, 34) ∷ ((34, 18) ∷ ((18, 10) ∷ ((10, 9) ∷ ((9, 6) ∷ ((6, 20) ∷ ((20, 41) ∷ ((41, 11) ∷ ((11, 35) ∷ ((35, 17) ∷ ((17, 3) ∷ ((3, 27) ∷ ((27, 30) ∷ ((30, 8) ∷ ((8, 37) ∷ ((37, 31) ∷ ((31, 4) ∷ ((4, 32) ∷ ((32, 36) ∷ ((36, 21) ∷ ((21, 25) ∷ ((25, 26) ∷ ((26, 15) ∷ ((15, 5) ∷ ((5, 28) ∷ ((28, 14) ∷ ((14, 39) ∷ []))))))))))))))))))))))))))))) (2 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 127 2 false ((1, 7) ∷ ((7, 29) ∷ ((29, 2) ∷ ((2, 34) ∷ ((34, 18) ∷ ((18, 10) ∷ ((10, 9) ∷ ((9, 6) ∷ ((6, 20) ∷ ((20, 41) ∷ ((41, 11) ∷ ((11, 35) ∷ ((35, 17) ∷ ((17, 3) ∷ ((3, 27) ∷ ((27, 30) ∷ ((30, 8) ∷ ((8, 37) ∷ ((37, 31) ∷ ((31, 4) ∷ ((4, 32) ∷ ((32, 36) ∷ ((36, 21) ∷ ((21, 25) ∷ ((25, 26) ∷ ((26, 15) ∷ ((15, 5) ∷ ((5, 28) ∷ ((28, 14) ∷ ((14, 39) ∷ [])))))))))))))))))))))))))))))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))
+case-104 = refl
+
+case-105 : (extend named-relay named-mark (link true 2 128 false [] ((floor 3 3 0) ∷ ((floor 4 4 3) ∷ ((floor 5 6 1) ∷ []))) true false false 1) (1, 5) (valid (route tt false 255 3 false ((5, 1) ∷ ((1, 7) ∷ ((7, 6) ∷ ((6, 1006) ∷ [])))) (1 ∷ (3 ∷ (3 ∷ (0 ∷ [])))))))
+    ≡ invalid
+case-105 = refl
+
+case-106 : (extend named-relay named-mark (link true 4 0 false [] ((floor 5 3 3) ∷ ((floor 7 2 1) ∷ [])) true true true 3) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-106 = refl
+
+case-107 : (extend named-relay named-mark (link true 3 0 true (4 ∷ (5 ∷ [])) ((floor 5 2 2) ∷ ((floor 6 6 2) ∷ [])) false true true 1) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-107 = refl
+
+case-108 : (extend named-relay named-mark (link true 3 0 true (4 ∷ (7 ∷ [])) ((floor 7 2 1) ∷ []) false false true 3) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 0 3 true ((1, 4) ∷ ((4, 1004) ∷ [])) (3 ∷ (0 ∷ []))))
+case-108 = refl
+
+case-109 : (extend named-relay named-mark (link true 3 128 false (6 ∷ []) ((floor 2 6 3) ∷ ((floor 5 3 0) ∷ [])) true true false 2) (1, 7) (valid (route tt true 128 0 false ((7, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ []))) (3 ∷ (3 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 128 3 true ((1, 7) ∷ ((7, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ [])))) (2 ∷ (3 ∷ (3 ∷ (2 ∷ []))))))
+case-109 = refl
+
+case-110 : (extend named-relay named-mark (link true 1 127 false (7 ∷ []) ((floor 3 3 1) ∷ ((floor 3 5 1) ∷ [])) true true false 2) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-110 = refl
+
+case-111 : (extend named-relay named-mark (link true 3 122 true (5 ∷ []) ((floor 4 2 0) ∷ ((floor 4 5 0) ∷ ((floor 5 2 3) ∷ []))) false true true 3) (1, 2) (valid (route tt true 122 5 false ((2, 6) ∷ ((6, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ [])))) (2 ∷ (1 ∷ (2 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 122 8 false ((1, 2) ∷ ((2, 6) ∷ ((6, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ []))))) (3 ∷ (2 ∷ (1 ∷ (2 ∷ (0 ∷ [])))))))
+case-111 = refl
+
+case-112 : (extend named-relay named-mark (link true 3 122 false (2 ∷ []) [] false false true 3) (1, 2) (valid (route tt true 122 2 false ((2, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 122 5 false ((1, 2) ∷ ((2, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ [])))) (3 ∷ (1 ∷ (1 ∷ (1 ∷ []))))))
+case-112 = refl
+
+case-113 : (extend named-relay named-mark (link true 1 122 false [] ((floor 7 2 0) ∷ []) false false true 2) (1, 6) (valid (route tt false 0 11 true ((6, 4) ∷ ((4, 2) ∷ [])) (2 ∷ (2 ∷ [])))))
+    ≡ (valid (route tt false 122 12 true ((1, 6) ∷ ((6, 4) ∷ ((4, 2) ∷ []))) (2 ∷ (2 ∷ (2 ∷ [])))))
+case-113 = refl
+
+case-114 : (extend named-relay named-mark (link true 4 255 true [] ((floor 6 1 1) ∷ ((floor 7 3 1) ∷ [])) false false true 1) (1, 2) (valid (route tt true 255 3 false ((2, 4) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 255 7 false ((1, 2) ∷ ((2, 4) ∷ [])) (1 ∷ (1 ∷ []))))
+case-114 = refl
+
+case-115 : (extend named-relay named-mark (link true 4 122 true (5 ∷ (6 ∷ [])) [] false true true 2) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 122 4 false ((1, 7) ∷ []) (2 ∷ [])))
+case-115 = refl
+
+case-116 : (extend named-relay named-mark (link true 2 128 true (6 ∷ []) ((floor 7 4 1) ∷ []) true false false 3) (1, 5) (valid (route tt false 0 8 false ((5, 3) ∷ ((3, 2) ∷ ((2, 6) ∷ []))) (3 ∷ (2 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 128 10 true ((1, 5) ∷ ((5, 3) ∷ ((3, 2) ∷ ((2, 6) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (1 ∷ []))))))
+case-116 = refl
+
+case-117 : (extend named-relay named-mark (link true 3 255 false (4 ∷ (5 ∷ [])) ((floor 4 2 0) ∷ ((floor 7 7 1) ∷ [])) true true true 3) (1, 4) (valid (route tt false 255 1 false ((4, 2) ∷ ((2, 1) ∷ ((1, 6) ∷ ((6, 3) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (1 ∷ [])))))))
+    ≡ invalid
+case-117 = refl
+
+case-118 : (extend named-relay named-mark (link true 2 0 false (3 ∷ []) ((floor 3 6 1) ∷ ((floor 7 6 1) ∷ [])) true true false 3) (1, 2) (valid (route tt false 0 10 false ((2, 3) ∷ ((3, 5) ∷ ((5, 1) ∷ []))) (3 ∷ (2 ∷ (2 ∷ []))))))
+    ≡ invalid
+case-118 = refl
+
+case-119 : (extend named-relay named-mark (link true 1 122 true [] ((floor 4 4 1) ∷ ((floor 5 3 1) ∷ [])) false false true 2) (1, 7) (valid (route tt false 0 9 false ((7, 5) ∷ ((5, 6) ∷ ((6, 1006) ∷ []))) (2 ∷ (2 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 122 10 false ((1, 7) ∷ ((7, 5) ∷ ((5, 6) ∷ ((6, 1006) ∷ [])))) (2 ∷ (2 ∷ (2 ∷ (0 ∷ []))))))
+case-119 = refl
+
+case-120 : (extend named-relay named-mark (link true 2 128 false [] ((floor 2 5 3) ∷ ((floor 6 5 2) ∷ ((floor 7 1 2) ∷ []))) false false false 1) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 2 true ((1, 3) ∷ ((3, 1003) ∷ [])) (1 ∷ (0 ∷ []))))
+case-120 = refl
+
+case-121 : (extend named-relay named-mark (link true 1 128 false (7 ∷ []) ((floor 2 1 1) ∷ []) false false true 3) (1, 2) (valid (route tt false 0 6 true ((2, 1) ∷ ((1, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-121 = refl
+
+case-122 : (extend named-relay named-mark (link true 3 127 false (2 ∷ (6 ∷ [])) ((floor 7 1 0) ∷ ((floor 7 4 3) ∷ [])) false false true 2) (1, 4) (valid (route tt true 0 11 false ((4, 28) ∷ ((28, 25) ∷ ((25, 7) ∷ ((7, 35) ∷ ((35, 27) ∷ ((27, 19) ∷ ((19, 12) ∷ ((12, 18) ∷ ((18, 11) ∷ ((11, 9) ∷ ((9, 6) ∷ ((6, 17) ∷ ((17, 39) ∷ ((39, 14) ∷ ((14, 41) ∷ ((41, 16) ∷ ((16, 36) ∷ ((36, 20) ∷ ((20, 22) ∷ ((22, 23) ∷ ((23, 34) ∷ ((34, 2) ∷ ((2, 5) ∷ ((5, 40) ∷ ((40, 30) ∷ ((30, 33) ∷ ((33, 8) ∷ ((8, 3) ∷ ((3, 32) ∷ ((32, 10) ∷ ((10, 24) ∷ []))))))))))))))))))))))))))))))) (3 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ invalid
+case-122 = refl
+
+case-123 : (extend named-relay named-mark (link true 1 122 false [] ((floor 4 5 1) ∷ ((floor 5 6 2) ∷ [])) false false true 3) (1, 2) (valid (route tt true 127 9 true ((2, 1) ∷ ((1, 7) ∷ ((7, 3) ∷ []))) (1 ∷ (1 ∷ (1 ∷ []))))))
+    ≡ invalid
+case-123 = refl
+
+case-124 : (extend named-relay named-mark (link true 3 122 false (3 ∷ (5 ∷ [])) ((floor 3 5 0) ∷ []) false true true 1) (1, 5) (valid (route tt false 122 5 false ((5, 4) ∷ ((4, 3) ∷ ((3, 6) ∷ []))) (3 ∷ (2 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 122 8 false ((1, 5) ∷ ((5, 4) ∷ ((4, 3) ∷ ((3, 6) ∷ [])))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))
+case-124 = refl
+
+case-125 : (extend named-relay named-mark (link true 2 122 true [] ((floor 3 2 3) ∷ ((floor 6 1 3) ∷ [])) false true true 3) (1, 2) (valid (route tt false 255 3 true ((2, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ ((6, 5) ∷ [])))) (3 ∷ (1 ∷ (3 ∷ (3 ∷ [])))))))
+    ≡ invalid
+case-125 = refl
+
+case-126 : (extend named-relay named-mark (link true 3 255 true [] [] false false true 2) (1, 4) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 3 false ((1, 4) ∷ []) (2 ∷ [])))
+case-126 = refl
+
+case-127 : (extend named-relay named-mark (link true 1 122 false [] ((floor 4 5 2) ∷ []) false true true 1) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 122 1 false ((1, 3) ∷ []) (1 ∷ [])))
+case-127 = refl
+
+case-128 : (extend named-relay named-mark (link true 2 0 false [] ((floor 7 4 2) ∷ []) false true false 1) (1, 3) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-128 = refl
+
+case-129 : (extend named-relay named-mark (link true 3 122 false [] [] false true true 1) (1, 3) (valid (route tt false 128 10 false ((3, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1002) ∷ [])))) (2 ∷ (3 ∷ (1 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt false 128 13 false ((1, 3) ∷ ((3, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 1002) ∷ []))))) (1 ∷ (2 ∷ (3 ∷ (1 ∷ (0 ∷ [])))))))
+case-129 = refl
+
+case-130 : (extend named-relay named-mark (link true 3 255 false (4 ∷ (7 ∷ [])) ((floor 2 1 0) ∷ ((floor 2 6 0) ∷ ((floor 7 4 3) ∷ []))) true false true 1) (1, 7) (valid (route tt false 122 8 false ((7, 5) ∷ ((5, 6) ∷ ((6, 3) ∷ ((3, 2) ∷ [])))) (2 ∷ (2 ∷ (3 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt true 255 11 true ((1, 7) ∷ ((7, 5) ∷ ((5, 6) ∷ ((6, 3) ∷ ((3, 2) ∷ []))))) (1 ∷ (2 ∷ (2 ∷ (3 ∷ (3 ∷ [])))))))
+case-130 = refl
+
+case-131 : (extend named-relay named-mark (link true 4 127 false [] ((floor 2 2 3) ∷ ((floor 3 3 3) ∷ ((floor 4 6 1) ∷ []))) true false true 1) (1, 2) (valid (route tt false 0 6 false ((2, 3) ∷ ((3, 6) ∷ [])) (2 ∷ (2 ∷ [])))))
+    ≡ (valid (route tt false 127 10 true ((1, 2) ∷ ((2, 3) ∷ ((3, 6) ∷ []))) (1 ∷ (2 ∷ (2 ∷ [])))))
+case-131 = refl
+
+case-132 : (extend named-relay named-mark (link true 3 255 true (5 ∷ []) ((floor 6 7 2) ∷ []) true true true 1) (1, 4) (valid (route tt false 0 2 true ((4, 2) ∷ ((2, 1002) ∷ [])) (3 ∷ (0 ∷ [])))))
+    ≡ invalid
+case-132 = refl
+
+case-133 : (extend named-relay named-mark (link true 4 122 false [] [] false true true 3) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 122 4 false ((1, 5) ∷ []) (3 ∷ [])))
+case-133 = refl
+
+case-134 : (extend named-relay named-mark (link true 1 255 false (5 ∷ []) ((floor 4 3 3) ∷ ((floor 4 7 0) ∷ [])) true false true 1) (1, 2) (valid (route tt true 0 1 true ((2, 5) ∷ ((5, 1005) ∷ [])) (2 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt true 255 2 true ((1, 2) ∷ ((2, 5) ∷ ((5, 1005) ∷ []))) (1 ∷ (2 ∷ (0 ∷ [])))))
+case-134 = refl
+
+case-135 : (extend named-relay named-mark (link true 1 0 true (4 ∷ []) [] false false true 2) (1, 7) (valid (route tt false 128 3 false ((7, 6) ∷ ((6, 5) ∷ ((5, 2) ∷ ((2, 1) ∷ [])))) (1 ∷ (2 ∷ (2 ∷ (3 ∷ [])))))))
+    ≡ invalid
+case-135 = refl
+
+case-136 : (extend named-relay named-mark (link true 3 122 false (5 ∷ []) [] false false true 1) (1, 5) (valid (route tt false 127 6 false ((5, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ []))) (2 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 127 9 false ((1, 5) ∷ ((5, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ [])))) (1 ∷ (2 ∷ (1 ∷ (3 ∷ []))))))
+case-136 = refl
+
+case-137 : (extend named-relay named-mark (link true 1 0 false (2 ∷ (4 ∷ [])) ((floor 2 4 0) ∷ ((floor 6 4 2) ∷ ((floor 7 2 1) ∷ []))) false true true 3) (1, 2) (valid (route tt true 128 1 false ((2, 3) ∷ ((3, 6) ∷ ((6, 1006) ∷ []))) (3 ∷ (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 128 2 false ((1, 2) ∷ ((2, 3) ∷ ((3, 6) ∷ ((6, 1006) ∷ [])))) (3 ∷ (3 ∷ (1 ∷ (0 ∷ []))))))
+case-137 = refl
+
+case-138 : (extend named-relay named-mark (link true 3 255 true (5 ∷ []) [] false false true 2) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 255 3 true ((1, 6) ∷ ((6, 1006) ∷ [])) (2 ∷ (0 ∷ []))))
+case-138 = refl
+
+case-139 : (extend named-relay named-mark (link true 4 128 false [] ((floor 5 5 2) ∷ []) false false true 3) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 4 true ((1, 7) ∷ ((7, 1007) ∷ [])) (3 ∷ (0 ∷ []))))
+case-139 = refl
+
+case-140 : (extend named-relay named-mark (link true 2 255 false [] ((floor 3 3 2) ∷ []) false false true 3) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-140 = refl
+
+case-141 : (extend named-relay named-mark (link true 3 255 true (5 ∷ []) [] true false true 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt true 255 3 true ((1, 6) ∷ ((6, 1006) ∷ [])) (1 ∷ (0 ∷ []))))
+case-141 = refl
+
+case-142 : (extend named-relay named-mark (link true 3 128 false [] ((floor 7 4 1) ∷ ((floor 7 6 1) ∷ [])) true true true 2) (1, 5) (valid (route tt false 255 5 true ((5, 4) ∷ ((4, 3) ∷ ((3, 7) ∷ ((7, 1007) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (0 ∷ [])))))))
+    ≡ invalid
+case-142 = refl
+
+case-143 : (extend named-relay named-mark (link true 1 127 false (4 ∷ []) ((floor 2 5 2) ∷ ((floor 4 4 2) ∷ ((floor 4 6 2) ∷ []))) false true true 2) (1, 5) (valid (route tt false 0 0 true ((5, 1005) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-143 = refl
+
+case-144 : (extend named-relay named-mark (link true 3 255 false [] ((floor 3 3 1) ∷ []) false false false 3) (1, 3) (valid (route tt false 128 2 false ((3, 1) ∷ []) (2 ∷ []))))
+    ≡ invalid
+case-144 = refl
+
+case-145 : (extend named-relay named-mark (link true 2 0 true [] ((floor 5 3 2) ∷ ((floor 6 6 0) ∷ [])) false false true 2) (1, 2) (valid (route tt false 128 7 false ((2, 5) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 128 9 false ((1, 2) ∷ ((2, 5) ∷ [])) (2 ∷ (1 ∷ []))))
+case-145 = refl
+
+case-146 : (extend named-relay named-mark (link true 1 127 false (6 ∷ (7 ∷ [])) ((floor 6 2 2) ∷ []) true false true 1) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 127 1 true ((1, 5) ∷ []) (1 ∷ [])))
+case-146 = refl
+
+case-147 : (extend named-relay named-mark (link true 1 122 true (4 ∷ []) ((floor 3 3 0) ∷ ((floor 7 7 0) ∷ [])) true false true 2) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 122 1 true ((1, 7) ∷ []) (2 ∷ [])))
+case-147 = refl
+
+case-148 : (extend named-relay named-mark (link true 2 122 false (2 ∷ (6 ∷ [])) ((floor 2 6 0) ∷ ((floor 7 7 1) ∷ [])) true false true 2) (1, 2) (valid (route tt true 127 4 true ((2, 5) ∷ ((5, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ [])))) (2 ∷ (2 ∷ (3 ∷ (1 ∷ [])))))))
+    ≡ invalid
+case-148 = refl
+
+case-149 : (extend named-relay named-mark (link true 2 127 false (7 ∷ []) ((floor 2 7 3) ∷ ((floor 5 6 1) ∷ ((floor 6 4 2) ∷ []))) true false true 3) (1, 3) (valid (route tt false 255 1 true ((3, 2) ∷ ((2, 4) ∷ ((4, 7) ∷ []))) (1 ∷ (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 255 3 true ((1, 3) ∷ ((3, 2) ∷ ((2, 4) ∷ ((4, 7) ∷ [])))) (3 ∷ (1 ∷ (3 ∷ (3 ∷ []))))))
+case-149 = refl
+
+case-150 : (extend named-relay named-mark (link true 3 128 true (5 ∷ []) ((floor 2 5 1) ∷ []) true false true 1) (1, 4) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 128 3 true ((1, 4) ∷ []) (1 ∷ [])))
+case-150 = refl
+
+case-151 : (extend named-relay named-mark (link true 2 128 false [] ((floor 2 1 0) ∷ ((floor 7 2 3) ∷ [])) false false false 2) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 128 2 true ((1, 7) ∷ ((7, 1007) ∷ [])) (2 ∷ (0 ∷ []))))
+case-151 = refl
+
+case-152 : (extend named-relay named-mark (link true 4 0 false (4 ∷ (6 ∷ [])) ((floor 3 5 1) ∷ ((floor 3 7 2) ∷ ((floor 4 3 0) ∷ []))) false true true 3) (1, 2) (valid (route tt false 128 2 false ((2, 6) ∷ ((6, 7) ∷ ((7, 3) ∷ ((3, 1003) ∷ [])))) (1 ∷ (2 ∷ (2 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 128 6 false ((1, 2) ∷ ((2, 6) ∷ ((6, 7) ∷ ((7, 3) ∷ ((3, 1003) ∷ []))))) (3 ∷ (1 ∷ (2 ∷ (2 ∷ (0 ∷ [])))))))
+case-152 = refl
+
+case-153 : (extend named-relay named-mark (link true 1 122 false [] ((floor 3 3 1) ∷ ((floor 3 6 0) ∷ ((floor 5 1 2) ∷ []))) false true true 1) (1, 2) (valid (route tt false 255 0 true ((2, 3) ∷ ((3, 1) ∷ [])) (3 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-153 = refl
+
+case-154 : (extend named-relay named-mark (link true 2 128 false (3 ∷ []) [] false false true 2) (1, 2) (valid (route tt false 0 0 false ((2, 3) ∷ ((3, 6) ∷ ((6, 1006) ∷ []))) (1 ∷ (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 128 2 false ((1, 2) ∷ ((2, 3) ∷ ((3, 6) ∷ ((6, 1006) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (0 ∷ []))))))
+case-154 = refl
+
+case-155 : (extend named-relay named-mark (link true 1 128 false [] ((floor 2 2 0) ∷ ((floor 2 3 2) ∷ ((floor 4 7 1) ∷ []))) false false false 3) (1, 2) (valid (route tt false 255 2 false ((2, 4) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt false 255 3 false ((1, 2) ∷ ((2, 4) ∷ [])) (3 ∷ (1 ∷ []))))
+case-155 = refl
+
+case-156 : (extend named-relay named-mark (link true 3 127 false (7 ∷ []) ((floor 2 5 3) ∷ ((floor 3 5 3) ∷ [])) false true true 3) (1, 6) (valid (route tt true 122 7 false ((6, 4) ∷ []) (1 ∷ []))))
+    ≡ (valid (route tt true 127 10 false ((1, 6) ∷ ((6, 4) ∷ [])) (3 ∷ (1 ∷ []))))
+case-156 = refl
+
+case-157 : (extend named-relay named-mark (link true 3 255 true [] ((floor 2 2 0) ∷ ((floor 6 1 1) ∷ [])) false true true 3) (1, 6) (valid (route tt true 255 9 false ((6, 1) ∷ ((1, 7) ∷ [])) (1 ∷ (3 ∷ [])))))
+    ≡ invalid
+case-157 = refl
+
+case-158 : (extend named-relay named-mark (link true 2 255 false (3 ∷ (4 ∷ [])) ((floor 2 3 0) ∷ ((floor 4 4 0) ∷ [])) false false true 1) (1, 6) (valid (route tt false 128 5 true ((6, 1) ∷ ((1, 3) ∷ ((3, 4) ∷ ((4, 5) ∷ [])))) (3 ∷ (3 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-158 = refl
+
+case-159 : (extend named-relay named-mark (link true 3 255 false (3 ∷ (4 ∷ [])) ((floor 4 1 3) ∷ []) false true true 1) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 255 3 false ((1, 2) ∷ []) (1 ∷ [])))
+case-159 = refl
+
+case-160 : (extend named-relay named-mark (link true 2 0 false (3 ∷ (7 ∷ [])) [] false true false 3) (1, 2) (valid (route tt false 255 3 true ((2, 5) ∷ ((5, 4) ∷ [])) (1 ∷ (1 ∷ [])))))
+    ≡ invalid
+case-160 = refl
+
+case-161 : (extend named-relay named-mark (link true 3 0 false [] ((floor 6 7 1) ∷ []) false false true 2) (1, 4) (valid (route tt true 0 6 true ((4, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ ((6, 1) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-161 = refl
+
+case-162 : (extend named-relay named-mark (link true 4 128 false [] ((floor 2 2 3) ∷ ((floor 5 1 1) ∷ ((floor 7 4 3) ∷ []))) false true true 2) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-162 = refl
+
+case-163 : (extend named-relay named-mark (link true 3 127 false (4 ∷ (7 ∷ [])) ((floor 3 1 0) ∷ []) false true false 1) (1, 2) (valid (route tt false 255 6 false ((2, 1) ∷ ((1, 7) ∷ ((7, 5) ∷ ((5, 4) ∷ [])))) (1 ∷ (1 ∷ (2 ∷ (1 ∷ [])))))))
+    ≡ invalid
+case-163 = refl
+
+case-164 : (extend named-relay named-mark (link true 2 0 false (6 ∷ (7 ∷ [])) [] false true true 2) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 0 2 false ((1, 2) ∷ []) (2 ∷ [])))
+case-164 = refl
+
+case-165 : (extend named-relay named-mark (link true 2 127 false (4 ∷ (5 ∷ [])) ((floor 3 3 1) ∷ ((floor 4 1 1) ∷ [])) false true true 2) (1, 2) (valid (route tt false 255 0 true ((2, 6) ∷ ((6, 7) ∷ ((7, 1) ∷ []))) (1 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ invalid
+case-165 = refl
+
+case-166 : (extend named-relay named-mark (link true 1 128 false (3 ∷ (7 ∷ [])) [] false false false 1) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-166 = refl
+
+case-167 : (extend named-relay named-mark (link true 4 255 false (2 ∷ (5 ∷ [])) ((floor 4 6 3) ∷ ((floor 5 7 0) ∷ [])) false false true 1) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 255 4 true ((1, 3) ∷ ((3, 1003) ∷ [])) (1 ∷ (0 ∷ []))))
+case-167 = refl
+
+case-168 : (extend named-relay named-mark (link true 4 0 false [] ((floor 7 3 3) ∷ []) false false true 2) (1, 6) (valid (route tt false 0 3 true ((6, 2) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt false 0 7 true ((1, 6) ∷ ((6, 2) ∷ [])) (2 ∷ (2 ∷ []))))
+case-168 = refl
+
+case-169 : (extend named-relay named-mark (link true 1 128 false [] [] false true true 3) (1, 7) (valid (route tt false 0 4 true ((7, 4) ∷ ((4, 5) ∷ [])) (3 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-169 = refl
+
+case-170 : (extend named-relay named-mark (link true 3 127 false (2 ∷ (7 ∷ [])) ((floor 2 2 1) ∷ ((floor 6 1 0) ∷ [])) false false true 2) (1, 3) (valid (route tt true 255 10 false ((3, 5) ∷ ((5, 1005) ∷ [])) (3 ∷ (0 ∷ [])))))
+    ≡ (valid (route tt true 255 13 false ((1, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ []))) (2 ∷ (3 ∷ (0 ∷ [])))))
+case-170 = refl
+
+case-171 : (extend named-relay named-mark (link true 3 127 false (3 ∷ []) ((floor 5 2 2) ∷ []) true false true 3) (1, 7) (valid (route tt false 127 8 false ((7, 1) ∷ ((1, 6) ∷ ((6, 2) ∷ []))) (2 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ invalid
+case-171 = refl
+
+case-172 : (extend named-relay named-mark (link true 1 127 false (3 ∷ (5 ∷ [])) [] false false true 3) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 127 1 false ((1, 6) ∷ []) (3 ∷ [])))
+case-172 = refl
+
+case-173 : (extend named-relay named-mark (link true 4 0 true (6 ∷ []) ((floor 2 1 1) ∷ ((floor 2 3 2) ∷ ((floor 5 3 2) ∷ []))) false false false 2) (1, 3) (valid (route tt false 128 2 false ((3, 7) ∷ ((7, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ [])))) (3 ∷ (3 ∷ (2 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 128 6 false ((1, 3) ∷ ((3, 7) ∷ ((7, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ []))))) (2 ∷ (3 ∷ (3 ∷ (2 ∷ (0 ∷ [])))))))
+case-173 = refl
+
+case-174 : (extend named-relay named-mark (link true 4 0 false (2 ∷ []) ((floor 3 5 1) ∷ ((floor 6 1 2) ∷ [])) false false true 3) (1, 6) (valid (route tt false 0 4 false ((6, 7) ∷ []) (3 ∷ []))))
+    ≡ (valid (route tt false 0 8 false ((1, 6) ∷ ((6, 7) ∷ [])) (3 ∷ (3 ∷ []))))
+case-174 = refl
+
+case-175 : (extend named-relay named-mark (link true 4 255 false (6 ∷ (7 ∷ [])) ((floor 3 7 3) ∷ ((floor 7 2 0) ∷ ((floor 7 7 0) ∷ []))) false true true 2) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 4 false ((1, 6) ∷ []) (2 ∷ [])))
+case-175 = refl
+
+case-176 : (extend named-relay named-mark (link true 2 128 false [] ((floor 2 3 0) ∷ []) false false true 3) (1, 3) (valid (route tt false 127 1 false ((3, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ []))) (2 ∷ (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt false 128 3 false ((1, 3) ∷ ((3, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (3 ∷ []))))))
+case-176 = refl
+
+case-177 : (extend named-relay named-mark (link true 3 0 true (2 ∷ (3 ∷ [])) ((floor 2 2 3) ∷ ((floor 2 3 1) ∷ ((floor 3 1 0) ∷ []))) false false true 1) (1, 4) (valid (route tt true 255 4 false ((4, 2) ∷ ((2, 7) ∷ ((7, 5) ∷ ((5, 1005) ∷ [])))) (1 ∷ (2 ∷ (3 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 255 7 false ((1, 4) ∷ ((4, 2) ∷ ((2, 7) ∷ ((7, 5) ∷ ((5, 1005) ∷ []))))) (1 ∷ (1 ∷ (2 ∷ (3 ∷ (0 ∷ [])))))))
+case-177 = refl
+
+case-178 : (extend named-relay named-mark (link true 2 128 false [] ((floor 2 4 1) ∷ ((floor 2 6 1) ∷ ((floor 4 5 1) ∷ []))) true false false 1) (1, 5) (valid (route tt false 0 0 false [] [])))
+    ≡ invalid
+case-178 = refl
+
+case-179 : (extend named-relay named-mark (link true 4 0 false [] [] false false true 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ (valid (route tt false 0 4 true ((1, 6) ∷ ((6, 1006) ∷ [])) (1 ∷ (0 ∷ []))))
+case-179 = refl
+
+case-180 : (extend named-relay named-mark (link true 4 128 false [] ((floor 2 3 1) ∷ ((floor 6 5 0) ∷ ((floor 7 1 1) ∷ []))) true true false 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-180 = refl
+
+case-181 : (extend named-relay named-mark (link true 3 122 true (2 ∷ (6 ∷ [])) ((floor 2 1 3) ∷ ((floor 4 3 0) ∷ ((floor 5 3 3) ∷ []))) false true true 3) (1, 3) (valid (route tt true 127 8 false ((3, 7) ∷ []) (2 ∷ []))))
+    ≡ (valid (route tt true 127 11 false ((1, 3) ∷ ((3, 7) ∷ [])) (3 ∷ (2 ∷ []))))
+case-181 = refl
+
+case-182 : (extend named-relay named-mark (link true 4 0 false (5 ∷ []) [] false false true 2) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 0 4 false ((1, 6) ∷ []) (2 ∷ [])))
+case-182 = refl
+
+case-183 : (extend named-relay named-mark (link true 4 127 false (2 ∷ (3 ∷ [])) ((floor 4 1 1) ∷ ((floor 4 2 2) ∷ ((floor 5 6 0) ∷ []))) false true true 1) (1, 6) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 127 4 false ((1, 6) ∷ []) (1 ∷ [])))
+case-183 = refl
+
+case-184 : (extend named-relay named-mark (link true 3 0 false (7 ∷ []) ((floor 2 6 1) ∷ ((floor 4 3 2) ∷ [])) true false true 2) (1, 2) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt false 0 3 true ((1, 2) ∷ []) (2 ∷ [])))
+case-184 = refl
+
+case-185 : (extend named-relay named-mark (link true 1 255 true (5 ∷ []) [] true false true 3) (1, 7) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 255 1 true ((1, 7) ∷ []) (3 ∷ [])))
+case-185 = refl
+
+case-186 : (extend named-relay named-mark (link true 1 127 false (6 ∷ []) [] false false true 1) (1, 6) (valid (route tt false 0 11 false ((6, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ [])))) (3 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 127 12 false ((1, 6) ∷ ((6, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ []))))) (1 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ [])))))))
+case-186 = refl
+
+case-187 : (extend named-relay named-mark (link true 1 127 false (2 ∷ []) ((floor 5 3 1) ∷ ((floor 5 7 2) ∷ [])) false true false 3) (1, 3) (valid (route tt true 127 7 false ((3, 5) ∷ ((5, 7) ∷ [])) (2 ∷ (1 ∷ [])))))
+    ≡ invalid
+case-187 = refl
+
+case-188 : (extend named-relay named-mark (link true 1 0 false [] ((floor 2 1 0) ∷ ((floor 6 5 2) ∷ [])) false false true 2) (1, 3) (valid (route tt true 127 0 true ((3, 4) ∷ ((4, 6) ∷ ((6, 1006) ∷ []))) (2 ∷ (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 127 1 true ((1, 3) ∷ ((3, 4) ∷ ((4, 6) ∷ ((6, 1006) ∷ [])))) (2 ∷ (2 ∷ (1 ∷ (0 ∷ []))))))
+case-188 = refl
+
+case-189 : (extend named-relay named-mark (link true 4 255 true (6 ∷ []) ((floor 2 7 1) ∷ []) false true true 2) (1, 3) (valid (route tt false 122 10 false ((3, 1) ∷ []) (2 ∷ []))))
+    ≡ invalid
+case-189 = refl
+
+case-190 : (extend named-relay named-mark (link true 3 122 true [] ((floor 3 1 3) ∷ []) false false false 1) (1, 6) (valid (route tt false 127 3 false ((6, 26) ∷ ((26, 12) ∷ ((12, 20) ∷ ((20, 31) ∷ ((31, 30) ∷ ((30, 21) ∷ ((21, 9) ∷ ((9, 11) ∷ ((11, 18) ∷ ((18, 7) ∷ ((7, 36) ∷ ((36, 32) ∷ ((32, 38) ∷ ((38, 37) ∷ ((37, 5) ∷ ((5, 41) ∷ ((41, 39) ∷ ((39, 4) ∷ ((4, 29) ∷ ((29, 40) ∷ ((40, 24) ∷ ((24, 15) ∷ ((15, 14) ∷ ((14, 27) ∷ ((27, 16) ∷ ((16, 23) ∷ ((23, 33) ∷ ((33, 3) ∷ ((3, 8) ∷ ((8, 25) ∷ ((25, 34) ∷ []))))))))))))))))))))))))))))))) (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ invalid
+case-190 = refl
+
+case-191 : (extend named-relay named-mark (link true 4 122 false (4 ∷ []) ((floor 7 3 3) ∷ ((floor 7 5 0) ∷ [])) true false false 3) (1, 5) (valid (route tt true 127 11 false ((5, 1) ∷ ((1, 3) ∷ [])) (1 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-191 = refl
+
+case-192 : (extend named-relay named-mark (link true 3 255 false (2 ∷ []) ((floor 2 5 0) ∷ ((floor 4 2 1) ∷ ((floor 7 1 3) ∷ []))) false false true 2) (1, 3) (valid (route tt false 128 10 true ((3, 2) ∷ ((2, 4) ∷ ((4, 7) ∷ []))) (3 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 255 13 true ((1, 3) ∷ ((3, 2) ∷ ((2, 4) ∷ ((4, 7) ∷ [])))) (2 ∷ (3 ∷ (1 ∷ (3 ∷ []))))))
+case-192 = refl
+
+case-193 : (extend named-relay named-mark (link true 2 128 false [] ((floor 4 3 1) ∷ ((floor 4 6 2) ∷ [])) true false true 2) (1, 2) (valid (route tt false 128 10 true ((2, 4) ∷ ((4, 5) ∷ ((5, 1005) ∷ []))) (1 ∷ (2 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 128 12 true ((1, 2) ∷ ((2, 4) ∷ ((4, 5) ∷ ((5, 1005) ∷ [])))) (2 ∷ (1 ∷ (2 ∷ (0 ∷ []))))))
+case-193 = refl
+
+case-194 : (extend named-relay named-mark (link true 4 127 false (3 ∷ (4 ∷ [])) ((floor 2 6 1) ∷ ((floor 3 2 1) ∷ ((floor 4 4 2) ∷ []))) true true false 1) (1, 5) (valid (route tt true 127 11 false ((5, 6) ∷ []) (3 ∷ []))))
+    ≡ (valid (route tt true 127 15 true ((1, 5) ∷ ((5, 6) ∷ [])) (1 ∷ (3 ∷ []))))
+case-194 = refl
+
+case-195 : (extend named-relay named-mark (link true 2 127 true [] ((floor 2 1 1) ∷ ((floor 4 6 2) ∷ [])) true false true 2) (1, 4) (valid (route tt false 0 0 false [] [])))
+    ≡ (valid (route tt true 127 2 true ((1, 4) ∷ []) (2 ∷ [])))
+case-195 = refl
+
+case-196 : (extend named-relay named-mark (link true 3 0 false (2 ∷ []) ((floor 4 7 0) ∷ ((floor 5 3 3) ∷ ((floor 7 2 3) ∷ []))) false true false 1) (1, 2) (valid (route tt true 127 0 false ((2, 7) ∷ ((7, 4) ∷ ((4, 6) ∷ ((6, 3) ∷ [])))) (3 ∷ (3 ∷ (3 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 127 3 false ((1, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ ((4, 6) ∷ ((6, 3) ∷ []))))) (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ [])))))))
+case-196 = refl
+
+case-197 : (extend named-relay named-mark (link true 4 127 false (3 ∷ []) ((floor 4 6 1) ∷ ((floor 5 4 3) ∷ [])) false false true 2) (1, 4) (valid (route tt true 0 6 true ((4, 6) ∷ ((6, 2) ∷ [])) (1 ∷ (2 ∷ [])))))
+    ≡ invalid
+case-197 = refl
+
+case-198 : (extend named-relay named-mark (link true 3 128 false [] ((floor 2 5 0) ∷ ((floor 5 1 2) ∷ [])) false false true 2) (1, 2) (valid (route tt true 127 5 false ((2, 7) ∷ ((7, 3) ∷ [])) (3 ∷ (3 ∷ [])))))
+    ≡ (valid (route tt true 128 8 false ((1, 2) ∷ ((2, 7) ∷ ((7, 3) ∷ []))) (2 ∷ (3 ∷ (3 ∷ [])))))
+case-198 = refl
+
+case-199 : (extend named-relay named-mark (link true 3 122 false (4 ∷ []) ((floor 4 1 1) ∷ []) true false true 1) (1, 3) (valid (route tt false 122 11 false ((3, 5) ∷ ((5, 4) ∷ [])) (2 ∷ (2 ∷ [])))))
+    ≡ (valid (route tt true 122 14 true ((1, 3) ∷ ((3, 5) ∷ ((5, 4) ∷ []))) (1 ∷ (2 ∷ (2 ∷ [])))))
+case-199 = refl
+
+case-200 : (extend named-relay named-mark (link true 4 127 true (2 ∷ []) ((floor 7 1 2) ∷ []) true true true 1) (1, 2) (valid (route tt false 255 8 false ((2, 5) ∷ ((5, 4) ∷ ((4, 7) ∷ []))) (2 ∷ (1 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 255 12 true ((1, 2) ∷ ((2, 5) ∷ ((5, 4) ∷ ((4, 7) ∷ [])))) (1 ∷ (2 ∷ (1 ∷ (3 ∷ []))))))
+case-200 = refl
+
+case-201 : (extend named-relay named-mark (link true 1 127 false (2 ∷ (5 ∷ [])) [] false false true 1) (1, 5) (valid (route tt false 122 0 false ((5, 1) ∷ ((1, 4) ∷ ((4, 6) ∷ ((6, 1006) ∷ [])))) (3 ∷ (1 ∷ (3 ∷ (0 ∷ [])))))))
+    ≡ invalid
+case-201 = refl
+
+case-202 : (extend named-relay named-mark (link true 3 0 false (4 ∷ []) ((floor 2 4 1) ∷ []) true true true 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ []))))
+    ≡ invalid
+case-202 = refl
+
+case-203 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false (5 ∷ []) ((floor 6 5 3) ∷ ((floor 6 7 0) ∷ [])) false false true 2) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false (5 ∷ []) ((floor 6 5 3) ∷ ((floor 6 7 0) ∷ [])) true false true 2) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 false ((1, 2) ∷ []) (2 ∷ [])))
+case-203 = refl
+
+case-204 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 true (3 ∷ []) [] true false true 2) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 127 true (3 ∷ []) [] true false true 2) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 127 1 true ((1, 2) ∷ []) (2 ∷ [])))
+case-204 = refl
+
+case-205 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false [] ((floor 7 5 1) ∷ []) true false true 1) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 127 false [] ((floor 7 5 1) ∷ []) false true true 1) (1, 4) (valid (route tt false 122 0 true ((4, 5) ∷ ((5, 1) ∷ ((1, 2) ∷ []))) (1 ∷ (1 ∷ (1 ∷ [])))))))
+    ≡ (valid (route tt false 0 2 true ((1, 2) ∷ []) (1 ∷ [])))
+case-205 = refl
+
+case-206 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 false (2 ∷ (7 ∷ [])) ((floor 5 2 3) ∷ ((floor 5 7 1) ∷ ((floor 6 5 2) ∷ []))) true true true 3) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 128 true (2 ∷ (7 ∷ [])) ((floor 5 2 3) ∷ ((floor 5 7 1) ∷ ((floor 6 5 2) ∷ []))) false false false 3) (1, 4) (valid (route tt false 127 6 true ((4, 6) ∷ ((6, 2) ∷ ((2, 1002) ∷ []))) (2 ∷ (3 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 122 3 true ((1, 2) ∷ []) (3 ∷ [])))
+case-206 = refl
+
+case-207 : (least named-relay named-mark (extend named-relay named-mark (link true 2 255 false (3 ∷ (5 ∷ [])) ((floor 2 6 3) ∷ ((floor 5 1 1) ∷ ((floor 6 6 3) ∷ []))) false true true 3) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 255 false (3 ∷ (5 ∷ [])) ((floor 2 6 3) ∷ ((floor 5 1 1) ∷ ((floor 6 6 3) ∷ []))) true true true 3) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 2 false ((1, 4) ∷ []) (3 ∷ [])))
+case-207 = refl
+
+case-208 : (least named-relay named-mark (extend named-relay named-mark (link true 2 255 false (7 ∷ []) [] false true true 1) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 255 false (7 ∷ []) [] true true true 1) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 2 false ((1, 3) ∷ []) (1 ∷ [])))
+case-208 = refl
+
+case-209 : (least named-relay named-mark (extend named-relay named-mark (link true 2 128 true (4 ∷ (5 ∷ [])) [] false false true 3) (1, 4) (valid (route tt false 127 8 true ((4, 6) ∷ []) (3 ∷ [])))) (extend named-relay named-mark (link true 2 128 true (4 ∷ (5 ∷ [])) [] true false true 3) (1, 2) (valid (route tt false 127 8 true ((2, 6) ∷ []) (3 ∷ [])))))
+    ≡ (valid (route tt true 128 10 true ((1, 2) ∷ ((2, 6) ∷ [])) (3 ∷ (3 ∷ []))))
+case-209 = refl
+
+case-210 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 true (7 ∷ []) ((floor 2 4 3) ∷ ((floor 4 4 2) ∷ ((floor 7 1 0) ∷ []))) false false true 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 0 true (7 ∷ []) ((floor 2 4 3) ∷ ((floor 4 4 2) ∷ ((floor 7 1 0) ∷ []))) false false true 1) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 0 1 false ((1, 3) ∷ []) (1 ∷ [])))
+case-210 = refl
+
+case-211 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false [] ((floor 3 3 3) ∷ ((floor 7 5 1) ∷ [])) true true true 3) (1, 6) (valid (route tt false 127 9 false ((6, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 4) ∷ [])))) (3 ∷ (3 ∷ (3 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 4 255 false [] ((floor 3 3 3) ∷ ((floor 7 5 1) ∷ [])) true true true 3) (1, 2) (valid (route tt false 127 9 false ((2, 115) ∷ ((115, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 4) ∷ []))))) (3 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ [])))))))))
+    ≡ (valid (route tt false 255 13 true ((1, 6) ∷ ((6, 7) ∷ ((7, 5) ∷ ((5, 2) ∷ ((2, 4) ∷ []))))) (3 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ [])))))))
+case-211 = refl
+
+case-212 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false [] ((floor 3 7 0) ∷ ((floor 7 6 0) ∷ [])) false false false 3) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 0 false [] ((floor 3 7 0) ∷ ((floor 7 6 0) ∷ [])) false false false 3) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ invalid
+case-212 = refl
+
+case-213 : (least named-relay named-mark (extend named-relay named-mark (link true 4 122 false (2 ∷ (4 ∷ [])) [] false false true 1) (1, 2) (valid (route tt false 0 5 false ((2, 4) ∷ []) (1 ∷ [])))) (extend named-relay named-mark (link true 2 0 false (2 ∷ (4 ∷ [])) [] true false true 1) (1, 5) (valid (route tt true 122 10 true ((5, 4) ∷ ((4, 6) ∷ [])) (3 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 122 9 false ((1, 2) ∷ ((2, 4) ∷ [])) (1 ∷ (1 ∷ []))))
+case-213 = refl
+
+case-214 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (5 ∷ (7 ∷ [])) ((floor 4 3 2) ∷ ((floor 7 7 0) ∷ [])) false false true 2) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 128 false (5 ∷ (7 ∷ [])) ((floor 4 3 2) ∷ ((floor 7 7 0) ∷ [])) true true true 1) (1, 2) (valid (route tt false 127 3 true ((2, 6) ∷ ((6, 5) ∷ [])) (1 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt false 255 4 false ((1, 4) ∷ []) (2 ∷ [])))
+case-214 = refl
+
+case-215 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 true (3 ∷ []) [] false false false 3) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 1 127 true (3 ∷ []) [] true false false 3) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt true 127 1 true ((1, 4) ∷ ((4, 1004) ∷ [])) (3 ∷ (0 ∷ []))))
+case-215 = refl
+
+case-216 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 false (5 ∷ (7 ∷ [])) ((floor 7 4 3) ∷ []) true false true 2) (1, 4) (valid (route tt false 127 5 false ((4, 6) ∷ ((6, 5) ∷ ((5, 1) ∷ ((1, 3) ∷ [])))) (2 ∷ (3 ∷ (1 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 1 0 false (5 ∷ (7 ∷ [])) ((floor 7 4 3) ∷ []) true false false 2) (1, 5) (valid (route tt false 0 2 true ((5, 4) ∷ []) (3 ∷ [])))))
+    ≡ (valid (route tt true 0 3 true ((1, 5) ∷ ((5, 4) ∷ [])) (2 ∷ (3 ∷ []))))
+case-216 = refl
+
+case-217 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 false (6 ∷ (7 ∷ [])) ((floor 5 7 1) ∷ ((floor 6 7 0) ∷ ((floor 7 3 3) ∷ []))) false false false 1) (1, 6) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 127 false (6 ∷ (7 ∷ [])) ((floor 5 7 1) ∷ ((floor 6 7 0) ∷ ((floor 7 3 3) ∷ []))) false false false 1) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ invalid
+case-217 = refl
+
+case-218 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false [] ((floor 2 1 1) ∷ []) false false true 1) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false [] ((floor 2 1 1) ∷ []) true false true 1) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 false ((1, 4) ∷ []) (1 ∷ [])))
+case-218 = refl
+
+case-219 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 true (3 ∷ (7 ∷ [])) ((floor 2 3 3) ∷ ((floor 2 6 1) ∷ ((floor 7 7 1) ∷ []))) false true true 3) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 122 true (3 ∷ (7 ∷ [])) ((floor 2 3 3) ∷ ((floor 2 6 1) ∷ ((floor 7 7 1) ∷ []))) true true true 3) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 122 3 false ((1, 2) ∷ []) (3 ∷ [])))
+case-219 = refl
+
+case-220 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 true (6 ∷ []) [] false false true 2) (1, 6) (valid (route tt false 122 5 false ((6, 13) ∷ ((13, 14) ∷ ((14, 41) ∷ ((41, 36) ∷ ((36, 30) ∷ ((30, 11) ∷ ((11, 10) ∷ ((10, 24) ∷ ((24, 32) ∷ ((32, 12) ∷ ((12, 8) ∷ ((8, 9) ∷ ((9, 35) ∷ ((35, 2) ∷ ((2, 17) ∷ ((17, 18) ∷ ((18, 37) ∷ ((37, 7) ∷ ((7, 39) ∷ ((39, 23) ∷ ((23, 15) ∷ ((15, 38) ∷ ((38, 5) ∷ ((5, 21) ∷ ((21, 20) ∷ ((20, 29) ∷ ((29, 27) ∷ ((27, 40) ∷ ((40, 33) ∷ []))))))))))))))))))))))))))))) (3 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ [])))))))))))))))))))))))))))))))) (extend named-relay named-mark (link true 3 0 true (6 ∷ []) [] false false true 2) (1, 5) (valid (route tt false 122 5 false ((5, 13) ∷ ((13, 14) ∷ ((14, 41) ∷ ((41, 36) ∷ ((36, 30) ∷ ((30, 11) ∷ ((11, 10) ∷ ((10, 24) ∷ ((24, 32) ∷ ((32, 12) ∷ ((12, 8) ∷ ((8, 9) ∷ ((9, 35) ∷ ((35, 2) ∷ ((2, 17) ∷ ((17, 18) ∷ ((18, 37) ∷ ((37, 7) ∷ ((7, 39) ∷ ((39, 23) ∷ ((23, 15) ∷ ((15, 38) ∷ ((38, 5) ∷ ((5, 21) ∷ ((21, 20) ∷ ((20, 29) ∷ ((29, 27) ∷ ((27, 40) ∷ ((40, 33) ∷ []))))))))))))))))))))))))))))) (3 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ [])))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 122 8 false ((1, 5) ∷ ((5, 13) ∷ ((13, 14) ∷ ((14, 41) ∷ ((41, 36) ∷ ((36, 30) ∷ ((30, 11) ∷ ((11, 10) ∷ ((10, 24) ∷ ((24, 32) ∷ ((32, 12) ∷ ((12, 8) ∷ ((8, 9) ∷ ((9, 35) ∷ ((35, 2) ∷ ((2, 17) ∷ ((17, 18) ∷ ((18, 37) ∷ ((37, 7) ∷ ((7, 39) ∷ ((39, 23) ∷ ((23, 15) ∷ ((15, 38) ∷ ((38, 5) ∷ ((5, 21) ∷ ((21, 20) ∷ ((20, 29) ∷ ((29, 27) ∷ ((27, 40) ∷ ((40, 33) ∷ [])))))))))))))))))))))))))))))) (2 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))
+case-220 = refl
+
+case-221 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (5 ∷ (6 ∷ [])) ((floor 3 1 3) ∷ ((floor 3 2 3) ∷ [])) true true true 2) (1, 2) (valid (route tt false 0 5 false ((2, 7) ∷ ((7, 1) ∷ [])) (2 ∷ (2 ∷ []))))) (extend named-relay named-mark (link true 4 255 false (5 ∷ (6 ∷ [])) ((floor 3 1 3) ∷ ((floor 3 2 3) ∷ [])) true true true 2) (1, 7) (valid (route tt false 0 5 false ((7, 7) ∷ ((7, 1) ∷ [])) (2 ∷ (2 ∷ []))))))
+    ≡ invalid
+case-221 = refl
+
+case-222 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 false [] ((floor 2 4 1) ∷ ((floor 3 5 1) ∷ ((floor 5 6 1) ∷ []))) false false true 3) (1, 5) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 255 false [] ((floor 2 4 1) ∷ ((floor 3 5 1) ∷ ((floor 5 6 1) ∷ []))) false false true 3) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 3 false ((1, 5) ∷ []) (3 ∷ [])))
+case-222 = refl
+
+case-223 : (least named-relay named-mark (extend named-relay named-mark (link true 2 122 false [] ((floor 2 4 2) ∷ []) true true true 1) (1, 3) (valid (route tt false 0 5 false ((3, 4) ∷ ((4, 7) ∷ ((7, 1007) ∷ []))) (1 ∷ (3 ∷ (0 ∷ [])))))) (extend named-relay named-mark (link true 2 122 false [] ((floor 2 4 2) ∷ []) true true true 1) (1, 7) (valid (route tt false 0 5 false ((7, 182) ∷ ((182, 4) ∷ ((4, 7) ∷ ((7, 1007) ∷ [])))) (1 ∷ (1 ∷ (3 ∷ (0 ∷ []))))))))
+    ≡ (valid (route tt false 122 7 true ((1, 3) ∷ ((3, 4) ∷ ((4, 7) ∷ ((7, 1007) ∷ [])))) (1 ∷ (1 ∷ (3 ∷ (0 ∷ []))))))
+case-223 = refl
+
+case-224 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 true (3 ∷ (5 ∷ [])) ((floor 2 3 0) ∷ ((floor 6 4 0) ∷ [])) false false true 2) (1, 2) (valid (route tt true 122 5 true ((2, 5) ∷ ((5, 7) ∷ [])) (3 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 4 0 true (3 ∷ (5 ∷ [])) ((floor 2 3 0) ∷ ((floor 6 4 0) ∷ [])) true false true 2) (1, 6) (valid (route tt true 122 5 true ((6, 5) ∷ ((5, 7) ∷ [])) (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt true 122 9 true ((1, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ []))) (2 ∷ (3 ∷ (3 ∷ [])))))
+case-224 = refl
+
+case-225 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 true (5 ∷ (7 ∷ [])) [] false true false 2) (1, 7) (valid (route tt false 255 9 false ((7, 1) ∷ ((1, 4) ∷ [])) (1 ∷ (1 ∷ []))))) (extend named-relay named-mark (link true 2 0 true (5 ∷ (7 ∷ [])) [] false true false 2) (1, 3) (valid (route tt false 255 9 false ((3, 103) ∷ ((103, 1) ∷ ((1, 4) ∷ []))) (1 ∷ (1 ∷ (1 ∷ [])))))))
+    ≡ invalid
+case-225 = refl
+
+case-226 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 true (6 ∷ []) ((floor 2 6 1) ∷ []) false false true 3) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 3 255 true (6 ∷ []) ((floor 2 6 1) ∷ []) true false true 3) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt true 255 3 true ((1, 6) ∷ ((6, 1006) ∷ [])) (3 ∷ (0 ∷ []))))
+case-226 = refl
+
+case-227 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false (4 ∷ (5 ∷ [])) ((floor 6 5 3) ∷ []) false false true 1) (1, 2) (valid (route tt false 122 7 true ((2, 1) ∷ ((1, 5) ∷ ((5, 7) ∷ ((7, 3) ∷ [])))) (3 ∷ (1 ∷ (2 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 4 0 false (4 ∷ (5 ∷ [])) ((floor 6 5 3) ∷ []) false false true 1) (1, 7) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 4 false ((1, 7) ∷ []) (1 ∷ [])))
+case-227 = refl
+
+case-228 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (5 ∷ (7 ∷ [])) ((floor 2 5 3) ∷ ((floor 5 2 2) ∷ [])) false false false 1) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 3 127 false (5 ∷ (7 ∷ [])) ((floor 2 5 3) ∷ ((floor 5 2 2) ∷ [])) false true true 2) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 127 3 false ((1, 4) ∷ []) (2 ∷ [])))
+case-228 = refl
+
+case-229 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 false [] ((floor 3 3 0) ∷ ((floor 4 3 2) ∷ [])) true false false 1) (1, 3) (valid (route tt false 127 2 false ((3, 1) ∷ ((1, 4) ∷ ((4, 6) ∷ []))) (3 ∷ (3 ∷ (1 ∷ [])))))) (extend named-relay named-mark (link true 1 0 false [] ((floor 3 3 0) ∷ ((floor 4 3 2) ∷ [])) true false false 1) (1, 5) (valid (route tt false 127 2 false ((5, 1) ∷ ((1, 4) ∷ ((4, 6) ∷ []))) (3 ∷ (3 ∷ (1 ∷ [])))))))
+    ≡ invalid
+case-229 = refl
+
+case-230 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false (5 ∷ []) [] false true true 3) (1, 5) (valid (route tt false 255 11 true ((5, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ []))) (1 ∷ (1 ∷ (2 ∷ [])))))) (extend named-relay named-mark (link true 3 127 false (5 ∷ []) [] false true true 3) (1, 3) (valid (route tt false 255 11 true ((3, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ []))) (1 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-230 = refl
+
+case-231 : (least named-relay named-mark (extend named-relay named-mark (link true 4 127 false (2 ∷ (3 ∷ [])) ((floor 3 2 3) ∷ ((floor 6 4 3) ∷ ((floor 7 5 3) ∷ []))) false true true 2) (1, 3) (valid (route tt true 128 8 true ((3, 2) ∷ ((2, 4) ∷ ((4, 1) ∷ []))) (1 ∷ (2 ∷ (1 ∷ [])))))) (extend named-relay named-mark (link true 2 122 true (2 ∷ (3 ∷ [])) ((floor 3 2 3) ∷ ((floor 6 4 3) ∷ ((floor 7 5 3) ∷ []))) false true true 1) (1, 4) (valid (route tt false 122 6 false ((4, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ []))) (3 ∷ (3 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 122 8 false ((1, 4) ∷ ((4, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ [])))) (1 ∷ (3 ∷ (3 ∷ (2 ∷ []))))))
+case-231 = refl
+
+case-232 : (least named-relay named-mark (extend named-relay named-mark (link true 2 122 false (3 ∷ []) [] true false true 1) (1, 2) (valid (route tt false 127 8 false ((2, 3) ∷ ((3, 5) ∷ [])) (3 ∷ (1 ∷ []))))) (extend named-relay named-mark (link true 2 122 false (3 ∷ []) [] true false true 1) (1, 5) (valid (route tt false 127 8 false ((5, 3) ∷ ((3, 5) ∷ [])) (3 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 127 10 true ((1, 2) ∷ ((2, 3) ∷ ((3, 5) ∷ []))) (1 ∷ (3 ∷ (1 ∷ [])))))
+case-232 = refl
+
+case-233 : (least named-relay named-mark (extend named-relay named-mark (link true 2 122 true (4 ∷ (7 ∷ [])) ((floor 6 7 3) ∷ []) false false true 1) (1, 3) (valid (route tt false 0 11 false ((3, 1) ∷ ((1, 4) ∷ [])) (3 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 2 122 true (4 ∷ (7 ∷ [])) ((floor 6 7 3) ∷ []) true false true 1) (1, 2) (valid (route tt false 0 11 false ((2, 1) ∷ ((1, 4) ∷ [])) (3 ∷ (3 ∷ []))))))
+    ≡ invalid
+case-233 = refl
+
+case-234 : (least named-relay named-mark (extend named-relay named-mark (link true 1 128 false (4 ∷ (7 ∷ [])) [] false true true 3) (1, 6) (valid (route tt false 128 1 false ((6, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 1 128 false (4 ∷ (7 ∷ [])) [] false true true 3) (1, 4) (valid (route tt false 128 1 false ((4, 182) ∷ ((182, 7) ∷ ((7, 1007) ∷ []))) (1 ∷ (1 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt true 128 2 false ((1, 6) ∷ ((6, 7) ∷ ((7, 1007) ∷ []))) (3 ∷ (1 ∷ (0 ∷ [])))))
+case-234 = refl
+
+case-235 : (least named-relay named-mark (extend named-relay named-mark (link true 1 122 false [] ((floor 4 1 0) ∷ ((floor 4 5 2) ∷ ((floor 7 6 1) ∷ []))) true false true 1) (1, 5) (valid (route tt true 0 6 false ((5, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) (3 ∷ (2 ∷ (2 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 1 122 false [] ((floor 4 1 0) ∷ ((floor 4 5 2) ∷ ((floor 7 6 1) ∷ []))) false false true 1) (1, 6) (valid (route tt true 0 6 false ((6, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 1) ∷ [])))) (3 ∷ (2 ∷ (2 ∷ (1 ∷ []))))))))
+    ≡ invalid
+case-235 = refl
+
+case-236 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (5 ∷ []) [] false false false 2) (1, 6) (valid (route tt false 128 5 false ((6, 4) ∷ ((4, 7) ∷ [])) (3 ∷ (1 ∷ []))))) (extend named-relay named-mark (link true 4 255 false (5 ∷ []) [] false false false 2) (1, 5) (valid (route tt false 128 5 false ((5, 153) ∷ ((153, 4) ∷ ((4, 7) ∷ []))) (3 ∷ (1 ∷ (1 ∷ [])))))))
+    ≡ (valid (route tt false 255 9 false ((1, 6) ∷ ((6, 4) ∷ ((4, 7) ∷ []))) (2 ∷ (3 ∷ (1 ∷ [])))))
+case-236 = refl
+
+case-237 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false [] ((floor 4 6 3) ∷ []) true true true 2) (1, 2) (valid (route tt false 0 0 false ((2, 3) ∷ ((3, 1003) ∷ [])) (2 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 4 128 false [] ((floor 4 6 3) ∷ []) true true true 2) (1, 7) (valid (route tt false 0 0 false ((7, 3) ∷ ((3, 1003) ∷ [])) (2 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 128 4 true ((1, 2) ∷ ((2, 3) ∷ ((3, 1003) ∷ []))) (2 ∷ (2 ∷ (0 ∷ [])))))
+case-237 = refl
+
+case-238 : (least named-relay named-mark (extend named-relay named-mark (link true 2 122 false (6 ∷ []) ((floor 4 3 1) ∷ ((floor 6 7 1) ∷ [])) true false true 1) (1, 3) (valid (route tt true 122 4 false ((3, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 2 122 false (6 ∷ []) ((floor 4 3 1) ∷ ((floor 6 7 1) ∷ [])) false false true 1) (1, 2) (valid (route tt true 122 4 false ((2, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 122 6 false ((1, 2) ∷ ((2, 7) ∷ ((7, 1007) ∷ []))) (1 ∷ (1 ∷ (0 ∷ [])))))
+case-238 = refl
+
+case-239 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 false (2 ∷ (4 ∷ [])) [] false false false 3) (1, 3) (valid (route tt false 127 8 false ((3, 5) ∷ ((5, 1005) ∷ [])) (2 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 1 127 false (2 ∷ (4 ∷ [])) [] false false false 3) (1, 5) (valid (route tt false 127 8 false ((5, 5) ∷ ((5, 1005) ∷ [])) (2 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 127 9 false ((1, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ []))) (3 ∷ (2 ∷ (0 ∷ [])))))
+case-239 = refl
+
+case-240 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (3 ∷ []) [] false false false 1) (1, 3) (valid (route tt false 255 8 false ((3, 32) ∷ ((32, 40) ∷ ((40, 34) ∷ ((34, 6) ∷ ((6, 23) ∷ ((23, 2) ∷ ((2, 10) ∷ ((10, 33) ∷ ((33, 7) ∷ ((7, 14) ∷ ((14, 36) ∷ ((36, 24) ∷ ((24, 12) ∷ ((12, 20) ∷ ((20, 30) ∷ ((30, 4) ∷ ((4, 38) ∷ ((38, 8) ∷ ((8, 41) ∷ ((41, 18) ∷ ((18, 35) ∷ ((35, 37) ∷ ((37, 25) ∷ ((25, 9) ∷ ((9, 28) ∷ ((28, 27) ∷ ((27, 5) ∷ ((5, 22) ∷ ((22, 17) ∷ ((17, 19) ∷ [])))))))))))))))))))))))))))))) (1 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (2 ∷ []))))))))))))))))))))))))))))))))) (extend named-relay named-mark (link true 1 255 false (3 ∷ []) [] true false false 1) (1, 6) (valid (route tt false 255 8 false ((6, 32) ∷ ((32, 40) ∷ ((40, 34) ∷ ((34, 6) ∷ ((6, 23) ∷ ((23, 2) ∷ ((2, 10) ∷ ((10, 33) ∷ ((33, 7) ∷ ((7, 14) ∷ ((14, 36) ∷ ((36, 24) ∷ ((24, 12) ∷ ((12, 20) ∷ ((20, 30) ∷ ((30, 4) ∷ ((4, 38) ∷ ((38, 8) ∷ ((8, 41) ∷ ((41, 18) ∷ ((18, 35) ∷ ((35, 37) ∷ ((37, 25) ∷ ((25, 9) ∷ ((9, 28) ∷ ((28, 27) ∷ ((27, 5) ∷ ((5, 22) ∷ ((22, 17) ∷ ((17, 19) ∷ [])))))))))))))))))))))))))))))) (1 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (2 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt false 255 9 true ((1, 6) ∷ ((6, 32) ∷ ((32, 40) ∷ ((40, 34) ∷ ((34, 6) ∷ ((6, 23) ∷ ((23, 2) ∷ ((2, 10) ∷ ((10, 33) ∷ ((33, 7) ∷ ((7, 14) ∷ ((14, 36) ∷ ((36, 24) ∷ ((24, 12) ∷ ((12, 20) ∷ ((20, 30) ∷ ((30, 4) ∷ ((4, 38) ∷ ((38, 8) ∷ ((8, 41) ∷ ((41, 18) ∷ ((18, 35) ∷ ((35, 37) ∷ ((37, 25) ∷ ((25, 9) ∷ ((9, 28) ∷ ((28, 27) ∷ ((27, 5) ∷ ((5, 22) ∷ ((22, 17) ∷ ((17, 19) ∷ []))))))))))))))))))))))))))))))) (1 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (2 ∷ [])))))))))))))))))))))))))))))))))
+case-240 = refl
+
+case-241 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 false (4 ∷ []) [] false true false 1) (1, 3) (valid (route tt false 0 0 true ((3, 7) ∷ ((7, 5) ∷ [])) (2 ∷ (2 ∷ []))))) (extend named-relay named-mark (link true 3 255 false (4 ∷ []) [] false false true 2) (1, 5) (valid (route tt false 0 6 true ((5, 1) ∷ ((1, 6) ∷ [])) (3 ∷ (2 ∷ []))))))
+    ≡ invalid
+case-241 = refl
+
+case-242 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 true (6 ∷ []) ((floor 2 6 0) ∷ ((floor 7 6 2) ∷ [])) false true true 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 127 true (6 ∷ []) ((floor 2 6 0) ∷ ((floor 7 6 2) ∷ [])) true true true 1) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 127 1 false ((1, 7) ∷ []) (1 ∷ [])))
+case-242 = refl
+
+case-243 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false [] [] true false true 1) (1, 3) (valid (route tt true 122 2 false ((3, 2) ∷ ((2, 4) ∷ ((4, 5) ∷ ((5, 1005) ∷ [])))) (1 ∷ (3 ∷ (3 ∷ (0 ∷ []))))))) (extend named-relay named-mark (link true 3 127 false [] [] true false true 1) (1, 6) (valid (route tt true 122 2 false ((6, 108) ∷ ((108, 2) ∷ ((2, 4) ∷ ((4, 5) ∷ ((5, 1005) ∷ []))))) (1 ∷ (1 ∷ (3 ∷ (3 ∷ (0 ∷ [])))))))))
+    ≡ (valid (route tt true 127 5 true ((1, 3) ∷ ((3, 2) ∷ ((2, 4) ∷ ((4, 5) ∷ ((5, 1005) ∷ []))))) (1 ∷ (1 ∷ (3 ∷ (3 ∷ (0 ∷ [])))))))
+case-243 = refl
+
+case-244 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 false [] ((floor 7 2 2) ∷ []) false false false 1) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 0 false [] ((floor 7 2 2) ∷ []) false false false 1) (1, 6) (valid (route tt false 0 0 true ((6, 1006) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt false 0 4 true ((1, 6) ∷ ((6, 1006) ∷ [])) (1 ∷ (0 ∷ []))))
+case-244 = refl
+
+case-245 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false [] ((floor 3 2 0) ∷ []) false true false 3) (1, 2) (valid (route tt false 128 4 false ((2, 3) ∷ ((3, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ [])))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 4 255 false [] ((floor 3 2 0) ∷ []) false true false 3) (1, 6) (valid (route tt false 128 4 false ((6, 3) ∷ ((3, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ [])))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))))
+    ≡ (valid (route tt false 255 8 false ((1, 2) ∷ ((2, 3) ∷ ((3, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ []))))) (3 ∷ (1 ∷ (3 ∷ (2 ∷ (3 ∷ [])))))))
+case-245 = refl
+
+case-246 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 true [] ((floor 4 1 2) ∷ ((floor 4 4 3) ∷ ((floor 5 6 0) ∷ []))) false true true 2) (1, 6) (valid (route tt false 128 9 false ((6, 5) ∷ []) (3 ∷ [])))) (extend named-relay named-mark (link true 4 0 true [] ((floor 4 1 2) ∷ ((floor 4 4 3) ∷ ((floor 5 6 0) ∷ []))) false true true 2) (1, 3) (valid (route tt false 128 9 false ((3, 127) ∷ ((127, 5) ∷ [])) (3 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 128 13 false ((1, 6) ∷ ((6, 5) ∷ [])) (2 ∷ (3 ∷ []))))
+case-246 = refl
+
+case-247 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (6 ∷ (7 ∷ [])) ((floor 6 7 1) ∷ []) false true true 2) (1, 7) (valid (route tt false 128 8 false ((7, 4) ∷ ((4, 6) ∷ ((6, 5) ∷ []))) (2 ∷ (1 ∷ (3 ∷ [])))))) (extend named-relay named-mark (link true 2 128 false (6 ∷ (7 ∷ [])) ((floor 6 7 1) ∷ []) false false true 3) (1, 5) (valid (route tt false 255 3 false ((5, 4) ∷ ((4, 6) ∷ [])) (2 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 128 10 false ((1, 7) ∷ ((7, 4) ∷ ((4, 6) ∷ ((6, 5) ∷ [])))) (2 ∷ (2 ∷ (1 ∷ (3 ∷ []))))))
+case-247 = refl
+
+case-248 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (2 ∷ []) ((floor 2 2 1) ∷ ((floor 4 1 0) ∷ ((floor 7 4 2) ∷ []))) false false true 2) (1, 3) (valid (route tt false 127 8 false ((3, 1) ∷ ((1, 5) ∷ ((5, 2) ∷ []))) (1 ∷ (3 ∷ (3 ∷ [])))))) (extend named-relay named-mark (link true 4 255 false (2 ∷ []) ((floor 2 2 1) ∷ ((floor 4 1 0) ∷ ((floor 7 4 2) ∷ []))) false false true 2) (1, 7) (valid (route tt false 127 8 false ((7, 119) ∷ ((119, 1) ∷ ((1, 5) ∷ ((5, 2) ∷ [])))) (1 ∷ (1 ∷ (3 ∷ (3 ∷ []))))))))
+    ≡ invalid
+case-248 = refl
+
+case-249 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 true (2 ∷ []) ((floor 3 6 3) ∷ ((floor 5 3 0) ∷ ((floor 7 2 1) ∷ []))) false false false 2) (1, 4) (valid (route tt false 0 0 true ((4, 1004) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 128 true (2 ∷ []) ((floor 3 6 3) ∷ ((floor 5 3 0) ∷ ((floor 7 2 1) ∷ []))) true false false 2) (1, 5) (valid (route tt false 0 0 true ((5, 1005) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt true 128 4 true ((1, 4) ∷ ((4, 1004) ∷ [])) (2 ∷ (0 ∷ []))))
+case-249 = refl
+
+case-250 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false (6 ∷ []) ((floor 2 4 1) ∷ ((floor 4 6 3) ∷ ((floor 5 2 2) ∷ []))) false false true 2) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 3 127 false (6 ∷ []) ((floor 2 4 1) ∷ ((floor 4 6 3) ∷ ((floor 5 2 2) ∷ []))) true false true 2) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt false 127 3 true ((1, 3) ∷ ((3, 1003) ∷ [])) (2 ∷ (0 ∷ []))))
+case-250 = refl
+
+case-251 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 true (4 ∷ (7 ∷ [])) ((floor 2 5 2) ∷ ((floor 5 2 0) ∷ [])) false true true 1) (1, 3) (valid (route tt true 127 9 false ((3, 1) ∷ ((1, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (2 ∷ []))))))) (extend named-relay named-mark (link true 3 122 true (4 ∷ (7 ∷ [])) ((floor 2 5 2) ∷ ((floor 5 2 0) ∷ [])) false true true 1) (1, 6) (valid (route tt true 127 9 false ((6, 1) ∷ ((1, 4) ∷ ((4, 6) ∷ ((6, 2) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (2 ∷ []))))))))
+    ≡ invalid
+case-251 = refl
+
+case-252 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 false (2 ∷ (6 ∷ [])) ((floor 3 2 0) ∷ ((floor 3 7 1) ∷ [])) false true true 2) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 255 false (2 ∷ (6 ∷ [])) ((floor 3 2 0) ∷ ((floor 3 7 1) ∷ [])) true true true 2) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 3 false ((1, 4) ∷ []) (2 ∷ [])))
+case-252 = refl
+
+case-253 : (least named-relay named-mark (extend named-relay named-mark (link true 4 127 true (5 ∷ []) ((floor 4 7 3) ∷ ((floor 6 5 1) ∷ ((floor 7 1 1) ∷ []))) false false false 1) (1, 5) (valid (route tt true 128 5 false ((5, 7) ∷ ((7, 1) ∷ ((1, 3) ∷ []))) (3 ∷ (2 ∷ (3 ∷ [])))))) (extend named-relay named-mark (link true 4 127 true (5 ∷ []) ((floor 4 7 3) ∷ ((floor 6 5 1) ∷ ((floor 7 1 1) ∷ []))) false false false 1) (1, 2) (valid (route tt true 128 5 false ((2, 150) ∷ ((150, 7) ∷ ((7, 1) ∷ ((1, 3) ∷ [])))) (3 ∷ (1 ∷ (2 ∷ (3 ∷ []))))))))
+    ≡ invalid
+case-253 = refl
+
+case-254 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 false (2 ∷ []) [] false false true 1) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 0 false (2 ∷ []) [] false false true 1) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 4 false ((1, 3) ∷ []) (1 ∷ [])))
+case-254 = refl
+
+case-255 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 false (4 ∷ (6 ∷ [])) [] false false false 1) (1, 3) (valid (route tt true 255 4 false ((3, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 1 0 false (4 ∷ (6 ∷ [])) [] true false false 1) (1, 6) (valid (route tt true 255 4 false ((6, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ [])))) (1 ∷ (1 ∷ (1 ∷ (3 ∷ []))))))))
+    ≡ (valid (route tt true 255 5 false ((1, 3) ∷ ((3, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 7) ∷ []))))) (1 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ [])))))))
+case-255 = refl
+
+case-256 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false (4 ∷ []) ((floor 2 7 3) ∷ ((floor 3 4 2) ∷ [])) true false false 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 127 false (4 ∷ []) ((floor 2 7 3) ∷ ((floor 3 4 2) ∷ [])) true false false 1) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ invalid
+case-256 = refl
+
+case-257 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 true [] ((floor 3 1 0) ∷ ((floor 5 1 3) ∷ [])) false true true 3) (1, 4) (valid (route tt false 255 9 true ((4, 2) ∷ []) (1 ∷ [])))) (extend named-relay named-mark (link true 2 127 true [] ((floor 3 1 0) ∷ ((floor 5 1 3) ∷ [])) false false true 1) (1, 6) (valid (route tt true 255 11 false ((6, 25) ∷ ((25, 23) ∷ ((23, 36) ∷ ((36, 16) ∷ ((16, 24) ∷ ((24, 14) ∷ ((14, 38) ∷ ((38, 7) ∷ ((7, 9) ∷ ((9, 40) ∷ ((40, 8) ∷ ((8, 21) ∷ ((21, 29) ∷ ((29, 31) ∷ ((31, 20) ∷ ((20, 13) ∷ ((13, 12) ∷ ((12, 22) ∷ ((22, 10) ∷ ((10, 27) ∷ ((27, 33) ∷ ((33, 2) ∷ ((2, 35) ∷ ((35, 39) ∷ ((39, 15) ∷ ((15, 3) ∷ ((3, 30) ∷ ((30, 4) ∷ ((4, 34) ∷ ((34, 17) ∷ [])))))))))))))))))))))))))))))) (2 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 255 13 false ((1, 6) ∷ ((6, 25) ∷ ((25, 23) ∷ ((23, 36) ∷ ((36, 16) ∷ ((16, 24) ∷ ((24, 14) ∷ ((14, 38) ∷ ((38, 7) ∷ ((7, 9) ∷ ((9, 40) ∷ ((40, 8) ∷ ((8, 21) ∷ ((21, 29) ∷ ((29, 31) ∷ ((31, 20) ∷ ((20, 13) ∷ ((13, 12) ∷ ((12, 22) ∷ ((22, 10) ∷ ((10, 27) ∷ ((27, 33) ∷ ((33, 2) ∷ ((2, 35) ∷ ((35, 39) ∷ ((39, 15) ∷ ((15, 3) ∷ ((3, 30) ∷ ((30, 4) ∷ ((4, 34) ∷ ((34, 17) ∷ []))))))))))))))))))))))))))))))) (1 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ [])))))))))))))))))))))))))))))))))
+case-257 = refl
+
+case-258 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 false [] ((floor 2 7 0) ∷ ((floor 6 7 1) ∷ ((floor 7 2 0) ∷ []))) true true true 3) (1, 5) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 255 false [] ((floor 2 7 0) ∷ ((floor 6 7 1) ∷ ((floor 7 2 0) ∷ []))) false true true 3) (1, 2) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 3 false ((1, 2) ∷ []) (3 ∷ [])))
+case-258 = refl
+
+case-259 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 false (3 ∷ (6 ∷ [])) [] false false false 3) (1, 3) (valid (route tt false 122 0 false ((3, 2) ∷ ((2, 7) ∷ [])) (1 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 1 255 true (3 ∷ (6 ∷ [])) [] true true true 2) (1, 2) (valid (route tt false 127 2 false ((2, 5) ∷ ((5, 7) ∷ ((7, 3) ∷ ((3, 4) ∷ [])))) (2 ∷ (3 ∷ (1 ∷ (2 ∷ []))))))))
+    ≡ (valid (route tt true 127 2 false ((1, 3) ∷ ((3, 2) ∷ ((2, 7) ∷ []))) (3 ∷ (1 ∷ (3 ∷ [])))))
+case-259 = refl
+
+case-260 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (2 ∷ (5 ∷ [])) [] false true true 3) (1, 4) (valid (route tt false 255 7 true ((4, 2) ∷ ((2, 7) ∷ ((7, 6) ∷ []))) (2 ∷ (1 ∷ (1 ∷ [])))))) (extend named-relay named-mark (link true 2 0 false (2 ∷ (5 ∷ [])) [] false true true 3) (1, 5) (valid (route tt false 255 7 true ((5, 168) ∷ ((168, 2) ∷ ((2, 7) ∷ ((7, 6) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (1 ∷ []))))))))
+    ≡ invalid
+case-260 = refl
+
+case-261 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 true [] [] false false true 1) (1, 7) (valid (route tt false 128 1 false ((7, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 6) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 3 0 true [] [] false false true 1) (1, 6) (valid (route tt false 128 1 false ((6, 179) ∷ ((179, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 6) ∷ []))))) (3 ∷ (1 ∷ (2 ∷ (3 ∷ (3 ∷ [])))))))))
+    ≡ (valid (route tt true 128 4 false ((1, 7) ∷ ((7, 4) ∷ ((4, 2) ∷ ((2, 5) ∷ ((5, 6) ∷ []))))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ (3 ∷ [])))))))
+case-261 = refl
+
+case-262 : (least named-relay named-mark (extend named-relay named-mark (link true 2 128 false (2 ∷ (5 ∷ [])) ((floor 2 1 1) ∷ ((floor 2 2 2) ∷ ((floor 4 6 3) ∷ []))) false true false 3) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 0 false (2 ∷ (5 ∷ [])) ((floor 2 1 1) ∷ ((floor 2 2 2) ∷ ((floor 4 6 3) ∷ []))) false false true 3) (1, 2) (valid (route tt false 255 11 false ((2, 7) ∷ ((7, 3) ∷ ((3, 6) ∷ ((6, 5) ∷ [])))) (2 ∷ (2 ∷ (1 ∷ (3 ∷ []))))))))
+    ≡ (valid (route tt true 255 15 false ((1, 2) ∷ ((2, 7) ∷ ((7, 3) ∷ ((3, 6) ∷ ((6, 5) ∷ []))))) (3 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ [])))))))
+case-262 = refl
+
+case-263 : (least named-relay named-mark (extend named-relay named-mark (link true 2 128 false (6 ∷ []) [] false true true 3) (1, 5) (valid (route tt true 128 6 true ((5, 7) ∷ ((7, 3) ∷ ((3, 4) ∷ ((4, 1004) ∷ [])))) (2 ∷ (3 ∷ (3 ∷ (0 ∷ []))))))) (extend named-relay named-mark (link true 2 128 false (6 ∷ []) [] false true true 3) (1, 6) (valid (route tt true 128 6 true ((6, 7) ∷ ((7, 3) ∷ ((3, 4) ∷ ((4, 1004) ∷ [])))) (2 ∷ (3 ∷ (3 ∷ (0 ∷ []))))))))
+    ≡ invalid
+case-263 = refl
+
+case-264 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 false (5 ∷ []) ((floor 5 1 0) ∷ ((floor 6 6 1) ∷ [])) false true true 1) (1, 4) (valid (route tt false 122 9 false ((4, 2) ∷ []) (2 ∷ [])))) (extend named-relay named-mark (link true 1 0 true (5 ∷ []) ((floor 5 1 0) ∷ ((floor 6 6 1) ∷ [])) true true false 3) (1, 7) (valid (route tt true 122 6 false ((7, 4) ∷ ((4, 2) ∷ ((2, 6) ∷ []))) (2 ∷ (3 ∷ (1 ∷ [])))))))
+    ≡ (valid (route tt false 122 12 false ((1, 4) ∷ ((4, 2) ∷ [])) (1 ∷ (2 ∷ []))))
+case-264 = refl
+
+case-265 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 false (2 ∷ []) ((floor 2 1 2) ∷ ((floor 7 5 0) ∷ [])) false true false 3) (1, 7) (valid (route tt true 0 1 true ((7, 1) ∷ ((1, 2) ∷ ((2, 3) ∷ ((3, 4) ∷ [])))) (3 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 4 255 false (2 ∷ []) ((floor 2 1 2) ∷ ((floor 7 5 0) ∷ [])) false false false 2) (1, 5) (valid (route tt false 127 0 true ((5, 1) ∷ []) (1 ∷ [])))))
+    ≡ invalid
+case-265 = refl
+
+case-266 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (7 ∷ []) ((floor 5 3 0) ∷ []) true true true 1) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 128 false (7 ∷ []) ((floor 5 3 0) ∷ []) true false true 1) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 true ((1, 5) ∷ []) (1 ∷ [])))
+case-266 = refl
+
+case-267 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 false [] [] false false true 2) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 0 false [] [] true false true 2) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 4 false ((1, 7) ∷ []) (2 ∷ [])))
+case-267 = refl
+
+case-268 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 false (6 ∷ (7 ∷ [])) [] true true true 1) (1, 4) (valid (route tt false 128 2 false ((4, 7) ∷ ((7, 6) ∷ [])) (3 ∷ (1 ∷ []))))) (extend named-relay named-mark (link true 3 0 false (6 ∷ (7 ∷ [])) [] false true true 1) (1, 3) (valid (route tt false 128 2 false ((3, 7) ∷ ((7, 6) ∷ [])) (3 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt true 128 5 false ((1, 3) ∷ ((3, 7) ∷ ((7, 6) ∷ []))) (1 ∷ (3 ∷ (1 ∷ [])))))
+case-268 = refl
+
+case-269 : (least named-relay named-mark (extend named-relay named-mark (link true 1 128 true (2 ∷ []) ((floor 5 1 3) ∷ []) true false true 3) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 128 true (2 ∷ []) ((floor 5 1 3) ∷ []) false false true 3) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 128 1 false ((1, 5) ∷ []) (3 ∷ [])))
+case-269 = refl
+
+case-270 : (least named-relay named-mark (extend named-relay named-mark (link true 3 128 false [] ((floor 7 1 1) ∷ []) false true true 2) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 0 true [] ((floor 7 1 1) ∷ []) true false true 1) (1, 6) (valid (route tt false 122 0 true ((6, 5) ∷ ((5, 4) ∷ ((4, 2) ∷ []))) (3 ∷ (2 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt true 122 4 true ((1, 6) ∷ ((6, 5) ∷ ((5, 4) ∷ ((4, 2) ∷ [])))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ []))))))
+case-270 = refl
+
+case-271 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 false (2 ∷ (6 ∷ [])) ((floor 3 5 0) ∷ ((floor 6 6 3) ∷ [])) false false false 1) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 3 255 false (2 ∷ (6 ∷ [])) ((floor 3 5 0) ∷ ((floor 6 6 3) ∷ [])) false false false 1) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt false 255 3 true ((1, 3) ∷ ((3, 1003) ∷ [])) (1 ∷ (0 ∷ []))))
+case-271 = refl
+
+case-272 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 true (2 ∷ []) ((floor 5 6 0) ∷ ((floor 7 7 3) ∷ [])) false false false 1) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 127 true (2 ∷ []) ((floor 5 6 0) ∷ ((floor 7 7 3) ∷ [])) false false false 1) (1, 5) (valid (route tt false 0 0 false [] []))))
+    ≡ invalid
+case-272 = refl
+
+case-273 : (least named-relay named-mark (extend named-relay named-mark (link true 4 122 true [] [] false false true 2) (1, 7) (valid (route tt true 128 4 false ((7, 3) ∷ ((3, 6) ∷ ((6, 1) ∷ ((1, 2) ∷ [])))) (3 ∷ (2 ∷ (2 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 3 255 false [] [] true true true 3) (1, 5) (valid (route tt false 127 2 true ((5, 19) ∷ ((19, 26) ∷ ((26, 32) ∷ ((32, 11) ∷ ((11, 34) ∷ ((34, 38) ∷ ((38, 29) ∷ ((29, 14) ∷ ((14, 35) ∷ ((35, 27) ∷ ((27, 25) ∷ ((25, 40) ∷ ((40, 2) ∷ ((2, 20) ∷ ((20, 24) ∷ ((24, 31) ∷ ((31, 21) ∷ ((21, 33) ∷ ((33, 12) ∷ ((12, 8) ∷ ((8, 7) ∷ ((7, 4) ∷ ((4, 36) ∷ ((36, 22) ∷ ((22, 10) ∷ ((10, 15) ∷ ((15, 30) ∷ ((30, 16) ∷ ((16, 3) ∷ ((3, 17) ∷ [])))))))))))))))))))))))))))))) (1 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ invalid
+case-273 = refl
+
+case-274 : (least named-relay named-mark (extend named-relay named-mark (link true 1 122 false (5 ∷ []) ((floor 2 2 1) ∷ ((floor 5 2 0) ∷ ((floor 7 1 2) ∷ []))) false false true 1) (1, 6) (valid (route tt true 128 0 false ((6, 2) ∷ []) (2 ∷ [])))) (extend named-relay named-mark (link true 1 122 false (5 ∷ []) ((floor 2 2 1) ∷ ((floor 5 2 0) ∷ ((floor 7 1 2) ∷ []))) false false true 1) (1, 7) (valid (route tt true 128 0 false ((7, 2) ∷ []) (2 ∷ [])))))
+    ≡ (valid (route tt true 128 1 false ((1, 6) ∷ ((6, 2) ∷ [])) (1 ∷ (2 ∷ []))))
+case-274 = refl
+
+case-275 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 true [] ((floor 7 4 2) ∷ []) false true true 3) (1, 5) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 true [] ((floor 7 4 2) ∷ []) false true true 3) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 128 4 false ((1, 3) ∷ []) (3 ∷ [])))
+case-275 = refl
+
+case-276 : (least named-relay named-mark (extend named-relay named-mark (link true 1 122 true (2 ∷ (4 ∷ [])) ((floor 4 4 1) ∷ ((floor 5 2 3) ∷ ((floor 5 5 2) ∷ []))) false false true 3) (1, 5) (valid (route tt false 127 9 false ((5, 6) ∷ ((6, 4) ∷ [])) (1 ∷ (2 ∷ []))))) (extend named-relay named-mark (link true 1 122 true (2 ∷ (4 ∷ [])) ((floor 4 4 1) ∷ ((floor 5 2 3) ∷ ((floor 5 5 2) ∷ []))) false false true 3) (1, 3) (valid (route tt false 127 9 false ((3, 6) ∷ ((6, 4) ∷ [])) (1 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 127 10 false ((1, 3) ∷ ((3, 6) ∷ ((6, 4) ∷ []))) (3 ∷ (1 ∷ (2 ∷ [])))))
+case-276 = refl
+
+case-277 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 true (7 ∷ []) ((floor 7 5 1) ∷ []) false false false 1) (1, 7) (valid (route tt false 255 11 false ((7, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1002) ∷ [])))) (2 ∷ (2 ∷ (3 ∷ (0 ∷ []))))))) (extend named-relay named-mark (link true 3 255 true (7 ∷ []) ((floor 7 5 1) ∷ []) false false false 1) (1, 5) (valid (route tt false 255 11 false ((5, 183) ∷ ((183, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1002) ∷ []))))) (2 ∷ (1 ∷ (2 ∷ (3 ∷ (0 ∷ [])))))))))
+    ≡ (valid (route tt true 255 14 false ((1, 7) ∷ ((7, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ ((2, 1002) ∷ []))))) (1 ∷ (2 ∷ (2 ∷ (3 ∷ (0 ∷ [])))))))
+case-277 = refl
+
+case-278 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (3 ∷ []) ((floor 2 5 2) ∷ ((floor 5 5 0) ∷ ((floor 7 6 1) ∷ []))) false false true 2) (1, 6) (valid (route tt true 0 1 false ((6, 7) ∷ ((7, 3) ∷ ((3, 2) ∷ ((2, 4) ∷ [])))) (2 ∷ (2 ∷ (2 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 1 127 false (3 ∷ []) ((floor 2 5 2) ∷ ((floor 5 5 0) ∷ ((floor 7 6 1) ∷ []))) true false true 1) (1, 5) (valid (route tt false 127 2 true ((5, 7) ∷ ((7, 1007) ∷ [])) (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 127 3 true ((1, 5) ∷ ((5, 7) ∷ ((7, 1007) ∷ []))) (1 ∷ (1 ∷ (0 ∷ [])))))
+case-278 = refl
+
+case-279 : (least named-relay named-mark (extend named-relay named-mark (link true 4 122 false (2 ∷ (6 ∷ [])) ((floor 4 6 2) ∷ []) true true false 3) (1, 5) (valid (route tt true 122 3 false ((5, 34) ∷ ((34, 11) ∷ ((11, 12) ∷ ((12, 6) ∷ ((6, 17) ∷ ((17, 16) ∷ ((16, 13) ∷ ((13, 32) ∷ ((32, 26) ∷ ((26, 19) ∷ ((19, 25) ∷ ((25, 20) ∷ ((20, 36) ∷ ((36, 38) ∷ ((38, 23) ∷ ((23, 28) ∷ ((28, 3) ∷ ((3, 4) ∷ ((4, 10) ∷ ((10, 18) ∷ ((18, 22) ∷ ((22, 35) ∷ ((35, 9) ∷ ((9, 15) ∷ ((15, 14) ∷ ((14, 8) ∷ ((8, 29) ∷ ((29, 7) ∷ ((7, 40) ∷ ((40, 31) ∷ [])))))))))))))))))))))))))))))) (3 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ []))))))))))))))))))))))))))))))))) (extend named-relay named-mark (link true 4 122 false (2 ∷ (6 ∷ [])) ((floor 4 6 2) ∷ []) true true false 3) (1, 7) (valid (route tt true 122 3 false ((7, 34) ∷ ((34, 11) ∷ ((11, 12) ∷ ((12, 6) ∷ ((6, 17) ∷ ((17, 16) ∷ ((16, 13) ∷ ((13, 32) ∷ ((32, 26) ∷ ((26, 19) ∷ ((19, 25) ∷ ((25, 20) ∷ ((20, 36) ∷ ((36, 38) ∷ ((38, 23) ∷ ((23, 28) ∷ ((28, 3) ∷ ((3, 4) ∷ ((4, 10) ∷ ((10, 18) ∷ ((18, 22) ∷ ((22, 35) ∷ ((35, 9) ∷ ((9, 15) ∷ ((15, 14) ∷ ((14, 8) ∷ ((8, 29) ∷ ((29, 7) ∷ ((7, 40) ∷ ((40, 31) ∷ [])))))))))))))))))))))))))))))) (3 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 122 7 true ((1, 5) ∷ ((5, 34) ∷ ((34, 11) ∷ ((11, 12) ∷ ((12, 6) ∷ ((6, 17) ∷ ((17, 16) ∷ ((16, 13) ∷ ((13, 32) ∷ ((32, 26) ∷ ((26, 19) ∷ ((19, 25) ∷ ((25, 20) ∷ ((20, 36) ∷ ((36, 38) ∷ ((38, 23) ∷ ((23, 28) ∷ ((28, 3) ∷ ((3, 4) ∷ ((4, 10) ∷ ((10, 18) ∷ ((18, 22) ∷ ((22, 35) ∷ ((35, 9) ∷ ((9, 15) ∷ ((15, 14) ∷ ((14, 8) ∷ ((8, 29) ∷ ((29, 7) ∷ ((7, 40) ∷ ((40, 31) ∷ []))))))))))))))))))))))))))))))) (3 ∷ (3 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ [])))))))))))))))))))))))))))))))))
+case-279 = refl
+
+case-280 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (3 ∷ []) [] false true true 1) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 255 false (3 ∷ []) [] true true true 1) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 1 false ((1, 4) ∷ []) (1 ∷ [])))
+case-280 = refl
+
+case-281 : (least named-relay named-mark (extend named-relay named-mark (link true 1 128 false [] ((floor 2 1 0) ∷ ((floor 2 6 2) ∷ ((floor 3 3 0) ∷ []))) false false true 3) (1, 3) (valid (route tt false 0 0 true ((3, 1003) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 1 128 false [] ((floor 2 1 0) ∷ ((floor 2 6 2) ∷ ((floor 3 3 0) ∷ []))) true false true 3) (1, 5) (valid (route tt false 0 0 true ((5, 1005) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt false 128 1 true ((1, 5) ∷ ((5, 1005) ∷ [])) (3 ∷ (0 ∷ []))))
+case-281 = refl
+
+case-282 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 false (3 ∷ (5 ∷ [])) [] false false true 3) (1, 6) (valid (route tt false 122 0 true ((6, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ []))) (1 ∷ (1 ∷ (0 ∷ [])))))) (extend named-relay named-mark (link true 3 0 false (3 ∷ (5 ∷ [])) [] false false true 3) (1, 2) (valid (route tt false 122 0 true ((2, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ []))) (1 ∷ (1 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt false 122 3 true ((1, 2) ∷ ((2, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ [])))) (3 ∷ (1 ∷ (1 ∷ (0 ∷ []))))))
+case-282 = refl
+
+case-283 : (least named-relay named-mark (extend named-relay named-mark (link true 2 122 false (2 ∷ []) ((floor 6 2 1) ∷ []) true true true 1) (1, 2) (valid (route tt false 0 10 true ((2, 7) ∷ ((7, 3) ∷ ((3, 6) ∷ []))) (3 ∷ (3 ∷ (3 ∷ [])))))) (extend named-relay named-mark (link true 2 122 false (2 ∷ []) ((floor 6 2 1) ∷ []) true true true 1) (1, 6) (valid (route tt false 0 10 true ((6, 7) ∷ ((7, 3) ∷ ((3, 6) ∷ []))) (3 ∷ (3 ∷ (3 ∷ [])))))))
+    ≡ invalid
+case-283 = refl
+
+case-284 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 false (6 ∷ []) ((floor 3 4 0) ∷ ((floor 5 4 1) ∷ [])) true false true 3) (1, 3) (valid (route tt false 255 8 true ((3, 5) ∷ []) (2 ∷ [])))) (extend named-relay named-mark (link true 2 127 false (6 ∷ []) ((floor 3 4 0) ∷ ((floor 5 4 1) ∷ [])) true false true 3) (1, 7) (valid (route tt false 255 8 true ((7, 5) ∷ []) (2 ∷ [])))))
+    ≡ (valid (route tt false 255 10 true ((1, 3) ∷ ((3, 5) ∷ [])) (3 ∷ (2 ∷ []))))
+case-284 = refl
+
+case-285 : (least named-relay named-mark (extend named-relay named-mark (link true 3 128 false [] ((floor 3 1 3) ∷ ((floor 5 5 2) ∷ [])) false false true 2) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 128 false [] ((floor 3 1 3) ∷ ((floor 5 5 2) ∷ [])) false false true 2) (1, 7) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 3 false ((1, 2) ∷ []) (2 ∷ [])))
+case-285 = refl
+
+case-286 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 true (6 ∷ (7 ∷ [])) ((floor 3 1 2) ∷ ((floor 5 3 2) ∷ [])) false true false 1) (1, 3) (valid (route tt false 122 11 true ((3, 2) ∷ ((2, 1002) ∷ [])) (2 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 4 0 false (6 ∷ (7 ∷ [])) ((floor 3 1 2) ∷ ((floor 5 3 2) ∷ [])) true false true 1) (1, 6) (valid (route tt false 127 5 true ((6, 5) ∷ []) (3 ∷ [])))))
+    ≡ (valid (route tt true 127 9 true ((1, 6) ∷ ((6, 5) ∷ [])) (1 ∷ (3 ∷ []))))
+case-286 = refl
+
+case-287 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 false (4 ∷ (5 ∷ [])) ((floor 4 6 1) ∷ ((floor 7 3 3) ∷ [])) false false true 2) (1, 4) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 1 127 false (4 ∷ (5 ∷ [])) ((floor 4 6 1) ∷ ((floor 7 3 3) ∷ [])) true false true 2) (1, 3) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 127 1 true ((1, 3) ∷ []) (2 ∷ [])))
+case-287 = refl
+
+case-288 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 false [] ((floor 3 6 3) ∷ ((floor 5 6 1) ∷ ((floor 6 2 0) ∷ []))) false true false 1) (1, 4) (valid (route tt false 122 4 true ((4, 1) ∷ ((1, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ [])))) (2 ∷ (3 ∷ (2 ∷ (2 ∷ []))))))) (extend named-relay named-mark (link true 1 127 false [] ((floor 3 6 3) ∷ ((floor 5 6 1) ∷ ((floor 6 2 0) ∷ []))) false true false 1) (1, 6) (valid (route tt false 122 4 true ((6, 1) ∷ ((1, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ [])))) (2 ∷ (3 ∷ (2 ∷ (2 ∷ []))))))))
+    ≡ invalid
+case-288 = refl
+
+case-289 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 true (7 ∷ []) ((floor 2 3 3) ∷ ((floor 2 6 2) ∷ ((floor 6 4 1) ∷ []))) true true true 3) (1, 3) (valid (route tt true 0 4 true ((3, 5) ∷ []) (1 ∷ [])))) (extend named-relay named-mark (link true 3 0 true (7 ∷ []) ((floor 2 3 3) ∷ ((floor 2 6 2) ∷ ((floor 6 4 1) ∷ []))) true true true 3) (1, 6) (valid (route tt true 0 4 true ((6, 5) ∷ []) (1 ∷ [])))))
+    ≡ invalid
+case-289 = refl
+
+case-290 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (7 ∷ []) ((floor 6 4 2) ∷ ((floor 7 6 2) ∷ [])) true false true 2) (1, 6) (valid (route tt false 128 6 false ((6, 2) ∷ ((2, 4) ∷ [])) (2 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 3 128 false (7 ∷ []) ((floor 6 4 2) ∷ ((floor 7 6 2) ∷ [])) false true false 2) (1, 4) (valid (route tt false 255 7 true ((4, 5) ∷ ((5, 1005) ∷ [])) (3 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 255 7 true ((1, 6) ∷ ((6, 2) ∷ ((2, 4) ∷ []))) (2 ∷ (2 ∷ (3 ∷ [])))))
+case-290 = refl
+
+case-291 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 false (7 ∷ []) ((floor 4 6 0) ∷ []) true true true 3) (1, 6) (valid (route tt false 255 6 true ((6, 4) ∷ ((4, 7) ∷ [])) (1 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 2 122 true (7 ∷ []) ((floor 4 6 0) ∷ []) false false true 1) (1, 5) (valid (route tt false 255 9 true ((5, 7) ∷ ((7, 1007) ∷ [])) (3 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt true 255 11 true ((1, 5) ∷ ((5, 7) ∷ ((7, 1007) ∷ []))) (1 ∷ (3 ∷ (0 ∷ [])))))
+case-291 = refl
+
+case-292 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (2 ∷ []) ((floor 3 5 1) ∷ []) false true true 3) (1, 5) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 0 false (2 ∷ []) ((floor 3 5 1) ∷ []) false true true 3) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 2 false ((1, 4) ∷ []) (3 ∷ [])))
+case-292 = refl
+
+case-293 : (least named-relay named-mark (extend named-relay named-mark (link true 1 128 false (4 ∷ (6 ∷ [])) ((floor 2 6 1) ∷ ((floor 3 7 1) ∷ [])) true false false 3) (1, 4) (valid (route tt false 128 9 true ((4, 31) ∷ ((31, 28) ∷ ((28, 24) ∷ ((24, 9) ∷ ((9, 2) ∷ ((2, 21) ∷ ((21, 40) ∷ ((40, 3) ∷ ((3, 25) ∷ ((25, 23) ∷ ((23, 7) ∷ ((7, 16) ∷ ((16, 34) ∷ ((34, 18) ∷ ((18, 17) ∷ ((17, 12) ∷ ((12, 36) ∷ ((36, 41) ∷ ((41, 26) ∷ ((26, 29) ∷ ((29, 32) ∷ ((32, 35) ∷ ((35, 22) ∷ ((22, 13) ∷ ((13, 33) ∷ ((33, 6) ∷ ((6, 30) ∷ ((30, 10) ∷ ((10, 8) ∷ ((8, 5) ∷ ((5, 14) ∷ ((14, 27) ∷ [])))))))))))))))))))))))))))))))) (3 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))) (extend named-relay named-mark (link true 1 128 false (4 ∷ (6 ∷ [])) ((floor 2 6 1) ∷ ((floor 3 7 1) ∷ [])) false false false 3) (1, 6) (valid (route tt false 128 9 true ((6, 31) ∷ ((31, 28) ∷ ((28, 24) ∷ ((24, 9) ∷ ((9, 2) ∷ ((2, 21) ∷ ((21, 40) ∷ ((40, 3) ∷ ((3, 25) ∷ ((25, 23) ∷ ((23, 7) ∷ ((7, 16) ∷ ((16, 34) ∷ ((34, 18) ∷ ((18, 17) ∷ ((17, 12) ∷ ((12, 36) ∷ ((36, 41) ∷ ((41, 26) ∷ ((26, 29) ∷ ((29, 32) ∷ ((32, 35) ∷ ((35, 22) ∷ ((22, 13) ∷ ((13, 33) ∷ ((33, 6) ∷ ((6, 30) ∷ ((30, 10) ∷ ((10, 8) ∷ ((8, 5) ∷ ((5, 14) ∷ ((14, 27) ∷ [])))))))))))))))))))))))))))))))) (3 ∷ (3 ∷ (1 ∷ (2 ∷ (1 ∷ (3 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))))
+    ≡ invalid
+case-293 = refl
+
+case-294 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 true (3 ∷ []) ((floor 4 7 0) ∷ []) false true true 3) (1, 6) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false (3 ∷ []) ((floor 4 7 0) ∷ []) true false true 1) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 true ((1, 4) ∷ []) (1 ∷ [])))
+case-294 = refl
+
+case-295 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (7 ∷ []) ((floor 5 4 0) ∷ ((floor 5 7 1) ∷ [])) true false true 3) (1, 7) (valid (route tt false 255 2 false ((7, 5) ∷ ((5, 1005) ∷ [])) (3 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 1 128 true (7 ∷ []) ((floor 5 4 0) ∷ ((floor 5 7 1) ∷ [])) true false true 2) (1, 5) (valid (route tt false 255 4 true ((5, 3) ∷ []) (3 ∷ [])))))
+    ≡ (valid (route tt true 255 4 true ((1, 7) ∷ ((7, 5) ∷ ((5, 1005) ∷ []))) (3 ∷ (3 ∷ (0 ∷ [])))))
+case-295 = refl
+
+case-296 : (least named-relay named-mark (extend named-relay named-mark (link true 4 122 true (3 ∷ (4 ∷ [])) ((floor 7 4 0) ∷ ((floor 7 5 3) ∷ ((floor 7 6 2) ∷ []))) false false true 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false (3 ∷ (4 ∷ [])) ((floor 7 4 0) ∷ ((floor 7 5 3) ∷ ((floor 7 6 2) ∷ []))) false false true 3) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt true 122 4 false ((1, 7) ∷ []) (1 ∷ [])))
+case-296 = refl
+
+case-297 : (least named-relay named-mark (extend named-relay named-mark (link true 2 127 false (3 ∷ []) ((floor 3 6 2) ∷ ((floor 5 5 2) ∷ [])) false false true 2) (1, 5) (valid (route tt false 0 6 true ((5, 6) ∷ ((6, 1) ∷ ((1, 4) ∷ []))) (1 ∷ (3 ∷ (2 ∷ [])))))) (extend named-relay named-mark (link true 2 127 false (3 ∷ []) ((floor 3 6 2) ∷ ((floor 5 5 2) ∷ [])) true false true 2) (1, 2) (valid (route tt false 0 6 true ((2, 6) ∷ ((6, 1) ∷ ((1, 4) ∷ []))) (1 ∷ (3 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-297 = refl
+
+case-298 : (least named-relay named-mark (extend named-relay named-mark (link true 2 128 true (7 ∷ []) ((floor 2 3 1) ∷ []) false false true 1) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 0 false (7 ∷ []) ((floor 2 3 1) ∷ []) false false true 2) (1, 4) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 4 false ((1, 4) ∷ []) (2 ∷ [])))
+case-298 = refl
+
+case-299 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (2 ∷ (4 ∷ [])) ((floor 3 6 2) ∷ ((floor 5 5 3) ∷ [])) true true true 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 0 false (2 ∷ (4 ∷ [])) ((floor 3 6 2) ∷ ((floor 5 5 3) ∷ [])) false true true 1) (1, 2) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 0 2 true ((1, 7) ∷ []) (1 ∷ [])))
+case-299 = refl
+
+case-300 : (least named-relay named-mark (extend named-relay named-mark (link true 4 0 false (4 ∷ (6 ∷ [])) [] false false true 1) (1, 3) (valid (route tt false 255 4 false ((3, 1) ∷ ((1, 5) ∷ ((5, 2) ∷ ((2, 7) ∷ [])))) (3 ∷ (1 ∷ (2 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 4 0 false (4 ∷ (6 ∷ [])) [] false false true 1) (1, 6) (valid (route tt false 255 4 false ((6, 156) ∷ ((156, 1) ∷ ((1, 5) ∷ ((5, 2) ∷ ((2, 7) ∷ []))))) (3 ∷ (1 ∷ (1 ∷ (2 ∷ (3 ∷ [])))))))))
+    ≡ invalid
+case-300 = refl
+
+case-301 : (least named-relay named-mark (extend named-relay named-mark (link true 4 127 true (3 ∷ []) [] false false false 1) (1, 2) (valid (route tt false 0 9 false ((2, 7) ∷ ((7, 4) ∷ ((4, 1) ∷ ((1, 3) ∷ [])))) (3 ∷ (1 ∷ (1 ∷ (3 ∷ []))))))) (extend named-relay named-mark (link true 4 127 true (3 ∷ []) [] false false false 1) (1, 3) (valid (route tt false 0 9 false ((3, 111) ∷ ((111, 7) ∷ ((7, 4) ∷ ((4, 1) ∷ ((1, 3) ∷ []))))) (3 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ [])))))))))
+    ≡ invalid
+case-301 = refl
+
+case-302 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 false (2 ∷ []) [] false false true 2) (1, 5) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false (2 ∷ []) [] false true true 3) (1, 7) (valid (route tt false 255 8 false ((7, 4) ∷ []) (1 ∷ [])))))
+    ≡ (valid (route tt false 0 3 false ((1, 5) ∷ []) (2 ∷ [])))
+case-302 = refl
+
+case-303 : (least named-relay named-mark (extend named-relay named-mark (link true 3 255 false [] ((floor 6 3 2) ∷ ((floor 7 3 1) ∷ ((floor 7 5 2) ∷ []))) false true true 1) (1, 4) (valid (route tt true 255 10 false ((4, 2) ∷ ((2, 1) ∷ ((1, 7) ∷ []))) (3 ∷ (2 ∷ (2 ∷ [])))))) (extend named-relay named-mark (link true 3 255 false [] ((floor 6 3 2) ∷ ((floor 7 3 1) ∷ ((floor 7 5 2) ∷ []))) true true true 1) (1, 2) (valid (route tt true 255 10 false ((2, 2) ∷ ((2, 1) ∷ ((1, 7) ∷ []))) (3 ∷ (2 ∷ (2 ∷ [])))))))
+    ≡ invalid
+case-303 = refl
+
+case-304 : (least named-relay named-mark (extend named-relay named-mark (link true 2 128 true [] ((floor 2 5 3) ∷ ((floor 4 5 3) ∷ ((floor 6 6 0) ∷ []))) false false true 3) (1, 6) (valid (route tt false 122 6 false ((6, 34) ∷ ((34, 8) ∷ ((8, 33) ∷ ((33, 9) ∷ ((9, 14) ∷ ((14, 37) ∷ ((37, 11) ∷ ((11, 7) ∷ ((7, 15) ∷ ((15, 35) ∷ ((35, 4) ∷ ((4, 5) ∷ ((5, 13) ∷ ((13, 39) ∷ ((39, 26) ∷ ((26, 41) ∷ ((41, 30) ∷ ((30, 19) ∷ ((19, 38) ∷ ((38, 36) ∷ ((36, 17) ∷ ((17, 25) ∷ ((25, 29) ∷ ((29, 27) ∷ ((27, 22) ∷ ((22, 24) ∷ ((24, 12) ∷ ((12, 20) ∷ ((20, 10) ∷ ((10, 2) ∷ ((2, 16) ∷ ((16, 18) ∷ [])))))))))))))))))))))))))))))))) (1 ∷ (3 ∷ (2 ∷ (3 ∷ (3 ∷ (2 ∷ (3 ∷ (1 ∷ (3 ∷ (3 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (2 ∷ (2 ∷ (3 ∷ []))))))))))))))))))))))))))))))))))) (extend named-relay named-mark (link true 2 128 false [] ((floor 2 5 3) ∷ ((floor 4 5 3) ∷ ((floor 6 6 0) ∷ []))) true false true 2) (1, 3) (valid (route tt false 127 9 true ((3, 1) ∷ []) (2 ∷ [])))))
+    ≡ invalid
+case-304 = refl
+
+case-305 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false [] ((floor 7 2 1) ∷ []) false false true 3) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 0 false [] ((floor 7 2 1) ∷ []) true false false 1) (1, 3) (valid (route tt false 255 5 false ((3, 4) ∷ ((4, 2) ∷ [])) (3 ∷ (1 ∷ []))))))
+    ≡ (valid (route tt false 255 1 true ((1, 7) ∷ ((7, 1007) ∷ [])) (3 ∷ (0 ∷ []))))
+case-305 = refl
+
+case-306 : (least named-relay named-mark (extend named-relay named-mark (link true 1 122 false [] [] true false true 2) (1, 2) (valid (route tt false 0 8 false ((2, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 1007) ∷ [])))) (2 ∷ (3 ∷ (2 ∷ (0 ∷ []))))))) (extend named-relay named-mark (link true 1 122 false [] [] true false true 2) (1, 7) (valid (route tt false 0 8 false ((7, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 1007) ∷ [])))) (2 ∷ (3 ∷ (2 ∷ (0 ∷ []))))))))
+    ≡ (valid (route tt false 122 9 true ((1, 2) ∷ ((2, 6) ∷ ((6, 5) ∷ ((5, 7) ∷ ((7, 1007) ∷ []))))) (2 ∷ (2 ∷ (3 ∷ (2 ∷ (0 ∷ [])))))))
+case-306 = refl
+
+case-307 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false (3 ∷ (4 ∷ [])) ((floor 6 6 1) ∷ []) false true true 3) (1, 7) (valid (route tt true 128 11 false ((7, 6) ∷ ((6, 4) ∷ ((4, 3) ∷ []))) (1 ∷ (2 ∷ (2 ∷ [])))))) (extend named-relay named-mark (link true 4 128 false (3 ∷ (4 ∷ [])) ((floor 6 6 1) ∷ []) true true true 3) (1, 4) (valid (route tt true 128 11 false ((4, 6) ∷ ((6, 4) ∷ ((4, 3) ∷ []))) (1 ∷ (2 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 128 15 false ((1, 7) ∷ ((7, 6) ∷ ((6, 4) ∷ ((4, 3) ∷ [])))) (3 ∷ (1 ∷ (2 ∷ (2 ∷ []))))))
+case-307 = refl
+
+case-308 : (least named-relay named-mark (extend named-relay named-mark (link true 3 128 false (3 ∷ (5 ∷ [])) ((floor 3 5 2) ∷ ((floor 6 3 3) ∷ [])) false true true 1) (1, 4) (valid (route tt false 255 11 true ((4, 1) ∷ ((1, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (2 ∷ []))))))) (extend named-relay named-mark (link true 3 128 false (3 ∷ (5 ∷ [])) ((floor 3 5 2) ∷ ((floor 6 3 3) ∷ [])) false true true 1) (1, 5) (valid (route tt false 255 11 true ((5, 1) ∷ ((1, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ [])))) (2 ∷ (1 ∷ (1 ∷ (2 ∷ []))))))))
+    ≡ invalid
+case-308 = refl
+
+case-309 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false (7 ∷ []) [] true true false 1) (1, 4) (valid (route tt false 128 5 false ((4, 2) ∷ ((2, 1002) ∷ [])) (2 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 2 0 false (7 ∷ []) [] true true false 1) (1, 7) (valid (route tt false 128 5 false ((7, 129) ∷ ((129, 2) ∷ ((2, 1002) ∷ []))) (2 ∷ (1 ∷ (0 ∷ [])))))))
+    ≡ (valid (route tt false 128 7 true ((1, 4) ∷ ((4, 2) ∷ ((2, 1002) ∷ []))) (1 ∷ (2 ∷ (0 ∷ [])))))
+case-309 = refl
+
+case-310 : (least named-relay named-mark (extend named-relay named-mark (link true 4 127 false [] ((floor 4 6 1) ∷ []) false false false 1) (1, 5) (valid (route tt true 255 10 true ((5, 6) ∷ ((6, 3) ∷ [])) (1 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 3 127 false [] ((floor 4 6 1) ∷ []) true false true 3) (1, 2) (valid (route tt true 128 2 false ((2, 6) ∷ ((6, 1) ∷ ((1, 3) ∷ ((3, 4) ∷ [])))) (2 ∷ (2 ∷ (3 ∷ (1 ∷ []))))))))
+    ≡ (valid (route tt true 255 14 true ((1, 5) ∷ ((5, 6) ∷ ((6, 3) ∷ []))) (1 ∷ (1 ∷ (3 ∷ [])))))
+case-310 = refl
+
+case-311 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false [] ((floor 4 1 2) ∷ ((floor 6 4 0) ∷ [])) false false true 3) (1, 7) (valid (route tt false 0 11 false ((7, 3) ∷ ((3, 1003) ∷ [])) (3 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 1 122 false [] ((floor 4 1 2) ∷ ((floor 6 4 0) ∷ [])) true false true 3) (1, 5) (valid (route tt false 255 3 true ((5, 1) ∷ ((1, 2) ∷ [])) (3 ∷ (3 ∷ []))))))
+    ≡ (valid (route tt false 127 14 false ((1, 7) ∷ ((7, 3) ∷ ((3, 1003) ∷ []))) (3 ∷ (3 ∷ (0 ∷ [])))))
+case-311 = refl
+
+case-312 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 true [] ((floor 2 6 1) ∷ ((floor 3 4 3) ∷ [])) false false true 1) (1, 5) (valid (route tt false 0 0 true ((5, 1005) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 2 0 true [] ((floor 2 6 1) ∷ ((floor 3 4 3) ∷ [])) false false true 1) (1, 7) (valid (route tt false 0 0 true ((7, 1007) ∷ []) (0 ∷ [])))))
+    ≡ (valid (route tt true 0 2 true ((1, 5) ∷ ((5, 1005) ∷ [])) (1 ∷ (0 ∷ []))))
+case-312 = refl
+
+case-313 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 false [] ((floor 2 7 2) ∷ []) false false true 3) (1, 4) (valid (route tt false 122 4 false ((4, 6) ∷ ((6, 7) ∷ [])) (2 ∷ (3 ∷ []))))) (extend named-relay named-mark (link true 3 122 false [] ((floor 2 7 2) ∷ []) false false true 3) (1, 6) (valid (route tt false 122 4 false ((6, 181) ∷ ((181, 6) ∷ ((6, 7) ∷ []))) (2 ∷ (1 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt false 122 7 false ((1, 4) ∷ ((4, 6) ∷ ((6, 7) ∷ []))) (3 ∷ (2 ∷ (3 ∷ [])))))
+case-313 = refl
+
+case-314 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 true [] [] true false true 2) (1, 2) (valid (route tt false 0 0 true ((2, 1002) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 4 127 false [] [] false false true 3) (1, 3) (valid (route tt false 122 10 true ((3, 6) ∷ ((6, 2) ∷ [])) (3 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt false 127 14 true ((1, 3) ∷ ((3, 6) ∷ ((6, 2) ∷ []))) (3 ∷ (3 ∷ (2 ∷ [])))))
+case-314 = refl
+
+case-315 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 false (5 ∷ (7 ∷ [])) ((floor 7 4 2) ∷ []) true false true 2) (1, 2) (valid (route tt false 128 5 false ((2, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ [])))) (1 ∷ (1 ∷ (2 ∷ (0 ∷ []))))))) (extend named-relay named-mark (link true 1 0 false (5 ∷ (7 ∷ [])) ((floor 7 4 2) ∷ []) true false true 2) (1, 5) (valid (route tt false 128 5 false ((5, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ [])))) (1 ∷ (1 ∷ (2 ∷ (0 ∷ []))))))))
+    ≡ (valid (route tt true 128 6 true ((1, 2) ∷ ((2, 7) ∷ ((7, 3) ∷ ((3, 5) ∷ ((5, 1005) ∷ []))))) (2 ∷ (1 ∷ (1 ∷ (2 ∷ (0 ∷ [])))))))
+case-315 = refl
+
+case-316 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 true (2 ∷ (3 ∷ [])) ((floor 3 6 2) ∷ ((floor 5 7 3) ∷ ((floor 6 4 0) ∷ []))) true false true 3) (1, 5) (valid (route tt false 0 9 false ((5, 6) ∷ ((6, 4) ∷ [])) (2 ∷ (2 ∷ []))))) (extend named-relay named-mark (link true 4 255 true (2 ∷ (3 ∷ [])) ((floor 3 6 2) ∷ ((floor 5 7 3) ∷ ((floor 6 4 0) ∷ []))) false false true 3) (1, 3) (valid (route tt false 0 9 false ((3, 6) ∷ ((6, 4) ∷ [])) (2 ∷ (2 ∷ []))))))
+    ≡ (valid (route tt true 255 13 true ((1, 5) ∷ ((5, 6) ∷ ((6, 4) ∷ []))) (3 ∷ (2 ∷ (2 ∷ [])))))
+case-316 = refl
+
+case-317 : (least named-relay named-mark (extend named-relay named-mark (link true 3 0 false [] [] false true true 2) (1, 4) (valid (route tt false 255 2 true ((4, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ ((6, 7) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ []))))))) (extend named-relay named-mark (link true 3 0 false [] [] true true true 2) (1, 6) (valid (route tt false 255 2 true ((6, 3) ∷ ((3, 1) ∷ ((1, 6) ∷ ((6, 7) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ []))))))))
+    ≡ invalid
+case-317 = refl
+
+case-318 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 false (3 ∷ (4 ∷ [])) ((floor 3 1 3) ∷ ((floor 4 7 3) ∷ [])) true true true 3) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 0 false (3 ∷ (4 ∷ [])) ((floor 3 1 3) ∷ ((floor 4 7 3) ∷ [])) false false true 1) (1, 5) (valid (route tt false 128 7 true ((5, 1) ∷ ((1, 6) ∷ ((6, 4) ∷ []))) (1 ∷ (1 ∷ (2 ∷ [])))))))
+    ≡ (valid (route tt true 127 3 true ((1, 3) ∷ []) (3 ∷ [])))
+case-318 = refl
+
+case-319 : (least named-relay named-mark (extend named-relay named-mark (link true 4 255 false (3 ∷ []) ((floor 5 5 0) ∷ []) false false true 2) (1, 7) (valid (route tt false 255 4 false ((7, 6) ∷ ((6, 5) ∷ ((5, 4) ∷ []))) (3 ∷ (3 ∷ (3 ∷ [])))))) (extend named-relay named-mark (link true 4 255 false (3 ∷ []) ((floor 5 5 0) ∷ []) true false true 2) (1, 4) (valid (route tt false 255 4 false ((4, 6) ∷ ((6, 5) ∷ ((5, 4) ∷ []))) (3 ∷ (3 ∷ (3 ∷ [])))))))
+    ≡ (valid (route tt false 255 8 false ((1, 7) ∷ ((7, 6) ∷ ((6, 5) ∷ ((5, 4) ∷ [])))) (2 ∷ (3 ∷ (3 ∷ (3 ∷ []))))))
+case-319 = refl
+
+case-320 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false (2 ∷ []) ((floor 2 5 0) ∷ ((floor 4 4 3) ∷ ((floor 6 6 2) ∷ []))) false false true 1) (1, 5) (valid (route tt false 0 0 true ((5, 1005) ∷ []) (0 ∷ [])))) (extend named-relay named-mark (link true 1 127 false (2 ∷ []) ((floor 2 5 0) ∷ ((floor 4 4 3) ∷ ((floor 6 6 2) ∷ []))) false true true 3) (1, 7) (valid (route tt false 0 2 true ((7, 1) ∷ []) (1 ∷ [])))))
+    ≡ (valid (route tt false 128 4 true ((1, 5) ∷ ((5, 1005) ∷ [])) (1 ∷ (0 ∷ []))))
+case-320 = refl
+
+case-321 : (least named-relay named-mark (extend named-relay named-mark (link true 1 0 true (4 ∷ (6 ∷ [])) ((floor 4 7 3) ∷ ((floor 5 7 1) ∷ ((floor 6 5 3) ∷ []))) false false false 1) (1, 7) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 3 128 true (4 ∷ (6 ∷ [])) ((floor 4 7 3) ∷ ((floor 5 7 1) ∷ ((floor 6 5 3) ∷ []))) false false true 2) (1, 2) (valid (route tt false 255 0 false ((2, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ []))) (3 ∷ (1 ∷ (1 ∷ [])))))))
+    ≡ (valid (route tt true 255 3 false ((1, 2) ∷ ((2, 7) ∷ ((7, 4) ∷ ((4, 3) ∷ [])))) (2 ∷ (3 ∷ (1 ∷ (1 ∷ []))))))
+case-321 = refl
+
+case-322 : (least named-relay named-mark (extend named-relay named-mark (link true 1 127 false [] ((floor 7 3 3) ∷ []) true true true 3) (1, 6) (valid (route tt false 127 9 true ((6, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 5) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ []))))))) (extend named-relay named-mark (link true 1 127 false [] ((floor 7 3 3) ∷ []) true true true 3) (1, 4) (valid (route tt false 127 9 true ((4, 4) ∷ ((4, 7) ∷ ((7, 2) ∷ ((2, 5) ∷ [])))) (3 ∷ (2 ∷ (3 ∷ (2 ∷ []))))))))
+    ≡ invalid
+case-322 = refl
+
+case-323 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false [] ((floor 5 4 2) ∷ ((floor 7 7 1) ∷ [])) false false true 3) (1, 2) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false [] ((floor 5 4 2) ∷ ((floor 7 7 1) ∷ [])) false false true 3) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 false ((1, 2) ∷ []) (3 ∷ [])))
+case-323 = refl
+
+case-324 : (least named-relay named-mark (extend named-relay named-mark (link true 2 0 false [] ((floor 3 7 2) ∷ ((floor 6 2 0) ∷ [])) true false true 3) (1, 4) (valid (route tt true 0 10 false ((4, 1) ∷ []) (2 ∷ [])))) (extend named-relay named-mark (link true 2 0 false [] ((floor 3 7 2) ∷ ((floor 6 2 0) ∷ [])) false false true 3) (1, 6) (valid (route tt true 0 10 false ((6, 1) ∷ []) (2 ∷ [])))))
+    ≡ invalid
+case-324 = refl
+
+case-325 : (least named-relay named-mark (extend named-relay named-mark (link true 2 255 false (2 ∷ []) [] false false true 2) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 2 255 false (2 ∷ []) [] true false true 2) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 255 2 false ((1, 3) ∷ []) (2 ∷ [])))
+case-325 = refl
+
+case-326 : (least named-relay named-mark (extend named-relay named-mark (link true 3 127 true (7 ∷ []) ((floor 2 4 1) ∷ ((floor 7 4 0) ∷ [])) false false false 2) (1, 5) (valid (route tt true 122 10 false ((5, 3) ∷ ((3, 6) ∷ ((6, 4) ∷ ((4, 1) ∷ [])))) (2 ∷ (1 ∷ (3 ∷ (1 ∷ []))))))) (extend named-relay named-mark (link true 3 127 true (7 ∷ []) ((floor 2 4 1) ∷ ((floor 7 4 0) ∷ [])) false false false 2) (1, 4) (valid (route tt true 122 10 false ((4, 190) ∷ ((190, 3) ∷ ((3, 6) ∷ ((6, 4) ∷ ((4, 1) ∷ []))))) (2 ∷ (1 ∷ (1 ∷ (3 ∷ (1 ∷ [])))))))))
+    ≡ invalid
+case-326 = refl
+
+case-327 : (least named-relay named-mark (extend named-relay named-mark (link true 1 255 false (5 ∷ []) [] true true true 3) (1, 3) (valid (route tt false 122 1 true ((3, 1) ∷ []) (3 ∷ [])))) (extend named-relay named-mark (link true 3 255 false (5 ∷ []) [] false false true 2) (1, 5) (valid (route tt false 122 11 false ((5, 38) ∷ ((38, 29) ∷ ((29, 27) ∷ ((27, 25) ∷ ((25, 30) ∷ ((30, 12) ∷ ((12, 13) ∷ ((13, 37) ∷ ((37, 6) ∷ ((6, 28) ∷ ((28, 20) ∷ ((20, 22) ∷ ((22, 3) ∷ ((3, 10) ∷ ((10, 4) ∷ ((4, 31) ∷ ((31, 23) ∷ ((23, 32) ∷ ((32, 26) ∷ ((26, 2) ∷ ((2, 7) ∷ ((7, 36) ∷ ((36, 11) ∷ ((11, 15) ∷ ((15, 8) ∷ ((8, 16) ∷ ((16, 19) ∷ ((19, 24) ∷ ((24, 17) ∷ []))))))))))))))))))))))))))))) (2 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ [])))))))))))))))))))))))))))))))))
+    ≡ (valid (route tt true 255 14 false ((1, 5) ∷ ((5, 38) ∷ ((38, 29) ∷ ((29, 27) ∷ ((27, 25) ∷ ((25, 30) ∷ ((30, 12) ∷ ((12, 13) ∷ ((13, 37) ∷ ((37, 6) ∷ ((6, 28) ∷ ((28, 20) ∷ ((20, 22) ∷ ((22, 3) ∷ ((3, 10) ∷ ((10, 4) ∷ ((4, 31) ∷ ((31, 23) ∷ ((23, 32) ∷ ((32, 26) ∷ ((26, 2) ∷ ((2, 7) ∷ ((7, 36) ∷ ((36, 11) ∷ ((11, 15) ∷ ((15, 8) ∷ ((8, 16) ∷ ((16, 19) ∷ ((19, 24) ∷ ((24, 17) ∷ [])))))))))))))))))))))))))))))) (2 ∷ (2 ∷ (2 ∷ (3 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (2 ∷ (2 ∷ (1 ∷ (3 ∷ (2 ∷ (2 ∷ (1 ∷ (2 ∷ (3 ∷ (2 ∷ (1 ∷ (1 ∷ (3 ∷ (3 ∷ (3 ∷ (1 ∷ []))))))))))))))))))))))))))))))))
+case-327 = refl
+
+case-328 : (least named-relay named-mark (extend named-relay named-mark (link true 4 128 false (5 ∷ []) [] false false true 3) (1, 3) (valid (route tt false 0 0 false [] []))) (extend named-relay named-mark (link true 4 128 false (5 ∷ []) [] true false true 3) (1, 6) (valid (route tt false 0 0 false [] []))))
+    ≡ (valid (route tt false 128 4 false ((1, 3) ∷ []) (3 ∷ [])))
+case-328 = refl
+
+case-329 : (least named-relay named-mark (extend named-relay named-mark (link true 3 122 false [] ((floor 7 1 2) ∷ []) false false true 2) (1, 7) (valid (route tt false 0 1 false ((7, 2) ∷ ((2, 1002) ∷ [])) (1 ∷ (0 ∷ []))))) (extend named-relay named-mark (link true 3 122 false [] ((floor 7 1 2) ∷ []) false false true 2) (1, 2) (valid (route tt false 0 1 false ((2, 2) ∷ ((2, 1002) ∷ [])) (1 ∷ (0 ∷ []))))))
+    ≡ (valid (route tt false 122 4 false ((1, 2) ∷ ((2, 2) ∷ ((2, 1002) ∷ []))) (2 ∷ (1 ∷ (0 ∷ [])))))
+case-329 = refl

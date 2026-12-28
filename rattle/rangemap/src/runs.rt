@@ -1,0 +1,243 @@
+//! What each map of ranges is made of: runs of keys that have one value.
+
+use crate::one_sided::at_or_before;
+use std::clone::ExactClone;
+use std::collections::BTreeMap;
+use std::collections::btree_map;
+use std::marker::Model;
+use std::ops::Bound::{Excluded, Included};
+
+/// Runs of keys, both ends included. Two that touch have different values.
+#[keyed_by(Eq)]
+#[derive(Drop)]
+pub struct Runs<V: Eq> {
+    /// Each run's last key and value, by its first key.
+    map: BTreeMap<u64, (u64, V)>,
+    ghost sorted: { specs.Sorted map },
+    ghost disjoint: { specs.Disjoint map },
+    ghost bounded: { specs.Bounded (2 ^ 64) map },
+    ghost non_adjacent: { specs.NonAdjacent V-PartialEq.eq map },
+}
+
+impl<V: Eq> Model for Runs<V> {
+    ghost Value = { specs.Runs V };
+    ghost Runs = { λ map. map };
+}
+
+impl<V: Eq> Runs<V> {
+    #[total]
+    pub fn new() -> Runs<V>
+        ensures { result ≡ [] }
+    {
+        Runs { map: BTreeMap::new() }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.map.len()
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.map.is_empty()
+    }
+
+    /// The run that holds the key.
+    #[total]
+    pub fn get(&self, key: u64) -> Option<(u64, &(u64, V))>
+        ensures holds {
+            elim result [
+                Some it ↦ specs.Has self.now it.0 it.1.now
+                  × (specs.within it.0 it.1.now.0 key ≡ true)
+                  × (specs.at self.now key ≡ Some it.1.now.1)
+                | None ↦ specs.at self.now key ≡ None
+            ]
+        }
+    {
+        let (first, run) = at_or_before(&self.map, &key)?;
+        if run.0 < key { None } else { Some((*first, run)) }
+    }
+
+    /// The runs that have any of these keys.
+    #[total]
+    pub fn overlapping(&self, first: u64, last: u64) -> btree_map::Range<'_, u64, (u64, V)>
+        requires ordered { first ≤ last }
+        ensures all { result ≡ specs.overlapping first last self.now }
+        ensures ends { length result < 2 ^ 64 }
+    {
+        let begin = match at_or_before(&self.map, &first) {
+            Some((start, run)) if run.0 >= first => *start,
+            _ => first,
+        };
+        self.map.range((Included(begin), Included(last)))
+    }
+
+    /// Every run.
+    #[total]
+    pub fn iter(&self) -> btree_map::Range<'_, u64, (u64, V)>
+        ensures all { result ≡ self.now }
+        ensures ends { length result < 2 ^ 64 }
+    {
+        self.map.range(..)
+    }
+
+    /// No run, as an iterator.
+    #[total]
+    pub fn nothing(&self) -> btree_map::Range<'_, u64, (u64, V)>
+        ensures all { result ≡ [] }
+        ensures ends { length result < 2 ^ 64 }
+    {
+        self.map.range(..0)
+    }
+}
+
+impl<V: Eq + Clone + ExactClone + Drop> Runs<V> {
+    /// Gives these keys a value, and joins the run with those that it touches and that have an equal one.
+    #[total]
+    pub fn insert(&mut self, first: u64, last: u64, value: V)
+        requires ordered { first ≤ last }
+        ensures puts {
+            (key : ℕ) → specs.Same V-PartialEq.eq (specs.at self.new key)
+              (cond (specs.within first last key) (Some value) (specs.at self.old key))
+        }
+        ensures kept { specs.Kept self.new }
+        ensures apart { specs.NonAdjacent V-PartialEq.eq self.new }
+    {
+        carve(&mut self.map, first, last);
+        let first = join_before(&mut self.map, first, &value);
+        let last = join_after(&mut self.map, last, &value);
+        self.map.insert(first, (last, value));
+    }
+
+    /// Takes the value from these keys.
+    #[total]
+    pub fn remove(&mut self, first: u64, last: u64)
+        requires ordered { first ≤ last }
+        ensures cuts { specs.IsCut first last self.old self.new }
+        ensures kept { specs.Kept self.new }
+        ensures apart { specs.NonAdjacent V-PartialEq.eq self.new }
+    {
+        carve(&mut self.map, first, last);
+    }
+}
+
+impl<V: Eq + Drop> Runs<V> {
+    /// Takes out the first run.
+    #[total]
+    pub fn pop_first(&mut self) -> Option<(u64, (u64, V))>
+        ensures { specs.YieldsFirst self.old result self.new }
+        ensures kept { specs.Kept self.old × specs.Kept self.new }
+        ensures apart { specs.NonAdjacent V-PartialEq.eq self.new }
+    {
+        self.map.pop_first()
+    }
+}
+
+type Map<V> = BTreeMap<u64, (u64, V)>;
+
+/// Takes these keys out of the runs that have them, from the last run to the first.
+#[total]
+fn carve<V: Eq + Clone + ExactClone + Drop>(map: &mut Map<V>, first: u64, last: u64)
+    requires ordered { first ≤ last }
+    requires kept { specs.Kept map.old × specs.NonAdjacent V-PartialEq.eq map.old }
+    ensures kept { specs.Kept map.new × specs.NonAdjacent V-PartialEq.eq map.new }
+    ensures cuts { specs.IsCut first last map.old map.new }
+{
+    let mut upto = last;
+    'runs: loop {
+        let Some((start, run)) = at_or_before(map, &upto) else { return };
+        let (start, end) = (*start, run.0);
+        if end < first {
+            return;
+        }
+        let (_, value) = take_out(map, start, last);
+        if start < first {
+            map.insert(start, (first - 1, value));
+            return;
+        }
+        if start == first {
+            return;
+        }
+        upto = start - 1;
+    }
+}
+
+/// Takes out the run that starts here, and puts back the part of it above `last`.
+#[total]
+fn take_out<V: Eq + Clone + ExactClone + Drop>(map: &mut Map<V>, start: u64, last: u64) -> (u64, V)
+    requires kept { specs.Kept map.old × specs.NonAdjacent V-PartialEq.eq map.old }
+    requires there { (run : ℕ × V) × specs.Has map.old start run }
+    requires starts { start ≤ last }
+    ensures had { specs.Has map.old start result }
+    ensures leaves { specs.Rest V-PartialEq.eq map.old start result last map.new }
+{
+    let Some((end, value)) = map.remove(&start) else { unreachable!() };
+    if end > last {
+        map.insert(last + 1, (end, value.clone()));
+    }
+    (end, value)
+}
+
+/// Takes out the run that ends just before this key, if its value is equal. Returns where a run with this value starts
+/// that takes in those keys too.
+#[total]
+fn join_before<V: Eq + Drop>(map: &mut Map<V>, first: u64, value: &V) -> u64
+    requires kept { specs.Kept map.old × specs.NonAdjacent V-PartialEq.eq map.old }
+    ensures kept { specs.Kept map.new × specs.NonAdjacent V-PartialEq.eq map.new }
+    ensures joins { specs.JoinsBefore V-PartialEq.eq map.old map.new first value.now result }
+{
+    if first == 0 {
+        return first;
+    }
+    let Some((start, run)) = at_or_before(map, &(first - 1)) else { return first };
+    if run.0 != first - 1 || run.1 != *value {
+        return first;
+    }
+    let start = *start;
+    map.remove(&start);
+    start
+}
+
+/// The same for the run that starts just after this key. Returns where the run ends.
+#[total]
+fn join_after<V: Eq + Drop>(map: &mut Map<V>, last: u64, value: &V) -> u64
+    requires kept { specs.Kept map.old × specs.NonAdjacent V-PartialEq.eq map.old }
+    ensures kept { specs.Kept map.new × specs.NonAdjacent V-PartialEq.eq map.new }
+    ensures joins { specs.JoinsAfter V-PartialEq.eq map.old map.new last value.now result }
+{
+    if last == u64::MAX {
+        return last;
+    }
+    let Some(run) = map.get(&(last + 1)) else { return last };
+    if run.1 != *value {
+        return last;
+    }
+    let end = run.0;
+    map.remove(&(last + 1));
+    end
+}
+
+impl<V: Eq + Clone + ExactClone> Clone for Runs<V> {
+    ghost is_clone = { specs.Equal };
+    ghost exact = { Some specs.same };
+
+    #[total]
+    fn clone(&self) -> Runs<V> {
+        Runs { map: self.map.clone() }
+    }
+}
+
+impl<V: Eq> PartialEq for Runs<V> {
+    ghost eq = { specs.runs_eq V-PartialEq.eq };
+
+    #[total]
+    fn eq(&self, other: &Runs<V>) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<V: Eq> Eq for Runs<V> {}

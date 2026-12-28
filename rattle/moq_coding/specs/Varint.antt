@@ -1,0 +1,62 @@
+-- The bytes that a varint is written as.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.moq_coding.types use
+    LeadingOnes, Quic, coding-varint-Form as Form
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The byte of a number that `place` divides out.
+abbrev pub byte : (value place : ℕ) → ℕ
+byte value place = value / place % 256
+
+abbrev pub quic : ℕ → List ℕ
+quic v =
+    cond (ltb v 0x40) [ v ]
+    (cond (ltb v 0x4000) [ 0x40 + v / 0x100, byte v 1 ]
+    (cond (ltb v 0x40000000)
+      [ 0x80 + v / 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]
+      [ 0xc0 + v / 0x100000000000000, byte v 0x1000000000000, byte v 0x10000000000, byte v 0x100000000,
+        byte v 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]))
+
+-- It never takes 7 bytes. That form is legal, but this skips it.
+abbrev pub leading_ones : ℕ → List ℕ
+leading_ones v =
+    cond (ltb v 0x80) [ v ]
+    (cond (ltb v 0x4000) [ 0x80 + v / 0x100, byte v 1 ]
+    (cond (ltb v 0x200000) [ 0xc0 + v / 0x10000, byte v 0x100, byte v 1 ]
+    (cond (ltb v 0x10000000) [ 0xe0 + v / 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]
+    (cond (ltb v 0x800000000)
+      [ 0xf0 + v / 0x100000000, byte v 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]
+    (cond (ltb v 0x40000000000)
+      [ 0xf8 + v / 0x10000000000, byte v 0x100000000, byte v 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]
+    (cond (ltb v 0x100000000000000)
+      [ 0xfe, byte v 0x1000000000000, byte v 0x10000000000, byte v 0x100000000, byte v 0x1000000,
+        byte v 0x10000, byte v 0x100, byte v 1 ]
+      [ 0xff, byte v 0x100000000000000, byte v 0x1000000000000, byte v 0x10000000000, byte v 0x100000000,
+        byte v 0x1000000, byte v 0x10000, byte v 0x100, byte v 1 ]))))))
+
+-- The shortest encoding of a number.
+unfoldable pub varint : Form → ℕ → List ℕ
+varint Quic v = quic v
+varint LeadingOnes v = leading_ones v
+
+-- The form can carry the number.
+unfoldable pub Fits : Form → ℕ → Type 0
+Fits Quic v = v < 0x4000000000000000
+Fits LeadingOnes v = v < 0x10000000000000000
+
+-- A read gave this value, and left this.
+abbrev pub Reads : {A : Type 0} → Option (A × RefValue (List ℕ)) → A → List ℕ → Type 0
+Reads none _ _ = ⊥
+Reads (some found) value rest = (found.0 ≡ value) × (found.1.now ≡ rest)
+
+-- If a read gave something, it took at least one byte.
+abbrev pub Shorter : {A : Type 0} → Option (A × RefValue (List ℕ)) → List ℕ → Type 0
+Shorter none _ = Unit {0}
+Shorter (some found) before = length found.1.now < length before

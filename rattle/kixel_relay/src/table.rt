@@ -1,0 +1,231 @@
+//! The routes a router keeps: those it heard, those it uses, and those it sent.
+
+use std::collections::BTreeMap;
+
+use kixel_route::msg::well_built;
+use kixel_route::offer::order;
+use kixel_route::{Best, Broadcast, Change, Error, Hop, Key, NodeName, Offer, Order, Rev};
+
+use crate::peer::Heard;
+
+/// What one neighbour was offered of each forwarding node: `None` once a closed session this node named ended the
+/// route, until its next offer or explicit end.
+pub type Told = BTreeMap<NodeName, Option<Offer>>;
+
+/// Every route that the node `me` keeps. None leads through that node, or crosses more than `MAX_HOPS`.
+#[derive(Clone, Drop)]
+pub struct Routes {
+    me: NodeName,
+    heard: BTreeMap<NodeName, BTreeMap<Key, Heard>>,
+    best: BTreeMap<NodeName, Best>,
+    sent: BTreeMap<Key, Told>,
+    ghost heard_apart: { specs.AllHeard me.relay.id heard },
+    ghost best_held: { specs.AllHeld me.relay.id best },
+    ghost sent_once: { specs.AllSent me sent },
+}
+
+impl Routes {
+    pub fn new(me: NodeName) -> Routes {
+        Routes { me, heard: BTreeMap::new(), best: BTreeMap::new(), sent: BTreeMap::new() }
+    }
+
+    /// How this node names itself on a path.
+    pub fn me(&self) -> NodeName
+        ensures { result ≡ self.now.me }
+    {
+        self.me
+    }
+
+    /// Whether `origin` is one of this node's own identities.
+    pub fn is_self(&self, origin: NodeName) -> bool
+        ensures { result ≡ specs.is_own self.now.me origin }
+    {
+        origin == self.me || origin == self.me.as_marked()
+    }
+
+    /// What each neighbour offers for each forwarding node.
+    pub fn heard(&self) -> &BTreeMap<NodeName, BTreeMap<Key, Heard>>
+        ensures { result.now ≡ self.now.heard }
+        ensures apart { specs.AllHeard self.now.me.relay.id result.now }
+    {
+        &self.heard
+    }
+
+    /// The route to each forwarding node that this one uses.
+    pub fn best(&self) -> &BTreeMap<NodeName, Best>
+        ensures { result.now ≡ self.now.best }
+        ensures held { specs.AllHeld self.now.me.relay.id result.now }
+    {
+        &self.best
+    }
+
+    /// What `peer` was offered.
+    pub fn sent(&self, peer: Key) -> Option<&Told> {
+        self.sent.get(&peer)
+    }
+
+    /// What `peer` was offered of `origin`.
+    pub fn sent_of(&self, peer: Key, origin: NodeName) -> Option<&Option<Offer>> {
+        self.sent.get(&peer)?.get(&origin)
+    }
+
+    /// Keep `offer` as what `from` says of `origin`, beside its copy of the claims. The route it was before, and whether
+    /// that had ended.
+    pub fn hear(&mut self, origin: NodeName, from: Key, offer: Offer) -> Option<(Offer, bool)>
+        requires { specs.Apart self.old.me.relay.id offer }
+        ensures { self.new.me ≡ self.old.me }
+    {
+        if let Some(offers) = self.heard.get_mut(&origin) {
+            if let Some(heard) = offers.get_mut(&from) {
+                let ended = heard.ended;
+                heard.ended = false;
+                return Some((std::mem::replace(&mut heard.offer, offer), ended));
+            }
+            offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new() });
+            return None;
+        }
+        let mut offers = BTreeMap::new();
+        offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new() });
+        self.heard.insert(origin, offers);
+        None
+    }
+
+    /// `from` no longer offers `origin`: what it said of it.
+    pub fn unhear(&mut self, origin: NodeName, from: Key) -> Option<Heard>
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let offers = self.heard.get_mut(&origin)?;
+        offers.remove(&from)
+    }
+
+    /// The neighbour's word ends `from`'s route to `origin`: the path it had, if it stood.
+    pub fn end(&mut self, origin: NodeName, from: Key) -> Option<Vec<Hop>>
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let offers = self.heard.get_mut(&origin)?;
+        let heard = offers.get_mut(&from)?;
+        if heard.ended {
+            return None;
+        }
+        heard.ended = true;
+        Some(heard.offer.path.clone())
+    }
+
+    /// Forget `origin` once no neighbour offers it, and say whether it did.
+    pub fn forget(&mut self, origin: NodeName) -> bool
+        ensures { self.new.me ≡ self.old.me }
+    {
+        match self.heard.get(&origin) {
+            Some(offers) if offers.is_empty() => {}
+            _ => return false,
+        }
+        self.heard.remove(&origin);
+        true
+    }
+
+    /// Bring `from`'s copy of `origin`'s claims to its revision `floor`, and return the one it was at.
+    pub fn learn(
+        &mut self,
+        origin: NodeName,
+        from: Key,
+        changes: &[(Broadcast, Change)],
+        floor: Rev,
+    ) -> Result<Rev, Error>
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let Some(offers) = self.heard.get_mut(&origin) else { return Err(Error::Unrouted) };
+        let Some(heard) = offers.get_mut(&from) else { return Err(Error::Unrouted) };
+        // Each message moves the sender's copy to a newer revision, once per claim.
+        if floor <= heard.floor || !well_built(changes) {
+            return Err(Error::Malformed);
+        }
+        let items = &mut heard.items;
+        for change in changes {
+            match &change.1 {
+                Change::Live(claim) => {
+                    items.insert(change.0.clone(), claim.clone());
+                }
+                Change::Ended | Change::Lost => {
+                    items.remove(&change.0);
+                }
+            }
+        }
+        Ok(std::mem::replace(&mut heard.floor, floor))
+    }
+
+    /// Use this route to `origin`, or none.
+    pub fn select(&mut self, origin: NodeName, pick: Option<Best>)
+        requires { specs.If (specs.Held self.old.me.relay.id) pick }
+        ensures {
+            (self.new.me ≡ self.old.me) × (specs.best_of self.new.best origin ≡ pick)
+        }
+    {
+        match pick {
+            Some(best) => {
+                self.best.insert(origin, best);
+            }
+            None => {
+                self.best.remove(&origin);
+            }
+        }
+    }
+
+    /// Keep `offer` as what `peer` was last told of `origin`, or that it was told of its end. What it was offered before.
+    pub fn send(&mut self, peer: Key, origin: NodeName, offer: Option<Offer>) -> Option<Option<Offer>>
+        requires { specs.If (specs.Sent self.old.me) offer }
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let Some(told) = self.sent.get_mut(&peer) else {
+            if offer.is_some() {
+                let mut told = BTreeMap::new();
+                told.insert(origin, offer);
+                self.sent.insert(peer, told);
+            }
+            return None;
+        };
+        if offer.is_none() {
+            return told.remove(&origin);
+        }
+        told.insert(origin, offer)
+    }
+
+    /// A closed session ended what `peer` was offered of `origin`, which it is owed again.
+    pub fn cut(&mut self, peer: Key, origin: NodeName) -> Option<Offer>
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let told = self.sent.get_mut(&peer)?;
+        let offer = told.get_mut(&origin)?;
+        offer.take()
+    }
+
+    /// `peer` holds none of what it was offered any more.
+    pub fn unsend(&mut self, peer: Key) -> Told
+        ensures { self.new.me ≡ self.old.me }
+    {
+        match self.sent.remove(&peer) {
+            Some(told) => told,
+            None => BTreeMap::new(),
+        }
+    }
+}
+
+/// The best of these candidates, given the neighbour of the one in use: the least by [`order`].
+pub fn least(usable: Vec<Best>, current: Option<Key>) -> Option<Best>
+    ensures { result ≡ specs.least current None usable }
+{
+    let mut pick: Option<(Best, Order)> = None;
+    'usable: for mine in usable {
+        let key = order(&mine, current);
+        let is_better = match &pick {
+            Some((_, best)) => key < *best,
+            None => true,
+        };
+        if is_better {
+            pick = Some((mine, key));
+        }
+    }
+    match pick {
+        Some((best, _)) => Some(best),
+        None => None,
+    }
+}

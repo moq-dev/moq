@@ -1,0 +1,14 @@
+//! `kixel-net::route::node`'s `Node`, which the sessions of one origin share, and `kixel-net::goaway`.
+//!
+//! kixel-net shares each behind a lock, with a waker for whoever waits. Each has one owner here: what kixel-net polls for
+//! is a method that says what there is now, and what it calls back is a value that it returns.
+
+#![total]
+#![never_panics]
+
+pub mod goaway;
+pub mod node;
+pub mod outbox;
+mod schedule;
+
+pub use node::{Filing, Forward, Gone, Leg, Node, Output, Report, Served, Toward, Via};

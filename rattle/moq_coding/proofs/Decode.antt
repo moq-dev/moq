@@ -1,0 +1,50 @@
+-- The goals of the decoder that split a list.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Decode ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+use Rattle.moq_coding.crate.needs as needs
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.moq_coding.specs.Coding use prefixed
+from Rattle.moq_coding.specs.Varint use varint
+from Rattle.moq_coding.types use coding-varint-Form as Form
+from native.List use drop, drop_left, length, length-append, take, take_left
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub splits : {A : Type 0} (len : ℕ) (list front rest : List A) → list ≡ front ++ rest → length front ≡ len
+    → (take len list ≡ front) × (drop len list ≡ rest) × (len ≤ length list)
+splits len list front rest is sized =
+  ( ap (take len) is ∙ ap (λ n. take n (front ++ rest)) (sym sized) ∙ take_left front rest,
+    ap (drop len) is ∙ ap (λ n. drop n (front ++ rest)) (sym sized) ∙ drop_left front rest,
+    omega (ap length is, length-append front rest, sized))
+
+pub coding-decode-impl-Decoder-a-slice-returns-clause-inverse {𝓁} :
+    needs.coding-decode-impl-Decoder-a-slice-returns-clause-inverse-goal {𝓁}
+coding-decode-impl-Decoder-a-slice-returns-clause-inverse known bytes rest is sized =
+    let split = splits _ _ bytes rest is sized in grind_qf
+
+-- The length is apart from its bytes.
+pub apart : (form : Form) (bytes rest : List ℕ)
+    → prefixed form bytes ++ rest ≡ varint form (length bytes) ++ (bytes ++ rest)
+apart form bytes rest = append_assoc (varint form (length bytes)) bytes rest
+
+pub coding-decode-impl-Decoder-a-bytes-returns-else-read-clause-inverse {𝓁} :
+    needs.coding-decode-impl-Decoder-a-bytes-returns-else-read-clause-inverse-goal {𝓁}
+coding-decode-impl-Decoder-a-bytes-returns-else-read-clause-inverse known bytes rest is fits =
+    let reads = known.read-len.ensures.inverse (length bytes) (bytes ++ rest) (is ∙ apart _ bytes rest) fits in
+    grind_qf
+
+pub coding-decode-impl-Decoder-a-bytes-returns-else-try_from-clause-inverse {𝓁} :
+    needs.coding-decode-impl-Decoder-a-bytes-returns-else-try_from-clause-inverse-goal {𝓁}
+coding-decode-impl-Decoder-a-bytes-returns-else-try_from-clause-inverse known bytes rest is fits =
+    let reads = known.read-len.ensures.inverse (length bytes) (bytes ++ rest) (is ∙ apart _ bytes rest) fits in
+    grind (auto, length-append)
+
+pub coding-decode-impl-Decoder-a-bytes-returns-clause-inverse {𝓁} :
+    needs.coding-decode-impl-Decoder-a-bytes-returns-clause-inverse-goal {𝓁}
+coding-decode-impl-Decoder-a-bytes-returns-clause-inverse known bytes rest is fits =
+    let reads = known.read-len.ensures.inverse (length bytes) (bytes ++ rest) (is ∙ apart _ bytes rest) fits in
+    let split = splits (length bytes) (bytes ++ rest) bytes rest refl refl in
+    grind_qf

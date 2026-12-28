@@ -1,0 +1,628 @@
+-- `store.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Stores ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_set_same
+from Rattle.slab_store.crate.needs use
+    store-impl-Slab-write-returns-clause-bytes-goal,
+    store-impl-StreamSlab-append-write-requires-goal,
+    store-impl-StreamSlab-append-returns-goal,
+    store-impl-StreamSlab-append-returns-clause-len-goal,
+    store-impl-StreamSlab-advance-returns-else-get-goal,
+    store-impl-StreamSlab-append_whole-write-requires-goal,
+    store-impl-StreamSlab-append_whole-returns-goal,
+    store-impl-StreamSlab-extend-returns-else-get_mut-clause-keeps-goal,
+    store-impl-StreamSlab-extend-returns-else-get_mut-clause-bytes-goal,
+    store-impl-StreamSlab-extend-returns-then-published-len-clause-keeps-goal,
+    store-impl-StreamSlab-extend-returns-then-published-len-clause-bytes-goal,
+    store-impl-StreamSlab-extend-returns-clause-keeps-goal,
+    store-impl-StreamSlab-extend-returns-clause-bytes-goal,
+    store-impl-StreamSlab-get-returns-in_err-slab-goal,
+    store-impl-StreamSlab-slice-returns-then-readers-eq0-clause-keeps-goal,
+    store-impl-StreamSlab-slice-returns-in_err-readers-clause-keeps-goal,
+    store-impl-StreamSlab-slice-returns-clause-keeps-goal,
+    store-impl-StreamSlab-release-returns-else-get_mut-clause-keeps-goal,
+    store-impl-StreamSlab-release-returns-then-readers-ne1-clause-keeps-goal,
+    store-impl-StreamSlab-release-returns-clause-keeps-goal,
+    store-impl-StreamSlab-tail-in_bounds-value-goal,
+    store-impl-StreamSlab-tail-returns-goal,
+    store-impl-StreamSlab-publish-returns-then-room-count-goal,
+    store-impl-StreamSlab-publish-returns-in_err-readers-goal,
+    store-impl-StreamSlab-publish-returns-goal,
+    store-impl-StreamSlab-trim-slabs-init-goal,
+    store-impl-StreamSlab-trim-slabs-preserved-goal,
+    store-impl-StreamSlab-release_and_free-returns-clause-keeps-goal,
+    store-impl-StreamSlab-discard-returns-else-get_mut-clause-keeps-goal,
+    store-impl-StreamSlab-discard-returns-then-readers-ne0-clause-keeps-goal,
+    store-impl-StreamSlab-discard-returns-clause-keeps-goal,
+    store-impl-StreamSlab-write-in_bounds-value-goal,
+    store-impl-StreamSlab-write-returns-clause-keeps-goal,
+    store-impl-StreamSlab-write-returns-clause-bytes-goal,
+    store-impl-StreamSlab-writable-returns-then-readers-lt4294967295-clause-keeps-goal,
+    store-impl-StreamSlab-open-returns-then-in_use-limit-clause-keeps-goal,
+    store-impl-StreamSlab-empty-returns-else-get_mut-clause-keeps-goal,
+    store-impl-StreamSlab-empty-returns-then-readers-ne0-clause-keeps-goal,
+    store-impl-StreamSlab-empty-returns-else-zeros-clause-keeps-goal,
+    store-impl-StreamSlab-empty-returns-clause-keeps-goal,
+    store-impl-StreamSlab-empty-returns-clause-ready-goal,
+    store-impl-StreamSlab-reuse-reuse-init-goal,
+    store-impl-StreamSlab-reuse-returns-then-empty-clause-keeps-goal,
+    store-impl-StreamSlab-reuse-returns-then-readers-eq0-clause-keeps-goal,
+    store-impl-StreamSlab-reuse-reuse-preserved-goal,
+    store-impl-StreamSlab-vacant-returns-in-Some-2-clause-keeps-goal,
+    store-impl-StreamSlab-vacant-returns-then-index-clause-keeps-goal,
+    store-impl-StreamSlab-vacant-returns-in_err-slab-clause-keeps-goal,
+    store-impl-StreamSlab-vacant-returns-in_err-ok-clause-keeps-goal,
+    store-impl-StreamSlab-vacant-returns-clause-keeps-goal,
+    store-impl-StreamSlab-vacant-returns-clause-ready-goal
+from Rattle.slab_store.specs.Lemmas.Lending use Changed, indexed, kept, lent, missed
+from Rattle.slab_store.specs.Lemmas.Steps use
+    added, changed, follows_then, front_cut, front_stays, grown, pushed, released,
+    some_reader, still, unmoved, unmoved_then, write_back, write_front, write_joined
+from Rattle.core.specs.Sequences.Slice use Gets, GetsOr
+from Rattle.slab_store.specs use Accounts, Follows, Held, Ready, Unmoved, content, cut, readers_of
+from Rattle.slab_store.types use store-Slab, store-SliceRef, store-StreamSlab
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, inl, inr, length, min, refl, take, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from RattleLanguage.Target use address_space
+from RattleStatements.ThisTarget use usize_bits_cases, usize_range
+from native.List use drop-drop, get_elem?, length-append, length-drop, length-replicate, length-take, set, take_of_length-le
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A `usize` has 32 bits at least.
+pub wide : 2 ^ 32 ≤ address_space this_target.target
+wide = elim usize_bits_cases [ inl e ↦ grind (usize_range, e) | inr e ↦ grind (usize_range, e) ]
+
+abbrev Slabs : Type 0
+Slabs = List store-Slab
+
+-- ---- What a store is after one of its slabs changed
+
+with_slabs : (new old : store-StreamSlab) (slabs : Slabs)
+    → new ≡ record { slabs = slabs; free = old.free; stream = old.stream; small = old.small; size = old.size; limit = old.limit; tail = old.tail; in_use = old.in_use; heap = old.heap; is_short = old.is_short; }
+    → slabs ≡ old.slabs → new ≡ old
+with_slabs new old slabs is same =
+    is ∙ ap (λ s. record { slabs = s; free = old.free; stream = old.stream; small = old.small; size = old.size; limit = old.limit; tail = old.tail; in_use = old.in_use; heap = old.heap; is_short = old.is_short; }) same
+
+stands : (old new : Slabs) → new ≡ old → Follows old [] new
+stands old new same = subst (Follows old []) (sym same) (still old)
+
+-- Room for more is room for less.
+less : (slabs : Slabs) (i need : ℕ) → Ready slabs i need → Ready slabs i 0
+less slabs i need ready = (ready.0, ready.1, omega ready.2, ready.3)
+
+-- A part of a piece.
+part_of : (start len offset whole at : ℕ) (b : List ℕ) → at ≡ offset + start → start + len ≤ whole
+    → take len (drop at b) ≡ take len (drop start (take whole (drop offset b)))
+part_of start len offset whole at b is fits =
+    ap (λ n. take len (drop n b)) is ∙ ap (take len) (sym (drop-drop start offset b))
+    ∙ sym (front_cut start len whole (drop offset b) fits)
+
+-- ---- `Slab`
+
+pub store-impl-Slab-write-returns-clause-bytes {𝓁} : store-impl-Slab-write-returns-clause-bytes-goal {𝓁}
+store-impl-Slab-write-returns-clause-bytes known =
+    let old = known.args.self.old in
+    let r = known.min-count.result in
+    let more : drop r (drop old.published old.bytes) ≡ drop (old.published + r) old.bytes =
+      drop-drop r old.published old.bytes in
+    grind (more)
+
+-- ---- Appending
+
+pub store-impl-StreamSlab-append-write-requires {𝓁} : store-impl-StreamSlab-append-write-requires-goal {𝓁}
+store-impl-StreamSlab-append-write-requires known =
+    less known.borrow-writable.new.slabs known.in_ok-slab.field-0 1 (known.writable-slab.ensures.ready _ known.in_ok-slab.is)
+
+pub store-impl-StreamSlab-append-returns {𝓁} : store-impl-StreamSlab-append-returns-goal {𝓁}
+store-impl-StreamSlab-append-returns known =
+    (follows_then _ _ _ [ known.write.result ] known.writable-slab.ensures.keeps known.write.ensures.keeps, known.write.ensures.bytes)
+
+pub store-impl-StreamSlab-append-returns-clause-len {𝓁} : store-impl-StreamSlab-append-returns-clause-len-goal {𝓁}
+store-impl-StreamSlab-append-returns-clause-len known piece is =
+    let same : known.write.result ≡ piece = grind_qf only is in
+    let ready = known.writable-slab.ensures.ready _ known.in_ok-slab.is in
+    subst (λ (it : store-SliceRef). it.len ≤ length known.args.bytes.now × (0 < length known.args.bytes.now → 0 < it.len)) same
+      (known.write.ensures.len, λ some. omega (known.write.ensures.enough 1 ready (omega some)))
+
+pub store-impl-StreamSlab-append_whole-write-requires {𝓁} : store-impl-StreamSlab-append_whole-write-requires-goal {𝓁}
+store-impl-StreamSlab-append_whole-write-requires known =
+    less known.borrow-writable.new.slabs known.in_ok-slab.field-0 (length known.args.bytes.now)
+      (rw (sym known.len.ensures.value) (known.writable-slab.ensures.ready _ known.in_ok-slab.is))
+
+pub store-impl-StreamSlab-append_whole-returns {𝓁} : store-impl-StreamSlab-append_whole-returns-goal {𝓁}
+store-impl-StreamSlab-append_whole-returns known =
+    let all = known.args.bytes.now in
+    let enough : length all ≤ known.write.result.len =
+      known.write.ensures.enough (length all)
+        (grind only (known.writable-slab.ensures.ready _ known.in_ok-slab.is, known.len.ensures.value)) (omega) in
+    (follows_then _ _ _ [ known.write.result ] known.writable-slab.ensures.keeps known.write.ensures.keeps,
+      known.write.ensures.bytes ∙ take_of_length-le all enough)
+
+-- ---- Extending
+
+pub store-impl-StreamSlab-extend-returns-else-get_mut-clause-keeps {𝓁} : store-impl-StreamSlab-extend-returns-else-get_mut-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-extend-returns-else-get_mut-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let same : known.borrow-deref_mut.new ≡ old =
+      sym known.deref_mut.ensures.after ∙ missed _ known.deref_mut.result _ known.get_mut-slab.ensures.value known.in-None.is
+        ∙ known.deref_mut.ensures.before in
+    let new : known.args.self.new.slabs ≡ old = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ same in
+    λ lost others accounts. rw (new, known.end-piece) (accounts, unmoved old others)
+
+pub store-impl-StreamSlab-extend-returns-else-get_mut-clause-bytes {𝓁} : store-impl-StreamSlab-extend-returns-else-get_mut-clause-bytes-goal {𝓁}
+store-impl-StreamSlab-extend-returns-else-get_mut-clause-bytes known =
+    let old = known.args.self.old.slabs in
+    let same : known.borrow-deref_mut.new ≡ old =
+      sym known.deref_mut.ensures.after ∙ missed _ known.deref_mut.result _ known.get_mut-slab.ensures.value known.in-None.is
+        ∙ known.deref_mut.ensures.before in
+    let new : known.args.self.new.slabs ≡ old = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ same in
+    λ _. rw (new, known.end-piece) (sym (append-nil (content old known.args.piece.old)))
+
+pub store-impl-StreamSlab-extend-returns-then-published-len-clause-keeps {𝓁} : store-impl-StreamSlab-extend-returns-then-published-len-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-extend-returns-then-published-len-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same_slab : t ≡ s = elim known.after-if-published-offset-2.branch [ inl way ↦ way.end-slab | inr way ↦ way.end-slab ] in
+    let same = kept old _ _ s t is same_slab in
+    let new : known.args.self.new.slabs ≡ old = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ same in
+    λ lost others accounts. rw (new, known.end-piece) (accounts, unmoved old others)
+
+pub store-impl-StreamSlab-extend-returns-then-published-len-clause-bytes {𝓁} : store-impl-StreamSlab-extend-returns-then-published-len-clause-bytes-goal {𝓁}
+store-impl-StreamSlab-extend-returns-then-published-len-clause-bytes known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same_slab : t ≡ s = elim known.after-if-published-offset-2.branch [ inl way ↦ way.end-slab | inr way ↦ way.end-slab ] in
+    let same = kept old _ _ s t is same_slab in
+    let new : known.args.self.new.slabs ≡ old = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ same in
+    λ _. rw (new, known.end-piece) (sym (append-nil (content old known.args.piece.old)))
+
+pub store-impl-StreamSlab-extend-returns-clause-keeps {𝓁} : store-impl-StreamSlab-extend-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-extend-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let written = known.write-count.ensures in
+    let new : known.args.self.new.slabs ≡ set old known.args.piece.old.slab t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let front : take s.published t.bytes ≡ take s.published s.bytes =
+      ap (take s.published) written.bytes ∙ write_front _ _ s.bytes _ known.ranges-slab.slab-invariant.split in
+    λ lost others accounts.
+      subst (λ slabs. Accounts slabs lost (known.args.piece.new ∷ others) × Unmoved old slabs others) (sym new)
+        (grown old s t known.args.piece.old known.args.piece.new lost others is.0 front (omega written.published) written.readers
+          (ap (λ (it : store-SliceRef). it.slab) known.end-piece)
+          (grind only (known.end-piece, written.published, known.if-published-offset.is, known.if-published-len.is)) accounts)
+
+pub store-impl-StreamSlab-extend-returns-clause-bytes {𝓁} : store-impl-StreamSlab-extend-returns-clause-bytes-goal {𝓁}
+store-impl-StreamSlab-extend-returns-clause-bytes known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.old.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let written = known.write-count.ensures in
+    let piece = known.args.piece.old in
+    let r = known.write-count.result in
+    let new : known.args.self.new.slabs ≡ set old piece.slab t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let at : get_elem? known.args.self.new.slabs known.args.piece.new.slab ≡ Some t =
+      grind only (new, known.end-piece, at_set_same old piece.slab t (at_bound old piece.slab is.0)) in
+    λ _. ap (cut known.args.piece.new) at
+      ∙ ap (λ (it : store-SliceRef). take it.len (drop it.offset t.bytes)) known.end-piece
+      ∙ ap (λ bytes. take (piece.len + r) (drop piece.offset bytes)) written.bytes
+      ∙ write_joined piece.offset piece.len s.published r s.bytes known.args.bytes.now
+          (omega (known.if-published-offset.is, known.if-published-len.is)) known.ranges-slab.slab-invariant.split
+          (omega written.count)
+      ∙ ap (λ front. front ++ take r known.args.bytes.now) (sym (ap (cut piece) is.0))
+
+-- ---- Reading
+
+pub store-impl-StreamSlab-get-returns-in_err-slab {𝓁} : store-impl-StreamSlab-get-returns-in_err-slab-goal {𝓁}
+store-impl-StreamSlab-get-returns-in_err-slab known =
+    λ held.
+      let gone = subst (Gets _ _) known.in_err-slab.is known.get-slab.ensures.value in
+      gone (at_bound known.deref.result.now _ (ap (λ l. get_elem? l known.args.piece.now.slab) known.deref.ensures.value ∙ held.1))
+
+pub store-impl-StreamSlab-advance-returns-else-get {𝓁} : store-impl-StreamSlab-advance-returns-else-get-goal {𝓁}
+store-impl-StreamSlab-advance-returns-else-get known =
+    λ held.
+      let gone = subst (Gets _ _) known.in-None.is known.get-slab.ensures.value in
+      absurd (gone (at_bound known.deref.result.now _
+        (ap (λ l. get_elem? l known.args.piece.old.slab) known.deref.ensures.value ∙ held.1)))
+
+pub store-impl-StreamSlab-slice-returns-then-readers-eq0-clause-keeps {𝓁} : store-impl-StreamSlab-slice-returns-then-readers-eq0-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-slice-returns-then-readers-eq0-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    λ _. with_slabs _ _ _ known.end-self (kept old _ _ s t is known.end-slab)
+
+pub store-impl-StreamSlab-slice-returns-in_err-readers-clause-keeps {𝓁} : store-impl-StreamSlab-slice-returns-in_err-readers-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-slice-returns-in_err-readers-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    λ _. with_slabs _ _ _ known.end-self (kept old _ _ s t is known.end-slab)
+
+pub store-impl-StreamSlab-slice-returns-clause-keeps {𝓁} : store-impl-StreamSlab-slice-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-slice-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.now.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let piece = known.args.piece.now in
+    let part : store-SliceRef = record { slab = piece.slab; offset = known.in_ok-offset.field-0; len = known.args.len; } in
+    let new : known.args.self.new.slabs ≡ set old piece.slab t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let bytes : t.bytes ≡ s.bytes = ap (λ (it : store-Slab). it.bytes) known.end-slab in
+    let published : t.published ≡ s.published = ap (λ (it : store-Slab). it.published) known.end-slab in
+    let offset : known.in_ok-offset.field-0 ≡ piece.offset + known.args.start = grind in
+    let readers : t.readers ≡ s.readers + 1 = grind in
+    λ held.
+      let fits : piece.offset + piece.len ≤ s.published = grind only (held, is.0) in
+      (λ lost pieces accounts.
+          subst (λ slabs. Accounts slabs lost (part ∷ pieces) × Unmoved old slabs pieces) (sym new)
+            (added old s t part lost pieces is.0 (ap (take s.published) bytes) (omega published) readers
+              (omega (fits, published, offset, known.if-len-start.is, known.if-len-len.is)) accounts),
+        ap (λ slabs. content slabs part) new ∙ ap (cut part) (at_set_same old piece.slab t (at_bound old piece.slab is.0))
+          ∙ ap (λ b. take known.args.len (drop known.in_ok-offset.field-0 b)) bytes
+          ∙ part_of known.args.start known.args.len piece.offset piece.len _ s.bytes offset
+              (omega (known.if-len-start.is, known.if-len-len.is))
+          ∙ ap (λ whole. take known.args.len (drop known.args.start whole)) (sym (ap (cut piece) is.0)))
+
+-- ---- Releasing
+
+pub store-impl-StreamSlab-release-returns-else-get_mut-clause-keeps {𝓁} : store-impl-StreamSlab-release-returns-else-get_mut-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-release-returns-else-get_mut-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let same : known.borrow-deref_mut.new ≡ old =
+      sym known.deref_mut.ensures.after ∙ missed _ known.deref_mut.result _ known.get_mut-slab.ensures.value known.in-None.is
+        ∙ known.deref_mut.ensures.before in
+    λ lost others accounts.
+      absurd ((subst (GetsOr _ _ _) known.in-None.is known.get_mut-slab.ensures.value).0
+        (at_bound known.deref_mut.result.old _
+          (ap (λ l. get_elem? l known.args.piece.slab) known.deref_mut.ensures.before ∙ accounts.2.0.1)))
+
+pub store-impl-StreamSlab-release-returns-then-readers-ne1-clause-keeps {𝓁} : store-impl-StreamSlab-release-returns-then-readers-ne1-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-release-returns-then-readers-ne1-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let new : known.args.self.new.slabs ≡ set old known.args.piece.slab t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    λ lost others accounts.
+      subst (λ slabs. Accounts slabs lost others × Unmoved old slabs others) (sym new)
+        (released old s t known.args.piece lost others is.0
+          (grind (known.end-slab, known.saturating_sub-readers.ensures.value, some_reader old s known.args.piece lost others is.0 accounts))
+          (inr (ap (λ (it : store-Slab). it.bytes) known.end-slab, ap (λ (it : store-Slab). it.published) known.end-slab))
+          accounts)
+
+pub store-impl-StreamSlab-release-returns-clause-keeps {𝓁} : store-impl-StreamSlab-release-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-release-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.args.piece.slab _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let new : known.args.self.new.slabs ≡ set old known.args.piece.slab t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ known.forget_tail.ensures.slabs ∙ is.1 in
+    λ lost others accounts.
+      subst (λ slabs. Accounts slabs lost others × Unmoved old slabs others) (sym new)
+        (released old s t known.args.piece lost others is.0 (grind only (known.end-slab, known.if-readers-ne1.is))
+          (inl (ap (λ (it : store-Slab). it.readers) known.end-slab)) accounts)
+
+-- ---- Receiving
+
+pub store-impl-StreamSlab-tail-in_bounds-value {𝓁} : store-impl-StreamSlab-tail-in_bounds-value-goal {𝓁}
+store-impl-StreamSlab-tail-in_bounds-value known =
+    let ready = known.writable-index.ensures.ready _ known.in_ok-index.is in
+    at_bound known.deref_mut-slab.result.old _
+      (ap (λ l. get_elem? l known.in_ok-index.field-0) known.deref_mut-slab.ensures.before ∙ ready.1)
+
+pub store-impl-StreamSlab-tail-returns {𝓁} : store-impl-StreamSlab-tail-returns-goal {𝓁}
+store-impl-StreamSlab-tail-returns known =
+    let old = known.borrow-writable.new.slabs in
+    let s = known.element-value.value in
+    let t = known.borrow-slab.new in
+    let is = indexed old known.borrow-deref_mut.new known.deref_mut-slab.result known.in_ok-index.field-0 s t
+      known.deref_mut-slab.ensures.before known.deref_mut-slab.ensures.after known.element-value.is known.end-value in
+    let bytes : t.bytes ≡ take s.published s.bytes ++ known.split_at_mut.result.1.new = grind in
+    let split = known.ranges-slab.slab-invariant.split in
+    let front : take s.published t.bytes ≡ take s.published s.bytes = ap (take s.published) bytes ∙ front_stays _ s.bytes _ split in
+    let new : known.args.self.new.slabs ≡ set old known.in_ok-index.field-0 t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    follows_then _ _ _ [] known.writable-index.ensures.keeps
+      (λ lost pieces accounts.
+        subst (λ slabs. Accounts slabs lost pieces × Unmoved old slabs pieces) (sym new)
+          (changed old known.in_ok-index.field-0 s t lost pieces is.0
+            (inr (front, omega (ap (λ (it : store-Slab). it.published) known.end-slab)))
+            (ap (λ (it : store-Slab). it.readers) known.end-slab) accounts))
+
+pub store-impl-StreamSlab-publish-returns-then-room-count {𝓁} : store-impl-StreamSlab-publish-returns-then-room-count-goal {𝓁}
+store-impl-StreamSlab-publish-returns-then-room-count known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let same : t ≡ s =
+      elim known.after-if-published-start-2.branch [ inl way ↦ way.end-slab | inr way ↦ way.end-slab ] in
+    with_slabs _ _ _ known.end-self (kept old _ _ s t is same)
+
+pub store-impl-StreamSlab-publish-returns-in_err-readers {𝓁} : store-impl-StreamSlab-publish-returns-in_err-readers-goal {𝓁}
+store-impl-StreamSlab-publish-returns-in_err-readers known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    with_slabs _ _ _ known.end-self (kept old _ _ s t is known.end-slab)
+
+pub store-impl-StreamSlab-publish-returns {𝓁} : store-impl-StreamSlab-publish-returns-goal {𝓁}
+store-impl-StreamSlab-publish-returns known =
+    let old = known.args.self.old.slabs in
+    let s = known.in_ok-slab.field-0.old in
+    let t = known.in_ok-slab.field-0.new in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result known.in_ok-self.field-0.slab _ known.get_mut-slab.ensures.value known.in_ok-slab.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let i = known.in_ok-self.field-0.slab in
+    let piece : store-SliceRef = record { slab = i; offset = known.offset.result; len = known.args.count; } in
+    let new : known.args.self.new.slabs ≡ set old i t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let bytes : t.bytes ≡ s.bytes = ap (λ (it : store-Slab). it.bytes) known.end-slab in
+    let published : t.published ≡ s.published + known.args.count = ap (λ (it : store-Slab). it.published) known.end-slab in
+    let readers : t.readers ≡ s.readers + 1 = grind in
+    (λ lost pieces accounts.
+        subst (λ slabs. Accounts slabs lost (piece ∷ pieces) × Unmoved old slabs pieces) (sym new)
+          (added old s t piece lost pieces is.0 (ap (take s.published) bytes) (omega published) readers
+            (omega (published, known.offset.is)) accounts),
+      refl)
+
+-- ---- Trimming
+
+pub store-impl-StreamSlab-trim-slabs-init {𝓁} : store-impl-StreamSlab-trim-slabs-init-goal {𝓁}
+store-impl-StreamSlab-trim-slabs-init known = (still known.args.self.old.slabs, known.ranges.self-invariant.counted, known.ranges.self-invariant.few)
+
+pub store-impl-StreamSlab-trim-slabs-preserved {𝓁} : store-impl-StreamSlab-trim-slabs-preserved-goal {𝓁}
+store-impl-StreamSlab-trim-slabs-preserved known =
+    (follows_then _ _ _ [] known.slabs.invariant.0 known.discard.ensures.keeps, known.ranges-returned-self.self-invariant.counted,
+      known.ranges-returned-self.self-invariant.few)
+
+pub store-impl-StreamSlab-discard-returns-else-get_mut-clause-keeps {𝓁} : store-impl-StreamSlab-discard-returns-else-get_mut-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-discard-returns-else-get_mut-clause-keeps known =
+    stands _ _
+      (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ sym known.deref_mut.ensures.after
+        ∙ missed _ known.deref_mut.result _ known.get_mut-slab.ensures.value known.in-None.is ∙ known.deref_mut.ensures.before)
+
+pub store-impl-StreamSlab-discard-returns-then-readers-ne0-clause-keeps {𝓁} : store-impl-StreamSlab-discard-returns-then-readers-ne0-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-discard-returns-then-readers-ne0-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    stands _ _ (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ kept old _ i s t is known.end-slab)
+
+pub store-impl-StreamSlab-discard-returns-clause-keeps {𝓁} : store-impl-StreamSlab-discard-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-discard-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let new : known.args.self.new.slabs ≡ set old i t =
+      ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ known.leave.ensures.slabs ∙ is.1 in
+    λ lost pieces accounts.
+      let none : readers_of i pieces ≡ 0 = omega (accounts.0 i s is.0, known.if-readers-ne0.is) in
+      subst (λ slabs. Accounts slabs lost pieces × Unmoved old slabs pieces) (sym new)
+        (changed old i s t lost pieces is.0 (inl none) (ap (λ (it : store-Slab). it.readers) known.end-slab) accounts)
+
+pub store-impl-StreamSlab-release_and_free-returns-clause-keeps {𝓁} : store-impl-StreamSlab-release_and_free-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-release_and_free-returns-clause-keeps known = λ lost others accounts.
+    let first = known.release.ensures.keeps lost others accounts in
+    let second = known.discard.ensures.keeps lost others first.0 in
+    (second.0, unmoved_then _ _ _ others first.1 second.1)
+
+-- ---- Writing
+
+pub store-impl-StreamSlab-write-in_bounds-value {𝓁} : store-impl-StreamSlab-write-in_bounds-value-goal {𝓁}
+store-impl-StreamSlab-write-in_bounds-value known =
+    at_bound known.deref_mut-slab.result.old _
+      (ap (λ l. get_elem? l known.args.index) known.deref_mut-slab.ensures.before ∙ known.requires.1)
+
+pub store-impl-StreamSlab-write-returns-clause-keeps {𝓁} : store-impl-StreamSlab-write-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-write-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.element-value.value in
+    let t = known.borrow-slab.new in
+    let is = indexed old known.borrow-deref_mut.new known.deref_mut-slab.result known.args.index s t
+      known.deref_mut-slab.ensures.before known.deref_mut-slab.ensures.after known.element-value.is known.end-value in
+    let split : s.published ≤ length s.bytes = known.ranges-slab.slab-invariant.split in
+    let written = known.write-len.ensures in
+    let bytes = ap (λ (it : store-Slab). it.bytes) known.end-slab ∙ written.bytes in
+    let piece : store-SliceRef = record { slab = known.args.index; offset = known.offset.result; len = known.write-len.result; } in
+    let new : known.args.self.new.slabs ≡ set old known.args.index t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let front : take s.published t.bytes ≡ take s.published s.bytes =
+      ap (take s.published) bytes ∙ write_front _ _ s.bytes _ split in
+    let published : t.published ≡ s.published + known.write-len.result =
+      ap (λ (it : store-Slab). it.published) known.end-slab ∙ written.published in
+    let readers : t.readers ≡ s.readers + 1 = ap (λ (it : store-Slab). it.readers) known.end-slab ∙ written.readers in
+    λ lost pieces accounts.
+      subst (λ slabs. Accounts slabs lost (piece ∷ pieces) × Unmoved old slabs pieces) (sym new)
+        (added old s t piece lost pieces is.0 front (omega published) readers (omega (published, known.offset.is)) accounts)
+
+pub store-impl-StreamSlab-write-returns-clause-bytes {𝓁} : store-impl-StreamSlab-write-returns-clause-bytes-goal {𝓁}
+store-impl-StreamSlab-write-returns-clause-bytes known =
+    let old = known.args.self.old.slabs in
+    let s = known.element-value.value in
+    let t = known.borrow-slab.new in
+    let is = indexed old known.borrow-deref_mut.new known.deref_mut-slab.result known.args.index s t
+      known.deref_mut-slab.ensures.before known.deref_mut-slab.ensures.after known.element-value.is known.end-value in
+    let split : s.published ≤ length s.bytes = known.ranges-slab.slab-invariant.split in
+    let written = known.write-len.ensures in
+    let bytes = ap (λ (it : store-Slab). it.bytes) known.end-slab ∙ written.bytes in
+    let i = known.args.index in
+    let r = known.write-len.result in
+    let new : known.args.self.new.slabs ≡ set old i t = ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ is.1 in
+    let piece : store-SliceRef = record { slab = i; offset = known.offset.result; len = r; } in
+    ap (λ slabs. content slabs piece) new ∙ ap (cut piece) (at_set_same old i t (at_bound old i is.0))
+      ∙ ap (λ o. take r (drop o t.bytes)) known.offset.is ∙ ap (λ b. take r (drop s.published b)) bytes
+      ∙ write_back s.published r s.bytes known.args.bytes.now split (omega written.count)
+
+pub store-impl-StreamSlab-writable-returns-then-readers-lt4294967295-clause-keeps {𝓁} : store-impl-StreamSlab-writable-returns-then-readers-lt4294967295-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-writable-returns-then-readers-lt4294967295-clause-keeps known =
+    stands _ _ (ap (λ (it : store-StreamSlab). it.slabs) known.end-self)
+
+pub store-impl-StreamSlab-open-returns-then-in_use-limit-clause-keeps {𝓁} : store-impl-StreamSlab-open-returns-then-in_use-limit-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-open-returns-then-in_use-limit-clause-keeps known =
+    stands _ _ (ap (λ (it : store-StreamSlab). it.slabs) known.end-self)
+
+-- ---- An empty slab
+
+pub store-impl-StreamSlab-empty-returns-else-get_mut-clause-keeps {𝓁} : store-impl-StreamSlab-empty-returns-else-get_mut-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-empty-returns-else-get_mut-clause-keeps known =
+    stands _ _
+      (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ sym known.deref_mut.ensures.after
+        ∙ missed _ known.deref_mut.result _ known.get_mut-slab.ensures.value known.in-None.is ∙ known.deref_mut.ensures.before)
+
+pub store-impl-StreamSlab-empty-returns-then-readers-ne0-clause-keeps {𝓁} : store-impl-StreamSlab-empty-returns-then-readers-ne0-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-empty-returns-then-readers-ne0-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    stands _ _ (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ kept old _ i s t is known.end-slab)
+
+pub store-impl-StreamSlab-empty-returns-else-zeros-clause-keeps {𝓁} : store-impl-StreamSlab-empty-returns-else-zeros-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-empty-returns-else-zeros-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    stands _ _ (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ kept old _ i s t is known.end-slab)
+
+pub store-impl-StreamSlab-empty-returns-clause-keeps {𝓁} : store-impl-StreamSlab-empty-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-empty-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let new : known.args.self.new.slabs ≡ set old i t =
+      ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ known.leave.ensures.slabs ∙ is.1 in
+    λ lost pieces accounts.
+      let none : readers_of i pieces ≡ 0 = omega (accounts.0 i s is.0, known.if-readers-ne0.is) in
+      subst (λ slabs. Accounts slabs lost pieces × Unmoved old slabs pieces) (sym new)
+        (changed old i s t lost pieces is.0 (inl none) (ap (λ (it : store-Slab). it.readers) known.end-slab) accounts)
+
+pub store-impl-StreamSlab-empty-returns-clause-ready {𝓁} : store-impl-StreamSlab-empty-returns-clause-ready-goal {𝓁}
+store-impl-StreamSlab-empty-returns-clause-ready known =
+    let old = known.args.self.old.slabs in
+    let s = known.in-Some.field-0.old in
+    let t = known.in-Some.field-0.new in
+    let i = known.args.index in
+    let is = lent _ old known.borrow-deref_mut.new known.deref_mut.result i _ known.get_mut-slab.ensures.value known.in-Some.is
+      known.deref_mut.ensures.before known.deref_mut.ensures.after in
+    let new : known.args.self.new.slabs ≡ set old i t =
+      ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ known.leave.ensures.slabs ∙ is.1 in
+    let at : get_elem? known.args.self.new.slabs i ≡ Some t = ap (λ l. get_elem? l i) new ∙ at_set_same old i t (at_bound old i is.0) in
+    let bytes : t.bytes ≡ known.if-len-size.slab-bytes = ap (λ (it : store-Slab). it.bytes) known.end-slab in
+    let size : known.args.self.old.size ≤ length t.bytes =
+      elim known.if-len-size.branch [
+        | inl way ↦ omega (ap length (bytes ∙ way.slab-bytes-is), way.zeros-bytes.ensures.len _ way.in-Some-zeros.is, known.size.is)
+        | inr way ↦ omega (ap length (bytes ∙ way.slab-bytes-is), known.len.ensures.value, way.if-len-size.is, known.size.is)
+        ] in
+    let front : t.published ≡ 0 = ap (λ (it : store-Slab). it.published) known.end-slab in
+    let readers : t.readers ≡ s.readers = ap (λ (it : store-Slab). it.readers) known.end-slab in
+    λ _. (t, at, omega (front, size), omega (readers, known.if-readers-ne0.is))
+
+pub store-impl-StreamSlab-reuse-reuse-init {𝓁} : store-impl-StreamSlab-reuse-reuse-init-goal {𝓁}
+store-impl-StreamSlab-reuse-reuse-init known = record { keeps = still known.args.self.old.slabs; bounds = (refl, refl); }
+
+pub store-impl-StreamSlab-reuse-returns-then-empty-clause-keeps {𝓁} : store-impl-StreamSlab-reuse-returns-then-empty-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-reuse-returns-then-empty-clause-keeps known =
+    follows_then _ _ _ [] known.reuse.invariant.keeps
+      (subst (Follows known.reuse.self.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self)) known.empty.ensures.keeps)
+
+pub store-impl-StreamSlab-reuse-returns-then-readers-eq0-clause-keeps {𝓁} : store-impl-StreamSlab-reuse-returns-then-readers-eq0-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-reuse-returns-then-readers-eq0-clause-keeps known =
+    subst (Follows known.args.self.old.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self))
+      (follows_then _ _ _ [] known.reuse.invariant.keeps known.empty.ensures.keeps)
+
+pub store-impl-StreamSlab-reuse-reuse-preserved {𝓁} : store-impl-StreamSlab-reuse-reuse-preserved-goal {𝓁}
+store-impl-StreamSlab-reuse-reuse-preserved known =
+    record {
+      keeps = follows_then _ _ _ [] known.reuse.invariant.keeps known.empty.ensures.keeps;
+      bounds =
+        (known.empty.ensures.bounds.0 ∙ known.reuse.invariant.bounds.0, known.empty.ensures.bounds.1 ∙ known.reuse.invariant.bounds.1);
+    }
+
+pub store-impl-StreamSlab-vacant-returns-in-Some-2-clause-keeps {𝓁} : store-impl-StreamSlab-vacant-returns-in-Some-2-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-in-Some-2-clause-keeps known =
+    subst (Follows known.args.self.old.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self))
+      (follows_then _ _ _ [] known.reuse.ensures.keeps known.reuse-2.ensures.keeps)
+
+pub store-impl-StreamSlab-vacant-returns-then-index-clause-keeps {𝓁} : store-impl-StreamSlab-vacant-returns-then-index-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-then-index-clause-keeps known =
+    subst (Follows known.args.self.old.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self))
+      (follows_then _ _ _ [] known.reuse.ensures.keeps known.reuse-2.ensures.keeps)
+
+pub store-impl-StreamSlab-vacant-returns-in_err-slab-clause-keeps {𝓁} : store-impl-StreamSlab-vacant-returns-in_err-slab-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-in_err-slab-clause-keeps known =
+    subst (Follows known.args.self.old.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self))
+      (follows_then _ _ _ [] known.reuse.ensures.keeps known.reuse-2.ensures.keeps)
+
+pub store-impl-StreamSlab-vacant-returns-in_err-ok-clause-keeps {𝓁} : store-impl-StreamSlab-vacant-returns-in_err-ok-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-in_err-ok-clause-keeps known =
+    let refused : known.borrow-try_push-2.new ≡ known.borrow-reuse-2.new.slabs =
+      grind (known.try_push-2.ensures.value, known.ok.ensures.value, known.in_err-ok.is) in
+    subst (Follows known.args.self.old.slabs []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ refused))
+      (follows_then _ _ _ [] known.reuse.ensures.keeps known.reuse-2.ensures.keeps)
+
+pub store-impl-StreamSlab-vacant-returns-clause-keeps {𝓁} : store-impl-StreamSlab-vacant-returns-clause-keeps-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-clause-keeps known =
+    let old = known.args.self.old.slabs in
+    let mid = known.borrow-reuse-2.new.slabs in
+    let t = known.in_ok-slab.field-0 in
+    let fresh = known.new-slab.ensures.value t known.in_ok-slab.is in
+    let grown : known.borrow-try_push-2.new ≡ mid ++ [ t ] =
+      grind (known.try_push-2.ensures.value, known.ok.ensures.value, known.in_ok-ok.is) in
+    let one : Follows old [] mid = follows_then _ _ _ [] known.reuse.ensures.keeps known.reuse-2.ensures.keeps in
+    let two : Follows mid [] (mid ++ [ t ]) =
+      λ lost pieces accounts. pushed mid t lost pieces fresh.2 accounts in
+    subst (Follows old []) (sym (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ grown)) (follows_then old mid _ [] one two)
+
+pub store-impl-StreamSlab-vacant-returns-clause-ready {𝓁} : store-impl-StreamSlab-vacant-returns-clause-ready-goal {𝓁}
+store-impl-StreamSlab-vacant-returns-clause-ready known =
+    let mid = known.borrow-reuse-2.new.slabs in
+    let t = known.in_ok-slab.field-0 in
+    let n = known.len-index.result in
+    let fresh = known.new-slab.ensures.value t known.in_ok-slab.is in
+    let long = ap length fresh.0 ∙ length-replicate _ 0 in
+    let grown : known.borrow-try_push-2.new ≡ mid ++ [ t ] =
+      grind (known.try_push-2.ensures.value, known.ok.ensures.value, known.in_ok-ok.is) in
+    let last : n ≡ length mid = known.len-index.ensures.value in
+    let at : get_elem? known.args.self.new.slabs n ≡ Some t =
+      ap (λ l. get_elem? l n) (ap (λ (it : store-StreamSlab). it.slabs) known.end-self ∙ grown) ∙ at_back mid [ t ] n 0 (omega last) in
+    let size : known.borrow-reuse-2.new.size ≡ known.args.self.old.size =
+      known.reuse-2.ensures.bounds.0 ∙ known.reuse.ensures.bounds.0 in
+    λ index found.
+      let here : n ≡ index = grind only found in
+      subst (λ k. Ready known.args.self.new.slabs k known.args.self.old.size) here
+        (t, at, omega (long, fresh.1, size), omega fresh)

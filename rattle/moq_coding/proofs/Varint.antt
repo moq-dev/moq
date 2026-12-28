@@ -1,0 +1,39 @@
+-- The goals of varints that see inside `varint` and `Fits`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Varint ⦃this_target : ThisTarget⦄ where
+
+use Rattle.moq_coding.crate.needs as needs
+from Rattle.moq_coding.specs.Varint use Fits, varint
+
+pub coding-varint-size-returns-clause-fits {𝓁} : needs.coding-varint-size-returns-clause-fits-goal {𝓁}
+unfolding Fits
+coding-varint-size-returns-clause-fits known count is = grind_qf
+
+pub coding-varint-size-returns-clause-count {𝓁} : needs.coding-varint-size-returns-clause-count-goal {𝓁}
+unfolding varint
+coding-varint-size-returns-clause-count known count is = grind_qf
+
+pub coding-varint-write-returns-clause-wrote {𝓁} : needs.coding-varint-write-returns-clause-wrote-goal {𝓁}
+unfolding varint
+coding-varint-write-returns-clause-wrote known is = grind_qf
+
+pub coding-varint-write-returns-clause-fits {𝓁} : needs.coding-varint-write-returns-clause-fits-goal {𝓁}
+unfolding Fits
+coding-varint-write-returns-clause-fits known is = grind_qf
+
+pub coding-varint-write_quic-returns-clause-wrote {𝓁} : needs.coding-varint-write_quic-returns-clause-wrote-goal {𝓁}
+unfolding varint
+coding-varint-write_quic-returns-clause-wrote known is = grind_qf
+
+pub coding-varint-write_quic-returns-clause-fits {𝓁} : needs.coding-varint-write_quic-returns-clause-fits-goal {𝓁}
+unfolding Fits
+coding-varint-write_quic-returns-clause-fits known is = grind_qf
+
+pub coding-varint-read-returns-clause-inverse {𝓁} : needs.coding-varint-read-returns-clause-inverse-goal {𝓁}
+unfolding varint Fits
+coding-varint-read-returns-clause-inverse known value rest is fits = grind
+
+pub coding-varint-read_quic-returns-clause-inverse {𝓁} : needs.coding-varint-read_quic-returns-clause-inverse-goal {𝓁}
+unfolding varint Fits
+coding-varint-read_quic-returns-clause-inverse known value rest is fits = grind_qf

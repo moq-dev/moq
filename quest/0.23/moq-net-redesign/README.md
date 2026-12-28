@@ -46,7 +46,7 @@ Execution waves:
 
 - **Wave 1 (Spec & Rattle foundations, parallel):**
   1. Done: [draft-lcurley-moq-lite](/drafts/draft-lcurley-moq-lite.md) and [draft-lcurley-kixel](/drafts/draft-lcurley-kixel.md) specify the split SUBSCRIBE/FETCH wire protocol
-  2. [Graduate reusable Rattle data-plane and routing crates into moq](/quest/0.23/moq-net-redesign/graduate-rattle-deps.md) (`[M]`)
+  2. Done: [`rattle/`](/rattle/README.md) has `slab_store`, `rangemap`, `kixel_route`, `kixel_relay`, `kixel_node`, and `moq_coding`, with parity tests against the Rust
 - **Wave 2 (Isolated core Rattle engine crates):**
   3. [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) (`[M]`, parallel)
   4. [Implement sharded GroupCache and FetchCoalescer with 1x backbone deduplication in Rattle](/quest/0.23/moq-net-redesign/group-cache.md) (`[M]`, parallel)

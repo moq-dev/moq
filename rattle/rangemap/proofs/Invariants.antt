@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rangemap.crate.given use iter-impl-Iterator-for-Gaps-a-R-V-next-given, runs-carve-given
+from Rattle.rangemap.specs.Queries use Searches, gaps_left
+from Rattle.rangemap.specs.Ranges use IsCut, Kept, NonAdjacent, at, within
+from Rattle.std.contracts use collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden
+from RattleGenerated.Prelude use None, Some, cond, ℕ, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+
+-- What is above `upto` has been cut.
+abbrev pub runs-carve {𝓁} : ⦃the-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-kept : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → (generics : _)
+    → runs-carve-given {𝓁, _} generics
+runs-carve generics = record {
+  runs = λ now. record {
+    within : (now.first ≤ now.upto) × (now.upto ≤ now.last);
+    kept : Kept now.map.old;
+    non_adjacent : NonAdjacent generics.V-PartialEq.eq now.map.old;
+    cuts : IsCut (now.upto + 1) now.last now.args.map.old now.map.old;
+  };
+  runs-measure = λ now. now.upto;
+}
+
+-- A run that leaves no gap before it changes nothing that is still to come.
+abbrev pub iter-impl-Iterator-for-Gaps-a-R-V-next {𝓁} : (generics : _)
+    → iter-impl-Iterator-for-Gaps-a-R-V-next-given {𝓁, _} generics
+iter-impl-Iterator-for-Gaps-a-R-V-next generics = record {
+  runs = λ now. record {
+    searches : Searches generics.R-Shape.limit now.fields_of-self.left now.fields_of-self.runs;
+    same : gaps_left now.fields_of-self.left now.fields_of-self.runs
+      ≡ gaps_left now.fields_of-self-initial.left now.fields_of-self-initial.runs;
+  };
+  runs-measure = λ now. elim now.fields_of-self.left [ Some it ↦ it.1 + 1 - it.0 | None ↦ 0 ];
+}

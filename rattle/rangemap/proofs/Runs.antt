@@ -1,0 +1,357 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Runs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.rangemap.crate.needs use
+    runs-carve-returns-else-at_or_before-clause-cuts-goal, runs-carve-returns-then-end-first-clause-cuts-goal,
+    runs-carve-returns-then-start-first-2-clause-cuts-goal, 
+    runs-carve-returns-then-start-first-clause-cuts-goal, runs-carve-returns-then-start-first-clause-kept-goal,
+    runs-carve-runs-preserved-goal, runs-carve-take_out-value-requires-clause-there-goal,
+    runs-impl-Runs-V-2-insert-invariant_of-self-goal,
+    runs-impl-Runs-V-2-insert-returns-clause-apart-goal, runs-impl-Runs-V-2-insert-returns-clause-kept-goal, runs-impl-Runs-V-2-insert-returns-clause-puts-goal,
+    runs-impl-Runs-V-3-pop_first-invariant_of-self-goal, runs-impl-Runs-V-3-pop_first-returns-clause-apart-goal,
+    runs-impl-Runs-V-3-pop_first-returns-clause-kept-goal, runs-impl-Runs-V-get-returns-clause-holds-goal,
+    runs-impl-Runs-V-get-returns-in_err-first-clause-holds-goal, runs-join_after-returns-clause-joins-goal,
+    runs-join_after-returns-clause-kept-goal, runs-join_before-returns-clause-joins-goal,
+    runs-join_before-returns-clause-kept-goal, runs-take_out-returns-clause-leaves-goal
+from Rattle.rangemap.specs.Lemmas.Ranges use
+    at_has, at_none, clear_of_none, cut_fewer, cut_keeps, fewer_non_adjacent, joined_after, joined_before, joins_before,
+    joins_clear, joins_ordered, joins_same, popped, put_keeps, put_non_adjacent, put_puts
+from Rattle.rangemap.specs.Lemmas.Trim use rest_none, rest_some, stops, trims, trims_cuts, trims_kept, trims_non_adjacent
+from Rattle.rangemap.specs.OneSided use IsAtOrBefore
+from Rattle.rangemap.specs.Ranges use Has, Kept, NonAdjacent, Rest, Runs, Same, at, within
+from Rattle.std.specs.Collections.BTree use altered
+from Rattle.std.contracts use collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, inl, inr, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from native.Bool use leb, ltb
+from std.Path use refl, subst, sym
+
+-- What `at_or_before` returns, once a match has said which it is.
+abbrev pub Before : {V : Type 0} → (key : ℕ) → Runs V
+    → Option (RefValue ℕ × RefValue (ℕ × V))
+    → Type 0
+Before key map it = IsAtOrBefore nat_cmp key map (elim it [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ])
+
+mod _ {𝓁} ⦃the-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃the-kept : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄ where
+  pub runs-impl-Runs-V-get-returns-in_err-first-clause-holds : runs-impl-Runs-V-get-returns-in_err-first-clause-holds-goal {𝓁}
+  runs-impl-Runs-V-get-returns-in_err-first-clause-holds generics known =
+      let map = known.fields_of-self.map in
+      let found = subst (Before known.args.key map)
+        known.in_err-first.is known.at_or_before-first.ensures.found in
+      let gone = at_none map known.args.key known.invariant_of-self.sorted λ first run has.
+        grind_qf only (found first run has) in
+      grind_qf only (gone, known.fields_of-self.is)
+
+  pub runs-impl-Runs-V-get-returns-clause-holds : runs-impl-Runs-V-get-returns-clause-holds-goal {𝓁}
+  runs-impl-Runs-V-get-returns-clause-holds generics known =
+      let map = known.fields_of-self.map in
+      let inv = known.invariant_of-self in
+      let it = known.in_ok-first.field-0 in
+      let kept : Kept map = (inv.sorted, inv.disjoint, inv.bounded) in
+      let found = subst (Before known.args.key map)
+        known.in_ok-first.is known.at_or_before-first.ensures.found in
+      elim known.if-run-key.branch [
+        inl way ↦
+          let gone = at_none map known.args.key inv.sorted λ first run has. by_bool (ltb it.0.now first)
+            (λ later. grind_qf only (later, found.2 first run has))
+            (λ earlier. by_bool (ltb first it.0.now)
+              (λ less. grind_qf only (less, (inv.disjoint first run has).1 it.0.now it.1.now found.0, (inv.disjoint it.0.now it.1.now found.0).0, way.if-run-key.is))
+              (λ same. grind_qf only (same, earlier, has, found.0, way.if-run-key.is))) in
+          grind_qf only (gone, known.fields_of-self.is, way.value-is)
+        | inr way ↦
+          let there = at_has map it.0.now it.1.now known.args.key kept found.0 (grind_qf only (found.1, way.if-run-key.is)) in
+          grind_qf only (there, found, way.if-run-key.is, known.fields_of-self.is, way.value-is)
+      ]
+
+  pub runs-join_before-returns-clause-kept : runs-join_before-returns-clause-kept-goal {𝓁}
+  runs-join_before-returns-clause-kept generics known =
+      let it = known.in-Some.field-0 in
+      let old = known.args.map.old in
+      let new = known.args.map.new in
+      let kept = known.requires.kept in
+      let found = subst (Before (known.args.first - 1) old)
+        known.in-Some.is known.at_or_before-start.ensures.found in
+      let alters = known.remove.ensures.removes.1 in
+      let sorted = alters.0.1.ascends in
+      (cut_keeps old it.0.now it.1.now kept.0 found.0 new sorted alters.1,
+        fewer_non_adjacent generics.V-PartialEq.eq new old
+          (cut_fewer old it.0.now it.1.now kept.0 found.0 new sorted alters.1) kept.1)
+
+  pub runs-join_before-returns-clause-joins : runs-join_before-returns-clause-joins-goal {𝓁}
+  runs-join_before-returns-clause-joins generics known =
+      let it = known.in-Some.field-0 in
+      let old = known.args.map.old in
+      let kept = known.requires.kept in
+      let found = subst (Before (known.args.first - 1) old)
+        known.in-Some.is known.at_or_before-start.ensures.found in
+      let alters = known.remove.ensures.removes.1 in
+      joined_before generics.V-PartialEq.eq generics.V-Eq.laws old it.0.now it.1.now kept.0 kept.1 found.0
+        known.args.map.new alters.0.1.ascends alters.1 known.args.value.now
+        known.args.first (grind_qf only (known.if-run-first.is, known.if-first-eq0.is))
+        (grind_qf only (known.eq.ensures.value, known.if-not-eq.is))
+
+  pub runs-join_after-returns-clause-kept : runs-join_after-returns-clause-kept-goal {𝓁}
+  runs-join_after-returns-clause-kept generics known =
+      let run = known.in-Some.field-0.now in
+      let old = known.args.map.old in
+      let new = known.args.map.new in
+      let kept = known.requires.kept in
+      let has : Has old (known.args.last + 1) run = grind_qf only (known.in-Some.is, known.get-run.ensures.value) in
+      let alters = known.remove.ensures.removes.1 in
+      (cut_keeps old (known.args.last + 1) run kept.0 has new alters.0.1.ascends alters.1,
+        fewer_non_adjacent generics.V-PartialEq.eq new old
+          (cut_fewer old (known.args.last + 1) run kept.0 has new alters.0.1.ascends alters.1) kept.1)
+
+  pub runs-join_after-returns-clause-joins : runs-join_after-returns-clause-joins-goal {𝓁}
+  runs-join_after-returns-clause-joins generics known =
+      let run = known.in-Some.field-0.now in
+      let old = known.args.map.old in
+      let kept = known.requires.kept in
+      let has : Has old (known.args.last + 1) run = grind_qf only (known.in-Some.is, known.get-run.ensures.value) in
+      let alters = known.remove.ensures.removes.1 in
+      joined_after generics.V-PartialEq.eq generics.V-Eq.laws old (known.args.last + 1) run kept.0 kept.1 has
+        known.args.map.new alters.0.1.ascends alters.1 known.args.value.now known.args.last refl
+        (grind_qf only (known.eq.ensures.value, known.if-not-eq.is))
+
+  pub runs-carve-returns-else-at_or_before-clause-cuts : runs-carve-returns-else-at_or_before-clause-cuts-goal {𝓁}
+  runs-carve-returns-else-at_or_before-clause-cuts generics known =
+      let inv = known.runs.invariant in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-None.is known.at_or_before-start.ensures.found in
+      let cuts = stops known.args.map.old known.runs.map known.args.first known.runs.upto known.args.last inv.within.0 inv.kept
+        inv.cuts λ other its has low. absurd (grind_qf only (found other its has, low)) in
+      λ key. grind_qf only (cuts key, known.end-map)
+
+  pub runs-carve-returns-then-end-first-clause-cuts : runs-carve-returns-then-end-first-clause-cuts-goal {𝓁}
+  runs-carve-returns-then-end-first-clause-cuts generics known =
+      let inv = known.runs.invariant in
+      let it = known.in-Some.field-0 in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      let ends = known.if-end-first.is in
+      let cuts = stops known.args.map.old known.runs.map known.args.first known.runs.upto known.args.last inv.within.0 inv.kept
+        inv.cuts λ other its has low. by_bool (ltb it.0.now other)
+          (λ later. absurd (grind_qf only (found.2 other its has, later, low)))
+          (λ earlier. by_bool (ltb other it.0.now)
+            (λ less. grind_qf only ((inv.kept.1 other its has).1 it.0.now it.1.now found.0, less, ends,
+              (inv.kept.1 it.0.now it.1.now found.0).0))
+            (λ same. grind_qf only (same, earlier, has, found.0, ends))) in
+      λ key. grind_qf only (cuts key, known.end-map)
+
+  pub runs-carve-take_out-value-requires-clause-there : runs-carve-take_out-value-requires-clause-there-goal {𝓁}
+  runs-carve-take_out-value-requires-clause-there generics known =
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      (known.in-Some.field-0.1.now, found.0)
+
+  pub runs-carve-returns-then-start-first-clause-kept : runs-carve-returns-then-start-first-clause-kept-goal {𝓁}
+  runs-carve-returns-then-start-first-clause-kept generics known =
+      let inv = known.runs.invariant in
+      let it = known.in-Some.field-0 in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      let run = known.take_out-value.result in
+      let near : IsAtOrBefore nat_cmp known.runs.upto known.runs.map (Some (it.0.now, run)) =
+        (known.take_out-value.ensures.had, found.1, found.2) in
+      let run_is : it.1.now ≡ run = grind_qf only (found.0, near.0) in
+      let ends : known.args.first ≤ run.0 = grind_qf only (known.if-end-first.is, run_is) in
+      (trims_kept generics.V-PartialEq.eq known.args.map.old known.runs.map it.0.now run known.args.first
+        known.runs.upto known.args.last inv.kept inv.non_adjacent near inv.within inv.cuts known.borrow-take_out.new
+        known.take_out-value.ensures.leaves known.if-start-first.is ends known.args.map.new
+        known.insert.ensures.value.1.0.1.ascends known.insert.ensures.value.1.1,
+        trims_non_adjacent generics.V-PartialEq.eq known.args.map.old known.runs.map it.0.now run known.args.first
+        known.runs.upto known.args.last inv.kept inv.non_adjacent near inv.within inv.cuts known.borrow-take_out.new
+        known.take_out-value.ensures.leaves known.if-start-first.is ends known.args.map.new
+        known.insert.ensures.value.1.0.1.ascends known.insert.ensures.value.1.1)
+
+  pub runs-carve-returns-then-start-first-clause-cuts : runs-carve-returns-then-start-first-clause-cuts-goal {𝓁}
+  runs-carve-returns-then-start-first-clause-cuts generics known =
+      let inv = known.runs.invariant in
+      let it = known.in-Some.field-0 in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      let run = known.take_out-value.result in
+      let near : IsAtOrBefore nat_cmp known.runs.upto known.runs.map (Some (it.0.now, run)) =
+        (known.take_out-value.ensures.had, found.1, found.2) in
+      let run_is : it.1.now ≡ run = grind_qf only (found.0, near.0) in
+      let ends : known.args.first ≤ run.0 = grind_qf only (known.if-end-first.is, run_is) in
+      trims_cuts generics.V-PartialEq.eq known.args.map.old known.runs.map it.0.now run known.args.first
+        known.runs.upto known.args.last inv.kept inv.non_adjacent near inv.within inv.cuts known.borrow-take_out.new
+        known.take_out-value.ensures.leaves known.if-start-first.is ends known.args.map.new
+        known.insert.ensures.value.1.0.1.ascends known.insert.ensures.value.1.1
+
+  pub runs-carve-returns-then-start-first-2-clause-cuts : runs-carve-returns-then-start-first-2-clause-cuts-goal {𝓁}
+  runs-carve-returns-then-start-first-2-clause-cuts generics known =
+      let inv = known.runs.invariant in
+      let it = known.in-Some.field-0 in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      let run = known.take_out-value.result in
+      let near : IsAtOrBefore nat_cmp known.runs.upto known.runs.map (Some (it.0.now, run)) =
+        (known.take_out-value.ensures.had, found.1, found.2) in
+      let run_is : it.1.now ≡ run = grind_qf only (found.0, near.0) in
+      let ends : known.args.first ≤ run.0 = grind_qf only (known.if-end-first.is, run_is) in
+      let cuts = trims generics.V-PartialEq.eq known.args.map.old known.runs.map it.0.now run known.args.first
+        known.runs.upto known.args.last inv.kept inv.non_adjacent near inv.within inv.cuts known.borrow-take_out.new
+        known.take_out-value.ensures.leaves in
+      λ key. grind_qf only (cuts key, known.end-map, known.if-start-first-2.is)
+
+  pub runs-carve-runs-preserved : runs-carve-runs-preserved-goal {𝓁}
+  runs-carve-runs-preserved generics known =
+      let inv = known.runs.invariant in
+      let it = known.in-Some.field-0 in
+      let found = subst (Before known.runs.upto known.runs.map) known.in-Some.is known.at_or_before-start.ensures.found in
+      let run = known.take_out-value.result in
+      let near : IsAtOrBefore nat_cmp known.runs.upto known.runs.map (Some (it.0.now, run)) =
+        (known.take_out-value.ensures.had, found.1, found.2) in
+      let run_is : it.1.now ≡ run = grind_qf only (found.0, near.0) in
+      let ends : known.args.first ≤ run.0 = grind_qf only (known.if-end-first.is, run_is) in
+      let cuts = trims generics.V-PartialEq.eq known.args.map.old known.runs.map it.0.now run known.args.first
+        known.runs.upto known.args.last inv.kept inv.non_adjacent near inv.within inv.cuts known.borrow-take_out.new
+        known.take_out-value.ensures.leaves in
+      record {
+        within = (grind_qf only (known.if-start-first.is, known.if-start-first-2.is, known.upto.is),
+          grind_qf only (found.1, inv.within, known.upto.is));
+        kept = known.take_out-value.ensures.leaves.kept;
+        non_adjacent = known.take_out-value.ensures.leaves.non_adjacent;
+        cuts = λ key. grind_qf only (cuts key, known.upto.is, known.if-start-first.is, known.if-start-first-2.is);
+      }
+
+  pub runs-impl-Runs-V-2-insert-invariant_of-self : runs-impl-Runs-V-2-insert-invariant_of-self-goal {𝓁}
+  runs-impl-Runs-V-2-insert-invariant_of-self generics known =
+      let eq = generics.V-PartialEq.eq in
+      let start = known.join_before-first.result in
+      let end = known.join_after-last.result in
+      let before = known.join_before-first.ensures.joins in
+      let after = known.join_after-last.ensures.joins in
+      let old = known.fields_of-self.map in
+      let right = known.borrow-join_after.new in
+      let new = known.borrow-insert.new in
+      let kept = known.join_after-last.ensures.kept in
+      let alters = known.insert.ensures.value.1 in
+      let ordered = joins_ordered eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after in
+      let clear = clear_of_none right start end ordered kept.0 (joins_clear eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) in
+      let fits = known.join_after-last.range in
+      let all = put_keeps right start end known.args.value ordered fits kept.0 clear new alters.0.1.ascends alters.1 in
+      record {
+        sorted = all.0;
+        disjoint = all.1;
+        bounded = all.2;
+        non_adjacent = put_non_adjacent right start end known.args.value ordered fits kept.0 clear new alters.0.1.ascends alters.1
+          eq kept.1 (joins_before eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) after.apart;
+      }
+
+  pub runs-impl-Runs-V-2-insert-returns-clause-kept : runs-impl-Runs-V-2-insert-returns-clause-kept-goal {𝓁}
+  runs-impl-Runs-V-2-insert-returns-clause-kept generics known =
+      let eq = generics.V-PartialEq.eq in
+      let start = known.join_before-first.result in
+      let end = known.join_after-last.result in
+      let before = known.join_before-first.ensures.joins in
+      let after = known.join_after-last.ensures.joins in
+      let old = known.fields_of-self.map in
+      let right = known.borrow-join_after.new in
+      let new = known.borrow-insert.new in
+      let kept = known.join_after-last.ensures.kept in
+      let alters = known.insert.ensures.value.1 in
+      let ordered = joins_ordered eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after in
+      let clear = clear_of_none right start end ordered kept.0 (joins_clear eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) in
+      let fits = known.join_after-last.range in
+      let all = put_keeps right start end known.args.value ordered fits kept.0 clear new alters.0.1.ascends alters.1 in
+      subst (λ (runs : Runs generics.V.Value). Kept runs) (sym known.end-self) all
+
+  pub runs-impl-Runs-V-2-insert-returns-clause-apart : runs-impl-Runs-V-2-insert-returns-clause-apart-goal {𝓁}
+  runs-impl-Runs-V-2-insert-returns-clause-apart generics known =
+      let eq = generics.V-PartialEq.eq in
+      let start = known.join_before-first.result in
+      let end = known.join_after-last.result in
+      let before = known.join_before-first.ensures.joins in
+      let after = known.join_after-last.ensures.joins in
+      let old = known.fields_of-self.map in
+      let right = known.borrow-join_after.new in
+      let new = known.borrow-insert.new in
+      let kept = known.join_after-last.ensures.kept in
+      let alters = known.insert.ensures.value.1 in
+      let ordered = joins_ordered eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after in
+      let clear = clear_of_none right start end ordered kept.0 (joins_clear eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) in
+      let fits = known.join_after-last.range in
+      subst (λ (runs : Runs generics.V.Value). NonAdjacent eq runs) (sym known.end-self)
+        (put_non_adjacent right start end known.args.value ordered fits kept.0 clear new alters.0.1.ascends alters.1
+          eq kept.1 (joins_before eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) after.apart)
+
+  pub runs-impl-Runs-V-3-pop_first-invariant_of-self : runs-impl-Runs-V-3-pop_first-invariant_of-self-goal {𝓁}
+  runs-impl-Runs-V-3-pop_first-invariant_of-self generics known =
+      let inv = known.invariant_of-self in
+      let left = popped generics.V-PartialEq.eq known.fields_of-self.map known.borrow-pop_first.new known.pop_first.result
+        (inv.sorted, inv.disjoint, inv.bounded) inv.non_adjacent known.pop_first.ensures.value in
+      record { sorted = left.0.0; disjoint = left.0.1; bounded = left.0.2; non_adjacent = left.1; }
+
+  pub runs-impl-Runs-V-3-pop_first-returns-clause-kept : runs-impl-Runs-V-3-pop_first-returns-clause-kept-goal {𝓁}
+  runs-impl-Runs-V-3-pop_first-returns-clause-kept generics known =
+      let inv = known.invariant_of-self in
+      let was : Kept known.fields_of-self.map = (inv.sorted, inv.disjoint, inv.bounded) in
+      let left = popped generics.V-PartialEq.eq known.fields_of-self.map known.borrow-pop_first.new known.pop_first.result
+        was inv.non_adjacent known.pop_first.ensures.value in
+      (subst (λ (runs : Runs generics.V.Value). Kept runs) (sym known.fields_of-self.is) was,
+        subst (λ (runs : Runs generics.V.Value). Kept runs) (sym known.end-self) left.0)
+
+  pub runs-impl-Runs-V-3-pop_first-returns-clause-apart : runs-impl-Runs-V-3-pop_first-returns-clause-apart-goal {𝓁}
+  runs-impl-Runs-V-3-pop_first-returns-clause-apart generics known =
+      let inv = known.invariant_of-self in
+      let left = popped generics.V-PartialEq.eq known.fields_of-self.map known.borrow-pop_first.new known.pop_first.result
+        (inv.sorted, inv.disjoint, inv.bounded) inv.non_adjacent known.pop_first.ensures.value in
+      subst (λ (runs : Runs generics.V.Value). NonAdjacent generics.V-PartialEq.eq runs) (sym known.end-self) left.1
+
+  pub runs-impl-Runs-V-2-insert-returns-clause-puts : runs-impl-Runs-V-2-insert-returns-clause-puts-goal {𝓁}
+  runs-impl-Runs-V-2-insert-returns-clause-puts generics known =
+      let eq = generics.V-PartialEq.eq in
+      let start = known.join_before-first.result in
+      let end = known.join_after-last.result in
+      let before = known.join_before-first.ensures.joins in
+      let after = known.join_after-last.ensures.joins in
+      let old = known.fields_of-self.map in
+      let right = known.borrow-join_after.new in
+      let new = known.borrow-insert.new in
+      let kept = known.join_after-last.ensures.kept in
+      let alters = known.insert.ensures.value.1 in
+      let ordered = joins_ordered eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after in
+      let clear = clear_of_none right start end ordered kept.0 (joins_clear eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after) in
+      let fits = known.join_after-last.range in
+      let same = joins_same eq generics.V-Eq.laws old known.borrow-carve.new known.borrow-join_before.new right
+        known.args.first known.args.last start end known.args.value known.requires.ordered known.carve.ensures.cuts before after
+        new (put_puts right start end known.args.value ordered fits kept.0 clear new alters.0.1.ascends alters.1) in
+      λ key. subst (λ (it : Runs generics.V.Value). Same eq (at it key) (cond (within known.args.first known.args.last key) (Some known.args.value) (at known.args.self.old key)))
+        (sym known.end-self)
+        (subst (λ (it : Runs generics.V.Value). Same eq (at new key) (cond (within known.args.first known.args.last key) (Some known.args.value) (at it key)))
+          (sym known.fields_of-self.is) (same key))
+
+  pub runs-take_out-returns-clause-leaves : runs-take_out-returns-clause-leaves-goal {𝓁}
+  runs-take_out-returns-clause-leaves generics known =
+      let run = known.in-Some.field-0 in
+      let old = known.args.map.old in
+      let gone = known.borrow-remove.new in
+      let new = known.args.map.new in
+      let start = known.args.start in
+      let last = known.args.last in
+      let eq = generics.V-PartialEq.eq in
+      let requires = known.requires in
+      let removes = known.remove-end.ensures.removes in
+      let has : Has old start run = grind_qf only (known.in-Some.is, removes.0) in
+      elim known.if-end-last.branch [
+        inl way ↦
+          let alters = way.insert.ensures.value.1 in
+          let same : way.clone.result ≡ run.1 = generics.V-Clone-exact (Unit {𝓁}) run.1 way.clone.result way.clone.ensures.value in
+          let put : new ≡ altered (nat_cmp (last + 1)) (Some (last + 1, run)) (Some run) gone = grind_qf only (alters.1, same) in
+          rest_some eq old start run last requires.kept.0 requires.kept.1 has requires.starts gone removes.1.0.1.ascends
+            removes.1.1 way.if-end-last.is new alters.0.1.ascends put
+        | inr way ↦ subst (Rest eq old start run last) (sym way.end-map)
+          (rest_none eq old start run last requires.kept.0 requires.kept.1 has requires.starts gone removes.1.0.1.ascends
+            removes.1.1 way.if-end-last.is)
+      ]

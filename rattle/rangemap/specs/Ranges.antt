@@ -1,0 +1,106 @@
+-- A map of ranges, as the runs that it keeps. Each run is its first key, its last key and their value.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, is_some, lookup
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Runs : Type 0 → Type 0
+Runs V = List (ℕ × (ℕ × V))
+
+abbrev pub within : (first last key : ℕ) → Bool
+within first last key = leb first key && leb key last
+
+mod _ {V : Type 0} where
+  -- The value at a key.
+  abbrev pub at : Runs V → ℕ → Option V
+  at [] _ = none
+  at (run ∷ rest) key = cond (within run.0 run.1.0 key) (some run.1.1) (at rest key)
+
+  abbrev pub covers : Runs V → ℕ → Bool
+  covers runs key = is_some (at runs key)
+
+  -- There is a run that starts here, and it has this last key and value.
+  abbrev pub Has : Runs V → ℕ → ℕ × V → Type 0
+  Has runs first run = lookup (nat_cmp first) runs ≡ some run
+
+  -- ---- What each map of ranges keeps
+
+  abbrev pub Sorted : Runs V → Type 0
+  Sorted runs = Ascends nat_cmp runs
+
+  -- No run is empty, and each ends before the next one starts.
+  abbrev pub Disjoint : Runs V → Type 0
+  Disjoint runs = (first : ℕ) (run : ℕ × V) → Has runs first run
+      → (first ≤ run.0) × ((later : ℕ) (other : ℕ × V) → Has runs later other → first < later → run.0 < later)
+
+  -- Each run ends below this key. A `BTreeMap` doesn't say that its keys fit a `u64`.
+  abbrev pub Bounded : (limit : ℕ) → Runs V → Type 0
+  Bounded limit runs = (first : ℕ) (run : ℕ × V) → Has runs first run → run.0 < limit
+
+  -- Two runs with no gap between have different values, or they would be one.
+  abbrev pub NonAdjacent : (eq : V → V → Bool) → Runs V → Type 0
+  NonAdjacent eq runs = (first : ℕ) (run : ℕ × V) (later : ℕ) (other : ℕ × V)
+      → Has runs first run
+      → Has runs later other
+      → run.0 + 1 ≡ later
+      → eq run.1 other.1 ≡ false
+
+  -- ---- Changes
+
+  -- Values may be equal and yet differ, and then coalescing keeps only one of them.
+  abbrev pub Same : (eq : V → V → Bool) → Option V → Option V → Type 0
+  Same _ none none = Unit {0}
+  Same _ none (some _) = ⊥
+  Same _ (some _) none = ⊥
+  Same eq (some x) (some y) = eq x y ≡ true
+
+  -- What a map of ranges keeps, but for values.
+  abbrev pub Kept : Runs V → Type 0
+  Kept runs = Sorted runs × Disjoint runs × Bounded (2 ^ 64) runs
+
+  -- Nothing was added.
+  abbrev pub Fewer : (new old : Runs V) → Type 0
+  Fewer new old = (first : ℕ) (run : ℕ × V) → Has new first run → Has old first run
+
+  -- No run with this value ends just before a key.
+  abbrev pub NoneBefore : (eq : V → V → Bool) → Runs V → ℕ → V → Type 0
+  NoneBefore eq runs key value =
+      (first : ℕ) (run : ℕ × V) → Has runs first run → run.0 + 1 ≡ key → eq run.1 value ≡ false
+
+  -- No run with this value starts just after a key.
+  abbrev pub NoneAfter : (eq : V → V → Bool) → Runs V → ℕ → V → Type 0
+  NoneAfter eq runs key value =
+      (first : ℕ) (run : ℕ × V) → Has runs first run → key + 1 ≡ first → eq value run.1 ≡ false
+
+  -- The same, but these keys have no value.
+  abbrev pub IsCut : (first last : ℕ) (old new : Runs V) → Type 0
+  IsCut first last old new = (key : ℕ) → at new key ≡ cond (within first last key) none (at old key)
+
+  -- What joining a run that has this value with the one before it takes out, and what it leaves.
+  pub record JoinsBefore (eq : V → V → Bool) (old new : Runs V) (first : ℕ) (value : V) (start : ℕ) : Type 0 where
+    pub below : start ≤ first
+    pub fewer : Fewer new old
+    pub cuts : (key : ℕ) → at new key ≡ cond (leb start key && ltb key first) none (at old key)
+    pub equal : (key : ℕ) → start ≤ key → key < first → Same eq (some value) (at old key)
+    pub apart : NoneBefore eq new start value
+
+  pub record JoinsAfter (eq : V → V → Bool) (old new : Runs V) (last : ℕ) (value : V) (end : ℕ) : Type 0 where
+    pub above : last ≤ end
+    pub fewer : Fewer new old
+    pub cuts : (key : ℕ) → at new key ≡ cond (ltb last key && leb key end) none (at old key)
+    pub equal : (key : ℕ) → last < key → key ≤ end → Same eq (some value) (at old key)
+    pub apart : NoneAfter eq new end value
+
+  -- What is left once a run is out and the part of it above `last` is back.
+  pub record Rest (eq : V → V → Bool) (old : Runs V) (start : ℕ) (run : ℕ × V) (last : ℕ) (new : Runs V) : Type 0 where
+    pub kept : Kept new
+    pub non_adjacent : NonAdjacent eq new
+    pub which : (other : ℕ) (its : ℕ × V) → Has new other its
+        → (Has old other its × ((its.0 < start) ⊎ (run.0 < other))) ⊎ ((other ≡ last + 1) × (its ≡ run) × (last < run.0))
+    pub cuts : (key : ℕ)
+        → at new key ≡ cond (within start run.0 key) (cond (ltb last key) (some run.1) none) (at old key)

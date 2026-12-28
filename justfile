@@ -153,6 +153,10 @@ biome-fix *args:
 rattle:
     sh/rattle.sh
 
+# Test the Rust made of the Rattle crates, and that the Rust they port answers the same. MODE `asan` or `miri` checks the first for undefined behavior (nightly with miri).
+rattle-rust mode="":
+    sh/rattle-rust.sh {{ mode }}
+
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":
     sh/dispatch.sh fix "$BASE"

@@ -1,0 +1,107 @@
+//! Iterators over the ranges of a map.
+
+use crate::shape::Shape;
+use std::collections::btree_map;
+use std::iter::FusedIterator;
+use std::marker::{Model, PhantomData};
+
+/// Ranges with their values, in order.
+#[keyed_by(Shape)]
+#[derive_where(Drop)]
+pub struct Iter<'a, R: Shape, V> {
+    runs: btree_map::Range<'a, u64, (u64, V)>,
+    shape: PhantomData<R>,
+    ghost fits: { specs.AllFit R-Shape.limit runs },
+}
+
+impl<'a, R: Shape, V> Model for Iter<'a, R, V> {
+    ghost Value = { specs.Runs V };
+    ghost Iter = { λ runs _. runs };
+}
+
+impl<'a, R: Shape, V> Iter<'a, R, V> {
+    #[total]
+    pub(crate) fn new(runs: btree_map::Range<'a, u64, (u64, V)>) -> Iter<'a, R, V>
+        requires fits { specs.AllFit R-Shape.limit runs }
+        ensures { result ≡ runs }
+    {
+        Iter { runs, shape: PhantomData }
+    }
+}
+
+impl<'a, R: Shape, V> Iterator for Iter<'a, R, V> {
+    type Item = (R, &'a V);
+
+    ghost next_gives = { specs.Lifted (specs.YieldsFirstBy (specs.run_of R-Shape.closed)) };
+    ghost remaining = { specs.from_first (specs.run_of R-Shape.closed) };
+
+    #[total]
+    fn next(&mut self) -> Option<(R, &'a V)> {
+        let (first, run) = self.runs.next()?;
+        Some((R::from_closed(*first, run.0), &run.1))
+    }
+}
+
+impl<'a, R: Shape, V> DoubleEndedIterator for Iter<'a, R, V> {
+    ghost next_back_gives = { specs.Lifted (specs.YieldsLastBy (specs.run_of R-Shape.closed)) };
+    ghost remaining_back = { specs.from_last (specs.run_of R-Shape.closed) };
+
+    #[total]
+    fn next_back(&mut self) -> Option<(R, &'a V)> {
+        let (first, run) = self.runs.next_back()?;
+        Some((R::from_closed(*first, run.0), &run.1))
+    }
+}
+
+impl<'a, R: Shape, V> FusedIterator for Iter<'a, R, V> {}
+
+/// Ranges of keys with no value, in order. No two touch.
+#[keyed_by(Shape)]
+#[derive_where(Drop)]
+pub struct Gaps<'a, R: Shape, V> {
+    /// The runs that meet `left`.
+    runs: btree_map::Range<'a, u64, (u64, V)>,
+    /// The keys that are still to be searched.
+    left: Option<(u64, u64)>,
+    shape: PhantomData<R>,
+    ghost searches: { specs.Searches R-Shape.limit left runs },
+}
+
+impl<'a, R: Shape, V> Model for Gaps<'a, R, V> {
+    ghost Value = { specs.Runs Unit };
+    ghost Gaps = { λ runs left _. specs.gaps_left left runs };
+}
+
+impl<'a, R: Shape, V> Gaps<'a, R, V> {
+    #[total]
+    pub(crate) fn new(runs: btree_map::Range<'a, u64, (u64, V)>, left: Option<(u64, u64)>) -> Gaps<'a, R, V>
+        requires searches { specs.Searches R-Shape.limit left runs }
+        ensures { result ≡ specs.gaps_left left runs }
+    {
+        Gaps { runs, left, shape: PhantomData }
+    }
+}
+
+impl<'a, R: Shape, V> Iterator for Gaps<'a, R, V> {
+    type Item = R;
+
+    ghost next_gives = { specs.Lifted (specs.YieldsFirstBy (specs.gap_of R-Shape.closed)) };
+    ghost remaining = { specs.from_first (specs.gap_of R-Shape.closed) };
+
+    #[total]
+    fn next(&mut self) -> Option<R> {
+        'runs: loop {
+            let (next, last) = self.left?;
+            let Some((first, run)) = self.runs.next() else {
+                self.left = None;
+                return Some(R::from_closed(next, last));
+            };
+            self.left = if run.0 < last { Some((run.0 + 1, last)) } else { None };
+            if next < *first {
+                return Some(R::from_closed(next, *first - 1));
+            }
+        }
+    }
+}
+
+impl<'a, R: Shape, V> FusedIterator for Gaps<'a, R, V> {}

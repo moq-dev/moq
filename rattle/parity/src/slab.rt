@@ -1,0 +1,144 @@
+//! `slab_store`: a store that keeps a copy of all it wrote, and answers 0 as soon as a byte differs from it.
+
+use slab_store::store::{SliceRef, StreamSlab};
+
+#[total]
+fn fold(hash: u64, word: u64) -> u64 {
+    (hash ^ word).wrapping_mul(0x100000001b3)
+}
+
+#[total]
+fn fold_all(hash: u64, bytes: &[u8]) -> u64 {
+    let mut hash = fold(hash, bytes.len() as u64);
+    for it in bytes.iter() {
+        hash = fold(hash, *it as u64);
+    }
+    hash
+}
+
+/// A piece, and the bytes it has to have.
+#[derive(Drop)]
+struct Held {
+    piece: SliceRef,
+    wanted: Vec<u8>,
+}
+
+/// The front of the case, as bytes to write.
+#[total]
+fn payload(bytes: &[u8], len: usize) -> &[u8] {
+    bytes.split_at(len.min(bytes.len())).0
+}
+
+#[total]
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut all = Vec::new();
+    all.extend_from_slice(bytes);
+    all
+}
+
+/// All lengths here are short.
+#[total]
+fn short(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// Does what the bytes say to a store of 4 slabs of 64 bytes. `tests/slab.rs` does the same from safe Rust, and has
+/// to get the same.
+#[total]
+pub fn store_cases(bytes: &[u8]) -> u64 {
+    let mut store = StreamSlab::new(64, 4);
+    let mut held: Vec<Held> = Vec::new();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut rest = bytes;
+    for it in bytes.iter() {
+        let number = (*it / 8) as usize;
+        // Each step writes other bytes.
+        rest = rest.split_at(rest.len().min(1)).1;
+        let source = payload(rest, number * 3);
+        let answer = match *it % 8 {
+            0 | 1 => match store.append(source) {
+                Some(piece) => {
+                    let len = piece.len();
+                    held.push(Held { piece, wanted: copy(payload(source, len as usize)) });
+                    len as u64
+                }
+                None => 1000,
+            },
+            2 => match store.append_whole(source) {
+                Some(piece) => {
+                    held.push(Held { piece, wanted: copy(source) });
+                    1
+                }
+                None => 1000,
+            },
+            3 => match held.last_mut() {
+                Some(last) => {
+                    let count = store.extend(&mut last.piece, source);
+                    last.wanted.extend_from_slice(payload(source, count as usize));
+                    count as u64
+                }
+                None => 1001,
+            },
+            4 => match held.get(number) {
+                Some(one) => {
+                    let start = number.min(one.wanted.len());
+                    let wanted = copy(one.wanted.as_slice().split_at(start).1);
+                    match store.slice(&one.piece, short(start), short(wanted.len())) {
+                        Some(piece) => {
+                            held.push(Held { piece, wanted });
+                            2
+                        }
+                        None => 1000,
+                    }
+                }
+                None => match held.first() {
+                    // More than it has.
+                    Some(one) => store.slice(&one.piece, 1, one.piece.len()).is_some() as u64,
+                    None => 1001,
+                },
+            },
+            5 => match store.tail(number as u32) {
+                Some(tail) => {
+                    let count = tail.len().min(source.len());
+                    tail.split_at_mut(count).0.copy_from_slice(source.split_at(count).0);
+                    match store.publish(short(count)) {
+                        Some(piece) => {
+                            held.push(Held { piece, wanted: copy(payload(source, count)) });
+                            count as u64
+                        }
+                        None => 1000,
+                    }
+                }
+                None => 1001,
+            },
+            6 if number == 31 => {
+                store.trim();
+                0
+            }
+            _ => {
+                if number < held.len() {
+                    store.release(held.swap_remove(number).piece);
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        if held.len() > 12 {
+            store.release(held.swap_remove(0).piece);
+        }
+        hash = fold(fold(hash, answer), store.allocated());
+        for one in held.iter() {
+            match store.get(&one.piece) {
+                Some(found) => {
+                    if found != one.wanted.as_slice() {
+                        return 0;
+                    }
+                    hash = fold_all(hash, found);
+                }
+                None => return 0,
+            }
+        }
+    }
+    hash | 1
+}

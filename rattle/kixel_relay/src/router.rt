@@ -1,0 +1,303 @@
+//! One node's router.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path};
+use kixel_route::claim::Of;
+use kixel_route::{
+    Broadcast, Claim, Event, Hop, Id, Key, MAX_HOPS, Msg, Next, NodeName, Queued, Reader, Rev, Shown,
+};
+
+use crate::copies::{Copies, Ended};
+use crate::peer::{Gone, Known, Loose, Peer, Source, Ways};
+use crate::stands::Stands;
+use crate::table::Routes;
+
+/// How long a reader shows a claim unavailable before offline: the longest path a route may take, times a hop's delay,
+/// since a reroute settles within that.
+pub fn debounce(hop: Duration) -> Duration {
+    hop.saturating_mul(MAX_HOPS as u32)
+}
+
+/// What changed at a router since its caller last asked.
+#[derive(Clone, Drop, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The forwarding nodes whose selected route changed.
+    pub routes: BTreeSet<NodeName>,
+    /// The broadcasts whose claims, or what the reader shows of them, may have changed.
+    pub broadcasts: BTreeSet<Broadcast>,
+    /// Claims a neighbour gave whose chain this node never takes, each taken as lost.
+    pub looped: u64,
+}
+
+/// One claim a request for a broadcast may follow from a node.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Way {
+    /// The forwarding node that announces the claim.
+    pub origin: NodeName,
+    /// Where a request following it goes next.
+    pub next: Next,
+    /// The claim as it stands at this node: its cost, priority, and drain joined with the route's.
+    pub claim: Claim,
+    /// The one a request naming no node takes: one way per broadcast, across every claimant, except that every local
+    /// giver of this node's own claim is closest when it wins.
+    pub closest: bool,
+    /// The way this node sends its claimant's route on by, so the only one of the claimant's ways a neighbour's readers
+    /// reach through it: one per claimant, unlike `closest`.
+    pub exported: bool,
+}
+
+/// One node's router.
+#[derive(Clone, Drop)]
+pub struct Router {
+    /// Its own name, and the routes it heard, uses and sent.
+    pub(crate) routes: Routes,
+    /// Whether it carries claims between its peers, as a relay does: one that does names itself in the chain of every
+    /// claim it takes from, or tells, a peer it exchanges no routes with. An application publishing its own claims names
+    /// itself in no chain.
+    pub(crate) forwards: bool,
+    /// How long the reader shows a lost claim unavailable before offline.
+    pub(crate) debounce: Duration,
+    pub(crate) now: Instant,
+    pub(crate) sessions: u64,
+    pub(crate) peers: BTreeMap<Key, Peer>,
+    /// The routing neighbours asking for the whole tree, which routes go to.
+    pub(crate) routing: BTreeSet<Key>,
+    /// Routing neighbours that newly asked, owed every route as it stands.
+    pub(crate) fresh: BTreeSet<Key>,
+    /// The heard routes whose path holds each hop, ended or not.
+    pub(crate) rx_hops: BTreeMap<Hop, BTreeMap<Key, BTreeSet<NodeName>>>,
+    /// The heard routes whose path joins each pair of relays, as the floor files them.
+    pub(crate) rx_pairs: BTreeMap<(Id, Id), BTreeSet<(NodeName, Key)>>,
+    /// How many heard routes that are not ended hold each hop.
+    pub(crate) live: BTreeMap<Hop, usize>,
+    /// Hops no live heard route may name any more, for `forget`.
+    pub(crate) unnamed_hops: BTreeSet<Hop>,
+    /// Closed sessions a live heard route still names, each with its far end.
+    pub(crate) dead: BTreeMap<Hop, NodeName>,
+    /// Per pair of relays, the highest session known closed, as the near relay numbered it.
+    pub(crate) closed: BTreeMap<(Id, Id), u64>,
+    /// The floors of pairs no heard route joins, oldest first.
+    pub(crate) loose: Loose,
+    /// Forwarding nodes whose route changed since the neighbours were last told.
+    pub(crate) stale: BTreeSet<NodeName>,
+    /// What each forwarding node's usable routes give the ways to its claims.
+    pub(crate) ways: BTreeMap<NodeName, Ways>,
+    /// The forwarding nodes whose last selected route was marked, kept while no route reaches them and their claims stay
+    /// known, so the claims keep the mark.
+    pub(crate) marks: BTreeSet<NodeName>,
+    /// The sent routes, live, whose path holds each hop.
+    pub(crate) tx_hops: BTreeMap<Hop, BTreeMap<Key, BTreeSet<NodeName>>>,
+    /// The neighbours sent a route to each forwarding node, ended or not.
+    pub(crate) sent_to: BTreeMap<NodeName, BTreeSet<Key>>,
+    pub(crate) known: BTreeMap<NodeName, Known>,
+    /// The revision of each of its identities' claims, from the first claim it announced under it, when it begins to
+    /// offer a route to it.
+    pub(crate) revs: BTreeMap<NodeName, Rev>,
+    /// Per broadcast, the claims each endpoint or scoped neighbour gave this node.
+    pub(crate) givers: BTreeMap<Broadcast, BTreeMap<Key, Claim>>,
+    /// Per broadcast, each claim its publisher ended, with the copies of it that other ways brought and still stand.
+    pub(crate) withdrawn: BTreeMap<Broadcast, BTreeMap<Of, Ended>>,
+    /// The copies an end may still close, by the claim each presents.
+    pub(crate) copies: Copies,
+    /// The neighbour behind each of this node's own claims.
+    pub(crate) sources: BTreeMap<Broadcast, Source>,
+    /// The forwarding nodes claiming each broadcast, by path.
+    pub(crate) claimants: BTreeMap<Path, BTreeMap<Identity, BTreeSet<NodeName>>>,
+    /// Per forwarding node, the broadcasts its route's rank reaches past whether a reader can reach them: one another
+    /// node claims too, whose closest claim the rank decides, and one an endpoint or scoped neighbour is shown, which is
+    /// told the claim's cost. One no neighbour is shown any more stays until the rank next moves.
+    pub(crate) ranked: BTreeMap<NodeName, BTreeSet<Broadcast>>,
+    /// The endpoints and scoped neighbours asking for each prefix.
+    pub(crate) askers: BTreeMap<Path, BTreeSet<Key>>,
+    /// The endpoints and scoped neighbours asking at or below each path, each with how many prefixes it asks for there.
+    pub(crate) under: BTreeMap<Path, BTreeMap<Key, usize>>,
+    /// What each of them is shown at those prefixes, resolved once per filing above them however many it covers.
+    pub(crate) stands: BTreeMap<Key, Stands>,
+    /// Those whose `presented` changed since [`Router::presented`] last took them.
+    pub(crate) recounted: BTreeSet<Key>,
+    /// Broadcasts whose last removal was the publisher's own withdrawal.
+    pub(crate) ended: BTreeSet<Broadcast>,
+    pub(crate) dirty: BTreeSet<Broadcast>,
+    /// Claims shown unavailable since they lost every claimant, by when they go offline.
+    pub(crate) waiting: BTreeMap<Broadcast, Instant>,
+    /// When the reader began showing each claim unavailable, which the debounce runs from.
+    pub(crate) since: BTreeMap<Broadcast, Instant>,
+    /// What each waiting claim showed, in the order neighbours are told it.
+    pub(crate) gone: BTreeMap<Path, BTreeMap<Identity, Vec<Gone>>>,
+    /// The claims lost in this input, with their claimants, until `refresh` keeps what a waiting claim showed.
+    pub(crate) dropped: BTreeMap<Broadcast, BTreeMap<NodeName, Gone>>,
+    pub(crate) deadlines: BTreeSet<(Instant, Broadcast)>,
+    pub(crate) reader: Reader,
+    pub(crate) out: Vec<(Key, Queued)>,
+    /// What changed since [`Router::changes`] last took it, once a caller follows it.
+    pub(crate) log: Option<Changes>,
+    /// A restatement stopped at its bound.
+    pub(crate) unsettled: bool,
+}
+
+impl Router {
+    /// A node with no sessions, naming itself `me`, whose reader waits `debounce` before showing a lost claim offline.
+    pub fn new(me: NodeName, debounce: Duration) -> Router {
+        Router {
+            routes: Routes::new(me),
+            forwards: true,
+            debounce,
+            now: Instant::ZERO,
+            sessions: 0,
+            peers: BTreeMap::new(),
+            routing: BTreeSet::new(),
+            fresh: BTreeSet::new(),
+            rx_hops: BTreeMap::new(),
+            rx_pairs: BTreeMap::new(),
+            live: BTreeMap::new(),
+            unnamed_hops: BTreeSet::new(),
+            dead: BTreeMap::new(),
+            closed: BTreeMap::new(),
+            loose: Loose::default(),
+            stale: BTreeSet::new(),
+            ways: BTreeMap::new(),
+            marks: BTreeSet::new(),
+            tx_hops: BTreeMap::new(),
+            sent_to: BTreeMap::new(),
+            known: BTreeMap::new(),
+            revs: BTreeMap::new(),
+            givers: BTreeMap::new(),
+            withdrawn: BTreeMap::new(),
+            copies: Copies::default(),
+            sources: BTreeMap::new(),
+            claimants: BTreeMap::new(),
+            ranked: BTreeMap::new(),
+            askers: BTreeMap::new(),
+            under: BTreeMap::new(),
+            stands: BTreeMap::new(),
+            recounted: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            dirty: BTreeSet::new(),
+            waiting: BTreeMap::new(),
+            since: BTreeMap::new(),
+            gone: BTreeMap::new(),
+            dropped: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            reader: Reader::new(),
+            out: Vec::new(),
+            log: None,
+            unsettled: false,
+        }
+    }
+
+    /// How this node names itself on a path.
+    pub fn me(&self) -> NodeName
+        ensures { result ≡ self.now.routes.me }
+    {
+        self.routes.me()
+    }
+
+    /// The Node ID it announces the claims it took over a marked link under: `me` with the Marked bit, whose route is
+    /// marked from the start, so no such claim ever crosses another marked link while every neighbour still gets each
+    /// copy whole.
+    pub(crate) fn me_marked(&self) -> NodeName {
+        self.routes.me().as_marked()
+    }
+
+    /// Whether every restatement ended with nothing pending, rather than at its bound.
+    pub fn is_settled(&self) -> bool {
+        !self.unsettled
+    }
+
+    /// Carry no claim between peers, as an application publishing its own does: it then names itself in no chain. A node
+    /// forwards until told this, before any session.
+    pub fn endpoint(&mut self) {
+        self.forwards = false;
+    }
+
+    /// Whether `origin` is one of this node's own identities.
+    pub(crate) fn is_self(&self, origin: NodeName) -> bool
+        ensures { result ≡ specs.is_own self.now.routes.me origin }
+    {
+        self.routes.is_self(origin)
+    }
+
+    /// What to send, with every route as it stands now: a burst of input is read first.
+    pub fn drain(&mut self) -> Vec<(Key, Msg)> {
+        let mut messages = Vec::new();
+        for (peer, queued) in self.queued() {
+            messages.push((peer, queued.msg));
+        }
+        messages
+    }
+
+    /// [`Router::drain`], with what a sender that coalesces each message needs.
+    pub fn queued(&mut self) -> Vec<(Key, Queued)> {
+        self.catch_up();
+        self.advertise();
+        std::mem::take(&mut self.out)
+    }
+
+    pub(crate) fn send(&mut self, peer: Key, msg: Msg) {
+        self.out.push((peer, Queued::new(msg)));
+    }
+
+    /// Take the reader events, in order.
+    pub fn events(&mut self) -> Vec<Event> {
+        self.reader.events()
+    }
+
+    /// How the reader sees each broadcast.
+    pub fn shown(&self) -> &BTreeMap<(Identity, Path), Shown> {
+        self.reader.shown()
+    }
+
+    /// Whether the reader shows `broadcast`.
+    pub fn shows(&self, broadcast: &Broadcast) -> bool {
+        self.reader.get(&broadcast.1, &broadcast.0).is_some()
+    }
+
+    /// The time is `now`: a claim lost from here waits its debounce from it.
+    pub fn clock(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// When the reader next shows a waiting claim offline.
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.deadlines.first() {
+            Some((at, _)) => Some(*at),
+            None => None,
+        }
+    }
+
+    /// Follow what changes from here on, for [`Router::changes`].
+    pub fn follow(&mut self) {
+        if self.log.is_none() {
+            self.log = Some(Changes::default());
+        }
+    }
+
+    /// Take what changed since the last call, if [`Router::follow`] was called.
+    pub fn changes(&mut self) -> Changes {
+        match &mut self.log {
+            Some(log) => std::mem::take(log),
+            None => Changes::default(),
+        }
+    }
+
+    /// The broadcasts `origin` claims, as far as this node knows.
+    pub fn claimed(&self, origin: NodeName) -> Vec<&Broadcast> {
+        let mut claimed = Vec::new();
+        if let Some(known) = self.known.get(&origin) {
+            for broadcast in known.items.keys() {
+                claimed.push(broadcast);
+            }
+        }
+        claimed
+    }
+
+    /// This node's view of `origin`'s claim of `broadcast`.
+    pub(crate) fn known_claim(&self, origin: NodeName, broadcast: &Broadcast) -> Option<&Claim> {
+        self.known.get(&origin)?.items.get(broadcast)
+    }
+}

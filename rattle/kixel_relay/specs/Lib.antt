@@ -1,0 +1,9 @@
+-- The names that the crate's clauses use.
+
+pub mod Allows
+pub mod Routes
+pub from Rattle.kixel_relay.specs.Routes use
+    AllHeard, AllHeld, AllSent, Apart, Held, If, Sent, arrives, best_of, demoted, heard_of, is_own, least, marked_of, offer_for, offered,
+    offers_of, usable, via_of
+pub from Rattle.kixel_route.specs.Rule use crosses, knows, node_cmp, routing
+pub from Rattle.std.specs.Collections.BTree use Each, has

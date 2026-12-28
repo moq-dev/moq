@@ -1,0 +1,83 @@
+-- What `BridgeRoute.antt` and `BridgeClaim.antt` share: priorities as Agda's penalties, and its orders as our comparisons.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, is_eq, nat_cmp
+from Rattle.kixel_route.crate.proofs.Agda use Ordered, bool, lex, list, nat
+from Rattle.kixel_route.specs.Rule use lower
+from RattleGenerated.Prelude use max
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ, ◌-ℤ◌, ◌≤ℤ◌
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub penalty_of : ℤ → ℕ
+penalty_of priority = positive_part (pos 127 -ℤ priority)
+
+pub worse-of : (one other : ℤ) → max (penalty_of other) (penalty_of one) ≡ penalty_of (lower one other)
+worse-of (pos one) (pos other) = grind
+worse-of (pos one) (negsuc other) = grind
+worse-of (negsuc one) (pos other) = grind
+worse-of (negsuc one) (negsuc other) = grind
+
+abbrev pub not_greater : Ordering → Bool
+not_greater Less = true
+not_greater Equal = true
+not_greater Greater = false
+
+-- What an order of Agda's says of two is what a comparison of ours does.
+abbrev pub Agrees : {A : Type 0} → Ordered A → A → A → Ordering → Type 0
+Agrees order one other is = (order.same one other ≡ is_eq is) × (order.below one other ≡ not_greater is)
+
+pub bools : (one other : Bool) → Agrees bool one other (bool_cmp one other)
+bools false false = (refl, refl)
+bools false true = (refl, refl)
+bools true false = (refl, refl)
+bools true true = (refl, refl)
+
+pub numbers : (one other : ℕ) → Agrees nat one other (nat_cmp one other)
+numbers one other = (grind, grind)
+
+-- The other way round, as a penalty is what a priority lacks. This is where a priority has to be at most 127.
+pub penalties : (one other : ℤ) → one ≤ℤ pos 127 → other ≤ℤ pos 127 → Agrees nat (penalty_of one) (penalty_of other) (int_cmp other one)
+penalties (pos one) (pos other) is is' = (grind (is.by_parts, is'.by_parts), grind (is.by_parts, is'.by_parts))
+penalties (pos one) (negsuc other) is is' = (grind (is.by_parts, is'.by_parts), grind (is.by_parts, is'.by_parts))
+penalties (negsuc one) (pos other) is is' = (grind (is.by_parts, is'.by_parts), grind (is.by_parts, is'.by_parts))
+penalties (negsuc one) (negsuc other) is is' = (grind (is.by_parts, is'.by_parts), grind (is.by_parts, is'.by_parts))
+
+mod _ {A B : Type 0} (firsts : Ordered A) (seconds : Ordered B) where
+  pub then : (x y : A) (u v : B) (first second : Ordering) → Agrees firsts x y first → Agrees seconds u v second
+      → Agrees (lex firsts seconds) (x, u) (y, v) (and_then first second)
+  then x y u v Less second is is' = (grind (is, is'), grind (is, is'))
+  then x y u v Equal second is is' = (grind (is, is'), grind (is, is'))
+  then x y u v Greater second is is' = (grind (is, is'), grind (is, is'))
+
+  -- What differs first decides.
+  pub leads : (x y : A) (u v : B) (first : Ordering) → Agrees firsts x y first → first ≢ Equal
+      → Agrees (lex firsts seconds) (x, u) (y, v) first
+  leads x y u v Less is differs = (grind (is), grind (is))
+  leads x y u v Equal is differs = absurd (differs refl)
+  leads x y u v Greater is differs = (grind (is), grind (is))
+
+pub heads : {A : Type 0} (order : Ordered A) (x y : A) (xs ys : List A) (is : Ordering) → Agrees order x y is → is ≢ Equal
+    → Agrees (list order) (x ∷ xs) (y ∷ ys) is
+heads order x y xs ys Less is differs = (grind (is), grind (is))
+heads order x y xs ys Equal is differs = absurd (differs refl)
+heads order x y xs ys Greater is differs = (grind (is), grind (is))
+
+pub self : (it : ℕ) → nat_cmp it it ≡ Equal
+self it = grind
+
+pub bits : (one other : Bool) → nat_cmp (cond one 1 0) (cond other 1 0) ≡ bool_cmp one other
+bits false false = refl
+bits false true = refl
+bits true false = refl
+bits true true = refl
+
+pub settled : (relays marks codes : Ordering) → and_then (and_then relays Equal) (and_then marks Equal) ≢ Equal
+    → and_then relays (and_then marks codes) ≡ and_then (and_then relays Equal) (and_then marks Equal)
+settled Less _ _ _ = refl
+settled Greater _ _ _ = refl
+settled Equal Less _ _ = refl
+settled Equal Greater _ _ = refl
+settled Equal Equal _ differs = absurd (differs refl)

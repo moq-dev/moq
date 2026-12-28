@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Agda
+pub mod AgdaClaim
+pub mod AgdaRoute
+pub mod Algebra
+pub mod Bridge
+pub mod BridgeClaim
+pub mod BridgeRoute
+pub mod Except
+pub mod Prefix
+pub mod Rule
+pub mod Scans
+pub mod Vectors
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append_assoc, append-nil)

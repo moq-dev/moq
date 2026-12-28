@@ -1,0 +1,164 @@
+//! What a case's bytes say to do. `mesh`, `hub`, `drain`, `tree` and `coding` run them, and give all that the crates answer.
+//!
+//! The tests of `rs/kixel-net` and `rs/moq-net` compile these same files as Rust, with the crate that ships behind `api`. So
+//! the two run the same steps, and their answers have to be the same bytes.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use super::api::{Identity, Path};
+
+/// Bytes that say what to do.
+#[derive(Clone, Copy)]
+pub struct Script<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Script<'a> {
+    pub fn new(rest: &'a [u8]) -> Script<'a> {
+        Script { rest }
+    }
+
+    /// No script has more steps than bytes.
+    pub fn len(&self) -> usize {
+        self.rest.len()
+    }
+
+    pub fn next(&mut self) -> Option<u8> {
+        let (first, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(*first)
+    }
+
+    /// 0 at the end.
+    pub fn byte(&mut self) -> u8 {
+        self.next().unwrap_or(0)
+    }
+
+    /// One of the first `count` numbers.
+    pub fn below(&mut self, count: u8) -> u8 {
+        let byte = self.byte();
+        if count == 0 { 0 } else { byte % count }
+    }
+
+    /// One step in `count`.
+    pub fn one_in(&mut self, count: u8) -> bool {
+        self.below(count) == 1
+    }
+
+    /// Mostly small, and sometimes at an edge, where mistakes are.
+    pub fn number(&mut self) -> u64 {
+        let byte = self.byte();
+        let small = (byte / 16) as u64;
+        match byte % 16 {
+            0 => u64::MAX - small,
+            1 => 0x3fff_ffff_ffff_ffff - small,
+            2 => 0x4000_0000_0000_0000 + small,
+            _ => small,
+        }
+    }
+
+    /// Few paths, so that most are inside others.
+    pub fn path(&mut self) -> Path {
+        let mut text = String::new();
+        for _ in 0..self.below(4) {
+            if !text.is_empty() {
+                text.push('/');
+            }
+            text.push_str(match self.below(8) {
+                0..=3 => "a",
+                4 | 5 => "b",
+                6 => "a.b",
+                _ => "a\\/b",
+            });
+        }
+        let root = Path::empty();
+        Path::new(&text).unwrap_or(root)
+    }
+
+    /// Up to `most` paths next to each other, for more than a session is told at once.
+    pub fn many(&mut self, most: u8) -> Vec<Path> {
+        let parent = self.path();
+        let mut paths = Vec::new();
+        for index in 0..self.below(most) {
+            let mut text = String::new();
+            text.push_str(parent.as_str());
+            if !parent.is_empty() {
+                text.push('/');
+            }
+            text.push((b'a' + index / 16) as char);
+            text.push((b'a' + index % 16) as char);
+            if let Ok(path) = Path::new(&text) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    pub fn paths(&mut self) -> Vec<Path> {
+        let mut paths = Vec::new();
+        for _ in 0..self.below(3) {
+            paths.push(self.path());
+        }
+        paths
+    }
+
+    pub fn path_set(&mut self, most: u8) -> BTreeSet<Path> {
+        let mut paths = BTreeSet::new();
+        for _ in 0..self.below(most) {
+            paths.insert(self.path());
+        }
+        paths
+    }
+
+    pub fn identity(&mut self) -> Option<Identity> {
+        let name = match self.below(3) {
+            0 | 1 => "cam",
+            _ => "mic",
+        };
+        name.parse::<Identity>().ok()
+    }
+
+    pub fn duration(&mut self) -> Duration {
+        let byte = self.byte();
+        let count = (byte / 4) as u64;
+        match byte % 4 {
+            0 => Duration::from_millis(count),
+            1 => Duration::from_millis(count * 25),
+            2 => Duration::from_nanos(count * 333_333),
+            _ => Duration::from_secs(if count == 63 { u64::MAX } else { count }),
+        }
+    }
+}
+
+pub fn put(out: &mut Vec<u8>, number: u64) {
+    out.extend_from_slice(&number.to_le_bytes());
+}
+
+pub fn put_option(out: &mut Vec<u8>, number: Option<u64>) {
+    match number {
+        Some(number) => {
+            out.push(1);
+            put(out, number);
+        }
+        None => out.push(0),
+    }
+}
+
+pub fn put_bool(out: &mut Vec<u8>, it: bool) {
+    out.push(if it { 1 } else { 0 });
+}
+
+pub fn put_text(out: &mut Vec<u8>, text: &str) {
+    put(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+pub fn put_path(out: &mut Vec<u8>, path: &Path) {
+    put_text(out, path.as_str());
+}
+
+pub fn put_duration(out: &mut Vec<u8>, it: Duration) {
+    put(out, it.as_secs());
+    put(out, it.subsec_nanos() as u64);
+}

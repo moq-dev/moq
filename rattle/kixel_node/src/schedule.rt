@@ -1,0 +1,191 @@
+//! The order in which an outbox sends several nodes' changes.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use kixel_net::Path;
+use kixel_route::{Hop, NodeName};
+
+use crate::outbox::{Origin, Wired};
+
+/// What an epoch sends next.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// All of one node's changes.
+    Origin(NodeName),
+    /// That a session closed, and the node at its far end.
+    Dead(Hop, NodeName),
+}
+
+/// Adds every value of `more` under `key`.
+fn extend<'a>(map: &mut BTreeMap<Step, Vec<&'a Path>>, key: Step, claims: &'a BTreeSet<kixel_route::Broadcast>) {
+    let paths = map.entry(key).or_default();
+    for (path, _) in claims {
+        paths.push(path);
+    }
+}
+
+/// Visit each replacement before the origin withdrawing its path, and give the steps last to first. A floor must describe a
+/// complete revision even if a peer saw it via a different route.
+///
+/// kixel-net visits until nothing is left. Each turn here takes a path, an arrival or a step off what is left, so as many
+/// turns as there are of those are enough. If they weren't, the outbox would send what isn't scheduled last.
+pub fn order_origins(
+    dead: VecDeque<(Hop, NodeName)>,
+    origins: &BTreeMap<NodeName, Origin>,
+    wire: &BTreeMap<NodeName, Wired>,
+) -> Vec<Step> {
+    // A single Dead cuts every route through its hop at once. Schedule these routes together, after replacements for any of
+    // their paths but with the notice before any offer can remove its witness.
+    let mut cuts: BTreeMap<NodeName, Step> = BTreeMap::new();
+    // The paths that each step withdraws: those of the routes that it cuts or ends, then those of the claims that go.
+    let mut implicit: BTreeMap<Step, Vec<&Path>> = BTreeMap::new();
+    let mut explicit: BTreeMap<Step, Vec<&Path>> = BTreeMap::new();
+    let mut notices: BTreeMap<Hop, (usize, Step)> = BTreeMap::new();
+    for (hop, far) in dead {
+        let index = notices.len();
+        notices.insert(hop, (index, Step::Dead(hop, far)));
+    }
+    if !notices.is_empty() {
+        for (id, wired) in wire {
+            if wired.ended {
+                continue;
+            }
+            // Only the earliest notice owns the origin's messages, but any notice on its path can be scheduled first and cut
+            // its claims.
+            let mut first: Option<(usize, Step)> = None;
+            for hop in wired.path.iter() {
+                let Some(notice) = notices.get(hop) else { continue };
+                let is_first = match &first {
+                    Some(first) => *notice < *first,
+                    None => true,
+                };
+                if is_first {
+                    first = Some(*notice);
+                }
+                extend(&mut implicit, notice.1, &wired.claims);
+            }
+            if let Some((_, step)) = first {
+                cuts.insert(*id, step);
+            }
+        }
+    }
+
+    let mut arrivals: BTreeMap<&Path, Vec<Step>> = BTreeMap::new();
+    let mut roots: BTreeSet<(u8, u64, NodeName, Step)> = BTreeSet::new();
+    let mut left: usize = 0;
+    for (id, origin) in origins {
+        let cut = cuts.get(id);
+        let step = match cut {
+            Some(step) => *step,
+            None => Step::Origin(*id),
+        };
+        let mut released: usize = 0;
+        let mut added: usize = 0;
+        if origin.route.ends() {
+            if let Some(wired) = wire.get(id) {
+                released = wired.claims.len().saturating_add(1);
+                if cut.is_none() {
+                    extend(&mut implicit, step, &wired.claims);
+                }
+            }
+        }
+        if origin.fresh && origin.route.offer().is_some() {
+            added = 1;
+        }
+        for (broadcast, pending) in origin.claims.iter() {
+            if pending.change.is_live() {
+                if !pending.held {
+                    added = added.saturating_add(1);
+                }
+                arrivals.entry(&broadcast.0).or_default().push(step);
+                left = left.saturating_add(2);
+            } else {
+                released = released.saturating_add(1);
+                explicit.entry(step).or_default().push(&broadcast.0);
+            }
+        }
+        // A later cost update must not push a slot-releasing revision behind an unrelated start. Handoffs still take
+        // precedence.
+        let release = if added < released { 0 } else if added == released { 1 } else { 2 };
+        roots.insert((release, origin.seq, *id, step));
+        left = left.saturating_add(1);
+    }
+    for paths in implicit.values() {
+        left = left.saturating_add(paths.len());
+    }
+    for paths in explicit.values() {
+        left = left.saturating_add(paths.len());
+    }
+    left = left.saturating_add(cuts.len()).saturating_add(1);
+
+    let mut members: BTreeMap<Step, Vec<NodeName>> = BTreeMap::new();
+    let mut first: Vec<Step> = Vec::new();
+    for (_, _, id, step) in roots {
+        if let Step::Dead(_, _) = step {
+            members.entry(step).or_default().push(id);
+        }
+        first.push(step);
+    }
+    for step in cuts.into_values() {
+        first.push(step);
+    }
+
+    // Iterative depth-first traversal: peer-controlled chains can be deep. Consume each arrival once, even if many origins
+    // withdraw the same path. A visited origin has either finished or is an ancestor, in which case the move cycles.
+    let mut order: Vec<Step> = Vec::new();
+    let mut visited: BTreeSet<Step> = BTreeSet::new();
+    let mut stack: Vec<(Step, Vec<&Path>)> = Vec::new();
+    for root in first {
+        if !visited.insert(root) {
+            continue;
+        }
+        stack.push((root, withdrawn(root, &mut implicit, &mut explicit)));
+        for _ in 0..left {
+            let Some((step, paths)) = stack.last_mut() else { break };
+            let Some(path) = paths.last() else {
+                order.push(*step);
+                if let Some(group) = members.remove(step) {
+                    for id in group {
+                        order.push(Step::Origin(id));
+                    }
+                }
+                stack.pop();
+                continue;
+            };
+            let mut next: Option<Step> = None;
+            if let Some(steps) = arrivals.get_mut(*path) {
+                next = steps.pop();
+            }
+            match next {
+                Some(next) => {
+                    if visited.insert(next) {
+                        stack.push((next, withdrawn(next, &mut implicit, &mut explicit)));
+                    }
+                }
+                None => {
+                    paths.pop();
+                }
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+/// The paths that a step withdraws, the first to visit last. A nested visit can cut a route before the outer visit finishes.
+fn withdrawn<'a>(
+    step: Step,
+    implicit: &mut BTreeMap<Step, Vec<&'a Path>>,
+    explicit: &mut BTreeMap<Step, Vec<&'a Path>>,
+) -> Vec<&'a Path> {
+    let mut paths = match implicit.remove(&step) {
+        Some(paths) => paths,
+        None => Vec::new(),
+    };
+    if let Some(more) = explicit.remove(&step) {
+        for path in more {
+            paths.push(path);
+        }
+    }
+    paths
+}

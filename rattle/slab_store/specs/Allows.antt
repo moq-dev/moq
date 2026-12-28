@@ -1,0 +1,8 @@
+-- What this crate may do: use the heap, and make no system call. Without memory it gives `None`, and never aborts.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [ ("", fallible_allocations) ]

@@ -1,0 +1,293 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Queries ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.core.specs.Traits.Iterator use YieldsFirstBy, YieldsLastBy
+from Rattle.rangemap.crate.needs use
+    iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-ordered-goal,
+    iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-fits-goal,
+    iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-invariant_of-self-2-goal,
+    map-impl-Map-R-V-iter-new-requires-clause-fits-goal,
+    map-impl-Map-R-V-overlapping-new-requires-clause-fits-goal,
+    map-impl-Map-R-V-overlaps-returns-goal,
+    map-impl-Map-R-V-gaps-new-requires-clause-searches-goal,
+    map-impl-Map-R-V-gaps-returns-goal,
+    map-impl-Map-R-V-gaps-returns-clause-ends-goal,
+    map-impl-Map-R-V-last_range_value-returns-goal,
+    map-impl-Map-R-V-3-insert-invariant_of-self-goal,
+    map-impl-Map-R-V-3-remove-invariant_of-self-goal,
+    runs-impl-Runs-V-overlapping-returns-clause-all-goal,
+    runs-impl-Runs-V-iter-returns-clause-all-goal,
+    runs-impl-Clone-for-Runs-V-clone-invariant_of-result-goal,
+    runs-impl-Clone-for-Runs-V-clone-returns-goal
+from Rattle.rangemap.crate.proofs.Runs use Before
+from Rattle.rangemap.specs.Lemmas.Queries use
+    Begins, all_fit, are_gaps, begins_at_run, begins_before_all, begins_past_run, bounded_by_keys, fit_last, follows,
+    in_all, last_of, overlapping_fit, overlapping_none, overlapping_some, past_limit, two_sided, walks
+from Rattle.rangemap.specs.Queries use AllFit, AreGaps, Searches, gaps_from, gaps_left, holds, last, overlapping, run_of
+from Rattle.rangemap.specs.Ranges use Bounded, Kept, NonAdjacent, Runs, Same, at, covers, within
+from Rattle.std.contracts use collections-btree_map-BTreeMap-kept_invariants-Hidden, collections-btree_map-BTreeMap-read-Hidden
+from Rattle.std.specs.Collections.BTree use both_now
+from RattleOwnership.References use RefValue
+from Rattle.core.specs.Traits.Clone use same
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, false, inl, inr, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from std.Bool use Bool
+from std.List use [], ◌++◌, ◌∷◌
+from native.Bool use ltb
+from native.List use length
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- There is at most one gap before each run, and one after the last.
+few_gaps : {V : Type 0} (last : ℕ) (runs : Runs V) (next : ℕ) → length (gaps_from last runs next) ≤ length runs + 1
+few_gaps last [] next = grind auto
+few_gaps last (run ∷ rest) next =
+    let more = few_gaps last rest (run.1.0 + 1) in
+    by_bool (ltb next run.0)
+      (λ before. by_bool (ltb run.1.0 last) (λ goes_on. grind auto) (λ ends. grind auto))
+      (λ after. by_bool (ltb run.1.0 last) (λ goes_on. grind auto) (λ ends. grind auto))
+
+-- What equals no value is none.
+nothing_there : {V : Type 0} (eq : V → V → Bool) (one : Option V) {other : Option V} → other ≡ None → Same eq one other
+    → elim one [ Some _ ↦ true | None ↦ false ] ≡ false
+nothing_there eq None _ _ = refl
+nothing_there eq (Some it) none same = absurd (subst (Same eq (Some it)) none same)
+
+-- `overlaps` asks only whether there is a first run.
+some_there : {V : Type 0} (first last : ℕ) (runs found : Runs V) (it : Option (RefValue ℕ × RefValue (ℕ × V))) (left : Runs V)
+    → first ≤ last
+    → AllFit (2 ^ 64) runs
+    → found ≡ overlapping first last runs
+    → YieldsFirstBy both_now found it left
+    → cond (elim it [ Some _ ↦ true | None ↦ false ])
+      ((key : ℕ) × (within first last key ≡ true) × (covers runs key ≡ true))
+      ((key : ℕ) → within first last key ≡ true → covers runs key ≡ false)
+some_there first last runs _ None _ _ _ is gives = λ key inside. overlapping_none first last runs key (sym is ∙ gives.0) inside
+some_there first last runs _ (Some it) left ordered fit is gives =
+    overlapping_some first last runs (both_now it) left ordered fit (sym is ∙ gives)
+
+last_is : {A V : Type 0} (view : A → ℕ × (ℕ × V)) (before : Runs V) (it : Option A) (after : Runs V)
+    → YieldsLastBy view before it after
+    → elim it [ Some it ↦ Some (view it) | None ↦ None ] ≡ last before
+last_is _ _ None _ gives = sym (ap last gives.0)
+last_is view _ (Some it) after gives = sym (last_of after (view it)) ∙ sym (ap last gives)
+
+mod _ {𝓁} where
+  pub iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-ordered : iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-ordered-goal {𝓁}
+  iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-ordered generics known =
+      let run = both_now known.in_ok-first.field-0 in
+      let gives = subst (λ it. YieldsLastBy both_now known.fields_of-self.runs it known.borrow-next_back.new)
+        known.in_ok-first.is known.next_back-first.ensures.value.lower in
+      let fits = fit_last generics.R-Shape.limit known.borrow-next_back.new run
+        (subst (AllFit generics.R-Shape.limit) gives known.invariant_of-self.fits) in
+      fits.1
+
+  pub iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-fits : iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-fits-goal {𝓁}
+  iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-from_closed-requires-clause-fits generics known =
+      let run = both_now known.in_ok-first.field-0 in
+      let gives = subst (λ it. YieldsLastBy both_now known.fields_of-self.runs it known.borrow-next_back.new)
+        known.in_ok-first.is known.next_back-first.ensures.value.lower in
+      let fits = fit_last generics.R-Shape.limit known.borrow-next_back.new run
+        (subst (AllFit generics.R-Shape.limit) gives known.invariant_of-self.fits) in
+      fits.2
+
+  pub iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-invariant_of-self-2 : iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-invariant_of-self-2-goal {𝓁}
+  iter-impl-DoubleEndedIterator-for-Iter-a-R-V-next_back-invariant_of-self-2 generics known =
+      let run = both_now known.in_ok-first.field-0 in
+      let gives = subst (λ it. YieldsLastBy both_now known.fields_of-self.runs it known.borrow-next_back.new)
+        known.in_ok-first.is known.next_back-first.ensures.value.lower in
+      let fits = fit_last generics.R-Shape.limit known.borrow-next_back.new run
+        (subst (AllFit generics.R-Shape.limit) gives known.invariant_of-self.fits) in
+      record { fits = fits.0 }
+
+mod _ {𝓁} ⦃the-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃the-kept : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄ where
+  pub map-impl-Map-R-V-iter-new-requires-clause-fits : map-impl-Map-R-V-iter-new-requires-clause-fits-goal {𝓁}
+  map-impl-Map-R-V-iter-new-requires-clause-fits generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      subst (AllFit generics.R-Shape.limit) (sym known.iter.ensures.all) (all_fit generics.R-Shape.limit runs inv.kept inv.fits)
+
+  pub map-impl-Map-R-V-overlapping-new-requires-clause-fits : map-impl-Map-R-V-overlapping-new-requires-clause-fits-goal {𝓁}
+  map-impl-Map-R-V-overlapping-new-requires-clause-fits generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      elim known.match-closed.branch [
+        inl way ↦ subst (AllFit generics.R-Shape.limit) (sym way.overlapping.ensures.all ∙ sym way.value-is)
+          (overlapping_fit generics.R-Shape.limit way.in-Some.field-0.0 way.in-Some.field-0.1 runs (all_fit generics.R-Shape.limit runs inv.kept inv.fits))
+        | inr way ↦ subst (AllFit generics.R-Shape.limit) (sym way.nothing.ensures.all ∙ sym way.value-is) _
+      ]
+
+  pub map-impl-Map-R-V-overlaps-returns : map-impl-Map-R-V-overlaps-returns-goal {𝓁}
+  map-impl-Map-R-V-overlaps-returns generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      let closed = generics.R-Shape.closed in
+      let range = known.args.range.now in
+      let In : Option (ℕ × ℕ) → ℕ → Bool = λ range key. elim range [ Some it ↦ within it.0 it.1 key | None ↦ false ] in
+      let Answer : Option (ℕ × ℕ) → Runs generics.V.Value → Bool → Type 0 = λ range runs result.
+        cond result ((key : ℕ) × (In range key ≡ true) × (covers runs key ≡ true))
+          ((key : ℕ) → In range key ≡ true → covers runs key ≡ false) in
+      elim known.match-closed.branch [
+        inl way ↦
+          let it = way.in-Some.field-0 in
+          let is : closed range ≡ Some it = sym known.closed.ensures.is ∙ way.in-Some.is in
+          let bounds = subst (λ (it : Option (ℕ × ℕ)). elim it [ Some it ↦ (it.0 ≤ it.1) × (it.1 < generics.R-Shape.limit) | None ↦ Unit {0} ])
+            way.in-Some.is known.closed.ensures.holds in
+          let answer = some_there it.0 it.1 runs way.overlapping.result way.next.result way.borrow-next.new bounds.0
+            (all_fit (2 ^ 64) runs inv.kept inv.kept.2) way.overlapping.ensures.all way.next.ensures.value.lower in
+          let seen : Bool = elim way.next.result [ Some _ ↦ true | None ↦ false ] in
+          subst (Answer (closed range) known.args.self.now) (sym (way.value-is ∙ way.is_some.ensures.value))
+            (subst (λ range. Answer range known.args.self.now seen) (sym is)
+              (subst (λ (runs : Runs generics.V.Value). Answer (Some it) runs seen) (sym known.fields_of-self.is) answer))
+        | inr way ↦
+          let is : closed range ≡ None = sym known.closed.ensures.is ∙ way.in-None.is in
+          subst (Answer (closed range) known.args.self.now) (sym way.value-is) λ key held. absurd (grind_qf only (is, held))
+      ]
+
+  pub map-impl-Map-R-V-gaps-new-requires-clause-searches : map-impl-Map-R-V-gaps-new-requires-clause-searches-goal {𝓁}
+  map-impl-Map-R-V-gaps-new-requires-clause-searches generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      let it = known.in-Some.field-0 in
+      let bounds = subst (λ (it : Option (ℕ × ℕ)). elim it [ Some it ↦ (it.0 ≤ it.1) × (it.1 < generics.R-Shape.limit) | None ↦ Unit {0} ])
+        known.in-Some.is known.closed.ensures.holds in
+      subst (Searches generics.R-Shape.limit (Some it)) (sym known.overlapping.ensures.all)
+        (bounds.0, bounds.1, known.ranges-last.last, follows it.0 it.1 runs inv.kept)
+
+  pub map-impl-Map-R-V-gaps-returns-clause-ends : map-impl-Map-R-V-gaps-returns-clause-ends-goal {𝓁}
+  map-impl-Map-R-V-gaps-returns-clause-ends generics known =
+      elim known.match-closed.branch [
+        inl way ↦
+          let few = few_gaps way.in-Some.field-0.1 way.overlapping.result way.in-Some.field-0.0 in
+          let short = way.overlapping.ensures.ends in
+          let is = ap length (way.value-is ∙ way.new.ensures.value) in
+          omega (few, short, is)
+        | inr way ↦
+          let is = ap length (way.value-is ∙ way.new-in-None.ensures.value) in
+          omega is
+      ]
+
+  pub map-impl-Map-R-V-gaps-returns : map-impl-Map-R-V-gaps-returns-goal {𝓁}
+  map-impl-Map-R-V-gaps-returns generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      let closed = generics.R-Shape.closed in
+      let Answer : Option (ℕ × ℕ) → Runs generics.V.Value → Runs (Unit {0}) → Type 0 = λ range runs gaps.
+        elim range [ Some it ↦ AreGaps it.0 it.1 runs gaps | None ↦ gaps ≡ [] ] in
+      elim known.match-closed.branch [
+        inl way ↦
+          let it = way.in-Some.field-0 in
+          let is : closed known.args.range.now ≡ Some it = sym known.closed.ensures.is ∙ way.in-Some.is in
+          let bounds = subst (λ (it : Option (ℕ × ℕ)). elim it [ Some it ↦ (it.0 ≤ it.1) × (it.1 < generics.R-Shape.limit) | None ↦ Unit {0} ])
+            way.in-Some.is known.closed.ensures.holds in
+          let gaps = gaps_left (Some it) (overlapping it.0 it.1 runs) in
+          let result : known.match-closed.value ≡ gaps =
+            way.value-is ∙ way.new.ensures.value ∙ ap (gaps_left (Some it)) way.overlapping.ensures.all in
+          subst (Answer (closed known.args.range.now) known.args.self.now) (sym result)
+            (subst (λ range. Answer range known.args.self.now gaps) (sym is)
+              (subst (λ (runs : Runs generics.V.Value). Answer (Some it) runs gaps) (sym known.fields_of-self.is)
+                (are_gaps it.0 it.1 runs bounds.0 way.ranges-last.last inv.kept)))
+        | inr way ↦
+          let is : closed known.args.range.now ≡ None = sym known.closed.ensures.is ∙ way.in-None.is in
+          subst (λ range. Answer range known.args.self.now known.match-closed.value) (sym is)
+            (way.value-is ∙ way.new-in-None.ensures.value)
+      ]
+
+  pub map-impl-Map-R-V-last_range_value-returns : map-impl-Map-R-V-last_range_value-returns-goal {𝓁}
+  map-impl-Map-R-V-last_range_value-returns generics known =
+      last_is (run_of generics.R-Shape.closed) known.iter.result known.next_back.result known.borrow-next_back.new
+        known.next_back.ensures.value.lower
+      ∙ ap last known.iter.ensures.value
+
+  pub map-impl-Map-R-V-3-insert-invariant_of-self : map-impl-Map-R-V-3-insert-invariant_of-self-goal {𝓁}
+  map-impl-Map-R-V-3-insert-invariant_of-self generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      let limit = generics.R-Shape.limit in
+      let old_fit = all_fit limit runs inv.kept inv.fits in
+      let now = known.after-match-closed.self-runs in
+      let Both : Runs generics.V.Value → Type 0 = λ runs. Kept runs × Bounded limit runs in
+      let both : Both now = elim known.after-match-closed.branch [
+        inl way ↦
+          let new = way.borrow-insert.new in
+          let it = way.in-Some.field-0 in
+          let bounds = subst (λ (it : Option (ℕ × ℕ)). elim it [ Some it ↦ (it.0 ≤ it.1) × (it.1 < limit) | None ↦ Unit {0} ])
+            way.in-Some.is known.closed.ensures.holds in
+          let kept = way.insert.ensures.kept in
+          let fits = bounded_by_keys limit new kept λ key high.
+            nothing_there generics.V-PartialEq.eq (at new key) (grind_qf only (past_limit limit runs key old_fit high, high, bounds.1)) (way.insert.ensures.puts key) in
+          subst Both (sym way.self-runs-is) (kept, fits)
+        | inr way ↦ subst Both (sym way.self-runs-is) (inv.kept, inv.fits)
+      ] in
+      record { kept = both.0; fits = both.1 }
+
+  pub map-impl-Map-R-V-3-remove-invariant_of-self : map-impl-Map-R-V-3-remove-invariant_of-self-goal {𝓁}
+  map-impl-Map-R-V-3-remove-invariant_of-self generics known =
+      let runs = known.fields_of-self.runs in
+      let inv = known.invariant_of-self in
+      let limit = generics.R-Shape.limit in
+      let old_fit = all_fit limit runs inv.kept inv.fits in
+      let now = known.after-match-closed.self-runs in
+      let Both : Runs generics.V.Value → Type 0 = λ runs. Kept runs × Bounded limit runs in
+      let both : Both now = elim known.after-match-closed.branch [
+        inl way ↦
+          let new = way.borrow-remove.new in
+          let it = way.in-Some.field-0 in
+          let bounds = subst (λ (it : Option (ℕ × ℕ)). elim it [ Some it ↦ (it.0 ≤ it.1) × (it.1 < limit) | None ↦ Unit {0} ])
+            way.in-Some.is known.closed.ensures.holds in
+          let kept = way.remove.ensures.kept in
+          let fits = bounded_by_keys limit new kept λ key high.
+            grind_qf only (past_limit limit runs key old_fit high, high, bounds.1, way.remove.ensures.cuts key) in
+          subst Both (sym way.self-runs-is) (kept, fits)
+        | inr way ↦ subst Both (sym way.self-runs-is) (inv.kept, inv.fits)
+      ] in
+      record { kept = both.0; fits = both.1 }
+
+  pub runs-impl-Runs-V-overlapping-returns-clause-all : runs-impl-Runs-V-overlapping-returns-clause-all-goal {𝓁}
+  runs-impl-Runs-V-overlapping-returns-clause-all generics known =
+      let map = known.fields_of-self.map in
+      let inv = known.invariant_of-self in
+      let kept : Kept map = (inv.sorted, inv.disjoint, inv.bounded) in
+      let first = known.args.first in
+      let last = known.args.last in
+      let begin = known.after-match-at_or_before.begin in
+      let ordered = known.requires.ordered in
+      let begins : (begin ≤ last) × Begins first begin map = elim known.after-match-at_or_before.branch [
+        inl way ↦
+          let it = way.in-Some.field-0 in
+          let found = subst (Before first map) way.in-Some.is known.at_or_before.ensures.found in
+          let begins = begins_at_run first it.0.now it.1.now map kept found way.if-at_or_before-first.is in
+          (grind_qf only (found.1, ordered, way.begin-is),
+            subst (λ (begin : ℕ). Begins first begin map) (sym way.begin-is) begins)
+        | inr way ↦ (grind_qf only (ordered, way.begin-is), subst (λ (begin : ℕ). Begins first begin map) (sym way.begin-is)
+          (elim way.not-in-Some.branch [
+            inl none ↦ begins_before_all first map kept (subst (Before first map) none.in-None.is known.at_or_before.ensures.found)
+            | inr some_run ↦
+              let it = some_run.in-Some.field-0 in
+              let found = subst (Before first map) some_run.in-Some.is known.at_or_before.ensures.found in
+              begins_past_run first it.0.now it.1.now map kept found some_run.if-at_or_before-first.is
+          ]))
+      ] in
+      let all = known.range.ensures.all ∙ two_sided begin last map begins.0 ∙ walks first begin last map kept.0 begins.1 in
+      grind_qf only (all, known.fields_of-self.is)
+
+  pub runs-impl-Runs-V-iter-returns-clause-all : runs-impl-Runs-V-iter-returns-clause-all-goal {𝓁}
+  runs-impl-Runs-V-iter-returns-clause-all generics known =
+      let all = known.range.ensures.all ∙ in_all known.fields_of-self.map in
+      grind_qf only (all, known.fields_of-self.is)
+
+  pub runs-impl-Clone-for-Runs-V-clone-invariant_of-result : runs-impl-Clone-for-Runs-V-clone-invariant_of-result-goal {𝓁}
+  runs-impl-Clone-for-Runs-V-clone-invariant_of-result generics known =
+      let same = known.clone.ensures.value.1 same λ original clone both. λ i. (both.0 i, generics.V-Clone-exact (Unit {𝓁}) original.1 clone.1 both.1 i) in
+      let inv = known.invariant_of-self in
+      let Both : Runs generics.V.Value → Type 0 = λ runs. Kept runs × NonAdjacent generics.V-PartialEq.eq runs in
+      let both = subst Both (sym same) ((inv.sorted, inv.disjoint, inv.bounded), inv.non_adjacent) in
+      record { sorted = both.0.0; disjoint = both.0.1; bounded = both.0.2; non_adjacent = both.1 }
+
+  pub runs-impl-Clone-for-Runs-V-clone-returns : runs-impl-Clone-for-Runs-V-clone-returns-goal {𝓁}
+  runs-impl-Clone-for-Runs-V-clone-returns generics known =
+      let same = known.clone.ensures.value.1 same λ original clone both. λ i. (both.0 i, generics.V-Clone-exact (Unit {𝓁}) original.1 clone.1 both.1 i) in
+      grind_qf only (same, known.fields_of-self.is)

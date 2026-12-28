@@ -8,9 +8,9 @@
 # libmoq's lint compiles the C doc samples. The files Rust reads outside rs/,
 # which sh/rs/reads.sh lists and select.test.py holds this scope to, come
 # last: the relay's configs, unit, and NixOS module, the pages their
-# specs are checked against, the scripts the tests run, and the vectors the
-# tests share with JS and the docs.
-module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.rustfmt\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|doc/bin/cli/|doc/bin/(cli|relay/(config|http))\.md$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$)' \
+# specs are checked against, the scripts the tests run, the vectors the
+# tests share with JS and the docs, and the Rattle crates' parity scripts and cases.
+module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.rustfmt\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|doc/bin/cli/|doc/bin/(cli|relay/(config|http))\.md$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|rattle/parity/(src/.*\.rt|mir/cases\.txt)$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Separate target directories keep Cargo's lock out of the test lane.
 module rs_doc "${scope[rs]}" tools='cargo jq python3' compiles=check lane=rust parallel=rs_doc strict memo

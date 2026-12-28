@@ -1,0 +1,42 @@
+# Every other crate here. No crate uses this one.
+deps = ["kio", "kixel_net", "kixel_route", "kixel_relay", "kixel_node", "moq_coding", "rangemap", "slab_store"]
+
+# The Rust that `snek rs` makes of its MIR, for the tests beside it.
+[rs]
+# What safe Rust can call.
+exports = [
+    "parity::ranges::before_mut_cases",
+    "parity::coding_cases",
+    "parity::drain_cases",
+    "parity::hub_cases",
+    "parity::mesh_cases",
+    "parity::ranges::rangemap_cases",
+    "parity::request_cases",
+    "parity::slab::store_cases",
+    "parity::tree_cases",
+    "slab_store::store::impl-SliceRef::len",
+    "slab_store::store::impl-StreamSlab::allocated",
+    "slab_store::store::impl-StreamSlab::append",
+    "slab_store::store::impl-StreamSlab::append_whole",
+    "slab_store::store::impl-StreamSlab::extend",
+    "slab_store::store::impl-StreamSlab::get",
+    "slab_store::store::impl-StreamSlab::new",
+    "slab_store::store::impl-StreamSlab::publish",
+    "slab_store::store::impl-StreamSlab::release",
+    "slab_store::store::impl-StreamSlab::slice",
+    "slab_store::store::impl-StreamSlab::tail",
+    "slab_store::store::impl-StreamSlab::trim",
+]
+
+# What Rattle's interpreter runs, for the tests to compare.
+interpreted = [
+    "parity::ranges::before_mut_cases",
+    "parity::coding_cases",
+    "parity::drain_cases",
+    "parity::hub_cases",
+    "parity::mesh_cases",
+    "parity::ranges::rangemap_cases",
+    "parity::request_cases",
+    "parity::slab::store_cases",
+    "parity::tree_cases",
+]

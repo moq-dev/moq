@@ -1,0 +1,451 @@
+//! What a neighbour that exchanges no routes asked for and has yet to be told: worked off as it reads, so asking costs
+//! nothing beyond the edit.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use kixel_net::{Identity, Path};
+use kixel_route::prefix::reshaped;
+use kixel_route::{Broadcast, Clear, Edit, Error, Key, Msg, Queued};
+
+use crate::index::remove_region;
+use crate::router::Router;
+
+/// What answers one neighbour's edits.
+#[derive(Clone, Drop, Default)]
+pub struct Backlog {
+    /// What answers the edits in effect, in order.
+    fills: VecDeque<Fill>,
+    /// The edits behind them, oldest first: each takes effect once everything before it is told, so its marker follows the
+    /// SYNCED of the last.
+    edits: VecDeque<(Edit, Moves)>,
+    /// What it asks for once every one of `edits` takes effect, while there are any.
+    projected: BTreeSet<Path>,
+}
+
+impl Backlog {
+    fn is_empty(&self) -> bool {
+        self.fills.is_empty() && self.edits.is_empty()
+    }
+
+    /// The most steps that [`Router::advance`] takes to work it off, where none is cut short.
+    fn steps(&self) -> usize {
+        let mut steps = self.fills.len().saturating_mul(2);
+        for (edit, _) in self.edits.iter() {
+            let passes = edit.remove.len().saturating_add(edit.add.len()).saturating_mul(2);
+            steps = steps.saturating_add(passes).saturating_add(1);
+        }
+        steps
+    }
+}
+
+/// What an edit of a neighbour's prefixes leaves told.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Moves {
+    /// Both sides drop what the removed prefixes covered ([`Router::edit`]).
+    Afresh,
+    /// What both sides of the edit show stays told ([`Router::reshape`]).
+    InPlace,
+}
+
+/// The claims an edit has a neighbour told or no longer told under one of its prefixes, partway through.
+#[derive(Clone, Drop)]
+struct Fill {
+    prefix: Path,
+    /// The prefixes on the other side of the edit: what they read alike stays as it was told.
+    other: Arc<BTreeSet<Path>>,
+    pass: Pass,
+    /// The last broadcast of `pass` visited, by where it is filed.
+    after: Option<Broadcast>,
+    /// A later edit removed the prefix: nothing more is told of it but its SYNCED.
+    retired: bool,
+}
+
+/// Adds a fill for each of `prefixes`, which begins with `pass`.
+fn file(fills: &mut VecDeque<Fill>, prefixes: &[Path], other: &Arc<BTreeSet<Path>>, pass: Pass) {
+    for prefix in prefixes {
+        fills.push_back(Fill { prefix: prefix.clone(), other: other.clone(), pass, after: None, retired: false });
+    }
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Pass {
+    /// End what a removed prefix alone showed.
+    Shed,
+    /// Tell what is filed at or below an added prefix.
+    Inside,
+    /// Tell what is filed above an added prefix, then its SYNCED.
+    Above,
+}
+
+fn set_of(paths: &[Path]) -> BTreeSet<Path> {
+    let mut set = BTreeSet::new();
+    for path in paths {
+        set.insert(path.clone());
+    }
+    set
+}
+
+/// Adds the first `limit` broadcasts filed at `entries` past `after`, by path and Identity.
+fn rest<V>(
+    due: &mut BTreeSet<Broadcast>,
+    entries: Vec<(&Path, &BTreeMap<Identity, V>)>,
+    after: Option<&Broadcast>,
+    limit: usize,
+) {
+    let mut left = limit;
+    for (path, claims) in entries {
+        let mut from: Bound<&Identity> = Bound::Unbounded;
+        if let Some((last, identity)) = after {
+            if *last == *path {
+                from = Bound::Excluded(identity);
+            }
+        }
+        for (identity, _) in claims.range((from, Bound::Unbounded)) {
+            if left == 0 {
+                return;
+            }
+            due.insert((path.clone(), identity.clone()));
+            left = left.saturating_sub(1);
+        }
+    }
+}
+
+impl Router {
+    /// `peer` edited what it asks this node for. The edit takes effect behind the marker this node sends first: both
+    /// sides drop what the removed prefixes covered there, and what the added prefixes cover follows, closed by SYNCED
+    /// for each. A routing neighbour asks for the whole tree or nothing, since it forwards for every node behind it.
+    pub fn edit(&mut self, peer: Key, edit: Edit) -> Result<(), Error> {
+        self.take_edit(peer, edit)?;
+        self.fill_all(peer);
+        Ok(())
+    }
+
+    /// [`Router::edit`], leaving what the peer is told to [`Router::fill`].
+    pub(crate) fn take_edit(&mut self, peer: Key, edit: Edit) -> Result<(), Error> {
+        // What changed before the edit is told before it.
+        self.catch_up();
+        let Some(state) = self.peers.get_mut(&peer) else { return Err(Error::UnknownNeighbor) };
+        if state.routing().is_none() {
+            return self.defer(peer, edit, Moves::Afresh);
+        }
+        let was_empty = state.asks.is_empty();
+        edit.apply(&mut state.asks, true)?;
+        let is_empty = state.asks.is_empty();
+        let mut edited = Queued::new(Msg::Edited);
+        if !was_empty && is_empty {
+            edited.clear = Clear::Routes;
+            // Both sides drop the routes at the marker.
+            self.routing.remove(&peer);
+            self.fresh.remove(&peer);
+            self.unsend_all(peer);
+        }
+        self.out.push((peer, edited));
+        if was_empty && !is_empty {
+            self.routing.insert(peer);
+            self.fresh.insert(peer);
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// Edit in place what `peer` asks this node for, as the node reading for it does when what it may be shown changes.
+    /// Unlike [`Router::edit`], neither side drops anything: what the removed and added prefixes both show stays told,
+    /// and `peer` is told only what reads otherwise, behind an `Edited` where it takes effect, then `Synced` for each
+    /// added prefix. The work grows with what changed and the claims at its boundaries, never with what both sides show.
+    pub fn reshape(&mut self, peer: Key, edit: Edit) -> Result<(), Error> {
+        self.take_reshape(peer, edit)?;
+        self.fill_all(peer);
+        Ok(())
+    }
+
+    /// [`Router::reshape`], leaving what the peer is told to [`Router::fill`].
+    pub fn take_reshape(&mut self, peer: Key, edit: Edit) -> Result<(), Error> {
+        self.catch_up();
+        let Some(state) = self.peers.get(&peer) else { return Err(Error::UnknownNeighbor) };
+        if state.routing().is_some() {
+            return Err(Error::Partial);
+        }
+        self.defer(peer, edit, Moves::InPlace)
+    }
+
+    /// Put `edit` of what `peer`, an endpoint or scoped neighbour, asks for in effect once it was told everything the edits
+    /// before it ask for.
+    ///
+    /// It queues the edit's marker at most, however many prefixes the edit adds and however many claims stand above them.
+    fn defer(&mut self, peer: Key, edit: Edit, moves: Moves) -> Result<(), Error>
+        ensures { length self.new.out ≤ length self.old.out + 1 }
+    {
+        let Some(state) = self.peers.get_mut(&peer) else { return Err(Error::UnknownNeighbor) };
+        if state.backlog.is_empty() {
+            edit.apply(&mut state.asks, false)?;
+            self.begin(peer, edit, moves);
+            return Ok(());
+        }
+        let backlog = &mut state.backlog;
+        if backlog.edits.is_empty() {
+            let mut projected = state.asks.clone();
+            edit.apply(&mut projected, false)?;
+            backlog.projected = projected;
+        } else {
+            edit.apply(&mut backlog.projected, false)?;
+        }
+        // Both sides drop what it covers at the marker, so the rest is never told.
+        if moves == Moves::Afresh {
+            let removed = set_of(&edit.remove);
+            for fill in backlog.fills.iter_mut() {
+                if fill.pass != Pass::Shed && removed.contains(&fill.prefix) {
+                    fill.retired = true;
+                }
+            }
+        }
+        backlog.edits.push_back((edit, moves));
+        Ok(())
+    }
+
+    /// `edit`, already applied to what `peer` asks for, takes effect here: its marker goes out, and what it changes is left
+    /// to [`Router::fill`].
+    fn begin(&mut self, peer: Key, edit: Edit, moves: Moves)
+        ensures { length self.new.out ≡ length self.old.out + 1 }
+    {
+        let removed = Arc::new(set_of(&edit.remove));
+        let added = Arc::new(set_of(&edit.add));
+        if moves == Moves::Afresh {
+            self.untell(peer, &edit.remove);
+        }
+        // Added first, so a filing both sides lie below keeps what it was resolved to.
+        'added: for prefix in edit.add.iter() {
+            if !removed.contains(prefix) {
+                self.index(prefix, peer);
+            }
+        }
+        'removed: for prefix in edit.remove.iter() {
+            if !added.contains(prefix) {
+                self.unask(prefix, peer);
+            }
+        }
+        let mut fills = VecDeque::new();
+        let mut edited = Queued::new(Msg::Edited);
+        match moves {
+            Moves::InPlace => {
+                // Of what it asked for before, only a removed prefix can overlap an added one, and the reverse, so what
+                // both sides read alike lies strictly below the other side's edit. What it is no longer shown goes first,
+                // so a peer at its cap has room for what arrives.
+                file(&mut fills, &edit.remove, &added, Pass::Shed);
+                file(&mut fills, &edit.add, &removed, Pass::Inside);
+            }
+            Moves::Afresh => {
+                // As the edit names them, not as the sets differ: a prefix removed and added again is another prefix to the
+                // peer, which dropped what the first one covered, so an added one reads all of its own.
+                file(&mut fills, &edit.add, &Arc::new(BTreeSet::new()), Pass::Inside);
+                if !edit.remove.is_empty() {
+                    edited.clear = Clear::Prefixes(edit.remove);
+                }
+            }
+        }
+        self.out.push((peer, edited));
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.backlog.fills = fills;
+        }
+    }
+
+    /// Both sides drop what `prefixes` covered of what `peer` was told.
+    fn untell(&mut self, peer: Key, prefixes: &[Path])
+        ensures { self.new.out ≡ self.old.out }
+    {
+        let Some(state) = self.peers.get_mut(&peer) else { return };
+        for prefix in prefixes {
+            for (_, told) in remove_region(&mut state.told, prefix) {
+                for told in told.values() {
+                    if told.broader() {
+                        state.presented = state.presented.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        self.recounted.insert(peer);
+    }
+
+    /// Whether `peer` asked for something it has yet to be told ([`Router::fill`]).
+    pub fn filling(&self, peer: Key) -> bool {
+        match self.peers.get(&peer) {
+            Some(state) => !state.backlog.is_empty(),
+            None => false,
+        }
+    }
+
+    /// Tell `peer` more of what it asked for, visiting about `limit` claims, and take what is queued for it alone, in order.
+    pub fn fill(&mut self, peer: Key, limit: usize) -> Vec<Queued> {
+        self.catch_up();
+        self.work_off(peer, limit);
+        let mut mine = Vec::new();
+        for (to, queued) in std::mem::take(&mut self.out) {
+            if to == peer {
+                mine.push(queued);
+            } else {
+                self.out.push((to, queued));
+            }
+        }
+        mine
+    }
+
+    /// Take steps of `peer`'s backlog until they visited about `limit` claims.
+    fn work_off(&mut self, peer: Key, limit: usize)
+        ensures { length self.new.out ≤ length self.old.out + 2 * limit }
+    {
+        let mut left = limit;
+        'steps: while left > 0 {
+            if !self.filling(peer) {
+                return;
+            }
+            left = left.saturating_sub(self.advance(peer, left));
+        }
+    }
+
+    /// Tell `peer` everything it asked for.
+    pub(crate) fn fill_all(&mut self, peer: Key) {
+        let steps = match self.peers.get(&peer) {
+            Some(state) => state.backlog.steps(),
+            None => 0,
+        };
+        for _ in 0..steps {
+            if !self.filling(peer) {
+                return;
+            }
+            self.advance(peer, u32::MAX as usize);
+        }
+    }
+
+    /// Take each endpoint and scoped neighbour whose count changed since the last call, with how many claims broader than
+    /// one of its prefixes it is told, one counted once for each such prefix: what it makes this node hold beyond the claims
+    /// themselves.
+    pub fn presented(&mut self) -> Vec<(Key, usize)> {
+        let mut counts = Vec::new();
+        for peer in std::mem::take(&mut self.recounted) {
+            if let Some(state) = self.peers.get(&peer) {
+                counts.push((peer, state.presented));
+            }
+        }
+        counts
+    }
+
+    /// Take one step of `peer`'s backlog, visiting at most `limit` claims. Returns how many it visited, or 1 for a step that
+    /// visits none.
+    fn advance(&mut self, peer: Key, limit: usize) -> usize
+        requires { 1 ≤ limit }
+        ensures { 1 ≤ result }
+        ensures told { length self.new.out ≤ length self.old.out + 2 * result }
+        ensures bounded { length self.new.out ≤ length self.old.out + 2 * limit }
+    {
+        let Some(state) = self.peers.get_mut(&peer) else { return 1 };
+        let Some(mut fill) = state.backlog.fills.pop_front() else {
+            let Some((edit, moves)) = state.backlog.edits.pop_front() else { return 1 };
+            if state.backlog.edits.is_empty() {
+                state.backlog.projected = BTreeSet::new();
+            }
+            let cost = edit.remove.len().saturating_add(edit.add.len()).saturating_add(1);
+            // It was checked as it arrived, so it applies.
+            if edit.apply(&mut state.asks, false).is_ok() {
+                self.begin(peer, edit, moves);
+            }
+            return cost;
+        };
+        let due = if fill.retired { Vec::new() } else { self.due(peer, &fill, limit) };
+        let visited = due.len();
+        'due: for broadcast in due.iter() {
+            match fill.pass {
+                // Presented at the prefix itself.
+                Pass::Above => self.export(peer, &fill.prefix, &broadcast.1),
+                Pass::Inside => {
+                    self.rank_all(broadcast);
+                    self.export(peer, &broadcast.0, &broadcast.1);
+                }
+                Pass::Shed => self.export(peer, &broadcast.0, &broadcast.1),
+            }
+        }
+        if visited >= limit {
+            if let Some(last) = due.last() {
+                fill.after = Some(last.clone());
+            }
+        } else {
+            match fill.pass {
+                Pass::Inside => {
+                    fill.after = None;
+                    fill.pass = Pass::Above;
+                }
+                Pass::Shed => return if visited == 0 { 1 } else { visited },
+                Pass::Above => {
+                    self.out.push((peer, Queued::new(Msg::Synced(fill.prefix))));
+                    return if visited == 0 { 1 } else { visited };
+                }
+            }
+        }
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.backlog.fills.push_front(fill);
+        }
+        if visited == 0 { 1 } else { visited }
+    }
+
+    /// The next broadcasts `fill` visits for `peer`, by where each is filed, at most `limit`: every one, claimed or a lost
+    /// one waiting out the debounce, that reads otherwise than on the other side of the edit. One that changes meanwhile is
+    /// told as it does.
+    fn due(&self, peer: Key, fill: &Fill, limit: usize) -> Vec<Broadcast>
+        ensures { length result ≤ limit }
+    {
+        let mut all: BTreeSet<Broadcast> = BTreeSet::new();
+        let after = fill.after.as_ref();
+        let from: Option<&Path> = match after {
+            Some((path, _)) => Some(path),
+            None => None,
+        };
+        let (prefix, other) = (&fill.prefix, &*fill.other);
+        // Each path has a claim to visit, but for the first, whose last may have been visited.
+        let paths = limit.saturating_add(1);
+        match fill.pass {
+            Pass::Shed => {
+                if let Some(state) = self.peers.get(&peer) {
+                    rest(&mut all, reshaped(&state.told, prefix, other, from, paths), after, limit);
+                }
+            }
+            Pass::Inside => {
+                rest(&mut all, reshaped(&self.claimants, prefix, other, from, paths), after, limit);
+                rest(&mut all, reshaped(&self.gone, prefix, other, from, paths), after, limit);
+            }
+            Pass::Above => {
+                // Asked for before, it presents the same claims there as it did.
+                if !other.contains(prefix) {
+                    rest(&mut all, above(&self.claimants, prefix, from), after, limit);
+                    rest(&mut all, above(&self.gone, prefix, from), after, limit);
+                }
+            }
+        }
+        let mut due = Vec::new();
+        'all: for broadcast in all {
+            if due.len() >= limit {
+                break;
+            }
+            due.push(broadcast);
+        }
+        due
+    }
+}
+
+/// The entries of `map` strictly above `prefix`, from the path `from` on.
+fn above<'a, V>(map: &'a BTreeMap<Path, V>, prefix: &Path, from: Option<&Path>) -> Vec<(&'a Path, &'a V)> {
+    let mut found = Vec::new();
+    for head in prefix.heads() {
+        if head.len() >= prefix.len() {
+            continue;
+        }
+        if let Some(from) = from {
+            if head.len() < from.len() {
+                continue;
+            }
+        }
+        if let Some(entry) = map.get_key_value(head) {
+            found.push(entry);
+        }
+    }
+    found
+}

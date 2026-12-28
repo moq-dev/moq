@@ -1,0 +1,13 @@
+//! What every moq-net wire message is made of: varints, the encoder and the decoder, error codes, and times.
+//!
+//! It knows no protocol version: a crate for one brings its messages, and what only its registry names.
+
+#![total]
+#![never_panics]
+
+pub mod coding;
+mod error;
+mod time;
+
+pub use error::{SessionError, StreamError};
+pub use time::{TimeOverflow, Timescale, Timestamp};

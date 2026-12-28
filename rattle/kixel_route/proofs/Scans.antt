@@ -1,0 +1,544 @@
+-- What a lookup of one path, or of all above it, says of a scan. No goal is cited here.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Scans ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, less_of_at_most, text_total
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, nat_cmp
+from Rattle.kixel_net.specs.Lemmas.Paths use
+    Has, head_within, itself_head, within_head, starts_front, starts_split, text_is, text_itself, under_front, under_split
+from Rattle.kixel_net.specs.Path use
+    floor, heads, heads_on, starts, text_cmp, under, within
+from Rattle.kixel_net.types use path-Path as Path
+from Rattle.kixel_route.specs.Prefix use
+    Climbs, any_between, any_covers, any_within, first_in, is_in, is_reshaped, is_skipped, is_some_in, is_text,
+    looks_up, scan_at, scan_below, scan_except, scan_reshaped, scan_within
+from Rattle.paths.specs use bare, escapes
+from Rattle.std.specs.Collections.BTree use Each, has, lookup, lookup_key, pick
+from RattleGenerated.Prelude use None, Option, Some, inl, inr
+from native.Bool use eqb, ltb
+from native.List use length, lengths
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Text : Type 0
+Text = List ℕ
+
+abbrev Set : Type 0
+Set = List (Path × Unit {0})
+
+-- ---- How a text sorts beside those below it
+
+same-text : (one other : Text) → text_cmp one other ≡ Equal → one ≡ other
+same-text one other is = same_if_list_cmp nat_cmp one other is (λ x y e. grind only e)
+
+itself : (text : Text) → text_cmp text text ≡ Equal
+itself text = equals_itself text_total text
+
+before-longer : (front : Text) (byte : ℕ) (rest : Text) → text_cmp front (front ++ byte ∷ rest) ≡ Less
+before-longer [] byte rest = refl
+before-longer (x ∷ front) byte rest = grind (before-longer front byte rest)
+
+pub under-after : (above text : Text) → under above text ≡ true → text_cmp above text ≡ Less
+under-after [] [] is = absurd (grind only is)
+under-after [] (x ∷ text) is = refl
+under-after (x ∷ above) text is =
+    let (rest, split, _) = under_split x above text is in
+    ap (text_cmp (x ∷ above)) split ∙ before-longer (x ∷ above) 47 rest
+
+pub under-longer : (above text : Text) → under above text ≡ true → length above < length text
+under-longer [] [] is = absurd (grind only is)
+under-longer [] (x ∷ text) is = grind only (lengths)
+under-longer (x ∷ above) text is =
+    let (rest, split, _) = under_split x above text is in
+    grind only (split, lengths)
+
+not-under-itself : (text : Text) → under text text ≡ false
+not-under-itself text = by (under text text) refl
+  where
+    by : (it : Bool) → under text text ≡ it → under text text ≡ false
+    by false is = is
+    by true is = absurd (grind only (under-after text text is, itself text))
+
+later : (one two three : Text) → text_cmp one two ≡ Less → text_cmp two three ≡ Less → text_cmp one three ≡ Less
+later one two three first second = less_of_at_most text_total one two three (λ is. grind only (first, is)) second
+
+-- What sorts before a path is neither it nor below it.
+missed : (above text : Text) → text_cmp above text ≡ Greater
+    → (is_text above text ≡ false) × (under above text ≡ false)
+missed above text late = (one (is_text above text) refl, two (under above text) refl)
+  where
+    one : (it : Bool) → is_text above text ≡ it → is_text above text ≡ false
+    one false is = is
+    one true is = absurd (grind only (late, ap (text_cmp above) (text_is above text is), itself above))
+    two : (it : Bool) → under above text ≡ it → under above text ≡ false
+    two false is = is
+    two true is = absurd (grind only (late, under-after above text is))
+
+not-same : (above text : Text) → text_cmp above text ≡ Less → is_text above text ≡ false
+not-same above text up = by (is_text above text) refl
+  where
+    by : (it : Bool) → is_text above text ≡ it → is_text above text ≡ false
+    by false is = is
+    by true is = absurd (grind only (up, ap (text_cmp above) (text_is above text is), itself above))
+
+-- ---- One path
+
+mod _ {V : Type 0} where
+  abbrev After : Text → List (Path × V) → Type 0
+  After above list = Each (λ (it : Path × V). text_cmp above it.0.text ≡ Less) list
+
+  after-all : (above : Text) (first : Path × V) (rest : List (Path × V)) → text_cmp above first.0.text ≡ Less
+      → After first.0.text rest → After above rest
+  after-all above first [] up more = tt
+  after-all above first (it ∷ rest) up more =
+      (later above first.0.text it.0.text up more.0, after-all above first rest up more.1)
+
+  -- After a path, no entry is at it.
+  none-at : (above : Text) (list : List (Path × V)) → After above list
+      → (scan_at above list ≡ []) × (scan_within above list ≡ scan_below above list)
+  none-at above [] up = (refl, refl)
+  none-at above (first ∷ rest) up =
+      let more = none-at above rest up.1 in
+      let other = not-same above first.0.text up.0 in
+      (grind only (other, more.0), grind only (other, more.1))
+
+  pub within-is : (above : Text) (list : List (Path × V)) → Climbs list
+      → scan_within above list ≡ scan_at above list ++ scan_below above list
+  within-is above [] up = refl
+  within-is above (first ∷ rest) up = by (within-is above rest up.1) (text_cmp above first.0.text) refl
+    where
+      by : scan_within above rest ≡ scan_at above rest ++ scan_below above rest
+          → (it : Ordering) → text_cmp above first.0.text ≡ it
+          → scan_within above (first ∷ rest) ≡ scan_at above (first ∷ rest) ++ scan_below above (first ∷ rest)
+      by more Less is =
+          let none = none-at above (first ∷ rest) (is, after-all above first rest is up.0) in
+          none.1 ∙ ap (λ it. it ++ scan_below above (first ∷ rest)) (sym none.0)
+      by more Greater is = let miss = missed above first.0.text is in grind only (miss.0, miss.1, more)
+      by more Equal is =
+          let same : above ≡ first.0.text = same-text above first.0.text is in
+          let none = none-at above rest (subst (λ it. After it rest) (sym same) up.0) in
+          let here : is_text above first.0.text ≡ true = ap (is_text above) (sym same) ∙ text_itself above in
+          let off : under above first.0.text ≡ false = ap (under above) (sym same) ∙ not-under-itself above in
+          grind only (here, off, none.0, none.1)
+
+  -- A lookup finds the entry there.
+  abbrev pub entry_of : Option Path → Option V → List (Path × V)
+  entry_of (Some key) (Some value) = [ (key, value) ]
+  entry_of _ _ = []
+
+  pub lookup-at : (at : Text) (query : Path → Ordering) → ((it : Path) → query it ≡ text_cmp at it.text)
+      → (list : List (Path × V)) → Climbs list → entry_of (lookup_key query list) (lookup query list) ≡ scan_at at list
+  lookup-at at query asks [] up = refl
+  lookup-at at query asks (first ∷ rest) up = by (lookup-at at query asks rest up.1) (text_cmp at first.0.text) refl
+    where
+      by : entry_of (lookup_key query rest) (lookup query rest) ≡ scan_at at rest
+          → (it : Ordering) → text_cmp at first.0.text ≡ it
+          → entry_of (lookup_key query (first ∷ rest)) (lookup query (first ∷ rest)) ≡ scan_at at (first ∷ rest)
+      by more Less is =
+          let none = none-at at (first ∷ rest) (is, after-all at first rest is up.0) in
+          grind only (asks first.0, is, none.0)
+      by more Greater is = grind only (asks first.0, is, (missed at first.0.text is).0, more)
+      by more Equal is =
+          let same : at ≡ first.0.text = same-text at first.0.text is in
+          let none = none-at at rest (subst (λ it. After it rest) (sym same) up.0) in
+          let here : is_text at first.0.text ≡ true = ap (is_text at) (sym same) ∙ text_itself at in
+          grind only (asks first.0, is, here, none.0)
+
+  pub key-is : (at : Text) (query : Path → Ordering) → ((it : Path) → query it ≡ text_cmp at it.text)
+      → (list : List (Path × V)) (key : Path) → lookup_key query list ≡ Some key → at ≡ key.text
+  key-is at query asks [] key is = absurd (grind only is)
+  key-is at query asks (first ∷ rest) key is = by (key-is at query asks rest key) (query first.0) refl
+    where
+      by : (lookup_key query rest ≡ Some key → at ≡ key.text) → (it : Ordering) → query first.0 ≡ it → at ≡ key.text
+      by more Less cmp = absurd (grind only (cmp, is))
+      by more Greater cmp = more (grind only (cmp, is))
+      by more Equal cmp =
+          let same : at ≡ first.0.text = same-text at first.0.text (sym (asks first.0) ∙ cmp) in
+          let key_is : first.0 ≡ key = grind only (cmp, is) in
+          same ∙ ap (λ (it : Path). it.text) key_is
+
+pub has-is : (at : Text) (set : Set) → Climbs set → has (looks_up at) set ≡ is_in at set
+has-is at [] up = refl
+has-is at (first ∷ rest) up = by (has-is at rest up.1) (text_cmp at first.0.text) refl
+  where
+    none : (rest : Set) → Each (λ (it : Path × Unit {0}). text_cmp at it.0.text ≡ Less) rest → is_in at rest ≡ false
+    none [] up = refl
+    none (it ∷ rest) up = grind only (not-same at it.0.text up.0, none rest up.1)
+    by : has (looks_up at) rest ≡ is_in at rest → (it : Ordering) → text_cmp at first.0.text ≡ it
+        → has (looks_up at) (first ∷ rest) ≡ is_in at (first ∷ rest)
+    by more Less is = grind only (is, not-same at first.0.text is, none rest (after-all at first rest is up.0))
+    by more Greater is = grind only (is, (missed at first.0.text is).0, more)
+    by more Equal is =
+        let here : is_text at first.0.text ≡ true = ap (is_text at) (sym (same-text at first.0.text is)) ∙ text_itself at in
+        grind only (is, here)
+
+-- ---- All above a path
+
+mod _ {A : Type 0} where
+  abbrev pub All : (A → Bool) → Bool → List A → Type 0
+  All test is list = (it : A) → Has it list → test it ≡ is
+
+in-within : (at text : Text) (set : Set) → is_in at set ≡ true → within at text ≡ true → any_within set text ≡ true
+in-within at text [] is on = absurd (grind only is)
+in-within at text (first ∷ rest) is on = by (λ is. in-within at text rest is on) (is_text at first.0.text) refl
+  where
+    by : (is_in at rest ≡ true → any_within rest text ≡ true) → (it : Bool) → is_text at first.0.text ≡ it → any_within (first ∷ rest) text ≡ true
+    by more true same =
+        let here : within first.0.text text ≡ true = ap (λ it. within it text) (sym (text_is at first.0.text same)) ∙ on in
+        grind only here
+    by more false other = grind only (more (grind only (is, other)))
+
+within-in : (text : Text) (set : Set) → any_within set text ≡ true → (at : Text) × (within at text ≡ true) × (is_in at set ≡ true)
+within-in text [] is = absurd (grind only is)
+within-in text (first ∷ rest) is = by (within-in text rest) (within first.0.text text) refl
+  where
+    by : (any_within rest text ≡ true → (at : Text) × (within at text ≡ true) × (is_in at rest ≡ true))
+        → (it : Bool) → within first.0.text text ≡ it
+        → (at : Text) × (within at text ≡ true) × (is_in at (first ∷ rest) ≡ true)
+    by more true on = (first.0.text, on, grind only (text_itself first.0.text))
+    by more false off =
+        let (at, on, has) = more (grind only (is, off)) in
+        (at, on, grind only has)
+
+covers-in : (text : Text) (set : Set) → any_covers set text ≡ true
+    → (at : Text) × (under at text ≡ true) × (is_in at set ≡ true)
+covers-in text [] is = absurd (grind only is)
+covers-in text (first ∷ rest) is = by (covers-in text rest) (under first.0.text text) refl
+  where
+    by : (any_covers rest text ≡ true → (at : Text) × (under at text ≡ true) × (is_in at rest ≡ true))
+        → (it : Bool) → under first.0.text text ≡ it
+        → (at : Text) × (under at text ≡ true) × (is_in at (first ∷ rest) ≡ true)
+    by more true on = (first.0.text, on, grind only (text_itself first.0.text))
+    by more false off =
+        let (at, on, has) = more (grind only (is, off)) in
+        (at, on, grind only has)
+
+in-covers : (at text : Text) (set : Set) → is_in at set ≡ true → under at text ≡ true → any_covers set text ≡ true
+in-covers at text [] is on = absurd (grind only is)
+in-covers at text (first ∷ rest) is on = by (in-covers at text rest) (is_text at first.0.text) refl
+  where
+    by : (is_in at rest ≡ true → under at text ≡ true → any_covers rest text ≡ true)
+        → (it : Bool) → is_text at first.0.text ≡ it → any_covers (first ∷ rest) text ≡ true
+    by more true same =
+        let here : under first.0.text text ≡ true = ap (λ it. under it text) (sym (text_is at first.0.text same)) ∙ on in
+        grind only here
+    by more false other = grind only (more (grind only (is, other)) on)
+
+skips-in : (above text : Text) (set : Set) → is_skipped above set text ≡ true
+    → (at : Text) × (under above at ≡ true) × (under at text ≡ true) × (is_in at set ≡ true)
+skips-in above text [] is = absurd (grind only is)
+skips-in above text (first ∷ rest) is =
+    by (skips-in above text rest) (under above first.0.text) (under first.0.text text) refl refl
+  where
+    more : ((at : Text) × (under above at ≡ true) × (under at text ≡ true) × (is_in at rest ≡ true))
+        → (at : Text) × (under above at ≡ true) × (under at text ≡ true) × (is_in at (first ∷ rest) ≡ true)
+    more (at, low, on, has) = (at, low, on, grind only has)
+    by : (is_skipped above rest text ≡ true
+          → (at : Text) × (under above at ≡ true) × (under at text ≡ true) × (is_in at rest ≡ true))
+        → (a b : Bool) → under above first.0.text ≡ a → under first.0.text text ≡ b
+        → (at : Text) × (under above at ≡ true) × (under at text ≡ true) × (is_in at (first ∷ rest) ≡ true)
+    by next true true low on = (first.0.text, low, on, grind only (text_itself first.0.text))
+    by next true false low on = more (next (grind only (is, low, on)))
+    by next false _ low on = more (next (grind only (is, low)))
+
+pub in-skips : (above at text : Text) (set : Set) → is_in at set ≡ true → under above at ≡ true → under at text ≡ true
+    → is_skipped above set text ≡ true
+in-skips above at text [] is low on = absurd (grind only is)
+in-skips above at text (first ∷ rest) is low on = by (in-skips above at text rest) (is_text at first.0.text) refl
+  where
+    by : (is_in at rest ≡ true → under above at ≡ true → under at text ≡ true → is_skipped above rest text ≡ true)
+        → (it : Bool) → is_text at first.0.text ≡ it → is_skipped above (first ∷ rest) text ≡ true
+    by more true same =
+        let one : under above first.0.text ≡ true = ap (under above) (sym (text_is at first.0.text same)) ∙ low in
+        let two : under first.0.text text ≡ true = ap (λ it. under it text) (sym (text_is at first.0.text same)) ∙ on in
+        grind only (one, two)
+    by more false other = grind only (more (grind only (is, other)) low on)
+
+is-false : (it : Bool) → (it ≡ true → ⊥) → it ≡ false
+is-false false not_so = refl
+is-false true not_so = absurd (not_so refl)
+
+abbrev pub is_found : Option Text → Bool
+is_found None = false
+is_found (Some _) = true
+
+first-has : (set : Set) (list : List Text) (at : Text) → first_in set list ≡ Some at
+    → Has at list × (has (looks_up at) set ≡ true)
+first-has set [] at is = absurd (grind only is)
+first-has set (first ∷ rest) at is = by (first-has set rest at) (has (looks_up first) set) refl
+  where
+    by : (first_in set rest ≡ Some at → Has at rest × (has (looks_up at) set ≡ true))
+        → (it : Bool) → has (looks_up first) set ≡ it → Has at (first ∷ rest) × (has (looks_up at) set ≡ true)
+    by more true on =
+        let same : at ≡ first = grind only (is, on) in
+        (inl same, ap (λ it. has (looks_up it) set) same ∙ on)
+    by more false off = let next = more (grind only (is, off)) in (inr next.0, next.1)
+
+first-none : (set : Set) (list : List Text) → first_in set list ≡ None → (at : Text) → Has at list
+    → has (looks_up at) set ≡ false
+first-none set [] is at has_it = absurd has_it
+first-none set (first ∷ rest) is at has_it = by (first-none set rest) (has (looks_up first) set) refl has_it
+  where
+    by : (first_in set rest ≡ None → (at : Text) → Has at rest → has (looks_up at) set ≡ false)
+        → (it : Bool) → has (looks_up first) set ≡ it → Has at (first ∷ rest) → has (looks_up at) set ≡ false
+    by more true on _ = absurd (grind only (is, on))
+    by more false off (inl same) = ap (λ it. has (looks_up it) set) same ∙ off
+    by more false off (inr next) = more (grind only (is, off)) at next
+
+-- The first of a path's heads that the set has says whether the path is within any of the set.
+pub first-within : (set : Set) (text : Text) → Climbs set → is_found (first_in set (heads text)) ≡ any_within set text
+first-within set text up = by (first_in set (heads text)) refl
+  where
+    by : (it : Option Text) → first_in set (heads text) ≡ it → is_found (first_in set (heads text)) ≡ any_within set text
+    by (Some at) is =
+        let found = first-has set (heads text) at is in
+        ap is_found is ∙ sym (in-within at text set (sym (has-is at set up) ∙ found.1) (head_within text at found.0))
+    by None is = ap is_found is ∙ sym (is-false (any_within set text) (λ on.
+        let (at, inside_it, inside) = within-in text set on in
+        let off = first-none set (heads text) is at (within_head text at inside_it) in
+        grind only (off, has-is at set up, inside)))
+
+-- ---- The first head is the shortest
+
+abbrev AtLeast : ℕ → List Text → Type 0
+AtLeast n list = Each (λ (it : Text). n ≤ length it) list
+
+abbrev Rises : List Text → Type 0
+Rises [] = Unit {0}
+Rises (first ∷ rest) = AtLeast (length first) rest × Rises rest
+
+at-least : (n m : ℕ) (list : List Text) → n ≤ m → AtLeast m list → AtLeast n list
+at-least n m [] fits all = tt
+at-least n m (first ∷ rest) fits all = (omega only (fits, all.0), at-least n m rest fits all.1)
+
+heads-rise : (escaping : Bool) (front text : Text)
+    → AtLeast (length front) (heads_on escaping front text) × Rises (heads_on escaping front text)
+heads-rise escaping [] [] = (tt, tt)
+heads-rise escaping (x ∷ front) [] = ((omega, tt), (tt, tt))
+heads-rise escaping front (byte ∷ text) =
+    let more = heads-rise (escapes escaping byte) (front ++ [ byte ]) text in
+    let longer : length front ≤ length (front ++ [ byte ]) = grind only lengths in
+    by (bare escaping byte) (heads_on (escapes escaping byte) (front ++ [ byte ]) text)
+      (at-least (length front) (length (front ++ [ byte ])) _ longer more.0) more.1
+  where
+    by : (it : Bool) (list : List Text) → AtLeast (length front) list → Rises list
+        → AtLeast (length front) (cond it (front ∷ list) list) × Rises (cond it (front ∷ list) list)
+    by true list all up = ((omega, all), (all, up))
+    by false list all up = (all, up)
+
+all-rise : (text : Text) → Rises (heads text)
+all-rise text = let more = heads-rise false [] text in (more.0, more.1)
+
+each-has : (n : ℕ) (list : List Text) (at : Text) → AtLeast n list → Has at list → n ≤ length at
+each-has n [] at all has_it = absurd has_it
+each-has n (first ∷ rest) at all (inl same) = grind only (all.0, same)
+each-has n (first ∷ rest) at all (inr more) = each-has n rest at all.1 more
+
+first-shortest : (set : Set) (list : List Text) (at other : Text) → Rises list → first_in set list ≡ Some at
+    → Has other list → has (looks_up other) set ≡ true → length at ≤ length other
+first-shortest set [] at other up is has_it on = absurd has_it
+first-shortest set (first ∷ rest) at other up is has_it on =
+    by (first-shortest set rest at other up.1) (has (looks_up first) set) refl has_it
+  where
+    by : (first_in set rest ≡ Some at → Has other rest → has (looks_up other) set ≡ true → length at ≤ length other)
+        → (it : Bool) → has (looks_up first) set ≡ it → Has other (first ∷ rest) → length at ≤ length other
+    by more true here (inl same) = grind only (is, here, same)
+    by more true here (inr next) =
+        let is_first : at ≡ first = grind only (is, here) in
+        let least = each-has (length first) rest other up.0 next in
+        grind only (is_first, least)
+    by more false off (inl same) = absurd (grind only (off, on, ap (λ it. has (looks_up it) set) same))
+    by more false off (inr next) = more (grind only (is, off)) next on
+
+-- ---- What a skip is
+
+starts-both : (start one text : Text) → starts start text ≡ true → starts one text ≡ true → length start ≤ length one
+    → starts start one ≡ true
+starts-both [] one text a b fits = refl
+starts-both (x ∷ start) [] text a b fits = absurd (omega only fits)
+starts-both (x ∷ start) (y ∷ one) [] a b fits = absurd (grind only a)
+starts-both (x ∷ start) (y ∷ one) (z ∷ text) a b fits =
+    grind only (a, b, starts-both start one text (grind only a) (grind only b) (omega only fits))
+
+starts-under : (above text : Text) → under above text ≡ true → starts above text ≡ true
+starts-under [] text is = refl
+starts-under (x ∷ above) text is =
+    let (rest, split, _) = under_split x above text is in
+    ap (starts (x ∷ above)) split ∙ starts_front (x ∷ above) (47 ∷ rest)
+
+-- Of two that a text lies below, the shorter has the longer below it.
+between : (above at text : Text) → under above text ≡ true → under at text ≡ true → length above < length at
+    → under above at ≡ true
+between [] [] text low on longer = absurd (omega only longer)
+between [] (x ∷ at) text low on longer = refl
+between (x ∷ above) at text low on longer =
+    let (_, _, whole) = under_split x above text low in
+    let start = starts-both (x ∷ (above ++ [ 47 ])) at text (grind only low) (starts-under at text on) (grind only (longer, lengths)) in
+    ap (λ it. not it && starts (x ∷ (above ++ [ 47 ])) at) whole ∙ start
+
+proper : (at text : Text) → within at text ≡ true → length at < length text → under at text ≡ true
+proper at text on shorter = by (is_text at text) refl
+  where
+    by : (it : Bool) → is_text at text ≡ it → under at text ≡ true
+    by false off = grind only (on, off)
+    by true same = absurd (grind only (text_is at text same, shorter))
+
+pub skip-is : (above text at : Text) → under above text ≡ true → Has at (heads text) → length above < length at
+    → length at < length text → (under above at ≡ true) × (under at text ≡ true)
+skip-is above text at low inside longer shorter =
+    let on = proper at text (head_within text at inside) shorter in
+    (between above at text low (grind only on) longer, on)
+
+between-has : (above text : Text) (set : Set) (list : List Text) (at : Text) → Has at list
+    → length above < length at → length at < length text → has (looks_up at) set ≡ true
+    → any_between above text set list ≡ true
+between-has above text set [] at inside longer shorter on = absurd inside
+between-has above text set (first ∷ rest) at (inl same) longer shorter on =
+    let here : has (looks_up first) set ≡ true = ap (λ it. has (looks_up it) set) (sym same) ∙ on in
+    let one : ltb (length above) (length first) ≡ true = grind only (longer, same) in
+    let two : ltb (length first) (length text) ≡ true = grind only (shorter, same) in
+    grind only (here, one, two)
+between-has above text set (first ∷ rest) at (inr next) longer shorter on =
+    grind only (between-has above text set rest at next longer shorter on)
+
+pub skips-none : (above text : Text) (set : Set) → Climbs set → any_between above text set (heads text) ≡ false
+    → is_skipped above set text ≡ false
+skips-none above text set up none = is-false (is_skipped above set text) (λ is.
+    let (at, low, on, inside) = skips-in above text set is in
+    let inside_it : within at text ≡ true = grind only on in
+    let some = between-has above text set (heads text) at (within_head text at inside_it) (under-longer above at low)
+          (under-longer at text (grind only on)) (has-is at set up ∙ inside) in
+    grind only (some, none))
+
+-- ---- What a reader's region reshapes
+
+mod _ {V : Type 0} where
+  not-skipped-itself : (region : Text) (other : Set) → is_skipped region other region ≡ false
+  not-skipped-itself region other = is-false (is_skipped region other region) (λ is.
+      let (at, low, on, _) = skips-in region region other is in
+      let one = under-longer region at low in
+      let two = under-longer at region (grind only on) in
+      omega only (one, two))
+
+  -- None of `other` covers the region.
+  except-after : (region : Text) (other : Set) (list : List (Path × V)) → After region list
+      → any_covers other region ≡ false → is_in region other ≡ false
+      → scan_reshaped region other list ≡ scan_except region other list
+  except-after region other [] up none out = refl
+  except-after region other (first ∷ rest) up none out =
+      grind only (none, out, not-same region first.0.text up.0, except-after region other rest up.1 none out)
+
+  pub reshaped-open : (region : Text) (other : Set) (list : List (Path × V)) → Climbs list
+      → any_covers other region ≡ false → is_in region other ≡ false
+      → scan_reshaped region other list ≡ scan_at region list ++ scan_except region other list
+  reshaped-open region other [] up none out = refl
+  reshaped-open region other (first ∷ rest) up none out =
+      by (reshaped-open region other rest up.1 none out) (text_cmp region first.0.text) refl
+    where
+      by : scan_reshaped region other rest ≡ scan_at region rest ++ scan_except region other rest
+          → (it : Ordering) → text_cmp region first.0.text ≡ it
+          → scan_reshaped region other (first ∷ rest) ≡ scan_at region (first ∷ rest) ++ scan_except region other (first ∷ rest)
+      by more Less is =
+          let after : After region (first ∷ rest) = (is, after-all region first rest is up.0) in
+          except-after region other (first ∷ rest) after none out
+            ∙ ap (λ it. it ++ scan_except region other (first ∷ rest)) (sym (none-at region (first ∷ rest) after).0)
+      by more Greater is =
+          let miss = missed region first.0.text is in
+          grind only (none, out, miss.0, miss.1, more)
+      by more Equal is =
+          let same : region ≡ first.0.text = same-text region first.0.text is in
+          let after = subst (λ it. After it rest) (sym same) up.0 in
+          let here : is_text region first.0.text ≡ true = ap (is_text region) (sym same) ∙ text_itself region in
+          let off : under region first.0.text ≡ false = ap (under region) (sym same) ∙ not-under-itself region in
+          let free : is_skipped region other first.0.text ≡ false = ap (is_skipped region other) (sym same) ∙ not-skipped-itself region other in
+          grind only (none, out, here, off, free, except-after region other rest after none out, (none-at region rest after).0)
+
+  pub reshaped-covered : (region : Text) (other : Set) (list : List (Path × V)) → any_covers other region ≡ true
+      → scan_reshaped region other list ≡ scan_at region list
+  reshaped-covered region other [] on = refl
+  reshaped-covered region other (first ∷ rest) on = grind only (on, reshaped-covered region other rest on)
+
+  pub reshaped-shut : (region : Text) (other : Set) (list : List (Path × V)) → any_covers other region ≡ false
+      → is_in region other ≡ true → scan_reshaped region other list ≡ []
+  reshaped-shut region other [] none on = refl
+  reshaped-shut region other (first ∷ rest) none on = grind only (none, on, reshaped-shut region other rest none on)
+
+pub open-is : (region : Text) (other : Set) → Climbs other → first_in other (heads region) ≡ None
+    → (any_covers other region ≡ false) × (is_in region other ≡ false)
+open-is region other up none =
+    (is-false (any_covers other region) (λ is.
+      let (at, on, inside) = covers-in region other is in
+      let inside_it : within at region ≡ true = grind only on in
+      let off = first-none other (heads region) none at (within_head region at inside_it) in
+      grind only (off, has-is at other up, inside)),
+     sym (has-is region other up) ∙ first-none other (heads region) none region (itself_head region))
+
+pub covered-is : (region : Text) (other : Set) (at : Text) → Climbs other → first_in other (heads region) ≡ Some at
+    → at ≢ region → any_covers other region ≡ true
+covered-is region other at up is differs =
+    let found = first-has other (heads region) at is in
+    let on : under at region ≡ true = by (is_text at region) refl (head_within region at found.0) in
+    in-covers at region other (sym (has-is at other up) ∙ found.1) on
+  where
+    by : (it : Bool) → is_text at region ≡ it → within at region ≡ true → under at region ≡ true
+    by true same on = absurd (differs (text_is at region same))
+    by false off on = grind only (off, on)
+
+pub shut-is : (region : Text) (other : Set) (at : Text) → Climbs other → first_in other (heads region) ≡ Some at
+    → at ≡ region → (any_covers other region ≡ false) × (is_in region other ≡ true)
+shut-is region other at up is same =
+    let found = first-has other (heads region) at is in
+    (is-false (any_covers other region) (λ covers.
+      let (cover, on, inside) = covers-in region other covers in
+      let inside_it : within cover region ≡ true = grind only on in
+      let least = first-shortest other (heads region) at cover (all-rise region) is (within_head region cover inside_it)
+            (has-is cover other up ∙ inside) in
+      let shorter = under-longer cover region (grind only on) in
+      grind only (least, shorter, same)),
+     ap (λ it. is_in it other) (sym same) ∙ sym (has-is at other up) ∙ found.1)
+
+-- ---- One of a set
+
+abbrev pub keyed : Option Path → Set
+keyed None = []
+keyed (Some path) = [ (path, tt) ]
+
+pub key-at : (at : Text) (query : Path → Ordering) → ((it : Path) → query it ≡ text_cmp at it.text)
+    → (set : Set) → Climbs set → keyed (lookup_key query set) ≡ scan_at at set
+key-at at query asks set up = agree set ∙ lookup-at at query asks set up
+  where
+    agree : (set : Set) → keyed (lookup_key query set) ≡ entry_of (lookup_key query set) (lookup query set)
+    agree [] = refl
+    agree (first ∷ rest) = by (query first.0) (agree rest)
+      where
+        by : (it : Ordering) → keyed (lookup_key query rest) ≡ entry_of (lookup_key query rest) (lookup query rest)
+            → keyed (pick it None (Some first.0) (lookup_key query rest))
+              ≡ entry_of (pick it None (Some first.0) (lookup_key query rest)) (pick it None (Some first.1) (lookup query rest))
+        by Less more = refl
+        by Equal more = refl
+        by Greater more = more
+
+pub key-none : (query : Path → Ordering) (set : Set) → lookup_key query set ≡ None → has query set ≡ false
+key-none query [] is = refl
+key-none query (first ∷ rest) is = by (query first.0) refl (key-none query rest)
+  where
+    by : (it : Ordering) → query first.0 ≡ it → (lookup_key query rest ≡ None → has query rest ≡ false)
+        → has query (first ∷ rest) ≡ false
+    by Less cmp more = grind only cmp
+    by Equal cmp more = absurd (grind only (cmp, is))
+    by Greater cmp more = grind only (cmp, more (grind only (cmp, is)))
+
+pub key-some : (query : Path → Ordering) (set : Set) (key : Path) → lookup_key query set ≡ Some key → has query set ≡ true
+key-some query [] key is = absurd (grind only is)
+key-some query (first ∷ rest) key is = by (query first.0) refl (key-some query rest key)
+  where
+    by : (it : Ordering) → query first.0 ≡ it → (lookup_key query rest ≡ Some key → has query rest ≡ true)
+        → has query (first ∷ rest) ≡ true
+    by Less cmp more = absurd (grind only (cmp, is))
+    by Equal cmp more = grind only cmp
+    by Greater cmp more = grind only (cmp, more (grind only (cmp, is)))

@@ -1,0 +1,285 @@
+//! Claims that forwarding nodes announce, and how they rank.
+
+use std::cmp::Reverse;
+
+use kixel_net::{Identity, Path};
+
+use crate::offer::{NodeName, Offer, Port, Rank};
+use crate::{Id, MAX_COST, MAX_HOPS, Metric};
+
+/// What a claim's publisher says of it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Attr {
+    /// Publisher run epoch; higher epochs supersede lower ones.
+    pub epoch: u64,
+    /// How many segments the claim's own prefix lacks of the path it is announced at: 0 for a claim exactly there.
+    pub above: u64,
+}
+
+impl Attr {
+    /// The claim as a stream answering a prefix `by` segments below the claim's own shows it.
+    pub fn lowered(self, by: u64) -> Attr {
+        Attr { epoch: self.epoch, above: self.above.saturating_add(by) }
+    }
+}
+
+/// A broadcast: a path, and the Identity a claim there serves.
+pub type Broadcast = (Path, Identity);
+
+/// How claims of one precedence order, as [`claim_order`] keys them.
+pub type ClaimOrder = (Rank, bool, usize, NodeName);
+
+/// What a claim of one Identity leads its rank with ([`precedence`]): lower first.
+pub type Precedence = (u64, Reverse<u64>);
+
+/// Which claim a copy is of: its [`announcer`], and how far above the broadcast's path the claim sits. One announcer
+/// can stand at a path with an exact claim and a broader one presented there, and ending one leaves the other.
+pub type Of = (Id, u64);
+
+/// A claim as a forwarding node announces it.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// What the publisher says of it, such as its Epoch.
+    pub item: Attr,
+    /// From the announcing node to the publisher: 0 for its own endpoint.
+    pub cost: Metric,
+    /// The lowest link priority between the two.
+    pub priority: i8,
+    /// The way to the publisher crosses a draining session.
+    pub draining: bool,
+    /// No way to the publisher reaches it from the node that told it, which keeps it, as its reader shows it, while the
+    /// claim may return. Set only on a claim told to an endpoint or scoped neighbour, and on one a scoped neighbour's
+    /// adopter announces.
+    pub unavailable: bool,
+    /// Each relay it entered or left a routing domain by, the first first: the one that announced it, then each grant's
+    /// exporter and adopter, a relay that is both named once. The relay that took it from a client counts as its announcer,
+    /// ahead of what the client named.
+    pub chain: Vec<Id>,
+    /// It crossed a marked link on its way to the node that told it, so it is never told over another, as a marked
+    /// route is never sent: set where a node takes a claim over a marked link, and kept wherever the claim travels from
+    /// there.
+    pub marked: bool,
+}
+
+impl Claim {
+    fn rank(&self) -> Rank
+        ensures { result ≡ (self.now.draining, record { field-0 = self.now.priority }, self.now.cost) }
+    {
+        (self.draining, Reverse(self.priority), self.cost)
+    }
+
+    /// This claim presented `by` segments below its own prefix.
+    pub fn lowered(mut self, by: u64) -> Claim {
+        self.item = self.item.lowered(by);
+        self
+    }
+
+    /// This claim with no way that reaches it.
+    pub fn stranded(mut self, marked: bool) -> Claim {
+        self.unavailable = true;
+        self.marked = marked;
+        self
+    }
+
+    /// The rank and mark of this claim, announced by another node of this node's routing domain, joined with `route`,
+    /// this node's route to that node.
+    fn joined(&self, route: &Offer) -> (Rank, bool)
+        ensures { result ≡ specs.joined self.now route.now }
+    {
+        let rank = (
+            route.draining || self.draining,
+            Reverse(if route.priority <= self.priority { route.priority } else { self.priority }),
+            added(route.cost, self.cost),
+        );
+        (rank, self.marked || route.marked)
+    }
+
+    /// This claim, announced by another node of this node's routing domain, as it stands here over `route`, this node's
+    /// route to that node.
+    pub fn over(&self, route: &Offer) -> Claim
+        ensures { result ≡ specs.over self.now route.now }
+    {
+        let ((draining, Reverse(priority), cost), marked) = self.joined(route);
+        Claim {
+            item: self.item,
+            cost,
+            priority,
+            draining,
+            unavailable: self.unavailable,
+            chain: self.chain.clone(),
+            marked,
+        }
+    }
+
+    /// Whether its chain names `relay`.
+    pub fn names(&self, relay: Id) -> bool
+        ensures { result ≡ specs.on_chain relay.id self.now.chain }
+    {
+        has(&self.chain, relay)
+    }
+
+    /// This claim, just adopted from a client: the relay that took it counts as its announcer, ahead of what the client
+    /// named.
+    pub fn entered(mut self) -> Claim {
+        let by = if self.chain.is_empty() { 0 } else { 1 };
+        self.chain.rotate_right(by);
+        self
+    }
+
+    /// This claim, as it stands at relay `me`, told across a grant over a link `me` marked when `upstream`: the chain
+    /// names `me` as the claim leaves its routing domain, unless it does not `forward`. `None` where it is told to no
+    /// one: one that crossed a marked link goes over no other, and one that would reach the longest path goes nowhere.
+    pub fn exported(&self, me: Id, forwards: bool, upstream: bool) -> Option<Claim>
+        ensures { result ≡ specs.exported self.now me forwards upstream }
+    {
+        if (upstream && self.marked) || !self.fits(me, forwards) {
+            return None;
+        }
+        let mut claim = self.clone();
+        stamp(&mut claim.chain, me, forwards);
+        Some(claim)
+    }
+
+    /// Whether this claim's chain, stamped as it leaves relay `me`, stays short of the longest path.
+    pub fn fits(&self, me: Id, forwards: bool) -> bool
+        ensures { result ≡ specs.fits self.now.chain me.id forwards }
+    {
+        let stamped = forwards && !ends_with(&self.chain, me);
+        self.chain.len() < (if stamped { MAX_HOPS - 1 } else { MAX_HOPS })
+    }
+
+    /// This claim, given by a neighbour on `port`, as relay `me` takes it: priced over the link, marked if `port` is,
+    /// and its chain naming `me` as it enters `me`'s routing domain. `None` where `me` refuses it: the chain, with `me`
+    /// appended, names a relay twice or reaches the longest path.
+    pub fn adopted(&self, me: Id, forwards: bool, port: &Port) -> Option<Claim>
+        ensures {
+            result ≡ specs.adopted self.now me forwards port.now.cost port.now.priority port.now.upstream
+        }
+    {
+        if !takes(&self.chain, me, forwards) {
+            return None;
+        }
+        let mut claim = self.clone();
+        // Saturating, so a claim's cost never decides whether it can serve.
+        claim.cost = added(claim.cost, port.cost);
+        if port.priority < claim.priority {
+            claim.priority = port.priority;
+        }
+        claim.marked = claim.marked || port.upstream;
+        stamp(&mut claim.chain, me, forwards);
+        Some(claim)
+    }
+}
+
+/// The sum of two costs, which saturates at the highest that a claim carries.
+fn added(cost: Metric, more: Metric) -> Metric
+    ensures { result ≡ specs.added cost more }
+{
+    let sum = cost.saturating_add(more);
+    if sum <= MAX_COST { sum } else { MAX_COST }
+}
+
+/// Whether a chain ends with `relay`.
+fn ends_with(chain: &[Id], relay: Id) -> bool
+    ensures { result ≡ specs.ends_with relay.id chain.now }
+{
+    match chain.last() {
+        Some(last) => *last == relay,
+        None => false,
+    }
+}
+
+/// Whether a chain names `relay`.
+fn has(chain: &[Id], relay: Id) -> bool
+    ensures { result ≡ specs.on_chain relay.id chain.now }
+{
+    'relays: for named in chain {
+        if *named == relay {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether relay `me` takes a claim whose chain is `chain` from a peer it exchanges no routes with. One naming `me`, or
+/// any relay twice, left the routing domain of that relay and came back to it, and one `me` would carry to the longest
+/// path is never taken, as a route past the metric is never used.
+pub fn takes(chain: &[Id], me: Id, forwards: bool) -> bool
+    ensures { result ≡ specs.takes chain.now me.id forwards }
+{
+    if chain.len() >= (if forwards { MAX_HOPS - 1 } else { MAX_HOPS }) {
+        return false;
+    }
+    let mut seen: Vec<Id> = Vec::with_capacity(chain.len());
+    'relays: for relay in chain {
+        if *relay == me || has(&seen, *relay) {
+            return false;
+        }
+        seen.push(*relay);
+    }
+    true
+}
+
+/// Name relay `me` at the end of a claim's chain as the claim enters or leaves its routing domain, unless it ends the
+/// chain already, as a relay that adopted a claim across one grant and exports it across the next does, or it does not
+/// `forward`.
+fn stamp(chain: &mut Vec<Id>, me: Id, forwards: bool)
+    ensures { chain.new ≡ specs.stamped chain.old me forwards }
+{
+    if forwards && !ends_with(chain, me) {
+        chain.push(me);
+    }
+}
+
+/// How claims of one precedence order at a node, lower first: the rank of the claim joined with `route`, the route to
+/// its announcer `origin`, or none for the node's own; then one no marked link reached, which more neighbours may be
+/// told, as a route is chosen; the fewer relays that took it on its way here; and the claimant.
+pub fn claim_order(claim: &Claim, route: Option<&Offer>, origin: NodeName) -> ClaimOrder
+    ensures { result ≡ specs.claim_order claim.now route origin }
+{
+    let (rank, marked) = match route {
+        Some(route) => claim.joined(route),
+        None => (claim.rank(), claim.marked),
+    };
+    // Counted as the relays that took the claim on its way here: this node's own claim names it already, and another's
+    // lacks the step from here to its announcer.
+    let taken = if route.is_some() { claim.chain.len().saturating_add(1) } else { claim.chain.len() };
+    (rank, marked, taken, origin)
+}
+
+/// Which claims of one Identity at one path may serve it, lower first: the one closest to its own path, then the newest
+/// epoch. A route's rank chooses only among claims that tie here, so an older run never stands in for a newer one that
+/// lost its route.
+pub fn precedence(item: Attr) -> Precedence
+    ensures { result ≡ (item.above, record { field-0 = item.epoch }) }
+{
+    (item.above, Reverse(item.epoch))
+}
+
+/// The [`precedence`] of a claim filed `by` segments above the path a request names, as it stands there: its Above
+/// counts from that path, so the claims of one prefix tie wherever each is filed and a longer prefix leads.
+pub fn precedence_at(item: Attr, by: u64) -> Precedence {
+    precedence(item.lowered(by))
+}
+
+/// The relay that first announced `claim`, which `origin` claims: the first its chain names, or `origin`'s relay for a
+/// claim that crossed no grant.
+pub fn announcer(claim: &Claim, origin: NodeName) -> Id {
+    match claim.chain.first() {
+        Some(by) => *by,
+        None => origin.relay,
+    }
+}
+
+/// What `claim`, which `origin` claims, is a copy of.
+pub fn of(claim: &Claim, origin: NodeName) -> Of {
+    (announcer(claim, origin), claim.item.above)
+}
+
+/// What `claim`, which a neighbour gave, is a copy of: none for one with no chain.
+pub fn given_of(claim: &Claim) -> Option<Of> {
+    match claim.chain.first() {
+        Some(by) => Some((*by, claim.item.above)),
+        None => None,
+    }
+}

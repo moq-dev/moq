@@ -1,0 +1,260 @@
+//! GOAWAY, the graceful drain signal.
+//!
+//! A session sends its own [`Goaway`], at most once, and observes the peer's. Draining works the same on a version with no
+//! GOAWAY message: the deadline is the sender's own timer, so it force-closes on schedule whether or not the peer could be
+//! told why.
+//!
+//! kixel-net splits this into halves that a session and its driver share. Here a session has one [`Drain`] of all, and
+//! `None` from what kixel-net polls is what it waits for.
+
+use std::fmt;
+use std::time::Duration;
+
+use kio::clock::{Deadlines, Deadline as Timer};
+
+/// Errors produced by GOAWAY state transitions.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The session closed before a GOAWAY arrived.
+    Closed,
+    /// A GOAWAY was already sent on this session.
+    Duplicate,
+    /// The GOAWAY violated a protocol constraint (client redirect, oversized URI, or duplicate peer GOAWAY).
+    ProtocolViolation,
+}
+
+/// Maximum New Session URI length, in bytes. Wire codecs cap it here, and a receiver treats anything longer as a protocol
+/// violation.
+pub const MAX_URI: usize = 8192;
+
+/// The most milliseconds a wire carries: 62 bits.
+const MAX_TIMEOUT_MS: u64 = 0x3fff_ffff_ffff_ffff;
+
+/// A GOAWAY: the sender intends to close the session soon and the peer should migrate its subscriptions elsewhere.
+#[derive(Clone, Drop, Default, PartialEq, Eq)]
+pub struct Goaway {
+    /// Where the peer should reconnect, including any credentials it needs. Empty means reconnect to the same endpoint.
+    uri: String,
+    /// How long the sender waits before force-closing. `None` means no deadline.
+    timeout: Option<Duration>,
+}
+
+/// Without the URI, which can hold credentials.
+impl fmt::Debug for Goaway {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Goaway").field("uri_len", &self.uri.len()).field("timeout", &self.timeout).finish()
+    }
+}
+
+/// Whole milliseconds, rounded up, as far as a wire carries them.
+fn wire_millis(timeout: Duration) -> u64 {
+    let whole = timeout.as_secs().saturating_mul(1000);
+    let millis = whole.saturating_add(timeout.subsec_nanos().div_ceil(1_000_000) as u64);
+    if millis <= MAX_TIMEOUT_MS { millis } else { MAX_TIMEOUT_MS }
+}
+
+impl Goaway {
+    /// Tell the peer to reconnect to the same endpoint.
+    pub fn new() -> Goaway {
+        Goaway { uri: String::new(), timeout: None }
+    }
+
+    /// Tell the peer to reconnect to `uri`.
+    ///
+    /// The URI must carry whatever credentials the peer needs: it is dialed as given, and nothing from the current session is
+    /// copied onto it.
+    pub fn redirect(uri: String) -> Goaway {
+        Goaway { uri, timeout: None }
+    }
+
+    /// Force-close the session if the peer is still around after `timeout`, or never with `None` (the default).
+    ///
+    /// Zero closes the session at once, so the peer may never receive it. Other values round up to the next millisecond and
+    /// saturate at the wire's 62-bit millisecond limit, so the local deadline agrees with what a peer receives.
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Goaway {
+        self.timeout = match timeout {
+            Some(timeout) => Some(Duration::from_millis(wire_millis(timeout))),
+            None => None,
+        };
+        self
+    }
+
+    /// The URI to reconnect to, or empty to reuse the current endpoint.
+    pub fn uri(&self) -> &str {
+        self.uri.as_str()
+    }
+
+    /// The drain deadline, if any, enforced locally and sent to the peer only on wires that carry one.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+}
+
+/// Both directions of one session's GOAWAY, and whether its peer is stale.
+#[derive(Clone, Drop, Debug)]
+pub struct Drain {
+    /// Whether this side may name a redirect URI in its own GOAWAY.
+    redirect: bool,
+    /// What this side sent.
+    sent: Option<Goaway>,
+    /// This side moves to another session, which the peer is told of some other way.
+    leaving: bool,
+    /// What the peer sent.
+    received: Option<Goaway>,
+    /// The caller lets go of the session, so this side sends nothing more.
+    released: bool,
+    /// The session closed, so nothing more arrives.
+    closed: bool,
+    /// The peer's transport reports it stale. A stale peer is demoted the way a draining one is, never closed: it still
+    /// serves when nothing else does, and recovers its rank the moment it is live again.
+    stale: bool,
+}
+
+impl Drain {
+    /// `redirect` is whether this side may name a URI in its own GOAWAY.
+    pub fn new(redirect: bool) -> Drain {
+        Drain { redirect, sent: None, leaving: false, received: None, released: false, closed: false, stale: false }
+    }
+
+    /// Send this session's GOAWAY.
+    pub fn send(&mut self, goaway: Goaway) -> Result<(), Error> {
+        if !self.redirect && !goaway.uri.is_empty() {
+            return Err(Error::ProtocolViolation);
+        }
+        // Both wires cap the URI, so sending a longer one would just get the session closed by the peer. Refuse it here, the
+        // one chokepoint both wires funnel through, rather than at each encoder.
+        if goaway.uri.len() > MAX_URI {
+            return Err(Error::ProtocolViolation);
+        }
+        if self.sent.is_some() {
+            return Err(Error::Duplicate);
+        }
+        self.sent = Some(goaway);
+        Ok(())
+    }
+
+    /// Leave the session for another to the same peer without sending a GOAWAY, which would ask the peer to leave too. The
+    /// session drains here as after [`Drain::send`], which may still follow.
+    pub fn leave(&mut self) {
+        self.leaving = true;
+    }
+
+    /// The caller lets go of the session.
+    pub fn release(&mut self) {
+        self.released = true;
+    }
+
+    /// The session closed.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// The GOAWAY to encode, once there is one, or `Some(None)` if there will be none, as the caller let go of the session.
+    pub fn triggered(&self) -> Option<Option<Goaway>> {
+        match &self.sent {
+            Some(goaway) => Some(Some(goaway.clone())),
+            None => if self.released { Some(None) } else { None },
+        }
+    }
+
+    /// Record a decoded GOAWAY. A second one is a violation.
+    pub fn record(&mut self, goaway: Goaway) -> Result<(), Error> {
+        if self.received.is_some() {
+            return Err(Error::ProtocolViolation);
+        }
+        self.received = Some(goaway);
+        Ok(())
+    }
+
+    /// The peer's GOAWAY, or [`Error::Closed`] once the session closes without one, so a caller can stop watching.
+    pub fn received(&self) -> Option<Result<Goaway, Error>> {
+        match &self.received {
+            Some(goaway) => Some(Ok(goaway.clone())),
+            None => if self.closed { Some(Err(Error::Closed)) } else { None },
+        }
+    }
+
+    /// Whether the peer sent a GOAWAY.
+    pub fn is_going_away(&self) -> bool {
+        self.received.is_some()
+    }
+
+    /// Whether this side sent its own GOAWAY, or leaves.
+    pub fn is_sent(&self) -> bool {
+        self.leaving || self.sent.is_some()
+    }
+
+    /// Whether either side sent a GOAWAY or this side leaves, so the session is draining.
+    pub fn is_draining(&self) -> bool {
+        self.is_sent() || self.is_going_away()
+    }
+
+    /// The peer's transport reports it stale, or live again.
+    pub fn set_stale(&mut self, stale: bool) {
+        self.stale = stale;
+    }
+
+    /// Whether the session's routes rank as draining now: either side's GOAWAY or this side leaving lasts, and a stale peer
+    /// recovers.
+    ///
+    /// Only the peer's own GOAWAY says anything about the peer, so [`Drain::is_going_away`] alone names it draining to the
+    /// mesh.
+    pub fn is_demoted(&self) -> bool {
+        self.is_draining() || self.stale
+    }
+
+    /// Whether the session's routes rank as draining, once that differs from `last`.
+    pub fn demoted_since(&self, last: bool) -> Option<bool> {
+        let now = self.is_demoted();
+        if now != last { Some(now) } else { None }
+    }
+
+    /// Whether the peer is stale, once that differs from `last`.
+    pub fn stale_since(&self, last: bool) -> Option<bool> {
+        if self.stale != last { Some(self.stale) } else { None }
+    }
+}
+
+/// The drain deadline, watched independently of the wire's send progress.
+///
+/// Armed from the instant of the poll that observes the send. The queue's instant at the send itself is the last poll, as
+/// stale as the session has been idle, so arming from it would cut the peer's window short.
+pub enum Deadline {
+    /// This side has yet to send a GOAWAY.
+    Waiting,
+    /// It sent one, with this timeout.
+    Armed(Timer, Duration),
+    /// There is nothing to enforce.
+    Never,
+}
+
+impl Deadline {
+    /// Watch the deadline of a GOAWAY not yet sent.
+    pub fn new() -> Deadline {
+        Deadline::Waiting
+    }
+
+    /// The timeout once it expires, or `Some(None)` if nothing is to enforce.
+    pub fn poll(&mut self, drain: &Drain, clock: &mut Deadlines) -> Option<Option<Duration>> {
+        if let Deadline::Waiting = self {
+            let next = match drain.triggered()? {
+                Some(Goaway { timeout: Some(timeout), .. }) => Deadline::Armed(Timer::after(clock, timeout), timeout),
+                Some(Goaway { timeout: None, .. }) => Deadline::Never,
+                None => return Some(None),
+            };
+            std::mem::replace(self, next).disarm(clock);
+        }
+        match self {
+            Deadline::Armed(timer, timeout) => if timer.poll(clock) { Some(Some(*timeout)) } else { None },
+            Deadline::Waiting | Deadline::Never => Some(None),
+        }
+    }
+
+    /// Stop watching.
+    pub fn disarm(self, clock: &mut Deadlines) {
+        match self {
+            Deadline::Armed(timer, _) => timer.disarm(clock),
+            Deadline::Waiting | Deadline::Never => {}
+        }
+    }
+}

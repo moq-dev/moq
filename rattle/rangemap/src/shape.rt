@@ -1,0 +1,53 @@
+//! The two kinds of range that a map can have.
+
+use std::ops::{Range, RangeInclusive};
+
+/// A range of keys.
+pub trait Shape {
+    /// The first and last keys, if there are any.
+    ghost closed: { Self → Option (ℕ × ℕ) };
+
+    /// Every key that such a range can hold is below this.
+    ghost limit: { ℕ };
+
+    fn closed(&self) -> Option<(u64, u64)>
+        ensures is { result ≡ closed self.now }
+        ensures holds { elim result [ Some it ↦ (it.0 ≤ it.1) × (it.1 < limit) | None ↦ ⊤ ] };
+
+    fn from_closed(first: u64, last: u64) -> Self
+        requires ordered { first ≤ last }
+        requires fits { last < limit }
+        ensures { closed result ≡ Some (first, last) };
+}
+
+impl Shape for Range<u64> {
+    ghost closed = { λ it. cond (ltb it.start it.end) (Some (it.start, it.end - 1)) None };
+    ghost limit = { 2 ^ 64 - 1 };
+
+    #[total]
+    fn closed(&self) -> Option<(u64, u64)> {
+        if self.start < self.end { Some((self.start, self.end - 1)) } else { None }
+    }
+
+    #[total]
+    fn from_closed(first: u64, last: u64) -> Range<u64> {
+        first..last + 1
+    }
+}
+
+impl Shape for RangeInclusive<u64> {
+    ghost closed = {
+        λ it. cond (not it.is_exhausted && leb it.start it.end) (Some (it.start, it.end)) None
+    };
+    ghost limit = { 2 ^ 64 };
+
+    #[total]
+    fn closed(&self) -> Option<(u64, u64)> {
+        if self.is_empty() { None } else { Some((*self.start(), *self.end())) }
+    }
+
+    #[total]
+    fn from_closed(first: u64, last: u64) -> RangeInclusive<u64> {
+        first..=last
+    }
+}

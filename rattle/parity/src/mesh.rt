@@ -1,0 +1,425 @@
+//! `Router`: a few relays joined by links, whose applications publish, watch and come and go. Messages wait on each link
+//! until the script delivers them, so everything can cross. A neighbour can also send what the rule never builds.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use super::api::{
+    Broadcast, Edit, Instant, Msg, NodeName, Path, Role, Router, adopt_many, blocks, blocks_for, connect_tagged, instant,
+    nanos, pick_for, queued,
+};
+use super::script::{Script, put, put_bool, put_option, put_path, put_text};
+use super::show::{
+    any_broadcast, any_changes, any_edit, any_msg, any_node, any_port, node, put_event, put_next, put_node, put_offer,
+    put_queued, put_result, put_shown, put_way,
+};
+
+dropped! {
+    /// One link. Both its ends know it by its key, which never comes again.
+    struct Link {
+        key: u64,
+        one: usize,
+        /// None if the other end is an application, which only the script speaks for.
+        other: Option<usize>,
+        /// To `one`, and to the other end.
+        inward: VecDeque<Msg>,
+        outward: VecDeque<Msg>,
+    }
+}
+
+dropped! {
+    struct Mesh {
+        nodes: Vec<Router>,
+        links: Vec<Link>,
+        next: u64,
+        now: u64,
+        out: Vec<u8>,
+    }
+}
+
+/// What this end calls the other.
+fn role(kind: u8, other: Option<NodeName>, regions: Vec<Path>) -> Role {
+    match (kind, other) {
+        (0, Some(other)) => Role::Routing(other),
+        (1, Some(_)) => Role::Scoped(regions),
+        (2, None) => Role::Scoped(regions),
+        _ => Role::Endpoint,
+    }
+}
+
+impl Mesh {
+    fn time(&self) -> Instant {
+        instant(self.now)
+    }
+
+    /// Which link the script means.
+    fn pick(&self, script: &mut Script<'_>) -> Option<usize> {
+        let count = self.links.len();
+        if count == 0 { None } else { Some(script.byte() as usize % count) }
+    }
+
+    fn router(&mut self, at: usize) -> Option<&mut Router> {
+        self.nodes.get_mut(at)
+    }
+
+    fn connect(&mut self, script: &mut Script<'_>, one: usize, other: Option<usize>, kind: u8) {
+        let regions = if script.one_in(2) { script.paths() } else { vec![Path::empty()] };
+        let mut names = [None, None];
+        for (at, router) in self.nodes.iter().enumerate() {
+            if at == one {
+                names[0] = Some(router.me());
+            }
+            if Some(at) == other {
+                names[1] = Some(router.me());
+            }
+        }
+        let [mine, theirs] = names;
+        let key = self.next;
+        self.next = self.next.saturating_add(1);
+        let tag = if script.one_in(3) { Some(script.below(2) as u64) } else { None };
+        let port = any_port(script, role(kind, theirs, regions.clone()));
+        if let Some(router) = self.router(one) {
+            let result = connect_tagged(router, key, port, tag);
+            let failed = result.is_err();
+            put_result(&mut self.out, result);
+            if failed {
+                return;
+            }
+        }
+        if let Some(other) = other {
+            let port = any_port(script, role(kind, mine, regions));
+            if let Some(router) = self.router(other) {
+                let result = connect_tagged(router, key, port, tag);
+                let failed = result.is_err();
+                put_result(&mut self.out, result);
+                if failed {
+                    if let Some(router) = self.router(one) {
+                        router.disconnect(key);
+                    }
+                    return;
+                }
+            }
+        }
+        self.links.push(Link { key, one, other, inward: VecDeque::new(), outward: VecDeque::new() });
+    }
+
+    fn disconnect(&mut self, at: usize) {
+        if at >= self.links.len() {
+            return;
+        }
+        let link = self.links.remove(at);
+        if let Some(router) = self.router(link.one) {
+            router.disconnect(link.key);
+        }
+        if let Some(other) = link.other
+            && let Some(router) = self.router(other)
+        {
+            router.disconnect(link.key);
+        }
+    }
+
+    /// Puts what a router has to say on its links.
+    fn drain(&mut self, at: usize) {
+        let Some(router) = self.nodes.get_mut(at) else { return };
+        for (key, queued) in queued(router) {
+            put(&mut self.out, key);
+            put_queued(&mut self.out, &queued);
+            for link in self.links.iter_mut() {
+                if link.key == key {
+                    if link.one == at {
+                        link.outward.push_back(queued.msg.clone());
+                    } else {
+                        link.inward.push_back(queued.msg.clone());
+                    }
+                }
+            }
+        }
+        for event in router.events() {
+            put_event(&mut self.out, &event);
+        }
+        put_option(&mut self.out, deadline(router));
+        let changes = router.changes();
+        for origin in changes.routes {
+            put_node(&mut self.out, origin);
+        }
+        put(&mut self.out, changes.broadcasts.len() as u64);
+        put(&mut self.out, changes.looped);
+    }
+
+    fn drain_all(&mut self) {
+        for at in 0..self.nodes.len() {
+            self.drain(at);
+        }
+    }
+
+    /// Delivers one message of a link. A refused one closes it.
+    fn deliver(&mut self, at: usize, inward: bool) -> bool {
+        let Some(link) = self.links.get_mut(at) else { return false };
+        let msg = if inward { link.inward.pop_front() } else { link.outward.pop_front() };
+        let Some(msg) = msg else { return false };
+        let key = link.key;
+        let to = if inward { Some(link.one) } else { link.other };
+        let mut refused = false;
+        match to {
+            Some(to) => {
+                if let Some(router) = self.router(to) {
+                    let result = router.recv(key, msg);
+                    refused = result.is_err();
+                    put_result(&mut self.out, result);
+                }
+            }
+            // An application answers what it is asked, and has nothing yet.
+            None => {
+                if let Msg::Ask(edit) = msg {
+                    link.inward.push_back(Msg::Edited);
+                    for prefix in edit.add {
+                        link.inward.push_back(Msg::Synced(prefix));
+                    }
+                }
+            }
+        }
+        if refused {
+            self.disconnect(at);
+        }
+        true
+    }
+
+    /// Delivers until nothing waits, or for as many rounds as any mesh here needs.
+    fn settle(&mut self, rounds: usize) {
+        for _ in 0..rounds {
+            self.drain_all();
+            let mut quiet = true;
+            for at in 0..self.links.len() {
+                let mut waiting = 0;
+                if let Some(link) = self.links.get(at) {
+                    waiting = link.inward.len().saturating_add(link.outward.len());
+                }
+                for _ in 0..waiting {
+                    if self.deliver(at, true) | self.deliver(at, false) {
+                        quiet = false;
+                    }
+                }
+            }
+            if quiet {
+                break;
+            }
+        }
+    }
+
+    /// What a router answers of one broadcast.
+    fn ask(&mut self, at: usize, broadcast: &Broadcast, asker: Option<u64>, origin: NodeName) {
+        let Some(router) = self.nodes.get(at) else { return };
+        let out = &mut self.out;
+        for asker in [None, asker] {
+            let picked = pick_for(router, broadcast, asker);
+            put_bool(out, picked.is_some());
+            for origin in [picked, Some(origin)] {
+                let Some(origin) = origin else { continue };
+                put_node(out, origin);
+                put_next(out, router.step(origin, broadcast, asker));
+                put_bool(out, router.awaits(origin, broadcast, asker));
+                let filed = router.filed(origin, broadcast, asker);
+                put_bool(out, filed.is_some());
+                if let Some(filed) = filed {
+                    put_path(out, &filed);
+                }
+                if let Some(asker) = asker {
+                    put_bool(out, router.admits(asker, origin, broadcast));
+                }
+                for best in router.usable(origin) {
+                    put(out, best.via);
+                    put_offer(out, &best.offer);
+                }
+            }
+        }
+        put_bool(out, blocks(router, broadcast));
+        if let Some(asker) = asker {
+            let mut keys = BTreeSet::new();
+            keys.insert(asker);
+            put_bool(out, blocks_for(router, broadcast, &keys));
+            put(out, router.held(asker) as u64);
+            put_bool(out, router.answered(asker));
+            for path in router.asking(asker) {
+                put_path(out, &path);
+            }
+        }
+        for way in router.ways(broadcast) {
+            put_way(out, &way);
+        }
+    }
+
+    /// What each reader sees, and how each relay ranks the routes to each.
+    fn look(&mut self) {
+        for router in self.nodes.iter() {
+            for origin in self.nodes.iter() {
+                for best in router.usable(origin.me()) {
+                    put(&mut self.out, best.via);
+                    put_offer(&mut self.out, &best.offer);
+                }
+            }
+            for ((identity, path), shown) in router.shown() {
+                put_text(&mut self.out, identity.as_str());
+                put_path(&mut self.out, path);
+                put_shown(&mut self.out, shown);
+            }
+        }
+    }
+
+    fn step(&mut self, script: &mut Script<'_>, step: u8) -> Option<()> {
+        match step % 32 {
+            // Publish, withdraw or lose something, as one application or several at once.
+            0..=5 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one, other) = (link.key, link.one, link.other);
+                let changes = any_changes(script)?;
+                // A node adopts only for its own sessions, and never what a peer sent.
+                if step % 32 == 5 && other.is_none() {
+                    let mut batches = vec![(key, changes)];
+                    if let Some(at) = self.pick(script) {
+                        let link = self.links.get(at)?;
+                        if link.one == one && link.other.is_none() {
+                            batches.push((link.key, any_changes(script)?));
+                        }
+                    }
+                    let result = adopt_many(self.router(one)?, batches);
+                    put_result(&mut self.out, result);
+                } else if other.is_none() || script.one_in(8) {
+                    let result = self.router(one)?.recv(key, Msg::Announce { changes });
+                    put_result(&mut self.out, result);
+                }
+            }
+            // An application edits what it watches.
+            6..=8 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one) = (link.key, link.one);
+                if link.other.is_none() || script.one_in(8) {
+                    let edit = any_edit(script);
+                    let result = if step % 32 == 6 {
+                        self.router(one)?.reshape(key, edit)
+                    } else {
+                        self.router(one)?.edit(key, edit)
+                    };
+                    put_result(&mut self.out, result);
+                }
+            }
+            9..=13 => {
+                let at = self.pick(script)?;
+                self.deliver(at, script.one_in(2));
+            }
+            14..=17 => self.settle(3),
+            18 => self.settle(40),
+            19 | 20 => {
+                let one = script.byte() as usize % self.nodes.len().max(1);
+                let other = script.byte() as usize % (self.nodes.len() + 1);
+                if other >= self.nodes.len() {
+                    self.connect(script, one, None, 2 + step % 32 % 2);
+                } else if other != one || script.one_in(8) {
+                    let kind = if script.one_in(3) { 1 } else { 0 };
+                    self.connect(script, one, Some(other), kind);
+                }
+            }
+            21 => {
+                let at = self.pick(script)?;
+                self.disconnect(at);
+            }
+            22 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one, other) = (link.key, link.one, link.other);
+                let to = if script.one_in(2) { one } else { other.unwrap_or(one) };
+                match script.below(4) {
+                    0 => self.router(to)?.goaway(key),
+                    1 => self.router(to)?.stale(key, true),
+                    2 => self.router(to)?.leave(key),
+                    _ => self.router(to)?.stale(key, false),
+                }
+            }
+            23 | 24 => {
+                self.now = self.now.saturating_add(match script.below(3) {
+                    0 => 1_000_000,
+                    1 => 400_000_000,
+                    _ => 2_000_000_000,
+                });
+                let now = self.time();
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                let fires = script.one_in(3);
+                let router = self.router(at)?;
+                if fires { router.clock(now) } else { router.timeout(now) }
+            }
+            // What the rule never builds, or builds only elsewhere.
+            25 | 26 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one, other) = (link.key, link.one, link.other);
+                let to = if script.one_in(2) { one } else { other.unwrap_or(one) };
+                let msg = any_msg(script)?;
+                let result = self.router(to)?.recv(key, msg);
+                put_result(&mut self.out, result);
+            }
+            27 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one) = (link.key, link.one);
+                let edit: Edit = any_edit(script);
+                let result = self.router(one)?.ask(key, edit);
+                put_result(&mut self.out, result);
+            }
+            28 => self.drain_all(),
+            _ => {
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                let broadcast = any_broadcast(script)?;
+                let asker = match self.pick(script) {
+                    Some(at) => Some(self.links.get(at)?.key),
+                    None => None,
+                };
+                let origin = any_node(script)?;
+                self.ask(at, &broadcast, asker, origin);
+            }
+        }
+        Some(())
+    }
+}
+
+fn deadline(router: &Router) -> Option<u64> {
+    router.deadline().map(nanos)
+}
+
+pub fn run(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut mesh = Mesh { nodes: Vec::new(), links: Vec::new(), next: 1, now: 0, out: Vec::new() };
+    let shape = script.byte();
+    let count = shape % 4 + 1;
+    for relay in 0..count {
+        let Some(me) = node(relay + 1, false) else { continue };
+        let mut router = Router::new(me, Duration::from_millis(800));
+        if shape / 4 % 16 == relay {
+            router.endpoint();
+        }
+        router.follow();
+        mesh.nodes.push(router);
+    }
+    // A ring, whose last link can be missing or cross a grant, and an application at each relay.
+    for at in 0..count as usize {
+        let next = (at + 1) % count as usize;
+        if next != at && (next != 0 || shape / 64 != 0) {
+            let kind = if next == 0 && shape / 64 == 1 { 1 } else { 0 };
+            mesh.connect(&mut script, at, Some(next), kind);
+        }
+        let kind = script.below(2).saturating_add(2);
+        mesh.connect(&mut script, at, None, kind);
+    }
+    mesh.settle(4);
+    for _ in 0..script.len() {
+        let Some(step) = script.next() else { break };
+        mesh.out.push(step);
+        mesh.step(&mut script, step);
+    }
+    mesh.settle(40);
+    mesh.look();
+    for router in mesh.nodes.iter() {
+        put_bool(&mut mesh.out, super::api::is_settled(router));
+    }
+    mesh.out
+}

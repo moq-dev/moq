@@ -1,0 +1,119 @@
+//! What can go wrong when a value is read or written.
+
+use super::BoundsExceeded;
+use std::fmt;
+
+/// A decode error.
+///
+/// moq-net's also has the verdicts on an `AUTHORIZATION TOKEN`, which only IETF drafts give.
+#[derive(Debug, Clone, PartialEq, Eq, Drop)]
+pub enum DecodeError {
+    /// The buffer ran out mid-value. Retry once more bytes arrive.
+    Short,
+
+    /// The value claims more bytes than the enclosing message allows.
+    Long,
+
+    /// A string field was not valid UTF-8. moq-net's also carries a copy of the bytes.
+    InvalidString,
+
+    /// The message type ID is unknown for the negotiated version.
+    InvalidMessage(u64),
+
+    /// A SUBSCRIBE start/end location is malformed or out of order.
+    InvalidSubscribeLocation,
+
+    /// A field held a value outside its permitted range.
+    InvalidValue,
+
+    /// A repeated field exceeded the count this implementation accepts.
+    TooMany,
+
+    /// An integer was too large for the field it was read into.
+    BoundsExceeded,
+
+    /// More data followed where the message was required to end.
+    ExpectedEnd,
+
+    /// A length-prefixed message exceeded the receiver's byte limit.
+    MessageTooLarge {
+        /// The byte length declared by the peer.
+        size: usize,
+        /// The largest message this receiver accepts.
+        max: usize,
+    },
+
+    /// A parameter or field appeared more than once.
+    Duplicate,
+
+    /// Bytes remained after the value was fully decoded.
+    TrailingBytes,
+
+    /// The field does not exist in the negotiated protocol version.
+    Version,
+}
+
+impl DecodeError {
+    /// A complete frame cannot be extended by reading more stream bytes.
+    pub fn complete(self) -> DecodeError {
+        match self {
+            DecodeError::Short => DecodeError::InvalidValue,
+            other => other,
+        }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::Short => f.write_str("short buffer"),
+            DecodeError::Long => f.write_str("long buffer"),
+            DecodeError::InvalidString => f.write_str("invalid string"),
+            DecodeError::InvalidMessage(kind) => write!(f, "invalid message: {kind:?}"),
+            DecodeError::InvalidSubscribeLocation => f.write_str("invalid subscribe location"),
+            DecodeError::InvalidValue => f.write_str("invalid value"),
+            DecodeError::TooMany => f.write_str("too many"),
+            DecodeError::BoundsExceeded => f.write_str("bounds exceeded"),
+            DecodeError::ExpectedEnd => f.write_str("expected end"),
+            DecodeError::MessageTooLarge { size, max } => {
+                write!(f, "message too large: {size} bytes exceeds {max} byte limit")
+            }
+            DecodeError::Duplicate => f.write_str("duplicate"),
+            DecodeError::TrailingBytes => f.write_str("trailing bytes"),
+            DecodeError::Version => f.write_str("unsupported version"),
+        }
+    }
+}
+
+/// An error that occurs during encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Drop, Hash)]
+pub enum EncodeError {
+    /// An integer was too large for the QUIC varint range.
+    BoundsExceeded,
+    /// The payload exceeds the maximum size the wire format can express.
+    TooLarge,
+    /// The destination buffer had no room for the value.
+    Short,
+    /// The message cannot be encoded from the current session state.
+    InvalidState,
+    /// A repeated field exceeded the count the wire format permits.
+    TooMany,
+    /// The field does not exist in the negotiated protocol version.
+    Version,
+    /// The value is well-formed but this implementation cannot put it on the wire.
+    Unsupported,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EncodeError::BoundsExceeded => "bounds exceeded",
+            EncodeError::TooLarge => "too large",
+            EncodeError::Short => "short buffer",
+            EncodeError::InvalidState => "invalid state",
+            EncodeError::TooMany => "too many",
+            EncodeError::Version => "unsupported version",
+            EncodeError::Unsupported => "unsupported",
+        })
+    }
+}

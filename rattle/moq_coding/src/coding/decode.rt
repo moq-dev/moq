@@ -1,0 +1,253 @@
+//! Reading the primitives of the wire.
+//!
+//! Each reader has a clause `inverse`: from bytes that start with what the encoder writes for a value, it gives that
+//! value and leaves the rest. The clauses of a message's reader follow from those of its fields.
+
+use super::{DecodeError, Form, varint};
+
+ghost { from RattleOwnership.References use RefValue };
+
+/// Reads wire primitives from the front of a byte slice.
+///
+/// A read either consumes exactly what it returns or fails and consumes nothing, so a
+/// [`DecodeError::Short`] can be retried once more bytes arrive.
+#[derive(Debug, Clone, Drop)]
+pub struct Decoder<'a> {
+    buf: &'a [u8],
+    form: Form,
+    /// The length of the buffer this decoder started with.
+    len: usize,
+    /// See [`Self::need`].
+    need: usize,
+    ghost within: { length buf.now ≤ len },
+}
+
+impl<'a> Decoder<'a> {
+    /// Reads `buf`, with varints in the given form.
+    pub fn new(buf: &'a [u8], form: Form) -> Decoder<'a>
+        ensures { (result.buf ≡ buf) × (result.form ≡ form) }
+    {
+        Decoder { buf, form, len: buf.len(), need: 0 }
+    }
+
+    /// After a [`DecodeError::Short`], how many bytes from the start the failed read
+    /// needed: at least one more than the buffer when it can't tell, and 0 if no read of
+    /// this decoder ran short.
+    pub fn need(&self) -> usize {
+        self.need
+    }
+
+    /// Records that a read wanted `more` bytes past the current position.
+    fn short(&mut self, more: usize) -> DecodeError
+        ensures { specs.Same self }
+        ensures short { result ≡ types.Short }
+    {
+        let need = (self.len - self.buf.len()).saturating_add(more);
+        self.need = self.need.max(need);
+        DecodeError::Short
+    }
+
+    /// The varint form this decoder reads.
+    pub fn form(&self) -> Form
+        ensures { result ≡ self.now.form }
+    {
+        self.form
+    }
+
+    /// How many bytes have been read.
+    pub fn position(&self) -> usize {
+        self.len - self.buf.len()
+    }
+
+    /// The number of unread bytes.
+    pub fn remaining(&self) -> usize
+        ensures { result ≡ length self.now.buf.now }
+    {
+        self.buf.len()
+    }
+
+    /// Whether every byte has been read.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.buf.now) 0 }
+    {
+        self.buf.is_empty()
+    }
+
+    /// Reads `len` raw bytes.
+    pub fn slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError>
+        ensures kept { specs.Kept self }
+        ensures sized { (bytes : _) → result ≡ Ok bytes → length bytes.now ≡ len }
+        ensures inverse {
+            (bytes rest : List ℕ) → self.old.buf.now ≡ bytes ++ rest → length bytes ≡ len
+            → specs.Gives self result (record { now = bytes }) rest
+        }
+    {
+        match self.buf.split_at_checked(len) {
+            Some((head, rest)) => {
+                self.buf = rest;
+                Ok(head)
+            }
+            None => Err(self.short(len)),
+        }
+    }
+
+    /// Reads every remaining byte.
+    pub fn rest(&mut self) -> &'a [u8]
+        ensures { (result ≡ self.old.buf) × (self.new.buf.now ≡ []) }
+        ensures form { self.new.form ≡ self.old.form }
+    {
+        let rest = self.buf;
+        self.buf = &[];
+        rest
+    }
+
+    /// Splits off the next `len` bytes as their own decoder, such as a size-prefixed body.
+    pub fn sub(&mut self, len: usize) -> Result<Decoder<'a>, DecodeError>
+        ensures kept { specs.Kept self }
+        ensures body { (body : _) → result ≡ Ok body → (length body.buf.now ≡ len) × (body.form ≡ self.old.form) }
+        ensures inverse {
+            (bytes rest : List ℕ) → self.old.buf.now ≡ bytes ++ rest → length bytes ≡ len
+            → specs.GivesBody self result bytes rest
+        }
+    {
+        let body = self.slice(len)?;
+        Ok(Decoder::new(body, self.form))
+    }
+
+    /// Reads a single byte.
+    pub fn u8(&mut self) -> Result<u8, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (byte : ℕ) (rest : List ℕ) → self.old.buf.now ≡ byte ∷ rest → specs.Gives self result byte rest
+        }
+    {
+        match self.buf {
+            &[byte, ref rest @ ..] => {
+                self.buf = rest;
+                Ok(byte)
+            }
+            _ => Err(self.short(1)),
+        }
+    }
+
+    /// Reads a big-endian `u16`.
+    pub fn u16(&mut self) -> Result<u16, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (value : ℕ) (rest : List ℕ) → value < 0x10000
+            → self.old.buf.now ≡ specs.two_bytes value ++ rest → specs.Gives self result value rest
+        }
+    {
+        match self.buf {
+            &[high, low, ref rest @ ..] => {
+                self.buf = rest;
+                Ok(high as u16 * 0x100 + low as u16)
+            }
+            _ => Err(self.short(2)),
+        }
+    }
+
+    /// Reads a byte that must be 0 or 1.
+    pub fn bool(&mut self) -> Result<bool, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (value : Bool) (rest : List ℕ) → self.old.buf.now ≡ specs.flag value ∷ rest
+            → specs.Gives self result value rest
+        }
+    {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+
+    /// Reads a varint.
+    pub fn varint(&mut self) -> Result<u64, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (value : ℕ) (rest : List ℕ) → self.old.buf.now ≡ specs.varint self.old.form value ++ rest
+            → specs.Fits self.old.form value → specs.Gives self result value rest
+        }
+    {
+        match varint::read(self.buf, self.form) {
+            Some((value, rest)) => {
+                self.buf = rest;
+                Ok(value)
+            }
+            // The width is in the first byte, but a byte at a time is short enough.
+            None => Err(self.short(self.buf.len().saturating_add(1))),
+        }
+    }
+
+    /// Reads an optional varint: 0 is `None`, and `n + 1` is `Some(n)`.
+    pub fn varint_opt(&mut self) -> Result<Option<u64>, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (value : Option ℕ) (rest : List ℕ)
+            → self.old.buf.now ≡ specs.varint self.old.form (specs.from_option value) ++ rest
+            → specs.Fits self.old.form (specs.from_option value) → specs.Gives self result value rest
+        }
+    {
+        Ok(self.varint()?.checked_sub(1))
+    }
+
+    /// Reads a varint, if it is there.
+    pub fn varint_if(&mut self, is_there: bool) -> Result<Option<u64>, DecodeError>
+        ensures kept { specs.Kept self }
+        ensures inverse {
+            (value : Option ℕ) (rest : List ℕ) → self.old.buf.now ≡ specs.optional self.old.form value ++ rest
+            → is_there ≡ specs.is_some value → specs.OptionFits self.old.form value → specs.Gives self result value rest
+        }
+    {
+        if is_there { Ok(Some(self.varint()?)) } else { Ok(None) }
+    }
+
+    /// Reads a byte, if it is there.
+    pub fn u8_if(&mut self, is_there: bool) -> Result<Option<u8>, DecodeError>
+        ensures kept { specs.Kept self }
+        ensures inverse {
+            (value : Option ℕ) (rest : List ℕ) → self.old.buf.now ≡ specs.optional_byte value ++ rest
+            → is_there ≡ specs.is_some value → specs.Gives self result value rest
+        }
+    {
+        if is_there { Ok(Some(self.u8()?)) } else { Ok(None) }
+    }
+
+    /// Reads a varint length, then that many raw bytes.
+    pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (bytes rest : List ℕ) → self.old.buf.now ≡ specs.prefixed self.old.form bytes ++ rest
+            → specs.Fits self.old.form (length bytes) → specs.Gives self result (record { now = bytes }) rest
+        }
+    {
+        let Some((len, rest)) = varint::read(self.buf, self.form) else {
+            return Err(self.short(self.buf.len().saturating_add(1)));
+        };
+        // Pointers of 32 bits can't hold every length.
+        let Ok(len) = usize::try_from(len) else { return Err(DecodeError::BoundsExceeded) };
+        match rest.split_at_checked(len) {
+            Some((bytes, rest)) => {
+                self.buf = rest;
+                Ok(bytes)
+            }
+            None => Err(self.short((self.buf.len() - rest.len()).saturating_add(len))),
+        }
+    }
+
+    /// Reads a varint length, then that many bytes of UTF-8, borrowed from the buffer.
+    pub fn str(&mut self) -> Result<&'a str, DecodeError>
+        ensures took { specs.Took self result }
+        ensures inverse {
+            (text : RefValue (List ℕ)) (rest : List ℕ)
+            → self.old.buf.now ≡ specs.prefixed self.old.form text.now ++ rest
+            → specs.IsText self.old.form text.now → specs.Gives self result text rest
+        }
+    {
+        match str::from_utf8(self.bytes()?) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(DecodeError::InvalidString),
+        }
+    }
+}

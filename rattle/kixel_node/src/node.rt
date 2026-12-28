@@ -1,0 +1,1270 @@
+//! One origin's router, shared by the sessions on that origin.
+//!
+//! A lite-07 session has one neighbour key for both directions. A caller using independent streams can register each under
+//! its own key. Keys on the same session share a tag so a claim never travels back to its source.
+//!
+//! The node does no I/O. A session feeds it what the peer sent and takes from its queue the messages to send and the claims
+//! to serve into the origin. A claim is served through the session a request for it leaves on, once per node claiming it
+//! that a route reaches. A session lets go of a claim only once another serves it, and a session that closes leaves what it
+//! served behind ([`Node::orphan`]) until then, so the origin holds the claim for as long as the router's reader shows it.
+//!
+//! The origin's own claims, everything in its table the route layer did not put there, reach the router as an endpoint's
+//! would: through a neighbour that is the origin.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path};
+use kixel_relay::{Router, debounce};
+use kixel_route::{
+    Attr, Broadcast, Change, Edit, Error, Id, Key, Kind, MAX_HOPS, Metric, Msg, Next, NodeName, Port, Rank, Role,
+};
+
+use crate::outbox::{Outbox, RAW};
+
+/// The keys the origin's own claims are filed under, one per [`Filing`], end here. Sessions are numbered past them.
+const OWN: Key = 4;
+
+/// How long a hop delays what it passes on.
+const HOP: Duration = Duration::from_millis(25);
+
+/// How the origin files one of its own claims.
+#[derive(Clone, Copy, Drop, Debug, Default, PartialEq, Eq)]
+pub struct Filing {
+    /// It crossed a marked link before it reached the origin, so a marked neighbour is never told it.
+    pub marked: bool,
+    /// It entered the origin from a cluster peer or upstream, so a neighbour reading the local view is never told it.
+    pub remote: bool,
+}
+
+impl Filing {
+    /// The key the claims filed so are given under.
+    fn key(self) -> Key {
+        match (self.marked, self.remote) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+        }
+    }
+}
+
+/// A claim as the origin serves it through one session.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Served {
+    /// Claim attributes reported by the publisher.
+    pub attr: Attr,
+    /// From this node to the publisher.
+    pub cost: Metric,
+    /// The lowest link priority on the way.
+    pub priority: i8,
+    /// The way crosses a session whose far end sent GOAWAY, is being left, or is stale.
+    pub draining: bool,
+    /// Whether a route reaches it; while none does it stays shown, and serves nothing.
+    pub available: bool,
+    /// The one a reader here follows, and a request naming no node: one per broadcast, across every claimant, or each local
+    /// giver of this node's own winning claim.
+    pub primary: bool,
+    /// When `primary` last changed, 0 for a way that never was the closest. One change moves it off a way and onto another
+    /// at the same turn, but each session applies its own half: a primary way older than any other way's turn was replaced,
+    /// and its session has yet to hear.
+    pub turn: u64,
+    /// The claimant's way this node sends on to its neighbours: one per claimant.
+    pub exported: bool,
+    /// Each relay it entered or left a routing domain by.
+    pub chain: Vec<Id>,
+    /// The way to it crossed a marked link, so the origin never offers it to an upstream.
+    pub marked: bool,
+    /// The node a request through the session names, or `None` when the peer selects: it gave this node the claim itself.
+    pub named: Option<NodeName>,
+    /// Which showing of the claim this is: every slot of it shares one, and a claim shown again after every slot left gets a
+    /// new one, so a session still releasing the old showing's copy never takes the new one's with it.
+    pub lifecycle: u64,
+}
+
+/// A change to what a session serves into the origin.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// Serve `origin`'s claim of the broadcast through this session, or update how it is served. Answer with
+    /// [`Node::serving`].
+    Serve {
+        /// Claimant node announcing this path.
+        origin: NodeName,
+        /// Broadcast path being served.
+        path: Path,
+        /// Stream identity for this claim.
+        identity: Identity,
+        /// Route metadata for serving this claim.
+        served: Served,
+    },
+    /// Stop serving it, for the reason `gone` gives.
+    Unserve {
+        /// Claimant node whose claim stopped.
+        origin: NodeName,
+        /// Broadcast path being unserved.
+        path: Path,
+        /// Stream identity for this claim.
+        identity: Identity,
+        /// Reason the claim stopped being served.
+        gone: Gone,
+    },
+}
+
+/// Why a session stops serving a claim.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// Another session serves it now.
+    Moved,
+    /// The node let go of it here: every copy the origin holds goes, offline.
+    Lost,
+    /// Its publisher withdrew it, as far as this node knows: every copy the origin holds ends.
+    Ended,
+    /// Its publisher withdrew this copy, and the reader shows the claim again at once: this copy alone ends, and the copies
+    /// still serving it stay.
+    Withdrawn,
+}
+
+/// Where a request a peer sent goes.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// The origin serves it itself.
+    Here,
+    /// Along the claim the origin serves for `node`.
+    Route {
+        /// Forwarding node to route toward.
+        node: NodeName,
+    },
+}
+
+/// What [`Node::forward`] says of a request.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Forward {
+    /// Ask again once [`Node::moved`] changes.
+    Wait,
+    /// Nothing reaches it, or the way would lead back to the peer.
+    Nowhere,
+    /// It goes there.
+    To(Via),
+}
+
+/// Where a request naming a path goes.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Toward {
+    /// The Identity of the claim it follows.
+    pub identity: Identity,
+    /// How it leaves this node.
+    pub leg: Leg,
+}
+
+/// How a request leaves this node.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Leg {
+    /// It is for this very node.
+    Here,
+    /// To the end of the session `tag` names, whose own claim it is.
+    End {
+        /// The session it leaves on.
+        tag: u64,
+    },
+    /// Through the session `tag` names, on to `node`.
+    Onward {
+        /// The session it leaves on.
+        tag: u64,
+        /// The forwarding node whose claim it follows.
+        node: NodeName,
+    },
+}
+
+/// The way a request leaves by.
+#[derive(Drop)]
+struct Way {
+    /// The node whose claim it follows.
+    origin: NodeName,
+    session: Key,
+    /// The session leads on to `origin`, rather than to whom this node took the claim from.
+    onward: bool,
+    /// The claim, where it is filed.
+    claim: Broadcast,
+}
+
+/// The key that stands for a session with `keys`.
+fn first(keys: Option<&BTreeSet<Key>>) -> Option<Key> {
+    keys?.first().copied()
+}
+
+/// What a session's observer is told. Each session names its own by any number.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// Route offers refused due to loops.
+    RefuseLooped {
+        /// The observer to tell.
+        observer: u64,
+        /// How many.
+        count: u64,
+    },
+    /// Broadcasts affected by a route change that the session caused.
+    RouteChanged {
+        /// The observer to tell.
+        observer: u64,
+        /// How many.
+        rewritten: u64,
+    },
+}
+
+/// Whether a session serves a claim it was handed.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Confirm {
+    Waiting,
+    Serving,
+    /// It may not carry the claim.
+    Refused,
+}
+
+/// One claim served through one session.
+#[derive(Clone, Drop)]
+struct Slot {
+    served: Served,
+    confirm: Confirm,
+    /// Unwanted, and kept until a wanted one serves the claim: whether its publisher withdrew it, which outlasts the wait.
+    leaving: Option<bool>,
+    /// What its session left behind when it closed: whatever the caller named it.
+    orphan: Option<u64>,
+}
+
+/// A slot's claimant and session.
+type SlotKey = (NodeName, Key);
+
+impl Slot {
+    /// Unwanted from here, keeping that its publisher withdrew it, or marking it so.
+    fn leave(&mut self, ended: bool) {
+        self.leaving = Some(ended || self.leaving == Some(true));
+    }
+
+    fn output(&self, origin: NodeName, broadcast: &Broadcast) -> Output {
+        Output::Serve {
+            origin,
+            path: broadcast.0.clone(),
+            identity: broadcast.1.clone(),
+            served: self.served.clone(),
+        }
+    }
+}
+
+/// The node every lite-07 session of one origin shares.
+#[derive(Clone, Drop)]
+pub struct Node {
+    router: Router,
+    now: Instant,
+    next_key: Key,
+    /// The next [`Served::lifecycle`].
+    next_lifecycle: u64,
+    /// The last [`Served::turn`].
+    last_turn: u64,
+    queues: BTreeMap<Key, Outbox>,
+    /// How many times the router's output went to the queues, so each tells one flush from the next.
+    flushes: u64,
+    /// Independent watches have distinct keys but share one session for split horizon.
+    tags: BTreeMap<u64, BTreeSet<Key>>,
+    /// The tag of each session.
+    tag_of: BTreeMap<Key, u64>,
+    /// The mounts of each session's own key.
+    mounts: BTreeMap<Key, BTreeSet<Key>>,
+    /// How the origin serves each broadcast the reader shows.
+    lanes: BTreeMap<Broadcast, BTreeMap<SlotKey, Slot>>,
+    /// The broadcasts each session has a slot for.
+    serving: BTreeMap<Key, BTreeSet<Broadcast>>,
+    /// Orphans to release.
+    released: Vec<(u64, Gone)>,
+    /// What observers are to be told.
+    reports: Vec<Report>,
+    /// How each of the origin's own claims is filed.
+    own: BTreeMap<Broadcast, Filing>,
+    /// Who observes what each session's peer causes.
+    observers: BTreeMap<Key, u64>,
+    /// What the router changed since the last flush, each changed route with the session whose input first changed it.
+    rerouted: BTreeMap<NodeName, Option<Key>>,
+    redrawn: BTreeSet<Broadcast>,
+    /// What joined `redrawn` since [`Node::changed`] last took it, once someone watches.
+    changed: Option<BTreeSet<Broadcast>>,
+    /// The prefixes each session's peer synced since the last flush, which has yet to serve the claims sent ahead of them.
+    synced: BTreeMap<Key, BTreeSet<Path>>,
+    /// How many times what the origin serves changed.
+    moved: u64,
+}
+
+impl Node {
+    /// A node naming itself `me` that carries claims between its peers when it `forwards`, as a relay does.
+    pub fn new(me: NodeName, forwards: bool, now: Instant) -> Node {
+        let mut router = Router::new(me, debounce(HOP));
+        if !forwards {
+            router.endpoint();
+        }
+        router.clock(now);
+        router.follow();
+        for (marked, remote) in [(false, false), (true, false), (false, true), (true, true)] {
+            let key = Filing { marked, remote }.key();
+            // Free, so a claim costs what the links it crossed do.
+            let port = Port {
+                cost: 0,
+                priority: i8::MAX,
+                upstream: marked,
+                local: !remote,
+                view_local: false,
+                role: Role::Endpoint,
+            };
+            // The origin answers at once: its table is what it holds. A fresh router refuses none of this.
+            let _ = router.connect(key, port);
+            let _ = router.recv(key, Msg::Edited);
+            let _ = router.recv(key, Msg::Synced(Path::empty()));
+        }
+        router.drain();
+        Node {
+            router,
+            now,
+            next_key: OWN,
+            next_lifecycle: 0,
+            last_turn: 0,
+            queues: BTreeMap::new(),
+            flushes: 0,
+            tags: BTreeMap::new(),
+            tag_of: BTreeMap::new(),
+            mounts: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            serving: BTreeMap::new(),
+            released: Vec::new(),
+            reports: Vec::new(),
+            own: BTreeMap::new(),
+            observers: BTreeMap::new(),
+            rerouted: BTreeMap::new(),
+            redrawn: BTreeSet::new(),
+            changed: None,
+            synced: BTreeMap::new(),
+            moved: 0,
+        }
+    }
+
+    /// How this node names itself.
+    pub fn me(&self) -> NodeName {
+        self.router.me()
+    }
+
+    /// The router, for what only looks.
+    pub fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// What the caller hands the node from here on is dated `now`: the later of the origin's clock and the session's.
+    pub fn clock(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// What follows happened now. What was taken in before stays dated as it was, though the router may only show it later
+    /// ([`Router::catch_up`]).
+    fn date(&mut self) {
+        self.router.clock(self.now);
+    }
+
+    /// How many times what the origin serves changed, for requests waiting on it.
+    pub fn moved(&self) -> u64 {
+        self.moved
+    }
+
+    fn moves(&mut self) {
+        self.moved = self.moved.wrapping_add(1);
+    }
+
+    /// Take the orphans that nothing needs any more, each with why.
+    pub fn released(&mut self) -> Vec<(u64, Gone)> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// Take what observers are to be told, in order.
+    pub fn reports(&mut self) -> Vec<Report> {
+        std::mem::take(&mut self.reports)
+    }
+
+    /// The origin's own claim of `broadcast` changed, filed as `filing` says; an end goes wherever the claim is filed.
+    pub fn own(&mut self, filing: Filing, broadcast: Broadcast, change: Change) {
+        let mut changes = Vec::with_capacity(1);
+        changes.push((filing, broadcast, change));
+        self.own_batch(changes);
+    }
+
+    /// Apply a batch of the origin's own claim changes under one flush, assigning at most one revision per changed claimant
+    /// (or up to three when a single batch moves or replaces claims in both directions between the node's identities).
+    pub fn own_batch(&mut self, changes: Vec<(Filing, Broadcast, Change)>) {
+        if changes.is_empty() {
+            return;
+        }
+        self.date();
+        let mut before: BTreeMap<Broadcast, Option<Filing>> = BTreeMap::new();
+        let mut after: BTreeMap<Broadcast, (Filing, Change)> = BTreeMap::new();
+        for (filing, broadcast, change) in changes {
+            // A lite-06 route whose hop chain already hits `MAX_HOPS` cannot be adopted by the router; treat that single
+            // claim as lost so it never rejects valid sibling claims in the same batch.
+            let mut change = change;
+            if let Change::Live(claim) = &change {
+                if claim.chain.len() >= MAX_HOPS {
+                    change = Change::Lost;
+                }
+            }
+            let was = if change.is_live() {
+                self.own.insert(broadcast.clone(), filing)
+            } else {
+                self.own.remove(&broadcast)
+            };
+            if !before.contains_key(&broadcast) {
+                before.insert(broadcast.clone(), was);
+            }
+            after.insert(broadcast, (filing, change));
+        }
+        let mut live: BTreeMap<Key, Vec<(Broadcast, Change)>> = BTreeMap::new();
+        let mut gone: BTreeMap<Key, Vec<(Broadcast, Change)>> = BTreeMap::new();
+        for (broadcast, (filing, change)) in after {
+            let was: Option<Filing> = match before.get(&broadcast) {
+                Some(was) => *was,
+                None => None,
+            };
+            if change.is_live() {
+                live.entry(filing.key()).or_default().push((broadcast.clone(), change));
+                // A claim that moved between the keys leaves the old one after the new one holds it.
+                if let Some(was) = was {
+                    if was != filing {
+                        gone.entry(was.key()).or_default().push((broadcast, Change::Lost));
+                    }
+                }
+            } else {
+                // An end goes to the key that holds the claim.
+                let to = was.unwrap_or(filing);
+                gone.entry(to.key()).or_default().push((broadcast, change));
+            }
+        }
+        let mut batches: Vec<(Key, Vec<(Broadcast, Change)>)> = Vec::new();
+        for batch in live {
+            batches.push(batch);
+        }
+        for batch in gone {
+            batches.push(batch);
+        }
+        let _ = self.router.adopt_many(batches);
+        self.flush();
+    }
+
+    /// Register a stream of session `tag`, asking the peer as `port` specifies.
+    pub fn connect(&mut self, tag: u64, port: Port) -> Result<Key, Error> {
+        let key = self.register(port, tag)?;
+        self.tags.entry(tag).or_default().insert(key);
+        self.mounts.insert(key, BTreeSet::new());
+        self.flush();
+        Ok(key)
+    }
+
+    /// A key answering part of what the peer of `main` asks for through a mount: the peer's edits of that part go to it, and
+    /// it is asked for nothing.
+    pub fn mount(&mut self, main: Key) -> Result<Key, Error> {
+        let Some(mut port) = self.router.port(main) else { return Err(Error::UnknownNeighbor) };
+        let Some(tag) = self.tag_of.get(&main).copied() else { return Err(Error::UnknownNeighbor) };
+        port.role = Role::Scoped(Vec::new());
+        let key = self.register(port, tag)?;
+        self.mounts.entry(main).or_default().insert(key);
+        if let Some(observer) = self.observers.get(&main).copied() {
+            self.observers.insert(key, observer);
+        }
+        Ok(key)
+    }
+
+    fn register(&mut self, port: Port, tag: u64) -> Result<Key, Error> {
+        let key = self.next_key;
+        self.date();
+        self.router.connect_tagged(key, port, Some(tag))?;
+        self.next_key = self.next_key.saturating_add(1);
+        self.queues.insert(key, Outbox::new());
+        self.tag_of.insert(key, tag);
+        Ok(key)
+    }
+
+    /// Count the route changes the session's peer causes for `observer`.
+    pub fn observe(&mut self, key: Key, observer: u64) {
+        self.observers.insert(key, observer);
+    }
+
+    /// The caller lets go of `key`. A session's closes it and every mount of it still held. A mount's while its session
+    /// stays up retires it quietly.
+    pub fn disconnect(&mut self, key: Key) {
+        self.date();
+        if let Some(mounts) = self.mounts.remove(&key) {
+            for mount in mounts {
+                self.close(mount);
+                self.queues.remove(&mount);
+                self.observers.remove(&mount);
+            }
+        }
+        for mounts in self.mounts.values_mut() {
+            mounts.remove(&key);
+        }
+        self.close(key);
+        self.queues.remove(&key);
+        self.note(Some(key));
+        self.flush();
+        self.observers.remove(&key);
+    }
+
+    /// The session `key` is gone for the router: what it gave goes, and what it served stays only where it left an orphan.
+    fn close(&mut self, key: Key) {
+        if let Some(tag) = self.tag_of.remove(&key) {
+            let mut is_last = false;
+            if let Some(keys) = self.tags.get_mut(&tag) {
+                keys.remove(&key);
+                is_last = keys.is_empty();
+            }
+            if is_last {
+                self.tags.remove(&tag);
+            }
+        }
+        self.router.disconnect(key);
+        if let Some(queue) = self.queues.get_mut(&key) {
+            queue.mute();
+        }
+        self.unserve(key);
+    }
+
+    /// The session `key` serves nothing more, but what it left an orphan for stays.
+    fn unserve(&mut self, key: Key) {
+        if let Some(queue) = self.queues.get_mut(&key) {
+            queue.unserve();
+        }
+        let Some(serving) = self.serving.remove(&key) else { return };
+        for broadcast in serving {
+            let Some(slots) = self.lanes.get_mut(&broadcast) else { continue };
+            let mut gone: Vec<SlotKey> = Vec::new();
+            for (at, slot) in slots.iter_mut() {
+                if at.1 == key {
+                    if slot.orphan.is_none() {
+                        gone.push(*at);
+                    } else {
+                        // An orphan serves nothing, and waits for a session that does.
+                        slot.served.available = false;
+                        slot.leave(false);
+                    }
+                }
+            }
+            for at in gone {
+                slots.remove(&at);
+            }
+            if slots.is_empty() {
+                self.lanes.remove(&broadcast);
+            }
+        }
+    }
+
+    /// Where a request for `broadcast` goes that the peer of the session `tag` names sent naming `named`, or no node: here,
+    /// along a claim the origin serves, or nowhere when nothing reaches it or the way would lead back to the peer. Waits
+    /// while the session it leaves on has yet to serve the claim, and while the node shows the claim available but no
+    /// neighbour's copy holds it yet.
+    pub fn forward(&mut self, tag: u64, named: Option<NodeName>, broadcast: &Broadcast) -> Forward {
+        self.catch_up();
+        let Some(way) = self.way(self.tags.get(&tag), named, broadcast) else { return Forward::Wait };
+        let Some(Way { origin, session, claim, .. }) = way else { return Forward::Nowhere };
+        if session < OWN {
+            return Forward::To(Via::Here);
+        }
+        // The lane of the filing the router followed, not a deeper one of the same claimant that may be unavailable.
+        if let Some(slots) = self.lanes.get(&claim) {
+            if let Some(slot) = slots.get(&(origin, session)) {
+                return match slot.confirm {
+                    Confirm::Serving if slot.served.available => Forward::To(Via::Route { node: origin }),
+                    Confirm::Serving | Confirm::Refused => Forward::Nowhere,
+                    Confirm::Waiting => Forward::Wait,
+                };
+            }
+        }
+        // What the peer sent already moved the router onto `session`, while its flush has yet to open the slot in `lanes`:
+        // wait for that flush rather than answer unroutable for a claim this node already shows live and available.
+        if self.redrawn.contains(&claim) || self.rerouted.contains_key(&origin) {
+            Forward::Wait
+        } else {
+            Forward::Nowhere
+        }
+    }
+
+    /// Where a request for `path` goes that the session `tag` names sent, or this node itself: along a claim of the longest
+    /// prefix covering it, and of those each that ranks as well as the best, one per Identity and in their order. `node` and
+    /// `identity` narrow which claims those are.
+    ///
+    /// Empty when nothing reaches one, even if a shorter prefix is claimed, or the way leads back to the sender. `None` only
+    /// while this node knows such a claim to be available and no way to it yet, as when a route arrives before the claims
+    /// behind it: ask again once [`Node::moved`] changes.
+    pub fn toward(
+        &mut self,
+        tag: Option<u64>,
+        path: &Path,
+        node: Option<NodeName>,
+        identity: Option<&Identity>,
+    ) -> Option<Vec<Toward>> {
+        self.catch_up();
+        let keys = match tag {
+            Some(tag) => self.tags.get(&tag),
+            None => None,
+        };
+        let mut ways: Vec<(Identity, Option<NodeName>)> = Vec::new();
+        match identity {
+            Some(identity) => ways.push((identity.clone(), node)),
+            None => {
+                for (identity, origin) in self.router.covering(path, node, first(keys)) {
+                    ways.push((identity, Some(origin)));
+                }
+            }
+        }
+        let mut waits = false;
+        let mut best: Option<Rank> = None;
+        let mut found = Vec::new();
+        for (identity, origin) in ways {
+            let Some(way) = self.way(keys, origin, &(path.clone(), identity)) else {
+                waits = true;
+                continue;
+            };
+            let Some(way) = way else { continue };
+            let Some(order) = self.router.order_of(way.origin, &way.claim) else { continue };
+            let leg = if way.session < OWN {
+                Leg::Here
+            } else {
+                // Every session but the origin's own has one.
+                let Some(tag) = self.router.tag(way.session) else { continue };
+                if way.onward { Leg::Onward { tag, node: way.origin } } else { Leg::End { tag } }
+            };
+            let (is_worse, is_same) = match &best {
+                Some(best) => (order.0 > *best, order.0 == *best),
+                None => (false, false),
+            };
+            if is_worse {
+                continue;
+            }
+            if !is_same {
+                best = Some(order.0);
+                found.clear();
+            }
+            found.push(Toward { identity: way.claim.1, leg });
+        }
+        if found.is_empty() && waits { None } else { Some(found) }
+    }
+
+    /// Whether a request for `path` from this node itself has somewhere to go, as [`Node::toward`] resolves it.
+    pub fn routable(&mut self, path: &Path) -> Option<bool> {
+        Some(!self.toward(None, path, None, None)?.is_empty())
+    }
+
+    /// The way a request for `broadcast` from one of `keys` takes, or `None` to wait.
+    fn way(&self, keys: Option<&BTreeSet<Key>>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Way>> {
+        // A routing session has a single key. Independent watches have no named routes and must never forward back over any
+        // sibling.
+        let from = first(keys);
+        let picked = match named {
+            Some(origin) => Some(origin),
+            None => self.router.pick_for(broadcast, from),
+        };
+        let Some(origin) = picked else { return Some(None) };
+        let Some(next) = self.router.step(origin, broadcast, from) else {
+            // Shown available with no way yet: hold the request rather than answer it unroutable, which nothing this node
+            // shows would ever make its sender retry.
+            return if self.router.awaits(origin, broadcast, from) { None } else { Some(None) };
+        };
+        let (session, onward) = match next {
+            Next::Via(session) => (session, true),
+            Next::Local(session) => (session, false),
+        };
+        if let Some(keys) = keys {
+            if keys.contains(&session) {
+                return Some(None);
+            }
+        }
+        let Some(filing) = self.router.filed(origin, broadcast, from) else { return Some(None) };
+        let claim = (filing, broadcast.1.clone());
+        let mut is_admitted = false;
+        if session < OWN {
+            for above in broadcast.0.ancestors() {
+                if self.admits(from, origin, &(above, broadcast.1.clone())) {
+                    is_admitted = true;
+                    break;
+                }
+            }
+        } else {
+            is_admitted = self.admits(from, origin, &claim);
+        }
+        Some(if is_admitted { Some(Way { origin, session, onward, claim }) } else { None })
+    }
+
+    /// A session not filed here yet is told nothing, so any claim may serve it.
+    fn admits(&self, from: Option<Key>, origin: NodeName, claim: &Broadcast) -> bool {
+        match from {
+            Some(from) => self.router.admits(from, origin, claim),
+            None => true,
+        }
+    }
+
+    /// Whether the node refuses every request for `broadcast` naming no node: it knows the claims of its tier, and none of
+    /// them is available, as when a newer epoch no route reaches outranks an older one it still holds a way to.
+    pub fn blocks(&mut self, broadcast: &Broadcast) -> bool {
+        self.catch_up();
+        self.router.blocks(broadcast)
+    }
+
+    /// Whether the known tier has no available way for the session `tag` to request `broadcast` without naming a node. Unlike
+    /// [`Node::blocks`], this excludes ways back through that session or outside its view.
+    pub fn blocks_for(&mut self, tag: u64, broadcast: &Broadcast) -> bool {
+        self.catch_up();
+        match self.tags.get(&tag) {
+            Some(keys) => self.router.blocks_for(broadcast, keys),
+            None => self.router.blocks(broadcast),
+        }
+    }
+
+    /// Let go of everything closed sessions left behind, which nothing serves again once nothing owns the origin: each claim
+    /// goes offline, so no reader waits on it.
+    pub fn release_orphans(&mut self) {
+        for (broadcast, slots) in std::mem::take(&mut self.lanes) {
+            let mut kept: BTreeMap<SlotKey, Slot> = BTreeMap::new();
+            for (at, slot) in slots {
+                match slot.orphan {
+                    Some(orphan) => self.released.push((orphan, Gone::Lost)),
+                    None => {
+                        kept.insert(at, slot);
+                    }
+                }
+            }
+            if !kept.is_empty() {
+                self.lanes.insert(broadcast, kept);
+            }
+        }
+    }
+
+    /// It is `now` by the origin's clock: fire the router's timers due.
+    pub fn timeout(&mut self, now: Instant) {
+        self.clock(now);
+        self.date();
+        self.router.timeout(self.now);
+        self.flush();
+    }
+
+    /// When the router's next timer fires.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.router.deadline()
+    }
+
+    /// The next message to send the peer: what changed since it was last sent one, as it stands now, so a peer that reads
+    /// slowly is sent less rather than falling further behind.
+    ///
+    /// What the peer asked for and has yet to be told is queued a bounded part at a time ([`RAW`]): once everything queued
+    /// was sent, or as much as that part, so changes never hold it back.
+    pub fn wire(&mut self, key: Key) -> Option<Msg> {
+        let queue = self.queues.get_mut(&key)?;
+        if !queue.starved() {
+            if let Some(msg) = queue.pop() {
+                return Some(msg);
+            }
+        }
+        // Each turn works off some of what is left, though a peer may be told nothing of it.
+        for _ in 0..u64::MAX {
+            if !self.fill(key) {
+                break;
+            }
+            let queue = self.queues.get_mut(&key)?;
+            if let Some(msg) = queue.pop() {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    /// Queue more of what the peer asked for and has yet to be told: about as much as the outbox keeps as queued. Whether
+    /// there was any.
+    fn fill(&mut self, key: Key) -> bool {
+        let is_filling = match self.queues.get(&key) {
+            Some(queue) => queue.filling(),
+            None => false,
+        };
+        if !is_filling {
+            return false;
+        }
+        self.catch_up();
+        let queued = self.router.fill(key, RAW);
+        let is_filling = self.router.filling(key);
+        if let Some(queue) = self.queues.get_mut(&key) {
+            for queued in queued {
+                queue.push(queued, self.flushes);
+            }
+            queue.fill(is_filling);
+        }
+        self.charge();
+        true
+    }
+
+    /// How many claims broader than a prefix the peer asks for are told it, one counted once for each such prefix. The node
+    /// holds each until the peer drops it, however slowly it reads, so a session limits them as it does the claims it reads.
+    pub fn presented(&self, key: Key) -> usize
+        ensures { result ≡ specs.presented self.now key }
+    {
+        match self.queues.get(&key) {
+            Some(queue) => queue.presented,
+            None => 0,
+        }
+    }
+
+    /// The next change to what the session serves into the origin.
+    pub fn serve(&mut self, key: Key) -> Option<Output> {
+        self.queues.get_mut(&key)?.served()
+    }
+
+    /// Take in a message the peer sent. An error closes the session. What it changes reaches the other sessions at the next
+    /// [`Node::flush`], so a burst of messages is advertised once.
+    pub fn recv(&mut self, key: Key, msg: Msg) -> Result<(), Error> {
+        self.date();
+        let synced = match &msg {
+            Msg::Synced(prefix) => Some(prefix.clone()),
+            _ => None,
+        };
+        let result = self.router.take(key, msg);
+        if result.is_ok() {
+            if let Some(prefix) = synced {
+                self.synced.entry(key).or_default().insert(prefix);
+            }
+        }
+        self.filling(key);
+        self.note(Some(key));
+        result
+    }
+
+    /// Edit in place what the peer asks for, as the session reading for it does when what it may be shown changes: nothing
+    /// goes to the peer to ask for it, and what the old and new prefixes both show stays told. As with a peer's own edit, a
+    /// large part of it waits until the peer reads it. What it changes reaches the other sessions at the next
+    /// [`Node::flush`].
+    pub fn reshape(&mut self, key: Key, edit: Edit) -> Result<(), Error> {
+        self.date();
+        let result = self.router.take_reshape(key, edit);
+        self.filling(key);
+        self.note(Some(key));
+        result
+    }
+
+    /// Leave what an edit asks for to [`Node::wire`], as the peer reads it. Already left there, it stays as due as it is,
+    /// whatever the peer sends meanwhile.
+    fn filling(&mut self, key: Key) {
+        if self.router.filling(key) {
+            if let Some(queue) = self.queues.get_mut(&key) {
+                if !queue.filling() {
+                    queue.fill(true);
+                }
+            }
+        }
+    }
+
+    /// Price the session's link at `cost` before the peer answers anything.
+    pub fn price(&mut self, key: Key, cost: Metric) -> Result<(), Error> {
+        self.router.price(key, cost)
+    }
+
+    /// Edit what this node asks the peer for, which never forwards for it.
+    pub fn ask(&mut self, key: Key, edit: Edit) -> Result<(), Error> {
+        self.router.ask(key, edit)?;
+        self.note(Some(key));
+        self.flush();
+        Ok(())
+    }
+
+    /// What this node asks the peer for, once the peer answers every edit.
+    pub fn asking(&self, key: Key) -> BTreeSet<Path> {
+        self.router.asking(key)
+    }
+
+    /// Whether the peer answered every edit of what this node asks it for.
+    pub fn answered(&self, key: Key) -> bool {
+        self.router.answered(key)
+    }
+
+    /// The prefixes this node asks the peer for whose initial set it has yet to send, or to have served: a prefix leaves
+    /// only at the [`Node::flush`] that queues its claims for [`Node::serve`].
+    pub fn unsynced(&self, key: Key) -> BTreeSet<Path> {
+        let mut unsynced = self.router.unsynced(key);
+        if let Some(synced) = self.synced.get(&key) {
+            for prefix in synced.iter() {
+                unsynced.insert(prefix.clone());
+            }
+        }
+        unsynced
+    }
+
+    /// The peer sent GOAWAY: what it gave over this session ranks below everything else.
+    pub fn goaway(&mut self, key: Key) {
+        self.date();
+        self.router.goaway(key);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// This side is leaving the session: every route over it, either way, ranks below everything else.
+    pub fn leave(&mut self, key: Key) {
+        self.date();
+        self.router.leave(key);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// The peer turned stale, or live again: while stale, what it gave ranks below everything else.
+    pub fn stale(&mut self, key: Key, stale: bool) {
+        self.date();
+        self.router.stale(key, stale);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// The session is leaving: nothing more is queued for the peer.
+    pub fn mute(&mut self, key: Key) {
+        if let Some(queue) = self.queues.get_mut(&key) {
+            queue.mute();
+        }
+    }
+
+    /// The peer left: everything it gave goes, and it is sent nothing more.
+    pub fn finished(&mut self, key: Key) {
+        self.date();
+        self.close(key);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// The peer finished its stream while the session stays open: everything it gave goes, and what it asked for is still
+    /// answered.
+    pub fn retract(&mut self, key: Key) {
+        self.date();
+        self.router.retract(key);
+        self.unserve(key);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// Whether the session `key` now serves `origin`'s claim of `broadcast` as it was last handed it, or may not carry it.
+    /// Returns whether that newly refuses the claim, for its stats to count once however often it is handed again.
+    pub fn serving(&mut self, key: Key, origin: NodeName, broadcast: &Broadcast, ok: bool) -> bool {
+        let Some(slots) = self.lanes.get_mut(broadcast) else { return false };
+        let Some(slot) = slots.get_mut(&(origin, key)) else { return false };
+        let refused = !ok && slot.confirm != Confirm::Refused;
+        slot.confirm = if ok { Confirm::Serving } else { Confirm::Refused };
+        self.settle(broadcast, false);
+        self.moves();
+        refused
+    }
+
+    /// Leave what the session `key` serves of `origin`'s claim of `broadcast` behind as it closes, for the node to release
+    /// once another session serves it.
+    pub fn orphan(&mut self, key: Key, origin: NodeName, broadcast: &Broadcast, orphan: u64) {
+        if let Some(slots) = self.lanes.get_mut(broadcast) {
+            if let Some(slot) = slots.get_mut(&(origin, key)) {
+                slot.orphan = Some(orphan);
+                return;
+            }
+        }
+        self.released.push((orphan, Gone::Moved));
+    }
+
+    /// Show what messages taken in since the last flush changed, noted for the next one: until it brings what the origin
+    /// serves in line, a request for it waits.
+    fn catch_up(&mut self) {
+        if self.router.catch_up() {
+            self.note(None);
+        }
+    }
+
+    /// Tell each session what it now makes the node hold ([`Node::presented`]).
+    fn charge(&mut self) {
+        for (key, presented) in self.router.presented() {
+            if let Some(queue) = self.queues.get_mut(&key) {
+                queue.presented = presented;
+            }
+        }
+    }
+
+    /// Keep the broadcasts whose claims may have changed or gone from here, for [`Node::changed`].
+    pub fn watch(&mut self) {
+        if self.changed.is_none() {
+            self.changed = Some(BTreeSet::new());
+        }
+    }
+
+    /// The broadcasts whose claims may have changed or gone since the last call, once [`Node::watch`] was. Take them after
+    /// each input, before a request follows the change.
+    pub fn changed(&mut self) -> BTreeSet<Broadcast> {
+        match &mut self.changed {
+            Some(changed) => std::mem::take(changed),
+            None => BTreeSet::new(),
+        }
+    }
+
+    /// Take what the router changed, crediting each route it changed first here to the session `cause`, whose input changed
+    /// it.
+    fn note(&mut self, cause: Option<Key>) {
+        let changes = self.router.changes();
+        if changes.looped > 0 {
+            if let Some(observer) = self.observer(cause) {
+                self.reports.push(Report::RefuseLooped { observer, count: changes.looped });
+            }
+        }
+        for origin in changes.routes {
+            if !self.rerouted.contains_key(&origin) {
+                self.rerouted.insert(origin, cause);
+            }
+        }
+        for broadcast in changes.broadcasts {
+            if let Some(changed) = &mut self.changed {
+                changed.insert(broadcast.clone());
+            }
+            self.redrawn.insert(broadcast);
+        }
+    }
+
+    fn observer(&self, cause: Option<Key>) -> Option<u64> {
+        self.observers.get(&cause?).copied()
+    }
+
+    /// Tell the other sessions what the messages taken in changed: queue what the router has to say, and bring what the
+    /// origin serves in line with what its reader shows.
+    pub fn flush(&mut self) {
+        self.flushes = self.flushes.wrapping_add(1);
+        for (to, queued) in self.router.queued() {
+            if let Some(queue) = self.queues.get_mut(&to) {
+                queue.push(queued, self.flushes);
+            }
+        }
+        self.charge();
+        let mut ended: BTreeSet<Broadcast> = BTreeSet::new();
+        for event in self.router.events() {
+            if event.kind == Kind::End {
+                ended.insert((event.claim, event.id));
+            }
+        }
+        self.note(None);
+        let mut dirty: BTreeSet<Broadcast> = BTreeSet::new();
+        for (origin, cause) in std::mem::take(&mut self.rerouted) {
+            // Each broadcast is relaned once a flush, so it counts for the first change that brings it in.
+            let mut rewritten: u64 = 0;
+            for broadcast in self.router.claimed(origin) {
+                if dirty.insert(broadcast.clone()) {
+                    rewritten = rewritten.saturating_add(1);
+                }
+            }
+            if let Some(observer) = self.observer(cause) {
+                self.reports.push(Report::RouteChanged { observer, rewritten });
+            }
+        }
+        for broadcast in std::mem::take(&mut self.redrawn) {
+            dirty.insert(broadcast);
+        }
+        let moved = !dirty.is_empty();
+        // What the reader shows first, so the identity that replaces another at a path is served before the one it replaces
+        // goes.
+        let mut going: Vec<Broadcast> = Vec::new();
+        for broadcast in dirty {
+            if self.router.shows(&broadcast) {
+                self.relane(&broadcast, ended.contains(&broadcast));
+            } else {
+                going.push(broadcast);
+            }
+        }
+        for broadcast in going {
+            self.relane(&broadcast, ended.contains(&broadcast));
+        }
+        self.synced = BTreeMap::new();
+        if moved {
+            self.moves();
+        }
+    }
+
+    /// Queue serving changes, each for its session.
+    fn serve_all(&mut self, outputs: Vec<(Key, Output)>) {
+        for (key, output) in outputs {
+            if let Some(queue) = self.queues.get_mut(&key) {
+                queue.serve(output);
+            }
+        }
+    }
+
+    /// How the router says that the origin serves `broadcast`, which `slots` serve now.
+    fn wanted(
+        &mut self,
+        broadcast: &Broadcast,
+        lifecycle: u64,
+        slots: &BTreeMap<SlotKey, Slot>,
+    ) -> BTreeMap<SlotKey, Served> {
+        let turning = self.last_turn.saturating_add(1);
+        let mut wanted: BTreeMap<SlotKey, Served> = BTreeMap::new();
+        for way in self.router.ways(broadcast) {
+            let (session, named) = match way.next {
+                Next::Via(session) => (session, Some(way.origin)),
+                Next::Local(session) => (session, None),
+            };
+            // The origin's own table already holds its own claims.
+            if session < OWN {
+                continue;
+            }
+            let kept = match slots.get(&(way.origin, session)) {
+                // The closest way again after it left takes a new turn: another way was the closest meanwhile.
+                Some(slot) if slot.served.primary == way.closest && (!way.closest || slot.leaving.is_none()) => {
+                    Some(slot.served.turn)
+                }
+                None if !way.closest => Some(0),
+                _ => None,
+            };
+            let turn = match kept {
+                Some(turn) => turn,
+                None => {
+                    self.last_turn = turning;
+                    turning
+                }
+            };
+            let served = Served {
+                attr: way.claim.item,
+                cost: way.claim.cost,
+                priority: way.claim.priority,
+                draining: way.claim.draining,
+                available: true,
+                primary: way.closest,
+                turn,
+                exported: way.exported,
+                chain: way.claim.chain,
+                marked: way.claim.marked,
+                named,
+                lifecycle,
+            };
+            wanted.insert((way.origin, session), served);
+        }
+        wanted
+    }
+
+    /// Bring how the origin serves `broadcast` in line with the router.
+    fn relane(&mut self, broadcast: &Broadcast, ended: bool) {
+        let shown = self.router.shows(broadcast);
+        let mut slots = match self.lanes.remove(broadcast) {
+            Some(slots) => slots,
+            None => BTreeMap::new(),
+        };
+        // A slot still held keeps its showing; none, and this is a new one.
+        let lifecycle = match slots.values().next() {
+            Some(slot) => slot.served.lifecycle,
+            None => {
+                self.next_lifecycle = self.next_lifecycle.saturating_add(1);
+                self.next_lifecycle
+            }
+        };
+        let wanted = if shown { self.wanted(broadcast, lifecycle, &slots) } else { BTreeMap::new() };
+        let mut outputs: Vec<(Key, Output)> = Vec::new();
+        if shown && wanted.is_empty() {
+            // No route reaches it, and the reader still shows it: what serves it stays, marked so, in case one returns.
+            for (at, slot) in slots.iter_mut() {
+                let was = slot.served.available;
+                slot.served.available = false;
+                if was && slot.orphan.is_none() {
+                    outputs.push((at.1, slot.output(at.0, broadcast)));
+                }
+            }
+        } else {
+            for slot in slots.values_mut() {
+                slot.leave(false);
+            }
+            for (at, served) in wanted {
+                self.serving.entry(at.1).or_default().insert(broadcast.clone());
+                match slots.get_mut(&at) {
+                    Some(slot) => {
+                        slot.leaving = None;
+                        if slot.served != served {
+                            slot.served = served;
+                            outputs.push((at.1, slot.output(at.0, broadcast)));
+                        }
+                    }
+                    None => {
+                        let slot = Slot { served, confirm: Confirm::Waiting, leaving: None, orphan: None };
+                        outputs.push((at.1, slot.output(at.0, broadcast)));
+                        slots.insert(at, slot);
+                    }
+                }
+            }
+        }
+        self.lanes.insert(broadcast.clone(), slots);
+        self.serve_all(outputs);
+        self.settle(broadcast, ended);
+    }
+
+    /// Release every slot of `broadcast` that is leaving, once a wanted one serves it or the reader no longer shows it. With
+    /// `ended`, its publisher withdrew it.
+    fn settle(&mut self, broadcast: &Broadcast, ended: bool) {
+        let shown = self.router.shows(broadcast);
+        let Some(slots) = self.lanes.get_mut(broadcast) else { return };
+        let mut is_serving = false;
+        let mut all_refused = true;
+        let mut stays = false;
+        let mut leaving: Vec<(SlotKey, bool)> = Vec::new();
+        for (at, slot) in slots.iter_mut() {
+            if slot.leaving.is_some() {
+                // Ended now, they end however long they wait.
+                slot.leave(ended);
+                leaving.push((*at, slot.leaving == Some(true)));
+                continue;
+            }
+            stays = true;
+            match slot.confirm {
+                Confirm::Serving => {
+                    is_serving = true;
+                    all_refused = false;
+                }
+                Confirm::Refused => {}
+                Confirm::Waiting => all_refused = false,
+            }
+        }
+        // Served elsewhere, or by nothing that may carry it.
+        let served = is_serving || (stays && all_refused);
+        if slots.is_empty() {
+            self.lanes.remove(broadcast);
+            return;
+        }
+        if shown && !served {
+            return;
+        }
+        // Unshown, every slot leaves at once, so each tells its copy all of them go, for why the reader lets go now: the
+        // origin then drops them together rather than showing the rest in turn. Shown, the staying slots share the leaving
+        // ones' showing, so a leaving slot speaks only for its own copy, ended if it ever was.
+        let mut outputs: Vec<(Key, Output)> = Vec::new();
+        for ((origin, session), withdrawn) in leaving {
+            let gone = match (shown, ended, withdrawn) {
+                (false, true, _) => Gone::Ended,
+                (false, false, _) => Gone::Lost,
+                (true, _, true) => Gone::Withdrawn,
+                (true, _, false) => Gone::Moved,
+            };
+            let Some(slot) = slots.remove(&(origin, session)) else { continue };
+            let mut is_idle = false;
+            if let Some(serving) = self.serving.get_mut(&session) {
+                serving.remove(broadcast);
+                is_idle = serving.is_empty();
+            }
+            if is_idle {
+                self.serving.remove(&session);
+            }
+            match slot.orphan {
+                Some(orphan) => self.released.push((orphan, gone)),
+                None => {
+                    let output =
+                        Output::Unserve { origin, path: broadcast.0.clone(), identity: broadcast.1.clone(), gone };
+                    outputs.push((session, output));
+                }
+            }
+        }
+        // A session keeps the broadcast listed while another slot of it stays.
+        for (_, session) in slots.keys() {
+            self.serving.entry(*session).or_default().insert(broadcast.clone());
+        }
+        if slots.is_empty() {
+            self.lanes.remove(broadcast);
+        }
+        self.serve_all(outputs);
+    }
+}

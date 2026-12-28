@@ -94,7 +94,7 @@ jobs:
       - name: Rust cache
         uses: ./.github/actions/rust-cache
       - name: Install nightly Rust
-        if: startsWith(matrix.recipe, 'rs miri')
+        if: startsWith(matrix.recipe, 'rs miri') || startsWith(matrix.recipe, 'rattle-rust')
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: nightly
@@ -200,7 +200,8 @@ jobs:
   weekly:
     if: inputs.tier == 'weekly'
     name: Tests (${{ matrix.recipe }})
-    runs-on: ubuntu-24.04-arm
+    # Upstream main's x86-64 rows run on the self-hosted async runners.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || matrix.runner || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
       id-token: write
@@ -232,4 +233,9 @@ jobs:
           # single-schedule lane above. Random, not exhaustive.
           - recipe: rs miri-seeds
             shell: .#rs
+          # The Rust that snek makes of the Rattle crates, whose proofs end at the MIR. On x86,
+          # where it was tried.
+          - recipe: rattle-rust asan, rattle-rust miri
+            shell: .#rs
+            runner: ubuntu-24.04
     steps: *test-steps

@@ -1,0 +1,91 @@
+-- What holds of each value of a map, after one of them changes.
+
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.kixel_relay.specs.Routes use If
+from Rattle.std.specs.Collections.BTree use
+    Alters, BTreeMap, Each, Lends, altered, entries, has, lookup
+from RattleGenerated.Prelude use None, Option, Some
+from RattleOwnership.References use MutValue
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {K V : Type 0} (P : V → Type 0) where
+  abbrev pub Every : List (K × V) → Type 0
+  Every list = Each (λ (it : K × V). P it.1) list
+
+  -- What a query finds has it.
+  pub finds : (query : K → Ordering) (list : List (K × V)) → Every list → If P (lookup query list)
+  finds query [] each = tt
+  finds query (first ∷ rest) each = by (query first.0) refl (finds query rest each.1)
+    where
+      by : (it : Ordering) → query first.0 ≡ it → If P (lookup query rest) → If P (lookup query (first ∷ rest))
+      by Less is more = subst⁻¹ (If P) {y = None} (grind only is) tt
+      by Equal is more = subst⁻¹ (If P) {y = Some first.1} (grind only is) each.0
+      by Greater is more = subst⁻¹ (If P) {y = lookup query rest} (grind only is) more
+
+  pub finds-it : (query : K → Ordering) (list : List (K × V)) → Every list → (value : V)
+      → lookup query list ≡ Some value → P value
+  finds-it query list each value is = subst (If P) is (finds query list each)
+
+  pub alters : (query : K → Ordering) (added : Option (K × V)) (value : Option V) (list : List (K × V))
+      → Every list → If (λ (it : K × V). P it.1) added → If P value → Every (altered query added value list)
+  alters query None value [] each new now = tt
+  alters query (Some it) value [] each new now = (new, tt)
+  alters query added value (first ∷ rest) each new now =
+      by (query first.0) refl added value new now (alters query added value rest each.1 new now)
+    where
+      by : (it : Ordering) → query first.0 ≡ it → (added : Option (K × V)) (value : Option V)
+          → If (λ (it : K × V). P it.1) added → If P value → Every (altered query added value rest)
+          → Every (altered query added value (first ∷ rest))
+      by Less is None value new now more = subst⁻¹ Every {y = first ∷ rest} (grind only is) each
+      by Less is (Some it) value new now more = subst⁻¹ Every {y = it ∷ first ∷ rest} (grind only is) (new, each)
+      by Equal is added None new now more = subst⁻¹ Every {y = rest} (grind only is) each.1
+      by Equal is added (Some value) new now more =
+          subst⁻¹ Every {y = (first.0, value) ∷ rest} (grind only is) (now, each.1)
+      by Greater is added value new now more =
+          subst⁻¹ Every {y = first ∷ altered query added value rest} (grind only is) (each.0, more)
+
+  mod _ (cmp : K → K → Ordering) (old new : BTreeMap K V) (query : K → Ordering) where
+    pub puts : (added : Option (K × V)) (value : Option V) → Alters cmp old new query added value
+        → Every (entries old) → If (λ (it : K × V). P it.1) added → If P value → Every (entries new)
+    puts added value is each fresh now = subst⁻¹ Every is.1 (alters query added value (entries old) each fresh now)
+
+    pub inserted : (key : K) (value : V) → Alters cmp old new query (Some (key, value)) (Some value)
+        → Every (entries old) → P value → Every (entries new)
+    inserted key value is each now = puts (Some (key, value)) (Some value) is each now now
+
+    pub removed : Alters cmp old new query None None → Every (entries old) → Every (entries new)
+    removed is each = puts None None is each tt tt
+
+    pub lent : (result : Option (MutValue V)) → Lends cmp old new query result → (value : MutValue V) → result ≡ Some value
+        → Every (entries old) → P value.old × (P value.new → Every (entries new))
+    lent result lends value is each =
+        let some = subst (Lends cmp old new query) is lends in
+        (finds-it query (entries old) each value.old some.0,
+         λ now. puts None (Some value.new) some.1 each tt now)
+
+    pub unlent : (result : Option (MutValue V)) → Lends cmp old new query result → result ≡ None
+        → Every (entries old) → Every (entries new)
+    unlent result lends is each = subst⁻¹ Every (subst (Lends cmp old new query) is lends).1 each
+
+-- What an insert puts is found.
+pub found-put : {K V : Type 0} (query : K → Ordering) (key : K) (value : V) → query key ≡ Equal
+    → (list : List (K × V)) → lookup query (altered query (Some (key, value)) (Some value) list) ≡ Some value
+found-put query key value itself [] = grind only itself
+found-put query key value itself (first ∷ rest) = by (query first.0) refl (found-put query key value itself rest)
+  where
+    by : (it : Ordering) → query first.0 ≡ it
+        → lookup query (altered query (Some (key, value)) (Some value) rest) ≡ Some value
+        → lookup query (altered query (Some (key, value)) (Some value) (first ∷ rest)) ≡ Some value
+    by Less is more = grind only (is, itself)
+    by Equal is more = grind only (is, itself)
+    by Greater is more = grind only (is, more)
+
+pub not-found : {K A : Type 0} (query : K → Ordering) (map : BTreeMap K A) → has query map ≡ false
+    → lookup query (entries map) ≡ None
+not-found {A = A} query map is = by (lookup query (entries map)) refl
+  where
+    by : (it : Option A) → lookup query (entries map) ≡ it → lookup query (entries map) ≡ None
+    by None found = found
+    by (Some value) found = absurd (grind only (found, is))

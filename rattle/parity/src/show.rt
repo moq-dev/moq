@@ -1,0 +1,341 @@
+//! Writes what the route layer says, and builds what a neighbour could say, whether the rule builds it or not.
+
+use super::api::{
+    Attr, Broadcast, Change, Claim, Clear, Close, Edit, Error, Event, Held, Hop, Kind, Msg, Next, NodeId, NodeName, Offer, Port,
+    Queued, Role, Shown, Way, offer,
+};
+use super::script::{Script, put, put_bool, put_path, put_text};
+
+/// Relays are numbered from 1.
+pub fn node(relay: u8, marked: bool) -> Option<NodeName> {
+    let node = NodeName::new(NodeId::new(relay as u64)?);
+    Some(NodeName { relay: node.relay, marked })
+}
+
+pub fn put_priority(out: &mut Vec<u8>, priority: i8) {
+    out.extend_from_slice(&priority.to_le_bytes());
+}
+
+pub fn put_error(out: &mut Vec<u8>, error: Error) {
+    out.push(match Close::from(error) {
+        Close::Stalled => 1,
+        Close::Malformed => 2,
+        Close::Role => 3,
+        Close::Unasked => 4,
+        Close::Other => 5,
+    });
+    out.push(match error {
+        Error::ZeroCost => 1,
+        Error::UnknownNeighbor => 2,
+        Error::Nested => 3,
+        Error::UnknownPrefix => 4,
+        Error::Duplicate => 5,
+        Error::Partial => 6,
+        Error::Unasked => 7,
+        Error::Unrouted => 8,
+        Error::Malformed => 9,
+        Error::Role => 10,
+    });
+}
+
+pub fn put_result(out: &mut Vec<u8>, result: Result<(), Error>) {
+    match result {
+        Ok(()) => out.push(0),
+        Err(error) => put_error(out, error),
+    }
+}
+
+pub fn put_node(out: &mut Vec<u8>, node: NodeName) {
+    put(out, node.relay.get());
+    put_bool(out, node.marked);
+}
+
+pub fn put_hop(out: &mut Vec<u8>, hop: Hop) {
+    put_node(out, hop.node);
+    put(out, hop.session);
+}
+
+pub fn put_broadcast(out: &mut Vec<u8>, broadcast: &Broadcast) {
+    put_path(out, &broadcast.0);
+    put_text(out, broadcast.1.as_str());
+}
+
+pub fn put_offer(out: &mut Vec<u8>, offer: &Offer) {
+    put(out, offer.path.len() as u64);
+    for hop in offer.path.iter() {
+        put_hop(out, *hop);
+    }
+    put_bool(out, offer.draining);
+    put_priority(out, offer.priority);
+    put(out, offer.cost);
+    put_bool(out, offer.marked);
+}
+
+pub fn put_claim(out: &mut Vec<u8>, claim: &Claim) {
+    put_attr(out, &claim.item);
+    put(out, claim.cost);
+    put_priority(out, claim.priority);
+    put_bool(out, claim.draining);
+    put_bool(out, claim.unavailable);
+    put(out, claim.chain.len() as u64);
+    for relay in claim.chain.iter() {
+        put(out, relay.get());
+    }
+    put_bool(out, claim.marked);
+}
+
+pub fn put_attr(out: &mut Vec<u8>, attr: &Attr) {
+    put(out, attr.epoch);
+    put(out, attr.above);
+}
+
+fn put_changes(out: &mut Vec<u8>, changes: &[(Broadcast, Change)]) {
+    put(out, changes.len() as u64);
+    for (broadcast, change) in changes {
+        put_broadcast(out, broadcast);
+        match change {
+            Change::Live(claim) => {
+                out.push(1);
+                put_claim(out, claim);
+            }
+            Change::Ended => out.push(2),
+            Change::Lost => out.push(3),
+        }
+    }
+}
+
+pub fn put_edit(out: &mut Vec<u8>, edit: &Edit) {
+    put(out, edit.remove.len() as u64);
+    for path in edit.remove.iter() {
+        put_path(out, path);
+    }
+    put(out, edit.add.len() as u64);
+    for path in edit.add.iter() {
+        put_path(out, path);
+    }
+}
+
+pub fn put_msg(out: &mut Vec<u8>, msg: &Msg) {
+    match msg {
+        Msg::Route { origin, offer } => {
+            out.push(1);
+            put_node(out, *origin);
+            put_bool(out, offer.is_some());
+            if let Some(offer) = offer {
+                put_offer(out, offer);
+            }
+        }
+        Msg::Claims { origin, changes, floor } => {
+            out.push(2);
+            put_node(out, *origin);
+            put_changes(out, changes);
+            put(out, *floor);
+        }
+        Msg::Dead { hop, far } => {
+            out.push(3);
+            put_hop(out, *hop);
+            put_node(out, *far);
+        }
+        Msg::Drain { node } => {
+            out.push(4);
+            put_node(out, *node);
+        }
+        Msg::Announce { changes } => {
+            out.push(5);
+            put_changes(out, changes);
+        }
+        Msg::Ask(edit) => {
+            out.push(6);
+            put_edit(out, edit);
+        }
+        Msg::Edited => out.push(7),
+        Msg::Synced(prefix) => {
+            out.push(8);
+            put_path(out, prefix);
+        }
+    }
+}
+
+/// A message, and what a sender that coalesces it needs.
+pub fn put_queued(out: &mut Vec<u8>, queued: &Queued) {
+    put_msg(out, &queued.msg);
+    let count = match &queued.existed {
+        Held::Uniform(_) => {
+            out.push(0);
+            1
+        }
+        Held::Each(_) => {
+            out.push(1);
+            match &queued.msg {
+                Msg::Claims { changes, .. } | Msg::Announce { changes } => changes.len(),
+                _ => 1,
+            }
+        }
+    };
+    for index in 0..count {
+        put_bool(out, queued.existed.at(index));
+    }
+    match &queued.clear {
+        Clear::None => out.push(0),
+        Clear::Routes => out.push(1),
+        Clear::Prefixes(paths) => {
+            out.push(2);
+            put(out, paths.len() as u64);
+            for path in paths {
+                put_path(out, path);
+            }
+        }
+    }
+}
+
+pub fn put_shown(out: &mut Vec<u8>, shown: &Shown) {
+    put_attr(out, &shown.item);
+    put_bool(out, shown.available);
+    put_bool(out, shown.presented);
+}
+
+pub fn put_event(out: &mut Vec<u8>, event: &Event) {
+    put_text(out, event.id.as_str());
+    put_path(out, &event.claim);
+    out.push(match event.kind {
+        Kind::Start => 1,
+        Kind::Update => 2,
+        Kind::End => 3,
+        Kind::Offline => 4,
+        Kind::Unwatched => 5,
+        Kind::Available => 6,
+        Kind::Unavailable => 7,
+    });
+    put_attr(out, &event.item);
+}
+
+pub fn put_next(out: &mut Vec<u8>, next: Option<Next>) {
+    match next {
+        None => out.push(0),
+        Some(Next::Via(key)) => {
+            out.push(1);
+            put(out, key);
+        }
+        Some(Next::Local(key)) => {
+            out.push(2);
+            put(out, key);
+        }
+    }
+}
+
+pub fn put_way(out: &mut Vec<u8>, way: &Way) {
+    put_node(out, way.origin);
+    put_next(out, Some(way.next));
+    put_claim(out, &way.claim);
+    put_bool(out, way.closest);
+    put_bool(out, way.exported);
+}
+
+/// A relay that the script may know, either of its identities.
+pub fn any_node(script: &mut Script<'_>) -> Option<NodeName> {
+    let relay = script.below(6).saturating_add(1);
+    node(relay, script.one_in(5))
+}
+
+pub fn any_hop(script: &mut Script<'_>) -> Option<Hop> {
+    let node = any_node(script)?;
+    Some(Hop { node, session: script.below(4) as u64 })
+}
+
+pub fn any_broadcast(script: &mut Script<'_>) -> Option<Broadcast> {
+    let path = script.path();
+    Some((path, script.identity()?))
+}
+
+fn any_offer(script: &mut Script<'_>) -> Option<Offer> {
+    let mut path = Vec::new();
+    let count = if script.one_in(8) { script.below(8).saturating_add(27) } else { script.below(5) };
+    for _ in 0..count {
+        path.push(any_hop(script)?);
+    }
+    let priority = if script.one_in(4) { -1 } else { i8::MAX };
+    Some(offer(path, script.one_in(5), priority, script.number(), script.one_in(4)))
+}
+
+/// A claim that an endpoint could give, and sometimes one that crossed grants.
+pub fn any_claim(script: &mut Script<'_>) -> Option<Claim> {
+    let mut chain = Vec::new();
+    if script.one_in(4) {
+        let count = if script.one_in(8) { script.below(6).saturating_add(28) } else { script.below(4) };
+        for at in 0..count {
+            chain.push(NodeId::new(if count > 8 { at as u64 + 20 } else { script.below(6) as u64 + 1 })?);
+        }
+    }
+    let above = if script.one_in(4) { script.below(3) as u64 } else { 0 };
+    Some(Claim {
+        item: Attr { epoch: script.below(3) as u64, above },
+        cost: if script.one_in(3) { script.number() } else { 0 },
+        priority: if script.one_in(5) { -3 } else { i8::MAX },
+        draining: script.one_in(9),
+        unavailable: script.one_in(7),
+        chain,
+        marked: script.one_in(9),
+    })
+}
+
+pub fn any_change(script: &mut Script<'_>) -> Option<Change> {
+    Some(match script.below(6) {
+        0..=2 => Change::Live(any_claim(script)?),
+        3 | 4 => Change::Ended,
+        _ => Change::Lost,
+    })
+}
+
+pub fn any_changes(script: &mut Script<'_>) -> Option<Vec<(Broadcast, Change)>> {
+    let mut changes = Vec::new();
+    for _ in 0..script.below(3).saturating_add(1) {
+        let broadcast = any_broadcast(script)?;
+        changes.push((broadcast, any_change(script)?));
+    }
+    Some(changes)
+}
+
+pub fn any_edit(script: &mut Script<'_>) -> Edit {
+    let remove = script.paths();
+    Edit { remove, add: script.paths() }
+}
+
+/// Whatever a peer could write.
+pub fn any_msg(script: &mut Script<'_>) -> Option<Msg> {
+    Some(match script.below(9) {
+        0 => Msg::Route { origin: any_node(script)?, offer: Some(any_offer(script)?) },
+        1 => Msg::Route { origin: any_node(script)?, offer: None },
+        2 => Msg::Claims {
+            origin: any_node(script)?,
+            changes: any_changes(script)?,
+            floor: script.number(),
+        },
+        3 => Msg::Dead { hop: any_hop(script)?, far: any_node(script)? },
+        4 => Msg::Drain { node: any_node(script)? },
+        5 => Msg::Announce { changes: any_changes(script)? },
+        6 => Msg::Ask(any_edit(script)),
+        7 => Msg::Edited,
+        _ => Msg::Synced(script.path()),
+    })
+}
+
+/// How a link is, but for its role.
+pub fn any_port(script: &mut Script<'_>, role: Role) -> Port {
+    let bits = script.byte();
+    Port {
+        cost: match bits % 8 {
+            0 => 5,
+            1 => script.number(),
+            _ => 1,
+        },
+        priority: match bits / 8 % 8 {
+            0 => 3,
+            1 => -3,
+            _ => 0,
+        },
+        upstream: bits / 64 == 3,
+        local: script.one_in(2),
+        view_local: script.one_in(8),
+        role,
+    }
+}

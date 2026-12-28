@@ -1,0 +1,77 @@
+//! What Rattle's interpreter answers of the crates beside this one, for Rust to answer too.
+//!
+//! Each `_cases` function folds everything that a script of some bytes sees into a hash. `mir/cases.txt` has the bytes and the
+//! interpreter's answers.
+
+#![total]
+
+/// Rust has no `derive(Drop)`, so its tests have this macro too, which adds nothing.
+macro_rules! dropped {
+    ($it:item) => {
+        #[derive(Drop)]
+        $it
+    };
+}
+
+mod api;
+mod codec;
+mod coding;
+mod drain;
+mod hub;
+mod mesh;
+pub mod ranges;
+mod script;
+mod show;
+pub mod slab;
+mod tree;
+
+use ranges::{before_mut_cases, rangemap_cases};
+use slab::store_cases;
+
+/// Folds bytes into a hash.
+fn mix(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 1;
+    for it in bytes {
+        hash = hash.wrapping_mul(31).wrapping_add(*it as u64);
+    }
+    hash
+}
+
+/// `mesh.rt`: routers that exchange routes and claims.
+pub fn mesh_cases(bytes: &[u8]) -> u64 {
+    mix(&mesh::run(bytes))
+}
+
+/// `hub.rt`: origins whose sessions share a node.
+pub fn hub_cases(bytes: &[u8]) -> u64 {
+    mix(&hub::run(bytes))
+}
+
+/// `hub.rt` too: where requests go between claims that compete for them.
+pub fn request_cases(bytes: &[u8]) -> u64 {
+    mix(&hub::requests(bytes))
+}
+
+/// `drain.rt`: GOAWAY.
+pub fn drain_cases(bytes: &[u8]) -> u64 {
+    mix(&drain::run(bytes))
+}
+
+/// `tree.rt`: lookups by prefix.
+pub fn tree_cases(bytes: &[u8]) -> u64 {
+    mix(&tree::run(bytes))
+}
+
+/// `coding.rt`: varints, messages' fields, error codes and times.
+pub fn coding_cases(bytes: &[u8]) -> u64 {
+    mix(&coding::run(bytes))
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [6, 13, 3, 1, 2, 0];
+    let routes = mesh_cases(&bytes) ^ hub_cases(&bytes) ^ request_cases(&bytes) ^ drain_cases(&bytes) ^ tree_cases(&bytes);
+    let stores = coding_cases(&bytes) ^ store_cases(&bytes) ^ rangemap_cases(&bytes) ^ before_mut_cases(&bytes);
+    if routes ^ stores == 0 { 1 } else { 0 }
+}

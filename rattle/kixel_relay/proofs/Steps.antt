@@ -1,0 +1,323 @@
+-- The router's steps are the rule's.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Traits.Cmp use then_partial
+from Rattle.core.specs.Traits.Cmp use
+    Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, is_eq, list_eq, nat_cmp, partial_then
+use Rattle.kixel_relay.crate.needs as needs
+from Rattle.core.contracts use
+    cmp-scalars-impl-PartialEq-for-bool-members, cmp-scalars-impl-PartialEq-for-i8-members,
+    cmp-scalars-impl-PartialEq-for-u64-members, option-Option-impl-PartialEq-members,
+    option-Option-impl-PartialOrd-members
+from Rattle.kixel_net.contracts use node-NodeId-impl-PartialEq-members
+from Rattle.kixel_relay.crate.invariants use picked
+from Rattle.kixel_relay.crate.proofs.Maps use finds-it
+from Rattle.kixel_relay.specs.Routes use
+    AllHeard, Apart, Held, If, Key, Sent, arrives, best_of, better, heard_of, is_less, is_own, key_order, least, marked_of, maybe_cmp, offers_of, usable, via_of,
+    with_via
+from Rattle.kixel_relay.types use peer-Heard as Heard, peer-Peer as Peer
+from Rattle.kixel_route.contracts use
+    offer-Best-impl-Clone-members, offer-Best-impl-PartialEq-members, offer-Hop-impl-PartialEq-members, offer-NodeName-impl-PartialEq-members, offer-NodeName-impl-PartialOrd-members
+from Rattle.kixel_route.specs.Rule use Known, arrive, crosses, held, knows, node_cmp, onward, own, route_order
+from Rattle.kixel_route.types use
+    offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+from Rattle.std.specs.Collections.BTree use Each, entries, lookup, seen
+from RattleGenerated.Prelude use None, Option, Some, inl, inr
+from RattleOwnership.References use RefValue
+from RattleIntegers.Integer use ℤ
+from native.List use length, lengths
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- The least of some candidates
+
+next : (a : Ordering) {y : Option Ordering} {b : Ordering} → y ≡ Some b → partial_then (Some a) y ≡ Some (and_then a b)
+next a rest = then_partial a refl rest
+
+last : (a : Ordering) → partial_then (Some a) (Some Equal) ≡ Some (and_then a Equal)
+last a = next a refl
+
+maybe-is {𝓁} : (one other : Option NodeName)
+    → (option-Option-impl-PartialOrd-members {𝓁} NodeName (offer-NodeName-impl-PartialEq-members {𝓁}) (offer-NodeName-impl-PartialOrd-members {𝓁})).partial_cmp one other
+      ≡ Some (maybe_cmp one other)
+maybe-is None None = refl
+maybe-is None (Some other) = refl
+maybe-is (Some one) None = refl
+maybe-is (Some one) (Some other) =
+    then_partial _ (then_partial _ (last (nat_cmp one.relay.id other.relay.id)) (last (bool_cmp one.marked other.marked))) refl ∙ ap Some (plain (node_cmp one other))
+  where
+    plain : (it : Ordering) → and_then it Equal ≡ it
+    plain Less = refl
+    plain Equal = refl
+    plain Greater = refl
+
+least-held : {P : Best → Type 0} (current : Option ℕ) (pick : Option Best) (list : List Best) → If P pick → Each P list
+    → If P (least current pick list)
+least-held current pick [] now each = now
+least-held current None (first ∷ rest) now each = least-held current (Some first) rest each.0 each.1
+least-held {P = P} current (Some pick) (first ∷ rest) now each =
+    least-held current (Some (cond (is_less (better current first pick)) first pick)) rest
+      (by (is_less (better current first pick))) each.1
+  where
+    by : (it : Bool) → P (cond it first pick)
+    by true = each.0
+    by false = now
+
+pub table-least-usable-preserved {𝓁} : needs.table-least-usable-preserved-goal {𝓁}
+table-least-usable-preserved known =
+    let current = known.args.current in
+    let mine = known.in-Some.field-0 in
+    let key = known.order-key.result in
+    let split : known.usable.usable-iterator ≡ mine ∷ known.borrow-next.new =
+      grind_qf only (known.next.ensures.value, known.in-Some.is) in
+    let before = known.usable.invariant in
+    elim known.match-pick.branch [
+      | inl way ↦
+          let best = way.in-Some-pick.field-0 in
+          let cmp : way.partial_cmp.result ≡ Some (key_order key best.1) = way.partial_cmp.ensures.value 
+            ∙ then_partial _
+                (next (bool_cmp key.0.0 best.1.0.0)
+                  (next (int_cmp best.1.0.1.field-0 key.0.1.field-0) (last (nat_cmp key.0.2 best.1.0.2))))
+                (next (bool_cmp key.1 best.1.1) (next (bool_cmp key.2 best.1.2) (next (nat_cmp key.3 best.1.3)
+                  (then_partial (maybe_cmp key.4 best.1.4) (maybe-is {𝓁} key.4 best.1.4) (last (nat_cmp key.5 best.1.5)))))) in
+          let less : known.match-pick.is_better ≡ is_less (key_order key best.1) = way.is_better-is ∙ elim way.after-match-partial_cmp.branch [
+            | inl on ↦ grind_qf only (on.is_better-is, on.in-Some-partial_cmp.is, on.in-Less.is, cmp)
+            | inr off ↦ off.is_better-is ∙ elim off.not-in-Some.branch [
+              | inl none ↦ absurd (grind_qf only (none.in-None.is, cmp))
+              | inr some ↦ elim some.in_default.is [
+                | inl is ↦ grind_qf only (some.in-Some-partial_cmp.is, is.is, cmp)
+                | inr is ↦ grind_qf only (some.in-Some-partial_cmp.is, is.is, cmp)
+              ]
+            ]
+          ] in
+          let paired = subst (If (λ (it : Best × Key). it.1 ≡ route_order it.0 current)) way.in-Some-pick.is before.1 in
+          let better : known.match-pick.is_better ≡ is_less (better current mine best.0) =
+            less ∙ ap (λ key. is_less (key_order key best.1)) known.order-key.ensures.value
+              ∙ ap (λ key. is_less (key_order (route_order mine current) key)) paired in
+          let new : (picked known.if-is_better.pick ≡ Some (cond known.match-pick.is_better mine best.0))
+              × If (λ (it : Best × Key). it.1 ≡ route_order it.0 current) known.if-is_better.pick = elim known.if-is_better.branch [
+            | inl on ↦ (ap picked on.pick-is ∙ ap (λ it. Some (cond it mine best.0)) (sym (on.if-is_better.is)),
+                subst⁻¹ (If (λ (it : Best × Key). it.1 ≡ route_order it.0 current)) on.pick-is known.order-key.ensures.value)
+            | inr off ↦ (ap picked (off.pick-is ∙ way.in-Some-pick.is) ∙ ap (λ it. Some (cond it mine best.0)) (sym (off.if-is_better.is)),
+                subst⁻¹ (If (λ (it : Best × Key). it.1 ≡ route_order it.0 current)) (off.pick-is ∙ way.in-Some-pick.is) paired)
+          ] in
+          (ap (λ pick. least current pick known.borrow-next.new) (new.0 ∙ ap (λ it. Some (cond it mine best.0)) better)
+             ∙ ap (least current (Some best.0)) (sym split)
+             ∙ ap (λ pick. least current (picked pick) known.usable.usable-iterator) (sym way.in-Some-pick.is)
+             ∙ before.0,
+           new.1)
+      | inr way ↦
+          let new : known.if-is_better.pick ≡ Some (mine, key) = elim known.if-is_better.branch [
+            | inl on ↦ on.pick-is
+            | inr off ↦ absurd (grind_qf only (off.if-is_better.is, way.is_better-is))
+          ] in
+          (ap (λ pick. least current (picked pick) known.borrow-next.new) new
+             ∙ ap (least current None) (sym split)
+             ∙ ap (λ pick. least current (picked pick) known.usable.usable-iterator) (sym way.in-None-pick.is)
+             ∙ before.0,
+           subst⁻¹ (If (λ (it : Best × Key). it.1 ≡ route_order it.0 current)) new known.order-key.ensures.value)
+    ]
+
+-- ---- The route in use
+
+each-true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+each-true true b is = (refl, is)
+each-true false b is = absurd (grind only is)
+
+same-bool {𝓁} : (a b : Bool) → (cmp-scalars-impl-PartialEq-for-bool-members {𝓁}).eq a b ≡ true → a ≡ b
+same-bool true true is = refl
+same-bool true false is = absurd (grind only is)
+same-bool false true is = absurd (grind only is)
+same-bool false false is = refl
+
+same-nat {𝓁} : (a b : ℕ) → (cmp-scalars-impl-PartialEq-for-u64-members {𝓁}).eq a b ≡ true → a ≡ b
+same-nat a b is = grind only is
+
+same-int {𝓁} : (a b : ℤ) → (cmp-scalars-impl-PartialEq-for-i8-members {𝓁}).eq a b ≡ true → a ≡ b
+same-int a b is = grind only is
+
+same-hop {𝓁} : (a b : Hop) → (offer-Hop-impl-PartialEq-members {𝓁}).eq a b ≡ true → a ≡ b
+same-hop a b is =
+    let one = each-true ((offer-NodeName-impl-PartialEq-members {𝓁}).eq a.node b.node) _ is in
+    let session = same-nat {𝓁} a.session b.session (each-true _ true one.1).0 in
+    let node = each-true ((node-NodeId-impl-PartialEq-members {𝓁}).eq a.node.relay b.node.relay) _ one.0 in
+    let marked = same-bool {𝓁} a.node.marked b.node.marked (each-true _ true node.1).0 in
+    let id = same-nat {𝓁} a.node.relay.id b.node.relay.id (each-true _ true node.0).0 in
+    λ i. record { node = record { relay = record { id = id i }; marked = marked i }; session = session i }
+
+same-path {𝓁} : (a b : List Hop) → list_eq (offer-Hop-impl-PartialEq-members {𝓁}).eq a b ≡ true → a ≡ b
+same-path [] [] is = refl
+same-path [] (y ∷ b) is = absurd (grind only is)
+same-path (x ∷ a) [] is = absurd (grind only is)
+same-path (x ∷ a) (y ∷ b) is =
+    let one = each-true ((offer-Hop-impl-PartialEq-members {𝓁}).eq x y) _ is in
+    let first = same-hop {𝓁} x y one.0 in
+    let rest = same-path {𝓁} a b one.1 in
+    λ i. first i ∷ rest i
+
+best-same {𝓁} : (one other : Best) → (offer-Best-impl-PartialEq-members {𝓁}).eq one other ≡ true → one ≡ other
+best-same one other is =
+    let all = each-true _ _ is in
+    let via = same-nat {𝓁} one.via other.via all.0 in
+    let offer = each-true _ _ (each-true _ true all.1).0 in
+    let path = same-path {𝓁} one.offer.path other.offer.path offer.0 in
+    let draining = each-true _ _ offer.1 in
+    let priority = each-true _ _ draining.1 in
+    let cost = each-true _ _ priority.1 in
+    let marked = each-true _ true cost.1 in
+    let its = same-bool {𝓁} one.offer.draining other.offer.draining draining.0 in
+    let lowest = same-int {𝓁} one.offer.priority other.offer.priority priority.0 in
+    let sum = same-nat {𝓁} one.offer.cost other.offer.cost cost.0 in
+    let mark = same-bool {𝓁} one.offer.marked other.offer.marked marked.0 in
+    λ i. record {
+      via = via i;
+      offer = record { path = path i; draining = its i; priority = lowest i; cost = sum i; marked = mark i };
+    }
+
+maybe-same {𝓁} : (one other : Option Best)
+    → (option-Option-impl-PartialEq-members {𝓁} Best (offer-Best-impl-PartialEq-members {𝓁})).eq one other ≡ true → one ≡ other
+maybe-same None None is = refl
+maybe-same None (Some other) is = absurd (grind only is)
+maybe-same (Some one) None is = absurd (grind only is)
+maybe-same (Some one) (Some other) is = ap Some (best-same {𝓁} one other (each-true _ true is).0)
+
+cloned {𝓁} : (it clone : Best) → (offer-Best-impl-Clone-members {𝓁}).is_clone it clone → clone ≡ it
+cloned it clone is =
+    let offer : clone.offer ≡ it.offer = is.0.offer.1 (equal_clones) in
+    λ i. record { via = is.0.via i; offer = offer i }
+
+pub routes-impl-Router-reselect-returns-then-eq {𝓁} : needs.routes-impl-Router-reselect-returns-then-eq-goal {𝓁}
+routes-impl-Router-reselect-returns-then-eq known =
+    let old = known.args.self.old in
+    let origin = known.args.origin in
+    let was = maybe-same {𝓁} known.match-get.was known.least-pick.result (sym known.eq.ensures.value ∙ known.if-eq.is) in
+    let has : known.match-get.was ≡ best_of old.routes.best origin = elim known.match-get.branch [
+      | inl way ↦ way.was-is ∙ ap Some (cloned {𝓁} way.in-Some.field-0.now way.clone.result way.clone.ensures.value) ∙ ap seen (sym way.in-Some.is) ∙ known.get.ensures.value
+          ∙ ap (λ best. best_of best origin) known.best.ensures.value
+      | inr way ↦ way.was-is ∙ ap seen (sym way.in-None.is) ∙ known.get.ensures.value ∙ ap (λ best. best_of best origin) known.best.ensures.value
+    ] in
+    let via : known.match-was.current ≡ via_of (best_of old.routes.best origin) = elim known.match-was.branch [
+      | inl way ↦ way.current-is ∙ ap via_of (sym way.in-Some-was.is ∙ has)
+      | inr way ↦ way.current-is ∙ ap via_of (sym way.in-None-was.is ∙ has)
+    ] in
+    ap (λ it. best_of it.routes.best origin) known.end-self
+      ∙ ap (λ routes. best_of routes.best origin) known.relog.ensures.value
+      ∙ sym has ∙ was ∙ known.least-pick.ensures.value
+      ∙ ap (λ via. least via None known.usable-usable.result) via
+      ∙ ap (least (via_of (best_of old.routes.best origin)) None) known.usable-usable.ensures.value
+
+pub routes-impl-Router-reselect-select-requires {𝓁} : needs.routes-impl-Router-reselect-select-requires-goal {𝓁}
+routes-impl-Router-reselect-select-requires known =
+    subst⁻¹ (λ (me : NodeName). If (Held me.relay.id) known.least-pick.result) (ap (λ it. it.me) known.relog.ensures.value)
+      (subst⁻¹ (If (Held known.args.self.old.routes.me.relay.id)) known.least-pick.ensures.value
+        (least-held known.match-was.current None known.usable-usable.result tt known.usable-usable.ensures.held))
+
+onward-sent : (me : NodeName) (session to : ℕ) (upstream : Bool) (best : Best) → Held me.relay.id best
+    → If (Sent me) (onward best.offer me session to upstream)
+onward-sent me session to upstream best holds = by (crosses to best.offer.path || (best.offer.marked && upstream))
+  where
+    longer : (path : List Hop) (hop : Hop) → length (path ++ [ hop ]) ≡ length path + 1
+    longer path hop = grind only lengths
+    by : (it : Bool) → If (Sent me) (cond it None (Some (held me session best.offer)))
+    by true = tt
+    by false = ((best.offer.path, session, refl, inl holds.0), let more = longer best.offer.path (record { node = me; session = session }) in omega only (more, holds.1))
+
+own-sent : (me origin : NodeName) (upstream : Bool) (offer : Offer) → is_own me origin ≡ true → own me origin upstream ≡ Some offer
+    → Sent me offer
+own-sent me origin upstream offer self is = grind (self, is)
+
+pub routes-impl-Router-offer_for-returns-clause-sent {𝓁} : needs.routes-impl-Router-offer_for-returns-clause-sent-goal {𝓁}
+routes-impl-Router-offer_for-returns-clause-sent known =
+    let me = known.args.self.now.routes.me in
+    let upstream = known.in_ok-to.field-0.now.port.upstream in
+    let sent : Sent me known.if-is_self.offer = elim known.if-is_self.branch [
+      | inl way ↦ subst⁻¹ (Sent me) way.offer-is (own-sent me known.args.origin upstream way.in_ok-offer.field-0
+          (sym known.is_self.ensures.value ∙ way.if-is_self.is)
+          (ap (λ me. own me known.args.origin upstream) (sym way.me.ensures.value) ∙ sym way.own-offer.ensures.value ∙ way.in_ok-offer.is))
+      | inr way ↦
+          let best = way.in_ok-best.field-0 in
+          let session = way.in_ok-via.field-0.now.session in
+          let to = known.in_ok-to_id.field-0 in
+          let holds : Held me.relay.id best.now = finds-it (Held me.relay.id) (node_cmp known.args.origin) _ way.best.ensures.held best.now
+            (sym way.get-best.ensures.value ∙ ap seen way.in_ok-best.is) in
+          subst⁻¹ (Sent me) way.offer-is (subst (If (Sent me))
+            (ap (λ me. onward best.now.offer me session to.relay.id upstream) (sym way.me-else-is_self.ensures.value)
+              ∙ sym way.onward-offer.ensures.value ∙ way.in_ok-offer-2.is)
+            (onward-sent me session to.relay.id upstream best.now holds))
+    ] in
+    subst⁻¹ (Sent me) known.offered.ensures.value sent
+
+-- ---- Every route that may be used
+
+each-push : {A : Type 0} {P : A → Type 0} (list : List A) (it : A) → Each P list → P it → Each P (list ++ [ it ])
+each-push [] it all more = (more, tt)
+each-push (first ∷ rest) it all more = (all.0, each-push rest it all.1 more)
+
+arrive-held : (me : ℕ) (known : Known) (cost : ℕ) (priority : ℤ) (marks drains : Bool) (offer next : Offer) (via : ℕ)
+    → arrive known cost priority marks drains offer ≡ Some next → crosses me offer.path ≡ false
+    → Held me (record { via = via; offer = next })
+arrive-held me known cost priority marks drains offer next via is apart = grind only (is, apart)
+
+pub routes-impl-Router-usable-offers-init {𝓁} : needs.routes-impl-Router-usable-offers-init-goal {𝓁}
+routes-impl-Router-usable-offers-init known =
+    let router = known.args.self.now in
+    let me = router.routes.me.relay.id in
+    let made = known.into_iter.ensures.value.0 in
+    let offers = known.in-Some.field-0.now in
+    let found : heard_of router.routes.heard known.args.origin ≡ Some offers =
+      ap (λ heard. heard_of heard known.args.origin) (sym known.heard.ensures.value) ∙ sym known.get-offers.ensures.value ∙ ap seen known.in-Some.is in
+    let here = finds-it (λ offers. Each (λ (it : ℕ × Heard). Apart me it.1.offer) (entries offers)) (node_cmp known.args.origin) _ known.heard.ensures.apart
+      offers (sym known.get-offers.ensures.value ∙ ap seen known.in-Some.is) in
+    let step = usable (knows [] router.dead router.closed) router.peers in
+    (ap (λ found. found ++ step known.into_iter.result.left) known.new-usable.ensures.value
+       ∙ ap (λ it. step it.left) made ∙ ap (λ it. step (offers_of it)) (sym found),
+     subst⁻¹ (Each (Held me)) known.new-usable.ensures.value tt,
+     subst⁻¹ (λ made. Each (λ (it : ℕ × Heard). Apart me it.1.offer) made.left) made here,
+     ap (λ it. it.len) made ∙ ap (λ it. length it.left) (sym made))
+
+pub routes-impl-Router-usable-offers-preserved-3 {𝓁} : needs.routes-impl-Router-usable-offers-preserved-3-goal {𝓁}
+routes-impl-Router-usable-offers-preserved-3 known =
+    let router = known.args.self.now in
+    let me = router.routes.me.relay.id in
+    let what = knows [] router.dead router.closed in
+    let step = usable what router.peers in
+    let it = known.in-Some-next.field-0 in
+    let peer = known.in-Some-get.field-0.now in
+    let (parts, fewer) = (rw known.in-Some-next.is at known.next.ensures.value).lower in
+    let (total, holds, apart, count) = known.offers.invariant in
+    let apart = subst (Each (λ (it : ℕ × Heard). Apart me it.1.offer)) parts apart in
+    let found : lookup (nat_cmp it.0.now) (entries router.peers) ≡ Some peer =
+      sym known.get-peer.ensures.value ∙ ap seen known.in-Some-get.is in
+    let arrive : known.arrive.result ≡ arrive what peer.port.cost peer.port.priority peer.port.upstream known.demoted.result it.1.now.offer =
+      known.arrive.ensures.value
+      ∙ ap (λ nobody. arrive (knows nobody router.dead router.closed) peer.port.cost peer.port.priority peer.port.upstream
+          known.demoted.result it.1.now.offer) known.new-nobody.ensures.value in
+    let arrived : arrives what router.peers (it.0.now, it.1.now) ≡ known.arrive.result =
+      grind only (known.if-ended.is, found, known.demoted.ensures.value, arrive) in
+    let now : known.offers.usable ++ with_via it.0.now known.arrive.result (step known.borrow-next.new.left)
+        ≡ step (offers_of (heard_of router.routes.heard known.args.origin)) =
+      ap (λ it'. known.offers.usable ++ with_via it.0.now it' (step known.borrow-next.new.left)) (sym arrived)
+        ∙ ap (λ left. known.offers.usable ++ step left) (sym parts) ∙ total in
+    let left : known.borrow-next.new.len ≡ length known.borrow-next.new.left = grind only (count, fewer, ap length parts) in
+    elim known.after-match-arrive.branch [
+      | inl way ↦
+          let best : Best = record { via = it.0.now; offer = way.in-Some-arrive.field-0 } in
+          let new : known.after-match-arrive.usable ≡ known.offers.usable ++ [ best ] = way.usable-is ∙ way.push.ensures.value in
+          (ap (λ usable. usable ++ step known.borrow-next.new.left) new
+             ∙ append_assoc known.offers.usable [ best ] (step known.borrow-next.new.left)
+             ∙ ap (λ it'. known.offers.usable ++ with_via it.0.now it' (step known.borrow-next.new.left)) (sym way.in-Some-arrive.is)
+             ∙ now,
+           subst⁻¹ (Each (Held me)) new (each-push known.offers.usable best holds
+             (arrive-held me what _ _ _ _ it.1.now.offer best.offer it.0.now (sym arrive ∙ way.in-Some-arrive.is) apart.0.0)),
+           apart.1, left)
+      | inr way ↦
+          (ap (λ usable. usable ++ step known.borrow-next.new.left) way.usable-is
+             ∙ ap (λ it'. known.offers.usable ++ with_via it.0.now it' (step known.borrow-next.new.left)) (sym way.in-None-arrive.is)
+             ∙ now,
+           subst⁻¹ (Each (Held me)) way.usable-is holds, apart.1, left)
+    ]

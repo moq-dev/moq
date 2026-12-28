@@ -1,0 +1,93 @@
+-- `least` picks a candidate that none of the others orders before.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use
+    all_tied, at_most_itself, at_most_trans, at_most_unless_less, backward, bool_total, int_total,
+    nat_total, then_total, total_on
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsAtMost, IsTotalOrder, Less, Ordering, reversed
+from Rattle.kixel_relay.specs.Routes use Key, better, is_less, key_order, least, maybe_cmp
+from Rattle.kixel_route.specs.Rule use node_cmp, route_order
+from Rattle.kixel_route.types use offer-Best as Best, offer-NodeName as NodeName
+from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use None, Option, Some
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+node-total : IsTotalOrder node_cmp
+node-total =
+    then_total (then_total (total_on (λ (it : NodeName). it.relay.id) nat_total) all_tied)
+      (then_total (total_on (λ (it : NodeName). it.marked) bool_total) all_tied)
+
+maybe-total : IsTotalOrder maybe_cmp
+maybe-total = record {
+  antisymm = λ x y. flips x y;
+  trans = λ x y z. passes x y z;
+  congr = λ x y z. agrees x y z;
+}
+  where
+    flips : (x y : Option NodeName) → maybe_cmp x y ≡ reversed (maybe_cmp y x)
+    flips None None = refl
+    flips None (Some y) = refl
+    flips (Some x) None = refl
+    flips (Some x) (Some y) = node-total.antisymm x y
+    passes : (x y z : Option NodeName) → maybe_cmp x y ≡ Less → maybe_cmp y z ≡ Less → maybe_cmp x z ≡ Less
+    passes None y (Some z) one two = refl
+    passes None None None one two = one
+    passes None (Some y) None one two = absurd (grind only two)
+    passes (Some x) None z one two = absurd (grind only one)
+    passes (Some x) (Some y) None one two = absurd (grind only two)
+    passes (Some x) (Some y) (Some z) one two = node-total.trans x y z one two
+    agrees : (x y z : Option NodeName) → maybe_cmp x y ≡ Equal → maybe_cmp x z ≡ maybe_cmp y z
+    agrees None None z same = refl
+    agrees None (Some y) z same = absurd (grind only same)
+    agrees (Some x) None z same = absurd (grind only same)
+    agrees (Some x) (Some y) None same = refl
+    agrees (Some x) (Some y) (Some z) same = node-total.congr x y z same
+
+pub key-total : IsTotalOrder key_order
+key-total =
+    then_total
+      (then_total (total_on (λ (it : Key). it.0.0) bool_total)
+        (then_total (total_on (λ (it : Key). it.0.1.field-0) (backward int_total))
+          (then_total (total_on (λ (it : Key). it.0.2) nat_total) all_tied)))
+      (then_total (total_on (λ (it : Key). it.1) bool_total)
+        (then_total (total_on (λ (it : Key). it.2) bool_total)
+          (then_total (total_on (λ (it : Key). it.3) nat_total)
+            (then_total (total_on (λ (it : Key). it.4) maybe-total) (then_total (total_on (λ (it : Key). it.5) nat_total) all_tied)))))
+
+mod _ (current : Option ℕ) where
+  abbrev pub AtMost : Best → Best → Type 0
+  AtMost = IsAtMost (better current)
+
+  total : IsTotalOrder (better current)
+  total = total_on (λ (it : Best). route_order it current) key-total
+
+  -- What it picks orders before or with where it started, and before or with each candidate.
+  from-one : (start : Best) (list : List Best) (pick : Best) → least current (Some start) list ≡ Some pick
+      → AtMost pick start × Each (AtMost pick) list
+  from-one start [] pick is =
+      (subst (AtMost pick) (sym (λ i. unwrap start (is i))) (at_most_itself total pick), tt)
+    where
+      unwrap : Best → Option Best → Best
+      unwrap other None = other
+      unwrap other (Some it) = it
+  from-one start (first ∷ rest) pick is =
+      by (λ start. from-one start rest pick) (better current first start) refl
+    where
+      by : ((start : Best) → least current (Some start) rest ≡ Some pick → AtMost pick start × Each (AtMost pick) rest)
+          → (it : Ordering) → better current first start ≡ it → AtMost pick start × Each (AtMost pick) (first ∷ rest)
+      by others Less cmp =
+          let more = others first (ap (λ it. least current (Some (cond (is_less it) first start)) rest) (sym cmp) ∙ is) in
+          (at_most_trans total pick first start more.0 (λ late. grind only (cmp, late)), more)
+      by others Equal cmp =
+          let more = others start (ap (λ it. least current (Some (cond (is_less it) first start)) rest) (sym cmp) ∙ is) in
+          (more.0, (at_most_trans total pick start first more.0 (at_most_unless_less total start first (λ less. grind only (cmp, less))), more.1))
+      by others Greater cmp =
+          let more = others start (ap (λ it. least current (Some (cond (is_less it) first start)) rest) (sym cmp) ∙ is) in
+          (more.0, (at_most_trans total pick start first more.0 (at_most_unless_less total start first (λ less. grind only (cmp, less))), more.1))
+
+  -- No candidate orders before the one it picks.
+  pub least-is-least : (list : List Best) (pick : Best) → least current None list ≡ Some pick → Each (AtMost pick) list
+  least-is-least [] pick is = tt
+  least-is-least (first ∷ rest) pick is = from-one first rest pick is

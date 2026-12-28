@@ -1,0 +1,42 @@
+//! What a `BTreeMap` has at a key, or next to it.
+
+use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
+ghost { from Rattle.std.specs.Collections.BTree use Lends };
+
+/// The entry with the largest key that isn't above this one.
+#[total]
+pub fn at_or_before<'a, K: Ord, V>(map: &'a BTreeMap<K, V>, key: &K) -> Option<(&'a K, &'a V)>
+    ensures found {
+        specs.IsAtOrBefore K-Ord.cmp key.now map.now (elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ])
+    }
+{
+    map.range((Unbounded, Included(key))).next_back()
+}
+
+/// The entry with the smallest key that isn't below this one.
+#[total]
+pub fn at_or_after<'a, K: Ord, V>(map: &'a BTreeMap<K, V>, key: &K) -> Option<(&'a K, &'a V)>
+    ensures found {
+        specs.IsAtOrAfter K-Ord.cmp key.now map.now (elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ])
+    }
+{
+    map.range((Included(key), Unbounded)).next()
+}
+
+/// The entry with the largest key below this one, to change its value.
+#[total]
+pub fn before_mut<'a, K: Ord, V>(map: &'a mut BTreeMap<K, V>, key: &K) -> Option<(&'a K, &'a mut V)>
+    ensures found {
+        specs.IsBefore K-Ord.cmp key.now map.old (elim result [ Some it ↦ Some (it.0.now, it.1.old) | None ↦ None ])
+    }
+    ensures lends {
+        elim result [
+            Some it ↦ Lends K-Ord.cmp map.old map.new (K-Ord.cmp it.0.now) (Some it.1)
+            | None ↦ map.new ≡ map.old
+        ]
+    }
+{
+    map.range_mut((Unbounded, Excluded(key))).next_back()
+}

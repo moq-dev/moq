@@ -1,0 +1,767 @@
+//! `Node`: a few origins whose sessions read as slowly as the script says, so that the outbox coalesces, and which serve,
+//! refuse and orphan what they are handed.
+
+use std::collections::VecDeque;
+
+use super::api::{Attr, Broadcast, Change, Claim, Edit, Filing, Forward, Gone, Hub, Identity, Leg, Msg, NodeId, NodeName, Output, Path, Report, Role, Served, Via};
+use super::script::{Script, put, put_bool, put_option, put_path, put_text};
+use super::show::{
+    any_broadcast, any_change, any_edit, any_msg, any_node, any_port, node, put_attr, put_msg, put_node, put_priority,
+    put_result,
+};
+
+dropped! {
+    /// One session. Each end has its own key.
+    struct Link {
+        one: usize,
+        one_key: u64,
+        /// None if the other end is an application, which only the script speaks for.
+        other: Option<(usize, u64)>,
+        /// Its mount, if the application asked for one.
+        mount: Option<u64>,
+        tag: u64,
+        /// What each end was handed and hasn't answered, and which of those it holds.
+        handed: VecDeque<(bool, NodeName, Broadcast)>,
+        held: Vec<(bool, NodeName, Broadcast)>,
+    }
+}
+
+dropped! {
+    struct Hubs {
+        nodes: Vec<Hub>,
+        links: Vec<Link>,
+        now: u64,
+        tag: u64,
+        out: Vec<u8>,
+    }
+}
+
+fn put_served(out: &mut Vec<u8>, served: &Served) {
+    put_attr(out, &served.attr);
+    put(out, served.cost);
+    put_priority(out, served.priority);
+    put_bool(out, served.draining);
+    put_bool(out, served.available);
+    put_bool(out, served.primary);
+    put(out, served.turn);
+    put_bool(out, served.exported);
+    for relay in served.chain.iter() {
+        put(out, relay.get());
+    }
+    put_bool(out, served.marked);
+    put_bool(out, served.named.is_some());
+    if let Some(named) = served.named {
+        put_node(out, named);
+    }
+    put(out, served.lifecycle);
+}
+
+fn put_gone(out: &mut Vec<u8>, gone: Gone) {
+    out.push(match gone {
+        Gone::Moved => 1,
+        Gone::Lost => 2,
+        Gone::Ended => 3,
+        Gone::Withdrawn => 4,
+    });
+}
+
+impl Link {
+    fn end(&self, inward: bool) -> Option<(usize, u64)> {
+        if inward { Some((self.one, self.one_key)) } else { self.other }
+    }
+
+    fn mounted(&self) -> Option<(usize, u64)> {
+        Some((self.one, self.mount?))
+    }
+}
+
+impl Hubs {
+    fn pick(&self, script: &mut Script<'_>) -> Option<usize> {
+        let count = self.links.len();
+        if count == 0 { None } else { Some(script.byte() as usize % count) }
+    }
+
+    fn hub(&mut self, at: usize) -> Option<&mut Hub> {
+        self.nodes.get_mut(at)
+    }
+
+    fn connect(&mut self, script: &mut Script<'_>, one: usize, other: Option<usize>, scoped: bool) -> Option<()> {
+        let regions = if script.one_in(2) { script.paths() } else { vec![Path::empty()] };
+        let mine = self.nodes.get(one)?.me();
+        let role = |other: Option<NodeName>| match other {
+            Some(other) if !scoped => Role::Routing(other),
+            None if !scoped => Role::Endpoint,
+            _ => Role::Scoped(regions.clone()),
+        };
+        let mut theirs = None;
+        if let Some(other) = other {
+            theirs = Some(self.nodes.get(other)?.me());
+        }
+        // An independent stream shares the tag of the session before it.
+        if !script.one_in(5) {
+            self.tag = self.tag.saturating_add(1);
+        }
+        let tag = self.tag;
+        let port = any_port(script, role(theirs));
+        let one_key = self.hub(one)?.connect(tag, port).ok()?;
+        let mut end = None;
+        if let Some(other) = other {
+            let port = any_port(script, role(Some(mine)));
+            match self.hub(other)?.connect(tag, port) {
+                Ok(key) => end = Some((other, key)),
+                Err(_) => {
+                    self.hub(one)?.disconnect(one_key);
+                    return None;
+                }
+            }
+        }
+        if script.one_in(2) {
+            self.hub(one)?.observe(one_key, tag);
+        }
+        // What the link costs may only be known once the peer said so.
+        if script.one_in(4) {
+            let cost = script.below(4) as u64;
+            let result = self.hub(one)?.price(one_key, cost);
+            put_result(&mut self.out, result);
+        }
+        self.links.push(Link {
+            one,
+            one_key,
+            other: end,
+            mount: None,
+            tag,
+            handed: VecDeque::new(),
+            held: Vec::new(),
+        });
+        Some(())
+    }
+
+    fn disconnect(&mut self, script: &mut Script<'_>, at: usize) -> Option<()> {
+        if at >= self.links.len() {
+            return None;
+        }
+        let link = self.links.remove(at);
+        // Some of what it served stays behind.
+        for (index, (inward, origin, broadcast)) in link.held.iter().enumerate() {
+            if script.one_in(2) {
+                let (to, key) = link.end(*inward)?;
+                self.hub(to)?.orphan(key, *origin, broadcast, index as u64);
+            }
+        }
+        self.hub(link.one)?.disconnect(link.one_key);
+        if let Some((other, key)) = link.other {
+            self.hub(other)?.disconnect(key);
+        }
+        if let Some(mount) = link.mount {
+            self.hub(link.one)?.disconnect(mount);
+        }
+        Some(())
+    }
+
+    /// Hands one end's next message to the other, which may flush. A refused one closes the session.
+    fn deliver(&mut self, script: &mut Script<'_>, at: usize, inward: bool, flushes: bool) -> Option<bool> {
+        let link = self.links.get(at)?;
+        let from = link.end(!inward);
+        let to = link.end(inward);
+        let mut said = false;
+        let mut refused = false;
+        match (from, to) {
+            (Some((from, from_key)), Some((to, to_key))) => {
+                if let Some(msg) = self.hub(from)?.wire(from_key) {
+                    said = true;
+                    put_msg(&mut self.out, &msg);
+                    let result = self.hub(to)?.recv(to_key, msg);
+                    refused = result.is_err();
+                    put_result(&mut self.out, result);
+                    if flushes {
+                        self.hub(to)?.flush();
+                    }
+                }
+            }
+            // An application answers what it is asked.
+            (Some((from, from_key)), None) => {
+                if let Some(msg) = self.hub(from)?.wire(from_key) {
+                    said = true;
+                    put_msg(&mut self.out, &msg);
+                    if let Msg::Ask(edit) = msg {
+                        put_result(&mut self.out, self.nodes.get_mut(from)?.recv(from_key, Msg::Edited));
+                        for prefix in edit.add {
+                            let result = self.hub(from)?.recv(from_key, Msg::Synced(prefix));
+                            put_result(&mut self.out, result);
+                        }
+                        self.hub(from)?.flush();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if refused {
+            self.disconnect(script, at);
+        }
+        Some(said)
+    }
+
+    /// Takes the changes to what each end serves.
+    fn serve(&mut self, at: usize) -> Option<()> {
+        for inward in [true, false] {
+            let Some((to, key)) = self.links.get(at)?.end(inward) else { continue };
+            for _ in 0..64 {
+                let Some(output) = self.hub(to)?.serve(key) else { break };
+                put(&mut self.out, key);
+                match output {
+                    Output::Serve { origin, path, identity, served } => {
+                        out_claim(&mut self.out, 1, origin, &path, identity.as_str());
+                        put_served(&mut self.out, &served);
+                        let link = self.links.get_mut(at)?;
+                        link.handed.push_back((inward, origin, (path, identity)));
+                    }
+                    Output::Unserve { origin, path, identity, gone } => {
+                        out_claim(&mut self.out, 2, origin, &path, identity.as_str());
+                        put_gone(&mut self.out, gone);
+                        let link = self.links.get_mut(at)?;
+                        let broadcast = (path, identity);
+                        let mut kept = Vec::new();
+                        for held in std::mem::take(&mut link.held) {
+                            if held.0 != inward || held.1 != origin || held.2 != broadcast {
+                                kept.push(held);
+                            }
+                        }
+                        link.held = kept;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// One end answers the oldest claim it was handed.
+    fn answer(&mut self, at: usize, ok: bool) -> Option<()> {
+        let (inward, origin, broadcast) = self.links.get_mut(at)?.handed.pop_front()?;
+        let (to, key) = self.links.get(at)?.end(inward)?;
+        let refused = self.hub(to)?.serving(key, origin, &broadcast, ok);
+        put_bool(&mut self.out, refused);
+        if ok {
+            self.links.get_mut(at)?.held.push((inward, origin, broadcast));
+        }
+        Some(())
+    }
+
+    /// What each node says without being asked.
+    fn listen(&mut self) {
+        for hub in self.nodes.iter_mut() {
+            for (orphan, gone) in hub.released() {
+                put(&mut self.out, orphan);
+                put_gone(&mut self.out, gone);
+            }
+            for report in hub.reports() {
+                match report {
+                    Report::RefuseLooped { observer, count } => {
+                        self.out.push(1);
+                        put(&mut self.out, observer);
+                        put(&mut self.out, count);
+                    }
+                    Report::RouteChanged { observer, rewritten } => {
+                        self.out.push(2);
+                        put(&mut self.out, observer);
+                        put(&mut self.out, rewritten);
+                    }
+                }
+            }
+            for (path, identity) in hub.changed() {
+                put_path(&mut self.out, &path);
+                put_text(&mut self.out, identity.as_str());
+            }
+            put(&mut self.out, hub.moved());
+            put_option(&mut self.out, hub.deadline());
+        }
+        for link in self.links.iter() {
+            for (at, key) in [link.end(true), link.end(false), link.mounted()].into_iter().flatten() {
+                let Some(hub) = self.nodes.get(at) else { continue };
+                put(&mut self.out, hub.presented(key) as u64);
+                for path in hub.unsynced(key) {
+                    put_path(&mut self.out, &path);
+                }
+            }
+        }
+    }
+
+    /// Delivers and serves until nothing waits, or for as many rounds as any here needs.
+    fn settle(&mut self, script: &mut Script<'_>, rounds: usize) {
+        for _ in 0..rounds {
+            let mut quiet = true;
+            for at in 0..self.links.len() {
+                for _ in 0..24 {
+                    let one = self.deliver(script, at, true, true).unwrap_or(false);
+                    let other = self.deliver(script, at, false, true).unwrap_or(false);
+                    if !one && !other {
+                        break;
+                    }
+                    quiet = false;
+                }
+                self.serve(at);
+                for _ in 0..64 {
+                    if self.answer(at, true).is_none() {
+                        break;
+                    }
+                }
+            }
+            if quiet {
+                break;
+            }
+        }
+    }
+
+    /// Asks a node where a request for a path goes.
+    fn toward(
+        &mut self,
+        at: usize,
+        tag: Option<u64>,
+        path: &Path,
+        origin: Option<NodeName>,
+        identity: Option<&Identity>,
+    ) -> Option<()> {
+        let Some(found) = self.hub(at)?.toward(tag, path, origin, identity) else {
+            self.out.push(0);
+            return None;
+        };
+        put(&mut self.out, found.len() as u64 + 1);
+        for toward in found {
+            put_text(&mut self.out, toward.identity.as_str());
+            match toward.leg {
+                Leg::Here => self.out.push(1),
+                Leg::End { tag } => {
+                    self.out.push(2);
+                    put(&mut self.out, tag);
+                }
+                Leg::Onward { tag, node } => {
+                    self.out.push(3);
+                    put(&mut self.out, tag);
+                    put_node(&mut self.out, node);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// One end of a session, by its node and key.
+    fn end(&self, script: &mut Script<'_>) -> Option<(usize, u64)> {
+        let link = self.links.get(self.pick(script)?)?;
+        Some(link.end(!script.one_in(2)).unwrap_or((link.one, link.one_key)))
+    }
+
+    fn step(&mut self, script: &mut Script<'_>, step: u8) -> Option<()> {
+        match step % 40 {
+            // The origin's own claims.
+            0..=3 => {
+                let mut changes = Vec::new();
+                for _ in 0..script.below(3).saturating_add(1) {
+                    let bits = script.byte();
+                    let filing = Filing { marked: bits % 8 == 1, remote: bits / 8 % 8 == 1 };
+                    let broadcast = any_broadcast(script)?;
+                    changes.push((filing, broadcast, any_change(script)?));
+                }
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                self.hub(at)?.own_batch(changes);
+            }
+            // An application's.
+            4..=7 => {
+                let link = self.links.get(self.pick(script)?)?;
+                let (one, key, is_application) = (link.one, link.one_key, link.other.is_none());
+                if is_application || script.one_in(8) {
+                    let changes = vec![(any_broadcast(script)?, any_change(script)?)];
+                    let result = self.hub(one)?.recv(key, Msg::Announce { changes });
+                    put_result(&mut self.out, result);
+                    if !script.one_in(3) {
+                        self.hub(one)?.flush();
+                    }
+                }
+            }
+            8..=10 => {
+                let link = self.links.get(self.pick(script)?)?;
+                let (one, key, is_application) = (link.one, link.mount.unwrap_or(link.one_key), link.other.is_none());
+                if is_application || script.one_in(8) {
+                    let edit: Edit = any_edit(script);
+                    let result = if step % 40 == 8 {
+                        self.hub(one)?.reshape(key, edit)
+                    } else {
+                        self.hub(one)?.recv(key, Msg::Ask(edit))
+                    };
+                    put_result(&mut self.out, result);
+                    self.hub(one)?.flush();
+                }
+            }
+            11..=16 => {
+                let at = self.pick(script)?;
+                let bits = script.byte();
+                self.deliver(script, at, bits.is_multiple_of(2), bits % 8 != 1);
+            }
+            17 | 18 => {
+                let at = self.pick(script)?;
+                self.serve(at);
+            }
+            19 | 20 => {
+                let at = self.pick(script)?;
+                self.answer(at, !script.one_in(4));
+            }
+            21 | 22 => self.settle(script, 2),
+            23 => self.settle(script, 40),
+            24 | 25 => {
+                let one = script.byte() as usize % self.nodes.len().max(1);
+                let other = script.byte() as usize % (self.nodes.len() + 1);
+                if other >= self.nodes.len() {
+                    self.connect(script, one, None, step % 40 == 24);
+                } else if other != one {
+                    let scoped = script.one_in(3);
+                    self.connect(script, one, Some(other), scoped);
+                }
+            }
+            26 => {
+                let at = self.pick(script)?;
+                self.disconnect(script, at);
+            }
+            27 => {
+                let (at, key) = self.end(script)?;
+                match script.below(6) {
+                    0 => self.hub(at)?.goaway(key),
+                    1 => self.hub(at)?.stale(key, true),
+                    2 => self.hub(at)?.stale(key, false),
+                    3 => self.hub(at)?.leave(key),
+                    4 => self.hub(at)?.retract(key),
+                    _ => self.hub(at)?.finished(key),
+                }
+            }
+            28 => {
+                self.now = self.now.saturating_add(if script.one_in(2) { 100_000_000 } else { 900_000_000 });
+                let now = self.now;
+                for hub in self.nodes.iter_mut() {
+                    hub.clock(now);
+                }
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                self.hub(at)?.timeout();
+            }
+            29 => {
+                let (at, key) = self.end(script)?;
+                let msg = any_msg(script)?;
+                let result = self.hub(at)?.recv(key, msg);
+                put_result(&mut self.out, result);
+                self.hub(at)?.flush();
+            }
+            30 => {
+                let (at, key) = self.end(script)?;
+                let edit = any_edit(script);
+                let result = self.hub(at)?.ask(key, edit);
+                put_result(&mut self.out, result);
+                for path in self.hub(at)?.asking(key) {
+                    put_path(&mut self.out, &path);
+                }
+                let answered = self.hub(at)?.answered(key);
+                put_bool(&mut self.out, answered);
+            }
+            31 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (one, key, mounted) = (link.one, link.one_key, link.mount);
+                match mounted {
+                    Some(mount) => {
+                        self.hub(one)?.disconnect(mount);
+                        self.links.get_mut(at)?.mount = None;
+                    }
+                    None => {
+                        let mount = self.hub(one)?.mount(key);
+                        put_bool(&mut self.out, mount.is_ok());
+                        self.links.get_mut(at)?.mount = mount.ok();
+                    }
+                }
+            }
+            32 => {
+                let link = self.links.get(self.pick(script)?)?;
+                if let Some(mount) = link.mount {
+                    let one = link.one;
+                    for _ in 0..script.below(20) {
+                        let Some(msg) = self.hub(one)?.wire(mount) else { break };
+                        put_msg(&mut self.out, &msg);
+                    }
+                }
+            }
+            33 => {
+                let (at, key) = self.end(script)?;
+                if script.one_in(3) {
+                    self.hub(at)?.mute(key);
+                } else if script.one_in(3) {
+                    self.hub(at)?.release_orphans();
+                } else {
+                    self.hub(at)?.flush();
+                }
+            }
+            // So many changes that a session which reads none of them has them coalesced.
+            34 | 35 => {
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                let broadcast = any_broadcast(script)?;
+                let filing = Filing { marked: script.one_in(4), remote: false };
+                let change = any_change(script)?;
+                for _ in 0..34 {
+                    for change in [change.clone(), Change::Ended] {
+                        self.hub(at)?.own_batch(vec![(filing, broadcast.clone(), change)]);
+                        self.hub(at)?.flush();
+                    }
+                }
+                if script.one_in(2) {
+                    self.hub(at)?.own_batch(vec![(filing, broadcast, change)]);
+                    self.hub(at)?.flush();
+                }
+            }
+            // More claims than a session is told at once.
+            36 => {
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                let identity = script.identity()?;
+                let filing = Filing { marked: script.one_in(4), remote: false };
+                let change = any_change(script)?;
+                let mut changes = Vec::new();
+                for path in script.many(24) {
+                    changes.push((filing, (path, identity.clone()), change.clone()));
+                }
+                self.hub(at)?.own_batch(changes);
+            }
+            // As many prefixes, which are inside claims or have some inside.
+            37 => {
+                let link = self.links.get(self.pick(script)?)?;
+                let (one, key, is_application) = (link.one, link.mount.unwrap_or(link.one_key), link.other.is_none());
+                if is_application {
+                    let mut edit = Edit { remove: Vec::new(), add: script.many(24) };
+                    if script.one_in(3) {
+                        edit = Edit { remove: edit.add, add: script.paths() };
+                    }
+                    let result = if script.one_in(3) {
+                        self.hub(one)?.reshape(key, edit)
+                    } else {
+                        self.hub(one)?.recv(key, Msg::Ask(edit))
+                    };
+                    put_result(&mut self.out, result);
+                }
+            }
+            // A session reads some of what it is told, and none of the rest yet.
+            38 => {
+                let at = self.pick(script)?;
+                let inward = script.one_in(3);
+                for _ in 0..script.below(100) {
+                    if self.deliver(script, at, inward, true) != Some(true) {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                let at = script.byte() as usize % self.nodes.len().max(1);
+                let broadcast = any_broadcast(script)?;
+                let origin = if script.one_in(2) { any_node(script) } else { None };
+                let tag = match self.pick(script) {
+                    Some(at) => self.links.get(at)?.tag,
+                    None => 0,
+                };
+                let forward = self.hub(at)?.forward(tag, origin, &broadcast);
+                match forward {
+                    Forward::Wait => self.out.push(1),
+                    Forward::Nowhere => self.out.push(2),
+                    Forward::To(Via::Here) => self.out.push(3),
+                    Forward::To(Via::Route { node }) => {
+                        self.out.push(4);
+                        put_node(&mut self.out, node);
+                    }
+                }
+                let blocks = self.hub(at)?.blocks(&broadcast);
+                put_bool(&mut self.out, blocks);
+                let blocks = self.hub(at)?.blocks_for(tag, &broadcast);
+                put_bool(&mut self.out, blocks);
+                let (path, identity) = &broadcast;
+                for tag in [Some(tag), None] {
+                    self.toward(at, tag, path, origin, Some(identity));
+                    self.toward(at, tag, path, origin, None);
+                    self.toward(at, tag, path, None, None);
+                }
+                let routable = self.hub(at)?.routable(path);
+                put_bool(&mut self.out, routable.is_some());
+                put_bool(&mut self.out, routable == Some(true));
+            }
+        }
+        Some(())
+    }
+}
+
+impl Hubs {
+    /// Claims that compete for a request: many Identities at a few paths, most of which rank the same.
+    fn compete(&mut self, script: &mut Script<'_>, step: u8) -> Option<()> {
+        let path = Path::new(match script.below(4) {
+            0 => "",
+            1 => "a",
+            2 => "a/a",
+            _ => "a/a/b",
+        });
+        let identity = match script.below(4) {
+            0 => "cam",
+            1 => "mic",
+            2 => "one",
+            _ => "two",
+        };
+        let broadcast = (path.ok()?, identity.parse::<Identity>().ok()?);
+        let bits = script.byte();
+        // About as long as a chain gets, so that some may not travel on.
+        let mut chain = Vec::new();
+        if bits % 8 == 7 {
+            for at in 0..script.below(3) as u64 + 30 {
+                chain.push(NodeId::new(at + 20)?);
+            }
+        }
+        let change = match bits % 8 {
+            0 => Change::Ended,
+            1 => Change::Lost,
+            _ => Change::Live(Claim {
+                item: Attr { epoch: script.one_in(5) as u64, above: if script.one_in(3) { 1 } else { 0 } },
+                cost: script.one_in(4) as u64,
+                priority: i8::MAX,
+                draining: bits / 8 % 8 == 1,
+                unavailable: bits / 64 == 1,
+                chain,
+                marked: script.one_in(6),
+            }),
+        };
+        if step.is_multiple_of(8) {
+            let at = script.byte() as usize % self.nodes.len().max(1);
+            self.hub(at)?.own_batch(vec![(Filing { marked: false, remote: bits % 2 == 1 }, broadcast, change)]);
+            self.hub(at)?.flush();
+            return Some(());
+        }
+        let mut ends = Vec::new();
+        for link in self.links.iter() {
+            if link.other.is_none() {
+                ends.push((link.one, link.one_key));
+            }
+        }
+        let (at, key) = *ends.get(script.byte() as usize % ends.len().max(1))?;
+        let result = self.hub(at)?.recv(key, Msg::Announce { changes: vec![(broadcast, change)] });
+        put_result(&mut self.out, result);
+        self.hub(at)?.flush();
+        Some(())
+    }
+
+    /// Asks every node where a request goes from each of its sessions, and from itself.
+    fn ask_all(&mut self) -> Option<()> {
+        for at in 0..self.nodes.len() {
+            let me = self.nodes.get(at)?.me();
+            let mut tags = vec![None];
+            for link in self.links.iter() {
+                let is_here = match link.other {
+                    Some((other, _)) => link.one == at || other == at,
+                    None => link.one == at,
+                };
+                if is_here {
+                    tags.push(Some(link.tag));
+                }
+            }
+            for text in ["a", "a/a/b/a"] {
+                let path = Path::new(text).ok()?;
+                for tag in tags.iter() {
+                    self.toward(at, *tag, &path, None, None);
+                }
+                self.toward(at, None, &path, Some(me), None);
+                let routable = self.hub(at)?.routable(&path);
+                put_bool(&mut self.out, routable == Some(true));
+            }
+        }
+        Some(())
+    }
+}
+
+/// Nodes in a line, each with a few applications, asked after every step where requests go.
+pub fn requests(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut hubs = Hubs { nodes: Vec::new(), links: Vec::new(), now: 0, tag: 0, out: Vec::new() };
+    let count = script.below(3).saturating_add(1);
+    for relay in 0..count {
+        if let Some(me) = node(relay + 1, false) {
+            hubs.nodes.push(Hub::new(me, true));
+        }
+    }
+    for at in 0..count as usize {
+        if at + 1 < count as usize {
+            hubs.connect(&mut script, at, Some(at + 1), false);
+        }
+        hubs.connect(&mut script, at, None, false);
+        let scoped = script.one_in(3);
+        hubs.connect(&mut script, at, None, scoped);
+    }
+    hubs.settle(&mut script, 4);
+    for _ in 0..script.len() {
+        let Some(step) = script.next() else { break };
+        match step % 8 {
+            // One message arrives, and perhaps not the ones behind it.
+            6 => {
+                if let Some(at) = hubs.pick(&mut script) {
+                    hubs.deliver(&mut script, at, step / 8 % 2 == 0, step / 16 % 2 == 0);
+                }
+            }
+            7 => hubs.settle(&mut script, 4),
+            // Another way, or one fewer.
+            5 => {
+                let one = script.byte() as usize % count as usize;
+                let other = script.byte() as usize % count as usize;
+                if script.one_in(4) {
+                    if let Some(at) = hubs.pick(&mut script) {
+                        hubs.disconnect(&mut script, at);
+                    }
+                } else if one != other {
+                    hubs.connect(&mut script, one, Some(other), false);
+                    // A route arrives before the claims behind it, and a request may come between.
+                    let last = hubs.links.len().saturating_sub(1);
+                    for _ in 0..8 {
+                        hubs.deliver(&mut script, last, true, true);
+                        hubs.deliver(&mut script, last, false, true);
+                        hubs.ask_all();
+                    }
+                }
+            }
+            _ => {
+                hubs.compete(&mut script, step);
+            }
+        }
+        hubs.ask_all();
+    }
+    hubs.settle(&mut script, 40);
+    hubs.ask_all();
+    hubs.out
+}
+
+fn out_claim(out: &mut Vec<u8>, what: u8, origin: NodeName, path: &Path, identity: &str) {
+    out.push(what);
+    put_node(out, origin);
+    put_path(out, path);
+    put_text(out, identity);
+}
+
+pub fn run(bytes: &[u8]) -> Vec<u8> {
+    let mut script = Script::new(bytes);
+    let mut hubs = Hubs { nodes: Vec::new(), links: Vec::new(), now: 0, tag: 0, out: Vec::new() };
+    let shape = script.byte();
+    let count = shape % 4 + 1;
+    for relay in 0..count {
+        if let Some(me) = node(relay + 1, false) {
+            hubs.nodes.push(Hub::new(me, shape / 4 % 16 != relay));
+        }
+    }
+    for at in 0..count as usize {
+        let next = (at + 1) % count as usize;
+        if next != at && (next != 0 || shape / 64 != 0) {
+            hubs.connect(&mut script, at, Some(next), next == 0 && shape / 64 == 1);
+        }
+    }
+    let scoped = script.one_in(2);
+    hubs.connect(&mut script, 0, None, scoped);
+    hubs.settle(&mut script, 4);
+    for _ in 0..script.len() {
+        let Some(step) = script.next() else { break };
+        hubs.out.push(step);
+        hubs.step(&mut script, step);
+        hubs.listen();
+    }
+    hubs.settle(&mut script, 40);
+    hubs.listen();
+    hubs.out
+}

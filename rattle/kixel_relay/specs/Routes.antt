@@ -1,0 +1,184 @@
+-- What a router keeps of routes, and how it picks and offers them.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, and_then, bool_cmp, int_cmp, nat_cmp
+from Rattle.core.types use cmp-Reverse as Reverse
+from Rattle.kixel_relay.types use peer-Heard as Heard, peer-Peer as Peer
+from Rattle.kixel_route.specs.Rule use
+    Known, arrive, crosses, is_via, last, node_cmp, onward, own, route_order, routing, same
+from Rattle.kixel_route.types use
+    offer-Best as Best, offer-Hop as Hop, offer-NodeName as NodeName, offer-Offer as Offer
+from Rattle.std.specs.Collections.BTree use BTreeMap, Each, entries, has, lookup
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ---- What each route it keeps has
+
+-- A route that a neighbour offers doesn't lead through this relay, and is no longer than any may be.
+abbrev pub Apart : (me : ℕ) → Offer → Type 0
+Apart me offer = (crosses me offer.path ≡ false) × (length offer.path ≤ 32)
+
+-- One in use can still be extended by this node.
+abbrev pub Held : (me : ℕ) → Best → Type 0
+Held me best = (crosses me best.offer.path ≡ false) × (length best.offer.path < 32)
+
+abbrev pub marked_of : NodeName → NodeName
+marked_of me = record { relay = me.relay; marked = true }
+
+-- One that it sent ends with this node, and has it nowhere else, but that the route to its own marked identity begins
+-- with that.
+abbrev pub Sent : (me : NodeName) → Offer → Type 0
+Sent me offer =
+    ((front : List Hop) × (session : ℕ)
+      × (offer.path ≡ front ++ [ (record { node = me; session = session }) ])
+      × ((crosses me.relay.id front ≡ false) ⊎ (front ≡ [ (record { node = marked_of me; session = 0 }) ])))
+    × (length offer.path ≤ 32)
+
+-- What holds of an offer, where there is one.
+abbrev pub If : {A : Type 0} → (A → Type 0) → Option A → Type 0
+If _ None = Unit {0}
+If P (Some it) = P it
+
+abbrev pub Offers : Type 0
+Offers = BTreeMap ℕ Heard
+
+abbrev pub AllHeard : (me : ℕ) → BTreeMap NodeName Offers → Type 0
+AllHeard me heard =
+    Each (λ (it : NodeName × Offers). Each (λ (by : ℕ × Heard). Apart me by.1.offer) (entries it.1)) (entries heard)
+
+abbrev pub AllHeld : (me : ℕ) → BTreeMap NodeName Best → Type 0
+AllHeld me best = Each (λ (it : NodeName × Best). Held me it.1) (entries best)
+
+abbrev pub Told : Type 0
+Told = BTreeMap NodeName (Option Offer)
+
+abbrev pub AllSent : (me : NodeName) → BTreeMap ℕ Told → Type 0
+AllSent me sent =
+    Each (λ (it : ℕ × Told). Each (λ (to : NodeName × Option Offer). If (Sent me) to.1) (entries it.1)) (entries sent)
+
+-- ---- The steps
+
+abbrev pub key_cmp : ℕ → ℕ → Ordering
+key_cmp = nat_cmp
+
+-- Whether what a neighbour gives ranks as draining: it sent GOAWAY, it is stale, or its session is being left.
+abbrev pub demoted : Peer → Bool
+demoted peer = (peer.draining || peer.stale) || peer.leaving
+
+-- What a node makes of what one neighbour offers it.
+abbrev pub arrives : Known → BTreeMap ℕ Peer → ℕ × Heard → Option Offer
+arrives known peers (via, heard) =
+    cond heard.ended None
+      (elim (lookup (nat_cmp via) (entries peers)) [
+        | None ↦ None
+        | Some peer ↦ arrive known peer.port.cost peer.port.priority peer.port.upstream (demoted peer) heard.offer
+      ])
+
+abbrev pub with_via : ℕ → Option Offer → List Best → List Best
+with_via _ None rest = rest
+with_via via (Some offer) rest = record { via = via; offer = offer } ∷ rest
+
+-- Each route that a node may use of those that its neighbours offer it.
+abbrev pub usable : Known → BTreeMap ℕ Peer → List (ℕ × Heard) → List Best
+usable _ _ [] = []
+usable known peers (it ∷ rest) = with_via it.0 (arrives known peers it) (usable known peers rest)
+
+abbrev pub offers_of : Option Offers → List (ℕ × Heard)
+offers_of None = []
+offers_of (Some offers) = entries offers
+
+abbrev pub Key : Type 0
+Key = (Bool × Reverse ℤ × ℕ) × Bool × Bool × ℕ × Option NodeName × ℕ
+
+abbrev pub maybe_cmp : Option NodeName → Option NodeName → Ordering
+maybe_cmp None None = Equal
+maybe_cmp None (Some _) = Less
+maybe_cmp (Some _) None = Greater
+maybe_cmp (Some one) (Some other) = node_cmp one other
+
+-- How the keys of two candidates compare, field by field.
+abbrev pub key_order : Key → Key → Ordering
+key_order one other =
+    and_then
+      (and_then (bool_cmp one.0.0 other.0.0)
+        (and_then (int_cmp other.0.1.field-0 one.0.1.field-0) (and_then (nat_cmp one.0.2 other.0.2) Equal)))
+      (and_then (bool_cmp one.1 other.1)
+        (and_then (bool_cmp one.2 other.2)
+          (and_then (nat_cmp one.3 other.3)
+            (and_then (maybe_cmp one.4 other.4) (and_then (nat_cmp one.5 other.5) Equal)))))
+
+abbrev pub better : (current : Option ℕ) → Best → Best → Ordering
+better current one other = key_order (route_order one current) (route_order other current)
+
+abbrev pub is_less : Ordering → Bool
+is_less Less = true
+is_less _ = false
+
+-- The least of these, the first one of those that tie.
+abbrev pub least : (current : Option ℕ) → Option Best → List Best → Option Best
+least _ pick [] = pick
+least current None (first ∷ rest) = least current (Some first) rest
+least current (Some pick) (first ∷ rest) =
+    least current (Some (cond (is_less (better current first pick)) first pick)) rest
+
+abbrev pub via_of : Option Best → Option ℕ
+via_of None = None
+via_of (Some best) = Some best.via
+
+-- What a node offers a neighbour of an identity of its own, once that announced something.
+abbrev pub offer_own : (me origin : NodeName) → (announced upstream : Bool) → Option Offer
+offer_own me origin announced upstream = cond announced (own me origin upstream) None
+
+-- What it offers of any other node: the route in use, but never back over the session that it came on.
+abbrev pub offer_on : (me : NodeName) → BTreeMap ℕ Peer → Option Best → (to : ℕ) → (node : NodeName) → (upstream : Bool)
+    → Option Offer
+offer_on _ _ None _ _ _ = None
+offer_on me peers (Some best) to node upstream =
+    cond (eqb best.via to) None
+      (elim (lookup (nat_cmp best.via) (entries peers)) [
+        | None ↦ None
+        | Some via ↦ onward best.offer me via.session node.relay.id upstream
+      ])
+
+-- An offer as it is sent over a session, which ranks last at the other end too if it is being left.
+abbrev pub offered : (leaving : Bool) → Offer → Offer
+offered leaving offer = record {
+  path = offer.path;
+  draining = leaving || offer.draining;
+  priority = offer.priority;
+  cost = offer.cost;
+  marked = offer.marked;
+}
+
+abbrev pub all_offered : (leaving : Bool) → Option Offer → Option Offer
+all_offered _ None = None
+all_offered leaving (Some offer) = Some (offered leaving offer)
+
+abbrev pub is_own : (me origin : NodeName) → Bool
+is_own me origin = same origin me || same origin (marked_of me)
+
+abbrev pub offer_for : (me : NodeName) → BTreeMap ℕ Peer → (announced : Bool) → Option Best → (origin : NodeName) → (to : ℕ)
+    → Option Offer
+offer_for me peers announced best origin to =
+    elim (lookup (nat_cmp to) (entries peers)) [
+      | None ↦ None
+      | Some peer ↦ elim (routing peer.port.role) [
+        | None ↦ None
+        | Some node ↦ all_offered peer.leaving (cond (is_own me origin) (offer_own me origin announced peer.port.upstream)
+            (offer_on me peers best to node peer.port.upstream))
+      ]
+    ]
+
+-- The route in use to a node.
+abbrev pub best_of : BTreeMap NodeName Best → NodeName → Option Best
+best_of best origin = lookup (node_cmp origin) (entries best)
+
+-- What the neighbours offer of it.
+abbrev pub heard_of : BTreeMap NodeName Offers → NodeName → Option Offers
+heard_of heard origin = lookup (node_cmp origin) (entries heard)

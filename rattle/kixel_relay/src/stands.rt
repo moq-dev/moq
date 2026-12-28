@@ -1,0 +1,523 @@
+//! What a neighbour is shown of an Identity at the prefixes it asks for: resolved once per filing nearest above them,
+//! however many it covers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use kixel_net::{Identity, Path};
+use kixel_route::claim::precedence;
+use kixel_route::prefix::{below_set, within_any, within_set};
+use kixel_route::{Broadcast, Change, Claim, Key, Msg, NodeName, Precedence, Queued};
+
+use crate::index::covering;
+use crate::peer::Source;
+use crate::requests::below_by;
+use crate::router::Router;
+
+/// What a neighbour was told at one path.
+#[derive(Clone, Drop)]
+pub enum Told {
+    /// The claim filed there.
+    Filed(Claim),
+    /// At a prefix it asks for, the claim a request there takes, `by` segments above it or filed at it: one resolution
+    /// shared by every such prefix it stands at.
+    Presented { stand: Arc<Stand>, by: u64 },
+}
+
+/// The claim a neighbour is shown of an Identity at the prefixes one filing is the nearest to.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Stand {
+    /// As it stands where it is filed.
+    pub claim: Claim,
+    /// Where it is filed: the nearest filing, or one above it.
+    pub from: Path,
+}
+
+/// What one resolution shows, `None` for nothing.
+pub type Stood = Option<Arc<Stand>>;
+
+impl Told {
+    /// What the neighbour is told.
+    pub fn claim(&self) -> Claim {
+        match self {
+            Told::Filed(claim) => claim.clone(),
+            Told::Presented { stand, by } => stand.claim.clone().lowered(*by),
+        }
+    }
+
+    /// Whether both say the same to the neighbour.
+    fn says(&self, other: &Told) -> bool {
+        match (self, other) {
+            (Told::Filed(one), Told::Filed(other)) => return *one == *other,
+            (Told::Presented { stand: one, by }, Told::Presented { stand: other, by: at }) => {
+                if Arc::ptr_eq(one, other) {
+                    return *by == *at;
+                }
+            }
+            _ => {}
+        }
+        self.claim() == other.claim()
+    }
+
+    /// Whether the claim is broader than the prefix it is told at.
+    pub fn broader(&self) -> bool {
+        match self {
+            Told::Filed(_) => false,
+            Told::Presented { by, .. } => *by > 0,
+        }
+    }
+
+    /// Where the claim it stands for is filed, told at `path`.
+    fn from(&self, path: &Path) -> Path {
+        match self {
+            Told::Filed(_) => path.clone(),
+            Told::Presented { stand, .. } => stand.from.clone(),
+        }
+    }
+}
+
+/// What a neighbour is shown at the prefixes it asks for, by the filing nearest above them.
+#[derive(Clone, Drop, Default)]
+pub struct Stands {
+    at: BTreeMap<Path, BTreeMap<Identity, Stood>>,
+    /// Where each Identity is resolved.
+    filings: BTreeMap<Identity, BTreeSet<Path>>,
+}
+
+impl Stands {
+    fn get(&self, at: &Path, identity: &Identity) -> Option<Stood> {
+        match self.at.get(at)?.get(identity) {
+            Some(stand) => Some(stand.clone()),
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, at: &Path, identity: &Identity, stand: Stood) {
+        self.at.entry(at.clone()).or_default().insert(identity.clone(), stand);
+        self.filings.entry(identity.clone()).or_default().insert(at.clone());
+    }
+
+    fn remove(&mut self, at: &Path, identity: &Identity) {
+        let mut is_empty = false;
+        if let Some(stands) = self.at.get_mut(at) {
+            stands.remove(identity);
+            is_empty = stands.is_empty();
+        }
+        if is_empty {
+            self.at.remove(at);
+        }
+        self.unfile(at, identity);
+    }
+
+    /// Forget every Identity at `at`.
+    pub fn clear(&mut self, at: &Path) {
+        let Some(stands) = self.at.remove(at) else { return };
+        for identity in stands.keys() {
+            self.unfile(at, identity);
+        }
+    }
+
+    fn unfile(&mut self, at: &Path, identity: &Identity) {
+        let mut is_empty = false;
+        if let Some(filings) = self.filings.get_mut(identity) {
+            filings.remove(at);
+            is_empty = filings.is_empty();
+        }
+        if is_empty {
+            self.filings.remove(identity);
+        }
+    }
+
+    /// Where `identity` is resolved strictly below `path`.
+    fn below(&self, path: &Path, identity: &Identity) -> Vec<Path> {
+        let mut all = Vec::new();
+        if let Some(filings) = self.filings.get(identity) {
+            for at in below_set(filings, path) {
+                all.push(at.clone());
+            }
+        }
+        all
+    }
+}
+
+impl Router {
+    /// Tell each endpoint and scoped neighbour asking for `broadcast` what it shows there. One asking for several prefixes
+    /// below it is resolved once, and told at each only where that changed.
+    pub(crate) fn exports(&mut self, broadcast: &Broadcast) {
+        if self.askers.is_empty() {
+            return;
+        }
+        let (path, identity) = broadcast;
+        // A neighbour asking above the claim is shown it at its own path.
+        let mut above: Vec<Key> = Vec::new();
+        for head in path.heads() {
+            if head.len() < path.len() {
+                if let Some(peers) = self.askers.get(head) {
+                    for peer in peers {
+                        above.push(*peer);
+                    }
+                }
+            }
+        }
+        // One asking at or below it is shown what covers each of its prefixes.
+        let mut under: Vec<Key> = Vec::new();
+        if let Some(peers) = self.under.get(path) {
+            for peer in peers.keys() {
+                under.push(*peer);
+            }
+        }
+        if above.is_empty() && under.is_empty() {
+            return;
+        }
+        self.rank_all(broadcast);
+        for peer in above {
+            self.export(peer, path, identity);
+        }
+        for peer in under {
+            self.restand(peer, path, identity);
+        }
+    }
+
+    /// What this node's reader shows of `identity` at `path` changed: resolve again what `peer` is shown at each filing that
+    /// reaches, there and below, and tell it at the prefixes standing on each that changed.
+    fn restand(&mut self, peer: Key, path: &Path, identity: &Identity) {
+        let mut filings: Vec<Path> = Vec::new();
+        filings.push(path.clone());
+        if let Some(stands) = self.stands.get(&peer) {
+            for at in stands.below(path, identity) {
+                filings.push(at);
+            }
+        }
+        let mut moved: Vec<Path> = Vec::new();
+        for at in filings {
+            if !self.stands_anew(peer, &at, identity) {
+                continue;
+            }
+            // In order, so only the last that moved can cover it.
+            let is_covered = match moved.last() {
+                Some(above) => at.has_prefix(above),
+                None => false,
+            };
+            if !is_covered {
+                moved.push(at);
+            }
+        }
+        for at in moved {
+            let mut prefixes: Vec<Path> = Vec::new();
+            if let Some(state) = self.peers.get(&peer) {
+                for prefix in within_set(&state.asks, &at) {
+                    prefixes.push(prefix.clone());
+                }
+            }
+            for prefix in prefixes {
+                self.export(peer, &prefix, identity);
+            }
+        }
+    }
+
+    /// Resolve again what `peer` is shown of `identity` at the filing at `at`. Whether that may change what it was told at a
+    /// prefix standing on it.
+    fn stands_anew(&mut self, peer: Key, at: &Path, identity: &Identity) -> bool {
+        let is_shown = self.reader.get(identity, at).is_some();
+        let now: Option<Stood> = if is_shown { Some(self.resolve_stand(peer, at, identity)) } else { None };
+        let stands = self.stands.entry(peer).or_default();
+        let was = stands.get(at, identity);
+        // The same, kept as it is so what was told still shares it.
+        if was == now {
+            return false;
+        }
+        let mut is_claim = false;
+        match now {
+            Some(now) => {
+                is_claim = now.is_some();
+                stands.insert(at, identity, now);
+            }
+            None => stands.remove(at, identity),
+        }
+        let is_known = was.is_some();
+        if let Some(Some(was)) = was {
+            // Told nowhere, as where every prefix below lies nearer another filing: what has yet to be told of it is told as
+            // it stands now.
+            return Arc::strong_count(&was) > 1;
+        }
+        if is_claim {
+            return true;
+        }
+        // Shown nothing there before or now, as of a claim of its own: only what stands above it reached the prefixes below
+        // before, or does now.
+        for above in covering(at) {
+            if above == *at {
+                continue;
+            }
+            if !is_known {
+                if self.holds_stand(peer, &above, identity) {
+                    return true;
+                }
+            } else if self.reader.get(identity, &above).is_some() {
+                return self.resolve_stand(peer, &above, identity).is_some();
+            }
+        }
+        false
+    }
+
+    /// Whether `peer` was resolved to be shown a claim of `identity` at `at`.
+    fn holds_stand(&self, peer: Key, at: &Path, identity: &Identity) -> bool {
+        let Some(stands) = self.stands.get(&peer) else { return false };
+        match stands.get(at, identity) {
+            Some(stand) => stand.is_some(),
+            None => false,
+        }
+    }
+
+    /// Tell `peer` what this node shows it of `identity` at `path` now.
+    pub(crate) fn export(&mut self, peer: Key, path: &Path, identity: &Identity)
+        ensures { length self.new.out ≤ length self.old.out + 1 }
+    {
+        let now = self.shown_to(peer, path, identity);
+        let Some(state) = self.peers.get_mut(&peer) else { return };
+        let is_broader = match &now {
+            Some(now) => now.broader(),
+            None => false,
+        };
+        let mut existed = false;
+        let mut was_broader = false;
+        let mut change: Option<Change> = None;
+        match now {
+            Some(now) => {
+                let told = state.told.entry(path.clone()).or_default();
+                let mut is_same = false;
+                if let Some(was) = told.get(identity) {
+                    existed = true;
+                    was_broader = was.broader();
+                    // The same claim, perhaps standing for another: nothing to say.
+                    is_same = was.says(&now);
+                }
+                if !is_same {
+                    change = Some(Change::Live(now.claim()));
+                }
+                told.insert(identity.clone(), now);
+            }
+            None => {
+                let mut was: Option<Told> = None;
+                let mut is_empty = false;
+                if let Some(told) = state.told.get_mut(path) {
+                    was = told.remove(identity);
+                    is_empty = told.is_empty();
+                }
+                if is_empty {
+                    state.told.remove(path);
+                }
+                if let Some(was) = was {
+                    existed = true;
+                    was_broader = was.broader();
+                    // It ended only if the publisher of the claim it stood for ended it.
+                    let is_ended = self.ended.contains(&(was.from(path), identity.clone()));
+                    change = Some(if is_ended { Change::Ended } else { Change::Lost });
+                }
+            }
+        }
+        if was_broader != is_broader {
+            state.presented = if is_broader { state.presented.saturating_add(1) } else { state.presented.saturating_sub(1) };
+            self.recounted.insert(peer);
+        }
+        let Some(change) = change else { return };
+        let mut changes = Vec::with_capacity(1);
+        changes.push(((path.clone(), identity.clone()), change));
+        self.out.push((peer, Queued::held(Msg::Announce { changes }, existed)));
+    }
+
+    /// What `peer` is told of `identity` at `path`: what this node's reader shows of the claim there, or at a prefix it asks
+    /// for, of the most specific claim above that the reader shows, lowered to it.
+    fn shown_to(&mut self, peer: Key, path: &Path, identity: &Identity) -> Option<Told>
+        ensures { self.new.out ≡ self.old.out }
+    {
+        let state = self.peers.get(&peer)?;
+        if !state.asks.contains(path) {
+            // Inside a prefix, the claim filed at the path, which stands for itself.
+            if !within_any(path, &state.asks) {
+                return None;
+            }
+            let mut own = Vec::with_capacity(1);
+            own.push(path.clone());
+            let tier = self.tier(path, identity, own);
+            return Some(Told::Filed(self.stand(peer, identity, &tier)?.claim));
+        }
+        // At a prefix it asks for, the claim a request there takes, wherever its tier is filed. The claims covering the
+        // prefix rank alike at every prefix they are nearest to, since each one's Above grows by the same segments, so one
+        // resolution serves them all.
+        let mut nearest: Option<Path> = None;
+        for above in covering(path) {
+            if self.reader.get(identity, &above).is_some() {
+                nearest = Some(above);
+                break;
+            }
+        }
+        let nearest = nearest?;
+        let held = match self.stands.get(&peer) {
+            Some(stands) => stands.get(&nearest, identity),
+            None => None,
+        };
+        let stand = match held {
+            Some(stand) => stand,
+            None => {
+                let stand = self.resolve_stand(peer, &nearest, identity);
+                self.stands.entry(peer).or_default().insert(&nearest, identity, stand.clone());
+                stand
+            }
+        };
+        let stand = stand?;
+        let by = below_by(path, &stand.from);
+        Some(Told::Presented { stand, by })
+    }
+
+    /// What `peer` is shown of `identity` at the prefixes the filing at `at` is nearest to.
+    fn resolve_stand(&mut self, peer: Key, at: &Path, identity: &Identity) -> Stood
+        ensures { self.new.out ≡ self.old.out }
+    {
+        let tier = self.tier(at, identity, covering(at));
+        // The rank of each claimant there now decides what it is told.
+        'tier: for (from, _) in tier.iter() {
+            self.rank_all(&(from.clone(), identity.clone()));
+        }
+        Some(Arc::new(self.stand(peer, identity, &tier)?))
+    }
+
+    /// What `peer` is shown of the claims of `identity` in `tier`, as filed, if this node's reader shows one and it did not
+    /// come from `peer`.
+    ///
+    /// It is the closest claim `peer` may be told while one is reachable; else the claim of the tier's precedence,
+    /// unavailable; else, while the reader waits to show it offline, the claim it showed, unavailable. Never a withdrawal
+    /// while the reader still shows the claim. A claim that reached this node over a marked link is never told over another,
+    /// as a route is never sent, and a neighbour reading the local view is told only this node's own claims that a local
+    /// neighbour gave it.
+    fn stand(&self, peer: Key, identity: &Identity, tier: &Vec<(Path, Precedence)>) -> Option<Stand> {
+        let state = self.peers.get(&peer)?;
+        // It resolves among the claims `peer` may be told, so a better-ranked copy from elsewhere, or one that crossed a
+        // marked link toward an upstream, hides nothing.
+        let (origin, from, source, claim) = match self.resolve(identity, tier, Some(peer)) {
+            Some(taken) => {
+                let origin = taken.key.3;
+                let mut claim = taken.claim.clone();
+                if !self.is_self(origin) {
+                    claim = taken.claim.over(&self.routes.best().get(&origin)?.offer);
+                }
+                (origin, taken.from.clone(), self.source_of(origin, taken.from, identity), claim)
+            }
+            None => match self.unreachable(peer, identity, tier) {
+                Some(found) => found,
+                None => self.waited(peer, identity, tier)?,
+            },
+        };
+        if let Some(source) = source {
+            if source.peer == peer || (state.tag.is_some() && source.tag == state.tag) {
+                return None;
+            }
+        }
+        let claim = claim.exported(self.me().relay, self.stamps(origin, &claim), state.port.upstream)?;
+        Some(Stand { claim, from })
+    }
+
+    /// The neighbour behind `origin`'s claim, if it is this node's own.
+    fn source_of(&self, origin: NodeName, from: &Path, identity: &Identity) -> Option<Source> {
+        if !self.is_self(origin) {
+            return None;
+        }
+        match self.sources.get(&(from.clone(), identity.clone())) {
+            Some(source) => Some(*source),
+            None => None,
+        }
+    }
+
+    /// A claim of the tier's precedence that `peer` may be told and nothing reaches, of the first claimant.
+    fn unreachable(
+        &self,
+        peer: Key,
+        identity: &Identity,
+        tier: &[(Path, Precedence)],
+    ) -> Option<(NodeName, Path, Option<Source>, Claim)> {
+        let mut pick: Option<(NodeName, Path, &Claim)> = None;
+        for (from, at) in tier {
+            let broadcast = (from.clone(), identity.clone());
+            for (origin, claim) in self.claims_of(&broadcast) {
+                if precedence(claim.item) != *at || !self.tellable(peer, origin, &broadcast) {
+                    continue;
+                }
+                let is_better = match &pick {
+                    Some((best, _, _)) => origin < *best,
+                    None => true,
+                };
+                if is_better {
+                    pick = Some((origin, from.clone(), claim));
+                }
+            }
+        }
+        let (origin, from, claim) = pick?;
+        let marked = self.crossed_mark(origin, &(from.clone(), identity.clone()));
+        let source = self.source_of(origin, &from, identity);
+        Some((origin, from, source, claim.clone().stranded(marked)))
+    }
+
+    /// Lost, and waiting out the debounce: the first of what it showed that `peer` may be told, as [`Router::tellable`]
+    /// admits a claim still held.
+    fn waited(
+        &self,
+        peer: Key,
+        identity: &Identity,
+        tier: &[(Path, Precedence)],
+    ) -> Option<(NodeName, Path, Option<Source>, Claim)> {
+        let port = &self.peers.get(&peer)?.port;
+        for (from, at) in tier {
+            let Some(claims) = self.gone.get(from) else { continue };
+            let Some(gone) = claims.get(identity) else { continue };
+            for gone in gone {
+                // What a local view is not shown: a claim that entered the origin elsewhere.
+                let is_local = match gone.source {
+                    Some(source) => source.local,
+                    None => false,
+                };
+                if precedence(gone.claim.item) == *at
+                    && (!port.view_local || is_local)
+                    && !(port.upstream && gone.claim.marked)
+                    && gone.claim.fits(self.me().relay, self.stamps(gone.claimant, &gone.claim))
+                {
+                    return Some((gone.claimant, from.clone(), gone.source, gone.claim.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// `peer` asks for `prefix` from here on.
+    pub(crate) fn index(&mut self, prefix: &Path, peer: Key)
+        ensures { self.new.out ≡ self.old.out }
+    {
+        self.askers.entry(prefix.clone()).or_default().insert(peer);
+        for above in prefix.ancestors() {
+            let count = self.under.entry(above).or_default().entry(peer).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// `peer` no longer asks for `prefix`: what it is shown at a filing none of its prefixes lie below any more goes, once,
+    /// however many did.
+    pub(crate) fn unask(&mut self, prefix: &Path, peer: Key)
+        ensures { self.new.out ≡ self.old.out }
+    {
+        crate::index::unfile(&mut self.askers, prefix, &peer);
+        for above in prefix.ancestors() {
+            let Some(peers) = self.under.get_mut(&above) else { continue };
+            let Some(count) = peers.get_mut(&peer) else { continue };
+            *count = count.saturating_sub(1);
+            if *count > 0 {
+                continue;
+            }
+            peers.remove(&peer);
+            if peers.is_empty() {
+                self.under.remove(&above);
+            }
+            if let Some(stands) = self.stands.get_mut(&peer) {
+                stands.clear(&above);
+            }
+        }
+    }
+}
