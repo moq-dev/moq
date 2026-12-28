@@ -322,15 +322,12 @@ test("a grant with a field the relay does not know is refused", () => {
 });
 
 test("peer is a temporary alias that must agree with link", () => {
-	// Read as the Rust crate reads it, and written beside any link as it writes it.
+	// Read as the Rust crate reads it, and never written.
 	for (const [link, read] of [
-		[{ peer: true }, { link: "peer", peer: true }],
-		[{ link: "peer" }, { link: "peer", peer: true }],
-		[{ link: "upstream" }, { link: "upstream", peer: true }],
-		[
-			{ link: "upstream", peer: true },
-			{ link: "upstream", peer: true },
-		],
+		[{ peer: true }, { link: "peer" }],
+		[{ link: "peer" }, { link: "peer" }],
+		[{ link: "upstream" }, { link: "upstream" }],
+		[{ link: "upstream", peer: true }, { link: "upstream" }],
 		[{ peer: false }, {}],
 	] as const) {
 		expect(GrantSchema.parse({ publish: [""], ...link })).toEqual({ publish: [""], ...read });

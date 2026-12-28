@@ -387,8 +387,8 @@ pub(crate) struct Grant {
 	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
 	link: Option<Link>,
-	// TEMPORARY(0.22): the boolean every relay before 0.22 reads in place of `link`.
-	// Delete it at the next version migration, once no relay that predates `link` runs.
+	// TEMPORARY(0.23): read, never written. A 0.22 auth server writes `true` beside every
+	// `link`. Delete it in 0.24, once no 0.22 auth server runs.
 	#[serde(deserialize_with = "present")]
 	peer: Option<bool>,
 }
@@ -410,8 +410,7 @@ impl From<crate::Grant> for Grant {
 			label: grant.label,
 			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
-			// TEMPORARY(0.22): every link is a peer to a relay that predates `link`.
-			peer: grant.link.map(|_| true),
+			peer: None,
 		}
 	}
 }
@@ -420,7 +419,7 @@ impl TryFrom<Grant> for crate::Grant {
 	type Error = String;
 
 	fn try_from(wire: Grant) -> Result<Self, Self::Error> {
-		// TEMPORARY(0.22): a bare `peer` is the link a relay before 0.22 reads.
+		// TEMPORARY(0.23): a bare `peer` is a peer link, as 0.22 reads it.
 		let link = match (wire.link, wire.peer) {
 			(link, None) => link,
 			(None, Some(peer)) => peer.then_some(Link::Peer),

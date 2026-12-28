@@ -118,9 +118,9 @@ pub struct Grant {
 	/// taken on who opened each tunnel it carries for others, and with [`push`](Self::push) on who
 	/// sent each push.
 	///
-	/// Written beside `peer: true`, which a relay before 0.22 reads in its place, as a plain peer
-	/// even for an upstream: refuse a request with no [`Request::relay`](crate::Request::relay)
-	/// when that matters. A grant that names a link while its `peer` is false is refused.
+	/// A relay before 0.22 does not read it and treats the session as a client. Until 0.24, a
+	/// grant from a 0.22 auth server also reads: `peer: true` beside the link or alone as
+	/// [`Link::Peer`], while one that names a link with `peer` false is refused.
 	pub link: Option<Link>,
 }
 
@@ -452,7 +452,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice"],"rate":8000000,"exclude_hidden":["alice/robot"]},"subscribe":[""],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream"}"#
 		);
 	}
 
@@ -470,10 +470,10 @@ mod tests {
 		}
 	}
 
-	/// TEMPORARY(0.22): `peer` is read as the link a relay before 0.22 knows, and a
-	/// grant whose two fields disagree is refused.
+	/// TEMPORARY(0.23): the `peer` a 0.22 auth server writes is read but never written, and
+	/// a grant whose two fields disagree is refused.
 	#[test]
-	fn peer_is_an_alias_for_a_link() {
+	fn peer_is_a_read_only_alias_for_a_link() {
 		let read = |json: &str| serde_json::from_str::<Grant>(json).map(|grant| grant.link);
 		assert_eq!(read(r#"{"publish":[""],"peer":true}"#).unwrap(), Some(Link::Peer));
 		assert_eq!(read(r#"{"publish":[""],"peer":false}"#).unwrap(), None);
@@ -489,7 +489,7 @@ mod tests {
 		grant.link = Some(Link::Peer);
 		assert_eq!(
 			serde_json::to_string(&grant).unwrap(),
-			r#"{"publish":[""],"link":"peer","peer":true}"#
+			r#"{"publish":[""],"link":"peer"}"#
 		);
 	}
 

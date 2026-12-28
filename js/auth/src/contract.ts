@@ -382,10 +382,9 @@ const GrantWireSchema = z.strictObject({
 	 */
 	link: z.optional(LinkSchema),
 	/**
-	 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
-	 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
-	 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
-	 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
+	 * TEMPORARY(0.23): read from a 0.22 auth server, which writes `true` beside any `link`, and
+	 * dropped by parsing. Alone, `true` reads as `link: "peer"`. A grant that names a `link` while
+	 * this is `false` is refused. Set `link` instead; this is removed in 0.24.
 	 */
 	peer: z.optional(z.boolean()),
 });
@@ -405,8 +404,8 @@ const GrantWireSchema = z.strictObject({
  * All roles write bare prefixes. For compatibility with 0.22, `publish` and `subscribe`
  * also read `foo/**` as `foo` and `**` as `""`. Other wildcards are refused.
  *
- * TEMPORARY(0.22): parsing reads a legacy `peer: true` as `link: "peer"`, and writes `peer: true`
- * beside any `link` for a relay before 0.22, as the Rust crate does; `peer: false` alone is dropped.
+ * TEMPORARY(0.23): parsing reads a legacy `peer: true` alone as `link: "peer"`, and never writes
+ * `peer`, as the Rust crate does.
  */
 export const GrantSchema = z.pipe(
 	GrantWireSchema.check(
@@ -433,8 +432,7 @@ export type Grant = z.infer<typeof GrantSchema>;
 
 /**
  * `grant` as the Rust crate writes it: without an empty `dial`, `accept`, `push`, `listen`, or `metadata`, which a
- * relay that predates them refuses, and TEMPORARY(0.22) with a legacy `peer: true` read as its link, and
- * `peer: true` beside any link.
+ * relay that predates them refuses, and TEMPORARY(0.23) with a legacy `peer: true` read as its link.
  */
 function spelled<
 	T extends {
@@ -446,10 +444,10 @@ function spelled<
 		link?: Link;
 		peer?: boolean;
 	},
->(grant: T): T {
+>(grant: T): Omit<T, "peer"> {
 	const { link, peer, ...rest } = withoutEmpty(grant, ["dial", "accept", "push", "listen", "metadata"]);
 	const read = link ?? (peer ? "peer" : undefined);
-	return (read === undefined ? rest : { ...rest, link: read, peer: true }) as T;
+	return (read === undefined ? rest : { ...rest, link: read }) as Omit<T, "peer">;
 }
 
 /** The reason and verified attribution an auth server returns with HTTP 403. */

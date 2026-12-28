@@ -575,12 +575,7 @@ fn authorize(rules: &Permissions, path: &str) -> Result<Permissions, Denial> {
 /// is refused, never decided on the anonymous or mTLS rules.
 fn jwt(request: &Request) -> Result<Option<Cow<'_, str>>, Denial> {
 	let query = match (request.event.auth(), &request.token) {
-		// TEMPORARY migration: a relay before this change rewrote an attached credential into
-		// `jwt` in the query and cleared the token. Delete once no such relay runs beside us.
-		(Some(_), None) => match query_jwt(request)? {
-			Some(jwt) => Some(jwt),
-			None => return Err(Denial::MalformedToken("an attachment needs a token".into())),
-		},
+		(Some(_), None) => return Err(Denial::MalformedToken("an attachment needs a token".into())),
 		(Some(_), Some(_)) => None,
 		(None, _) => query_jwt(request)?,
 	};

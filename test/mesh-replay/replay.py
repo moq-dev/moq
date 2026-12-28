@@ -679,7 +679,7 @@ class Auth:
                 # "" as the root alone, and this checkout reads both as the whole tree.
                 grant = {"publish": ["**"], "subscribe": ["**"]}
                 if record["peer"]:
-                    grant |= {"link": "peer", "peer": True}
+                    grant |= {"link": "peer"}
                 payload = json.dumps(grant).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")

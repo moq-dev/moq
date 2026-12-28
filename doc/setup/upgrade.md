@@ -23,6 +23,8 @@ Every published package maintains a `MIGRATE.md` detailing API and CLI changes p
 
 1. **Upgrade `moq-archive` readers before recorders**: 0.23 recorders write object version 3, which stores every group the source skipped so replays answer it as skipped. Readers need `moq-archive` 0.0.30 or `moq` 0.22.5; older ones refuse version 3 objects. If such a reader still serves a prefix, point the 0.23 recorder at a fresh prefix. Upgraded readers still read version 2 objects, including in a prefix that holds both.
 2. **Upgrade grant readers to at least 0.22 before deploying 0.23 writers.** Tokens, key scopes and auth server responses now write `foo` and `""` for the subtrees that 0.22 wrote as `foo/**` and `**`. Earlier readers treat bare prefixes as exact paths. Both 0.22 and 0.23 accept either spelling, so existing tokens and keys still work.
+3. **Step every relay through 0.22.4 or later before 0.23.** 0.23 no longer recognizes the connection IDs that 0.22.0 through 0.22.3 issued, so a relay restarted from one of those onto 0.23 with `[listen.reset] secret` cannot reset its old connections, and their clients wait out the idle timeout.
+4. **Upgrade relays to at least 0.22 before deploying a 0.23 auth server.** Grants no longer write `"peer": true` beside `link`, so an older relay serves a cluster peer as an ordinary client. `moq auth serve` also refuses the attached credentials that older relays send in the query. 0.23 relays still read `peer` from a 0.22 auth server.
 
 ## 0.22 rollout checklist
 

@@ -441,33 +441,19 @@ async fn an_attached_credential_is_read_from_its_token() {
 	};
 	assert!(server.answer(&revalidate).await.is_ok());
 
-	// An attachment with no credential at all is refused, never decided anonymously.
+	// An attachment with no token is refused, never decided anonymously or on a `jwt` in the
+	// query, even one that would verify.
 	let mut bare = attach.clone();
 	bare.token = None;
-	bare.query = None;
-	for event in [attach.event.clone(), revalidate.event.clone()] {
-		bare.event = event;
-		assert!(matches!(
-			server.answer(&bare).await.unwrap_err(),
-			Denial::MalformedToken(_)
-		));
-	}
-}
-
-/// TEMPORARY, with the migration in `jwt`: a previous-release relay sends the attached
-/// credential as the query's `jwt` with no token, on `attach` and on `revalidate`.
-#[tokio::test(start_paused = true)]
-async fn a_previous_relays_attachment_is_read_from_its_query() {
-	let (dir, key) = key_dir();
-	let server = Server::new(keyed(&dir)).unwrap();
-	let attached = sign(&key, "demo", &[], &[""], None);
-	let mut attach = with_token(request("/demo"), &attached);
-	let auth = || "attachment".to_string();
-	for event in [Event::Attach { auth: auth() }, Event::Revalidate { auth: Some(auth()) }] {
-		attach.event = event;
-		let grant = server.answer(&attach).await.unwrap().unwrap();
-		assert_eq!(grant.subscribe.path, prefixes(&[""]));
-		assert!(grant.publish.path.is_empty());
+	for query in [None, Some(format!("jwt={attached}"))] {
+		bare.query = query;
+		for event in [attach.event.clone(), revalidate.event.clone()] {
+			bare.event = event;
+			assert!(matches!(
+				server.answer(&bare).await.unwrap_err(),
+				Denial::MalformedToken(_)
+			));
+		}
 	}
 }
 
@@ -1642,15 +1628,11 @@ async fn a_setup_token_is_one_credential() {
 }
 
 /// The link role marks only a certificate's grant, never an anonymous session or JWT. Each
-/// role reads back through the strict reader, with the `peer` a relay before 0.22 reads.
+/// role reads back through the strict reader, without the `peer` 0.22 wrote.
 #[tokio::test(start_paused = true)]
 async fn mtls_link_roles_mark_only_certificates() {
 	let (dir, key) = key_dir();
-	for (link, peer) in [
-		(None, None),
-		(Some(Link::Peer), Some(true)),
-		(Some(Link::Upstream), Some(true)),
-	] {
+	for link in [None, Some(Link::Peer), Some(Link::Upstream)] {
 		let policy = Policy {
 			public: rules(&[""], &[""]),
 			mtls: rules(&[""], &[""]),
@@ -1661,7 +1643,7 @@ async fn mtls_link_roles_mark_only_certificates() {
 		assert_eq!(grant.link, link);
 		grant.validate().unwrap();
 		let json = serde_json::to_value(&grant).unwrap();
-		assert_eq!(json.get("peer").and_then(|peer| peer.as_bool()), peer);
+		assert_eq!(json.get("peer"), None);
 		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
 
 		let jwt = sign(&key, "", &[""], &[], None);

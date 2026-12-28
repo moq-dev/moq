@@ -177,7 +177,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		rate: ZodMiniNumber<number>;
 	}, $strict>]>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
-}, $strict>, ZodMiniTransform<{
+}, $strict>, ZodMiniTransform<Omit<{
 	accept?: string[] | undefined;
 	dial?: string[] | undefined;
 	expires?: number | undefined;
@@ -200,7 +200,7 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 		rate: number;
 	};
 	tier?: string | undefined;
-}, {
+}, "peer">, {
 	accept?: string[] | undefined;
 	dial?: string[] | undefined;
 	expires?: number | undefined;

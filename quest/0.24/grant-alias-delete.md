@@ -1,4 +1,4 @@
-# [S] Stop reading subtree patterns in grants
+# [S] Stop reading subtree patterns and peer in grants
 
 ## Goal
 
@@ -6,6 +6,10 @@ In 0.24, `moq-auth` and `@moq/auth` refuse the `foo/**` and `**` aliases in toke
 key scopes, and auth server grants. [moq-dev/moq#9251](https://github.com/moq-dev/moq/pull/9251)
 introduced the aliases for rolling upgrades. 0.22 wrote them, and 0.23 writes bare
 prefixes while reading both spellings. Retire the read only after 0.23 ships.
+
+They also refuse a grant that names `peer`, as any field they do not know, so `link` alone marks
+a cluster link. 0.22 auth servers write `peer: true` beside every `link`, and 0.23 reads it
+without writing it.
 
 ## Plan
 
@@ -24,6 +28,17 @@ Remove the read alias in `rs/moq-auth/src/wire.rs` and `js/auth/src/wire.ts`, in
 its uses in `Scope.allows`, `Key.public`, and the token, scope, and grant schemas.
 Update the shared corpus, rate vectors, released-token tests and the wire-compat token
 lane (`test/interop/compat/claims.ts`) for a released 0.23 verifier.
+
+Remove the `peer` read alias, marked `TEMPORARY(0.23)`:
+
+- `rs/moq-auth/src/wire.rs`: `Grant::peer` and its match in `TryFrom<Grant>`, plus the alias in
+  the `Grant::link` doc and the `peer_is_a_read_only_alias_for_a_link` test in `grant.rs`.
+- `js/auth/src/contract.ts`: `peer` in `GrantWireSchema`, its `z.refine`, and its handling in
+  `spelled`, then regenerate `js/auth/api`. The parsed `Grant` type already omits it.
+- `rs/moq-auth/tests/corpus.json`: `peer` in the grant `fields`, making `link_upstream`,
+  `peer_alias`, and `not_a_peer` invalid, with a valid `link: "upstream"` case in their place.
+
+Its migration note: move auth servers to 0.23, or stop writing `peer`, before relays reach 0.24.
 
 Name the replacement prefix in each error. `moq auth sign` caps no lifetime, so the
 migration note must cover every token still valid at the upgrade. Re-mint each that
@@ -47,4 +62,4 @@ the alias: lifting them together makes `*` an ordinary path byte.
 
 ## Required
 
-- [Cut 0.23](/quest/0.24/cycle-cut.md) - 0.22 still writes subtree patterns
+- [Cut 0.23](/quest/0.24/cycle-cut.md) - 0.22 still writes subtree patterns and `peer`

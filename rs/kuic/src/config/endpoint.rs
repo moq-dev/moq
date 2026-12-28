@@ -180,17 +180,10 @@ impl Config {
 			None => match &self.reset_secret {
 				Some(secret) => {
 					let prk = sha.extract(secret);
-					// Temporary rolling-upgrade shim. Remove the legacy key with #12548.
-					let mut legacy_cid_key = [0; 8];
-					prk.expand_slice(&[b"moq-quic cid key"], &mut legacy_cid_key)
-						.expect("8 bytes fit HKDF-SHA256");
 					let mut sip_cid_key = [0; 16];
 					prk.expand_slice(&[b"moq-quic cid siphash key"], &mut sip_cid_key)
 						.expect("16 bytes fit HKDF-SHA256");
-					Arc::new(HashedConnectionIdGenerator::from_reset_keys(
-						sip_cid_key,
-						u64::from_le_bytes(legacy_cid_key),
-					))
+					Arc::new(HashedConnectionIdGenerator::from_sip_key(sip_cid_key))
 				}
 				None => Arc::<HashedConnectionIdGenerator>::default(),
 			},
