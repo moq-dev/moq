@@ -1219,10 +1219,9 @@ async fn outcome_flood_matches_counters() {
 	assert_eq!(reader.next().await.unwrap(), None);
 }
 
-/// Released readers fail on a record reason they do not know, so a record spells `limit` as
-/// `refused` until 0.23, while every counter names it.
+/// A `limit` refusal keeps its reason on records, overflow summaries, and every counter.
 #[tokio::test(start_paused = true)]
-async fn limit_refusals_keep_released_record_readers_working() {
+async fn limit_refusals_keep_their_reason() {
 	use moq_net::stats::{Outcome, Refusal, RefusalKind};
 	let (producer, origin) = test_producer(None);
 	drive_tick().await;
@@ -1250,7 +1249,7 @@ async fn limit_refusals_keep_released_record_readers_working() {
 			matches!(
 				event,
 				Outcome::Refused {
-					reason: RefusalKind::Refused,
+					reason: RefusalKind::Limit,
 					..
 				}
 			),

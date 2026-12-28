@@ -1114,16 +1114,7 @@ impl OutcomeTrack {
 		}
 	}
 
-	fn write(&mut self, mut event: crate::Outcome) -> moq_json::Result<()> {
-		use moq_net::stats::RefusalKind;
-		// TEMPORARY MIGRATION: moq-stats and @moq/stats readers up to 0.22.4 fail on a reason they do
-		// not know, so a record spells `limit` as `refused`; counters and summaries carry `limit`.
-		// Delete in 0.23 (quest/0.23/auth-limit-refusal-023.md).
-		if let crate::Outcome::Refused { reason, .. } = &mut event
-			&& *reason == RefusalKind::Limit
-		{
-			*reason = RefusalKind::Refused;
-		}
+	fn write(&mut self, event: crate::Outcome) -> moq_json::Result<()> {
 		let payload = moq_json::stream::Encoder::new(Default::default()).encode(&event)?;
 		let frame = moq_net::frame::Frame::new(self.at, payload);
 		if let Some(group) = &mut self.group {

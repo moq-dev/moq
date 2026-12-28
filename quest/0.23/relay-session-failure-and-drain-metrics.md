@@ -35,5 +35,4 @@ Public API: breaking in `@moq/stats` (`Outcome` `"failed"` `reason` union widens
 
 ## Related
 
-- [Widen @moq/auth TransportSchema and RefusalSchema and emit limit on outcomes.json in 0.23](/quest/0.23/auth-limit-refusal-023.md) - sibling `0.23` `outcomes.json` cleanup
 - [Scope opt-in .stats per path level and bound Registry path cardinality](/quest/0.23/stats-scoped-per-level.md) - sibling `0.23` `.stats` layout break

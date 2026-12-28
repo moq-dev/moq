@@ -36,6 +36,5 @@ Public API: breaking in `moq-auth` and `@moq/auth` (`Key`/`KeySet` replaced by `
 
 ## Related
 
-- [Widen @moq/auth TransportSchema and RefusalSchema and emit limit on outcomes.json in 0.23](/quest/0.23/auth-limit-refusal-023.md) - sibling `0.23` `moq-auth` / `@moq/auth` work
 - [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - benefits from `serve::Server::new` loud key validation in step 2
 - [Graduate moq_auth from rattle2 as native Rattle](/quest/0.24/moq-auth-rattle/README.md) - builds on the settled `0.23` `moq-auth` API

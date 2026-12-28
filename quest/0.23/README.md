@@ -22,7 +22,7 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `drop-moq-cluster`), `moq-publish`, `feedback-publish`,
   `remove-wire-min-age`, `relay-programmatic-builder` (with typed
   `tls::{Connect, Listen}`), `cid-generator`, `relay-kixel-embedder-api`
-  (`Cluster::kixel()`), `auth-signing-verifying-keys`, `auth-limit-refusal-023`,
+  (`Cluster::kixel()`), `auth-signing-verifying-keys`,
   `tokio-connection-monitor-live`, `moq-tokio-log-init-handle`,
   `tokio-mdns-and-http-cert-features`, `cli-relay-flag-cleanup`,
   `cli-unified-metrics-schema`, `relay-session-failure-and-drain-metrics`,

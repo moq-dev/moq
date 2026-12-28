@@ -36,4 +36,3 @@ Public API: breaking wire/contract change in `moq-auth` and `@moq/auth` (stops e
 
 - [Remove deprecated public APIs](/quest/0.23/remove-deprecated-apis.md) - sibling `0.23` cleanup for `#[deprecated]`, escaped-slash, and boundary-overlap shims
 - [Delete foo/** grant alias in 0.23](/quest/0.23/grant-alias-delete.md) - sibling two-step `0.23`/`0.24` grant migration in `moq-auth` and `@moq/auth`
-- [Auth limit refusal shim cleanup](/quest/0.23/auth-limit-refusal-023.md) - sibling `0.23` auth refusal cleanup

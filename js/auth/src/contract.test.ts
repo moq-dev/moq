@@ -135,14 +135,13 @@ test("a SETUP token parses as the Rust vector", () => {
 });
 
 test("an embedded session parses as the Rust vector, with its verified identity", () => {
-	// What `moq_auth::Request` serializes an embedder's session to. The union lacks `embedded`
-	// until the next API-breaking release, so it reads as `unknown`, and `identity` survives.
+	// What `moq_auth::Request` serializes an embedder's session to.
 	const request = RequestSchema.parse(
 		JSON.parse(
 			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
 		),
 	);
-	expect(request.transport).toBe("unknown");
+	expect(request.transport).toBe("embedded");
 	expect(request.identity).toBe("ed25519:9c41");
 
 	// A relay that predates the field sends none.
@@ -357,7 +356,7 @@ test("tiers are safe metrics labels of at most 64 bytes", () => {
 });
 
 test("refusal reasons preserve verified attribution and accept future reasons", () => {
-	for (const reason of ["refused", "forbidden", "expired", "malformed"] as const) {
+	for (const reason of ["refused", "forbidden", "expired", "malformed", "limit"] as const) {
 		expect(RefusalSchema.parse({ reason, root: "tenant", tier: "edge" })).toEqual({
 			reason,
 			root: "tenant",
@@ -365,9 +364,7 @@ test("refusal reasons preserve verified attribution and accept future reasons", 
 		});
 		expect(RefusalSchema.parse({ reason })).toEqual({ reason });
 	}
-	for (const reason of ["limit", "future"]) {
-		expect(RefusalSchema.parse({ reason })).toEqual({ reason: "refused" });
-	}
+	expect(RefusalSchema.parse({ reason: "future" })).toEqual({ reason: "refused" });
 	expect(RefusalSchema.safeParse({ reason: 42 }).success).toBe(false);
 });
 

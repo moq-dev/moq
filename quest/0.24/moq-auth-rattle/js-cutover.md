@@ -42,7 +42,6 @@ Public API: breaking runtime requirement (WasmGC + ESM top-level await); check T
 ## Required
 
 - [Graduate rs/moq-auth authorization core to native Rattle](/quest/0.24/moq-auth-rattle/rs-cutover.md) - moves `rattle/moq_auth` into `moq` and reconciles it with all `0.23` Rust auth changes
-- [Widen @moq/auth RefusalSchema and emit limit on outcomes.json in 0.23](/quest/0.23/auth-limit-refusal-023.md) - settles `0.23` `@moq/auth` `RefusalSchema` before JS cutover
 
 ## Closes
 
