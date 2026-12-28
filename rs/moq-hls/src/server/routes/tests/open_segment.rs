@@ -39,7 +39,7 @@ async fn open() -> Edge {
 	edge
 }
 
-/// Cut segment 1 of an [`open`] edge as the background index does, one group short: the group at
+/// Cut segment 1 of an [`open`] edge as a part request does, one group short: the group at
 /// 3 s was indexed, then lost from the cache, and its refill waits. Returns the edge, the refill,
 /// and the segment, `None` when it is unavailable.
 async fn owed() -> (Edge, moq_net::track::FillGroups, tokio::task::JoinHandle<Option<Bytes>>) {
@@ -53,7 +53,7 @@ async fn owed() -> (Edge, moq_net::track::FillGroups, tokio::task::JoinHandle<Op
 		tag: rendition.resolved_tag().to_string(),
 		at: segments::At::Sequence(1),
 	};
-	let mut parts = rendition.parts_unmetered(&id).unwrap().expect("segment 1 is open");
+	let mut parts = rendition.share(&id, false, true).unwrap().expect("segment 1 is open");
 	let cut = tokio::spawn(async move {
 		loop {
 			match kio::wait(|waiter| parts.poll_cut(waiter)).await.unwrap() {
@@ -125,9 +125,14 @@ async fn a_segment_cut_short_asks_for_nothing_more() {
 async fn a_stalled_client_asks_for_none_past_the_segment() {
 	let mut edge = open().await;
 	let uri = Edge::segment_uri(&edge.rendition().await.resolved_tag(), 1);
-	let stalled = request(&edge.app, &uri).await;
-	assert_eq!(stalled.status(), StatusCode::OK);
+	// Places the group at 3 s, which cuts the first parts.
 	write_group(&mut edge.track, &[3_500, 3_700], Some(4_000));
+	let stalled = kio::clock::timeout(TIMEOUT, request(&edge.app, &uri)).await.unwrap();
+	assert_eq!(stalled.status(), StatusCode::OK);
+	assert!(
+		!stalled.headers().contains_key(axum::http::header::CONTENT_LENGTH),
+		"it streams while the segment is open"
+	);
 	write_group(&mut edge.track, &[4_000, 4_500], Some(5_000));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	assert_eq!(ends(&edge, 2_000), []);

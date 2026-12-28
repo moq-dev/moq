@@ -8,7 +8,7 @@ use hang::catalog::{Reference, VideoConfig};
 
 use super::super::segments;
 use super::Rendition;
-use super::config::{Config, PartTarget};
+use super::config::Config;
 use super::init::Run;
 use super::snapshot::broken;
 
@@ -19,7 +19,6 @@ pub(crate) struct Handoff {
 	next: u64,
 	/// Its `EXT-X-TARGETDURATION`, which a replacement serving the same playlist URI keeps.
 	target_duration: u64,
-	part_target: Arc<Mutex<PartTarget>>,
 	/// The retired identity, whose lineage the replacement takes (see [`Rendition::after`]).
 	retired: Arc<Rendition>,
 	/// It lists or still waits to list a segment, which the replacement keeps listing.
@@ -139,17 +138,6 @@ impl Rendition {
 		if handoff.lists {
 			lineage.push(handoff.retired.clone());
 		}
-		// It keeps its part target too, so the two share one. If it isn't fixed yet, what this
-		// catalog declares must fit, and so must the parts a predecessor still lists, whose length
-		// only its first cut tells.
-		if let Some(declared) = self.part_target() {
-			let mut shared = handoff.part_target.lock().expect("part target lock poisoned");
-			match lineage.is_empty() {
-				true => shared.fix(declared),
-				false => shared.raise(declared),
-			}
-		}
-		self.part_target = handoff.part_target.clone();
 		self.claim = kio::Producer::new(Claim {
 			start,
 			// A group still to be placed has no number yet, so it leaves `start` at zero.
@@ -197,7 +185,6 @@ impl Rendition {
 		Handoff {
 			next,
 			target_duration: self.target_duration,
-			part_target: self.part_target.clone(),
 			retired: self.clone(),
 			lists,
 		}
@@ -393,11 +380,6 @@ impl Rendition {
 	/// never lists the old run's segments under it.
 	pub(crate) fn restart(&self, generation: Option<Arc<str>>) {
 		self.live.clear();
-		// A closed window keeps its rows, so it keeps their parts too: nothing would index them again.
-		#[cfg(feature = "server")]
-		if !self.live.window().closed {
-			*self.parts.write_any() = Arc::default();
-		}
 		// Its predecessors' rows are the previous run's too.
 		*self.lineage_mut() = Lineage::default();
 		let mut run = self.run_mut();
@@ -420,11 +402,7 @@ impl Rendition {
 		watcher.stopped = true;
 		watcher.idle.take();
 		watcher.media.take();
-		watcher.parts.take();
 		self.live.cut();
-		// Wakes a reload held for a cut nothing publishes any more, now that the window shows why.
-		#[cfg(feature = "server")]
-		let _ = self.parts.close();
 	}
 
 	/// Fail this rendition's window with `err`.

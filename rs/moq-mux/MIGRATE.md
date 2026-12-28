@@ -9,6 +9,10 @@ How to adopt new APIs and update for breaking changes, newest first.
 Match it where you matched `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` on a write, or on `json_snapshot` and `json_stream` over an untimed track. A read of a peer's bad frame keeps the old error.
 A raw container refuses a frame whose `decode` differs from its `timestamp` with `Error::UnsupportedContainer`.
 
+### fMP4 parts are cut at fixed times ([#14725](https://github.com/moq-dev/moq/pull/14725))
+
+`fmp4::Muxer::parts(segment, step)` is `parts(segment, start, step)`, and `fmp4::Parts::finish(end)` is `finish(duration, end)`: pass where the segment starts and how long it is listed. A part now holds the frames arriving in one `step` counted from `start`, instead of a `step` of decode time, so a `step` no frame arrives in cuts no part.
+
 ## 0.10 -> 0.22
 
 ### Container reads yield `container::Read` ([#5288](https://github.com/moq-dev/moq/pull/5288), [#10084](https://github.com/moq-dev/moq/pull/10084))

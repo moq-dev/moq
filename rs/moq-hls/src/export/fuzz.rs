@@ -465,7 +465,7 @@ fn broadcast(wall: Option<u64>) -> Vec<u8> {
 		record(&mut data, 0, group | advance | Record::RENDER, start, KEYFRAME);
 		record(&mut data, 0, 0, start + 1_000_000, INTER);
 		record(&mut data, 1, group, start, &[0xfc, 0xff, 0xfe]);
-		record(&mut data, 1, group | advance, start + 1_000_000, &[0xfc, 0xff, 0xfe]);
+		record(&mut data, 1, advance, start + 1_000_000, &[0xfc, 0xff, 0xfe]);
 	}
 	data
 }

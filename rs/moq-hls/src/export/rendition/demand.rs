@@ -15,14 +15,11 @@ use super::lineage::Lineage;
 #[cfg(feature = "server")]
 use super::media::Capture;
 use super::media::FEED_MAX_DELAY;
-#[cfg(feature = "server")]
-use super::parts;
 use super::watch::WatchMedia;
 
 #[derive(Default)]
 pub(super) struct Watcher {
 	pub(super) media: Option<Owner>,
-	pub(super) parts: Option<Owner>,
 	pub(super) idle: Option<Owner>,
 	#[cfg(feature = "server")]
 	requests: usize,
@@ -30,7 +27,7 @@ pub(super) struct Watcher {
 	pub(super) stopped: bool,
 }
 
-/// Keeps the part index and lazy media demanded for the whole response, including its first encode.
+/// Keeps lazy media demanded for the whole response, including its first encode.
 #[cfg(feature = "server")]
 pub(crate) struct Demand(Option<Arc<Rendition>>);
 
@@ -92,11 +89,9 @@ impl kio::Task for Idle {
 		if watcher.requests != 0 {
 			return Poll::Ready(());
 		}
-		watcher.parts.take();
 		if rendition.live.finished() {
 			return Poll::Ready(());
 		}
-		*rendition.parts.write_any() = Arc::default();
 		if !rendition.media.lazy {
 			return Poll::Ready(());
 		}
@@ -168,7 +163,7 @@ impl Rendition {
 		self.request(false)
 	}
 
-	/// Playlist demand owns one part cursor per recent segment across all viewers.
+	/// Playlist demand owns the media watcher for the whole response.
 	#[cfg(feature = "server")]
 	pub(crate) fn request(self: &Arc<Self>, playlist: bool) -> Demand {
 		if !self.media.lazy && !playlist && self.autoselect() {
@@ -177,13 +172,8 @@ impl Rendition {
 		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
 		watcher.idle.take();
 		watcher.requests += 1;
-		if !watcher.stopped {
-			if watcher.media.is_none() {
-				watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
-			}
-			if playlist && watcher.parts.is_none() && !self.live.finished() {
-				watcher.parts = Some(self.fanout.spawn(parts::Watch::new(self)));
-			}
+		if !watcher.stopped && watcher.media.is_none() {
+			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
 		}
 		Demand(Some(self.clone()))
 	}

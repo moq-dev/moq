@@ -9,7 +9,7 @@ use moq_mux::container::fmp4::Muxer;
 use super::super::{grid, segments};
 use super::config::Config;
 use super::lineage::{At, Claim, Resize};
-use super::read::{First, Reach};
+use super::read::{First, Opened, Reach};
 use super::{Rendition, index};
 use crate::Result;
 
@@ -21,6 +21,8 @@ pub(super) struct Follow {
 	pub(super) track: String,
 	pub(super) interval: Duration,
 	pub(super) container: Arc<moq_mux::catalog::hang::Wire>,
+	/// Whether one frame holds a fragment of several samples.
+	pub(super) fragments: bool,
 	/// Reads each group's picture size.
 	pub(super) probe: Option<Muxer>,
 	/// The next segment listed starts a new discontinuity.
@@ -72,6 +74,7 @@ impl Follow {
 			track: rendition.track().to_string(),
 			interval: rendition.interval,
 			container: rendition.container.clone(),
+			fragments: rendition.config.fragments(),
 			probe: None,
 			broken: false,
 			after: None,
@@ -120,7 +123,15 @@ impl Follow {
 				self.recovered_skip = None;
 				(self.grid.stop(at), (group.start(), None), None)
 			}
-			First::Media(pts, media, reach, declared, scale) => {
+			First::Media(opened) => {
+				let Opened {
+					place: pts,
+					media,
+					frames,
+					reach,
+					size: declared,
+					scale,
+				} = *opened;
 				let sequence = group.start();
 				// Media from before the catalog switched to this config has another picture size, which is
 				// no resize of this one. A predecessor's is compared, as resizes hand over to a successor.
@@ -134,8 +145,9 @@ impl Follow {
 						.or(self.spacing);
 				}
 				let mut slots = self.grid.group(sequence, pts, media);
+				self.grid.extend(&frames.times);
 				// A fragment carrying the whole group may already pass the next line.
-				slots.extend(self.grid.reach(reach.newest().unwrap_or(media)));
+				slots.extend(self.grid.reach(frames.newest));
 				if let Some(size) = declared
 					&& self.size != Some(size)
 				{
@@ -209,11 +221,7 @@ impl Follow {
 		let gap = self.clip_group_end(gap);
 		if gap.is_empty() || groups.is_skipped(gap.clone()) {
 			self.pending_gap = None;
-			if let Some(rendition) = rendition.upgrade() {
-				let claim = rendition.claim();
-				let open = self.open(&rendition, &claim);
-				rendition.live.set_open(open);
-			}
+			self.show(rendition);
 		} else {
 			self.pending_gap = Some(gap);
 		}
@@ -320,21 +328,59 @@ impl Follow {
 		self.list(rendition, slots, None, None, false)
 	}
 
-	/// Keep the group in its segment so a missing payload cannot become a gap or a short fragment.
+	/// Keep a group that failed before its timing told what it holds in its segment, so that can't
+	/// become a gap or a short fragment.
 	pub(super) fn unavailable(
 		&mut self,
 		rendition: &Weak<Rendition>,
-		group: moq_net::meta::Group,
-		format: index::Headers,
-		header: moq_net::frame::Info,
+		candidate: &index::Candidate,
 		err: moq_net::Error,
 	) -> Option<Result<()>> {
-		let first = First::header(group.start, header);
-		let done = self.first(rendition, index::Group::Headers(group, format), first);
+		let group = index::Group::Headers(candidate.group().clone());
+		let done = self.first(rendition, group, Some(candidate.media(None)));
 		self.reading = false;
 		self.ending = None;
 		self.end = Err(err);
 		done
+	}
+
+	/// Read the newest group's frames as they arrive, which its segment's parts are listed from and
+	/// which may place it before its successor starts; `Some` once the watch is done.
+	///
+	/// Ready once every frame is read: a successor taken sooner would leave the rest unlisted. The
+	/// subscription gives up on a group that stalls.
+	pub(super) fn poll_frames(
+		&mut self,
+		rendition: &Weak<Rendition>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<Result<()>>> {
+		while self.reading {
+			let Some((group, _, reach)) = self.latest.as_mut() else {
+				break;
+			};
+			let Ok(Some(frames)) = ready!(group.poll_reach(waiter, &self.container, self.fragments, reach)) else {
+				// A failed last group still fails at track end.
+				self.reading = false;
+				break;
+			};
+			self.grid.extend(&frames.times);
+			let slots = self.grid.reach(frames.newest);
+			if slots.is_empty() {
+				self.show(rendition);
+			} else if let Some(done) = self.list(rendition, slots, None, None, false) {
+				return Poll::Ready(Some(done));
+			}
+		}
+		Poll::Ready(None)
+	}
+
+	/// Publish which segment is open, and its parts so far.
+	fn show(&self, rendition: &Weak<Rendition>) {
+		if let Some(rendition) = rendition.upgrade() {
+			// Held while publishing it, so a retire sees no segment open past it.
+			let claim = rendition.claim();
+			rendition.live.set_open(self.open(&rendition, &claim));
+		}
 	}
 
 	/// Wait for the newest group to end, so its GROUP_END may complete its segment before its
@@ -396,14 +442,13 @@ impl Follow {
 		ended: bool,
 	) -> Option<Result<()>> {
 		let done = self.place(rendition, slots, read, size, ended);
-		if let Some(rendition) = rendition.upgrade() {
-			// Held while publishing it, so a retire sees no segment open past it.
-			let claim = rendition.claim();
-			let open = match done {
-				None => self.open(&rendition, &claim),
-				Some(_) => None,
-			};
-			rendition.live.set_open(open);
+		match done {
+			None => self.show(rendition),
+			Some(_) => {
+				if let Some(rendition) = rendition.upgrade() {
+					rendition.live.set_open(None);
+				}
+			}
 		}
 		done
 	}
@@ -416,11 +461,14 @@ impl Follow {
 		if self.pending_gap.is_some() {
 			return None;
 		}
-		if let (Some(covered), Some(start)) = (claim.covered, self.grid.open_start())
-			&& super::super::span(covered).saturating_sub(super::super::span(start)) > rendition.segment / grid::SLACK
+		let first = self.grid.open_start()?;
+		if let Some(covered) = claim.covered
+			&& super::super::span(covered).saturating_sub(super::super::span(first)) > rendition.segment / grid::SLACK
 		{
 			return None;
 		}
+		// Where its row will start (see `credit`), so its parts keep their windows once it lists.
+		let start = started(self.grid.start(segment, first), claim.covered);
 		if segment < claim.start || !whole {
 			return None;
 		}
@@ -433,6 +481,7 @@ impl Follow {
 			return None;
 		}
 		let mut groups = groups.clone();
+		let listed = groups.len();
 		// Retired, it lists only the groups it had read, the rest being the replacement's.
 		if claim.retired {
 			groups = groups.through(claim.boundary?);
@@ -453,10 +502,17 @@ impl Follow {
 			}
 		}
 		groups.first()?;
+		let times = self.grid.open_times()?;
+		let parts = match groups.len() == listed {
+			true => rendition.parts_of(times, start, None),
+			false => rendition.parts_of(&times.through(groups.len()), start, None),
+		};
 		Some(segments::Open {
 			tag: self.tag.clone(),
 			segment,
+			pts: start,
 			groups,
+			parts,
 			broken: self.broken,
 		})
 	}
@@ -515,10 +571,12 @@ impl Follow {
 			if segment < claim.start {
 				continue;
 			}
+			let mut kept = 0;
 			let (slot, last) = match slot {
 				grid::Slot::Media {
 					segment,
 					groups,
+					times,
 					pts,
 					media,
 					start,
@@ -529,9 +587,14 @@ impl Follow {
 					// lists the groups it had read, ending where the replacement's group starts, with
 					// its last sample running to the replacement's first frame.
 					(Some(boundary), Some(at)) if groups.first().is_some_and(|first| first <= boundary) => {
+						let groups = groups.through(boundary);
+						let times = times.through(groups.len());
+						// Listed before the cut, so their URLs keep naming them.
+						kept = rendition.parts_of(&times, started(start, claim.covered), None).len();
 						let slot = grid::Slot::Media {
 							segment,
-							groups: groups.through(boundary),
+							groups,
+							times,
 							pts,
 							media,
 							start,
@@ -585,6 +648,9 @@ impl Follow {
 			let mut row = row(&rendition, tag, slot, *broken, &mut claim.covered);
 			if last && row.groups.first().is_some() {
 				// Where it stopped reading is this edge's own, so the cut gets a URL of its own.
+				for part in row.parts.iter_mut().take(kept) {
+					part.tag = Some(row.tag.clone());
+				}
 				row.original = Some(row.tag.clone());
 				row.tag = segments::cut(&row.tag, row.groups.last(), row.end).into();
 			}
@@ -640,6 +706,11 @@ pub(super) fn row(
 	row
 }
 
+/// Where a segment starting at `start` starts once the media before it is credited through `covered`.
+fn started(start: moq_net::Timestamp, covered: Option<moq_net::Timestamp>) -> moq_net::Timestamp {
+	covered.filter(|at| *at > start).unwrap_or(start)
+}
+
 /// Where the `EXTINF` of a slot spanning `start` to `end` runs once the media before it is credited
 /// through `covered`, and its own `content` past its end, up to `target` seconds in all.
 ///
@@ -653,7 +724,7 @@ pub(super) fn credit(
 	content: Option<grid::ContentEnd>,
 	covered: &mut Option<moq_net::Timestamp>,
 ) -> (moq_net::Timestamp, moq_net::Timestamp) {
-	let start = covered.take().filter(|at| *at > start).unwrap_or(start);
+	let start = started(start, covered.take());
 	let mut end = if end < start { start } else { end };
 	if let Some(grid::ContentEnd::Declared(at)) = content
 		&& at > end
@@ -675,7 +746,7 @@ pub(super) fn timed_row(
 	slot: grid::Slot,
 	covered: &mut Option<moq_net::Timestamp>,
 ) -> segments::Row {
-	let (segment, groups, pts, media, end, content) = match slot {
+	let (segment, groups, times, pts, media, end, content) = match slot {
 		// Listed as a gap rather than as a segment every request for would refuse.
 		grid::Slot::Media {
 			segment,
@@ -690,19 +761,20 @@ pub(super) fn timed_row(
 				?groups,
 				"a segment holds more groups than one request fetches; listing it as a gap"
 			);
-			(segment, Default::default(), start, start, end, None)
+			(segment, Default::default(), Default::default(), start, start, end, None)
 		}
 		// Timed from where its EXTINF starts, which a group resuming past its line puts at the line.
 		grid::Slot::Media {
 			segment,
 			groups,
+			times,
 			media,
 			start,
 			end,
 			content,
 			..
-		} => (segment, groups, start, media, end, Some(content)),
-		grid::Slot::Gap { segment, pts, end } => (segment, Default::default(), pts, pts, end, None),
+		} => (segment, groups, times, start, media, end, Some(content)),
+		grid::Slot::Gap { segment, pts, end } => (segment, Default::default(), Default::default(), pts, pts, end, None),
 		grid::Slot::Reset => unreachable!("a reset lists no row"),
 	};
 	let (pts, end) = credit(rendition.segment, target, (pts, end), content, covered);
@@ -718,6 +790,10 @@ pub(super) fn timed_row(
 		segment,
 		tag: tag.clone(),
 		groups: if stop { Default::default() } else { groups },
+		parts: match stop {
+			true => Vec::new(),
+			false => rendition.parts_of(&times, pts, Some(duration)),
+		},
 		duration,
 		pts,
 		media: if stop { pts } else { media },

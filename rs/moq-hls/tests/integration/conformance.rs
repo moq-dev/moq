@@ -824,7 +824,6 @@ async fn probe(input: &[u8]) -> Result<Probe, String> {
 
 #[tokio::test(start_paused = true)]
 async fn live_parts_and_blocking_reload() {
-	use tower::ServiceExt;
 	let origin = moq_tokio::origin::spawn();
 	let mut config = video_config();
 	config.framerate = None;
@@ -843,14 +842,11 @@ async fn live_parts_and_blocking_reload() {
 	let uri = media_uri(&app, "live").await;
 	let response = get(&app, &uri).await;
 	let body = std::str::from_utf8(response.body()).unwrap();
-	assert!(body.contains("#EXT-X-PART-INF:PART-TARGET=0.60000"), "{body}");
+	assert!(body.contains("#EXT-X-PART-INF:PART-TARGET=0.53125"), "{body}");
 	assert!(body.contains("CAN-BLOCK-RELOAD=YES"), "{body}");
-	assert!(
-		body.contains("PRELOAD-HINT") && body.contains("BYTERANGE-START=0"),
-		"{body}"
-	);
-	// Seven parts (six 600 ms and a 400 ms tail). Part seven is part zero of MSN 1.
-	let rollover_uri = format!("{uri}?_HLS_msn=0&_HLS_part=7");
+	assert!(!body.contains("BYTERANGE"), "{body}");
+	// Part zero of the open segment appears once a later frame closes its fixed window.
+	let rollover_uri = format!("{uri}?_HLS_msn=1&_HLS_part=0");
 	let mut rollover = std::pin::pin!(get(&app, &rollover_uri));
 	assert!(futures_util::poll!(&mut rollover).is_pending());
 	write(&mut publisher, 4400..=4800);
@@ -860,39 +856,19 @@ async fn live_parts_and_blocking_reload() {
 		std::str::from_utf8(rolled.body())
 			.unwrap()
 			.lines()
-			.any(|line| line.starts_with("#EXT-X-PART:") && line.contains(".1.m4s"))
+			.any(|line| line.starts_with("#EXT-X-PART:") && line.contains(".1.0.m4s"))
 	);
 	let segment = segment(body, 0);
 	let base = uri.strip_suffix("media.m3u8").unwrap();
 	let whole = get(&app, &format!("{base}{segment}")).await;
-	let mut offset = 0;
-	for line in body
-		.lines()
-		.filter(|line| line.starts_with("#EXT-X-PART:") && line.contains(&segment))
-	{
-		let (len, start) = line
-			.split_once("BYTERANGE=\"")
-			.unwrap()
-			.1
-			.split('"')
-			.next()
-			.unwrap()
-			.split_once('@')
-			.unwrap();
-		assert_eq!(start.parse::<usize>().unwrap(), offset);
-		let end = offset + len.parse::<usize>().unwrap();
-		let request = axum::extract::Request::builder()
-			.uri(format!("{base}{segment}"))
-			.header("range", format!("bytes={offset}-{}", end - 1))
-			.body(axum::body::Body::empty())
-			.unwrap();
-		let part = app.clone().oneshot(request).await.unwrap();
-		assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
-		let bytes = axum::body::to_bytes(part.into_body(), usize::MAX).await.unwrap();
-		assert_eq!(bytes, whole.body().slice(offset..end));
-		offset = end;
+	let mut joined = Vec::new();
+	for line in body.lines().filter(|line| line.starts_with("#EXT-X-PART:")) {
+		let part = line.split_once("URI=\"").unwrap().1.split('"').next().unwrap();
+		let part = get(&app, &format!("{base}{part}")).await;
+		assert_eq!(part.status(), StatusCode::OK);
+		joined.extend_from_slice(part.body());
 	}
-	assert_eq!(offset, whole.body().len());
+	assert_eq!(joined, whole.body().as_ref());
 	let reload = async |viewer: &str| {
 		let response = get(
 			&app,
@@ -945,9 +921,9 @@ async fn live_parts_and_blocking_reload() {
 		let body = std::str::from_utf8(response.body()).unwrap();
 		assert!(body.contains("#EXT-X-MEDIA-SEQUENCE:0"), "{body}");
 		let parts: Vec<_> = body.lines().filter(|line| line.starts_with("#EXT-X-PART:")).collect();
-		assert_eq!(parts.len(), 6 * 7 + 1, "{body}");
-		assert!(parts[0].contains(".2.m4s"));
-		assert!(parts.last().unwrap().contains(".8.m4s"));
+		assert_eq!(parts.len(), 6 * 8 + 1, "{body}");
+		assert!(parts[0].contains(".2."));
+		assert!(parts.last().unwrap().contains(".8."));
 	}
 	assert_eq!(
 		get(&app, &format!("{uri}?_HLS_msn=0&_HLS_part=99")).await.status(),
@@ -983,19 +959,31 @@ async fn covered_gap_keeps_open_parts_numbered() {
 	let first = get(&app, &uri).await;
 	assert_eq!(first.status(), StatusCode::OK);
 	let first = std::str::from_utf8(first.body()).expect("playlist");
-	assert!(first.contains(".0.m4s"), "{first}");
-	assert!(!first.contains(".1.m4s"), "{first}");
-	assert!(!first.contains(".2.m4s"), "{first}");
+	let segment = |text: &str, number: u64| {
+		let suffix = format!(".{number}.m4s");
+		text.lines()
+			.any(|line| line.starts_with("seg/") && line.ends_with(&suffix))
+	};
+	let part = |text: &str, number: u64| {
+		text.lines()
+			.filter(|line| line.starts_with("#EXT-X-PART:"))
+			.any(|line| {
+				line.split_once("URI=\"")
+					.and_then(|(_, uri)| uri.split_once('"').map(|(uri, _)| uri))
+					.and_then(|uri| uri.strip_suffix(".m4s"))
+					.and_then(|uri| uri.rsplit('.').nth(1))
+					.and_then(|segment| segment.parse::<u64>().ok())
+					== Some(number)
+			})
+	};
+	assert!(segment(first, 0), "{first}");
+	assert!(!segment(first, 1), "{first}");
+	assert!(!segment(first, 2), "{first}");
+	assert!(!part(first, 2), "{first}");
 	assert!(
 		!first
 			.lines()
-			.any(|line| line.starts_with("#EXT-X-PART:") && line.contains(".2.m4s")),
-		"{first}"
-	);
-	assert!(
-		!first
-			.lines()
-			.any(|line| line.starts_with("#EXT-X-PRELOAD-HINT") && line.contains(".2.m4s")),
+			.any(|line| line.starts_with("#EXT-X-PRELOAD-HINT") && line.contains(".2.")),
 		"{first}"
 	);
 
@@ -1008,9 +996,9 @@ async fn covered_gap_keeps_open_parts_numbered() {
 	let response = reload.await;
 	assert_eq!(response.status(), StatusCode::OK);
 	let body = std::str::from_utf8(response.body()).expect("playlist");
-	assert!(body.contains(".0.m4s"), "{body}");
+	assert!(segment(body, 0), "{body}");
 	assert!(body.contains("#EXT-X-GAP"), "{body}");
-	assert!(body.contains(".2.m4s"), "{body}");
+	assert!(segment(body, 2), "{body}");
 	let sequence: Vec<_> = body
 		.lines()
 		.filter(|line| !line.starts_with('#') && !line.is_empty())

@@ -160,7 +160,8 @@ pub(super) fn frames(track: &track::Producer, first: u64) {
 		track
 			.append_group(Frame::new(timestamp, buf.freeze()))
 			.unwrap()
-			.finish()
+			// A second of media: with no end stated, audio's one frame would mark a pause.
+			.finish_at((sequence * 2 + 1) * 1_000_000)
 			.unwrap();
 	}
 }
@@ -489,9 +490,9 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 	assert!(rendition.pinned());
 }
 
-// An include's first encode has no deadline, but its last segment's cut does.
+// An include's first encode has no deadline, but its final playlist waits for nothing.
 #[tokio::test(start_paused = true)]
-async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
+async fn an_ended_include_answers_its_final_playlist_at_once() {
 	let room = Room::new();
 	let (root_url, child_url) = (token(&room.root), token(&room.child));
 	let _parent = room.parent(&parent_catalog());
@@ -510,7 +511,6 @@ async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let rendition = listed(&broadcaster, "rung/a", &room.child, Kind::Video, "same").await;
 	let _demand = rendition.request(true);
-	rendition.stall_cuts();
 	rendition.end();
 	rendition.close();
 	let (status, playlist) = kio::clock::timeout(READY_TIMEOUT, request(&server, &uri))
@@ -546,7 +546,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	let root_media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer&_HLS_skip=YES");
 	let (status, root_playlist) = request(&server, &root_media).await;
 	assert_eq!(status, StatusCode::OK, "{root_playlist}");
-	assert!(!root_playlist.contains("RENDITION-REPORT"));
+	assert!(root_playlist.contains("RENDITION-REPORT"));
 	assert!(!include.video.demand().wanted());
 	assert!(!include.audio.demand().wanted());
 

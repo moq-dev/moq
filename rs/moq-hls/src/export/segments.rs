@@ -60,6 +60,14 @@ impl Id {
 	}
 }
 
+/// Parse a part file name without its `.m4s` extension.
+pub(crate) fn parse_part(stem: &str) -> Option<(Id, usize)> {
+	let mut fields = stem.split('.').collect::<Vec<_>>();
+	let part = fields.pop()?.parse().ok()?;
+	let id = Id::parse(&fields.join("."))?;
+	Some((id, part))
+}
+
 /// The producing side of a rendition's segment window.
 ///
 /// The media watcher appends bursts of rows via [`push_all`](Self::push_all) and marks the stream
@@ -126,8 +134,12 @@ pub(crate) struct Open {
 	pub tag: Arc<str>,
 	/// Its number on the grid.
 	pub segment: u64,
+	/// Where the segment starts, which its parts' windows are counted from.
+	pub pts: moq_net::Timestamp,
 	/// Its groups so far, by start.
 	pub groups: super::grid::Groups,
+	/// Its parts so far, each closed for good.
+	pub parts: Vec<super::playlist::Part>,
 	/// It will be listed starting a new discontinuity.
 	pub broken: bool,
 }
@@ -254,6 +266,8 @@ pub(crate) struct Row {
 	pub tag: Arc<str>,
 	/// The groups the segment holds, by start.
 	pub groups: super::grid::Groups,
+	/// The parts it lists, each a fixed window of its groups' timing.
+	pub parts: Vec<super::playlist::Part>,
 	/// Presentation duration.
 	pub duration: Duration,
 	/// Where its `EXTINF` starts, after any time covered by the preceding segment.
@@ -284,9 +298,6 @@ pub(crate) struct Row {
 /// A consistent read of the window, for rendering one playlist (the serve path only).
 pub(crate) struct Window {
 	/// A backwards jump may reuse both a segment number and its first group.
-	#[cfg(feature = "server")]
-	pub resets: u64,
-	#[cfg(feature = "server")]
 	pub open: Option<Open>,
 	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
@@ -376,6 +387,10 @@ impl Cursor {
 }
 
 /// The next segment a [`Consumer`] should emit, resolved from the window.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a ready row avoids an allocation on the recording path"
+)]
 enum Next {
 	/// A segment is ready to fetch, at the cursor's position.
 	Ready(Row),
@@ -389,10 +404,7 @@ impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
 	fn window(&self) -> Window {
 		Window {
-			#[cfg(feature = "server")]
 			open: self.open.clone(),
-			#[cfg(feature = "server")]
-			resets: self.resets,
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
@@ -743,6 +755,7 @@ impl Producer {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
+		// Most frames close no part, and wake nobody.
 		if !state.live() || state.open == open {
 			return;
 		}
@@ -769,7 +782,7 @@ impl Producer {
 		self.state.read().resets
 	}
 
-	/// Register before taking the playlist snapshot, including changes to its open segment.
+	/// Register before taking a playlist snapshot, including changes to its open segment.
 	#[cfg(feature = "server")]
 	pub fn observe(&self, waiter: &kio::Waiter) {
 		let _ = self.state.poll_ref(waiter, |_| Poll::<()>::Pending);
@@ -988,12 +1001,6 @@ impl Parts {
 	#[cfg(feature = "server")]
 	pub(crate) fn listed(&self) -> bool {
 		self.listed
-	}
-
-	/// Read on from part `next`, for a reader that already knows those before it.
-	#[cfg(feature = "server")]
-	pub(crate) fn resume(&mut self, next: usize) {
-		self.next = next;
 	}
 
 	/// The next part, or how the segment ended.
@@ -1368,6 +1375,7 @@ mod tests {
 			segment,
 			tag: Arc::from(tag("video.hls", b"")),
 			groups: super::super::grid::Groups::one(group),
+			parts: Vec::new(),
 			duration: Duration::from_millis(duration_ms),
 			pts,
 			media: pts,
@@ -1636,7 +1644,7 @@ mod tests {
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
 		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "r8-93317179");
+		assert_eq!(tag("video.hls", b"a"), "r9-93317179");
 		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 

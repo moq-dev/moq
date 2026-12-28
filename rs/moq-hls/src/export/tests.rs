@@ -5,6 +5,7 @@ mod coarse;
 mod cursor;
 mod lineage;
 mod metadata;
+mod part_windows;
 mod parts;
 mod sparse;
 mod stalled;
@@ -910,7 +911,8 @@ async fn the_master_waits_for_every_video_rendition() {
 	for micros in [0, 2_000_000, 4_000_000] {
 		let keyframe = audio.needs_keyframe();
 		audio.write(frame(micros, keyframe)).unwrap();
-		audio.cut(None).unwrap();
+		let end = moq_net::Timestamp::from_micros(micros + 1_000_000).unwrap();
+		audio.cut(Some(end)).unwrap();
 	}
 	within(broadcaster.ready()).await;
 	assert!(broadcaster.rendition(Kind::Audio, "audio0").unwrap().is_advertised());
@@ -1993,6 +1995,7 @@ async fn live_fmp4_segments(version: Option<&str>, late: bool) {
 			let media = rendition.numbered(&row.tag, row.segment).await.unwrap();
 			assert!(media.is_some(), "listed segment {} must have media", row.segment);
 		}
+		part_windows::listed_as_cut(&rendition, &format!("{kind:?}, {version:?}")).await;
 		let mut cursor = rendition.segments();
 		let segment = kio::clock::timeout(Duration::from_secs(5), cursor.next())
 			.await
@@ -2654,7 +2657,8 @@ impl Gops {
 		group.unwrap().finish().unwrap();
 	}
 
-	/// Write the group at `pts_ms` with a single keyframe.
+	/// Write the group at `pts_ms` with a single keyframe. Listed only where the index reads
+	/// payloads: on timing alone it is a pause.
 	fn at(&mut self, pts_ms: u64) {
 		self.group(pts_ms, 1);
 	}
@@ -3520,8 +3524,13 @@ async fn playlists_list_what_the_media_holds() {
 				continue;
 			}
 			let case = format!("{}, {name}", layout.name);
-			for &(start, content) in &layout.groups {
+			for (index, &(start, content)) in layout.groups.iter().enumerate() {
 				match content {
+					// On timing alone, a lone frame needs an end to be no pause.
+					Content::Frames(1) if name == "audio0" => {
+						let end = layout.groups.get(index + 1).map_or(start + 1, |(next, _)| *next);
+						drop(media.open(start).finish_at(end).unwrap());
+					}
 					Content::Frames(frames) => media.group(start, frames),
 					Content::Until(end) => drop(media.open(start).finish_at(end).unwrap()),
 				}
@@ -3589,7 +3598,7 @@ async fn playlists_list_what_the_media_holds() {
 				playlist.lines().filter(kept).map(String::from).collect()
 			};
 			assert_eq!(segments(&parts), segments(&playlist), "{case}");
-			assert_eq!(parts.contains("#EXT-X-PART-INF"), name == "video0", "{case}: {parts}");
+			assert!(parts.contains("#EXT-X-PART-INF"), "{case}: {parts}");
 
 			for &(number, ..) in rows.iter().filter(|row| !row.2) {
 				let segment = rendition.listed_segment(number).await.unwrap().expect("listed media");
@@ -3647,15 +3656,15 @@ async fn recording_across_a_long_pause() {
 
 	// Video closes before the pause. Audio only closes when the next group arrives.
 	video.open(0).finish_at(2_000).unwrap();
-	audio.at(0);
+	audio.group(0, 2);
 	let first = picture.next().await.unwrap().unwrap();
 	assert_eq!(first.segment, 0);
 	assert!(first.media.is_some());
 
 	let resume = segments::MAX_SEGMENTS as u64 + 10;
 	for track in [&mut video, &mut audio] {
-		track.gop(resume);
-		track.gop(resume + 1);
+		track.group(resume * 2_000, 2);
+		track.group((resume + 1) * 2_000, 2);
 	}
 	for name in ["video0", "audio0"] {
 		let snapshot = test.listed(name, resume).await;
@@ -4308,7 +4317,7 @@ async fn edges_mux_alike_across_in_place_edits() {
 	early.sync();
 	let mut tracks = [early.publish("video0"), early.publish("audio0")];
 	for sequence in 0..4 {
-		tracks.iter_mut().for_each(|track| track.gop(sequence));
+		(tracks.iter_mut()).for_each(|track| track.group(sequence * 2_000, 2));
 		settle().await;
 	}
 	for name in ["video0", "audio0"] {
@@ -4321,7 +4330,7 @@ async fn edges_mux_alike_across_in_place_edits() {
 	early.sync();
 	let late = early.join();
 	for sequence in 4..7 {
-		tracks.iter_mut().for_each(|track| track.gop(sequence));
+		(tracks.iter_mut()).for_each(|track| track.group(sequence * 2_000, 2));
 		settle().await;
 	}
 

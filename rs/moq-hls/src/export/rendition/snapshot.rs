@@ -2,14 +2,28 @@
 
 use std::sync::Arc;
 use std::task::{Poll, ready};
+use std::time::Duration;
 
-use super::super::playlist::{LowLatency, Segment, Snapshot};
+use super::super::playlist::{LowLatency, OpenSegment, Segment, Snapshot, recent};
 use super::super::{Sources, segments};
 use super::Rendition;
 use super::init::LoadInit;
 use crate::Result;
 
 impl Rendition {
+	/// The segments its predecessors still have open, each with its identity: the playlist keeps
+	/// listing one until that predecessor lists or drops it.
+	///
+	/// Read before the rows, so a segment listed in between is found in either.
+	fn inherited_opens(&self) -> Vec<(Arc<Rendition>, segments::Open)> {
+		let open = |previous: Arc<Rendition>| {
+			let window = previous.live.window();
+			let open = window.open.filter(|_| !window.closed)?;
+			Some((previous, open))
+		};
+		self.lineage().into_iter().filter_map(open).collect()
+	}
+
 	/// Ready once the playlist is renderable or failed, i.e. once
 	/// [`media_playlist`](Self::media_playlist) would return `Some` or an error: it lists a
 	/// segment, or its media track ended, its media is denied, or its window failed. Bounding the
@@ -167,18 +181,14 @@ impl Rendition {
 	}
 
 	/// Snapshot the media playlist from the current window, labeled `generation`.
-	fn snapshot_as(&self, generation: Option<Arc<str>>, ll: bool) -> Result<(Snapshot, Sources)> {
+	pub(super) fn snapshot_as(&self, generation: Option<Arc<str>>, ll: bool) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
 		let mut window = self.live.window();
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
 		let finished = window.ended;
-		#[cfg(feature = "server")]
 		let has_open = ll && window.open.is_some();
-		#[cfg(not(feature = "server"))]
-		let has_open = false;
-		#[cfg(feature = "server")]
 		let opens = match ll && !finished {
 			true => self.inherited_opens(),
 			false => Vec::new(),
@@ -192,26 +202,16 @@ impl Rendition {
 		if !window.segments.is_empty() || (finished && inherited.is_empty()) || has_open {
 			self.add_sources(&mut sources);
 		}
-		#[cfg(feature = "server")]
 		let inherited_open = {
 			let last = window.segments.last().or(inherited.last().map(|(_, row)| row));
 			let next = last.and_then(|row| row.segment.checked_add(1));
 			opens.into_iter().find(|(_, open)| Some(open.segment) == next)
 		};
-		#[cfg(feature = "server")]
 		if let Some((owner, _)) = &inherited_open {
 			owner.add_sources(&mut sources);
 		}
 		Ok((
-			self.snapshot_from_window(
-				inherited,
-				window,
-				finished,
-				generation,
-				ll,
-				#[cfg(feature = "server")]
-				inherited_open,
-			),
+			self.snapshot_from_window(inherited, window, finished, generation, ll, inherited_open),
 			sources,
 		))
 	}
@@ -250,7 +250,7 @@ impl Rendition {
 		finished: bool,
 		generation: Option<Arc<str>>,
 		ll: bool,
-		#[cfg(feature = "server")] inherited_open: Option<(Arc<Rendition>, segments::Open)>,
+		inherited_open: Option<(Arc<Rendition>, segments::Open)>,
 	) -> Snapshot {
 		let media_sequence = inherited.first().map_or(window.sequence, |(_, row)| row.segment);
 		let discontinuity_sequence = inherited
@@ -272,69 +272,20 @@ impl Rendition {
 			})
 			.chain(window.segments.iter().map(|row| (None, row)));
 		let mut previous = None;
-		#[cfg(feature = "server")]
-		let index = self.parts.read().clone();
-		#[cfg(feature = "server")]
-		let index = if index.resets == window.resets {
-			index
-		} else {
-			Arc::default()
-		};
-		#[cfg(feature = "server")]
-		let mut rows: Vec<_> = rows.collect();
-		#[cfg(not(feature = "server"))]
 		let rows: Vec<_> = rows.collect();
-		#[cfg(not(feature = "server"))]
-		let _ = ll;
-		// Do not publish a completed segment before its CMAF parts have finished cutting. A
-		// subsequent playlist cannot add PART tags after the parent URI has appeared.
-		#[cfg(feature = "server")]
-		let mut popped = None;
-		#[cfg(feature = "server")]
-		if ll && !finished {
-			while let Some((_, row)) = rows.last() {
-				if row.stop && row.duration.is_zero() {
-					let cutting = rows[..rows.len() - 1]
-						.iter()
-						.rev()
-						.find(|(_, previous)| !previous.stop)
-						.is_some_and(|(_, previous)| {
-							index.is_listed_cutting(&generation, &previous.tag, previous.segment, &previous.groups)
-						});
-					if cutting {
-						rows.pop();
-						continue;
-					}
-				}
-				if !row.stop && index.is_listed_cutting(&generation, &row.tag, row.segment, &row.groups) {
-					popped = rows.pop();
-					continue;
-				}
-				break;
-			}
-		}
-		#[cfg(feature = "server")]
+		// Parts stay listed for three target durations, half what a delta update never skips.
+		let boundary = Duration::from_secs(self.target_duration.saturating_mul(3));
+		let recent = recent(boundary, rows.iter().rev().map(|(_, row)| row.duration));
+		let parts_from = match ll {
+			true => rows.len() - recent,
+			false => rows.len(),
+		};
 		let next = rows.last().and_then(|(_, row)| row.segment.checked_add(1));
-		#[cfg(feature = "server")]
-		let popped_open = popped.as_ref().and_then(|(map, row)| {
-			(!finished
-				&& rows
-					.last()
-					.is_none_or(|(_, previous)| previous.segment.checked_add(1) == Some(row.segment)))
-			.then(|| {
-				(
-					map.clone(),
-					(*row).clone(),
-					rows.last()
-						.is_some_and(|(_, previous)| previous.discontinuity != row.discontinuity),
-				)
-			})
-		});
-		#[cfg(feature = "server")]
 		let leads = rows.is_empty();
 		let segments = rows
 			.into_iter()
-			.map(|(map, s)| {
+			.enumerate()
+			.map(|(index, (map, s))| {
 				let discontinuity = previous.replace(s.discontinuity).is_some_and(|p| p != s.discontinuity);
 				Segment {
 					segment: s.segment,
@@ -344,44 +295,28 @@ impl Rendition {
 					gap: s.stop,
 					discontinuity,
 					program_date_time: self.wall_clock(s.media),
-					#[cfg(feature = "server")]
-					parts: index.get(&generation, &s.tag, s.segment, &s.groups, true),
-					#[cfg(not(feature = "server"))]
-					parts: Vec::new(),
+					parts: match index >= parts_from {
+						true => s.parts.clone(),
+						false => Vec::new(),
+					},
 				}
 			})
 			.collect();
-		#[cfg(feature = "server")]
-		let open = if let Some((map, row, discontinuity)) = popped_open {
-			(!index.is_unavailable(&generation, &row.tag, row.segment, &row.groups)).then(|| {
-				super::super::playlist::OpenSegment {
-					segment: row.segment,
-					tag: row.tag.to_string(),
-					map,
-					discontinuity,
-					parts: index.get(&generation, &row.tag, row.segment, &row.groups, false),
-				}
-			})
-		} else {
-			let own = window.open.map(|open| (None, open));
-			let inherited = inherited_open.map(|(owner, open)| (Some(owner.inherited_map()), open));
-			own.into_iter()
-				.chain(inherited)
-				.find(|(_, open)| Some(open.segment) == next)
-				.filter(|(_, open)| {
-					!finished && !index.is_unavailable(&generation, &open.tag, open.segment, &open.groups)
-				})
-				.map(|(map, open)| super::super::playlist::OpenSegment {
-					segment: open.segment,
-					tag: open.tag.to_string(),
-					map,
-					discontinuity: !leads && open.broken,
-					parts: index.get(&generation, &open.tag, open.segment, &open.groups, false),
-				})
-		};
-		// A predecessor's init that is not built can't be mapped yet.
-		#[cfg(feature = "server")]
-		let open = open.filter(|open| open.map.as_deref() != Some(""));
+		let own = window.open.map(|open| (None, open));
+		let inherited = inherited_open.map(|(owner, open)| (Some(owner.inherited_map()), open));
+		let open = own
+			.into_iter()
+			.chain(inherited)
+			.find(|(_, open)| !finished && Some(open.segment) == next)
+			// A predecessor's init that is not built can't be mapped yet.
+			.filter(|(map, _)| map.as_deref() != Some(""))
+			.map(|(map, open)| OpenSegment {
+				segment: open.segment,
+				tag: open.tag.to_string(),
+				map,
+				discontinuity: !leads && open.broken,
+				parts: open.parts,
+			});
 		Snapshot {
 			target_duration: self.target_duration,
 			media_sequence,
@@ -390,12 +325,9 @@ impl Rendition {
 			finished,
 			vod: false,
 			generation,
-			part_target: self.part_target(),
+			part_target: Some(self.part_target()),
 			hold_back: None,
-			#[cfg(feature = "server")]
 			open,
-			#[cfg(not(feature = "server"))]
-			open: None,
 			skip,
 		}
 	}

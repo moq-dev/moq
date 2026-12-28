@@ -8,7 +8,7 @@
 //! - [`server`] serves HLS playlists and CMAF segments over
 //!   HTTP for MoQ broadcasts (an HTTP *server*). It indexes timed audio and fixed-geometry
 //!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
-//!   [`export`] for containers that need payloads and when the index probes a group.
+//!   [`export`] for containers that need payloads and how a pause is told from media.
 //!   Until the catalog declares `sync.interval`, unless
 //!   [`export::Config::fallback_interval`] supplies one, a non-lazy server also holds
 //!   metadata subscriptions on its video and audio tracks, so an
@@ -55,7 +55,7 @@ pub use server::Server;
 /// Embedders can include this ASCII string in a cache key, HTTP header, or query parameter
 /// to distinguish packagers during a rolling upgrade. Bump it whenever the same input can
 /// produce different playlist, init segment, or media segment bytes.
-pub const PACKAGING_VERSION: &str = "1";
+pub const PACKAGING_VERSION: &str = "2";
 
 /// Test helper: a [`moq_mux::Source`] for the broadcast at `path`, resolved through `origin`.
 #[cfg(test)]

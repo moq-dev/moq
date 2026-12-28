@@ -71,8 +71,8 @@ pub struct ExportArgs {
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 
-	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Fetches recent segments to
-	/// index their parts, and needs any CDN in front to key playlists by the full query.
+	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Needs any CDN in front
+	/// to key playlists by the full query.
 	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
 	pub low_latency: Option<bool>,
 

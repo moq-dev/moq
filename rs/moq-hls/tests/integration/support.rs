@@ -311,7 +311,7 @@ pub async fn listed(app: &axum::Router, uri: &str, needle: &str) -> String {
 	.await
 }
 
-/// Wait for the live grid without starting the HTTP part index or fetching any media.
+/// Wait for the live grid without an HTTP request or fetching any media.
 /// The test tracks carry their AVC init in the catalog.
 pub async fn indexed(server: &Server, path: &str, number: u64) {
 	let video = rendition(server, path).await;

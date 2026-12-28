@@ -10,6 +10,7 @@ fn media_row(segment: u64, group: u64, pts_ms: u64, duration_ms: u64) -> Row {
 		segment,
 		tag: Arc::from(tag("video.hls", b"")),
 		groups: super::super::grid::Groups::one(group),
+		parts: Vec::new(),
 		duration: Duration::from_millis(duration_ms),
 		pts,
 		media: pts,

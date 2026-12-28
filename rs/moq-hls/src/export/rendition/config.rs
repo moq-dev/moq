@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 
+use super::super::playlist::Part;
 use super::super::{grid, master, renditions, segments};
 use super::init::Building;
 use super::media::Media;
@@ -34,6 +35,20 @@ pub(super) const MIN_SEGMENT_GROUPS: u64 = 1024;
 pub(super) enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
+}
+
+impl Config {
+	pub(super) fn container(&self) -> &hang::catalog::Container {
+		match self {
+			Self::Video(config) => &config.container,
+			Self::Audio(config) => &config.container,
+		}
+	}
+
+	/// Whether one frame holds a fragment of several samples, each at a time of its own.
+	pub(super) fn fragments(&self) -> bool {
+		matches!(self.container(), hang::catalog::Container::Cmaf { .. })
+	}
 }
 
 /// Clear the video fields that don't change how the rendition decodes or is muxed, so a config
@@ -83,54 +98,6 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 pub(super) fn target_duration(length: Duration) -> u64 {
 	let twice = length.saturating_mul(2);
 	(twice.as_secs() + u64::from(twice.subsec_nanos() > 0)).max(1)
-}
-
-/// Round a decode step up to the next whole frame. Without a known frame cadence
-/// (including variable-duration audio packets), the first cut fixes the target.
-fn part_target(interval: Duration, rate: Option<f64>) -> Arc<Mutex<PartTarget>> {
-	let mut target = PartTarget::AtLeast(Duration::ZERO);
-	if let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.) {
-		let step = grid::part_step(grid::segment_length(interval)).as_secs_f64();
-		let parts = (step * rate).ceil().max(1.0);
-		let duration_secs = ((parts + 1.0) / rate).min(parts / rate / 0.9);
-		if let Ok(duration) = Duration::try_from_secs_f64(duration_secs) {
-			target.fix(duration);
-		}
-	}
-	Arc::new(Mutex::new(target))
-}
-
-/// The `EXT-X-PART-INF:PART-TARGET` of one playlist URI, which a replacement shares with its
-/// predecessor (see [`Rendition::after`]).
-#[derive(Clone, Copy)]
-pub(super) enum PartTarget {
-	/// Nothing is cut or stated yet. A replacement declared at least this much for its own parts.
-	AtLeast(Duration),
-	/// Stated by the playlist, so it never changes.
-	Fixed(Duration),
-}
-
-impl PartTarget {
-	fn get(self) -> Option<Duration> {
-		match self {
-			Self::AtLeast(_) => None,
-			Self::Fixed(target) => Some(target),
-		}
-	}
-
-	/// Raise what a target not fixed yet will be at least.
-	pub(super) fn raise(&mut self, declared: Duration) {
-		if let Self::AtLeast(floor) = self {
-			*floor = declared.max(*floor);
-		}
-	}
-
-	/// Fix the target to fit a part of `duration`, unless it is already fixed.
-	pub(super) fn fix(&mut self, duration: Duration) {
-		if let Self::AtLeast(floor) = *self {
-			*self = Self::Fixed(floor.max(duration));
-		}
-	}
 }
 
 /// Refuse a container whose groups have no defined place on the segment grid.
@@ -306,9 +273,25 @@ impl Rendition {
 		grid::part_step(self.segment)
 	}
 
-	/// The part target the playlist states, once fixed.
-	pub(super) fn part_target(&self) -> Option<Duration> {
-		self.part_target.lock().expect("part target lock poisoned").get()
+	/// The `EXT-X-PART-INF:PART-TARGET` its playlist states: a part spans one step, and its segment's
+	/// last up to a sixteenth more. It derives from the join interval, so a playlist URI keeps it.
+	pub(crate) fn part_target(&self) -> Duration {
+		self.part_step() * 17 / 16
+	}
+
+	/// The parts `times` list in a segment starting at `start` (see [`grid::Times::parts`]).
+	pub(super) fn parts_of(
+		&self,
+		times: &grid::Times,
+		start: moq_net::Timestamp,
+		duration: Option<Duration>,
+	) -> Vec<Part> {
+		let mut parts = times.parts(start, self.part_step(), duration);
+		// Every audio frame starts playback.
+		if self.kind == Kind::Audio {
+			parts.iter_mut().for_each(|part| part.independent = true);
+		}
+		parts
 	}
 
 	/// The master playlist's `BANDWIDTH` in bits per second. Use the catalog's bitrate when
@@ -425,7 +408,6 @@ impl Rendition {
 			sizes: Default::default(),
 			interval,
 			segment: grid::segment_length(interval),
-			part_target: part_target(interval, config.framerate),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			max_age: Mutex::default(),
@@ -438,8 +420,6 @@ impl Rendition {
 			building: Building::default(),
 			cuts: Mutex::default(),
 			caught_up: Mutex::default(),
-			#[cfg(feature = "server")]
-			parts: kio::Producer::default(),
 		})
 	}
 
@@ -476,15 +456,6 @@ impl Rendition {
 			sizes: Default::default(),
 			interval,
 			segment: grid::segment_length(interval),
-			part_target: part_target(
-				interval,
-				match &config.codec {
-					hang::catalog::AudioCodec::AAC(codec) => {
-						Some(f64::from(config.sample_rate) / if codec.profile >= 5 { 2048.0 } else { 1024.0 })
-					}
-					_ => None,
-				},
-			),
 			clock,
 			live: Arc::new(segments::Producer::new(0)),
 			max_age: Mutex::default(),
@@ -497,8 +468,6 @@ impl Rendition {
 			building: Building::default(),
 			cuts: Mutex::default(),
 			caught_up: Mutex::default(),
-			#[cfg(feature = "server")]
-			parts: kio::Producer::default(),
 		})
 	}
 

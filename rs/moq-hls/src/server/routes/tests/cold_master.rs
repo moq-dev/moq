@@ -37,7 +37,8 @@ async fn check_master(state: Catalog) {
 			.unwrap();
 		if !matches!(state, Catalog::Live) {
 			audio.write(vp8_frame(0, true)).unwrap();
-			audio.cut(None).unwrap();
+			let end = moq_net::Timestamp::from_secs(1).unwrap();
+			audio.cut(Some(end)).unwrap();
 		}
 		write_three_gops(&mut video);
 
@@ -77,7 +78,8 @@ async fn check_master(state: Catalog) {
 			for micros in [0, 2_000_000, 4_000_000] {
 				let keyframe = audio.needs_keyframe();
 				audio.write(vp8_frame(micros, keyframe)).unwrap();
-				audio.cut(None).unwrap();
+				let end = moq_net::Timestamp::from_micros(micros + 1_000_000).unwrap();
+				audio.cut(Some(end)).unwrap();
 			}
 		} else {
 			// The recording's final audio group is indexed before its track end arrives.

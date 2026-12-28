@@ -32,7 +32,7 @@ impl Paced {
 	fn write(&mut self, ms: u64) {
 		if (self.key)(ms) {
 			if let Some(open) = self.open.take() {
-				open.finish().unwrap();
+				open.finish_at(ms).unwrap();
 			}
 			self.open = Some(self.media.open(ms));
 		} else {
@@ -275,7 +275,7 @@ async fn stuck_group(version: Option<&str>) {
 	let mut tracks = ["video0", "audio0"].map(|name| test.publish(name));
 	for track in &mut tracks {
 		for i in 0..45 {
-			track.gop(i);
+			track.group(i * 2_000, 2);
 		}
 	}
 	route.announce().unwrap();
@@ -298,7 +298,7 @@ async fn stuck_group(version: Option<&str>) {
 	let _stuck = tracks.each_mut().map(|track| track.open(90_000));
 	for i in 46..64 {
 		for track in &mut tracks {
-			track.gop(i);
+			track.group(i * 2_000, 2);
 		}
 		kio::clock::sleep(INTERVAL).await;
 	}

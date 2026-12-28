@@ -145,8 +145,8 @@ pub struct Config {
 	/// rendition reports. Off by default, which serves classic HLS and ignores a player's
 	/// `_HLS_*` directives.
 	///
-	/// Requesting a playlist then fetches its recent segments to index their parts. A cache in
-	/// front must key playlists by the full query, as every reload carries its own directives.
+	/// A cache in front must then key playlists by the full query, as every reload carries its own
+	/// directives.
 	pub low_latency: bool,
 }
 

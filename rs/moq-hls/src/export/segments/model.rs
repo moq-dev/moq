@@ -133,6 +133,7 @@ fn row(segment: u64, media: bool) -> Row {
 		tag: Arc::from("model"),
 		original: None,
 		groups: if media { Groups::one(segment) } else { Groups::default() },
+		parts: Vec::new(),
 		duration: LENGTH,
 		pts,
 		media: pts,
@@ -1052,7 +1053,9 @@ fn a_cut_that_loses_its_original_tag_is_caught() {
 	live.set_open(Some(super::Open {
 		tag: listed.tag.clone(),
 		segment: listed.segment,
+		pts: listed.pts,
 		groups: listed.groups.clone(),
+		parts: listed.parts.clone(),
 		broken: listed.broken,
 	}));
 	identity(&live.state.read(), &id, true).unwrap();

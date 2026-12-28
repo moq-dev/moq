@@ -685,17 +685,16 @@ impl Reload {
 	/// end of the broadcast.
 	fn answered(&self) -> bool {
 		let segment = format!(".{}.m4s", self.msn);
-		let parts = self
-			.body
-			.lines()
-			.filter(|line| line.starts_with("#EXT-X-PART:") && line.contains(&segment))
-			.count();
+		let listed = self.part.is_some_and(|part| {
+			let part = format!(".{}.{part}.m4s", self.msn);
+			(self.body.lines()).any(|line| line.starts_with("#EXT-X-PART:") && line.contains(&part))
+		});
 		let whole = self
 			.body
 			.lines()
 			.any(|line| line.starts_with("seg/") && line.contains(&segment));
 		let ended = self.body.ends_with("#EXT-X-ENDLIST\n");
-		self.status == StatusCode::OK && (whole || ended || self.part.is_some_and(|part| parts > part))
+		self.status == StatusCode::OK && (whole || ended || listed)
 	}
 }
 

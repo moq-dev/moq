@@ -32,7 +32,7 @@ pub(crate) use demand::Demand;
 pub(crate) use fetch::{Cut, Cutting, Fetch, SharedCut};
 pub(crate) use init::LoadInit;
 
-use config::{Config, PartTarget};
+use config::Config;
 use demand::Watcher;
 use fetch::FetchKey;
 use init::{Building, Run};
@@ -106,8 +106,6 @@ pub struct Rendition {
 	/// The segment length the grid numbers this rendition's segments on (see
 	/// [`grid::segment_length`](super::grid::segment_length)).
 	segment: Duration,
-	/// Fixed `EXT-X-PART-INF:PART-TARGET` for this playlist URI.
-	part_target: Arc<Mutex<PartTarget>>,
 	/// The [tag](segments::tag) of the media track numbered on [`interval`](Self::interval)'s
 	/// grid and muxed under this config, in every segment URL.
 	tag: Arc<str>,
@@ -158,8 +156,6 @@ pub struct Rendition {
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
 	/// The media watcher has placed the first live largest group for this reset.
 	caught_up: Mutex<Option<u64>>,
-	#[cfg(feature = "server")]
-	parts: kio::Producer<Arc<parts::Index>>,
 }
 
 #[cfg(test)]

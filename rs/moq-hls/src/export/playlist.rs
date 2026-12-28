@@ -97,17 +97,15 @@ pub(crate) struct Segment {
 	/// from the one before no longer gives it, as after a discontinuity or where a segment's media
 	/// starts off its grid line by another amount than the segment before's.
 	pub program_date_time: Option<Wall>,
-	/// CMAF parts already cut from this segment, in byte order.
+	/// Its parts, listed while it is recent.
 	pub parts: Vec<Part>,
 }
 
 /// One LL-HLS part of a segment.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Part {
-	/// Decode duration of the fragment.
+	/// The window it spans, whatever its frames do.
 	pub duration: Duration,
-	/// Fragment length in bytes.
-	pub length: u64,
 	/// Whether the fragment starts at a random-access point.
 	pub independent: bool,
 	/// The tag it was first listed under, when its segment was then cut short under another (see
@@ -115,7 +113,7 @@ pub(crate) struct Part {
 	pub tag: Option<Arc<str>>,
 }
 
-/// The open segment's already-cut parts.
+/// The open segment's closed parts.
 pub(crate) struct OpenSegment {
 	pub segment: u64,
 	pub tag: String,
@@ -134,22 +132,19 @@ fn check_len(out: &str) -> crate::Result<()> {
 	}
 }
 
-/// Write consecutive byte ranges of the segment `uri` names by tag, returning the next preload offset.
-fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts: &[Part]) -> crate::Result<u64> {
-	let mut offset = 0;
-	for part in parts {
+/// Write a segment's `parts`, each at the `uri` its tag and position name.
+fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str, usize) -> String, parts: &[Part]) -> crate::Result<()> {
+	for (index, part) in parts.iter().enumerate() {
 		check_len(out)?;
-		let uri = uri(part.tag.as_deref().unwrap_or(tag));
+		let uri = uri(part.tag.as_deref().unwrap_or(tag), index);
 		let independent = if part.independent { ",INDEPENDENT=YES" } else { "" };
 		let _ = writeln!(
 			out,
-			"#EXT-X-PART:DURATION={:.5},URI=\"{uri}\",BYTERANGE=\"{}@{offset}\"{independent}",
+			"#EXT-X-PART:DURATION={:.5},URI=\"{uri}\"{independent}",
 			part.duration.as_secs_f64(),
-			part.length
 		);
-		offset += part.length;
 	}
-	Ok(offset)
+	Ok(())
 }
 
 /// Render a media playlist for one rendition from a [`Snapshot`], mapping `init.{init}.mp4`
@@ -269,7 +264,8 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			let _ = writeln!(out, "#EXT-X-GAP");
 		}
 		if snapshot.part_target.is_some() {
-			let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", segment.segment);
+			let uri =
+				|tag: &str, index: usize| format!("part/{generation}{tag}.{}.{}.m4s{suffix}", segment.segment, index);
 			write_parts(&mut out, &segment.tag, uri, &segment.parts)?;
 		}
 		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
@@ -286,13 +282,10 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			current = open_map;
 			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
 		}
-		let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", open.segment);
-		let offset = write_parts(&mut out, &open.tag, uri, &open.parts)?;
-		let uri = uri(&open.tag);
-		let _ = writeln!(
-			out,
-			"#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{uri}\",BYTERANGE-START={offset}"
-		);
+		let uri = |tag: &str, index: usize| format!("part/{generation}{tag}.{}.{}.m4s{suffix}", open.segment, index);
+		write_parts(&mut out, &open.tag, uri, &open.parts)?;
+		let uri = uri(&open.tag, open.parts.len());
+		let _ = writeln!(out, "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{uri}\"");
 	}
 
 	if snapshot.finished {
@@ -384,15 +377,11 @@ mod tests {
 				parts: vec![
 					Part {
 						duration: Duration::from_millis(500),
-
-						length: 120,
 						independent: true,
 						tag: None,
 					},
 					Part {
 						duration: Duration::from_millis(500),
-
-						length: 80,
 						independent: false,
 						tag: None,
 					},
@@ -409,8 +398,8 @@ mod tests {
 		let out = render_media(&snapshot, "init", Some("jwt=abc")).unwrap();
 		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
 		assert!(out.contains("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12,PART-HOLD-BACK=1.50000"));
-		assert!(out.contains("BYTERANGE=\"120@0\",INDEPENDENT=YES"));
-		assert!(out.contains("BYTERANGE=\"80@120\""));
+		assert!(out.contains("URI=\"part/r7-abcd.4.0.m4s?jwt=abc\",INDEPENDENT=YES"));
+		assert!(out.contains("URI=\"part/r7-abcd.4.1.m4s?jwt=abc\""));
 		assert!(out.contains("seg/r7-abcd.4.m4s?jwt=abc"));
 	}
 
@@ -442,8 +431,6 @@ mod tests {
 				discontinuity: false,
 				parts: vec![Part {
 					duration: Duration::from_millis(500),
-
-					length: 123,
 					independent: true,
 					tag: None,
 				}],
@@ -451,12 +438,8 @@ mod tests {
 			skip: false,
 		};
 		let out = render_media(&snapshot, "init", Some("jwt=x")).unwrap();
-		assert!(
-			out.contains(
-				"#EXT-X-PART:DURATION=0.50000,URI=\"seg/abcd.9.m4s?jwt=x\",BYTERANGE=\"123@0\",INDEPENDENT=YES"
-			)
-		);
-		assert!(out.contains("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg/abcd.9.m4s?jwt=x\",BYTERANGE-START=123"));
+		assert!(out.contains("#EXT-X-PART:DURATION=0.50000,URI=\"part/abcd.9.0.m4s?jwt=x\",INDEPENDENT=YES"));
+		assert!(out.contains("#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part/abcd.9.1.m4s?jwt=x\""));
 	}
 
 	// Content that stops and resumes later restates its wall clock: the stop's zero duration
@@ -624,7 +607,6 @@ mod tests {
 				program_date_time: None,
 				parts: vec![Part {
 					duration: Duration::from_millis(500),
-					length: 120,
 					independent: true,
 					tag: None,
 				}],

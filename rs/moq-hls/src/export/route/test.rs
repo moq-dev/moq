@@ -24,7 +24,8 @@ fn parses_encoded_rendition_as_one_segment() {
 		let rendition = match &route.resource {
 			Resource::Media { rendition, .. }
 			| Resource::Init { rendition, .. }
-			| Resource::Segment { rendition, .. } => rendition.clone(),
+			| Resource::Segment { rendition, .. }
+			| Resource::Part { rendition, .. } => rendition.clone(),
 			Resource::Master => return None,
 		};
 		Some((route.broadcast.to_string(), rendition))
@@ -37,6 +38,7 @@ fn parses_encoded_rendition_as_one_segment() {
 		("/live/@run/video/cam%231/media.m3u8", "cam#1"),
 		("/live/@run/audio/100%25/init.0123abcd.mp4", "100%"),
 		("/live/@run/video/price%249/seg/ab12cd34.0.m4s", "price$9"),
+		("/live/@run/video/price%249/part/ab12cd34.3.1.m4s", "price$9"),
 	];
 	for (path, rendition) in cases {
 		assert_eq!(parsed(path), Some(("live".into(), rendition.into())), "{path}");
@@ -124,7 +126,7 @@ fn an_encoded_separator_stays_in_its_broadcast_segment() {
 
 #[test]
 fn include_resources_keep_the_parent_policy_path() {
-	for suffix in ["media.m3u8", "init.abcd.mp4", "seg/abcd.7.m4s"] {
+	for suffix in ["media.m3u8", "init.abcd.mp4", "seg/abcd.7.m4s", "part/abcd.7.0.m4s"] {
 		let route = Route::parse(&format!(
 			"/room/live/@parent/include/a%2Fb/video/same%2Fname/@child/{suffix}"
 		))
@@ -138,7 +140,10 @@ fn include_resources_keep_the_parent_policy_path() {
 			})
 		);
 		let token = match route.resource {
-			Resource::Media { token, .. } | Resource::Init { token, .. } | Resource::Segment { token, .. } => token,
+			Resource::Media { token, .. }
+			| Resource::Init { token, .. }
+			| Resource::Segment { token, .. }
+			| Resource::Part { token, .. } => token,
 			_ => panic!("wrong resource"),
 		};
 		assert_eq!(token, "parent");

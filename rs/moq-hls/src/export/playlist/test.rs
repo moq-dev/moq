@@ -106,7 +106,6 @@ fn recording(segments: usize, parts: usize) -> Snapshot {
 	let part = Part {
 		tag: None,
 		duration: Duration::from_millis(100),
-		length: 1,
 		independent: true,
 	};
 	Snapshot {

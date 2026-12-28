@@ -406,7 +406,8 @@ async fn segments_ended(count: u64, ended: bool) -> Recording {
 			for video in ["360p", "1080p"] {
 				recording.add(video, &[&[pts, pts + 1_000_000]]);
 			}
-			let audio: Vec<[u64; 1]> = (0..4).map(|i| [pts + i * 500_000]).collect();
+			// A lone frame with no end would mark a pause.
+			let audio: Vec<_> = (0..4).map(|i| [0, 250_000].map(|at| pts + i * 500_000 + at)).collect();
 			let audio: Vec<&[u64]> = audio.iter().map(|frames| &frames[..]).collect();
 			recording.add("audio", &audio);
 		}

@@ -149,7 +149,7 @@ async fn packaging_version_tracks_served_bytes() {
 	let digest: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
 	assert_eq!(
 		(moq_hls::PACKAGING_VERSION, digest.as_str()),
-		("1", "dc8f29beaa286f8670a5e488149ab716757bea07c1367bca863822ddf06834a1"),
+		("2", "d009a535ba29c7b8765ebb9f709b8f7de6728635fa50b73465c44bda7aa97ad4"),
 		"if the packaging change is intentional, bump PACKAGING_VERSION and update this golden digest"
 	);
 }
@@ -324,9 +324,8 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 		assert_eq!(plain.status(), StatusCode::OK);
 		let read = after.subscriptions_started + after.fetches - before.subscriptions_started - before.fetches;
 		assert_eq!(
-			read > 0,
-			opted,
-			"low latency {opted}: the playlists read media {read} times"
+			read, 0,
+			"low latency {opted}: playlists read payload media {read} times"
 		);
 
 		let skip = get(&app, &format!("{media}?jwt=viewer&_HLS_skip=YES")).await;
@@ -354,8 +353,8 @@ async fn a_live_playlist_is_classic_unless_low_latency() {
 	}
 }
 
-/// The LL-HLS index warms the last three target durations (24 s). Keep one
-/// older segment cold and explicitly request one the index also reads.
+/// LL-HLS playlists index metadata without warming payloads. Keep one older segment cold and
+/// explicitly request one segment so the tail test has one cached payload to retain.
 struct Tail {
 	cached: String,
 	bytes: bytes::Bytes,
@@ -580,10 +579,10 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 1)), tail.cached);
 	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 0)), tail.cold);
 	tail.assert_cached_only(&app).await;
-	// Every segment whose parts are listed was read to cut them, so it is held too.
-	for number in 1..7 {
+	// Unrequested segments were never payload-warmed by the playlist index.
+	for number in 2..7 {
 		let read = get(&app, &uri.replace("media.m3u8", &segment(&playlist, number))).await;
-		assert_eq!(read.status(), StatusCode::OK, "segment {number}");
+		assert_missing(&read);
 	}
 	drop((catalog, catalog_broadcast, media));
 }

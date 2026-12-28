@@ -104,7 +104,7 @@ async fn an_open_segment_serves_its_parts_before_it_is_listed() {
 		cut.push(part.bytes);
 	}
 	let durations: Vec<_> = cut.iter().map(|part| sample_durations(part).len()).collect();
-	assert_eq!(durations, [3, 3, 3, 1]);
+	assert_eq!(durations, [3, 2, 3, 2]);
 	let whole = rendition.segment(&id(&rendition, 1)).await.unwrap().expect("listed");
 	assert_eq!(split(&whole), cut, "the listed segment is the parts it served");
 }
@@ -161,12 +161,28 @@ type Cuts = BTreeMap<u64, Option<Vec<bytes::Bytes>>>;
 /// Read every segment `rendition` serves, in order, as each opens, until it ends, checking each
 /// against the listed segment; and how many it read while open.
 async fn follow(rendition: Arc<Rendition>) -> (Cuts, usize) {
+	follow_from(rendition, None).await
+}
+
+/// Follow only segments at or after `floor`, as a late edge starts at its current segment rather
+/// than replaying rows that predate its join.
+async fn follow_from(rendition: Arc<Rendition>, floor: Option<u64>) -> (Cuts, usize) {
 	let mut cuts = Cuts::new();
 	let mut open = 0;
 	let mut next = None;
 	loop {
 		let listed: Vec<_> = rendition.rows().iter().map(|row| row.segment).collect();
-		let start = *next.get_or_insert_with(|| listed.first().copied().or(rendition.open_segment()));
+		let start = *next.get_or_insert_with(|| {
+			listed
+				.iter()
+				.copied()
+				.find(|segment| floor.is_none_or(|floor| *segment >= floor))
+				.or_else(|| {
+					rendition
+						.open_segment()
+						.filter(|segment| floor.is_none_or(|floor| *segment >= floor))
+				})
+		});
 		let Some(segment) = start else {
 			kio::clock::sleep(Duration::from_millis(5)).await;
 			next = None;
@@ -262,8 +278,8 @@ async fn schedule(seed: u64) {
 		}
 		if warm.is_none() && ms >= join {
 			let edge = early.join();
-			edges.push(tokio::spawn(follow(edge.rendition("video0"))));
-			edges.push(tokio::spawn(follow(cold.rendition("video0"))));
+			edges.push(tokio::spawn(follow_from(edge.rendition("video0"), Some(ms / 2_000))));
+			edges.push(tokio::spawn(follow_from(cold.rendition("video0"), Some(ms / 2_000))));
 			warm = Some(edge);
 		}
 		let joined = usize::from(warm.is_some()) + 1;
@@ -294,7 +310,13 @@ async fn schedule(seed: u64) {
 			let Some(Some(first)) = cuts[0].0.get(segment) else {
 				panic!("{context}: segment {segment} served only on a later edge");
 			};
-			assert_eq!(parts, first, "{context}: segment {segment}");
+			assert_eq!(
+				parts,
+				first,
+				"{context}: segment {segment}, other {:?}, first {:?}",
+				parts.iter().map(|part| (part.len(), samples(part))).collect::<Vec<_>>(),
+				first.iter().map(|part| (part.len(), samples(part))).collect::<Vec<_>>(),
+			);
 			compared += 1;
 		}
 	}
@@ -401,7 +423,7 @@ async fn a_recording_keeps_the_parts_cut_before_a_wait() {
 	let mut audio = test.publish("audio0");
 	// A 20 ms packet a group: more groups a segment than one poll reads before it yields.
 	for ms in (0..=4_000).step_by(20) {
-		audio.at(ms);
+		audio.open(ms).finish_at(ms + 20).unwrap();
 	}
 	test.listed("audio0", 1).await;
 	let mut cursor = rendition.segments();
@@ -497,7 +519,8 @@ async fn reordered_video_cuts_the_same_parts_live_and_after() {
 		for (video, group) in videos.iter().zip(&mut groups) {
 			picture(&video.track, group, ms, key);
 		}
-		if ms == 2_000 {
+		// Its second frame says the group is no pause.
+		if ms == 2_120 {
 			parts = Some(served(&rendition, 1).await);
 		}
 		kio::clock::sleep(Duration::from_millis(10)).await;

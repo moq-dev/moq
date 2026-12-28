@@ -119,62 +119,37 @@ impl Live {
 	}
 }
 
-// A takeover stops cutting the replaced run's segments, so it wakes a reload held for the last one.
-// Nothing here awaits after the window ends, so its last segment stays uncut.
+// A reload held for the next segment answers with the final playlist as soon as nothing more will
+// be listed, whether the track ends or a takeover cuts it.
 #[tokio::test(start_paused = true)]
-async fn a_takeover_wakes_a_held_final_reload() {
-	struct Woken(std::sync::atomic::AtomicBool);
-	impl std::task::Wake for Woken {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+async fn a_held_reload_answers_once_nothing_more_lists() {
+	for takeover in [false, true] {
+		let live = Live::new().await;
+		let media = format!("/live/@{AT}/video/video0/media.m3u8");
+		let rendition = live.rendition().await;
+		let _demand = rendition.request(true);
+		let next = format!("{media}?_HLS_msn=1");
+		let mut held = std::pin::pin!(oneshot(live.app.clone(), &next));
+		assert!(futures_util::poll!(held.as_mut()).is_pending());
+		// Just before the reload's own deadline, which must not turn the answer into a 503.
+		let target = Duration::from_secs(rendition.target_duration());
+		kio::clock::sleep(target * 3 - Duration::from_millis(100)).await;
+		assert!(futures_util::poll!(held.as_mut()).is_pending());
+		if takeover {
+			rendition.cut();
+		} else {
+			rendition.end();
+			rendition.close();
 		}
-	}
-
-	let live = Live::new().await;
-	let rendition = live.rendition().await;
-	let _demand = rendition.request(true);
-	kio::clock::sleep(Duration::from_millis(100)).await;
-	// As a track that ends cleanly leaves its window.
-	rendition.end();
-	rendition.close();
-	let woken = Arc::new(Woken(Default::default()));
-	let waker = woken.clone().into();
-	let mut context = Context::from_waker(&waker);
-	let mut held = std::pin::pin!(rendition.last_cut());
-	assert!(held.as_mut().poll(&mut context).is_pending(), "held for the last cut");
-	rendition.cut();
-	assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
-	assert!(held.as_mut().poll(&mut context).is_ready());
-}
-
-// The last segment's bytes may never arrive. The final playlist then answers without its parts,
-// rather than failing the reload that was held as the track ended or holding a later one.
-#[tokio::test(start_paused = true)]
-async fn a_stalled_last_cut_still_answers_the_final_playlist() {
-	let live = Live::new().await;
-	let media = format!("/live/@{AT}/video/video0/media.m3u8");
-	let rendition = live.rendition().await;
-	let _demand = rendition.request(true);
-	let next = format!("{media}?_HLS_msn=1");
-	let mut held = std::pin::pin!(oneshot(live.app.clone(), &next));
-	assert!(futures_util::poll!(held.as_mut()).is_pending());
-	// End it just before the reload's own deadline, which must not turn the answer into a 503.
-	let target = Duration::from_secs(rendition.target_duration());
-	kio::clock::sleep(target * 3 - Duration::from_millis(100)).await;
-	assert!(futures_util::poll!(held.as_mut()).is_pending());
-	rendition.stall_cuts();
-	rendition.end();
-	rendition.close();
-	let start = kio::clock::now();
-	let held = held.await;
-	assert!(start.elapsed() <= Duration::from_millis(100), "{:?}", start.elapsed());
-	let start = kio::clock::now();
-	let later = oneshot(live.app.clone(), &media).await;
-	assert_eq!(start.elapsed(), target);
-	for response in [held, later] {
-		assert_eq!(response.status(), StatusCode::OK);
-		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-		assert!(body.ends_with(b"#EXT-X-ENDLIST\n"));
+		let start = kio::clock::now();
+		let held = held.await;
+		let later = oneshot(live.app.clone(), &media).await;
+		assert_eq!(start.elapsed(), Duration::ZERO);
+		for response in [held, later] {
+			assert_eq!(response.status(), StatusCode::OK);
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			assert!(body.ends_with(b"#EXT-X-ENDLIST\n"), "takeover {takeover}");
+		}
 	}
 }
 
@@ -192,11 +167,9 @@ async fn a_generation_after_the_end_keeps_the_final_parts() {
 	let _finished = media.finish().unwrap();
 	kio::clock::sleep(Duration::from_millis(100)).await;
 	let parts = || {
-		assert!(rendition.poll_last_cut(&kio::Waiter::noop()).is_ready());
-		let low_latency = rendition
-			.known_playlist_target()
-			.map(|hold_back| LowLatency { hold_back, skip: false });
-		let (body, _) = rendition.render_playlist(None, low_latency).unwrap().unwrap();
+		let hold_back = rendition.part_target();
+		let low_latency = LowLatency { hold_back, skip: false };
+		let (body, _) = rendition.render_playlist(None, Some(low_latency)).unwrap().unwrap();
 		assert!(body.ends_with("#EXT-X-ENDLIST\n"), "{body}");
 		body.lines().filter(|line| line.starts_with("#EXT-X-PART:")).count()
 	};

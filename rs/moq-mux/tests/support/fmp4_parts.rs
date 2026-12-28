@@ -49,12 +49,25 @@ pub(crate) fn frame(micros: u64, keyframe: bool, payload: u8) -> Frame {
 
 /// Cut `frames` into parts, ending the segment at `end`.
 pub(crate) fn cut(muxer: &Muxer, frames: &[Frame], end: Option<Timestamp>) -> Vec<Part> {
-	let mut parts = muxer.parts(7, STEP).unwrap();
+	let mut parts = muxer
+		.parts(7, frames.first().map_or(at(0), |frame| frame.timestamp), STEP)
+		.unwrap();
 	let mut out = Vec::new();
 	for frame in frames {
 		out.extend(parts.push(frame.clone()).unwrap());
 	}
-	out.extend(parts.finish(end).unwrap());
+	out.extend(
+		parts
+			.finish(
+				end.zip(frames.first()).map_or(Duration::MAX, |(end, first)| {
+					Duration::try_from(end)
+						.unwrap()
+						.saturating_sub(Duration::try_from(first.timestamp).unwrap())
+				}),
+				end,
+			)
+			.unwrap(),
+	);
 	out
 }
 
@@ -70,7 +83,7 @@ pub(crate) async fn read_both(
 	step: Duration,
 ) -> [Vec<Part>; 2] {
 	let mut reader = muxer();
-	let mut parts = reader.parts(7, step).unwrap();
+	let mut parts = reader.parts(7, at(0), step).unwrap();
 	let mut read = Vec::new();
 	for group in groups {
 		let mut group = group.clone();
@@ -81,16 +94,16 @@ pub(crate) async fn read_both(
 			read.extend(cut);
 		}
 	}
-	read.extend(parts.finish(None).unwrap());
+	read.extend(parts.finish(Duration::MAX, None).unwrap());
 
 	let mut whole = muxer();
-	let mut parts = whole.parts(7, step).unwrap();
+	let mut parts = whole.parts(7, at(0), step).unwrap();
 	let mut fed = Vec::new();
 	for group in groups {
 		for frame in whole.read(&mut group.clone()).await.unwrap() {
 			fed.extend(parts.push(frame).unwrap());
 		}
 	}
-	fed.extend(parts.finish(None).unwrap());
+	fed.extend(parts.finish(Duration::MAX, None).unwrap());
 	[read, fed]
 }

@@ -79,6 +79,21 @@ pub enum Resource {
 		/// The segment the file name addresses.
 		segment: segments::Id,
 	},
+	/// `@{token}/{kind}/{rendition}/part/{segment}.{part}.m4s`: one fixed-time LL-HLS part,
+	/// cut from the cached groups when requested.
+	#[non_exhaustive]
+	Part {
+		/// The publisher identity's URL token, percent-decoded and without its `@`.
+		token: String,
+		/// The rendition's kind.
+		kind: Kind,
+		/// The rendition's name, percent-decoded.
+		rendition: String,
+		/// The segment the file name addresses.
+		segment: segments::Id,
+		/// The part's position among the listed windows.
+		part: usize,
+	},
 }
 
 impl Include {
@@ -119,7 +134,7 @@ impl Route {
 		// The master playlist names no rendition, so the whole path before it is the broadcast.
 		let tail = match parts.as_slice() {
 			[.., file] if file == "master.m3u8" => 0,
-			[.., directory, _] if directory == "seg" => 2,
+			[.., directory, _] if directory == "seg" || directory == "part" => 2,
 			[.., file] if file == "media.m3u8" || init_hash(file).is_some() => 1,
 			_ => 0,
 		};
@@ -176,6 +191,19 @@ impl Route {
 					segment: segments::Id::parse(file.strip_suffix(".m4s")?)?,
 				},
 			),
+			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "part" => {
+				let (segment, part) = segments::parse_part(file.strip_suffix(".m4s")?)?;
+				(
+					broadcast,
+					Resource::Part {
+						token: parse_token(identity)?,
+						kind: Kind::parse(kind)?,
+						rendition: rendition.clone(),
+						segment,
+						part,
+					},
+				)
+			}
 			_ => return None,
 		};
 

@@ -397,9 +397,10 @@ async fn an_unreadable_object_lists_as_gaps() {
 	}
 }
 
-/// A group nothing can place, right before the object a finished recording lost, goes with it.
+/// Its timing alone lists a group, whatever its frame holds, right before the object a finished
+/// recording lost.
 #[tokio::test(start_paused = true)]
-async fn an_unplaceable_group_before_a_lost_end_lists_as_a_gap() {
+async fn an_empty_frame_before_a_lost_end_lists_by_its_timing() {
 	let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(8));
 	let recording = Recording::with_config(avc_catalog(), config).await;
 	let counting = recording.counting.clone();
@@ -425,7 +426,7 @@ async fn an_unplaceable_group_before_a_lost_end_lists_as_a_gap() {
 	let replay = Replay::open(&store, CACHE).await;
 	let body = replay.vod("360p", ..).await.unwrap();
 	assert!(complete(&body), "{body}");
-	let expected: Vec<_> = (0..20).map(|n| (n, n >= 15)).collect();
+	let expected: Vec<_> = (0..20).map(|n| (n, n >= 16)).collect();
 	assert_eq!(numbers(&listed(&body)), expected, "{body}");
 }
 

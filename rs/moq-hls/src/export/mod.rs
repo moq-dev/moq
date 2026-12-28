@@ -6,12 +6,15 @@
 //! to detect in-band resizes before listing a segment. Untimed tracks and CMAF fragments
 //! also use payload subscriptions. A hop without metadata support carries payloads.
 //!
-//! The index can fetch a group to distinguish a possible pause marker or time the
-//! final sample without a declared end. A successor can bound an unavailable group,
-//! but a failed final group fails the rendition instead of publishing an end list.
-//! These probes and the live index are unmetered. A segment request fetches and transmuxes
-//! its rendition's groups to CMAF. Live HTTP playlists drive the same cuts for recent segments. Playlists require the catalog's `sync.interval`, or
-//! [`Config::fallback_interval`] while it declares none.
+//! On frame timing alone, a group holding one frame time and stating no end past it marks a
+//! pause and is not listed, so a publisher sending one timed frame per group must state where
+//! its groups end. Once a track ends, the index reads its final group if that states no end, to
+//! time the last sample; failing to fails the rendition instead of publishing an end list. That
+//! read and the live index are unmetered.
+//!
+//! A segment or part request fetches its rendition's groups and transmuxes them to CMAF. A
+//! playlist lists both from timing and fetches neither. Playlists require the catalog's
+//! `sync.interval`, or [`Config::fallback_interval`] while it declares none.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
 //! `grid` module), so every edge and every rendition agree on segment numbers without

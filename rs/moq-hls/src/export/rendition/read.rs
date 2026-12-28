@@ -5,6 +5,7 @@ use std::task::{Poll, ready};
 use moq_mux::container::fmp4::Muxer;
 
 use super::fetch::Size;
+use super::index;
 use crate::Result;
 
 /// What a group's frames reach: the timestamps of its samples, where one ends explicitly, and a
@@ -101,24 +102,46 @@ impl Reach {
 
 /// What a group's first frame holds.
 pub(super) enum First {
-	/// Media: its place, the group's start or else its first sample's pts, then its first sample's
-	/// pts, with what its samples reach, the picture size its keyframe declares, and the timescale
-	/// its start and end count in, which a scale-less session has none of.
-	Media(
-		moq_net::Timestamp,
-		moq_net::Timestamp,
-		Reach,
-		Option<(u32, u32)>,
-		Option<moq_net::Timescale>,
-	),
+	Media(Box<Opened>),
 	/// A discontinuity marker, a frame with no payload: the content stops at its timestamp.
 	Marker(moq_net::Timestamp),
+}
+
+/// A group opening on media.
+pub(super) struct Opened {
+	/// Where it goes on the grid: its start, or else its first sample's pts.
+	pub(super) place: moq_net::Timestamp,
+	/// Its first sample's pts.
+	pub(super) media: moq_net::Timestamp,
+	/// The frames read to tell it from a marker.
+	pub(super) frames: index::Frames,
+	/// What the samples decoded so far reach.
+	pub(super) reach: Reach,
+	/// The picture size its keyframe declares.
+	pub(super) size: Option<(u32, u32)>,
+	/// The timescale its start and end count in, which a scale-less session has none of.
+	pub(super) scale: Option<moq_net::Timescale>,
+}
+
+/// When `frames`, decoded from one wire frame at `wire`, arrive for the part cutter (see
+/// [`Muxer::poll_read_parts`](moq_mux::container::fmp4::Muxer::poll_read_parts)): the wire time, or
+/// each sample's own in a `fragment` holding several and on a session carrying no times.
+pub(super) fn times(
+	wire: moq_net::Timestamp,
+	fragment: bool,
+	frames: &[moq_mux::container::Frame],
+) -> impl Iterator<Item = u128> {
+	let wire = (wire.scale().is_some() && !fragment).then_some(wire);
+	(frames.iter())
+		.filter(|frame| !frame.payload.is_empty())
+		.filter_map(move |frame| wire.unwrap_or(frame.timestamp).as_nanos().ok())
 }
 
 /// The first frame of the group keyed `start`, or `None` when it can't be read. `probe` reads its
 /// picture size; one it can't parse declares none, leaving the hand-over to arrival order.
 pub(super) fn first_frame(
 	container: &moq_mux::catalog::hang::Wire,
+	fragment: bool,
 	start: u64,
 	frame: moq_net::frame::Frame,
 	probe: Option<&mut Muxer>,
@@ -141,9 +164,20 @@ pub(super) fn first_frame(
 		None => pts,
 	};
 	let size = probe.and_then(|probe| probe.picture_size(first).ok().flatten());
+	let times = times(stamp, fragment, &decoded).collect();
 	let mut reach = Reach::default();
 	reach.add(decoded);
-	Some(First::Media(place, pts, reach, size, scale))
+	Some(First::Media(Box::new(Opened {
+		place,
+		media: pts,
+		frames: index::Frames {
+			newest: reach.newest().unwrap_or(pts),
+			times,
+		},
+		reach,
+		size,
+		scale,
+	})))
 }
 
 /// A bound track, with the addressing its group keys support.

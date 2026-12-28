@@ -24,7 +24,7 @@ use super::super::{Sources, grid, segments};
 use super::config::{Config, target_duration};
 use super::follow::{credit, timed_row};
 use super::init::{Init, InitRead};
-use super::read::{First, GroupTrack, Reach, first_frame};
+use super::read::{First, GroupTrack, Opened, Reach, first_frame};
 use super::watch::Probe;
 use super::{Kind, Rendition, index};
 use crate::{Error, Result};
@@ -450,11 +450,7 @@ impl Rendition {
 
 	/// Whether `other` reads the same groups off the same track.
 	fn reads_as(&self, other: &Self) -> bool {
-		let container = |rendition: &Self| match &rendition.config {
-			Config::Video(config) => config.container.clone(),
-			Config::Audio(config) => config.container.clone(),
-		};
-		self.continues(other) && container(self) == container(other)
+		self.continues(other) && self.config.container() == other.config.container()
 	}
 
 	/// The picture size its catalog config declares.
@@ -797,7 +793,7 @@ struct Run {
 	binding: Arc<moq_mux::Binding>,
 	source: Option<Arc<GroupTrack>>,
 	scale: Timescale,
-	headers: Option<index::Headers>,
+	headers: bool,
 	/// Keeps the track's feed live, so what was published stays known.
 	live: Option<moq_net::meta::Ordered>,
 	/// The newest group when the run opened, unless the track had ended.
@@ -841,8 +837,8 @@ enum Step {
 	/// Reading a group's first frame, which places it.
 	First(index::Group),
 	/// A possible marker, which a second frame or a later end rules out.
-	Candidate(moq_net::meta::Group, index::Headers, moq_net::frame::Info),
-	Marker(Probe, moq_net::meta::Group, index::Headers, moq_net::frame::Info),
+	Candidate(index::Candidate),
+	Marker(Probe, index::Candidate),
 	/// Reading the newest group to its end.
 	Body,
 	/// Fetching the last group to time its last sample.
@@ -1320,8 +1316,9 @@ impl Scan {
 					Ok(frame) => Size::Known(match frame.take() {
 						Some(frame) => {
 							let mut muxer = rendition.muxer()?;
-							match first_frame(&rendition.container, placed.key, frame, Some(&mut muxer)) {
-								Some(First::Media(_, _, _, size, _)) => size,
+							let fragments = rendition.config.fragments();
+							match first_frame(&rendition.container, fragments, placed.key, frame, Some(&mut muxer)) {
+								Some(First::Media(opened)) => opened.size,
 								_ => None,
 							}
 						}
@@ -1486,14 +1483,8 @@ impl Run {
 	fn new(scan: &Scan, era: usize, config: usize) -> Result<Self> {
 		let lead = scan.configs[config].clone();
 		let binding = lead.authorize()?;
-		let headers = match scan.want {
-			// A key and its first header place a group to its segment whatever contains its media.
-			Want::First(_) | Want::Last(_) => Some(index::Headers::Raw),
-			_ => index::Headers::for_container(match &lead.config {
-				Config::Video(config) => &config.container,
-				Config::Audio(config) => &config.container,
-			}),
-		};
+		// A key and its first header place a group to its segment whatever contains its media.
+		let headers = matches!(scan.want, Want::First(_) | Want::Last(_)) || index::by_headers(lead.config.container());
 		Ok(Self {
 			era,
 			lead,
@@ -1560,7 +1551,7 @@ impl Run {
 					}
 					// End refuses fresh lookups, but the payload copy can still drain.
 					Err(_) if source.broadcast.is_closed() => {
-						self.headers = None;
+						self.headers = false;
 						Step::Open
 					}
 					Err(err) => return Poll::Ready(Err(err.into())),
@@ -1661,61 +1652,67 @@ impl Run {
 							// The payload is in hand, so the size needs no probe of its own.
 							let config = &scan.configs[scan.config_in(self, time(start, self.scale))];
 							let mut muxer = config.resizes().then(|| config.muxer()).transpose()?;
-							first_frame(&self.lead.container, start, frame, muxer.as_mut())
+							let fragments = self.lead.config.fragments();
+							first_frame(&self.lead.container, fragments, start, frame, muxer.as_mut())
 						}
 						Poll::Ready(Ok(None) | Err(_)) => None,
 					},
 					// A reader joining mid-group has no keyframe or discontinuity to place.
-					index::Group::Headers(group, _) if group.index() != 0 => None,
-					index::Group::Headers(group, format) => match group.poll_next_header(waiter) {
-						Poll::Pending => return self.parked(scan, waiter, Some(start)),
-						Poll::Ready(Ok(Some(header))) => match format.first(start, header) {
-							index::Start::Placed(first) => first,
-							index::Start::Check(header) => {
-								self.step = Step::Candidate(group.clone(), *format, header);
+					index::Group::Headers(group) if group.index() != 0 => None,
+					index::Group::Headers(group) => {
+						let first = match group.poll_next_header(waiter) {
+							Poll::Pending => return self.parked(scan, waiter, Some(start)),
+							Poll::Ready(first) => first.ok().flatten(),
+						};
+						match first.and_then(|first| index::Candidate::new(group.clone(), first.timestamp)) {
+							Some(candidate) if matches!(scan.want, Want::First(_) | Want::Last(_)) => {
+								Some(candidate.media(None))
+							}
+							Some(candidate) => {
+								self.step = Step::Candidate(candidate);
 								return Poll::Ready(Ok(Ran::On));
 							}
-						},
-						Poll::Ready(Ok(None) | Err(_)) => None,
-					},
+							None => None,
+						}
+					}
 				};
 				let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 					unreachable!("reading the first frame");
 				};
 				self.first(scan, group, first)?;
 			}
-			Step::Candidate(group, format, header) => {
-				let second = match group.poll_next_header(waiter) {
-					Poll::Pending => {
-						let start = Some(group.start);
-						return self.parked(scan, waiter, start);
-					}
-					Poll::Ready(second) => second.ok().flatten(),
+			Step::Candidate(candidate) => {
+				let start = candidate.group().start;
+				let first = match candidate.poll(waiter) {
+					Poll::Pending => return self.parked(scan, waiter, Some(start)),
+					// As live, it stays in its segment, whose request then refuses.
+					Poll::Ready(Err(_)) => candidate.media(None),
+					Poll::Ready(Ok(first)) => first,
 				};
-				// A marker can end at its own timestamp. Only a later end declares
-				// presentation time for a lone frame.
-				if second.is_none() && group.end().is_none_or(|end| end == header.timestamp.value()) {
+				let group = index::Group::Headers(candidate.group().clone());
+				// The live index reads this config's payloads, so it lists a lone frame that isn't empty.
+				if matches!(first, First::Marker(_)) && self.lead.resizes() {
 					scan.count_probes(1)?;
 					let source = self.source.as_ref().expect("opened above");
-					let probe = scan.root.probe_first(&source.track, group.start, "marker");
-					self.step = Step::Marker(probe, group.clone(), *format, *header);
+					let probe = scan.root.probe_first(&source.track, start, "marker");
+					let Step::Candidate(candidate) = std::mem::replace(&mut self.step, Step::Next) else {
+						unreachable!("reading a candidate");
+					};
+					self.step = Step::Marker(probe, candidate);
 					return Poll::Ready(Ok(Ran::On));
 				}
-				let mut first = First::header(group.start, *header);
-				if let (Some(First::Media(_, _, reach, ..)), Some(second)) = (&mut first, second) {
-					reach.stamps.extend(second.timestamp.as_nanos().ok());
-				}
-				let group = index::Group::Headers(group.clone(), *format);
-				self.first(scan, group, first)?;
+				self.first(scan, group, Some(first))?;
 			}
-			Step::Marker(probe, group, format, header) => {
+			Step::Marker(probe, candidate) => {
+				let group = candidate.group().clone();
 				let first = match ready!(probe.poll_first(waiter)) {
-					Ok(frame) => frame.and_then(|frame| first_frame(&self.lead.container, group.start, frame, None)),
-					// As live, it stays in its segment, whose request then refuses.
-					Err(_) => First::header(group.start, *header),
+					Ok(frame) => frame.and_then(|frame| {
+						let fragments = self.lead.config.fragments();
+						first_frame(&self.lead.container, fragments, group.start, frame, None)
+					}),
+					Err(_) => Some(candidate.media(None)),
 				};
-				let group = index::Group::Headers(group.clone(), *format);
-				self.first(scan, group, first)?;
+				self.first(scan, index::Group::Headers(group), first)?;
 			}
 			Step::Body => {
 				let Some((group, _, reach)) = &mut self.latest else {
@@ -1724,14 +1721,15 @@ impl Run {
 				};
 				let start = Some(group.start());
 				while self.unread && scan.grid.pending() {
-					let newest = match group.poll_reach(waiter, &self.lead.container, reach) {
-						Poll::Pending => return self.parked(scan, waiter, start),
-						Poll::Ready(Ok(Some(newest))) => newest,
-						Poll::Ready(Ok(None) | Err(_)) => {
-							self.unread = false;
-							break;
-						}
-					};
+					let newest =
+						match group.poll_reach(waiter, &self.lead.container, self.lead.config.fragments(), reach) {
+							Poll::Pending => return self.parked(scan, waiter, start),
+							Poll::Ready(Ok(Some(frames))) => frames.newest,
+							Poll::Ready(Ok(None) | Err(_)) => {
+								self.unread = false;
+								break;
+							}
+						};
 					let slots = scan.grid.reach(newest);
 					scan.close(slots)?;
 				}
@@ -1839,7 +1837,15 @@ impl Run {
 				self.step = Step::Next;
 				scan.grid.stop(at)
 			}
-			First::Media(place, media, reach, size, _) => {
+			First::Media(opened) => {
+				let Opened {
+					place,
+					media,
+					frames,
+					reach,
+					size,
+					..
+				} = *opened;
 				if let Some((_, previous, _)) = &self.latest {
 					self.spacing = (media.checked_sub(*previous).ok())
 						.map(super::super::span)
@@ -1857,7 +1863,7 @@ impl Run {
 					_ => Size::Known(None),
 				};
 				let mut slots = scan.place(self, start, place, media, size);
-				slots.extend(scan.grid.reach(reach.newest().unwrap_or(media)));
+				slots.extend(scan.grid.reach(frames.newest));
 				self.latest = Some((group, media, reach));
 				self.unread = true;
 				slots
@@ -1937,7 +1943,7 @@ impl Run {
 		// As live, a declared end times the last sample, else its payload does.
 		let declared = (self.last.and_then(|last| last.end)).and_then(|end| Timestamp::new(end, self.scale).ok());
 		self.step = match self.latest.take() {
-			Some((index::Group::Headers(group, _), ..)) if declared.is_none() => {
+			Some((index::Group::Headers(group), ..)) if declared.is_none() => {
 				scan.count_probes(1)?;
 				let source = self.source.as_ref().expect("opened above");
 				Step::Tail(scan.root.probe(&source.track, group.start, "tail").into_inner())

@@ -242,6 +242,13 @@ impl Server {
 				rendition,
 				segment: id,
 			} => segment(self, At::new(route, token, *kind, rendition, live), id, range).await,
+			Resource::Part {
+				token,
+				kind,
+				rendition,
+				segment: id,
+				part: index,
+			} => part(self, At::new(route, token, *kind, rendition, live), id, *index).await,
 		}
 	}
 }
@@ -382,21 +389,12 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			rendition = replacement;
 			demand = rendition.request(true);
 		}
-		// Bytes that stall past one more target duration cost the last segment its parts, not the
-		// player its `EXT-X-ENDLIST`.
-		let last_cut = Duration::from_secs(rendition.target_duration()).min(READY_TIMEOUT);
-		let mut until = kio::clock::now().saturating_add(last_cut);
-		if blocking {
-			until = until.min(deadline);
-		}
-		let _ = kio::clock::timeout_at(until, rendition.last_cut()).await;
 		let siblings = visit.broadcaster.siblings();
-		let hold_back = siblings
-			.iter()
-			.filter_map(|(r, _)| r.known_playlist_target())
-			.chain(rendition.known_playlist_target())
-			.max();
-		let low_latency = hold_back.map(|hold_back| LowLatency { hold_back, skip });
+		// Shared by every playlist, for a player that switches between them.
+		let hold_back = (siblings.iter()).fold(rendition.part_target(), |most, (sibling, _)| {
+			most.max(sibling.part_target())
+		});
+		let low_latency = Some(LowLatency { hold_back, skip });
 		let loaded = if !blocking && !lazy {
 			match kio::clock::timeout(READY_TIMEOUT, rendition.load_playlist(query, low_latency)).await {
 				Ok(result) => result,
@@ -553,6 +551,41 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 			return held(response, Some(visit), rendition.is_lazy().then_some(demand));
 		}
 		Err(response) => visit.answer(response),
+	};
+	if rendition.is_lazy() {
+		demanded(response, demand)
+	} else {
+		response
+	}
+}
+
+/// A fixed-time LL-HLS part. Unlike the old byte-range form, each URL names one immutable cut.
+async fn part(server: &Server, at: At<'_>, id: &segments::Id, part: usize) -> Response {
+	if !segments::current(&id.tag) {
+		return refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	}
+	let (visit, rendition) = match rendition_found(server, at, Found::Rendition).await {
+		Ok(found) => found,
+		Err(refusal) => return refusal.response(),
+	};
+	let demand = rendition.demand();
+	visit.broadcaster.start_watching();
+	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	let response = match rendition.part_with_sources(id, part).await {
+		Ok(Some((bytes, sources))) => {
+			let mut response = media_bytes(bytes, server);
+			let age = rendition.target_duration().saturating_mul(3);
+			response.headers_mut().insert(
+				header::CACHE_CONTROL,
+				format!("public, max-age={age}")
+					.parse()
+					.expect("cache control is valid"),
+			);
+			visit.answer((axum::Extension(sources), response).into_response())
+		}
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		Ok(None) => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+		Err(err) => server_error(err),
 	};
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -1047,7 +1080,13 @@ mod tests {
 			if response.status() == StatusCode::OK {
 				let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 				last = String::from_utf8_lossy(&body).into_owned();
-				if last.contains(segment) {
+				let listed = match segment.strip_prefix('.').filter(|segment| segment.ends_with(".m4s")) {
+					Some(segment) => last
+						.lines()
+						.any(|line| line.strip_prefix("seg/").is_some_and(|line| line.ends_with(segment))),
+					None => last.contains(segment),
+				};
+				if listed {
 					return;
 				}
 			}

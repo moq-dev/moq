@@ -83,15 +83,14 @@ fn a_two_second_segment_cuts_into_four_parts() {
 	assert_eq!(samples(&joined(&parts)), samples(&whole));
 }
 
-/// At 5 fps no 500 ms part fits whole frames, so every part but the last runs a frame long, at
-/// 600 ms, rather than alternating 600 and 400 ms.
+/// At 5 fps the windows alternate between three and two samples.
 #[test]
-fn a_low_frame_rate_keeps_its_parts_uniform() {
+fn a_low_frame_rate_alternates_sample_counts() {
 	let muxer = vp8(5.0);
 	let frames: Vec<Frame> = (0..10).map(|i| frame(i * 200_000, i == 0, i as u8)).collect();
 	let parts = cut(&muxer, &frames, Some(at(2_000_000)));
 	let durations: Vec<_> = parts.iter().map(|part| part.duration.as_millis()).collect();
-	assert_eq!(durations, [600, 600, 600, 200]);
+	assert_eq!(durations, [600, 400, 600, 400]);
 }
 
 /// Timing a stream carries itself, or one whose frames present in decode order, reads the same
@@ -153,18 +152,18 @@ fn undeclared_reordering_stays_on_the_cadence() {
 fn monotonic_video_keeps_its_own_cadence() {
 	// Video that may reorder times a sample once the two frames after it arrive, so a part closes
 	// two frames after its last.
-	for (fps, early, durations) in [(25, 3, [520, 520, 520, 440]), (5, 2, [600, 600, 600, 200])] {
+	for (fps, early, durations) in [(25, 3, [520, 480, 520, 480]), (5, 3, [600, 400, 600, 400])] {
 		let muxer = h264_at(None, None);
 		let interval = 1_000_000 / fps;
 		let frames: Vec<Frame> = (0..2 * fps).map(|i| frame(i * interval, i == 0, i as u8)).collect();
 		let end = Some(at(2_000_000));
-		let mut parts = muxer.parts(7, STEP).unwrap();
+		let mut parts = muxer.parts(7, frames[0].timestamp, STEP).unwrap();
 		let mut cut = Vec::new();
 		for frame in &frames {
 			cut.extend(parts.push(frame.clone()).unwrap());
 		}
 		assert_eq!(cut.len(), early, "{fps} fps: cut before the segment ends");
-		cut.extend(parts.finish(end).unwrap());
+		cut.extend(parts.finish(Duration::from_secs(2), end).unwrap());
 		let millis: Vec<_> = cut.iter().map(|part| part.duration.as_millis()).collect();
 		assert_eq!(millis, durations, "{fps} fps");
 		let whole = muxer.fragment(7, &frames, end).unwrap();
@@ -172,10 +171,9 @@ fn monotonic_video_keeps_its_own_cadence() {
 	}
 }
 
-/// A declared clock cuts on the durations samples state, as the encoded decode timeline runs,
-/// rather than on the decode times the clock reserves: 30 fps samples cut 500 ms parts of 15.
+/// A reference picture advances wire time even when B-frames present before it.
 #[test]
-fn declared_parts_cut_on_stated_durations() {
+fn declared_parts_cut_on_wire_time() {
 	let muxer = h264(Some(2));
 	let frames: Vec<Frame> = reordered(60, 60)
 		.into_iter()
@@ -183,10 +181,8 @@ fn declared_parts_cut_on_stated_durations() {
 		.collect();
 	let end = Some(at(2_000_000));
 	let parts = cut(&muxer, &frames, end);
-	for (index, part) in parts.iter().enumerate() {
-		assert_eq!(samples(&part.bytes).len(), 15, "part {index}");
-		assert_eq!(part.duration, STEP, "part {index}");
-	}
+	let counts: Vec<_> = parts.iter().map(|part| samples(&part.bytes).len()).collect();
+	assert_eq!(counts, [13, 15, 15, 17]);
 	let whole = muxer.fragment(7, &frames, end).unwrap();
 	assert_eq!(samples(&joined(&parts)), samples(&whole));
 }
@@ -273,7 +269,7 @@ fn a_part_never_changes_once_cut() {
 			+ 33_333;
 		let whole = cut(&muxer, &frames, Some(at(end)));
 		for len in 1..frames.len() {
-			let mut parts = muxer.parts(7, STEP).unwrap();
+			let mut parts = muxer.parts(7, frames[0].timestamp, STEP).unwrap();
 			let mut early = Vec::new();
 			for frame in &frames[..len] {
 				early.extend(parts.push(frame.clone()).unwrap());
@@ -286,21 +282,17 @@ fn a_part_never_changes_once_cut() {
 	}
 }
 
-/// Each part's decode timeline starts where the one before it ends, a step after it starts, plus
-/// the ticks a declared clock reserves for leading pictures.
+/// Each part's decode timeline starts where the one before it ends.
 #[test]
 fn parts_continue_one_decode_timeline() {
-	for (muxer, frames) in [(vp8(30.0), constant(5_000, 60, 60)), (h264(Some(2)), reordered(60, 30))] {
+	for (case, (muxer, frames), expected) in [
+		("vp8", (vp8(30.0), constant(5_000, 60, 60)), 4),
+		("h264", (h264(Some(2)), reordered(60, 30)), 5),
+	] {
 		let parts = cut(&muxer, &frames, Some(at(2_005_000)));
-		assert_eq!(parts.len(), 4);
+		assert_eq!(parts.len(), expected, "{case}");
 		let mut next = None;
-		for part in &parts[..3] {
-			assert!(
-				part.duration >= STEP && part.duration < STEP + Duration::from_millis(1),
-				"{:?}",
-				part.duration
-			);
-		}
+		assert_eq!(samples(&joined(&parts)).len(), frames.len());
 		for part in &parts {
 			let samples = samples(&part.bytes);
 			if let Some(next) = next {
@@ -336,7 +328,7 @@ async fn groups_read_into_the_parts_their_frames_cut() {
 	// A step under a frame cuts a part per frame.
 	let step = Duration::from_millis(1);
 	let mut muxer = vp8(30.0);
-	let mut parts = muxer.parts(7, step).unwrap();
+	let mut parts = muxer.parts(7, at(0), step).unwrap();
 	let mut unread = Vec::new();
 	let mut read = Vec::new();
 	let waiter = kio::Waiter::noop();
@@ -377,7 +369,7 @@ async fn groups_read_into_the_parts_their_frames_cut() {
 	while let Poll::Ready(Ok(Some(cut))) = muxer.poll_read_parts(&waiter, &mut group, &mut parts) {
 		read.extend(cut);
 	}
-	read.extend(parts.finish(None).unwrap());
+	read.extend(parts.finish(Duration::MAX, None).unwrap());
 
 	let [_, fed] = read_both(|| vp8(30.0), &unread, step).await;
 	assert_eq!(joined(&read), joined(&fed));

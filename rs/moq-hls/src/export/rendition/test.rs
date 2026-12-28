@@ -5,15 +5,17 @@ use std::time::Duration;
 use bytes::Bytes;
 use hang::catalog::{AudioConfig, VideoConfig};
 
-use super::super::{grid, renditions, segments};
+use super::super::{grid, playlist::Part, renditions, segments};
 use super::config::{DEFAULT_AUDIO_BITRATE, MIN_SEGMENT_GROUPS};
 use super::fetch::{Fetch, Size};
 use super::follow::Follow;
 use super::init::LoadInit;
 use super::media::{Capture, FEED_MAX_DELAY, Handle, feed};
-use super::read::{First, GroupRead, GroupTrack, Reach, is_cache_miss, is_gone_publisher, is_unservable, net_errors};
+use super::read::{
+	First, GroupRead, GroupTrack, Opened, Reach, is_cache_miss, is_gone_publisher, is_unservable, net_errors,
+};
 use super::snapshot::broken;
-use super::watch::{Probe, Step, WatchMedia};
+use super::watch::{Step, WatchMedia};
 use super::{MAX_SEGMENT_GROUPS, Rendition, index};
 use crate::Result;
 
@@ -56,7 +58,13 @@ impl Rendition {
 	/// Start fetching the segment `id` names without awaiting it, as a request still under way
 	/// does, or `None` when nothing would be fetched.
 	pub(crate) fn start_segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
-		self.share(id, true, true)
+		self.share(id, true, false)
+	}
+
+	/// The open segment and the parts it lists.
+	pub(crate) fn open_parts(&self) -> Option<(u64, Vec<Part>)> {
+		let open = self.live.window().open?;
+		Some((open.segment, open.parts))
 	}
 
 	/// Fetch the listed segment numbered `segment`.
@@ -95,46 +103,6 @@ fn produce_origin() -> moq_net::origin::Producer {
 /// A one-second join interval.
 fn interval() -> Duration {
 	Duration::from_secs(1)
-}
-
-#[tokio::test(start_paused = true)]
-async fn eviction_after_marker_fetch_acceptance_waits_for_a_successor() {
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let source = moq_mux::Source::new(produce_origin().consume(), broadcast.consume());
-	let renditions = renditions::Producer::spawned(Duration::from_secs(30));
-	let config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-	let rendition =
-		Arc::new(Rendition::audio("audio".into(), &config, &source, interval(), None, renditions.fanout()).unwrap());
-	let track = broadcast
-		.create_track(
-			"audio",
-			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
-		)
-		.unwrap();
-	let finished = track
-		.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(&[0])))
-		.unwrap()
-		.finish()
-		.unwrap();
-	let mut reader = broadcast
-		.consume()
-		.meta("audio")
-		.unwrap()
-		.subscribe(feed(FEED_MAX_DELAY))
-		.await
-		.unwrap()
-		.ordered();
-	let mut group = reader.next_group().await.unwrap().unwrap();
-	let header = group.next_header().await.unwrap().unwrap();
-	let payload = track.consume().fetch_group(0, None).await.unwrap();
-	track.evict(finished.start);
-
-	let mut watch = WatchMedia::new(&rendition);
-	watch.follow = Some(Follow::new(&rendition));
-	watch.groups = Some(index::Reader::Headers(reader, track.consume(), index::Headers::Legacy));
-	watch.step = Step::Marker(Probe::Read(payload), Box::new(group), index::Headers::Legacy, header);
-	assert!(watch.poll_watch(&kio::Waiter::noop()).is_pending());
-	assert!(watch.follow.unwrap().end.is_err());
 }
 
 // One request fetches a group per millisecond of the segment, within fixed bounds the catalog's
@@ -245,6 +213,7 @@ async fn pending_reads_preserve_a_later_authorization_refusal() {
 		segment: 0,
 		tag: rendition.tag.clone(),
 		groups: grid::Groups::one(0),
+		parts: Vec::new(),
 		duration: Duration::from_secs(1),
 		pts: moq_net::Timestamp::ZERO,
 		media: moq_net::Timestamp::ZERO,
@@ -675,11 +644,7 @@ async fn headers_recovery_retains_payload_skip_for_pending_off_grid_group() {
 
 		let mut watch = WatchMedia::new(&rendition);
 		watch.follow = Some(Follow::new(&rendition));
-		watch.groups = Some(index::Reader::Headers(
-			meta_reader,
-			payload_track.consume(),
-			index::Headers::Legacy,
-		));
+		watch.groups = Some(index::Reader::Headers(meta_reader, payload_track.consume()));
 		watch.source = Some(GroupTrack {
 			broadcast: payload_broadcast.consume(),
 			track: payload_track.consume().unmetered(),
@@ -904,7 +869,17 @@ async fn media_from_before_a_switch_is_no_resize() {
 		drop(written.finish().unwrap());
 		let group = index::Group::Payload(reader.next_group().await.unwrap().unwrap());
 		let scale = Some(moq_net::Timescale::MILLI);
-		let first = First::Media(at, at, Reach::default(), Some((width, 240)), scale);
+		let first = First::Media(Box::new(Opened {
+			place: at,
+			media: at,
+			frames: index::Frames {
+				newest: at,
+				times: Vec::new(),
+			},
+			reach: Reach::default(),
+			size: Some((width, 240)),
+			scale,
+		}));
 		assert!(follow.first(&Arc::downgrade(&rendition), group, Some(first)).is_none());
 		assert_eq!(
 			rendition.claim().resized.map(|resize| resize.group),

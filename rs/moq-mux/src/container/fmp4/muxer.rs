@@ -208,8 +208,8 @@ impl Muxer {
 	/// with `None` once the group ended. Read each of a segment's groups in turn into one
 	/// [`Parts`], then [`finish`](Parts::finish) it.
 	///
-	/// A frame goes into `parts` as soon as it decodes, so a part goes out as soon as the frame
-	/// after its last arrives. A duration marker times the frame decoded before it, and the
+	/// A frame goes into `parts` as soon as it decodes, and each part goes out once its window
+	/// is closed and its samples are timed. A duration marker times the frame decoded before it, and the
 	/// group's GROUP_END its last frame when that presents last, as [`read`](Self::read) times
 	/// them, while no later frame has timed it. A GROUP_END never times a reordered picture
 	/// decoded before the group's last frame, so timing never depends on when a group is read.
@@ -247,6 +247,9 @@ impl Muxer {
 				}
 				return Poll::Ready(Ok(None));
 			};
+			let stamp = (wire.timestamp.scale().is_some()
+				&& !matches!(self.catalog_container(), CatalogContainer::Cmaf { .. }))
+			.then_some(wire.timestamp);
 			for decoded in self.decode(wire)? {
 				match decoded {
 					Decoded::Frame(mut frame) => {
@@ -266,7 +269,7 @@ impl Muxer {
 							frame.keyframe |= reading.decoded == 0;
 						}
 						reading.decoded += 1;
-						cut.extend(parts.push(frame)?);
+						cut.extend(parts.push_at(stamp.unwrap_or(frame.timestamp), frame)?);
 					}
 					Decoded::Marker { latest, bound } => {
 						if matches!(self.kind, Kind::Video(_))
@@ -529,17 +532,14 @@ impl Muxer {
 		Ok(super::encode_fragment(info, &frames)?)
 	}
 
-	/// Cut a segment numbered `segment` into [`Parts`] of `step` of decode time each, fed the
-	/// segment's groups by [`poll_read_parts`](Self::poll_read_parts), or its frames by
-	/// [`Parts::push`]. A part ends on a whole sample, so it runs past `step` by less than its last
-	/// sample: a 5 fps track cuts 600 ms parts on a 500 ms step, and a step shorter than one tick
-	/// of the track's timescale, zero included, cuts a part per sample. Fails when `step` is too
-	/// long to count in ticks.
+	/// Cut segment `segment` into occupied windows of width `step` from `start` on the wire
+	/// timeline. Feed groups through [`poll_read_parts`](Self::poll_read_parts), or frames
+	/// through [`Parts::push`]. A zero step uses the smallest representable window, 1 ns.
 	///
 	/// Back to back, the parts are the segment's bytes, numbered in `mfhd` by `segment` and each
 	/// part's index, and timed from their own samples alone, so the same frames cut the same bytes
 	/// whenever they arrive (see [`Parts`]).
-	pub fn parts(&self, segment: u64, step: Duration) -> crate::Result<Parts> {
+	pub fn parts(&self, segment: u64, start: Timestamp, step: Duration) -> crate::Result<Parts> {
 		let (depth, reorder) = match &self.kind {
 			Kind::Video(config) => (
 				crate::container::declared::depth(config)?,
@@ -550,7 +550,7 @@ impl Muxer {
 		Parts::new(
 			self.fragment_info(0),
 			segment,
-			step,
+			(start, step),
 			self.default_frame,
 			self.opus,
 			depth,
