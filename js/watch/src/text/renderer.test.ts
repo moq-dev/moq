@@ -11,10 +11,8 @@ import {
 	type CueStore,
 	clearCue,
 	cueRegions,
-	documentSpan,
 	ingestTtml,
 	insertCues,
-	insertDocument,
 	MAX_RETAINED,
 	pruneCues,
 	Renderer,
@@ -26,7 +24,7 @@ import * as Ttml from "./ttml.ts";
 import { parseVtt } from "./vtt.ts";
 
 function store(cues: VTTCue[] = []): CueStore {
-	return { cues, clears: [], held: new Map(), documents: [] };
+	return { cues, clears: [] };
 }
 
 // Build a cue store by inserting one payload per cue in the given delivery order, returning the
@@ -210,103 +208,6 @@ describe("clearCue", () => {
 	});
 });
 
-describe("insertDocument", () => {
-	const showing = (s: CueStore, at: number) =>
-		s.cues.filter((cue) => cue.startTime <= at && at < cue.endTime).map((cue) => cue.startTime);
-
-	test("holds a cue cut at its document's end until the next document arrives, briefly", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		// The next frame's document is late: the caption stays up rather than blinking out.
-		expect(showing(s, 3.1)).toEqual([2]);
-		expect(showing(s, 3.25)).toEqual([]);
-
-		// The next document ends the hold where it takes over.
-		insertDocument(s, [new VTTCue(3, 4, "Caption")], 3, 4);
-		expect(showing(s, 3.1)).toEqual([3]);
-
-		// A document covering the time ends the hold, even with nothing to show.
-		insertDocument(s, [], 4, 5);
-		expect(showing(s, 4.1)).toEqual([]);
-	});
-
-	test("ends a hold when a document with nothing to draw covers the held end", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		const empty = documentSpan({ cues: [] }, Duration.secs(3));
-		insertDocument(s, [], empty.start, empty.end);
-		expect(showing(s, 3.1)).toEqual([]);
-	});
-
-	test("ends a hold for a later document starting inside the hold window", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		insertDocument(s, [new VTTCue(3.1, 4, "Next")], 3.1, 4);
-		expect(showing(s, 3.15)).toEqual([3.1]);
-	});
-
-	test("ends a hold when the next document arrives after a later one", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		// Groups are read concurrently: a document starting past the hold window lands first.
-		insertDocument(s, [new VTTCue(3.5, 4, "Later")], 3.5, 4);
-		insertDocument(s, [new VTTCue(3, 3.5, "Caption")], 3, 3.5);
-		expect(showing(s, 3.1)).toEqual([3]);
-	});
-
-	test("does not hold over a stored document starting inside the hold window", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(3.1, 4, "Next")], 3.1, 4);
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		expect(showing(s, 3.15)).toEqual([3.1]);
-	});
-
-	test("does not hold a cue over a later document that arrived first", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 3, "Caption")], 2, 3);
-		// The earlier document lands second; the time after it is already covered.
-		insertDocument(s, [new VTTCue(1, 2, "Caption")], 1, 2);
-		expect(showing(s, 2.1)).toEqual([2]);
-	});
-
-	test("prunes document starts in place, as it does clear marks", () => {
-		const s = store();
-		insertDocument(s, [], 1, 2);
-		insertDocument(s, [], 50, 51);
-		const documents = s.documents;
-		pruneCues(s, 10);
-		expect(s.documents).toBe(documents);
-		expect(s.documents).toEqual([50]);
-	});
-
-	test("forgets a held cue once pruning or eviction removes it", () => {
-		const s = store();
-		const pruned = new VTTCue(2, 3, "pruned");
-		insertDocument(s, [pruned], 2, 3);
-		expect([...s.held.keys()]).toEqual([pruned]);
-		pruneCues(s, 10);
-		expect(s.held.size).toBe(0);
-		expect(s.documents).toEqual([]);
-
-		const evicted = new VTTCue(20, 21, "evicted");
-		insertDocument(s, [evicted], 20, 21);
-		insertCues(
-			s,
-			Array.from({ length: MAX_RETAINED }, (_, i) => new VTTCue(100 + i, 101 + i, "later")),
-		);
-		expect(s.cues).not.toContain(evicted);
-		expect(s.held.has(evicted)).toBe(false);
-	});
-
-	test("does not hold a cue that ends inside its document, or one with no document end", () => {
-		const s = store();
-		insertDocument(s, [new VTTCue(2, 2.5, "inside")], 2, 3);
-		insertDocument(s, [new VTTCue(5, 6, "unbounded")], 5, undefined);
-		expect(showing(s, 2.6)).toEqual([]);
-		expect(showing(s, 6.1)).toEqual([]);
-	});
-});
-
 describe("ingestTtml", () => {
 	const region = (y: number, begin: number) =>
 		`<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"><head><layout><region xml:id="r" tts:origin="0% ${y}%" tts:extent="100% 10%" tts:displayAlign="after"/></layout></head><body begin="${begin}s" end="${begin + 1}s"><p region="r">x</p></body></tt>`;
@@ -314,8 +215,8 @@ describe("ingestTtml", () => {
 	test("keeps each document's regions apart when they reuse an id", () => {
 		const s = store();
 		const warned = { skew: false, refused: false };
-		ingestTtml(s, region(10, 1), Duration.secs(1), warned, Ttml.document);
-		ingestTtml(s, region(80, 2), Duration.secs(2), warned, Ttml.document);
+		expect(ingestTtml(s, region(10, 1), Duration.secs(1), warned, Ttml.document)).toBe(true);
+		expect(ingestTtml(s, region(80, 2), Duration.secs(2), warned, Ttml.document)).toBe(true);
 		expect(cueRegions(s.cues).map((r) => r.viewportAnchorY)).toEqual([20, 90]);
 	});
 
@@ -328,39 +229,36 @@ describe("ingestTtml", () => {
 		expect(cueRegions(s.cues)).toHaveLength(1);
 	});
 
-	test("warns once per track about refused documents", () => {
+	test("returns false for an empty document and warns once per track about refused or skewed ones", () => {
 		const warn = console.warn;
 		const calls: unknown[][] = [];
 		console.warn = (...args: unknown[]) => calls.push(args);
 		try {
 			const s = store();
 			const warned = { skew: false, refused: false };
-			ingestTtml(s, "<not ttml/>", Duration.secs(1), warned, Ttml.document);
-			ingestTtml(s, "<still not/>", Duration.secs(2), warned, Ttml.document);
+			expect(
+				ingestTtml(
+					s,
+					`<tt xmlns="http://www.w3.org/ns/ttml"><body begin="1s" end="2s"/></tt>`,
+					Duration.secs(1),
+					warned,
+					Ttml.document,
+				),
+			).toBe(false);
+			expect(calls).toHaveLength(0);
+
+			expect(ingestTtml(s, "<not ttml/>", Duration.secs(1), warned, Ttml.document)).toBe(false);
+			expect(ingestTtml(s, "<still not/>", Duration.secs(2), warned, Ttml.document)).toBe(false);
 			expect(calls).toHaveLength(1);
 			expect(warned.refused).toBe(true);
+
+			expect(ingestTtml(s, region(80, 0), Duration.secs(10), warned, Ttml.document)).toBe(true);
+			expect(ingestTtml(s, region(80, 0), Duration.secs(11), warned, Ttml.document)).toBe(true);
+			expect(calls).toHaveLength(2);
+			expect(warned.skew).toBe(true);
 		} finally {
 			console.warn = warn;
 		}
-	});
-});
-
-describe("documentSpan", () => {
-	const frame = Duration.secs(10);
-
-	test("places a document with no timed body at its frame, as an empty span", () => {
-		expect(documentSpan({ cues: [] }, frame)).toEqual({ start: 10, end: 10, skewed: false });
-	});
-
-	test("reports a body far from its frame timestamp as skewed", () => {
-		expect(documentSpan({ start: Duration.secs(10.5), end: Duration.secs(11), cues: [] }, frame).skewed).toBe(
-			false,
-		);
-		expect(documentSpan({ start: Duration.secs(0), end: Duration.secs(1), cues: [] }, frame)).toEqual({
-			start: 0,
-			end: 1,
-			skewed: true,
-		});
 	});
 });
 
@@ -488,10 +386,12 @@ describe("Renderer", () => {
 			container.set({} as HTMLElement);
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
-			// A ttml rendition renders, so it holds its delay too.
+			// A ttml rendition renders, so it holds both its catalog jitter (fragment span) and delay.
 			const loc = { kind: "loc" } as const;
-			config.set({ format: "ttml", role: "caption", container: loc, delay: u53(500) });
-			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(500)));
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(400) });
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(400)));
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(400), delay: u53(500) });
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(900)));
 			// Nor does a rendition it cannot render, for its format or its container.
 			const events = { kind: "unknown", raw: { kind: "eventtimeline" } } as const;
 			for (const [format, container] of [
@@ -635,20 +535,30 @@ describe("Renderer", () => {
 		}
 	});
 
-	test("draws each ttml object's cues while its group is still open", async () => {
+	test("draws each ttml object's cues while its group is still open and skips no-op commits", async () => {
 		const { drawn, open, close } = subscribed("ttml");
+		const warn = console.warn;
+		console.warn = () => {};
 		try {
 			const doc = (begin: number, text: string) =>
 				`<tt xmlns="http://www.w3.org/ns/ttml"><body begin="${begin}s" end="${begin + 0.4}s"><p>${text}</p></body></tt>`;
 			const group = open(0);
 			group.push(object(doc(0, "one")));
 			await settle();
-			expect(drawn.at(-1)).toEqual(["one"]);
+			expect(drawn).toEqual([["one"]]);
+
+			// Empty, refused, and oversized payloads must not trigger redundant changeTrack commits.
+			group.push(object(""));
+			group.push(object("<not ttml/>"));
+			group.push(object("x".repeat(Ttml.MAX_LENGTH + 1)));
+			await settle();
+			expect(drawn).toEqual([["one"]]);
 
 			group.push(object(doc(0.4, "two")));
 			await settle();
-			expect(drawn.at(-1)).toEqual(["one", "two"]);
+			expect(drawn).toEqual([["one"], ["one", "two"]]);
 		} finally {
+			console.warn = warn;
 			close();
 		}
 	});

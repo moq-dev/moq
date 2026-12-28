@@ -17,6 +17,7 @@
 import { Duration } from "@moq/clock";
 import { VTTCue, VTTRegion } from "media-captions";
 import * as Xml from "./ttml/xml.ts";
+import { colorClass } from "./vtt.ts";
 
 const TTML = "http://www.w3.org/ns/ttml";
 const PARAMETER = "http://www.w3.org/ns/ttml#parameter";
@@ -57,6 +58,10 @@ export const MAX_RUNS = 256;
 
 /** The most characters of text (UTF-16 code units) one cue keeps; the rest is cut. */
 export const MAX_TEXT = 4096;
+
+// Total segment inspections allowed across all timed-paragraph intervals in one document, so a
+// paragraph with hundreds of timed spans and thousands of segments stays bounded on the main thread.
+const MAX_INTERVAL_STEPS = 2 * MAX_CUES * (2 * MAX_CUES);
 
 /**
  * The longest styling or style-reference value read, in characters; a longer one is ignored. An
@@ -191,6 +196,7 @@ class Decoder {
 	// A region tts:display="none" removes stays here, undisplayed, so its content draws nowhere.
 	#regions = new Map<string, { region: VTTRegion; look: Look; displayed: boolean }>();
 	#cues: Pending[] = [];
+	#intervalSteps = 0;
 	// Font sizes in cells: ttp:cellResolution's rows, IMSC's default 1c being the default size.
 	#rows: number;
 
@@ -274,9 +280,9 @@ class Decoder {
 		region.viewportAnchorX = origin[0];
 		region.viewportAnchorY = origin[1] + (extent[1] * anchor) / 100;
 		// TTML region ids are scoped to their document, and media-captions keys region elements by
-		// id, so the id carries the geometry: documents repeating a region share one element, and a
-		// reused id with another layout gets its own.
-		region.id = `${id}@${[extent[0], extent[1], origin[0], origin[1], anchor].join(",")}`;
+		// id, so key purely by geometry: documents repeating a layout share one element, a reused id
+		// with another layout gets its own, and no untrusted xml:id string reaches VTTRegion.id.
+		region.id = `r@${[extent[0], extent[1], origin[0], origin[1], anchor].join(",")}`;
 		// The writing mode is a region's, and sets the direction and orientation of the text in it.
 		const mode = writing(attrs.get(`{${STYLING}}writingMode`));
 		this.#regions.set(id, {
@@ -330,17 +336,19 @@ class Decoder {
 		const edges = new Set([scope.begin, scope.end]);
 		for (const segment of segments) edges.add(segment.begin).add(segment.end);
 		const sorted = [...edges].filter((t) => t >= scope.begin && t <= scope.end).sort((a, b) => a - b);
-		// Each interval scans every segment, so bound the intervals before cutting, blank ones included.
-		if (sorted.length - 1 > 2 * MAX_CUES) throw new Error(`TTML paragraph has more than ${2 * MAX_CUES} intervals`);
+		// Each interval scans every segment, so bound both interval count and total work before cutting.
+		const intervals = sorted.length - 1;
+		if (intervals > 2 * MAX_CUES) throw new Error(`TTML paragraph has more than ${2 * MAX_CUES} intervals`);
+		this.#intervalSteps += intervals * segments.length;
+		if (this.#intervalSteps > MAX_INTERVAL_STEPS) {
+			throw new Error(`TTML document exceeds ${MAX_INTERVAL_STEPS} interval segment steps`);
+		}
 		const { textAlign, direction, vertical } = scope.style;
 		// A paragraph's background paints behind its text, under any span's own.
 		const background = scope.background;
 		for (let i = 0; i + 1 < sorted.length; i++) {
 			const [start, end] = [sorted[i], sorted[i + 1]];
-			const runs = merge(
-				segments.filter((s) => s.begin <= start && s.end >= end),
-				background,
-			);
+			const runs = merge(segments, start, end, background);
 			if (!runs.some((run) => run.text.trim())) continue;
 			if (this.#cues.length >= MAX_CUES) throw new Error(`TTML document has more than ${MAX_CUES} cues`);
 			this.#cues.push({
@@ -730,11 +738,21 @@ function defined(style: Look): Look | undefined {
 	return Object.keys(out).length ? out : undefined;
 }
 
-// Draw segments as runs, joining neighbors that draw the same, so a cue holds as few runs as its
-// styling needs. `background` paints behind a run without its own.
-function merge(segments: Segment[], background: string | undefined): Run[] {
+// Draw segments active over `[start, end)` as runs, joining neighbors that draw the same, so a cue
+// holds as few runs as its styling needs. `background` paints behind a run without its own. Caps
+// merged text early (with headroom for whitespace trimming) so oversized segments are bounded before
+// `trim` and `bound`.
+function merge(segments: Segment[], start: number, end: number, background: string | undefined): Run[] {
 	const out: Run[] = [];
-	for (const { text, style, preserve } of segments) {
+	const maxChars = 2 * MAX_TEXT;
+	let chars = 0;
+	for (const segment of segments) {
+		if (segment.begin > start || segment.end < end) continue;
+		const { style, preserve } = segment;
+		let text = segment.text;
+		if (chars >= maxChars) break;
+		if (chars + text.length > maxChars) text = text.slice(0, maxChars - chars);
+		chars += text.length;
 		const next = flat(text, style, background);
 		if (preserve) next.preserve = true;
 		const last = out.at(-1);
@@ -774,15 +792,21 @@ function trim(runs: Run[]): Run[] {
 	const out = runs.map((r) => (r.preserve ? { ...r } : { ...r, text: r.text.replace(/ *\n */g, "\n") }));
 	// Collapsing ran per text node, so a space run can still straddle two of them, or a span's end.
 	for (const r of out) if (!r.preserve) r.text = r.text.replace(/ {2,}/g, " ");
-	for (let i = 1; i < out.length; i++) {
-		const [prev, cur] = [out[i - 1], out[i]];
-		if (!cur.preserve && /[ \n]$/.test(prev.text)) cur.text = cur.text.replace(/^ +/, "");
-		if (!prev.preserve && cur.text.startsWith("\n")) prev.text = prev.text.replace(/ +$/, "");
+	let prev: Run | undefined;
+	for (const cur of out) {
+		if (!cur.text) continue;
+		if (prev) {
+			if (!cur.preserve && /[ \n]$/.test(prev.text)) cur.text = cur.text.replace(/^ +/, "");
+			if (!cur.text) continue;
+			if (!prev.preserve && cur.text.startsWith("\n")) prev.text = prev.text.replace(/ +$/, "");
+		}
+		if (cur.text) prev = cur;
 	}
-	const [first, last] = [out[0], out.at(-1)];
+	const nonempty = out.filter((r) => r.text);
+	const [first, last] = [nonempty[0], nonempty.at(-1)];
 	if (first && !first.preserve) first.text = first.text.replace(/^ +/, "");
 	if (last && !last.preserve) last.text = last.text.replace(/ +$/, "");
-	return out.filter((r) => r.text);
+	return nonempty.filter((r) => r.text);
 }
 
 // A cue's runs cut to MAX_RUNS and MAX_TEXT, since a document is untrusted.
@@ -840,7 +864,7 @@ function toCue(pending: Pending): VTTCue {
 		if (run.bold) body = `<b>${body}</b>`;
 		const color = !fg.same && run.color ? CLASSES[opaque(run.color)] : undefined;
 		const fill = !bg.same && run.backgroundColor ? CLASSES[opaque(run.backgroundColor)] : undefined;
-		const classes = [color, fill && `bg_${fill}`].filter(Boolean);
+		const classes = [color && colorClass(color), fill && colorClass(fill, true)].filter(Boolean);
 		if (classes.length) body = `<c.${classes.join(".")}>${body}</c>`;
 		text += body;
 	}
@@ -849,7 +873,7 @@ function toCue(pending: Pending): VTTCue {
 	const style: Record<string, string> = {};
 	if (fg.same && fg.value) style["--cue-color"] = fg.value;
 	if (bg.same && bg.value) style["--cue-bg-color"] = bg.value;
-	if (size.same && size.value !== undefined && Number.isFinite(size.value) && size.value > 0) {
+	if (size.same && size.value !== undefined && Number.isFinite(size.value) && size.value >= 0) {
 		// The overlay's height, which media-captions sets on it, keeps the size relative to the video.
 		style["font-size"] = `calc(var(--overlay-height) * ${size.value} / 100)`;
 		style["--cue-line-height"] = "1.2em";
@@ -864,11 +888,11 @@ function toCue(pending: Pending): VTTCue {
 	return cue;
 }
 
-// The first region a descendant element names, in document order. A paragraph whose spans name
+// The first region a descendant TTML element names, in document order. A paragraph whose spans name
 // different regions draws in the first one only, a simplification: ffmpeg writes one region.
 function descendantRegion(element: Xml.Element): string | undefined {
 	for (const node of element.children) {
-		if (typeof node === "string") continue;
+		if (typeof node === "string" || node.namespace !== TTML) continue;
 		const region = node.attributes.get("region") ?? descendantRegion(node);
 		if (region !== undefined) return region;
 	}

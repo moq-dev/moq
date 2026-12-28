@@ -83,8 +83,12 @@ describe("timing", () => {
 });
 
 describe("text", () => {
-	it("collapses a space run that spans merged spans", () => {
+	it("collapses a space run that spans merged or styled space-only spans", () => {
 		expect(texts(tt(`<p begin="0s" end="1s">Hello <span> world</span></p>`))[0].text).toBe("Hello world");
+		expect(texts(tt(`<p begin="0s" end="1s">A <span tts:fontWeight="bold"> </span> B</p>`))[0].text).toBe("A B");
+		expect(texts(tt(`<p begin="0s" end="1s">A <span tts:fontWeight="bold"> </span><br/>B</p>`))[0].text).toBe(
+			"A\nB",
+		);
 	});
 
 	it("collapses whitespace, breaks lines on br, and keeps markup in text as text", () => {
@@ -128,8 +132,10 @@ describe("text", () => {
 		expect(texts(shown)[0].text).toBe("shown");
 	});
 
-	it("ignores elements outside the TTML namespace", () => {
-		const doc = tt(`<p begin="0s" end="1s">kept<x:image xmlns:x="urn:example">dropped</x:image></p>`);
+	it("ignores elements outside the TTML namespace, including during region selection", () => {
+		const doc = tt(
+			`<p begin="0s" end="1s">kept<x:image xmlns:x="urn:example" region="missing">dropped</x:image></p>`,
+		);
 		expect(texts(doc)[0].text).toBe("kept");
 	});
 
@@ -169,9 +175,12 @@ describe("styles", () => {
 			viewportAnchorY: 5,
 		});
 		expect(cue.align).toBe("left");
-		// The shared background goes on the cue box; the colors differ, so each is a color class.
+		// The shared background goes on the cue box; the colors differ, so each is a CSP-safe color class.
 		expect(cue.style).toEqual({ "--cue-bg-color": "#000000c0" });
-		expect(cue.text).toBe("<c.yellow><b>A </b></c><c.red><b><i>b</i></b></c>");
+		expect(cue.text).toBe("<c.moq-c-yellow><b>A </b></c><c.moq-c-red><b><i>b</i></b></c>");
+		expect(renderVTTCueString(cue)).toBe(
+			'<span class="moq-c-yellow"><b>A </b></span><span class="moq-c-red"><b><i>b</i></b></span>',
+		);
 	});
 
 	it("draws a style every run shares on the cue box, in any CSS color", () => {
@@ -191,7 +200,7 @@ describe("styles", () => {
 	it("finds the WebVTT color class for every opaque spelling of a color", () => {
 		for (const red of ["red", "#FF0000", "#ff0000ff", "rgb(255,0,0)", "rgba(255,0,0,255)"]) {
 			const [cue] = cues(tt(`<p begin="0s" end="1s">a<span tts:color="${red}">b</span></p>`));
-			expect(cue.text).toBe("a<c.red>b</c>");
+			expect(cue.text).toBe("a<c.moq-c-red>b</c>");
 		}
 		// A translucent color is not the class's color.
 		const [translucent] = cues(tt(`<p begin="0s" end="1s">a<span tts:color="#ff000080">b</span></p>`));
@@ -202,7 +211,7 @@ describe("styles", () => {
 		const [cue] = cues(tt(`<p begin="0s" end="1s">a <span tts:color="red" tts:fontFamily="serif">b</span></p>`));
 		// Neither the color nor the family is on every run, so neither goes on the cue box.
 		expect(cue.style).toBeUndefined();
-		expect(cue.text).toBe("a <c.red>b</c>");
+		expect(cue.text).toBe("a <c.moq-c-red>b</c>");
 	});
 
 	it("anchors a region by the edge its display alignment grows from", () => {
@@ -321,7 +330,7 @@ describe("styles", () => {
 				`<p begin="0s" end="1s"><span tts:backgroundColor="black">a <span tts:backgroundColor="red">b</span></span></p>`,
 			),
 		);
-		expect(cue.text).toBe("<c.bg_black>a </c><c.bg_red>b</c>");
+		expect(cue.text).toBe("<c.moq-c-bg-black>a </c><c.moq-c-bg-red>b</c>");
 	});
 
 	it("drops colors TTML does not define instead of passing them to CSS", () => {
@@ -335,9 +344,9 @@ describe("styles", () => {
 		expect(texts(tt(`<p begin="0s" end="1s" region="missing">unknown</p>`, head))).toEqual([]);
 	});
 
-	it("places a paragraph in the region its span names, as ffmpeg writes it", () => {
+	it("places a paragraph in the region its span names, as ffmpeg writes it, keyed by geometry only", () => {
 		const [cue] = cues(tt(`<div><p begin="0s" end="1s"><span region="top">Caption</span></p></div>`, head));
-		expect(cue.region?.id).toStartWith("top@");
+		expect(cue.region?.id).toBe("r@80,20,10,5,0");
 		expect(cue.align).toBe("left");
 	});
 
@@ -392,9 +401,11 @@ describe("styles", () => {
 		expect(cue.style?.["font-size"]).toBe("calc(var(--overlay-height) * 5 / 100)");
 	});
 
-	it("sizes fonts in cells, and drops a size that differs within a cue", () => {
+	it("sizes fonts in cells, keeps explicit zero size, and drops a size that differs within a cue", () => {
 		const [shared] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="2c">a</p>`, "", 'ttp:cellResolution="32 10"'));
 		expect(shared.style?.["font-size"]).toBe("calc(var(--overlay-height) * 20 / 100)");
+		const [zero] = cues(tt(`<p begin="0s" end="1s" tts:fontSize="0c">hidden</p>`));
+		expect(zero.style?.["font-size"]).toBe("calc(var(--overlay-height) * 0 / 100)");
 		const [mixed] = cues(tt(`<p begin="0s" end="1s">a<span tts:fontSize="50%">b</span></p>`));
 		expect(mixed.style).toBeUndefined();
 	});
@@ -487,6 +498,15 @@ describe("refusals", () => {
 			Array.from({ length: n }, (_, i) => `<span begin="${i}s" end="${i + 1}s"> </span>`).join("");
 		expect(cues(tt(`<p begin="0s" end="${2 * MAX_CUES}s">${blanks(2 * MAX_CUES)}</p>`))).toEqual([]);
 		refuses(tt(`<p begin="0s" end="${2 * MAX_CUES + 1}s">${blanks(2 * MAX_CUES + 1)}</p>`), /intervals/);
+	});
+
+	it("refuses a timed paragraph whose interval-by-segment work exceeds the bound", () => {
+		const timed = Array.from(
+			{ length: 2 * MAX_CUES },
+			(_, i) => `<span begin="${i}s" end="${i + 1}s"> </span>`,
+		).join("");
+		const extra = "<span> </span>".repeat(100);
+		refuses(tt(`<p begin="0s" end="${2 * MAX_CUES}s">${timed}${extra}</p>`), /interval segment steps/);
 	});
 
 	it("refuses a document over its length, element, depth, or cue bounds", () => {

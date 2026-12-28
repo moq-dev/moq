@@ -1583,6 +1583,7 @@ async fn ttml_samples_become_timed_text_with_source_metadata() {
 	assert_eq!(config.format, ::hang::catalog::TextFormat::Ttml);
 	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(config.label.as_deref(), Some("English captions"));
+	assert_eq!(config.jitter, Some(std::time::Duration::from_secs(4)));
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_000);
 	assert_eq!(
 		&frame.payload[..],
@@ -1874,4 +1875,60 @@ async fn partial_finish_discards_held_ttml_cue_and_ends_text_track_cleanly() {
 		frames.push(frame.timestamp.as_millis().unwrap());
 	}
 	assert_eq!(frames, [100_000]);
+}
+
+/// Text tracks declare their first fragment's span as catalog `jitter` (static once declared),
+/// including durationless samples once the next fragment ends them, and honor `with_jitter`.
+#[tokio::test(start_paused = true)]
+async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
+	let doc = || TTML.as_bytes().to_vec();
+	let text_jitter =
+		|catalog: &moq_mux::catalog::Producer| catalog.snapshot().text.renditions.values().next().unwrap().jitter;
+
+	// Durationed: first fragment declares its span; a later, longer fragment keeps the catalog static.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[doc()], 1000)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1000)));
+		importer.decode(&webvtt_fragment(1000, &[doc()], 3000)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1000)));
+	}
+
+	// Durationless: resolved when the next fragment's `tfdt` ends the held sample, static thereafter.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(1500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1500)));
+		importer.decode(&webvtt_fragment(4500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1500)));
+	}
+
+	// `with_jitter` acts as a floor on text tracks too, while a longer first fragment still raises it.
+	for (fragment_ms, expected_ms) in [(1000, 2500), (4000, 4000)] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve())
+			.with_jitter(std::time::Duration::from_millis(2500));
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[doc()], fragment_ms)).unwrap();
+		assert_eq!(
+			text_jitter(&catalog),
+			Some(std::time::Duration::from_millis(expected_ms)),
+			"fragment_ms: {fragment_ms}"
+		);
+	}
 }

@@ -48,6 +48,8 @@ pub(super) struct Track {
 	pub held: Option<Held>,
 	/// The held sample a later fragment ended, published once that fragment is validated.
 	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
+	/// Whether the catalog already carries this track's initial fragment span.
+	pub jitter_declared: bool,
 }
 
 /// The largest text sample held across fragments for its duration: one per track stays within
@@ -143,6 +145,41 @@ impl Track {
 		Ok(samples)
 	}
 
+	/// The media span covered by a fragment's samples: how late its earliest cue arrives behind
+	/// its timestamp once the fragment finishes muxing.
+	pub fn jitter(samples: &[Sample]) -> crate::Result<Option<std::time::Duration>> {
+		let Some(first) = samples.first() else {
+			return Ok(None);
+		};
+		let mut earliest = first.timestamp;
+		let mut end = earliest;
+		for sample in samples {
+			if sample.timestamp < earliest {
+				earliest = sample.timestamp;
+			}
+			let reach = match sample.duration {
+				Some(duration) => sample.timestamp.checked_add(duration)?,
+				None => sample.timestamp,
+			};
+			end = crate::container::later(end, reach);
+		}
+		let span: std::time::Duration = end.checked_sub(earliest)?.try_into()?;
+		Ok((!span.is_zero()).then_some(span))
+	}
+
+	/// Record a fragment's media span on the estimator, and advertise it in the catalog once.
+	pub fn observe_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		if jitter.is_zero() {
+			return Ok(());
+		}
+		self.producer.reorder(jitter);
+		if !self.jitter_declared {
+			self.producer.raise_jitter(jitter)?;
+			self.jitter_declared = true;
+		}
+		Ok(())
+	}
+
 	/// Publish a sample whose bytes have arrived, or hold an unended one until it is ended.
 	///
 	/// A sample without cues is dropped: ffmpeg writes empty documents that overlap the next cue.
@@ -214,12 +251,17 @@ impl Track {
 		if self.published_end.is_some_and(|end| sample.dts < end) {
 			return Err(Error::InvalidSubtitle("subtitle sample overlaps the previous one").into());
 		}
+		let end = sample.timestamp.checked_add(duration)?;
+		let payload = self.render(sample, end, data)?;
+		// A durationless sample only learns its span when the next fragment ends it; record and
+		// declare that span once its document has validated.
+		if sample.duration.is_none() {
+			self.observe_jitter(std::time::Duration::try_from(duration)?)?;
+		}
 		if self.discontinuity {
 			self.producer.discontinuity()?;
 			self.discontinuity = false;
 		}
-		let end = sample.timestamp.checked_add(duration)?;
-		let payload = self.render(sample, end, data)?;
 		self.producer.write(crate::container::Frame {
 			timestamp: sample.timestamp,
 			decode: None,

@@ -6,8 +6,17 @@ const TAGS = new Set(["b", "i", "u", "c", "ruby", "rt"]);
 
 // Prefix the WebVTT colors so media-captions emits classes instead of inline styles.
 const COLORS = new Set(["white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black"]);
+
+/** The CSP-safe class name for a WebVTT default color, styled by {@link COLOR_CSS}. @internal */
+export function colorClass(color: string, background = false): string {
+	return background ? `moq-c-bg-${color}` : `moq-c-${color}`;
+}
+
 export const COLOR_CSS = [...COLORS]
-	.map((color) => `.moq-c-${color} { color: ${color}; } .moq-c-bg-${color} { background-color: ${color}; }`)
+	.map(
+		(color) =>
+			`.${colorClass(color)} { color: ${color}; } .${colorClass(color, true)} { background-color: ${color}; }`,
+	)
 	.join("\n");
 
 function colorClasses(classes: string[]): string {
@@ -15,8 +24,9 @@ function colorClasses(classes: string[]): string {
 	let foreground = "";
 	let background = "";
 	for (const name of classes) {
-		if (COLORS.has(name)) foreground = `.moq-c-${name}`;
-		else if (name.startsWith("bg_") && COLORS.has(name.slice(3))) background = `.moq-c-bg-${name.slice(3)}`;
+		if (COLORS.has(name)) foreground = `.${colorClass(name)}`;
+		else if (name.startsWith("bg_") && COLORS.has(name.slice(3)))
+			background = `.${colorClass(name.slice(3), true)}`;
 	}
 	return foreground + background;
 }
