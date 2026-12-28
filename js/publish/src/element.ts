@@ -63,18 +63,18 @@ const OBSERVED = [
 ] as const;
 
 /** The built-in capture sources selectable via the `source` attribute. */
-export type SourceType = "camera" | "screen" | "file";
+export type SourceType = "camera" | "microphone" | "screen" | "file";
 
 /**
  * When to announce the broadcast. Nobody can see or subscribe to it until it is announced.
  *
- * `always` announces immediately, and `source` waits until media is actually being captured. A camera source waits for every enabled track, so a refused microphone
+ * `source` waits until media is actually being captured. A camera source waits for every enabled track, so a refused microphone
  * cannot advertise a partial broadcast. `source` also waits until every captured track's config
  * resolves or fails, so a subscriber's first catalog lists every rendition. Defaults to `source`.
  * To keep a broadcast out of discovery, give it a hidden name with a `.`-prefixed path segment
  * instead; it is still subscribable by name.
  */
-export type AnnounceMode = "always" | "source";
+export type AnnounceMode = "source";
 
 /**
  * Whether to publish video: `always` (the default) or `never`. Shares `<moq-watch visible>`'s
@@ -103,14 +103,14 @@ function parseBoolean(value: string | null): boolean {
 
 function parseSource(value: string | null): SourceType | undefined {
 	if (value === null) return undefined;
-	if (value === "camera" || value === "screen" || value === "file") return value;
-	throw invalidAttribute("source", value, '"camera", "screen", or "file"');
+	if (value === "camera" || value === "microphone" || value === "screen" || value === "file") return value;
+	throw invalidAttribute("source", value, '"camera", "microphone", "screen", or "file"');
 }
 
 function parseAnnounce(value: string | null): AnnounceMode {
 	if (value === null) return "source";
-	if (value === "source" || value === "always") return value;
-	throw invalidAttribute("announce", value, '"source" or "always"');
+	if (value === "source") return value;
+	throw invalidAttribute("announce", value, '"source"');
 }
 
 function parseVisible(value: string | null): Visible {
@@ -155,9 +155,9 @@ export default class MoqPublish extends HTMLElement {
 	 * attribute/property accessors read and write these directly (e.g. effect.get(el.controls.source)).
 	 */
 	readonly controls = {
-		/** The input to publish: a device or screen, a file, or undefined for none. */
+		/** The input to publish: a camera, microphone, screen, file, or undefined for none. */
 		source: new Signal<SourceType | File | undefined>(undefined),
-		/** When to advertise the broadcast: always, or only once a source is live. */
+		/** When to advertise the broadcast: once a source is live. */
 		announce: new Signal<AnnounceMode>("source"),
 		/** Whether to publish a stats track named in the catalog. */
 		stats: new Signal(false),
@@ -647,6 +647,21 @@ export default class MoqPublish extends HTMLElement {
 
 			effect.cleanup(() => {
 				video.close();
+				audio.close();
+			});
+
+			return;
+		}
+
+		if (source === "microphone") {
+			const audio = new Source.Microphone({ enabled: this.#audioCapture, device: { enabled: this.#enabled } });
+
+			effect.set(this.#sources.audio, audio);
+			effect.run((nested) => {
+				nested.set(this.#audioSource, nested.get(audio.out.source)?.audio);
+			});
+
+			effect.cleanup(() => {
 				audio.close();
 			});
 

@@ -28,12 +28,12 @@ Browser media publisher: captures camera, microphone, screen, or file, encodes w
 | Attribute | Purpose |
 | --- | --- |
 | `url`, `name` | Relay URL and broadcast name. Set `el.connection = sharedConnection` when authentication or token rotation is needed. |
-| `source` | `"camera"`, `"screen"`, or `"file"`. |
+| `source` | `"camera"`, `"microphone"`, `"screen"`, or `"file"`. |
 | `muted`, `visible` | Pause audio (`muted`) or video (`visible="never"`). Muted microphones stay subscribed so viewers hear comfort noise and instant unmute. |
 | `idle` | `"hold"` (default: keep camera/mic open for instant resume) or `"release"` (close devices when muted/hidden). |
 | `preview` | `"source"` (default) shows the captured video. `"none"` hides the preview. File previews require a nested `<canvas>`. |
 | `backend` | Canvas preview renderer (`"auto"`, `"webgpu"`, `"2d"`); see [WebGPU or Canvas2D](/lib/js/watch#webgpu-or-canvas2d). |
-| `announce` | `"source"` (default: announce once media is live) or `"always"`. |
+| `announce` | `"source"` (default: announce once media is live). Camera and microphone sources stay announced across capture gaps while selected. |
 | `versions` | Comma-separated protocol version override. |
 | `stats`, `echo-path` | Publish publisher stats (`stats.json`), and solicit viewer [feedback](/concept/stats#media-reports) under this relative path. `echo-path` is deprecated: 0.23.0 replaces it with `feedback-path`. |
 

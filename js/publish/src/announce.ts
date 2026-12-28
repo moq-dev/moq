@@ -26,8 +26,8 @@ export interface Props {
 // In `source` mode the first announce also waits until every enabled, captured track settles. The
 // broadcast serves no catalog until it is announced, so its first snapshot lists every rendition: a
 // one-shot consumer (export, HLS, a recording) can't reinitialize for a track that joins later. Once
-// a camera broadcast is announced it stays announced while that camera stays selected and connected,
-// so a capture gap (a device swap, mute, or retry) only edits the catalog.
+// a camera or microphone broadcast is announced it stays announced while that source stays selected
+// and connected, so a capture gap (a device swap, mute, or retry) only edits the catalog.
 export function run(effect: Effect, announcing: Signal<boolean>, props: Props): void {
 	// The source the current announcement was made for; switching to another source must earn its own.
 	let latched: SourceType | File | undefined;
@@ -37,9 +37,11 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 		const source = effect.get(props.source);
 		const videoEnabled = effect.get(props.video.enabled);
 		const audioEnabled = effect.get(props.audio.enabled);
-		// A muted or hidden track keeps capturing but publishes nothing, so it counts as absent.
+		// A muted or hidden track keeps capturing but publishes nothing, so it counts as absent. A
+		// microphone is special because its capture is also the source that earns the announcement.
 		const video = videoEnabled && effect.get(props.video.source) !== undefined;
-		const audio = audioEnabled && effect.get(props.audio.source) !== undefined;
+		const audioSource = effect.get(props.audio.source) !== undefined;
+		const audio = (audioEnabled || source === "microphone") && audioSource;
 
 		const error = startupError(source, latched, videoEnabled, () => effect.get(props.camera));
 		if (error) props.onStartupError(error);
@@ -73,12 +75,14 @@ export function gate(
 ) {
 	const { videoEnabled, audioEnabled, video, audio, settled } = tracks;
 	const camera = source === "camera";
+	const microphone = source === "microphone";
 	// Wait for every enabled camera track so denied permission cannot advertise a partial broadcast.
-	const ready = !camera || ((!videoEnabled || video) && (!audioEnabled || audio));
+	// A microphone's captured track remains part of the gate while muted, so a held microphone can
+	// announce once its catalog rendition settles even though it sends no audio frames.
+	const ready = camera ? (!videoEnabled || video) && (!audioEnabled || audio) : true;
 	const live = (video || audio) && ready;
-	const active = source !== undefined && (camera || live);
+	const active = source !== undefined && (camera || microphone || live);
 
-	const announced = mode === "always" || (mode === "source" && active && (latched === source || (live && settled)));
-	// "always" can advertise an empty broadcast before any camera has opened.
+	const announced = mode === "source" && active && (latched === source || (live && settled));
 	return { announced, latched: announced && (live || latched === source) ? source : undefined };
 }

@@ -320,6 +320,97 @@ test("the replaced invisible attribute suspends the element", async () => {
 	}
 });
 
+function installMicrophoneCapture() {
+	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+	const stop = mock(() => {});
+	const track = Object.assign(new EventTarget(), {
+		stop,
+		getSettings: () => ({ deviceId: "microphone" }),
+		readyState: "live",
+	});
+	const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+	let videoCalls = 0;
+	let audioCalls = 0;
+	const devices = Object.assign(new EventTarget(), {
+		enumerateDevices: async () => [],
+		getUserMedia: (constraints: MediaStreamConstraints) => {
+			if (constraints.video) videoCalls++;
+			if (constraints.audio) audioCalls++;
+			return Promise.resolve(stream);
+		},
+	});
+	Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: devices });
+	return {
+		get videoCalls() {
+			return videoCalls;
+		},
+		get audioCalls() {
+			return audioCalls;
+		},
+		stop,
+		[Symbol.dispose]() {
+			if (original) Object.defineProperty(navigator, "mediaDevices", original);
+			else Reflect.deleteProperty(navigator, "mediaDevices");
+		},
+	};
+}
+
+test("microphone source parses and captures audio without constructing a camera", async () => {
+	using media = installMicrophoneCapture();
+	const el = new MoqPublish();
+	const reflect = spyOn(el, "setAttribute");
+	try {
+		el.connectedCallback();
+		await settle();
+		el.source = "microphone";
+		el.visible = "always";
+		el.idle = "hold";
+		el.muted = true;
+		await settle();
+		await settle();
+
+		expect(el.source).toBe("microphone");
+		expect(reflect).toHaveBeenCalledWith("source", "microphone");
+		expect(el.sources.video.peek()).toBeUndefined();
+		expect(el.sources.audio.peek()).toBeDefined();
+		expect(media.videoCalls).toBe(0);
+		expect(media.audioCalls).toBe(1);
+		expect(el.sources.audio.peek()?.out.state.peek().kind).toBe("live");
+		expect(el.audio.in.capture.peek()?.in.enabled.peek()).toBe(true);
+		expect(el.audio.muted.peek()).toBe(true);
+	} finally {
+		el.close();
+		reflect.mockRestore();
+	}
+});
+
+test("a muted microphone with idle release opens only after unmuting", async () => {
+	using media = installMicrophoneCapture();
+	const el = new MoqPublish();
+	try {
+		el.connectedCallback();
+		await settle();
+		el.source = "microphone";
+		el.idle = "release";
+		el.muted = true;
+		await settle();
+		await settle();
+		expect(media.audioCalls).toBe(0);
+		expect(el.sources.audio.peek()?.out.state.peek().kind).toBe("off");
+		expect(el.audio.in.capture.peek()?.in.enabled.peek()).toBe(false);
+
+		el.muted = false;
+		await settle();
+		await settle();
+		expect(media.audioCalls).toBe(1);
+		expect(el.sources.audio.peek()?.out.state.peek().kind).toBe("live");
+		expect(el.audio.in.capture.peek()?.in.enabled.peek()).toBe(true);
+		expect(media.videoCalls).toBe(0);
+	} finally {
+		el.close();
+	}
+});
+
 // The source picker blames the camera for a startup failure, so nothing else may count as one.
 test("a failed rendition is an error, but not a camera failure", async () => {
 	using connection = new FakeConnection();
@@ -436,6 +527,7 @@ function relay() {
 
 // The case #11957 asks for: one page-owned connection with renewing tokens behind several elements.
 test("a shared connection renews its credential across an expiry and outlives one element", async () => {
+	using _media = installMicrophoneCapture();
 	using server = relay();
 	const tokens = new Signal<readonly string[]>(["first"]);
 	const shared = new Moq.Connection({
@@ -451,9 +543,8 @@ test("a shared connection renews its credential across an expiry and outlives on
 		a.name = Moq.Path.from("a.hang");
 		b.name = Moq.Path.from("b.hang");
 		for (const el of [a, b]) {
-			el.visible = "never";
-			// Announce without a source, so the relay sees each broadcast across the redial.
-			el.announce = "always";
+			el.source = "microphone";
+			el.muted = true;
 			el.connection = shared;
 			el.connectedCallback();
 		}
