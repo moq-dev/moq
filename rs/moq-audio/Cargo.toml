@@ -102,7 +102,7 @@ oxideav-aac = "0.2.0"
 # Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
 # packet, and frame types it is driven with.
 oxideav-ac3 = "0.0.14"
-oxideav-core = "0.1.44"
+oxideav-core = "0.3.0"
 rand = { workspace = true }
 # Fixed-capacity SPSC rings keep buffer handoff lock-free on the capture
 # callback, and carry PCM into the playback mixer and the bus.

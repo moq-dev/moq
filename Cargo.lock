@@ -233,12 +233,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 
 [[package]]
-name = "arraydeque"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3231,28 +3225,24 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16c6e9e94c620692dd7700d819501bd7a7b0b180d797a1adacfd44f10d707bf6"
-dependencies = [
- "thiserror 2.0.24",
-]
+checksum = "8170607fbb5c41b196765679540e4430ff762ee453c55c15c0dea6ae4fa8e06b"
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.3"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6560d0673de7f6e942e9819feca96df08993f6ed72e95c6b224bee794eed517d"
+checksum = "66a670f381f619fb9d66dccd46d1ec95f30a4dcd9287fb27211da676da69b6da"
 dependencies = [
  "kodecs-h264",
- "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.6.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60af2b7c66db3ceb20b573784a94be8a68be0a849bd52905927e173863933c56"
+checksum = "075c106d1276d9e41eb8dbac175ab91aa3329809ef4737762c84b11e30a1e649"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -3261,39 +3251,33 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5b4ba30435567b425e9d7dc564cec47ef8eea92ab05d22df0799af054f894cb"
+checksum = "e3449f84ea7bc8a7031d140049652ae9a518ec19793ca5e7fc40501c986fa6bb"
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.6.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc08429bf955c0aa1da22ca63e31703d934e9e4553f2bc41e0b4ecbb6fe1e958"
+checksum = "80010647f7ba97ebcb804638e326f61a0061a2243523e337e143fe505bf17fb0"
 dependencies = [
- "byteorder",
  "bytes",
- "rand 0.10.5",
- "rind",
  "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "kodecs-srt"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d6216c1825125592fe15277e9eaeee4f0cd11c5d6c52f2da845fb7233cb71f2"
+checksum = "27387bb1cc367ba94ab6c0df39e3cb56292bc12b6d642fa294951b4fa12cea2e"
 dependencies = [
  "aes",
  "aes-kw",
- "array-init",
- "arraydeque",
  "bitflags 2.13.2",
  "bytes",
  "chacha20",
  "cipher",
  "ctr",
- "derive_more",
  "hmac",
  "pbkdf2",
  "rand 0.10.5",
@@ -3305,9 +3289,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4fed8c70621065cb6c928a9ad33034bfc4c90c62f4690da53456e6515c24030"
+checksum = "44b18bf39f8a1e1a2a3a488efed4a423e3eed3b945cbf5de63aba9383a0a88d6"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -3315,9 +3299,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.7.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261bbb629f30ba5083d345c677d9c9edee4ae9e77dd0b017092d5c885e539f52"
+checksum = "f771a970cc7e7993f6d6f99280dc85598fb4273e7bb9656152f4b8f1e829ff3f"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -3853,7 +3837,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "oxideav-aac",
  "oxideav-ac3",
- "oxideav-core",
+ "oxideav-core 0.3.0",
  "pipewire",
  "rand 0.10.5",
  "ringbuf",
@@ -5649,11 +5633,11 @@ dependencies = [
 
 [[package]]
 name = "oxideav-aac"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1aada053038f3d2c850df5a032f5faaa698f681e7163346d47368d116c0175d"
+checksum = "d2ff4abc0aee8e2a21a075a4a2b1bb12aa9fbde14e0343908effe4037c9f2baf"
 dependencies = [
- "oxideav-core",
+ "oxideav-core 0.3.0",
 ]
 
 [[package]]
@@ -5662,14 +5646,25 @@ version = "0.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dff32c802f901b355a6e20b08755c302bbd39ae21d4ee5d690fb1d08077edc3"
 dependencies = [
- "oxideav-core",
+ "oxideav-core 0.1.45",
 ]
 
 [[package]]
 name = "oxideav-core"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+checksum = "9eadbcf22a862034332b38b8a1fdf264474b04e7a3a85bf552a359e5b26988b8"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "955674e1e16afb39cbc6332076392acbcad6769b9662340bb084d06cb3a4c3ab"
 dependencies = [
  "bytemuck",
  "serde_json",
@@ -6112,7 +6107,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "web-transport-proto 0.6.4",
- "web-transport-trait",
+ "web-transport-trait 0.5.3",
 ]
 
 [[package]]
@@ -6141,7 +6136,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "web-transport-trait",
+ "web-transport-trait 0.6.0",
  "workspace-hack",
 ]
 
@@ -6461,7 +6456,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http",
+ "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8078,6 +8073,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tower-http"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
+dependencies = [
+ "async-compression",
+ "bitflags 2.13.2",
+ "bytes",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "percent-encoding",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
 name = "tower-layer"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8950,6 +8969,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-transport-trait"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e32505d93effcb380fbde9f7fd8ac7c4d764a607974259f8aa6777e30e3d078c"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "webm-iterable"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9668,7 +9696,7 @@ dependencies = [
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "tower",
- "tower-http",
+ "tower-http 0.7.1",
  "tracing",
  "tracing-core",
  "tracing-subscriber",
