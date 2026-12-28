@@ -129,8 +129,8 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let rgba = gradient(size, Format::Rgba8, 0);
 	let expected = reference(&rgba, size, color);
 	slot.owner_mut().upload(&rgba, None, 1);
-	// Slot contract: the upload submitted the release and signals this timeline.
-	let (frame, completion) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+	// SAFETY: the upload submitted the release and signals this timeline.
+	let (frame, completion) = unsafe { slot.publish(Timeline::new(1, 2).unwrap()) }.unwrap();
 
 	let converted = converter
 		.reserve()
@@ -232,8 +232,8 @@ async fn vulkan_cuda_convert_resize_encode() {
 		let ready = 2 * i + 1;
 		let bgra = gradient(size, Format::Bgra8, i as usize * 4);
 		slot.owner_mut().upload(&bgra, (i > 0).then_some(ready - 1), ready);
-		// Slot contract: the upload submitted the release and signals this timeline.
-		let (frame, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+		// SAFETY: the upload submitted the release and signals this timeline.
+		let (frame, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
 
 		let converted = converter
 			.reserve()
@@ -431,11 +431,13 @@ async fn vulkan_cuda_three_view_workload() {
 
 		for (slot, hd, small, signal) in &mut views {
 			let (frame, completion) = publish.measure(|| {
-				// Slot contract: this iteration's upload already submitted the release.
-				slot.take()
-					.unwrap()
-					.publish(Timeline::new(*signal, *signal + 1).unwrap())
-					.unwrap()
+				// SAFETY: this iteration's upload already submitted the release.
+				unsafe {
+					slot.take()
+						.unwrap()
+						.publish(Timeline::new(*signal, *signal + 1).unwrap())
+				}
+				.unwrap()
 			});
 
 			let converted = convert
@@ -588,8 +590,8 @@ async fn vulkan_cuda_auto_external_encode() {
 				(slot_frame > 0).then_some(ready - 1),
 				ready,
 			);
-			// Slot contract: the upload submitted the release and signals this timeline.
-			let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+			// SAFETY: the upload submitted the release and signals this timeline.
+			let (image, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
 			let timestamp = moq_net::Timestamp::from_micros(capture * 33_333).unwrap();
 			let frame = VideoFrame::new(timestamp, Surface::Vulkan(image));
 			for (encoder, decoder) in &mut renditions {
@@ -684,8 +686,8 @@ async fn vulkan_cuda_converter_opens_on_the_first_conversion() {
 		let ready = capture * 2 + 1;
 		slot.owner_mut()
 			.upload(&pixels, (capture > 0).then_some(ready - 1), ready);
-		// Slot contract: the upload submitted the release and signals this timeline.
-		let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+		// SAFETY: the upload submitted the release and signals this timeline.
+		let (image, completion) = unsafe { slot.publish(Timeline::new(ready, ready + 1).unwrap()) }.unwrap();
 		let timestamp = moq_net::Timestamp::from_micros((capture + 1) * 33_333).unwrap();
 		let frame = VideoFrame::new(timestamp, Surface::Vulkan(image.clone()));
 		for encoder in &mut renditions {

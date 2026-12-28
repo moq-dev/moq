@@ -249,7 +249,7 @@ With its default features on, `wgpu` compiles every backend.
 
 External Linux Vulkan producers construct `frame::vulkan::Slot` from exported
 memory and timeline FDs, an `Image` describing the exact Vulkan allocation,
-and a guard retaining the producer's allocation. The constructor
+and a guard retaining the producer's allocation. The unsafe constructor
 requires the original allocation size, memory type for opaque FDs, and
 matching image creation parameters. Before signalling ready, release ownership
 to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL` layout. Acquire it back in the same

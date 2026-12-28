@@ -96,9 +96,8 @@ impl Import {
 				)
 			};
 		};
-		// SAFETY: these are fresh command buffers, and Slot::publish's documented
-		// contract (not yet `unsafe`) requires the matching producer transfer
-		// before each semaphore signal.
+		// SAFETY: these are fresh command buffers, and Slot::publish attests the
+		// matching producer transfer before each semaphore signal.
 		unsafe {
 			acquire.record(|command| {
 				ownership(
@@ -121,9 +120,8 @@ impl Import {
 		}
 
 		let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-		// SAFETY: the device enabled timeline semaphores. Slot::new's documented
-		// contract (not yet `unsafe`) requires that the exported descriptor
-		// denotes a compatible timeline semaphore.
+		// SAFETY: the device enabled timeline semaphores. Slot::new attests that
+		// the exported descriptor denotes a compatible timeline semaphore.
 		unsafe {
 			let mut import = Self {
 				device: device.clone(),

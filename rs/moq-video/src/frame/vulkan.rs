@@ -197,7 +197,11 @@ impl<T: Send + Sync + 'static> Slot<T> {
 	/// and safely finish or cancel its own queued writes before destroying them.
 	/// An unread frame has no imported backend through which to wait for those
 	/// writes, so its failed completion releases the guard for producer teardown.
-	pub fn new(handles: Handles, image: Image, owner: T) -> Result<Self, Error> {
+	pub unsafe fn new(handles: Handles, image: Image, owner: T) -> Result<Self, Error> {
+		Self::validated(handles, image, owner)
+	}
+
+	fn validated(handles: Handles, image: Image, owner: T) -> Result<Self, Error> {
 		image.validate()?;
 		Ok(Self {
 			allocation: Arc::new(Allocation {
@@ -238,7 +242,11 @@ impl<T: Send + Sync + 'static> Slot<T> {
 	/// successful completion. Before reusing the slot, it must order an acquire
 	/// from `VK_QUEUE_FAMILY_EXTERNAL` after `complete`, with the same layouts
 	/// and subresource range. Failed completion permits only teardown.
-	pub fn publish(self, timeline: Timeline) -> Result<(Frame, Completion<T>), PublishError<T>> {
+	pub unsafe fn publish(self, timeline: Timeline) -> Result<(Frame, Completion<T>), PublishError<T>> {
+		self.publish_validated(timeline)
+	}
+
+	fn publish_validated(self, timeline: Timeline) -> Result<(Frame, Completion<T>), PublishError<T>> {
 		if timeline.complete <= timeline.ready || timeline.ready <= self.last_complete {
 			return Err(PublishError::new(
 				Error::Unsupported(format!(
@@ -536,9 +544,9 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) fn mock_frame(handles: Handles, image: Image) -> (Frame, Completion<()>) {
-	Slot::new(handles, image, ())
+	Slot::validated(handles, image, ())
 		.unwrap()
-		.publish(Timeline::new(1, 2).unwrap())
+		.publish_validated(Timeline::new(1, 2).unwrap())
 		.unwrap()
 }
 
@@ -563,7 +571,7 @@ mod unit_tests {
 
 	fn slot() -> Slot<()> {
 		let (memory, timeline) = UnixStream::pair().unwrap();
-		Slot::new(
+		Slot::validated(
 			Handles {
 				memory: memory.into(),
 				timeline: timeline.into(),
@@ -627,8 +635,8 @@ mod unit_tests {
 	fn validates_timeline_even_when_fields_are_set_directly() {
 		assert!(Timeline::new(4, 4).is_err());
 		assert!(Timeline::new(5, 4).is_err());
-		assert!(slot().publish(Timeline { ready: 4, complete: 4 }).is_err());
-		assert!(slot().publish(Timeline { ready: 0, complete: 1 }).is_err());
+		assert!(slot().publish_validated(Timeline { ready: 4, complete: 4 }).is_err());
+		assert!(slot().publish_validated(Timeline { ready: 0, complete: 1 }).is_err());
 	}
 
 	#[tokio::test]
@@ -642,7 +650,7 @@ mod unit_tests {
 		}
 		let released = Arc::new(AtomicUsize::new(0));
 		let (memory, timeline) = UnixStream::pair().unwrap();
-		let slot = Slot::new(
+		let slot = Slot::validated(
 			Handles {
 				memory: memory.into(),
 				timeline: timeline.into(),
@@ -651,7 +659,7 @@ mod unit_tests {
 			Guard(released.clone()),
 		)
 		.unwrap();
-		let (frame, mut completion) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
+		let (frame, mut completion) = slot.publish_validated(Timeline::new(1, 2).unwrap()).unwrap();
 		let held = frame.clone();
 		drop(frame);
 		assert_eq!(released.load(Ordering::SeqCst), 0);
@@ -673,7 +681,7 @@ mod unit_tests {
 				completion.complete(true);
 			}
 		}
-		let (frame, mut completion) = slot().publish(Timeline::new(1, 2).unwrap()).unwrap();
+		let (frame, mut completion) = slot().publish_validated(Timeline::new(1, 2).unwrap()).unwrap();
 		let imported = frame.import(|_| true, || Ok(Import)).unwrap();
 		let duplicate_handles = frame.handles().unwrap();
 		drop(duplicate_handles);
@@ -687,8 +695,12 @@ mod unit_tests {
 		assert!(completion.try_wait().unwrap().is_none());
 		drop(held);
 		let slot = completion.wait().await.unwrap();
-		let (_, completion) = slot.publish(Timeline::new(2, 3).unwrap()).err().unwrap().into_parts();
-		let (frame, completion) = completion.publish(Timeline::new(3, 4).unwrap()).unwrap();
+		let (_, completion) = slot
+			.publish_validated(Timeline::new(2, 3).unwrap())
+			.err()
+			.unwrap()
+			.into_parts();
+		let (frame, completion) = completion.publish_validated(Timeline::new(3, 4).unwrap()).unwrap();
 		assert!(Arc::ptr_eq(
 			&imported,
 			&frame.import::<Import>(|_| true, || panic!("reimported slot")).unwrap()
@@ -698,7 +710,7 @@ mod unit_tests {
 
 		// A device that cannot use the last import leaves its own in its place.
 		let slot = completion.wait().await.unwrap();
-		let (frame, _completion) = slot.publish(Timeline::new(5, 6).unwrap()).unwrap();
+		let (frame, _completion) = slot.publish_validated(Timeline::new(5, 6).unwrap()).unwrap();
 		let replaced = frame.import(|_| false, || Ok(Import)).unwrap();
 		assert!(!Arc::ptr_eq(&imported, &replaced));
 		assert!(Arc::ptr_eq(

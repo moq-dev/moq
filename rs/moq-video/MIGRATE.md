@@ -2,6 +2,19 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### `frame::vulkan::Slot::new` and `Slot::publish` are `unsafe` ([#14744](https://github.com/moq-dev/moq/pull/14744))
+
+Wrap each call in `unsafe` and uphold the contract in its `# Safety` section, which is unchanged:
+
+```rust
+// SAFETY: the handles are exports of this exact image, which `owner` keeps alive.
+let slot = unsafe { Slot::new(handles, image, owner) }?;
+// SAFETY: the image was released to VK_QUEUE_FAMILY_EXTERNAL before `ready`.
+let (frame, completion) = unsafe { slot.publish(timeline) }?;
+```
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))
