@@ -13,8 +13,9 @@ configured to open an extra path refuses to start.
 
 ## Plan
 
-Decisions are in the [epic](/quest/0.23/quic-multipath/README.md): mechanism
-here and policy in the application, Linux first, opt-in on both ends.
+The [0.23 multipath plan](https://github.com/moq-dev/moq/blob/6dc47d203b5d1cfecfa1ef238392960abd967406/quest/0.23/quic-multipath/README.md#plan)
+gives the driver control over paths and leaves interface selection to the
+application. Both ends opt in, and Linux opens extra paths first.
 
 Recommended:
 
@@ -38,8 +39,8 @@ Recommended:
 - The session handle follows the path lifecycle enum from the
   [path API](https://github.com/moq-dev/moq/pull/14764), and per-path stats
   join the session's stats beside the totals.
-- Every path reaches the relay that holds the connection, as the epic's
-  Plan lays out. An extra path goes to the address the handshake reached,
+- Every path reaches the relay that holds the connection.
+  An extra path goes to the address the handshake reached,
   never to a fresh DNS answer. An interface of the other address family
   gets a path only to the relay's `preferred_address` of that family
   (`listen.preferred_v4`, `listen.preferred_v6`); with none advertised it
