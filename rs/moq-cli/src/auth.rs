@@ -60,7 +60,7 @@ impl Args {
 					None => moq_auth::KeyId::random(),
 				};
 
-				let mut key = moq_auth::Key::generate(algorithm, Some(id.clone()))?;
+				let mut key = moq_auth::SigningKey::generate(algorithm, Some(id.clone()))?;
 				if [&publish, &subscribe, &push, &listen]
 					.iter()
 					.any(|role| !role.is_empty())
@@ -86,7 +86,7 @@ impl Args {
 				// stdout redirected into the other file).
 				// The public key is derived first, so a symmetric key fails without leaving a file.
 				let public = named(public_dir, public)
-					.map(|path| anyhow::Ok((key.public()?, Output::create(&path, false)?, path)))
+					.map(|path| anyhow::Ok((key.to_jwk().public()?, Output::create(&path, false)?, path)))
 					.transpose()?;
 				let output = Output::create(&private, true)?;
 				if let Some((_, public, path)) = &public
@@ -106,7 +106,7 @@ impl Args {
 				if let Some((public, out, _)) = &public {
 					out.write(public)?;
 				}
-				output.write(&key)?;
+				output.write(&key.to_jwk())?;
 				Ok(None)
 			}
 
@@ -141,7 +141,7 @@ impl Args {
 					.with_issued(issued.map(Into::into))
 					.with_id(id.as_deref().map(moq_auth::TokenId::decode).transpose()?);
 
-				let token = key.sign(&payload)?;
+				let token = key.into_signing()?.sign(&payload)?;
 				println!("{token}");
 				Ok(None)
 			}
@@ -150,7 +150,7 @@ impl Args {
 				if is_dash(&key) && is_dash(&token) {
 					anyhow::bail!("--key and --in cannot both read from stdin");
 				}
-				let key = read_key(&key)?;
+				let key = read_key(&key)?.into_verifying()?;
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
@@ -998,7 +998,7 @@ impl Output {
 	}
 
 	/// Replace the contents with `key`, or print it for stdout.
-	fn write(&self, key: &moq_auth::Key) -> anyhow::Result<()> {
+	fn write(&self, key: &moq_auth::Jwk) -> anyhow::Result<()> {
 		let encoded = key.to_base64()?;
 		let Some(handle) = &self.handle else {
 			println!("{encoded}");
@@ -1032,12 +1032,12 @@ impl Output {
 	}
 }
 
-fn read_key(path: &std::path::Path) -> anyhow::Result<moq_auth::Key> {
+fn read_key(path: &std::path::Path) -> anyhow::Result<moq_auth::Jwk> {
 	if is_dash(path) {
 		let contents = io::read_to_string(io::stdin())?;
 		contents.parse().context("failed to parse key from stdin")
 	} else {
-		moq_auth::Key::from_file(path).with_context(|| format!("failed to read key from {}", path.display()))
+		moq_auth::Jwk::from_file(path).with_context(|| format!("failed to read key from {}", path.display()))
 	}
 }
 
@@ -1603,7 +1603,7 @@ revoked = true
 		// What the relay actually does with these two files: the public half has to
 		// verify what the private half signed. `sign` only prints to stdout, so the
 		// token itself comes from the library.
-		let token = moq_auth::Key::from_file(&private)
+		let token = moq_auth::SigningKey::from_file(&private)
 			.unwrap()
 			.sign(
 				&moq_auth::Claims::default()
@@ -1644,7 +1644,7 @@ revoked = true
 				_ => scope.with_listen(inbox()),
 			};
 			scope.root = "demo".into();
-			assert_eq!(moq_auth::Key::from_file(&path).unwrap().scope, Some(scope));
+			assert_eq!(moq_auth::SigningKey::from_file(&path).unwrap().scope, Some(scope));
 
 			for (flag, signs) in [
 				(role, true),
@@ -1671,7 +1671,7 @@ revoked = true
 			.map(|e| e.unwrap().path())
 			.collect();
 		assert_eq!(written.len(), 1, "expected exactly one key, got {written:?}");
-		let key = moq_auth::Key::from_file(&written[0]).unwrap();
+		let key = moq_auth::SigningKey::from_file(&written[0]).unwrap();
 		let kid = key.kid.as_ref().expect("generate assigns a kid");
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
 	}
@@ -1705,7 +1705,7 @@ revoked = true
 		.await
 		.unwrap();
 
-		let token = moq_auth::Key::from_file(&private)
+		let token = moq_auth::SigningKey::from_file(&private)
 			.unwrap()
 			.sign(
 				&moq_auth::Claims::default()
@@ -1713,7 +1713,10 @@ revoked = true
 					.with_publish(["alice".parse().unwrap()]),
 			)
 			.unwrap();
-		moq_auth::Key::from_file(&public).unwrap().verify(&token).unwrap();
+		moq_auth::VerifyingKey::from_file(&public)
+			.unwrap()
+			.verify(&token)
+			.unwrap();
 
 		let err = run(&[
 			"moq",
@@ -1727,7 +1730,7 @@ revoked = true
 		.await
 		.unwrap_err();
 		assert!(err.to_string().contains("must not name the private key"), "{err:#}");
-		assert!(moq_auth::Key::from_file(&private).is_ok());
+		assert!(moq_auth::SigningKey::from_file(&private).is_ok());
 	}
 
 	#[tokio::test]
@@ -1848,7 +1851,7 @@ revoked = true
 
 		let (mut reader, writer) = std::io::pipe().unwrap();
 		let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
-		let key = moq_auth::Key::generate(Algorithm::ES256, None).unwrap();
+		let key = moq_auth::SigningKey::generate(Algorithm::ES256, None).unwrap();
 		Output::create(&path, false).unwrap().write(&key).unwrap();
 		drop(writer);
 		let mut written = String::new();

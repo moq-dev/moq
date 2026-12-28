@@ -80,6 +80,7 @@ fn end_carries_its_facts_beside_the_rest() {
 		reason: Reason::Session("disconnected".into()),
 		duration: Duration::from_millis(1500),
 		bytes: Bytes { sent: 10, received: 20 },
+		detail: None,
 	};
 	let json = serde_json::to_value(&request).unwrap();
 	assert_eq!(json["event"], "end");
@@ -112,6 +113,7 @@ fn an_attachment_names_itself_on_every_event() {
 				reason: reason.clone(),
 				duration,
 				bytes,
+				detail: None,
 			},
 			attachment(),
 		),
@@ -121,6 +123,7 @@ fn an_attachment_names_itself_on_every_event() {
 				reason: reason.clone(),
 				duration,
 				bytes,
+				detail: None,
 			},
 			None,
 		),
@@ -154,6 +157,7 @@ fn end_serializes_to_the_cross_language_vector() {
 		reason: Reason::Expired,
 		duration: Duration::from_millis(1500),
 		bytes: Bytes { sent: 10, received: 20 },
+		detail: None,
 	};
 	assert_eq!(
 		serde_json::to_string(&request).unwrap(),
@@ -165,6 +169,7 @@ fn end_serializes_to_the_cross_language_vector() {
 		reason: Reason::Invalid,
 		duration: Duration::from_millis(1500),
 		bytes: Bytes { sent: 10, received: 20 },
+		detail: None,
 	};
 	assert_eq!(
 		serde_json::to_string(&request).unwrap(),
@@ -256,19 +261,23 @@ fn a_forbidden_end_carries_the_refusal_detail() {
 		reason: crate::lease::Reason::Forbidden,
 		duration: std::time::Duration::from_millis(1500),
 		bytes: Bytes { sent: 1, received: 2 },
+		detail: Some(crate::refusal::Detail::new("plan-limit").unwrap()),
 	};
-	request.detail = Some(crate::refusal::Detail::new("plan-limit").unwrap());
+
 	let json = serde_json::to_string(&request).unwrap();
 	assert_eq!(
 		json,
-		r#"{"id":"00ff","event":"end","reason":"forbidden","duration":1.5,"bytes":{"sent":1,"received":2},"node":"relay-1","transport":"quic","path":"/room","detail":"plan-limit"}"#
+		r#"{"id":"00ff","event":"end","reason":"forbidden","duration":1.5,"bytes":{"sent":1,"received":2},"detail":"plan-limit","node":"relay-1","transport":"quic","path":"/room"}"#
 	);
 	assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
 
 	// A relay that predates the field sends none.
 	let mut json = serde_json::to_value(&request).unwrap();
 	json.as_object_mut().unwrap().retain(|k, _| k != "detail");
-	assert_eq!(serde_json::from_value::<Request>(json).unwrap().detail, None);
+	assert!(matches!(
+		serde_json::from_value::<Request>(json).unwrap().event,
+		Event::End { detail: None, .. }
+	));
 }
 
 #[test]
@@ -310,9 +319,19 @@ fn publishing_serializes_to_the_cross_language_vector() {
 		reason: Reason::Dropped,
 		duration: Duration::ZERO,
 		bytes: Bytes::default(),
+		detail: None,
 	};
 	request.publishing = Some(false);
 	let ended = r#"{"id":"00ff","event":"end","reason":"dropped","duration":0.0,"bytes":{"sent":0,"received":0},"node":"relay-1","transport":"quic","path":"/demo/room","publishing":false}"#;
 	assert_eq!(serde_json::to_string(&request).unwrap(), ended);
 	assert_eq!(serde_json::from_str::<Request>(ended).unwrap(), request);
+}
+
+#[test]
+fn old_end_detail_payload_round_trips_after_detail_moves_into_event() {
+	let legacy = r#"{"id":"00ff","event":"end","reason":"forbidden","duration":1.5,"bytes":{"sent":1,"received":2},"node":"relay-1","transport":"quic","path":"/room","detail":"plan-limit"}"#;
+	let request: Request = serde_json::from_str(legacy).unwrap();
+	assert!(matches!(request.event, Event::End { detail: Some(ref detail), .. } if detail.as_str() == "plan-limit"));
+	let expected: serde_json::Value = serde_json::from_str(legacy).unwrap();
+	assert_eq!(serde_json::to_value(request).unwrap(), expected);
 }

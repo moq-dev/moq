@@ -95,10 +95,6 @@ pub struct Request {
 	/// concurrent publishers: refuse or narrow a session that starts publishing past the cap,
 	/// and free its place on `false` or its [`End`](Event::End). Also absent for a cluster link, and from a relay that predates it.
 	pub publishing: Option<bool>,
-
-	/// On an [`End`](Event::End) whose reason is [`Forbidden`](Reason::Forbidden), the
-	/// detail of the refusal that ended it. Absent otherwise, and from a relay that predates it.
-	pub detail: Option<crate::refusal::Detail>,
 }
 
 impl std::fmt::Debug for Request {
@@ -123,7 +119,6 @@ impl std::fmt::Debug for Request {
 			.field("tls", &self.tls)
 			.field("identity", &self.identity)
 			.field("publishing", &self.publishing)
-			.field("detail", &self.detail)
 			.finish()
 	}
 }
@@ -153,7 +148,6 @@ impl Request {
 			tls: None,
 			identity: None,
 			publishing: None,
-			detail: None,
 		}
 	}
 }
@@ -232,6 +226,9 @@ pub enum Event {
 		duration: Duration,
 		/// What it moved.
 		bytes: Bytes,
+		/// The refusal detail that ended a forbidden session.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		detail: Option<crate::refusal::Detail>,
 	},
 	/// Another credential asks to join the connection.
 	Attach {

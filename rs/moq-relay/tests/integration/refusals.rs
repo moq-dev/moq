@@ -646,7 +646,7 @@ async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
 #[tokio::test]
 async fn expired_verified_tokens_count_under_the_token_root_and_admitted_auth_tier() {
 	let keys = tempfile::tempdir().unwrap();
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let key_path = keys.path().join("key.jwk");
 	key.to_file(&key_path).unwrap();
 	let mut claims = moq_auth::Claims::default()

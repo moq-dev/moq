@@ -31,10 +31,10 @@ moq auth serve --listen 127.0.0.1:4440 --key public.jwk
 Point `moq-relay` at it (`[auth] url = "http://127.0.0.1:4440/"`), then mint scoped tokens on your backend with [`@moq/auth`](/lib/js/auth) (or [`moq-auth`](/lib/rs/moq-auth) in Rust):
 
 ```ts
-import { type Claims, Key } from "@moq/auth";
+import { type Claims, Jwk } from "@moq/auth";
 
 // Load private.jwk from your secret store (never ship to clients).
-const signingKey = Key.parse(process.env.MOQ_PRIVATE_JWK ?? "");
+const signingKey = await Jwk.intoSigning(Jwk.parse(process.env.MOQ_PRIVATE_JWK ?? ""));
 
 export async function mintRoomToken(roomId: string, userId: string): Promise<string> {
 	const now = Math.floor(Date.now() / 1000);
@@ -45,7 +45,7 @@ export async function mintRoomToken(roomId: string, userId: string): Promise<str
 		issued: now,
 		expires: now + 3600,
 	};
-	return Key.sign(signingKey, claims);
+	return signingKey.sign(claims);
 }
 ```
 

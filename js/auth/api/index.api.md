@@ -50,10 +50,6 @@ export const AlgorithmSchema: ZodMiniEnum<{
 	RS512: "RS512";
 }>;
 
-export type AsymmetricKey = Exclude<Key, {
-	kty: "oct";
-}>;
-
 export type Bytes = infer<typeof BytesSchema>;
 
 export const BytesSchema: ZodMiniObject<{
@@ -231,21 +227,16 @@ export const GrantSchema: ZodMiniPipe<ZodMiniObject<{
 
 export { InvalidPrefix } from "@moq/net/prefix";
 
-export const Key: {
-	generate: (algorithm: Algorithm, kid?: string) => Promise<Key>;
-	parse: (jwk: string) => Key;
-	public: (key: Key) => PublicKey;
-	sign: (key: Key, claims: ClaimsInput) => Promise<string>;
-	verify: (key: PublicKey | SymmetricKey, token: string) => Promise<Claims>;
+export const Jwk: {
+	intoSigning: (jwk: Jwk) => Promise<SigningKey>;
+	intoVerifying: (jwk: Jwk) => Promise<VerifyingKey>;
+	parse: (jwk: string) => Jwk;
+	public: (key: Jwk) => Jwk;
 };
 
-export type Key = infer<typeof KeySchema>;
+export type Jwk = infer<typeof JwkSchema>;
 
-export type KeyId = infer<typeof KeyIdSchema>;
-
-export const KeyIdSchema: ZodMiniString<string>;
-
-export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
+export const JwkSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	alg: ZodMiniEnum<{
 		ES256: "ES256";
 		ES384: "ES384";
@@ -515,288 +506,9 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 	x: ZodMiniString<string>;
 }, $strip>], "kty">;
 
-export const KeySet: {
-	find: (set: KeySet, kid: string) => Key | undefined;
-	new: (keys: Key[]) => KeySet;
-	parse: (jwks: string) => KeySet;
-	public: (set: KeySet) => PublicKeySet;
-	sign: (set: KeySet, claims: ClaimsInput) => Promise<string>;
-	verify: (set: KeySet, token: string) => Promise<Claims>;
-};
+export type KeyId = infer<typeof KeyIdSchema>;
 
-export type KeySet = infer<typeof KeySetSchema>;
-
-export const KeySetSchema: ZodMiniObject<{
-	keys: ZodMiniArray<ZodMiniDiscriminatedUnion<[ZodMiniObject<{
-		alg: ZodMiniEnum<{
-			ES256: "ES256";
-			ES384: "ES384";
-			EdDSA: "EdDSA";
-			HS256: "HS256";
-			HS384: "HS384";
-			HS512: "HS512";
-			PS256: "PS256";
-			PS384: "PS384";
-			PS512: "PS512";
-			RS256: "RS256";
-			RS384: "RS384";
-			RS512: "RS512";
-		}>;
-		k: ZodMiniString<string>;
-		key_ops: ZodMiniDefault<ZodMiniArray<ZodMiniEnum<{
-			sign: "sign";
-			verify: "verify";
-		}>>>;
-		kid: ZodMiniOptional<ZodMiniString<string>>;
-		kty: ZodMiniLiteral<"oct">;
-		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
-			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			root: ZodMiniDefault<ZodMiniString<string>>;
-			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-		}, $strict>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, {
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}>>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">>>>;
-	}, $strip>, ZodMiniObject<{
-		alg: ZodMiniEnum<{
-			ES256: "ES256";
-			ES384: "ES384";
-			EdDSA: "EdDSA";
-			HS256: "HS256";
-			HS384: "HS384";
-			HS512: "HS512";
-			PS256: "PS256";
-			PS384: "PS384";
-			PS512: "PS512";
-			RS256: "RS256";
-			RS384: "RS384";
-			RS512: "RS512";
-		}>;
-		d: ZodMiniOptional<ZodMiniString<string>>;
-		dp: ZodMiniOptional<ZodMiniString<string>>;
-		dq: ZodMiniOptional<ZodMiniString<string>>;
-		e: ZodMiniString<string>;
-		key_ops: ZodMiniDefault<ZodMiniArray<ZodMiniEnum<{
-			sign: "sign";
-			verify: "verify";
-		}>>>;
-		kid: ZodMiniOptional<ZodMiniString<string>>;
-		kty: ZodMiniLiteral<"RSA">;
-		n: ZodMiniString<string>;
-		oth: ZodMiniOptional<ZodMiniNever>;
-		p: ZodMiniOptional<ZodMiniString<string>>;
-		q: ZodMiniOptional<ZodMiniString<string>>;
-		qi: ZodMiniOptional<ZodMiniString<string>>;
-		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
-			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			root: ZodMiniDefault<ZodMiniString<string>>;
-			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-		}, $strict>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, {
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}>>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">>>>;
-	}, $strip>, ZodMiniObject<{
-		alg: ZodMiniEnum<{
-			ES256: "ES256";
-			ES384: "ES384";
-			EdDSA: "EdDSA";
-			HS256: "HS256";
-			HS384: "HS384";
-			HS512: "HS512";
-			PS256: "PS256";
-			PS384: "PS384";
-			PS512: "PS512";
-			RS256: "RS256";
-			RS384: "RS384";
-			RS512: "RS512";
-		}>;
-		crv: ZodMiniEnum<{
-			P-256: "P-256";
-			P-384: "P-384";
-		}>;
-		d: ZodMiniOptional<ZodMiniString<string>>;
-		key_ops: ZodMiniDefault<ZodMiniArray<ZodMiniEnum<{
-			sign: "sign";
-			verify: "verify";
-		}>>>;
-		kid: ZodMiniOptional<ZodMiniString<string>>;
-		kty: ZodMiniLiteral<"EC">;
-		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
-			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			root: ZodMiniDefault<ZodMiniString<string>>;
-			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-		}, $strict>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, {
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}>>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">>>>;
-		x: ZodMiniString<string>;
-		y: ZodMiniString<string>;
-	}, $strip>, ZodMiniObject<{
-		alg: ZodMiniEnum<{
-			ES256: "ES256";
-			ES384: "ES384";
-			EdDSA: "EdDSA";
-			HS256: "HS256";
-			HS384: "HS384";
-			HS512: "HS512";
-			PS256: "PS256";
-			PS384: "PS384";
-			PS512: "PS512";
-			RS256: "RS256";
-			RS384: "RS384";
-			RS512: "RS512";
-		}>;
-		crv: ZodMiniLiteral<"Ed25519">;
-		d: ZodMiniOptional<ZodMiniString<string>>;
-		key_ops: ZodMiniDefault<ZodMiniArray<ZodMiniEnum<{
-			sign: "sign";
-			verify: "verify";
-		}>>>;
-		kid: ZodMiniOptional<ZodMiniString<string>>;
-		kty: ZodMiniLiteral<"OKP">;
-		scope: ZodMiniOptional<ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
-			get: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			listen: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			publish: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-			push: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			put: ZodMiniOptional<ZodMiniArray<ZodMiniString<string>>>;
-			root: ZodMiniDefault<ZodMiniString<string>>;
-			subscribe: ZodMiniOptional<ZodMiniArray<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string, string>>>>;
-		}, $strict>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, {
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}>>, ZodMiniTransform<Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">, Omit<{
-			get?: string[] | undefined;
-			listen?: string[] | undefined;
-			publish?: string[] | undefined;
-			push?: string[] | undefined;
-			put?: string[] | undefined;
-			root: string;
-			subscribe?: string[] | undefined;
-		}, "get" | "put">>>>;
-		x: ZodMiniString<string>;
-	}, $strip>], "kty">>;
-}, $strip>;
+export const KeyIdSchema: ZodMiniString<string>;
 
 export type Link = infer<typeof LinkSchema>;
 
@@ -835,12 +547,6 @@ export { Prefix } from "@moq/net/prefix";
 export const PrefixListSchema: ZodMiniArray<ZodMiniString<string>>;
 
 export { Prefixes } from "@moq/net/prefix";
-
-export type PublicKey = Omit<AsymmetricKey, "d" | "dp" | "dq" | "p" | "q" | "qi">;
-
-export interface PublicKeySet {
-	keys: PublicKey[];
-}
 
 export type Publish = infer<typeof PublishSchema>;
 
@@ -1124,9 +830,17 @@ export const ScopeSchema: ZodMiniPipe<ZodMiniPipe<ZodMiniObject<{
 	subscribe?: string[] | undefined;
 }, "get" | "put">>>;
 
-export type SymmetricKey = Extract<Key, {
-	kty: "oct";
-}>;
+export class SigningKey {
+	static fromJwk(jwk: Jwk): Promise<SigningKey>;
+	static generate(algorithm: Algorithm, kid?: string): Promise<SigningKey>;
+	get kid(): KeyId | undefined;
+	get scope(): Jwk["scope"];
+	sign(claims: ClaimsInput): Promise<string>;
+	toBase64(): string;
+	toJwk(): Jwk;
+	verifying(): Promise<VerifyingKey>;
+	withScope(scope: Jwk["scope"]): SigningKey;
+}
 
 export type Token = infer<typeof TokenSchema>;
 
@@ -1155,4 +869,24 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
+
+export class VerifyingKey {
+	static fromJwk(jwk: Jwk): Promise<VerifyingKey>;
+	get kid(): KeyId | undefined;
+	get scope(): Jwk["scope"];
+	toJwk(): Jwk;
+	verify(token: string): Promise<Claims>;
+}
+
+export class VerifyingSet {
+	constructor(keys: readonly VerifyingKey[]);
+	find(kid: string): VerifyingKey | undefined;
+	readonly keys: readonly VerifyingKey[];
+	static new(keys: readonly VerifyingKey[]): VerifyingSet;
+	static parse(jwks: string): Promise<VerifyingSet>;
+	public(): {
+		keys: Jwk[];
+	};
+	verify(token: string): Promise<Claims>;
+}
 ```

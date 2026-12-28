@@ -3,7 +3,7 @@
  *
  * A relay asks one question per session, "may this connect?", and this package holds
  * every piece of the answer: the {@link Request} it POSTs and the {@link Grant} it
- * gets back, the JWT {@link Claims}, and the {@link Key} that signs and verifies them.
+ * gets back, the JWT {@link Claims}, and the {@link SigningKey} and {@link VerifyingKey} used with them.
  * Pass the signed JWT in `tokens`. With no JWT in the URL, the default client sends
  * the first token in SETUP when the negotiated version supports it. If any offered
  * version needs the URL fallback, the client also sets `?jwt=` before dialing.

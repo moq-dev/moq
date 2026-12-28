@@ -4,6 +4,14 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Impact
+
+`Key` and `KeySet` are removed in favor of directional APIs. Parse or inspect a JSON key with `Jwk.parse` and import it with `Jwk.intoSigning` or `Jwk.intoVerifying`. Use `SigningKey.generate`, `SigningKey.sign`, and `SigningKey.verifying` for issuers. Use `VerifyingKey.verify` and `VerifyingSet` for verifiers. Verification keys contain no asymmetric private fields, and a `VerifyingSet` has no signing operation.
+
+The old static `Key` and `KeySet` facades, their schemas, and operation-mutation helpers are gone. A verifier set accepts only imported `VerifyingKey` instances, so passing a signer requires an explicit `await signer.verifying()`. A JWKS must contain verification-capable entries. Remove sign-only entries before loading it as a `VerifyingSet`.
+
+Rust users make the corresponding migration from `Key` and `KeySet` to `Jwk`, `SigningKey`, `VerifyingKey`, and `VerifyingSet`. Rust `Request::detail` is now `Event::End.detail`, while the serialized HTTP JSON remains unchanged. Auth servers validate configured key files, sets, and key directories during construction and return a path-bearing key configuration error for malformed input.
+
 ### Tokens, key scopes, and grants write bare prefixes
 
 Upgrade readers to at least 0.22 before deploying 0.23 writers. Earlier readers take

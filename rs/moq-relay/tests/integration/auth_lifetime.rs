@@ -664,7 +664,7 @@ async fn a_configured_token_is_the_connection_credential() {
 #[tokio::test]
 async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 	let clock = crate::manual();
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let mint = |life: Duration| {
 		let claims = moq_auth::Claims::default()
 			.with_root("room")
@@ -673,9 +673,9 @@ async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
 			.with_expires(kio::clock::wall() + life);
 		key.sign(&claims).unwrap()
 	};
-	let policy = |keys: Vec<moq_auth::Key>| {
+	let policy = |keys: Vec<moq_auth::SigningKey>| {
 		let mut policy = moq_auth::serve::Policy::default();
-		let keys = moq_auth::KeySet::new(keys).unwrap();
+		let keys = moq_auth::VerifyingSet::new(keys.into_iter().map(|key| key.verifying().unwrap())).unwrap();
 		policy.keys = Some(moq_auth::serve::Keys::Loaded(Arc::new(keys)));
 		policy.revalidate = Some(CADENCE);
 		policy.expires = Some(Duration::from_secs(3600));

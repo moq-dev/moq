@@ -1,7 +1,7 @@
 /**
  * A JWK Set: a bag of keys, selected per token by its `kid` header.
  *
- * The counterpart of the Rust `moq-auth` crate's `KeySet`, and wire-compatible with
+ * The counterpart of the Rust `moq-auth` crate's `VerifyingSet`, and wire-compatible with
  * it (RFC 7517 section 5).
  *
  * @module
@@ -9,135 +9,78 @@
 
 import * as jose from "jose";
 import * as z from "zod/mini";
-import type { Claims, ClaimsInput } from "./claims.ts";
+import type { Claims } from "./claims.ts";
 import * as Json from "./json.ts";
-import { Key, KeySchema, type PublicKey } from "./key.ts";
+import { Jwk, JwkSchema, type VerifyingKey } from "./key.ts";
 import { boundToken } from "./wire.ts";
 
-/**
- * A JWK Set.
- *
- * See {@link https://datatracker.ietf.org/doc/html/rfc7517#section-5 | RFC 7517, section 5}.
- */
-export const KeySetSchema = z
-	.object({
-		/** The keys in the set, in preference order. */
-		keys: z.array(KeySchema),
-	})
-	.check(
-		// A token selects its key by `kid`, so two keys sharing one would make the
-		// verifying key depend on the order the set happens to list them in.
-		z.refine(
-			({ keys }) => {
-				const kids = keys.flatMap((key) => (key.kid === undefined ? [] : [key.kid]));
-				return new Set(kids).size === kids.length;
-			},
-			{ message: "duplicate kid" },
-		),
-	);
+const JwksSchema = z.object({ keys: z.array(JwkSchema) }).check(
+	z.refine(
+		({ keys }) => {
+			const kids = keys.flatMap((key) => (key.kid === undefined ? [] : [key.kid]));
+			return new Set(kids).size === kids.length;
+		},
+		{ message: "duplicate kid" },
+	),
+);
+/** A verification-only set of imported keys selected by JWT `kid`. */
+export class VerifyingSet {
+	/** Keys in JWKS order. */
+	readonly keys: readonly VerifyingKey[];
+	readonly #kids: ReadonlyMap<string, VerifyingKey>;
 
-/** A set of keys, each optionally identified by a `kid`. */
-export type KeySet = z.infer<typeof KeySetSchema>;
-
-/** A set of keys with no private material, safe to publish as a JWKS endpoint. */
-export interface PublicKeySet {
-	/** The public keys in the set, in preference order. */
-	keys: PublicKey[];
-}
-
-/** Parse a JWK Set from JSON. Throws when the JSON or any key in it is invalid. */
-function parse(jwks: string): KeySet {
-	let data: unknown;
-	try {
-		data = Json.parse(jwks);
-	} catch (error) {
-		throw new Error(`Failed to parse JWKS: ${error instanceof Error ? error.message : "invalid JSON"}`);
+	constructor(keys: readonly VerifyingKey[]) {
+		const byKid = new Map<string, VerifyingKey>();
+		for (const key of keys) {
+			if (key.kid !== undefined && byKid.has(key.kid)) throw new Error(`duplicate kid ${key.kid}`);
+			if (key.kid !== undefined) byKid.set(key.kid, key);
+		}
+		this.keys = Object.freeze([...keys]);
+		this.#kids = byKid;
 	}
-
-	try {
-		return KeySetSchema.parse(data);
-	} catch (error) {
-		throw new Error(`Failed to validate JWKS: ${error instanceof Error ? error.message : "unknown error"}`);
+	/** Construct a verification set, refusing duplicate IDs. */
+	static new(keys: readonly VerifyingKey[]): VerifyingSet {
+		return new VerifyingSet(keys);
+	}
+	/** Parse and eagerly import a JWKS. */
+	static async parse(jwks: string): Promise<VerifyingSet> {
+		let data: unknown;
+		try {
+			data = Json.parse(jwks);
+		} catch (error) {
+			throw new Error(`Failed to parse JWKS: ${error instanceof Error ? error.message : "invalid JSON"}`);
+		}
+		let keys: Jwk[];
+		try {
+			keys = JwksSchema.parse(data).keys;
+		} catch (error) {
+			throw new Error(`Failed to validate JWKS: ${error instanceof Error ? error.message : "unknown error"}`);
+		}
+		return new VerifyingSet(await Promise.all(keys.map(Jwk.intoVerifying)));
+	}
+	/** Find a key by ID. */
+	find(kid: string): VerifyingKey | undefined {
+		return this.#kids.get(kid);
+	}
+	/** Verify a token using its matching key. */
+	async verify(token: string): Promise<Claims> {
+		boundToken(token);
+		let kid: string | undefined;
+		try {
+			kid = jose.decodeProtectedHeader(token).kid;
+		} catch {
+			throw new Error("Failed to decode token header");
+		}
+		const key = kid === undefined ? (this.keys.length === 1 ? this.keys[0] : undefined) : this.find(kid);
+		if (!key) throw new Error(kid === undefined ? "Missing kid in JWT header" : `Cannot find key with kid ${kid}`);
+		return await key.verify(token);
+	}
+	/** Export a public JWKS. An HMAC secret has no public half. */
+	// fallow-ignore-next-line unused-class-member
+	public(): {
+		/** Public JWKs in set order. */
+		keys: Jwk[];
+	} {
+		return { keys: this.keys.map((key) => Jwk.public(key.toJwk())) };
 	}
 }
-
-/** A set of `keys`, throwing when two share a `kid`. */
-function create(keys: Key[]): KeySet {
-	const result = KeySetSchema.safeParse({ keys });
-	if (!result.success) throw new Error(`Invalid key set: ${result.error.message}`);
-	return result.data;
-}
-
-/** Strip the private material from every key in the set. Throws on a symmetric (oct) key, which has no public half, and on a key that cannot verify. */
-function toPublic(set: KeySet): PublicKeySet {
-	return { keys: set.keys.map(Key.public) };
-}
-
-/** The key with the given `kid`, or undefined when the set has no such key. */
-function find(set: KeySet, kid: string): Key | undefined {
-	return set.keys.find((key) => key.kid === kid);
-}
-
-/**
- * Sign the claims with the first key that permits signing and contains signing material. A set of
- * several keys signs only with one that has a `kid`, since it verifies only a token naming one.
- */
-async function sign(set: KeySet, claims: ClaimsInput): Promise<string> {
-	const multiple = set.keys.length > 1;
-	const key = set.keys.find(
-		(key) =>
-			key.key_ops.includes("sign") &&
-			(key.kty === "oct" || key.d !== undefined) &&
-			(!multiple || key.kid !== undefined),
-	);
-	if (!key) throw new Error("Cannot find signing key");
-	return await Key.sign(key, claims);
-}
-
-/**
- * Verify a token with the key matching its `kid` header, returning its claims.
- *
- * A token without a `kid` is accepted only when the set holds exactly one key and that key has no `kid`.
- */
-async function verify(set: KeySet, token: string): Promise<Claims> {
-	boundToken(token);
-	let kid: string | undefined;
-	try {
-		kid = jose.decodeProtectedHeader(token).kid;
-	} catch {
-		throw new Error("Failed to decode token header");
-	}
-
-	let key: Key | undefined;
-	if (kid !== undefined) {
-		key = find(set, kid);
-		if (!key) throw new Error(`Cannot find key with kid ${kid}`);
-	} else if (set.keys.length === 1) {
-		// No kid to match on, but there's only one key it could be.
-		key = set.keys[0];
-	} else {
-		throw new Error("Missing kid in JWT header");
-	}
-
-	return await Key.verify(key, token);
-}
-
-/**
- * Parse, sign, and verify with a JWK Set.
- *
- * The counterpart of the Rust `moq-auth` crate's `KeySet`.
- */
-export const KeySet = {
-	/** Parse a JWK Set from JSON. Throws when the JSON or any key in it is invalid. */
-	parse,
-	/** A set of `keys`, throwing when two share a `kid`, as Rust's `KeySet::new`. */
-	new: create,
-	/** Strip the private material from every key in the set. Throws on a symmetric (oct) key, which has no public half, and on a key that cannot verify. */
-	public: toPublic,
-	/** The key with the given `kid`, or undefined when the set has no such key. */
-	find,
-	/** Sign the claims with the first key that can sign, one with a `kid` when the set holds several. */
-	sign,
-	/** Verify a token with the key matching its `kid` header, returning its claims. */
-	verify,
-};

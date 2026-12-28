@@ -9,7 +9,7 @@ For the contract, the relay flags, and worked examples, see
 
 Gateway sessions may identify `rtmp`, `srt`, or `webrtc` transport. A lease producer
 owns its re-check and expiry clock through `due()`, `update()`, and `failed()`.
-`Key::verify` checks signature, algorithm, key ID, strict claims, key scope, expiry, and not-before.
+`VerifyingKey::verify` checks signature, algorithm, key ID, strict claims, key scope, expiry, and not-before.
 
 Grants and claims name paths with prefixes: `foo` covers `foo` and everything
 beneath it, and the empty prefix is everything. A `Prefix` refuses a wildcard

@@ -3,7 +3,7 @@
 //! 0.23 writes bare prefixes. Both 0.22 and 0.23 read these, the subtree patterns 0.22
 //! writes (`p/**` and `**`), and legacy `put`/`get` prefixes.
 
-use moq_auth::{Algorithm, Claims, Key};
+use moq_auth::{Algorithm, Claims, SigningKey};
 use serde_json::{Value, json};
 
 fn prefixes(texts: &[&str]) -> moq_auth::Prefixes {
@@ -12,8 +12,8 @@ fn prefixes(texts: &[&str]) -> moq_auth::Prefixes {
 
 /// Sign and verify `claims` with our own key, returning the JSON written on the wire.
 fn wire(claims: &Claims) -> Value {
-	let key = Key::generate(Algorithm::HS256, None).unwrap();
-	let verified = key.verify(&key.sign(claims).unwrap()).unwrap();
+	let key = SigningKey::generate(Algorithm::HS256, None).unwrap();
+	let verified = key.verifying().unwrap().verify(&key.sign(claims).unwrap()).unwrap();
 	let wire = serde_json::to_value(claims).unwrap();
 	assert_eq!(serde_json::to_value(verified).unwrap(), wire);
 	wire
@@ -120,13 +120,13 @@ fn key_scopes_are_written_as_bare_prefixes() {
 /// A token `@moq/auth` minted in the `moq-token` prefix form, before tokens were patterns.
 #[kio::test]
 async fn legacy_prefixes_verify_as_prefixes() {
-	let key: Key = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"]}"#
+	let key: SigningKey = r#"{"kty":"oct","alg":"HS256","k":"xm6xsSkfFqzPU3KfcbAcF2_h0OkStxQ_nNqVPYl0ync","kid":"js-test-key","key_ops":["sign","verify"]}"#
 		.parse()
 		.unwrap();
 	// {"root":"live","put":["camera1"],"get":["camera1","camera2"],"iat":1775176754}
 	let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImpzLXRlc3Qta2V5In0.eyJyb290IjoibGl2ZSIsInB1dCI6WyJjYW1lcmExIl0sImdldCI6WyJjYW1lcmExIiwiY2FtZXJhMiJdLCJpYXQiOjE3NzUxNzY3NTR9.tHNQtHh_HCIKxXOexDCM7AkjqWzbULLZzjEckfOGRfY";
 
-	let claims = key.verify(token).unwrap();
+	let claims = key.verifying().unwrap().verify(token).unwrap();
 	assert_eq!(claims.publish.path, prefixes(&["camera1"]));
 	assert_eq!(claims.subscribe.path, prefixes(&["camera1", "camera2"]));
 	// Signed again, it is written in the documented shape.

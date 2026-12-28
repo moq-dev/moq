@@ -82,17 +82,17 @@ fn delegation_and_rebasing_preserve_each_role() {
 /// half-open interval, including immediately before and at either boundary.
 #[kio::test]
 async fn signed_window_never_reopens() {
-	use crate::{Algorithm, Key, KeySet};
+	use crate::{Algorithm, SigningKey, VerifyingSet};
 	use std::time::Duration;
 
-	let key = |name: &str| Key::generate(Algorithm::HS256, Some(name.parse().unwrap())).unwrap();
+	let key = |name: &str| SigningKey::generate(Algorithm::HS256, Some(name.parse().unwrap())).unwrap();
 	let signer = key("source")
 		.with_scope(Scope::new("live", Prefixes::all(), Prefixes::new()))
 		.unwrap();
 	let other = key("other");
 	let sets = [
-		KeySet::new([signer.clone(), other.clone()]).unwrap(),
-		KeySet::new([other, signer.clone()]).unwrap(),
+		VerifyingSet::new([signer.verifying().unwrap(), other.verifying().unwrap()]).unwrap(),
+		VerifyingSet::new([other.verifying().unwrap(), signer.verifying().unwrap()]).unwrap(),
 	];
 	let now = kio::clock::wall();
 	let claims = Claims::default()

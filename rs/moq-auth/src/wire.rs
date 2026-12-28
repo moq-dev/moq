@@ -712,12 +712,12 @@ pub(crate) mod alias {
 			grant.publish.exclude_hidden = long;
 			assert!(serde_json::to_value(grant).is_err());
 
-			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
+			let key = crate::SigningKey::generate(crate::Algorithm::HS256, None).unwrap();
 			let sign = |count: usize| {
 				let prefixes = list(count).into_iter().map(|text| text.parse().unwrap());
 				key.sign(&crate::Claims::default().with_publish(prefixes))
 			};
-			key.verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
+			key.verifying().unwrap().verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
 			let err = sign(MAX_PREFIXES + 1).unwrap_err().to_string();
 			assert!(err.contains("more than 1024 prefixes"), "{err}");
 		}

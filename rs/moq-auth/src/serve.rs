@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use kio::clock::Instant;
 
-use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Prefixes, Request, Token};
+use crate::{Access, Event, Grant, KeyId, Link, Permissions, Prefixes, Request, Token, VerifyingKey, VerifyingSet};
 
 /// Where the signing keys a `jwt` is verified against come from.
 ///
@@ -42,10 +42,10 @@ pub enum Keys {
 	/// the same keys. Nothing is read from disk: to rotate them, pass a policy holding
 	/// the new set to [`Server::update`], which replaces only this server's keys, and
 	/// hand the new set to every other verifier too, since one still holding the old
-	/// set accepts a removed key until it does. A [`KeySet`] never repeats a `kid`, whether
-	/// built with [`KeySet::new`] or parsed, so the set a token verifies against is
+	/// set accepts a removed key until it does. A [`VerifyingSet`] never repeats a `kid`, whether
+	/// built with [`VerifyingSet::new`] or parsed, so the set a token verifies against is
 	/// the one a file holding the same keys would give.
-	Loaded(Arc<KeySet>),
+	Loaded(Arc<VerifyingSet>),
 }
 
 /// Caps on live sessions, counted from `connect` and `end` events.
@@ -238,22 +238,36 @@ enum Format {
 }
 
 impl Format {
-	fn parse(self, json: &str) -> Result<KeySet, Denial> {
+	fn parse(self, json: &str) -> crate::Result<VerifyingSet> {
 		match self {
 			Self::Key => {
-				let key = json.parse::<Key>().map_err(|_| Denial::UnknownKey)?;
-				Ok(KeySet::new([key]).expect("one key never repeats a kid"))
+				let key = json.parse::<VerifyingKey>()?;
+				Ok(VerifyingSet::new([key]).expect("one key never repeats a kid"))
 			}
-			Self::Set => json
-				.parse()
-				.map_err(|err: crate::Error| Denial::InvalidToken(err.to_string())),
+			Self::Set => json.parse(),
 		}
 	}
 }
 
+fn key_file_error(path: &Path, error: impl std::fmt::Display) -> crate::Error {
+	crate::KeyError::InvalidFile {
+		path: path.display().to_string(),
+		reason: error.to_string(),
+	}
+	.into()
+}
+
+fn validate_key_file(path: &Path, format: Format) -> crate::Result<()> {
+	let json = std::fs::read_to_string(path).map_err(|error| key_file_error(path, error))?;
+	format
+		.parse(&json)
+		.map(|_| ())
+		.map_err(|error| key_file_error(path, error))
+}
+
 struct Cached {
 	stamp: (kio::clock::Wall, u64),
-	keys: Arc<KeySet>,
+	keys: Arc<VerifyingSet>,
 }
 
 impl std::fmt::Debug for KeyCache {
@@ -265,10 +279,11 @@ impl std::fmt::Debug for KeyCache {
 impl KeyCache {
 	/// The keys in `path`, parsed again only when its modification time or size changed
 	/// since they were cached. A file that is gone forgets its keys.
-	async fn load(&self, path: &Path, format: Format) -> Result<Arc<KeySet>, Denial> {
+	async fn load(&self, path: &Path, format: Format) -> Result<Arc<VerifyingSet>, Denial> {
 		let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let entry = (path.to_owned(), format);
 		let Ok(meta) = tokio::fs::metadata(path).await else {
+			tracing::warn!(path = %path.display(), "configured auth key file is missing or unreadable during reload");
 			lock().remove(&entry);
 			return Err(Denial::UnknownKey);
 		};
@@ -280,8 +295,16 @@ impl KeyCache {
 		{
 			return Ok(cached.keys.clone());
 		}
-		let json = tokio::fs::read_to_string(path).await.map_err(|_| Denial::UnknownKey)?;
-		let keys = Arc::new(format.parse(&json)?);
+		let json = tokio::fs::read_to_string(path).await.map_err(|error| {
+			lock().remove(&entry);
+			tracing::warn!(path = %path.display(), reason = %error, "failed to reload auth key file");
+			Denial::UnknownKey
+		})?;
+		let keys = Arc::new(format.parse(&json).map_err(|error| {
+			lock().remove(&entry);
+			tracing::warn!(path = %path.display(), reason = %error, "failed to parse auth key file during reload");
+			Denial::UnknownKey
+		})?);
 		// A file without a modification time this clock holds parses every time.
 		if let Some(stamp) = stamp {
 			lock().insert(
@@ -833,6 +856,7 @@ impl Server {
 	/// a bound, bounds grants past the clock's range, caps sessions without the
 	/// re-check that ages out a dead relay's, or stamps an invalid tier.
 	pub fn new(policy: Policy) -> crate::Result<Self> {
+		Self::validate_keys(&policy)?;
 		Ok(Self {
 			policy: Arc::new(std::sync::RwLock::new(Arc::new(Self::validate(policy)?))),
 			sessions: Default::default(),
@@ -844,6 +868,9 @@ impl Server {
 	/// keeping the current one then. Live sessions take it at their next re-check, and
 	/// the session table carries over.
 	pub fn update(&self, policy: Policy) -> crate::Result<()> {
+		if let Err(error) = Self::validate_keys(&policy) {
+			tracing::warn!(reason = %error, "configured auth key source is invalid during policy update");
+		}
 		let policy = Arc::new(Self::validate(policy)?);
 		*self.policy.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
 		Ok(())
@@ -854,6 +881,33 @@ impl Server {
 			.read()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.clone()
+	}
+
+	fn validate_keys(policy: &Policy) -> crate::Result<()> {
+		match &policy.keys {
+			Some(Keys::File(path)) => validate_key_file(path, Format::Key)?,
+			Some(Keys::Set(path)) => validate_key_file(path, Format::Set)?,
+			Some(Keys::Dir(dir)) => {
+				let entries = std::fs::read_dir(dir).map_err(|error| key_file_error(dir, error))?;
+				for entry in entries {
+					let entry = entry.map_err(|error| key_file_error(dir, error))?;
+					let path = entry.path();
+					// A key directory is a collection of `{kid}.jwk` files. Ignore
+					// operator notes and other unrelated entries, while following symlinks.
+					if path.extension().and_then(|ext| ext.to_str()) != Some("jwk") {
+						continue;
+					}
+					if std::fs::metadata(&path)
+						.map_err(|error| key_file_error(&path, error))?
+						.is_file()
+					{
+						validate_key_file(&path, Format::Key)?;
+					}
+				}
+			}
+			Some(Keys::Loaded(_)) | None => {}
+		}
+		Ok(())
 	}
 
 	fn validate(policy: Policy) -> crate::Result<Policy> {

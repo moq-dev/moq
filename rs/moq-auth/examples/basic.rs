@@ -4,7 +4,7 @@ use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
 	// Generate an HMAC key with a random key ID.
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, Some(moq_auth::KeyId::random()))?;
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, Some(moq_auth::KeyId::random()))?;
 
 	// Serialize the key as base64url JWK JSON, the form `moq auth generate` writes.
 	let key_str = key.to_base64()?;
@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
 	println!("Signed token:\n{token}\n");
 
 	// Verify the token.
-	let verified = key.verify(&token)?;
+	let verified = key.verifying().unwrap().verify(&token)?;
 	println!("Verified claims:");
 	println!("  root: {}", verified.root);
 	println!("  publish: {:?}", verified.publish);
@@ -41,8 +41,8 @@ fn main() -> anyhow::Result<()> {
 	println!("  subscribe: {:?}", permissions.subscribe);
 
 	// Load the key back from its serialized form.
-	let loaded: moq_auth::Key = key_str.parse()?;
-	let also_verified = loaded.verify(&token)?;
+	let loaded: moq_auth::SigningKey = key_str.parse()?;
+	let also_verified = loaded.verifying().unwrap().verify(&token)?;
 	assert_eq!(also_verified.root, verified.root);
 	println!("\nKey round-trip successful!");
 

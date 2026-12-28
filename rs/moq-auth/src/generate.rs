@@ -1,10 +1,10 @@
-use crate::{Algorithm, EllipticCurve, Error, Jwk, Key, KeyMaterial, RsaPublicKey};
+use crate::{Algorithm, EllipticCurve, Error, Jwk, KeyMaterial, RsaPublicKey, SigningKey};
 use pkcs1::der::Decode as _;
 use rind::rsa::KeySize;
 use rind::{ecdsa, ed25519, rsa};
 
 /// Generate a key pair for the given algorithm, returning the private and public keys.
-pub fn generate(algorithm: Algorithm, id: Option<crate::KeyId>) -> crate::Result<Key> {
+pub fn generate(algorithm: Algorithm, id: Option<crate::KeyId>) -> crate::Result<SigningKey> {
 	crate::crypto::init();
 
 	let key = match algorithm {

@@ -211,7 +211,7 @@ async fn http_routes_follow_the_anon_rules() {
 #[tokio::test]
 async fn auth_server_public_rules_are_rooted_at_slash() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
 	let key_path = dir.path().join("key.jwk");
 	key.to_file(&key_path).expect("write key");
 
@@ -282,7 +282,7 @@ async fn a_client_ca_needs_a_verifying_listener() {
 #[tokio::test]
 async fn an_issued_root_with_an_escaped_separator_is_dialable() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).expect("generate key");
 	let key_path = dir.path().join("key.jwk");
 	key.to_file(&key_path).expect("write key");
 

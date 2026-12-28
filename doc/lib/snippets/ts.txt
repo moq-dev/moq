@@ -52,7 +52,7 @@ declare const player: Watch.Player;
 @@ js/auth/README.md#2
 declare const keyString: string;
 @@ js/auth/README.md#3
-declare const key: import("@moq/auth").Key, token: string;
+declare const keyString: string, token: string;
 @@ js/json/README.md#1
 declare const track: import("@moq/net").Track.Producer;
 @@ js/json/README.md#2

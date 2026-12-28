@@ -7,8 +7,8 @@ import { Prefix } from "@moq/net/prefix";
 import * as jose from "jose";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema, RefusalDetailSchema, RefusalSchema } from "./contract.ts";
-import { Key } from "./key.ts";
-import { KeySet } from "./set.ts";
+import { Jwk } from "./key.ts";
+import { VerifyingSet } from "./set.ts";
 import { CappedWireSchema, MAX_TOKEN_BYTES, PublishObjectWireSchema } from "./wire.ts";
 
 type Case = { name: string; jwk?: unknown; jwks?: unknown; grant?: unknown; valid: boolean };
@@ -49,7 +49,7 @@ describe("tokens", () => {
 	for (const c of corpus.tokens) {
 		test(c.name, async () => {
 			onTestFinished(new Manual().install().close);
-			const key = Key.parse(JSON.stringify(corpus.keys[c.key]));
+			const key = Jwk.parse(JSON.stringify(corpus.keys[c.key]));
 			if ((c.token === undefined) === (c.payload === undefined))
 				throw new Error("give exactly one of token or payload");
 			// Sign the raw payload, bypassing `Key.sign`'s own checks, so verification sees it as written.
@@ -58,7 +58,7 @@ describe("tokens", () => {
 				(await new jose.SignJWT(c.payload)
 					.setProtectedHeader({ alg: key.alg, ...(key.kid && { kid: key.kid }) })
 					.sign(await jose.importJWK(key as jose.JWK, key.alg)));
-			const verified = Key.verify(key as Parameters<typeof Key.verify>[0], token);
+			const verified = (await Jwk.intoVerifying(key)).verify(token);
 			if (c.claims === null) {
 				await expect(verified).rejects.toThrow();
 			} else {
@@ -73,17 +73,17 @@ describe("tokens", () => {
 const text = (document: unknown) => (typeof document === "string" ? document : JSON.stringify(document));
 
 const sections: [string, Case[], (input: unknown) => unknown][] = [
-	["jwk", corpus.jwk, (jwk) => Key.parse(text(jwk))],
-	["sets", corpus.sets, (jwks) => KeySet.parse(text(jwks))],
+	["jwk", corpus.jwk, (jwk) => Jwk.parse(text(jwk))],
+	["sets", corpus.sets, (jwks) => VerifyingSet.parse(text(jwks))],
 	["grants", corpus.grants, (grant) => GrantSchema.parse(grant)],
 ];
 for (const [section, cases, parse] of sections) {
 	describe(section, () => {
 		for (const c of cases) {
-			test(c.name, () => {
-				const run = () => parse(c.jwk ?? c.jwks ?? c.grant);
-				if (c.valid) run();
-				else expect(run).toThrow();
+			test(c.name, async () => {
+				const run = () => Promise.resolve().then(() => parse(c.jwk ?? c.jwks ?? c.grant));
+				if (c.valid) await run();
+				else await expect(run()).rejects.toThrow();
 			});
 		}
 	});
@@ -91,10 +91,10 @@ for (const [section, cases, parse] of sections) {
 
 // A token is minted for a root exactly when `@moq/net`'s `Path.from` accepts it.
 describe("roots", () => {
-	const key = Key.parse(JSON.stringify(corpus.keys.hs256));
+	const key = Jwk.parse(JSON.stringify(corpus.keys.hs256));
 	for (const { root, signable } of corpus.roots) {
 		test(JSON.stringify(root), async () => {
-			const signed = Key.sign(key, { root, publish: [""] });
+			const signed = Jwk.intoSigning(key).then((signer) => signer.sign({ root, publish: [""] }));
 			if (signable) await signed;
 			else await expect(signed).rejects.toThrow();
 		});
@@ -115,15 +115,14 @@ describe("details", () => {
 
 describe("limits", () => {
 	const { token_bytes, prefix_bytes } = corpus.limits;
-	const key = Key.parse(JSON.stringify(corpus.keys.hs256)) as Parameters<typeof Key.verify>[0];
+	const key = Jwk.parse(JSON.stringify(corpus.keys.hs256));
 
 	test("a token is refused by length before it is read", async () => {
 		expect(MAX_TOKEN_BYTES).toBe(token_bytes);
 		const refused = `longer than ${token_bytes} bytes`;
-		for (const verify of [
-			(token: string) => Key.verify(key, token),
-			(token: string) => KeySet.verify({ keys: [key as Key] }, token),
-		]) {
+		const verifier = await Jwk.intoVerifying(key);
+		const set = VerifyingSet.new([verifier]);
+		for (const verify of [(token: string) => verifier.verify(token), (token: string) => set.verify(token)]) {
 			await expect(verify("a".repeat(token_bytes + 1))).rejects.toThrow(refused);
 			await expect(verify("a".repeat(token_bytes))).rejects.not.toThrow(refused);
 		}
@@ -133,13 +132,14 @@ describe("limits", () => {
 		onTestFinished(new Manual().install().close);
 		const list = Array.from({ length: 1024 }, (_, i) => `customer/project-${i}/room/${"x".repeat(64)}`);
 		const claims = { root: "", publish: list, subscribe: list, push: list, listen: list };
-		const verified = await Key.verify(key, await Key.sign(key as Key, claims));
+		const signer = await Jwk.intoSigning(key);
+		const verified = await (await Jwk.intoVerifying(key)).verify(await signer.sign(claims));
 		expect(prefixes(verified.listen).size).toBe(1024);
 	});
 
 	test("a token too long to verify is never signed", async () => {
 		const list = Array.from({ length: 1024 }, (_, i) => `${i}/${"x".repeat(1024)}`);
-		await expect(Key.sign(key as Key, { root: "", publish: list })).rejects.toThrow("longer than");
+		await expect((await Jwk.intoSigning(key)).sign({ root: "", publish: list })).rejects.toThrow("longer than");
 	});
 
 	test("a prefix is bounded in bytes", () => {

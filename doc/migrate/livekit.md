@@ -15,7 +15,7 @@ cover distribution, data channels, and legacy ingest.
 | LiveKit or WebRTC | MoQ | Migration note |
 | --- | --- | --- |
 | LiveKit room and participants | `@moq/room` and a relay path | `Local` publishes camera and screen broadcasts, and `Room` follows participants. |
-| `AccessToken` | `@moq/auth` `Key.sign` with `claims(room, identity)` | Publish access is scoped to the participant path. |
+| `AccessToken` | `@moq/auth` `SigningKey.sign` with `claims(room, identity)` | Publish access is scoped to the participant path. |
 | `livekit-client` tracks | `@moq/publish` and `@moq/watch` | The browser keeps WebCodecs frames and chooses its own buffer. |
 | DataChannel messages | `@moq/json` `Snapshot`, `Stream`, or `Window` | Pick latest state, a lossless log, or a bounded history. |
 | Python LiveKit Agents | Python `moq-rs` | Subscribe to media and publish agent audio or JSON tracks from the same room prefix. |
@@ -40,10 +40,10 @@ The server-side token step is small:
 
 ```ts
 import { claims } from "@moq/room";
-import { Key } from "@moq/auth";
+import type { SigningKey } from "@moq/auth";
 
-declare const key: Key;
-const token = await Key.sign(key, {
+declare const key: SigningKey;
+const token = await key.sign({
 	...claims("meet/demo", "alice"),
 	expires: Math.floor(Date.now() / 1000) + 3600,
 });

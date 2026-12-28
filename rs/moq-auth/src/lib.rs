@@ -11,7 +11,7 @@
 //! - [`guard`]: admits standalone gateway operations and holds them to a live grant lease.
 //! - `serve::Server` (the `serve` feature): the reference server behind `moq auth serve`, holding the
 //!   policy a relay used to: keys, public rules, an mTLS grant, tiers, and limits.
-//! - [`Claims`], [`Key`], and [`KeySet`]: JWT claims and the keys that sign and verify them.
+//! - [`Claims`], [`SigningKey`], and [`VerifyingSet`]: JWT claims and the keys that sign and verify them.
 //!   Pass the signed JWT in `tokens`. With no JWT in the URL, `moq-tokio` sends the first
 //!   token in SETUP when the negotiated version supports it. If any offered version needs
 //!   the URL fallback, the client also sets `?jwt=` before dialing.

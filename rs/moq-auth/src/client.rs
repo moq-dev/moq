@@ -608,7 +608,6 @@ impl<S: Server> Driver<S> {
 		let ended = self.context.end().await;
 
 		let mut request = self.request.clone();
-		request.detail = ended.detail;
 		// As the session stands now rather than when this ended: a re-check landed since may
 		// have told the server otherwise, with no later one to correct it.
 		request.publishing = self.context.publishing();
@@ -617,6 +616,7 @@ impl<S: Server> Driver<S> {
 			reason: ended.reason,
 			duration: ended.at.saturating_duration_since(self.started),
 			bytes: ended.bytes,
+			detail: ended.detail,
 		};
 		// The session is already gone; nothing to do with a failure but say so.
 		if let Err(err) = bounded(self.server.end(&request)).await {

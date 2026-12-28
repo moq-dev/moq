@@ -763,7 +763,7 @@ fn a_recheck_resolves_a_dropped_root_to_the_dialed_path() {
 /// one it accepts.
 #[test]
 fn a_signer_issues_exactly_the_roots_a_path_accepts() {
-	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key = moq_auth::SigningKey::generate(moq_auth::Algorithm::HS256, None).unwrap();
 	let mut frontier = vec![String::new()];
 	let mut roots = frontier.clone();
 	for _ in 0..7 {

@@ -94,7 +94,7 @@ export type Scope = z.output<typeof ScopeSchema>;
 /**
  * {@link Claims} as this library names them, the one definition of their fields. The wire
  * spells the times and ID as the registered `exp`, `iat`, `nbf`, and `jti`, which
- * {@link ClaimsSchema} reads. {@link Key.sign} parses with it, so a misspelled field,
+ * {@link ClaimsSchema} reads. {@link SigningKey.sign} parses with it, so a misspelled field,
  * such as the wire's `exp` or a legacy `put`, is refused.
  */
 export const ClaimsFieldsSchema = z
@@ -129,7 +129,7 @@ export const ClaimsFieldsSchema = z
 	);
 
 /**
- * The payload of a token, as {@link Key.sign} takes it and {@link Key.verify} returns it.
+ * The payload of a token, as {@link SigningKey.sign} takes it and {@link VerifyingKey.verify} returns it.
  *
  * A prefix covers itself and everything beneath it: `alice` is `alice` and its subtree, and
  * the empty prefix `""` is everything under the root. A member holding a `*` is refused,
@@ -140,7 +140,7 @@ export const ClaimsFieldsSchema = z
  */
 export type Claims = z.output<typeof ClaimsSchema>;
 
-/** {@link Claims} as {@link Key.sign} takes them: `root` may be omitted, meaning the empty root. */
+/** {@link Claims} as {@link SigningKey.sign} takes them: `root` may be omitted, meaning the empty root. */
 export type ClaimsInput = Omit<Claims, "root"> & {
 	/** The root the roles are relative to; omitted means the empty root. */
 	root?: string;
@@ -255,8 +255,8 @@ export interface Permissions {
  * Throws when the two don't overlap, and when they do but every prefix falls outside
  * `path`.
  *
- * This is authorization only. Verify the signature first with {@link Key.verify} or
- * {@link KeySet.verify}, which is where expiry is enforced.
+ * This is authorization only. Verify the signature first with {@link VerifyingKey.verify} or
+ * {@link VerifyingSet.verify}, which is where expiry is enforced.
  */
 function authorize(claims: Claims, path: string): Permissions {
 	const target = Path.normalize(path);

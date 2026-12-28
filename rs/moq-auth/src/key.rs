@@ -7,7 +7,6 @@ use pkcs1::der::Encode;
 use rind::{ecdsa, ed25519};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
-use std::sync::OnceLock;
 use std::{collections::HashSet, fmt, path::Path as StdPath};
 
 /// The most bytes a token may hold: room for lists of 1,024 realistic prefixes, within the 2 MiB
@@ -235,28 +234,20 @@ impl RsaPrivateKey {
 /// JWK, almost to spec (<https://datatracker.ietf.org/doc/html/rfc7517>) but not quite the same
 /// because it's annoying to implement.
 ///
-/// This is the serialized form of a key, with plain fields you can build and edit. It is not
-/// usable on its own: call [`import`](Self::import) to validate it and get a usable [`Key`], and
-/// [`Key::export`] to go back the other way. What that key may do is whatever `key_ops` allows,
-/// so a verify-only JWK imports fine and simply cannot sign. `kty` is required; a missing value
-/// is refused rather than defaulted to `oct`.
+/// This is the inspectable and serializable form of a key. It contains no cached crypto state.
+/// Convert it with [`Jwk::into_signing`] or [`Jwk::into_verifying`] before using it.
 #[derive(Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Jwk {
 	/// The algorithm used by the key.
 	#[serde(rename = "alg")]
 	pub algorithm: Algorithm,
-
-	/// The permitted operations, defaulting to sign and verify when `key_ops` is absent
-	/// (optional per RFC 7517 section 4.3). [`import`](Self::import) refuses an empty set, and
-	/// serializing one fails, so no file is written that would not load.
+	/// The permitted operations, defaulting to sign and verify when `key_ops` is absent.
 	#[serde(rename = "key_ops", default = "sign_verify", serialize_with = "serialize_operations")]
 	pub operations: HashSet<KeyOperation>,
-
 	/// The key material.
 	#[serde(flatten)]
 	pub material: KeyMaterial,
-
 	/// The key ID, useful for rotating keys.
 	#[serde(
 		default,
@@ -264,7 +255,6 @@ pub struct Jwk {
 		deserialize_with = "crate::wire::present"
 	)]
 	pub kid: Option<crate::KeyId>,
-
 	/// Optional authorization limits for tokens signed by this key.
 	#[serde(
 		default,
@@ -287,14 +277,10 @@ fn serialize_operations<S: Serializer>(operations: &HashSet<KeyOperation>, seria
 	operations.serialize(serializer)
 }
 
-/// Matches the minimum `@moq/auth` enforces, so a key that loads in one loads in the other.
 const MIN_OCT_SECRET_BYTES: usize = 32;
 
 impl Jwk {
-	/// A key that can both sign and verify, with no key ID or scope.
-	///
-	/// Set the remaining fields on the returned value. The struct is `#[non_exhaustive]`, so
-	/// building it this way keeps working as JWK parameters are added.
+	/// Construct a JWK with both signing and verification permitted.
 	pub fn new(algorithm: Algorithm, material: KeyMaterial) -> Self {
 		Self {
 			algorithm,
@@ -305,36 +291,117 @@ impl Jwk {
 		}
 	}
 
-	/// Validate the parameters and import this as a usable [`Key`].
-	///
-	/// The inverse of [`Key::export`]. Named rather than only a `TryFrom` impl so the conversion
-	/// is discoverable from here, and `import`/`export` rather than `validate` because the
-	/// `validate` methods elsewhere in this crate check without converting.
-	pub fn import(self) -> crate::Result<Key> {
-		crate::crypto::init();
+	/// Parse a JWK from JSON or base64url-encoded JSON.
+	pub fn parse(text: &str) -> crate::Result<Self> {
+		let text = text.trim();
+		if text.starts_with('{') {
+			Ok(serde_json::from_str(text)?)
+		} else {
+			let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text)?;
+			Ok(serde_json::from_slice(&bytes)?)
+		}
+	}
 
-		// An explicit `key_ops: []` permits nothing, so it is refused as `@moq/auth` refuses it.
+	/// Load a JWK from a file, auto-detecting JSON or base64url encoding.
+	pub fn from_file<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
+		Self::parse(&std::fs::read_to_string(path)?)
+	}
+
+	/// Encode this JWK as base64url-encoded JSON.
+	pub fn to_base64(&self) -> crate::Result<String> {
+		let json = serde_json::to_string(self)?;
+		Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()))
+	}
+
+	/// Write this JWK as base64url-encoded JSON.
+	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
+		let encoded = self.to_base64()?;
+		crate::fs::write(path.as_ref(), &encoded, self.is_private())?;
+		Ok(())
+	}
+
+	/// Remove private material and signing permission from an asymmetric JWK.
+	pub fn public(&self) -> crate::Result<Self> {
+		self.clone().validate()?;
+		if !self.operations.contains(&KeyOperation::Verify) {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
+		let material = match &self.material {
+			KeyMaterial::RSA { public, .. } => KeyMaterial::RSA {
+				public: public.clone(),
+				private: None,
+			},
+			KeyMaterial::EC { curve, x, y, .. } => KeyMaterial::EC {
+				curve: curve.clone(),
+				x: x.clone(),
+				y: y.clone(),
+				d: None,
+			},
+			KeyMaterial::OKP { curve, x, .. } => KeyMaterial::OKP {
+				curve: curve.clone(),
+				x: x.clone(),
+				d: None,
+			},
+			KeyMaterial::OCT { .. } => return Err(KeyError::NoPublicKey.into()),
+		};
+		Ok(Self {
+			algorithm: self.algorithm,
+			operations: [KeyOperation::Verify].into(),
+			material,
+			kid: self.kid.clone(),
+			scope: self.scope.clone(),
+		})
+	}
+
+	/// Whether this JWK contains private or symmetric material.
+	pub(crate) fn is_private(&self) -> bool {
+		match &self.material {
+			KeyMaterial::OCT { .. } => true,
+			KeyMaterial::EC { d, .. } | KeyMaterial::OKP { d, .. } => d.is_some(),
+			KeyMaterial::RSA { private, .. } => private.is_some(),
+		}
+	}
+
+	/// Validate and import this JWK as a signing key.
+	pub fn into_signing(self) -> crate::Result<SigningKey> {
+		let jwk = self.validate()?;
+		if !jwk.operations.contains(&KeyOperation::Sign) {
+			return Err(KeyError::SignUnsupported.into());
+		}
+		if !jwk.is_private() {
+			return Err(KeyError::MissingPrivateKey.into());
+		}
+		SigningKey::from_jwk(jwk)
+	}
+
+	/// Validate and import this JWK as a verification key.
+	pub fn into_verifying(self) -> crate::Result<VerifyingKey> {
+		let jwk = self.validate()?;
+		if !jwk.operations.contains(&KeyOperation::Verify) {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
+		// A verifier never retains asymmetric private fields. HMAC has no public half,
+		// so its secret is necessarily retained for verification.
+		let jwk = if matches!(jwk.material, KeyMaterial::OCT { .. }) {
+			jwk
+		} else {
+			jwk.public()?
+		};
+		VerifyingKey::from_jwk(jwk)
+	}
+
+	fn validate(self) -> crate::Result<Self> {
+		crate::crypto::init();
 		if self.operations.is_empty() {
 			return Err(KeyError::VerifyUnsupported.into());
 		}
-
 		if let Some(scope) = &self.scope {
 			scope.validate()?;
 		}
-
 		self.validate_material()?;
-
-		Ok(Key {
-			jwk: self,
-			decode: Default::default(),
-			encode: Default::default(),
-		})
+		Ok(self)
 	}
-}
 
-impl Jwk {
-	/// Refuse a key whose algorithm, curve, or material can never sign or verify, so a bad key fails
-	/// at parse rather than at first use.
 	fn validate_material(&self) -> crate::Result<()> {
 		use Algorithm::*;
 		match &self.material {
@@ -377,69 +444,53 @@ impl Jwk {
 	}
 }
 
-/// A validated key, ready to sign and verify tokens.
-///
-/// The fields are fixed at construction: derived crypto material is cached on first use, so a key
-/// that could be mutated would sign with stale material. Build one from a [`Jwk`], from
-/// [`Key::generate`], or by parsing a string with [`str::parse`], then use the builders to derive a new
-/// key rather than editing an existing one.
+impl FromStr for Jwk {
+	type Err = crate::Error;
+	fn from_str(text: &str) -> crate::Result<Self> {
+		Self::parse(text)
+	}
+}
+
+/// A validated immutable key that can sign tokens.
 #[derive(Clone)]
-pub struct Key {
+pub struct SigningKey {
 	jwk: Jwk,
-
-	// Cached for performance reasons, unfortunately.
-	decode: OnceLock<DecodingKey>,
-	encode: OnceLock<EncodingKey>,
+	encode: EncodingKey,
 }
 
-/// Read-only access to the underlying [`Jwk`] fields (`key.algorithm`, `key.kid`, ...).
-///
-/// Deliberately no `DerefMut`: handing out `&mut Jwk` would let a caller change the algorithm or
-/// key material behind the cached crypto material, which is the bug this split exists to prevent.
-impl std::ops::Deref for Key {
-	type Target = Jwk;
+/// A validated immutable key that can verify tokens.
+#[derive(Clone)]
+pub struct VerifyingKey {
+	jwk: Jwk,
+	decode: DecodingKey,
+}
 
-	fn deref(&self) -> &Self::Target {
-		&self.jwk
+macro_rules! deref_jwk {
+	($ty:ident) => {
+		impl std::ops::Deref for $ty {
+			type Target = Jwk;
+			fn deref(&self) -> &Self::Target {
+				&self.jwk
+			}
+		}
+	};
+}
+deref_jwk!(SigningKey);
+deref_jwk!(VerifyingKey);
+
+impl fmt::Debug for SigningKey {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SigningKey")
+			.field("algorithm", &self.algorithm)
+			.field("operations", &self.operations)
+			.field("kid", &self.kid)
+			.field("scope", &self.scope)
+			.finish()
 	}
 }
-
-impl TryFrom<Jwk> for Key {
-	type Error = crate::Error;
-
-	fn try_from(jwk: Jwk) -> crate::Result<Self> {
-		jwk.import()
-	}
-}
-
-impl From<&Key> for Jwk {
-	fn from(key: &Key) -> Self {
-		key.export()
-	}
-}
-
-impl<'de> Deserialize<'de> for Key {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-	where
-		D: Deserializer<'de>,
-	{
-		let jwk = Jwk::deserialize(deserializer)?;
-		Key::try_from(jwk).map_err(serde::de::Error::custom)
-	}
-}
-
-impl Serialize for Key {
-	fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-	where
-		S: Serializer,
-	{
-		Serialize::serialize(&Jwk::from(self), serializer)
-	}
-}
-
-impl fmt::Debug for Key {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Key")
+impl fmt::Debug for VerifyingKey {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("VerifyingKey")
 			.field("algorithm", &self.algorithm)
 			.field("operations", &self.operations)
 			.field("kid", &self.kid)
@@ -448,251 +499,110 @@ impl fmt::Debug for Key {
 	}
 }
 
-impl FromStr for Key {
-	type Err = crate::Error;
-
-	/// Parse a key from a string, auto-detecting JSON or base64url encoding.
-	fn from_str(s: &str) -> crate::Result<Self> {
-		let s = s.trim();
-		if s.starts_with('{') {
-			Ok(serde_json::from_str(s)?)
-		} else {
-			let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s)?;
-			let json = String::from_utf8(decoded)?;
-			Ok(serde_json::from_str(&json)?)
-		}
+impl TryFrom<Jwk> for SigningKey {
+	type Error = crate::Error;
+	fn try_from(jwk: Jwk) -> crate::Result<Self> {
+		jwk.into_signing()
+	}
+}
+impl TryFrom<Jwk> for VerifyingKey {
+	type Error = crate::Error;
+	fn try_from(jwk: Jwk) -> crate::Result<Self> {
+		jwk.into_verifying()
 	}
 }
 
-impl Key {
-	/// The serializable [`Jwk`] behind this key, cloned so editing it can't reach the original.
-	///
-	/// The inverse of [`Jwk::import`]. Use it to derive a variant: export, edit, import again.
-	/// Reading a single field needs no clone, since a [`Key`] derefs to its [`Jwk`].
-	pub fn export(&self) -> Jwk {
-		self.jwk.clone()
+impl FromStr for SigningKey {
+	type Err = crate::Error;
+	fn from_str(text: &str) -> crate::Result<Self> {
+		Jwk::parse(text)?.into_signing()
+	}
+}
+impl FromStr for VerifyingKey {
+	type Err = crate::Error;
+	fn from_str(text: &str) -> crate::Result<Self> {
+		Jwk::parse(text)?.into_verifying()
+	}
+}
+
+impl SigningKey {
+	fn from_jwk(jwk: Jwk) -> crate::Result<Self> {
+		let encode = encoding_key(&jwk)?;
+		let provider = jsonwebtoken::crypto::CryptoProvider::try_get_default()
+			.ok_or_else(|| crate::Error::Crypto("no jsonwebtoken crypto provider installed".into()))?;
+		(provider.signer_factory)(&jwk.algorithm.jwt(), &encode).map_err(crate::Error::crypto)?;
+		Ok(Self { jwk, encode })
 	}
 
-	/// Load a key from a file, auto-detecting JSON or base64url encoding.
-	pub fn from_file<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
-		std::fs::read_to_string(&path)?.parse()
-	}
-
-	/// Encode the key as base64url-encoded JSON, the form [`to_file`](Self::to_file) writes.
-	pub fn to_base64(&self) -> crate::Result<String> {
-		let json = serde_json::to_string(self)?;
-		Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes()))
-	}
-
-	/// Write the key to a file as base64url-encoded JSON.
-	///
-	/// A key carrying private material is written owner-only (mode `0600` on Unix), including when
-	/// it overwrites a file that was more permissive.
-	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
-		let encoded = self.to_base64()?;
-		crate::fs::write(path.as_ref(), &encoded, self.is_private())?;
-		Ok(())
-	}
-
-	/// Derive a verify-only copy of this key, dropping the private material.
-	///
-	/// Fails for symmetric (`oct`) keys, which have no public half, and for a key that cannot
-	/// verify in the first place.
-	pub fn public(&self) -> crate::Result<Self> {
-		if !self.operations.contains(&KeyOperation::Verify) {
-			return Err(KeyError::VerifyUnsupported.into());
-		}
-
-		let material = match self.material {
-			KeyMaterial::RSA { ref public, .. } => KeyMaterial::RSA {
-				public: public.clone(),
-				private: None,
-			},
-			KeyMaterial::EC {
-				ref x,
-				ref y,
-				ref curve,
-				..
-			} => KeyMaterial::EC {
-				x: x.clone(),
-				y: y.clone(),
-				curve: curve.clone(),
-				d: None,
-			},
-			KeyMaterial::OCT { .. } => return Err(KeyError::NoPublicKey.into()),
-			KeyMaterial::OKP { ref x, ref curve, .. } => KeyMaterial::OKP {
-				x: x.clone(),
-				curve: curve.clone(),
-				d: None,
-			},
-		};
-
-		Ok(Self {
-			jwk: Jwk {
-				algorithm: self.algorithm,
-				operations: [KeyOperation::Verify].into(),
-				material,
-				kid: self.kid.clone(),
-				scope: self.scope.clone(),
-			},
-			decode: Default::default(),
-			encode: Default::default(),
-		})
-	}
-
-	/// Whether the key carries private material: the half signing needs, and the half that must
-	/// not leak to another user on disk.
-	///
-	/// `key_ops` says what a key is *permitted* to do, which a public JWK can still advertise, so
-	/// this asks about the material rather than the declared operations.
-	pub(crate) fn is_private(&self) -> bool {
-		match &self.material {
-			KeyMaterial::OCT { .. } => true,
-			KeyMaterial::EC { d, .. } | KeyMaterial::OKP { d, .. } => d.is_some(),
-			KeyMaterial::RSA { private, .. } => private.is_some(),
-		}
-	}
-
-	fn to_decoding_key(&self) -> crate::Result<&DecodingKey> {
-		if let Some(key) = self.decode.get() {
-			return Ok(key);
-		}
-
-		// `Jwk::import` already matched the algorithm, curve, and coordinates to the material.
-		let decoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => DecodingKey::from_secret(secret)?,
-			KeyMaterial::EC { ref x, ref y, .. } => DecodingKey::from_ec_components(
-				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref(),
-				base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y).as_ref(),
-			)?,
-			KeyMaterial::OKP { ref x, .. } => {
-				DecodingKey::from_ed_components(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x).as_ref())?
-			}
-			KeyMaterial::RSA { ref public, .. } => {
-				DecodingKey::from_rsa_raw_components(public.n.as_ref(), public.e.as_ref())
-			}
-		};
-
-		Ok(self.decode.get_or_init(|| decoding_key))
-	}
-
-	pub(crate) fn to_encoding_key(&self) -> crate::Result<&EncodingKey> {
-		if let Some(key) = self.encode.get() {
-			return Ok(key);
-		}
-
-		let encoding_key = match self.material {
-			KeyMaterial::OCT { ref secret } => EncodingKey::from_secret(secret)?,
-			KeyMaterial::EC {
-				ref curve,
-				ref x,
-				ref y,
-				ref d,
-			} => {
-				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
-				let algorithm = match curve {
-					EllipticCurve::P256 => &ecdsa::sign::P256_SHA256_FIXED,
-					EllipticCurve::P384 => &ecdsa::sign::P384_SHA384_FIXED,
-					_ => return Err(KeyError::InvalidCurve("EC").into()),
-				};
-
-				// rind refuses a `d` whose public key is not this `x` and `y`.
-				let point = [&[0x04][..], x.as_slice(), y.as_slice()].concat();
-				let pair =
-					ecdsa::KeyPair::from_scalar_and_public_key(algorithm, d, &point).map_err(crate::Error::crypto)?;
-				EncodingKey::from_ec_der(pair.to_pkcs8().as_ref())
-			}
-			KeyMaterial::OKP { ref d, ref x, .. } => {
-				let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
-
-				let pair = ed25519::KeyPair::from_seed_and_public_key(d, x).map_err(crate::Error::crypto)?;
-				EncodingKey::from_ed_der(pair.to_pkcs8().as_ref())
-			}
-			KeyMaterial::RSA {
-				ref public,
-				ref private,
-			} => {
-				let private = private.as_ref().ok_or(KeyError::MissingPrivateKey)?;
-				EncodingKey::from_rsa_der(&private.to_der(public)?)
-			}
-		};
-
-		Ok(self.encode.get_or_init(|| encoding_key))
-	}
-
-	/// Verify a token's signature and this crate's strict claims, expiry, not-before, and key scope.
-	///
-	/// Scoping the claims to a connection path is a separate step; see
-	/// [`Claims::authorize`].
-	pub fn verify(&self, token: &str) -> crate::Result<Claims> {
-		let claims = self.verify_claims(token)?;
-		validate_times(&claims, kio::clock::wall())?;
-		Ok(claims)
-	}
-
-	/// Verify the signature, claims, and key scope but not the times, so an expired
-	/// token's root is still known to be genuine.
-	pub(crate) fn verify_claims(&self, token: &str) -> crate::Result<Claims> {
-		self.check_kid(token)?;
-
-		let mut validation = jsonwebtoken::Validation::new(self.algorithm.jwt());
-		validation.required_spec_claims = Default::default();
-		validation.validate_exp = false;
-		validation.validate_nbf = false;
-		validation.validate_aud = false;
-		let claims: Claims = jsonwebtoken::decode(token, self.to_decoding_key()?, &validation)?.claims;
-		claims.validate()?;
-		self.validate_scope(&claims)?;
-		Ok(claims)
-	}
-
-	/// Refuse a key that cannot verify, or a token whose `kid` header names another key.
-	fn check_kid(&self, token: &str) -> crate::Result<()> {
-		if !self.operations.contains(&KeyOperation::Verify) {
-			return Err(KeyError::VerifyUnsupported.into());
-		}
-		let header = header(token)?;
-		match (self.kid.as_ref(), header.kid.as_deref()) {
-			(Some(expected), Some(actual)) if expected.encode() == actual => Ok(()),
-			(Some(_), None) => Err(KeyError::MissingKid.into()),
-			(_, Some(actual)) => Err(KeyError::KeyNotFound(actual.to_string()).into()),
-			(None, None) => Ok(()),
-		}
-	}
-
-	/// Sign the claims with this key, returning the encoded token.
-	///
-	/// Fails with [`Error::InvalidRoot`](crate::Error::InvalidRoot) on a root `moq_net::Path::new`
-	/// refuses, so a token is never minted for a root no session can dial. Verifying never
-	/// checks the root, so tokens minted before stay valid.
-	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
-		if !self.operations.contains(&KeyOperation::Sign) {
-			return Err(KeyError::SignUnsupported.into());
-		}
-
-		crate::path::signable(&payload.root)?;
-		payload.validate()?;
-		self.validate_scope(payload)?;
-
-		let encode = self.to_encoding_key()?;
-
-		let mut header = Header::new(self.algorithm.jwt());
-		header.kid = self.kid.as_ref().map(|k| k.to_string());
-		let token = jsonwebtoken::encode(&header, &payload, encode)?;
-		// Nothing verifies a longer one.
-		bound_token(&token)?;
-		Ok(token)
-	}
-
-	/// Generate a key pair for the given algorithm, returning the private and public keys.
+	/// Generate a signing key for `algorithm`.
 	pub fn generate(algorithm: Algorithm, id: Option<crate::KeyId>) -> crate::Result<Self> {
 		generate(algorithm, id)
 	}
 
-	/// Derive a key with an authorization scope attached, capping what its tokens may grant.
-	///
-	/// The scope is validated here, and it is the only way to set one, so a key can never carry a
-	/// scope that permits nothing, nor a root [`sign`](Self::sign) would refuse.
+	/// Return the serializable JWK DTO.
+	pub fn to_jwk(&self) -> Jwk {
+		self.jwk.clone()
+	}
+
+	/// The key identifier, when configured.
+	pub fn kid(&self) -> Option<&crate::KeyId> {
+		self.kid.as_ref()
+	}
+	/// The authorization scope, when configured.
+	pub fn scope(&self) -> Option<&crate::Scope> {
+		self.scope.as_ref()
+	}
+	/// Load a signing key from a file.
+	pub fn from_file<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
+		Jwk::from_file(path)?.into_signing()
+	}
+	/// Encode this signing key as base64url JSON.
+	pub fn to_base64(&self) -> crate::Result<String> {
+		self.jwk.to_base64()
+	}
+	/// Write this signing key as base64url JSON.
+	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
+		self.jwk.to_file(path)
+	}
+
+	/// Derive the corresponding verification key. HMAC keys retain their secret because they have no public half.
+	pub fn verifying(&self) -> crate::Result<VerifyingKey> {
+		if !self.operations.contains(&KeyOperation::Verify) {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
+		let jwk = match self.jwk.public() {
+			Ok(public) => public,
+			Err(crate::Error::Key(KeyError::NoPublicKey)) => {
+				let mut jwk = self.to_jwk();
+				jwk.operations = [KeyOperation::Verify].into();
+				jwk
+			}
+			Err(err) => return Err(err),
+		};
+		jwk.into_verifying()
+	}
+
+	/// Sign claims with this key.
+	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
+		if !self.operations.contains(&KeyOperation::Sign) {
+			return Err(KeyError::SignUnsupported.into());
+		}
+		crate::path::signable(&payload.root)?;
+		payload.validate()?;
+		self.validate_scope(payload)?;
+		let mut header = Header::new(self.algorithm.jwt());
+		header.kid = self.kid.as_ref().map(|k| k.to_string());
+		let token = jsonwebtoken::encode(&header, payload, &self.encode)?;
+		bound_token(&token)?;
+		Ok(token)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn to_encoding_key(&self) -> crate::Result<&EncodingKey> {
+		Ok(&self.encode)
+	}
+
+	/// Derive a key with an authorization scope attached.
 	pub fn with_scope(mut self, scope: crate::Scope) -> crate::Result<Self> {
 		crate::path::signable(&scope.root)?;
 		scope.validate()?;
@@ -714,6 +624,162 @@ impl Key {
 			}
 		}
 		Ok(())
+	}
+}
+
+impl From<&SigningKey> for Jwk {
+	fn from(key: &SigningKey) -> Self {
+		key.to_jwk()
+	}
+}
+
+impl Serialize for SigningKey {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.jwk.serialize(serializer)
+	}
+}
+impl<'de> Deserialize<'de> for SigningKey {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Jwk::deserialize(deserializer)?
+			.into_signing()
+			.map_err(serde::de::Error::custom)
+	}
+}
+impl Serialize for VerifyingKey {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.jwk.serialize(serializer)
+	}
+}
+impl<'de> Deserialize<'de> for VerifyingKey {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Jwk::deserialize(deserializer)?
+			.into_verifying()
+			.map_err(serde::de::Error::custom)
+	}
+}
+
+impl VerifyingKey {
+	fn from_jwk(jwk: Jwk) -> crate::Result<Self> {
+		let decode = decoding_key(&jwk)?;
+		let provider = jsonwebtoken::crypto::CryptoProvider::try_get_default()
+			.ok_or_else(|| crate::Error::Crypto("no jsonwebtoken crypto provider installed".into()))?;
+		(provider.verifier_factory)(&jwk.algorithm.jwt(), &decode).map_err(crate::Error::crypto)?;
+		Ok(Self { jwk, decode })
+	}
+
+	/// Return the serializable JWK DTO.
+	pub fn to_jwk(&self) -> Jwk {
+		self.jwk.clone()
+	}
+
+	/// The key identifier, when configured.
+	pub fn kid(&self) -> Option<&crate::KeyId> {
+		self.kid.as_ref()
+	}
+	/// The authorization scope, when configured.
+	pub fn scope(&self) -> Option<&crate::Scope> {
+		self.scope.as_ref()
+	}
+	/// Load a verification key from a file.
+	pub fn from_file<P: AsRef<StdPath>>(path: P) -> crate::Result<Self> {
+		Jwk::from_file(path)?.into_verifying()
+	}
+	/// Encode this verification key as base64url JSON.
+	pub fn to_base64(&self) -> crate::Result<String> {
+		self.jwk.to_base64()
+	}
+	/// Write this verification key as base64url JSON.
+	pub fn to_file<P: AsRef<StdPath>>(&self, path: P) -> crate::Result<()> {
+		self.jwk.to_file(path)
+	}
+
+	/// Verify a token's signature, claims, expiry, not-before, and key scope.
+	pub fn verify(&self, token: &str) -> crate::Result<Claims> {
+		let claims = self.verify_claims(token)?;
+		validate_times(&claims, kio::clock::wall())?;
+		Ok(claims)
+	}
+
+	pub(crate) fn verify_claims(&self, token: &str) -> crate::Result<Claims> {
+		self.check_kid(token)?;
+		let mut validation = jsonwebtoken::Validation::new(self.algorithm.jwt());
+		validation.required_spec_claims = Default::default();
+		validation.validate_exp = false;
+		validation.validate_nbf = false;
+		validation.validate_aud = false;
+		let claims: Claims = jsonwebtoken::decode(token, &self.decode, &validation)?.claims;
+		claims.validate()?;
+		self.validate_scope(&claims)?;
+		Ok(claims)
+	}
+
+	fn check_kid(&self, token: &str) -> crate::Result<()> {
+		if !self.operations.contains(&KeyOperation::Verify) {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
+		let header = header(token)?;
+		match (self.kid.as_ref(), header.kid.as_deref()) {
+			(Some(expected), Some(actual)) if expected.encode() == actual => Ok(()),
+			(Some(_), None) => Err(KeyError::MissingKid.into()),
+			(_, Some(actual)) => Err(KeyError::KeyNotFound(actual.to_string()).into()),
+			(None, None) => Ok(()),
+		}
+	}
+
+	fn validate_scope(&self, claims: &Claims) -> crate::Result<()> {
+		if let Some(scope) = &self.scope {
+			scope.validate()?;
+			if !scope.allows(claims) {
+				return Err(crate::Error::ScopeExceeded);
+			}
+		}
+		Ok(())
+	}
+}
+impl From<&VerifyingKey> for Jwk {
+	fn from(key: &VerifyingKey) -> Self {
+		key.to_jwk()
+	}
+}
+
+fn decoding_key(jwk: &Jwk) -> crate::Result<DecodingKey> {
+	match &jwk.material {
+		KeyMaterial::OCT { secret } => Ok(DecodingKey::from_secret(secret)?),
+		KeyMaterial::EC { x, y, .. } => Ok(DecodingKey::from_ec_components(
+			&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+			&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(y),
+		)?),
+		KeyMaterial::OKP { x, .. } => Ok(DecodingKey::from_ed_components(
+			&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(x),
+		)?),
+		KeyMaterial::RSA { public, .. } => Ok(DecodingKey::from_rsa_raw_components(&public.n, &public.e)),
+	}
+}
+
+fn encoding_key(jwk: &Jwk) -> crate::Result<EncodingKey> {
+	match &jwk.material {
+		KeyMaterial::OCT { secret } => Ok(EncodingKey::from_secret(secret)?),
+		KeyMaterial::EC { curve, x, y, d } => {
+			let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
+			let algorithm = match curve {
+				EllipticCurve::P256 => &ecdsa::sign::P256_SHA256_FIXED,
+				EllipticCurve::P384 => &ecdsa::sign::P384_SHA384_FIXED,
+				_ => return Err(KeyError::InvalidCurve("EC").into()),
+			};
+			let point = [&[0x04][..], x.as_slice(), y.as_slice()].concat();
+			let pair =
+				ecdsa::KeyPair::from_scalar_and_public_key(algorithm, d, &point).map_err(crate::Error::crypto)?;
+			Ok(EncodingKey::from_ec_der(pair.to_pkcs8().as_ref()))
+		}
+		KeyMaterial::OKP { d, x, .. } => {
+			let d = d.as_ref().ok_or(KeyError::MissingPrivateKey)?;
+			let pair = ed25519::KeyPair::from_seed_and_public_key(d, x).map_err(crate::Error::crypto)?;
+			Ok(EncodingKey::from_ed_der(pair.to_pkcs8().as_ref()))
+		}
+		KeyMaterial::RSA { public, private } => {
+			let private = private.as_ref().ok_or(KeyError::MissingPrivateKey)?;
+			Ok(EncodingKey::from_rsa_der(&private.to_der(public)?))
+		}
 	}
 }
 

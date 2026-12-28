@@ -9,7 +9,9 @@ use super::{Cluster, Options};
 use crate::{Size, auth, cache, session};
 use futures_util::FutureExt;
 use klaw::{Disabled, Machine};
-use moq_auth::{Algorithm, Claims, Key, KeySet, Prefix, Prefixes, Request, Token, Transport, lease, serve};
+use moq_auth::{
+	Algorithm, Claims, Prefix, Prefixes, Request, SigningKey, Token, Transport, VerifyingSet, lease, serve,
+};
 use moq_net::frame::Frame;
 use std::time::Duration;
 
@@ -30,9 +32,11 @@ impl Tenants {
 	}
 
 	fn replay(&self) {
-		let key = Key::generate(Algorithm::HS256, Some("issuer".parse().unwrap())).unwrap();
+		let key = SigningKey::generate(Algorithm::HS256, Some("issuer".parse().unwrap())).unwrap();
 		let mut policy = serve::Policy::default();
-		policy.keys = Some(serve::Keys::Loaded(KeySet::new([key.clone()]).unwrap().into()));
+		policy.keys = Some(serve::Keys::Loaded(
+			VerifyingSet::new([key.verifying().unwrap()]).unwrap().into(),
+		));
 		policy.limits.token = Some(1);
 		policy.limits.remote = Some(1);
 		policy.expires = Some(Duration::from_secs(60));
@@ -46,6 +50,7 @@ impl Tenants {
 				reason: lease::Reason::Dropped,
 				duration: Duration::ZERO,
 				bytes: Default::default(),
+				detail: None,
 			};
 			assert!(answer(&request).unwrap().is_none());
 		};

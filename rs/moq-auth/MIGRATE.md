@@ -4,6 +4,37 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Directional keys and end details
+
+`Key` and `KeySet` are replaced by directional types. Keep a JSON Web Key in the
+inspectable `Jwk` DTO, then call `Jwk::into_signing()` for a private or HMAC
+signer, `Jwk::into_verifying()` for a verifier, or
+`SigningKey::verifying()` to derive the public verifier. Use `VerifyingSet` for
+multi-key verification. A `VerifyingKey` strips asymmetric private parameters,
+and a verifier set has no signing operation. Update `Key::generate`,
+`Key::sign`, and `Key::verify` callers to `SigningKey::generate`,
+`SigningKey::sign`, and `VerifyingKey::verify`.
+
+`Request::detail` moved to `Event::End { detail, .. }`. The HTTP JSON remains a
+top-level `detail` field, so no wire migration is needed. Match the event before
+reading its detail and omit it for connect, attach, and revalidate events.
+
+`SigningKey::verifying` retains an HMAC secret because HMAC has no public half. A
+public export still means an asymmetric public key, so `Jwk::public` and
+`VerifyingSet::public` refuse HMAC keys with `KeyError::NoPublicKey`. Do not publish
+an HMAC verifier as a JWKS endpoint.
+
+JWK sets are verification inputs and every entry must permit `verify`. A sign-only
+entry is rejected while loading the set. Remove it or add verification permission
+before passing the set to `Server::new` or `VerifyingSet`.
+
+`serve::Server::new` reads and validates every configured key file, JWK set, and
+`.jwk` entry in a key directory. Fix the path named by
+`KeyError::InvalidFile { path, reason }` before starting the server. A later
+policy update logs a bad key source but still applies unrelated policy changes.
+During key reloads an invalid file is removed from the active cache and logs its
+path and reason, while request refusals remain opaque.
+
 ### Tokens, key scopes, and grants write bare prefixes
 
 Upgrade readers to at least 0.22 before deploying 0.23 writers. In `publish`,
