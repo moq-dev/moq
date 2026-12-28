@@ -2,11 +2,13 @@
 
 import importlib.util
 import json
+import multiprocessing
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path, PureWindowsPath
@@ -18,6 +20,19 @@ from test_env import dispatch_env
 spec = importlib.util.spec_from_file_location("select_js", Path(__file__).with_name("workspace.py"))
 selector = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(selector)
+
+
+def hold_test_slot(root, started, entered, release):
+    """Hold one deterministic test slot in a child process for the lock-bound test."""
+    with (
+        patch.object(selector, "ROOT", Path(root)),
+        patch.object(selector, "test_capacity", return_value=1),
+        patch.object(selector, "TEST_SLOTS", selector.SlotPool()),
+    ):
+        started.send(True)
+        with selector.test_slot():
+            entered.send(True)
+            release.recv()
 
 
 class SelectionTest(unittest.TestCase):
@@ -386,8 +401,136 @@ class SelectionTest(unittest.TestCase):
 
     def test_shards_leave_cpus_for_other_packages(self):
         for cpus, files, expected in ((None, 16, 1), (1, 16, 1), (4, 16, 2), (8, 16, 4), (64, 177, 8), (64, 3, 3)):
-            with self.subTest(cpus=cpus, files=files), patch.object(selector.os, "cpu_count", return_value=cpus):
+            with (
+                self.subTest(cpus=cpus, files=files),
+                patch.object(selector.os, "cpu_count", return_value=cpus),
+                patch.object(selector.os, "getloadavg", return_value=(0, 0, 0)),
+            ):
                 self.assertEqual(selector.shard_count(files), expected)
+
+    def test_shards_scale_down_with_host_load(self):
+        for load, expected in ((0, 8), (30, 4), (39, 3), (100, 1)):
+            with (
+                self.subTest(load=load),
+                patch.object(selector.os, "cpu_count", return_value=64),
+                patch.object(selector.os, "getloadavg", return_value=(load, load, load)),
+            ):
+                self.assertEqual(selector.shard_count(16), expected)
+
+    @unittest.skipUnless(os.name == "posix", "file-lock test requires POSIX process locks")
+    def test_test_slots_bound_concurrent_processes(self):
+        context = multiprocessing.get_context("fork")
+        started = []
+        entered = []
+        release = []
+        processes = []
+        try:
+
+            def start_process():
+                start_read, start_write = context.Pipe(False)
+                enter_read, enter_write = context.Pipe(False)
+                release_read, release_write = context.Pipe(False)
+                process = context.Process(
+                    target=hold_test_slot,
+                    args=(self.root, start_write, enter_write, release_read),
+                )
+                process.start()
+                started.append(start_read)
+                entered.append(enter_read)
+                release.append(release_write)
+                processes.append(process)
+
+            start_process()
+            self.assertTrue(started[0].poll(5))
+            self.assertTrue(started[0].recv())
+            self.assertTrue(entered[0].poll(5))
+            self.assertTrue(entered[0].recv())
+
+            start_process()
+            self.assertTrue(started[1].poll(5))
+            self.assertTrue(started[1].recv())
+            self.assertFalse(entered[1].poll(0.2))
+
+            release[0].send(True)
+            self.assertTrue(entered[1].poll(5))
+            self.assertTrue(entered[1].recv())
+            release[1].send(True)
+        finally:
+            for channel in release:
+                try:
+                    channel.send(True)
+                except (BrokenPipeError, EOFError, OSError):
+                    pass
+            for process in processes:
+                process.join(5)
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+        self.assertTrue(all(process.exitcode == 0 for process in processes))
+
+    @unittest.skipUnless(os.name == "posix", "file-lock test requires POSIX process locks")
+    def test_waiting_shards_share_one_descriptor_per_slot(self):
+        import fcntl
+
+        capacity = 8
+        directory = self.root / ".tmp"
+        directory.mkdir(exist_ok=True)
+        # Another process's shards, as separate open files conflict even within one process.
+        held = [(directory / f"js-test-{index}.lock").open("a+b") for index in range(capacity)]
+        inodes = {os.fstat(handle.fileno()).st_ino for handle in held}
+        flock = fcntl.flock
+        for handle in held:
+            flock(handle, fcntl.LOCK_EX)
+
+        def descriptors():
+            count = 0
+            for name in os.listdir("/dev/fd"):
+                try:
+                    count += os.fstat(int(name)).st_ino in inodes
+                except OSError:
+                    pass  # The descriptor that listed the directory.
+            return count - sum(not handle.closed for handle in held)
+
+        waiting = threading.Semaphore(0)
+
+        def observed(handle, operation):
+            if operation == fcntl.LOCK_EX:
+                waiting.release()
+            return flock(handle, operation)
+
+        pool = selector.SlotPool()
+        try:
+            with (
+                patch.object(selector, "ROOT", self.root),
+                patch.object(selector, "test_capacity", return_value=capacity),
+                patch.object(fcntl, "flock", side_effect=observed),
+            ):
+                requests = [pool.request() for _ in range(50)]
+                for _ in range(capacity):
+                    self.assertTrue(waiting.acquire(timeout=5))
+                self.assertEqual(descriptors(), capacity)
+                self.assertFalse(any(request.done() for request in requests))
+
+                # Only a slot in the middle frees, and it alone admits every shard in order.
+                held[5].close()
+                for index, request in enumerate(requests):
+                    released = request.result(timeout=5)
+                    self.assertFalse(any(later.done() for later in requests[index + 1 :]))
+                    self.assertLessEqual(descriptors(), capacity)
+                    released.set()
+        finally:
+            for handle in held:
+                handle.close()
+
+    @unittest.skipUnless(os.name == "posix", "file-lock test requires POSIX process locks")
+    def test_unusable_slot_fails_waiting_shards(self):
+        (self.root / ".tmp" / "js-test-0.lock").mkdir(parents=True)
+        with (
+            patch.object(selector, "ROOT", self.root),
+            patch.object(selector, "test_capacity", return_value=1),
+        ):
+            with self.assertRaises(IsADirectoryError):
+                selector.SlotPool().request().result(timeout=5)
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")

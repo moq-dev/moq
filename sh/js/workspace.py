@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
+import collections
 import contextlib
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -14,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -184,11 +186,29 @@ def node_loaded(manifest):
 def shard_count(files):
     """How many processes a package's test FILES split over.
 
-    `quest test` runs each package as its own concurrent run, so nothing shares a limit between them. With a
-    shard per CPU, three large packages on 8 cores pushed simulated-clock tests past Bun's 5 s limit, while
-    half as many took no longer overall and kept every test under 2.5 s.
+    `quest test` runs each package as its own concurrent run. Keep the idle-host limit that leaves half the
+    CPUs free, then scale it down with the one-minute load average before splitting a package. A loaded host
+    therefore starts fewer Bun processes even before the cross-process admission pool is contended.
     """
-    return max(1, min(8, (os.cpu_count() or 1) // 2, files))
+    return min(files, test_capacity())
+
+
+def test_capacity():
+    """The maximum number of Bun test shards this checkout may run at once.
+
+    The base of eight, or half the host CPUs on smaller machines, preserves the existing idle-host behavior.
+    Once the host load exceeds one runnable task, reduce that budget in proportion to the remaining CPU
+    capacity. The floor keeps a test runnable when the host is completely busy, while the file-lock pool
+    below makes the same budget apply to every workspace.py process in this checkout.
+    """
+    cpus = max(1, os.cpu_count() or 1)
+    base = max(1, min(8, cpus // 2))
+    try:
+        load = max(0.0, os.getloadavg()[0])
+    except (AttributeError, OSError):
+        load = 0.0
+    pressure = max(0.0, 1.0 - max(0.0, load - 1.0) / cpus)
+    return max(1, min(base, math.floor(base * pressure)))
 
 
 def closure(manifests, names, fields=("dependencies", "peerDependencies")):
@@ -316,6 +336,89 @@ def site_lock():
         yield
 
 
+class SlotPool:
+    """Admit this process's test shards to the checkout's shared Bun test slots.
+
+    Tests run in separate `workspace.py` processes, so a semaphore cannot bound their shards together. Each
+    slot is a file lock instead, which the kernel releases if its process dies. One thread per slot waits for
+    that lock and serves a queue shared by every shard, so the first slot to free admits the oldest shard and
+    the open descriptors stay within `test_capacity`, however many shards wait. macOS allows only 256.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = collections.deque()
+        self.serving = set()
+
+    def request(self):
+        """Queue for a slot. The future resolves to an event that gives the slot back once set."""
+        request = Future()
+        with self.lock:
+            self._start()
+            self.pending.append(request)
+        return request
+
+    def _start(self):
+        """Serve every slot within the current capacity. The caller holds `lock`."""
+        for index in range(test_capacity()):
+            if index not in self.serving:
+                threading.Thread(target=self._serve, args=(index,), daemon=True).start()
+                self.serving.add(index)
+
+    def _serve(self, index):
+        import fcntl
+
+        handle = None
+        try:
+            directory = ROOT / ".tmp"
+            directory.mkdir(exist_ok=True)
+            handle = (directory / f"js-test-{index}.lock").open("a+b")
+            while True:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                with self.lock:
+                    if self.pending:
+                        # Load may have fallen since the last request, so more slots may be usable.
+                        self._start()
+                    if not self.pending or index >= test_capacity():
+                        # Close under `lock`, so a replacement never holds a second descriptor for this slot.
+                        handle.close()
+                        self.serving.discard(index)
+                        return
+                    request = self.pending.popleft()
+                released = threading.Event()
+                request.set_result(released)
+                released.wait()
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        except Exception as error:
+            # A slot that cannot be locked fails the run instead of leaving its shards waiting.
+            with self.lock:
+                if handle is not None:
+                    handle.close()
+                self.serving.discard(index)
+                failed = list(self.pending)
+                self.pending.clear()
+            for request in failed:
+                request.set_exception(error)
+
+
+TEST_SLOTS = SlotPool()
+
+
+@contextlib.contextmanager
+def test_slot():
+    """Hold one checkout-wide Bun test slot until the child process exits."""
+    if os.name == "nt":
+        # Native Windows runs the recipes sequentially, and has no flock equivalent in the standard
+        # library. Keep the load-aware per-process shard count without pretending to share this pool.
+        yield
+        return
+    released = TEST_SLOTS.request().result()
+    try:
+        yield
+    finally:
+        released.set()
+
+
 def run(action, plan):
     packages = plan["packages"]
     if not packages:
@@ -335,7 +438,8 @@ def run(action, plan):
     printing = threading.Lock()
 
     def script(verb, name, args=()):
-        with slots:
+        admission = test_slot() if verb == "test" else contextlib.nullcontext()
+        with admission, slots:
             started = time.monotonic()
             with subprocess.Popen(
                 ["bun", "run", verb, *args],
@@ -365,7 +469,7 @@ def run(action, plan):
         shards = [files[index::workers] for index in range(workers)]
 
         def run_shard(index, shard):
-            with slots:
+            with test_slot(), slots:
                 started = time.monotonic()
                 args = [*command, *shard]
                 with subprocess.Popen(
