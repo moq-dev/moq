@@ -1401,6 +1401,26 @@ async fn a_narrow_join_is_held_at_its_start_until_the_max_passes() {
 	}
 }
 
+/// The warmup widens the subscription only until the reader has read that far: kept on, it would hold a
+/// hole open, and keep a stale group, that much past the max delay for good.
+#[kio::test]
+async fn a_warmed_reader_drops_the_warmup_from_its_subscription() {
+	let live = |max| Start::Live {
+		min: None,
+		max: Some(ms(max)),
+	};
+	let setup = local(Kind::Audio, all()).playing(delay(None, 200), 80);
+	let mut rig = Rig::new(&setup, "").await;
+	rig.run("g0 r g40 r").await;
+	assert_eq!(starts(rig.reader()), live(280));
+	rig.run("g80 r g120 r").await;
+	assert_eq!(starts(rig.reader()), live(200));
+	assert_eq!(rig.reader().newest(), Some(ms(120)));
+	// The delay moves without bringing it back.
+	rig.reader().set_delay(delay(None, 100));
+	assert_eq!(starts(rig.reader()), live(100));
+}
+
 // ---- Events, demand and memory ----
 
 /// The exporter path reads events directly: the end a group finished at follows its last frame, and an

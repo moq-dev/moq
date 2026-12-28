@@ -928,8 +928,8 @@ audio's lag behind that clock: native playback in `rs/moq-audio`, and the
 browser in the AudioWorklet's ring in `js/watch`, live or buffered. A decoder
 with native packet loss concealment can fill a hole first. Native `libopus`
 conceals whole packets for up to 100 ms per loss and fades the last one only
-when silence remains. It never conceals across a declared end. Any remaining
-hole plays as silence. Both players share the decision, the splice, and the
+when silence remains. It never conceals across a declared end, nor a longer loss
+that began the max delay behind the live edge. Any remaining hole plays as silence. Both players share the decision, the splice, and the
 [corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio

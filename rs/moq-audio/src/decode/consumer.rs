@@ -45,7 +45,9 @@ pub enum Read {
 	///
 	/// A codec that conceals loss (Opus) fills up to the first 100 ms of the
 	/// loss with [`Read::Frame`]s first, so the gap covers only the rest, and a shorter loss
-	/// reads as no gap at all. A loss across a declared [`Read::End`] is never concealed.
+	/// reads as no gap at all. A longer loss that began [`Consumer::max_delay`] behind the live
+	/// edge is all gap, since audio concealing it would play that late. A loss across a declared
+	/// [`Read::End`] is never concealed.
 	///
 	/// The span is an upper bound, and `timestamp` is in the scale of the frame that follows.
 	#[non_exhaustive]
@@ -1002,7 +1004,8 @@ impl Consumer {
 	/// Conceal the packets lost between where the timeline should continue and `resume`, up to
 	/// [`CONCEAL_MAX`], returning where the concealed audio ends. `None` when nothing is
 	/// concealed: nothing decoded since the last break, a declared end is pending, the codec
-	/// cannot conceal, or a later packet already went to the decoder ahead of the loss.
+	/// cannot conceal, a later packet already went to the decoder ahead of the loss, or a loss
+	/// too long to conceal whole began the max delay behind the live edge.
 	fn conceal(&mut self, resume: moq_net::Timestamp) -> Result<Option<moq_net::Timestamp>, Error> {
 		let Some(start) = self.next_start else {
 			return Ok(None);
@@ -1010,10 +1013,20 @@ impl Consumer {
 		if self.end.is_some() || self.frame.is_zero() || !self.decoder.conceals() || !self.steps.is_empty() {
 			return Ok(None);
 		}
+		let began = Duration::try_from(start)?;
 		// A millisecond-stamped resume may land up to a millisecond before the packet ending there.
 		let lost = Duration::try_from(resume)?
-			.saturating_sub(Duration::try_from(start)?)
+			.saturating_sub(began)
 			.saturating_add(Duration::from_millis(1));
+		// Concealment starts where the loss did, so past the max delay it is as stale as the media
+		// the reader gave up on, and playing it would hold back everything after it. A loss short
+		// enough to conceal whole is anyway: playback runs on with no gap.
+		let late = self.track.newest().map(|newest| newest.saturating_sub(began));
+		if lost > CONCEAL_MAX.saturating_add(Duration::from_millis(1))
+			&& late.is_some_and(|late| late >= self.max_delay)
+		{
+			return Ok(None);
+		}
 		let packets = (lost.min(CONCEAL_MAX).as_nanos() / self.frame.as_nanos()) as usize;
 		if packets == 0 {
 			return Ok(None);

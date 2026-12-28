@@ -176,13 +176,14 @@ pub struct Consumer<F: Container> {
 	// The max each live join of the subscription should carry: see `wire_max`.
 	wire_max: Option<std::time::Duration>,
 
-	// What `wire_max` falls to once the reader has caught up with where it joined, if it is larger
-	// until then: the reader's own max. Holding the headroom on would hold a hole open that much
-	// longer, since the subscription's max alone gives a missing group up.
+	// What `wire_max` falls to once the reader has caught up with where it joined and warmed, if it is
+	// larger until then: the reader's own max. Holding the headroom or the warmup on would hold a hole
+	// open, and keep a stale group, that much longer, since the subscription's max alone gives a missing
+	// group up.
 	settles: Option<std::time::Duration>,
 
-	// The reader has read past the live edge it joined at, so nothing it still wants is older than
-	// its own delay.
+	// The reader has read past the live edge it joined at and the warmup, so nothing it still wants is
+	// older than its own delay.
 	settled: bool,
 
 	// A live join is narrower than `wire_max` and waits for the start to be held at: see `retune`.
@@ -590,7 +591,8 @@ fn widest(subscription: &moq_net::track::Subscription) -> Option<std::time::Dura
 /// what covers it, rather than download a longer max delay's backlog: the consumer then holds the
 /// subscription at the group it started on, and lets go once it falls the whole budget behind.
 /// Until the reader is the warmup past its first frame, the skip also tolerates the warmup, so the
-/// media leading up to the start is not dropped as stale.
+/// media leading up to the start is not dropped as stale. Once it is, and has read past the live edge
+/// it joined at, the subscription falls to the max delay too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Playout {
 	/// The delay the consumer plays at, and skips past.
@@ -806,6 +808,14 @@ impl<F: Container> Consumer<F> {
 	/// reaching past the join counts for none of it, since its landing may be a later group's.
 	pub fn backlog(&self) -> Option<Instant> {
 		self.backlog
+	}
+
+	/// Where the newest group known at the last read begins on the media timeline, read or not: the
+	/// live edge, short of what that group holds past its first frame. `None` before one is known, and
+	/// on a track whose groups name no time.
+	pub fn newest(&self) -> Option<std::time::Duration> {
+		let held = self.pending.back().map(|group| group.start);
+		self.key(self.largest.map(|largest| largest.group).max(held)?)
 	}
 
 	/// The group sequence of the last event read.
@@ -1908,20 +1918,19 @@ impl<F: Container> Consumer<F> {
 	///
 	/// [`Delay::max`] is clamped to the track's max age like [`new`](Self::new). Each live join of
 	/// the subscription keeps where it started and takes the requested max verbatim, plus any
-	/// [`Playout::warmup`]. A [`Delay::min`] moves where this reader keeps a start still to come,
-	/// reading an unstated one as zero. A min past the max starts at the max, since the publisher
-	/// serves nothing older. A missing group is given up by the subscription's max alone.
+	/// [`Playout::warmup`] until the reader has read that far. A [`Delay::min`] moves where this
+	/// reader keeps a start still to come, reading an unstated one as zero. A min past the max starts
+	/// at the max, since the publisher serves nothing older. A missing group is given up by the subscription's max alone.
 	pub fn set_delay(&mut self, delay: Delay) {
 		self.set_skip(delay);
 		// The transport enforces the same budget on the subscription itself, so a
 		// tolerance set here has to reach it: otherwise moq-net skips the very groups
 		// this consumer was told to wait for, before they ever get here.
-		let kept = delay.max.map(|max| max.saturating_add(self.warmup));
 		self.wire_max = match self.settled {
-			true => kept,
+			true => delay.max,
 			false => wire_max(delay, self.warmup),
 		};
-		self.settles = kept.filter(|_| self.wire_max != kept);
+		self.settles = delay.max.filter(|_| self.wire_max != delay.max);
 		self.retune();
 	}
 
@@ -1987,7 +1996,7 @@ impl<F: Container> Consumer<F> {
 		let first = self.began.is_none();
 		let began = *self.began.get_or_insert(self.current);
 		let caught = self.current > self.joined.map_or(began, |joined| joined.max(began));
-		let settles = match !self.settled && self.edge.is_some() && caught {
+		let settles = match !self.settled && !self.warming() && caught {
 			true => {
 				self.settled = true;
 				self.settles.take()

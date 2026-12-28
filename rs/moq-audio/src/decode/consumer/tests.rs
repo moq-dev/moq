@@ -2553,3 +2553,86 @@ async fn resampled_samples_keep_their_place_on_the_timeline() {
 		}
 	}
 }
+
+/// How late a voice track plays past an outage when each frame sounds as it is read, or once
+/// everything before it has: 4 s of 20 ms Opus packets in 100 ms groups, where everything
+/// captured from 2 s on lands at once `outage` after that. Also returns whether any of it was a gap.
+async fn late_after(outage: Duration, max: Duration) -> (Duration, bool) {
+	let mut encoder = Encoder::new(&EncodeConfig {
+		kind: Some(crate::encode::Kind::Voice),
+		..EncodeConfig::new(48_000, Layout::Mono)
+	})
+	.unwrap();
+	let catalog = encoder.catalog();
+	assert!(catalog.warmup.is_some(), "the warmup must not add to the delay");
+	let (broadcast, track) = published();
+	let options = Options {
+		delay: up_to(max),
+		..Options::new()
+	};
+	let mut consumer = consume(&broadcast, &catalog, options).await;
+
+	let tick = Duration::from_millis(20);
+	let down = Duration::from_secs(2);
+	let start = kio::clock::now();
+	tokio::spawn(async move {
+		let mut producer = packets(track);
+		for packet in 0..200u32 {
+			let pcm: Vec<f32> = (packet * 960..(packet + 1) * 960)
+				.map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+				.collect();
+			let payload = crate::single(encoder.encode_all(&pcm).unwrap()).payload;
+			let at = tick * packet;
+			let lands = start.saturating_add(if at < down { at } else { at.max(down + outage) });
+			// The backlog lands in one go, with no yield for the reader to start on its oldest group.
+			if lands > kio::clock::now() {
+				kio::clock::sleep_until(lands).await;
+			}
+			let micros = at.as_micros() as u64;
+			producer
+				.write(framed(micros, payload).with_keyframe(packet % 5 == 0))
+				.unwrap();
+			if packet % 5 == 4 {
+				let end = Timestamp::from_micros(micros + 20_000).unwrap();
+				producer.cut(Some(end)).unwrap();
+			}
+		}
+		let _finished = producer.finish().unwrap();
+	});
+
+	let mut sounded = Duration::ZERO;
+	let (mut late, mut gap) = (Duration::ZERO, false);
+	while let Some(read) = consumer.read().await.unwrap() {
+		let Read::Frame(frame) = read else {
+			gap |= matches!(read, Read::Gap { .. });
+			continue;
+		};
+		let begins = sounded.max(kio::clock::now().saturating_duration_since(start));
+		late = begins.saturating_sub(Duration::try_from(frame.timestamp).unwrap());
+		let samples = frame.data.len() / size_of::<f32>();
+		sounded = begins + Duration::from_secs_f64(samples as f64 / 48_000.0);
+	}
+	(late, gap)
+}
+
+/// Speech resumes from an outage longer than the max delay at the oldest group still within it, so
+/// at most that group's 100 ms later. Neither the warmup, read long before, nor audio concealing the
+/// outage adds to that.
+#[tokio::test(start_paused = true)]
+async fn an_outage_leaves_speech_within_the_max_delay() {
+	for max in [150, 350, 750] {
+		// Every phase of the outage's end against the groups.
+		for outage in [500, 1500, 1520, 1540, 1560, 1580] {
+			let (late, gap) = late_after(Duration::from_millis(outage), Duration::from_millis(max)).await;
+			let context = format!("{late:?} late after {outage} ms at max {max}");
+			// Losing at most one group, which is concealed whole, everything plays on with no gap.
+			assert_eq!(gap, outage > max + 200, "{context}");
+			let bound = match gap {
+				true => Duration::from_millis(max + 100),
+				// As late as the outage left it, and the codec's 6.5 ms of priming that never played.
+				false => Duration::from_micros(outage * 1000 + 6_500),
+			};
+			assert!(late <= bound, "{context}");
+		}
+	}
+}
