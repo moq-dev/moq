@@ -19,6 +19,10 @@ Every published package maintains a `MIGRATE.md` detailing API and CLI changes p
 - [moq-tokio](/lib/rs/moq-tokio) always enables `moq-net/async`. It has no `net` or `async` feature of its own.
 - [hang](/lib/rs/hang) caps each encoded catalog at 1 MiB and allows 256 includes and 256 renditions in total across video, audio, text, and thumbnails. The `MAX_RENDITIONS` constant is private. Exceeding it still returns `Error::TooManyRenditions`.
 
+## 0.23 rollout checklist
+
+1. **Upgrade `moq-archive` readers before recorders**: 0.23 recorders write object version 3, which stores every group the source skipped so replays answer it as skipped. Readers need `moq-archive` 0.0.30 or `moq` 0.22.5; older ones refuse version 3 objects. If such a reader still serves a prefix, point the 0.23 recorder at a fresh prefix. Upgraded readers still read version 2 objects, including in a prefix that holds both.
+
 ## 0.22 rollout checklist
 
 Older `moq-lite` versions still negotiate during a rolling upgrade, except for the items below:

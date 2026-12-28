@@ -117,7 +117,7 @@ pub struct Config {
 	/// holds the stream before it. A track this prefix stored media for resumes there instead,
 	/// and an unnamed one records every group it can reach.
 	pub starts: HashMap<String, u64>,
-	/// Binary object version to write (defaults to `VERSION` during expand-before-contract rollout).
+	/// Binary object version to write ([`VERSION`](crate::VERSION) outside tests).
 	version: u64,
 }
 
@@ -130,7 +130,7 @@ impl Default for Config {
 			exclusive: false,
 			info_refresh: None,
 			starts: HashMap::new(),
-			version: layout::WRITE_VERSION,
+			version: crate::VERSION,
 		}
 	}
 }
@@ -192,7 +192,7 @@ impl Config {
 		self
 	}
 
-	/// Override the binary object version this producer writes (test-only until v3 becomes default).
+	/// Override the binary object version this producer writes (for tests of archives older producers wrote).
 	#[cfg(test)]
 	pub(crate) fn with_version(mut self, version: u64) -> Self {
 		self.version = version;

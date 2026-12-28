@@ -1175,10 +1175,7 @@ async fn a_failed_prune_keeps_recording_and_pruning() {
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
-	let config = config()
-		.with_flush(SECOND)
-		.with_dvr(Dvr::new(SECOND, Duration::ZERO))
-		.with_version(3);
+	let config = config().with_flush(SECOND).with_dvr(Dvr::new(SECOND, Duration::ZERO));
 	let task = spawn(&store, &broadcast, config.clone());
 	subscribed(&video).await;
 	// Each group and each skip run after it is stored on its own.
@@ -1476,9 +1473,9 @@ fn req_group(req: &track::Requests, frames: &[(u64, &str)]) {
 	group.finish().unwrap();
 }
 
-/// Default producers still write v2 objects and no skip-only records during the expand-before-contract rollout.
+/// A default producer writes version 3, storing every skip inline or in a skip-only record.
 #[tokio::test(start_paused = true)]
-async fn default_writer_stays_v2_and_writes_no_skip_records() {
+async fn default_writer_stores_every_skip() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let mut video = broadcast.create_track("video", timed()).unwrap();
@@ -1498,11 +1495,13 @@ async fn default_writer_stays_v2_and_writes_no_skip_records() {
 	let stored = objects(&store, "video", true).await;
 	assert_eq!(stored.len(), 1);
 	for (name, object) in &stored {
-		assert_eq!(object.skips, None, "default object must encode as v2");
+		assert_eq!(object.skips, Some(vec![0..100, 101..200]));
 		let raw = get(&store, &format!("video/{name}")).await.unwrap();
-		assert_eq!(raw[0], 2);
+		assert_eq!(raw[0], 3);
 	}
-	assert!(skip_records(&store, "video").await.is_empty());
+	let records = skip_records(&store, "video").await;
+	assert_eq!(records.len(), 1);
+	assert_eq!(records[&layout::skip_name(0).unwrap()].skips, vec![201..300]);
 }
 
 /// Trailing skips batch into one skip-only record per flush interval and flush at track end,
@@ -1515,7 +1514,7 @@ async fn v3_trailing_skips_flush_on_idle_and_track_end() {
 	let video_req = video.requests();
 	let mut empty = broadcast.create_track("empty", timed()).unwrap();
 	let empty_req = empty.requests();
-	let cfg = config().with_flush(2 * SECOND).with_version(3);
+	let cfg = config().with_flush(2 * SECOND);
 	let task = spawn(&store, &broadcast, cfg);
 	subscribed(&video).await;
 	subscribed(&empty).await;
@@ -1576,7 +1575,7 @@ async fn v3_skip_only_records_cut_by_size() {
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
-	let (finish, task) = spawn_finishable(&store, &broadcast, config().with_version(3));
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
 	subscribed(&video).await;
 	let count = (TARGET / size_of::<std::ops::Range<u64>>()) as u64;
 	let expected: Vec<_> = (0..=count).map(|n| 2 * n..2 * n + 1).collect();
@@ -1600,7 +1599,7 @@ async fn v3_late_skip_after_flush_persists_while_group_open() {
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
-	let cfg = config().with_duration(SECOND).with_flush(2 * SECOND).with_version(3);
+	let cfg = config().with_duration(SECOND).with_flush(2 * SECOND);
 	let task = spawn(&store, &broadcast, cfg);
 	subscribed(&video).await;
 
@@ -1646,7 +1645,7 @@ async fn v3_skip_below_continuation_writes_skip_record() {
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
-	let cfg = config().with_duration(5 * SECOND).with_flush(SECOND).with_version(3);
+	let cfg = config().with_duration(5 * SECOND).with_flush(SECOND);
 	let task = spawn(&store, &broadcast, cfg);
 	subscribed(&video).await;
 
@@ -1687,11 +1686,7 @@ async fn v3_dvr_ties_skip_retention_to_media_timeline() {
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
 	let dvr = Dvr::new(2 * SECOND, SECOND);
-	let cfg = config()
-		.with_duration(SECOND)
-		.with_flush(SECOND)
-		.with_dvr(dvr)
-		.with_version(3);
+	let cfg = config().with_duration(SECOND).with_flush(SECOND).with_dvr(dvr);
 	let task = spawn(&store, &broadcast, cfg);
 	subscribed(&video).await;
 
@@ -1780,11 +1775,7 @@ async fn v3_dvr_retains_highest_skip_sequence_across_pruning_and_restart() {
 	let video = broadcast.create_track("video", timed()).unwrap();
 	let req = video.requests();
 	let dvr = Dvr::new(2 * SECOND, SECOND);
-	let cfg = config()
-		.with_duration(SECOND)
-		.with_flush(SECOND)
-		.with_dvr(dvr)
-		.with_version(3);
+	let cfg = config().with_duration(SECOND).with_flush(SECOND).with_dvr(dvr);
 	let task = spawn(&store, &broadcast, cfg.clone());
 	subscribed(&video).await;
 

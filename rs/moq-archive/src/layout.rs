@@ -12,14 +12,12 @@ use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::path::{check_id, decode_track, encode_track, push};
-use crate::{Error, ID_MAX, ID_WIDTH, Result, VERSION};
+use crate::{Error, ID_MAX, ID_WIDTH, Result};
 
 /// The oldest binary object version readers decode.
 pub(crate) const MIN_VERSION: u64 = 2;
 /// The newest binary object version readers decode.
 pub(crate) const MAX_VERSION: u64 = 3;
-/// The default binary object version a producer writes.
-pub(crate) const WRITE_VERSION: u64 = VERSION;
 
 /// The broadcast's completion marker, beside its track segments.
 pub(crate) const BROADCAST_END: &str = ".end";
@@ -966,7 +964,7 @@ mod tests {
 		};
 		let bytes = object.encode(2, false).unwrap();
 		// Version, frame start, one entry: sequence 2, no end, two frame lengths, then payloads.
-		assert_eq!(bytes.as_ref(), &[VERSION as u8, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
+		assert_eq!(bytes.as_ref(), &[2, 0, 1, 2, 0, 2, 1, 2, b'x', b'y', b'z']);
 		assert_eq!(Object::decode(bytes.clone(), false).unwrap(), object);
 		assert!(matches!(object.encode(2, true), Err(Error::Timing)));
 		assert!(matches!(object.encode(3, false), Err(Error::Version(3))));
@@ -1048,10 +1046,7 @@ mod tests {
 		let mut trailing = good.to_vec();
 		trailing.push(0);
 		assert!(Object::decode(&trailing[..], false).is_err());
-		assert!(matches!(
-			Object::decode(&[VERSION as u8, 0, 0x7f][..], false),
-			Err(Error::Table)
-		));
+		assert!(matches!(Object::decode(&[3, 0, 0x7f][..], false), Err(Error::Table)));
 		// Version 1 predates declared group ends, and version 4 is unknown.
 		for version in [1, 4] {
 			assert!(matches!(
@@ -1075,7 +1070,7 @@ mod tests {
 		past.frame_start = ID_MAX + 1;
 		assert!(matches!(past.encode(2, false), Err(Error::Id(_))));
 		let mut table = BytesMut::new();
-		for value in [VERSION, ID_MAX + 1, 1, 1, 0, 1, 3] {
+		for value in [2, ID_MAX + 1, 1, 1, 0, 1, 3] {
 			write(&mut table, value).unwrap();
 		}
 		table.extend_from_slice(b"abc");

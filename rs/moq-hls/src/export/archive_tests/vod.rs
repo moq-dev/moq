@@ -1178,16 +1178,16 @@ async fn a_late_skip_lists_as_a_skip() {
 		};
 		let live = render(&source(&recording).await).await;
 		recording.add("audio", &[&[0]]);
-		// A version 2 archive stores no skips, and knows only that nothing follows its newest group.
+		// The archive stores which groups were skipped, so its replay lists what the source does.
 		let store = recording.finish().await;
 		let archived = render(&Replay::open(&store, CACHE).await.broadcaster).await;
 		let mut timings = Vec::new();
-		for (body, skipped, ended) in [(live, skipped, skipped), (archived, false, true)] {
+		for body in [live, archived] {
 			assert!(complete(&body), "{body}");
 			let whole = listed(&body);
 			let mut expected = vec![(0, false), (1, false), (2, true), (3, true), (4, false), (5, false)];
-			let mut names = vec![true, skipped, true, true, skipped, ended];
-			if !ended {
+			let mut names = vec![true, skipped, true, true, skipped, skipped];
+			if !skipped {
 				// Nothing says the track's last groups aren't merely missing.
 				expected.push((6, true));
 				names.push(true);
@@ -1338,22 +1338,27 @@ async fn long_groups_list_no_gaps() {
 			.map(|server| server.rendition(Kind::Video, "360p").unwrap());
 		check(&warm, &cold).await;
 		let store = recording.finish().await;
-		if ended {
-			let replay = Replay::open(&store, CACHE).await;
-			let cold = Replay::open(&store, CACHE).await;
-			let [warm, cold] = [&replay, &cold].map(|replay| replay.rendition(Kind::Video, "360p"));
-			check(&warm, &cold).await;
-			ranges_agree(&replay, "360p").await;
-		}
+		let replay = Replay::open(&store, CACHE).await;
+		let cold = Replay::open(&store, CACHE).await;
+		let [warm, cold] = [&replay, &cold].map(|replay| replay.rendition(Kind::Video, "360p"));
+		check(&warm, &cold).await;
+		ranges_agree(&replay, "360p").await;
 	}
 }
 
-/// Groups of an archive that stores no skips may be missing after one that declares no end, so what
-/// it leaves of its slots stays a gap.
+/// Groups the source dropped without skipping may be missing after one that declares no end, so
+/// what it leaves of its slots stays a gap in an archive.
 #[tokio::test(start_paused = true)]
 async fn an_archived_group_without_an_end_may_miss_media() {
 	let mut recording = Recording::new().await;
-	gops(&mut recording, 0, 4, 3_500, false);
+	let requests = recording.sources["360p"].media.requests();
+	for start in [0, 3_500, 7_000, 10_500] {
+		gops(&mut recording, start, 1, 3_500, false);
+		requests
+			.drop_groups(start * 1_000 + 1..(start + 3_500) * 1_000)
+			.unwrap();
+	}
+	drop(requests);
 	let store = recording.finish().await;
 	let replay = Replay::open(&store, CACHE).await;
 	let rendition = replay.rendition(Kind::Video, "360p");
