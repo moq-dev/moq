@@ -68,25 +68,7 @@ async fn end_to_end_hardware() {
 		return;
 	}
 
-	let source = source_broadcast(2, 5);
-	let config = Config {
-		ladder: Ladder::new([rung(120, 100_000)]).unwrap(),
-		..hardware_config()
-	};
-
-	let run = Running::serving(&source.broadcast, config).await;
-
-	// Fetch a specific group: runs a one-shot pipeline to completion, so all
-	// 5 source frames must come through the GPU path.
-	let mut fetched = run.rung("video/120p").fetch_group(0, None).await.unwrap();
-	let payload = fetched.read_frame().await.unwrap().unwrap();
-	let frame = hang::container::Frame::decode(payload.payload).unwrap();
-	assert!(
-		frame.payload.starts_with(&[0, 0, 0, 1]) || frame.payload.starts_with(&[0, 0, 1]),
-		"hardware rung output is not Annex-B"
-	);
-	while fetched.read_frame().await.unwrap().is_some() {}
-	assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
+	fetch_rung(hardware_config()).await;
 }
 
 /// A progressive SPS leaves no hardware field hint for forced filtering.

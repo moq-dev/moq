@@ -20,6 +20,7 @@ pub struct Config {
 	/// The render node that scales a DMA-BUF. [`Device::Auto`] (the default)
 	/// uses the node the VA-API codecs share; name the encoder's node so the
 	/// scaled buffer imports into it without a copy. Every other surface scales
-	/// on the device that holds it, so this names nothing for them.
+	/// on the device that holds it, so this names nothing for them, except that a
+	/// Jetson's NVMM frames scale on its VIC unless a render node is named.
 	pub device: Device,
 }

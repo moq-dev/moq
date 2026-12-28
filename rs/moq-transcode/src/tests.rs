@@ -5,6 +5,8 @@ mod export;
 mod framerate;
 #[cfg(not(target_os = "linux"))]
 mod hardware;
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+mod jetson;
 mod linger;
 mod lost;
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
@@ -372,6 +374,34 @@ async fn live_ladder(config: Config) -> (Source, pipeline::Pipeline) {
 	.unwrap();
 
 	(source, ladder)
+}
+
+/// Fetch one group of a 120p rung of a five-frame source through `config`'s codecs, every
+/// frame of which has to come through.
+#[cfg_attr(
+	all(target_os = "linux", not(any(feature = "nvidia", feature = "v4l2"))),
+	expect(dead_code, reason = "only the hardware codecs' tests fetch a rung")
+)]
+async fn fetch_rung(config: Config) {
+	let source = source_broadcast(2, 5);
+	let config = Config {
+		ladder: Ladder::new([rung(120, 100_000)]).unwrap(),
+		..config
+	};
+
+	let run = Running::serving(&source.broadcast, config).await;
+
+	// Fetch a specific group: runs a one-shot pipeline to completion, so all
+	// 5 source frames must come through the GPU path.
+	let mut fetched = run.rung("video/120p").fetch_group(0, None).await.unwrap();
+	let payload = fetched.read_frame().await.unwrap().unwrap();
+	let frame = hang::container::Frame::decode(payload.payload).unwrap();
+	assert!(
+		frame.payload.starts_with(&[0, 0, 0, 1]) || frame.payload.starts_with(&[0, 0, 1]),
+		"hardware rung output is not Annex-B"
+	);
+	while fetched.read_frame().await.unwrap().is_some() {}
+	assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
 }
 
 /// Drive the real ladder's live handlers one source group at a time. Native

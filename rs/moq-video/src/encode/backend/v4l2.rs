@@ -33,6 +33,8 @@
 //! and plays back with a correct picture. The ioctl sequence is carried over
 //! from an implementation that also ran on a Pi Zero 2 W and a Pi 3; those two
 //! have not been re-run with this port.
+//!
+//! An NVIDIA Jetson's encoder opens through [`open`] too, but is driven by [`jetson`].
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
@@ -49,8 +51,11 @@ use moq_net::Timestamp;
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
+use crate::device::v4l2::jetson::ENCODER;
 use crate::device::v4l2::{self, Node, Role};
 use crate::{Color, Error, Frame, Size};
+
+mod jetson;
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -59,6 +64,28 @@ const ROLE: Role = Role {
 	input: v4l2::RAW,
 	output: &[v4l2::H264],
 };
+
+/// Open the V4L2 encoder for `config`: the Jetson's where the host has one or `config` names it,
+/// the kernel's anywhere else.
+pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+	match ENCODER.node(config.device.video()) {
+		Some(node) => jetson::Jetson::open(node, config),
+		None => V4l2::open(config),
+	}
+}
+
+/// Whether the encoder [`open`] would pick for `codec` honors a cut, or there is none to pick.
+pub(super) fn always_cuts(codec: Codec, device: &crate::Device) -> bool {
+	let device = device.video();
+	if codec != Codec::H264 || ENCODER.node(device).is_some() {
+		return true;
+	}
+	let Ok((node, _)) = Node::open(&ROLE, device, Encoder::new) else {
+		return true;
+	};
+	// A driver that cannot be asked fails the open as well.
+	node.device.has_control(control::FORCE_KEY_FRAME).unwrap_or(true)
+}
 
 /// Raw frames the driver may hold at once. Enough to keep the hardware fed
 /// while the caller converts the next frame, and no more: every buffer is a
@@ -146,7 +173,12 @@ fn failed() -> Error {
 }
 
 impl V4l2 {
-	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+	fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		if config.codec != Codec::H264 {
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} encodes H.264 only, except on an NVIDIA Jetson"
+			)));
+		}
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
 
@@ -752,6 +784,8 @@ struct Pending {
 	/// Set once a picture has answered no frame, so a driver that stamps
 	/// nothing says so once rather than per access unit.
 	unstamped: bool,
+	/// The codec, whose NAL header says which buffers hold a picture.
+	codec: Codec,
 }
 
 impl Pending {
@@ -783,7 +817,7 @@ impl Pending {
 		// capture, and the one [`Config::probe`] encodes). Matched by timestamp
 		// alone, the header would be published as that frame and the picture that
 		// answers it carried into the next access unit instead.
-		if !has_picture(&payload) {
+		if !has_picture(self.codec, &payload) {
 			self.carry(payload);
 			return None;
 		}
@@ -898,13 +932,15 @@ fn color(color: Color) -> Result<m2m::Color, Error> {
 
 /// Whether an Annex-B buffer holds a coded picture.
 ///
-/// A VCL NAL (types 1 through 5) is what makes a buffer an access unit; a buffer
-/// of parameter sets, SEI, or delimiters alone answers no frame. Start codes
-/// cannot occur inside a NAL, so scanning for them finds every header.
-fn has_picture(annexb: &[u8]) -> bool {
-	annexb
-		.windows(4)
-		.any(|bytes| matches!(bytes, [0, 0, 1, header] if (1..=5).contains(&(header & 0x1f))))
+/// A VCL NAL (H.264 types 1 through 5, H.265 types 0 through 31) is what makes a buffer an
+/// access unit; a buffer of parameter sets, SEI, or delimiters alone answers no frame. Start
+/// codes cannot occur inside a NAL, so scanning for them finds every header.
+fn has_picture(codec: Codec, annexb: &[u8]) -> bool {
+	annexb.windows(4).any(|bytes| match (codec, bytes) {
+		(Codec::H265, [0, 0, 1, header]) => (header >> 1) & 0x3f <= 31,
+		(_, [0, 0, 1, header]) => (1..=5).contains(&(header & 0x1f)),
+		_ => false,
+	})
 }
 
 /// One row of H.264 Table A-1 (level limits), in the units the table uses.
@@ -1130,7 +1166,12 @@ mod tests {
 		};
 		let controls = encoder.applied().controls;
 		for name in ["floor", "ceiling"] {
-			assert!(reached(&controls, name), "{name}: {controls}");
+			// A Jetson reads no bound back; `a_qp_ceiling_keeps_a_still_keyframe_sharp` sees it act.
+			let taken = v4l2::jetson::present() && controls.contains(&format!("QP {name} "));
+			assert!(
+				taken && !controls.contains("refused") || reached(&controls, name),
+				"{name}: {controls}"
+			);
 		}
 	}
 
@@ -1194,12 +1235,26 @@ mod tests {
 			eprintln!("skipping: no V4L2 H.264 encoder");
 			return;
 		};
-		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+		let ceiling = |max| still_keyframe(&at(Qp::default().with_max(max))).unwrap();
+		let (sharp, controls) = ceiling(34);
 		if controls.contains("no QP ceiling") {
 			eprintln!("skipping: the driver has no quantizer ceiling ({controls})");
 			return;
 		}
 		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 ({controls})");
+		if v4l2::jetson::present() {
+			// A Jetson's rate control spends about 0.6 s of the bitrate on this keyframe unasked, so a
+			// ceiling has less to add than where the keyframe is held near one frame's share. What
+			// shows the bound at work is that each finer ceiling costs more: an Orin NX codes 103042
+			// bytes without one, 120078 at QP 34 and 170218 at QP 22.
+			let (sharper, _) = ceiling(22);
+			let grew = |from: usize, to: usize| to * 10 > from * 11;
+			assert!(
+				grew(held, sharp) && grew(sharp, sharper),
+				"the keyframe did not sharpen with the ceiling: {held} -> {sharp} -> {sharper}"
+			);
+			return;
+		}
 		assert!(
 			sharp > 2 * held,
 			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
@@ -1253,13 +1308,16 @@ mod tests {
 	/// A VCL NAL is what makes a buffer a picture, behind either start code.
 	#[test]
 	fn a_picture_is_recognized_by_its_vcl_nal() {
-		assert!(has_picture(&[0, 0, 0, 1, 0x65]));
-		assert!(has_picture(&[0, 0, 1, 0x41]));
+		assert!(has_picture(Codec::H264, &[0, 0, 0, 1, 0x65]));
+		assert!(has_picture(Codec::H264, &[0, 0, 1, 0x41]));
 		// SPS, PPS, SEI, and an access unit delimiter are not pictures.
-		assert!(!has_picture(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]));
-		assert!(!has_picture(&[0, 0, 0, 1, 0x06, 0, 0, 0, 1, 0x09]));
-		assert!(!has_picture(&[]));
-		assert!(!has_picture(&[0x65]));
+		assert!(!has_picture(
+			Codec::H264,
+			&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]
+		));
+		assert!(!has_picture(Codec::H264, &[0, 0, 0, 1, 0x06, 0, 0, 0, 1, 0x09]));
+		assert!(!has_picture(Codec::H264, &[]));
+		assert!(!has_picture(Codec::H264, &[0x65]));
 	}
 
 	#[test]

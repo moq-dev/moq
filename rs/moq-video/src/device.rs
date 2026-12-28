@@ -34,7 +34,7 @@ impl Device {
 	#[cfg_attr(
 		not(all(
 			target_os = "linux",
-			any(feature = "vaapi", feature = "nvidia", feature = "vulkan-video")
+			any(feature = "vaapi", feature = "nvidia", feature = "v4l2", feature = "vulkan-video")
 		)),
 		expect(dead_code, reason = "only Linux GPU backends use the render node")
 	)]

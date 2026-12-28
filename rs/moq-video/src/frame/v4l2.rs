@@ -21,7 +21,7 @@ impl I420 {
 	}
 
 	/// Write into `buffer`, whose planes `plane` borrows by index.
-	fn write_planes<B: ?Sized>(
+	pub(crate) fn write_planes<B: ?Sized>(
 		&self,
 		layout: &Layout,
 		buffer: &mut B,
@@ -55,7 +55,11 @@ impl I420 {
 	}
 
 	/// Read a `size` picture from the planes `plane` returns by index.
-	fn read_planes<'a>(layout: &Layout, size: Size, plane: impl Fn(usize) -> Option<&'a [u8]>) -> Result<Self, Error> {
+	pub(crate) fn read_planes<'a>(
+		layout: &Layout,
+		size: Size,
+		plane: impl Fn(usize) -> Option<&'a [u8]>,
+	) -> Result<Self, Error> {
 		let (width, height) = (size.width as usize, size.height as usize);
 		let chroma_width = width / 2;
 
