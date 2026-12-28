@@ -699,10 +699,21 @@ async fn dialed_peer_outlives_external_drain() {
 	let mut config = crate::relay_config();
 	public_auth(&mut config);
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some(window.into());
 	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());
 	let relay = relay.load().await.unwrap().with_signals(false);
 	let tcp = relay.tcp_addr().unwrap();
+	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
+	let forced = async || {
+		let body = reqwest::get(&metrics).await.unwrap().text().await.unwrap();
+		let row = body
+			.lines()
+			.find_map(|line| line.strip_prefix("moq_relay_drain_forced_total{tier=\"\"} "));
+		row.unwrap_or_else(|| panic!("no drain-forced row in:\n{body}"))
+			.parse::<u64>()
+			.unwrap()
+	};
 	let trigger = relay.shutdown_trigger().clone();
 	let mut external = relay.shutdown().clone();
 	let cluster = relay.cluster().clone();
@@ -734,10 +745,14 @@ async fn dialed_peer_outlives_external_drain() {
 	assert_eq!(external.changed().await.open, 1);
 	trigger.start();
 	assert!(external.drained().now_or_never().is_none());
+	assert_eq!(forced().await, 0, "counted before the external deadline");
 	assert!(external.admission().enter().is_none());
 	clock.advance(window).unwrap();
 	let summary = external.drained().await;
 	assert_eq!((summary.forced, summary.elapsed), (1, window));
+	// The process keeps serving scrapes through the cluster phase, which has yet to start.
+	assert_eq!(forced().await, 1);
+	assert!(!running.is_finished());
 	assert_eq!(peers.tally().open, 1);
 	assert!(
 		kio::wait(|waiter| session.draining().poll(waiter))

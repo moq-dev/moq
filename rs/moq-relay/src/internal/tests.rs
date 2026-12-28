@@ -796,7 +796,9 @@ async fn metrics_series_are_pinned() {
 		crate::refusals::RefusalKind::Unavailable,
 		&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
 	);
-	let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
+	let (_trigger, external) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
+	let (_finish, peers) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
+	let shutdown = peers.with_external(&external);
 	let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
 	let body = scrape(InternalState {
@@ -853,6 +855,7 @@ const EXPECTED_SERIES: &str = r#"
 # TYPE moq_relay_credit_stalls_total counter
 # TYPE moq_relay_cwnd_blocked_microseconds_total counter
 # TYPE moq_relay_datagrams_total counter
+# TYPE moq_relay_drain_forced_total counter
 # TYPE moq_relay_draining_sessions gauge
 # TYPE moq_relay_dropped_bytes_total counter
 # TYPE moq_relay_dropped_frames_total counter
@@ -905,6 +908,7 @@ counter moq_relay_credit_stalls_total{tier="edge"} 0
 counter moq_relay_cwnd_blocked_microseconds_total{tier="edge"} 0
 counter moq_relay_datagrams_total{role="publisher",tier="edge"} 0
 counter moq_relay_datagrams_total{role="subscriber",tier="edge"} 0
+counter moq_relay_drain_forced_total{tier="edge"} 0
 counter moq_relay_dropped_bytes_total{role="publisher",tier="edge"} 0
 counter moq_relay_dropped_bytes_total{role="subscriber",tier="edge"} 0
 counter moq_relay_dropped_frames_total{role="publisher",tier="edge"} 0
@@ -941,7 +945,10 @@ counter moq_relay_sessions_closed_total{tier="edge"} 0
 counter moq_relay_sessions_failed_total{kind="application",tier="edge"} 0
 counter moq_relay_sessions_failed_total{kind="expired",tier="edge"} 0
 counter moq_relay_sessions_failed_total{kind="idle_timeout",tier="edge"} 0
+counter moq_relay_sessions_failed_total{kind="protocol_violation",tier="edge"} 0
+counter moq_relay_sessions_failed_total{kind="too_many_requests",tier="edge"} 0
 counter moq_relay_sessions_failed_total{kind="transport",tier="edge"} 0
+counter moq_relay_sessions_failed_total{kind="unauthorized",tier="edge"} 0
 counter moq_relay_sessions_opened_total{tier="edge"} 1
 counter moq_relay_sessions_refused_total{reason="expired"} 0
 counter moq_relay_sessions_refused_total{reason="forbidden"} 0
@@ -1086,3 +1093,58 @@ counter moq_relay_demux_dropped_total{reason="stun"} 0
 counter moq_relay_demux_dropped_total{reason="unclaimed"} 0
 counter moq_relay_demux_dropped_total{reason="unknown"} 0
 "#;
+
+/// Forced closes count under the tier their stats keep, so aggregate or disabled stats never
+/// grow a series per grant tier, and a single-phase relay reports no family at all.
+#[tokio::test(start_paused = true)]
+async fn forced_closes_follow_the_stats_tiers() {
+	use moq_net::stats::{Registry, SessionInfo, Tier};
+	let window = std::time::Duration::from_secs(1);
+	let tier = |name| Tier::new(moq_net::Path::from_static(name));
+	for (stats, expected) in [
+		(
+			Registry::new(Default::default()),
+			&[("edge", 0), ("paid", 2), ("trial", 1)][..],
+		),
+		(Registry::aggregate(Default::default()), &[("", 3)][..]),
+		(Registry::disabled(), &[("", 3)][..]),
+	] {
+		let (trigger, external) = crate::shutdown::Observer::new(window);
+		let (_finish, peers) = crate::shutdown::Observer::new(window);
+		for name in ["edge", "paid", "trial"] {
+			drop(stats.tier(tier(name)).session(SessionInfo::new(moq_net::Path::empty())));
+		}
+		trigger.start();
+		let deadline = kio::clock::now().saturating_add(window);
+		let draining: Vec<_> = ["paid", "paid", "trial"]
+			.map(|name| external.test_draining(deadline, tier(name)))
+			.into();
+		kio::clock::sleep(window).await;
+		drop(draining);
+
+		let shutdown = Some(peers.with_external(&external));
+		let body = scrape(InternalState {
+			stats: stats.clone(),
+			shutdown,
+			..state()
+		})
+		.await;
+		let rows: Vec<_> = body
+			.lines()
+			.filter(|line| line.starts_with("moq_relay_drain_forced_total{"))
+			.collect();
+		let expected: Vec<_> = expected
+			.iter()
+			.map(|(tier, count)| format!("moq_relay_drain_forced_total{{tier=\"{tier}\"}} {count}"))
+			.collect();
+		assert_eq!(rows, expected);
+
+		let single = scrape(InternalState {
+			stats,
+			shutdown: Some(external),
+			..state()
+		})
+		.await;
+		assert!(!single.contains("moq_relay_drain_forced"), "{single}");
+	}
+}

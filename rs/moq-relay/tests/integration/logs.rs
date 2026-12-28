@@ -1,3 +1,5 @@
+use tracing_subscriber::filter::Targets;
+
 /// Relay log output as text, waking every waiter on each write.
 #[derive(Clone, Default)]
 pub struct Logs {
@@ -8,6 +10,18 @@ pub struct Logs {
 impl Logs {
 	/// Capture this test's connection logs and the relay's warnings without installing a shared writer.
 	pub fn capture(&self) -> tracing::dispatcher::DefaultGuard {
+		self.capture_only(
+			Targets::new()
+				.with_target("moq_relay::connection", tracing::Level::INFO)
+				.with_target("moq_relay::auth", tracing::Level::WARN)
+				.with_target("moq_relay::cluster", tracing::Level::INFO)
+				.with_target("moq_relay::nodes", tracing::Level::INFO)
+				.with_target("moq_relay::relay", tracing::Level::WARN),
+		)
+	}
+
+	/// Capture what `targets` lets through, as [`capture`](Self::capture) does.
+	pub fn capture_only(&self, targets: Targets) -> tracing::dispatcher::DefaultGuard {
 		use tracing_subscriber::layer::SubscriberExt;
 
 		// With just one registered dispatcher, tracing-core registers new callsites
@@ -22,14 +36,7 @@ impl Logs {
 			.with_ansi(false)
 			.with_writer(self.clone())
 			.finish()
-			.with(
-				tracing_subscriber::filter::Targets::new()
-					.with_target("moq_relay::connection", tracing::Level::INFO)
-					.with_target("moq_relay::auth", tracing::Level::WARN)
-					.with_target("moq_relay::cluster", tracing::Level::INFO)
-					.with_target("moq_relay::nodes", tracing::Level::INFO)
-					.with_target("moq_relay::relay", tracing::Level::WARN),
-			);
+			.with(targets);
 		tracing::subscriber::set_default(subscriber)
 	}
 

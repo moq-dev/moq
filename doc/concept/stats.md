@@ -128,7 +128,7 @@ Each label or tier reports session, wire, and routing counters:
 | `credit_stalls` / `credit_stalled_us` | Episodes and microseconds writes blocked on peer connection flow-control credit (`MAX_DATA`). |
 | `credit_held_readers_us` / `credit_held_evicted_us` | Microseconds the receive window was held by lagging or evicted readers. |
 | `sessions_refused` | Pre-admission refusals by reason: `refused`, `unavailable`, `request`, `forbidden`, `membership`, `expired`, `limit` (too many live sessions). |
-| `sessions_failed` | Abnormal closes of admitted sessions by kind: `idle_timeout`, `transport`, `application`, `expired`. |
+| `sessions_failed` | Abnormal closes of admitted sessions by kind: `idle_timeout`, `transport`, `expired`, `protocol_violation`, `unauthorized`, `too_many_requests`, and `application` for any other. |
 | `announces_peak` / `subscriptions_peak` / `tracks_peak` | Highest simultaneous counts held by any single session (compare with `[limits.*]`). |
 | `routes` | Cluster routing counters: `changed`, `rewritten`, `sent`/`received` (`dead`, `drain`), `refused` (`path`, `scope`, `looped`), and `closed` (`stalled`, `malformed`, `role`, `unasked`, `other`). |
 

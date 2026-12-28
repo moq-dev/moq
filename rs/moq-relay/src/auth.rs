@@ -461,7 +461,7 @@ const TIER_LIMIT: &str = "stats tier limit reached, grant names a new tier";
 pub(crate) struct LiveTier(Arc<Mutex<Tier>>);
 
 impl LiveTier {
-	fn new(tier: Tier) -> Self {
+	pub(crate) fn new(tier: Tier) -> Self {
 		Self(Arc::new(Mutex::new(tier)))
 	}
 

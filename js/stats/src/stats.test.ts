@@ -277,12 +277,29 @@ test("outcomes preserve distinct records across groups", async () => {
 		track.appendGroup({ timestamp: key(), payload: encoder.encode(record) }).finish();
 		expect(await reader.next()).toEqual({ ...record, reason: read } as never);
 	}
+	for (const [reason, read] of [
+		["protocol_violation", "protocol_violation"],
+		["unauthorized", "unauthorized"],
+		["too_many_requests", "too_many_requests"],
+		["future", "application"],
+	]) {
+		const record = { type: "failed", at: 0, endpoint: null, duration_ms: 1, reason };
+		track.appendGroup({ timestamp: key(), payload: encoder.encode(record) }).finish();
+		expect(await reader.next()).toEqual({ ...record, reason: read } as never);
+	}
 	for (const event of events) {
 		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
 		group.finish();
 		expect(event).toEqual(await reader.next());
 	}
 	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
+	const reasonless = { type: "failed", at: 0, endpoint: null, duration_ms: 1 };
+	expect(OutcomeSchema.safeParse(reasonless).success).toBe(false);
+	// A relay from before a kind existed omits its counter.
+	const failed = { idle_timeout: 1, transport: 0, application: 2, expired: 0 };
+	expect(OutcomeSchema.parse({ type: "summary", at: 0, refused: {}, failed })).toMatchObject({
+		failed: { ...failed, protocol_violation: 0, unauthorized: 0, too_many_requests: 0 },
+	});
 	reader.close();
 	origin.close();
 });

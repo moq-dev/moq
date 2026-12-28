@@ -387,10 +387,10 @@ async fn refused_before_setup(change: impl FnOnce(&mut moq_auth::Grant), expecte
 	drop(stats);
 	let presence = registry.snapshot().sessions()[0].1;
 	assert_eq!(presence.sessions_ended, 1);
-	let failure = if expected == SessionError::Expired {
-		moq_net::stats::Failure::Expired
-	} else {
-		moq_net::stats::Failure::Application
+	let failure = match expected {
+		SessionError::Expired => moq_net::stats::Failure::Expired,
+		SessionError::Unauthorized => moq_net::stats::Failure::Unauthorized,
+		_ => moq_net::stats::Failure::Application,
 	};
 	assert_eq!(
 		presence.sessions_failed.count(failure),
@@ -523,14 +523,14 @@ async fn the_union_of_credentials_paces_the_connection() {
 }
 
 /// How a lease ends decides how its session's stats count the end: an expired grant as
-/// `expired`, a shutdown as clean, and any other reason as `application`.
+/// `expired`, a shutdown as clean, and a refusal as `unauthorized`.
 #[tokio::test(start_paused = true)]
 async fn a_lease_end_counts_by_its_reason() {
 	use moq_net::stats::Failure;
 	for (reason, failed) in [
 		(lease::Reason::Expired, Some(Failure::Expired)),
 		(lease::Reason::Shutdown, None),
-		(lease::Reason::Refused, Some(Failure::Application)),
+		(lease::Reason::Refused, Some(Failure::Unauthorized)),
 	] {
 		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
 		let (registry, stats) = recorded();

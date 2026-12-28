@@ -482,7 +482,10 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 	// The link and the publisher, which has left.
 	assert_eq!((sessions.sessions_started, sessions.sessions_ended), (2, 1), "{last:?}");
 	let failed = sessions.sessions_failed;
-	let failed = failed.idle_timeout + failed.transport + failed.application + failed.expired;
+	let failed: u64 = moq_net::stats::Failure::ALL
+		.iter()
+		.map(|&kind| failed.count(kind))
+		.sum();
 	assert_eq!(failed, u64::from(crashes), "{last:?}");
 
 	let observer = l.shutdown.clone();

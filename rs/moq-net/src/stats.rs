@@ -2559,6 +2559,12 @@ impl Session {
 			.collect()
 	}
 
+	/// The transport the embedder named in [`SessionInfo::with_endpoint`], for logs.
+	pub(crate) fn transport(&self) -> Option<&str> {
+		let endpoint = self.inner.as_ref()?.endpoint.as_ref()?;
+		Some(&endpoint.transport)
+	}
+
 	/// Record how a transport session under this connected context ended, shared across
 	/// clones. A reconnect's later end replaces an earlier one, so the context fails only
 	/// if its last session did.

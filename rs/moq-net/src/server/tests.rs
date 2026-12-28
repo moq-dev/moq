@@ -580,7 +580,7 @@ async fn a_rejection_counts_by_its_code() {
 		(Error::Session(SessionError::Cancel), None),
 		(
 			Error::Stream(crate::StreamError::Unauthorized),
-			Some(stats::Failure::Application),
+			Some(stats::Failure::Unauthorized),
 		),
 	] {
 		let registry = stats::Registry::new(Default::default());

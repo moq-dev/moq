@@ -70,6 +70,9 @@ export const FailuresSchema = zeros({
 	transport: counter,
 	application: counter,
 	expired: counter,
+	protocol_violation: counter,
+	unauthorized: counter,
+	too_many_requests: counter,
 });
 
 /** Route withdrawals by kind. */
@@ -234,7 +237,22 @@ export const OutcomeSchema = z.discriminatedUnion("type", [
 		at: count,
 		endpoint,
 		duration_ms: count,
-		reason: z.enum(["idle_timeout", "transport", "application", "expired"]),
+		// Unknown reasons read as `application`, so a newer relay can add one.
+		reason: z.pipe(
+			z.string(),
+			z.catch(
+				z.enum([
+					"idle_timeout",
+					"transport",
+					"application",
+					"expired",
+					"protocol_violation",
+					"unauthorized",
+					"too_many_requests",
+				]),
+				"application",
+			),
+		),
 	}),
 	z.object({ type: z.literal("summary"), at: count, refused: RefusalsSchema, failed: FailuresSchema }),
 ]);

@@ -326,6 +326,92 @@ async fn outcomes_follow_the_final_label_and_end_once() {
 	assert!(registry.shared().outcomes.lock().is_empty());
 }
 
+/// Every session error a peer or this side can end with maps to one kind, or to a clean end.
+#[test]
+fn each_session_error_has_its_failure_kind() {
+	use crate::{Error, SessionError};
+	for (err, kind) in [
+		(SessionError::Cancel, None),
+		(SessionError::GoawayTimeout, None),
+		(SessionError::Expired, Some(Failure::Expired)),
+		(SessionError::ProtocolViolation, Some(Failure::ProtocolViolation)),
+		(SessionError::Unauthorized, Some(Failure::Unauthorized)),
+		(SessionError::MalformedAuthToken, Some(Failure::Unauthorized)),
+		(SessionError::TooManyRequests, Some(Failure::TooManyRequests)),
+		(SessionError::Internal, Some(Failure::Application)),
+		(SessionError::Timeout, Some(Failure::Application)),
+		(SessionError::Version, Some(Failure::Application)),
+		(SessionError::Unsupported, Some(Failure::Application)),
+		(SessionError::App(7), Some(Failure::Application)),
+		(SessionError::Unknown(33), Some(Failure::Application)),
+	] {
+		assert_eq!(Failure::of(&Error::Session(err.clone())), kind, "{err:?}");
+	}
+	// Local errors map through the code the peer is sent.
+	for (err, kind) in [
+		(Error::IdleTimeout, Failure::IdleTimeout),
+		(Error::Transport("lost".into()), Failure::Transport),
+		(Error::Expired, Failure::Expired),
+		(Error::UnexpectedMessage, Failure::ProtocolViolation),
+		(Error::Stream(crate::StreamError::Unauthorized), Failure::Unauthorized),
+		(Error::TooManyRequests, Failure::TooManyRequests),
+		(Error::Dropped, Failure::Application),
+	] {
+		assert_eq!(Failure::of(&err), Some(kind), "{err:?}");
+	}
+}
+
+/// A kind's wire string is its stable name, and one from a newer node reads as `application`.
+#[test]
+fn failure_kinds_round_trip_and_tolerate_new_ones() {
+	for &kind in Failure::ALL {
+		assert_eq!(json(kind), kind.as_str());
+		assert_eq!(parse::<Failure>(json(kind)), kind);
+	}
+	assert_eq!(parse::<Failure>("future".into()), Failure::Application);
+	assert!(serde_json::from_str::<Failure>("7").is_err());
+}
+
+/// Each kind keeps its own count on individual records, overflow summaries, and snapshots.
+#[kio::test]
+async fn failures_keep_their_kind_past_the_overflow() {
+	let registry = test_stats();
+	let mut outcomes = registry.outcomes(path("room")).unwrap();
+	let ends = [
+		(crate::SessionError::ProtocolViolation, Failure::ProtocolViolation),
+		(crate::SessionError::Unauthorized, Failure::Unauthorized),
+		(crate::SessionError::TooManyRequests, Failure::TooManyRequests),
+		(crate::SessionError::Internal, Failure::Application),
+	];
+	// 32 records an interval, then 8 more to summarize.
+	for _ in 0..10 {
+		for (err, _) in &ends {
+			let session = open(&registry, "room");
+			session.end(&crate::Error::Session(err.clone()));
+		}
+	}
+	let noop = kio::Waiter::noop();
+	for index in 0..32 {
+		let std::task::Poll::Ready(Outcome::Failed { reason, .. }) = outcomes.poll_next(&noop) else {
+			panic!("missing failure {index}")
+		};
+		assert_eq!(reason, ends[index % ends.len()].1);
+	}
+	assert!(outcomes.poll_next(&noop).is_pending());
+	let Some(Outcome::Summary { failed, .. }) = outcomes.flush() else {
+		panic!("missing summary")
+	};
+	let total = presence(&registry, &Tier::default()).sessions_failed;
+	for (_, kind) in ends {
+		assert_eq!((failed.count(kind), total.count(kind)), (2, 10), "{kind:?}");
+	}
+	assert!(failed.regressed(&total));
+	assert!(!total.regressed(&failed));
+	let mut sum = failed;
+	sum.add(failed);
+	assert_eq!(sum.count(Failure::TooManyRequests), 4);
+}
+
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();

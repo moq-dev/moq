@@ -552,7 +552,10 @@ fn every_counter_merges_and_shows_a_reset() {
 			"sessions_refused": {
 				"refused": 2, "unavailable": 2, "request": 2, "forbidden": 2, "membership": 2, "expired": 2, "limit": 2,
 			},
-			"sessions_failed": { "idle_timeout": 2, "transport": 2, "application": 2, "expired": 2 },
+			"sessions_failed": {
+				"idle_timeout": 2, "transport": 2, "application": 2, "expired": 2,
+				"protocol_violation": 2, "unauthorized": 2, "too_many_requests": 2,
+			},
 			"requests": 5, "sessions_started": 5, "sessions_ended": 4, "subscribers": 1,
 			"sent_bytes": 5, "received_bytes": 5, "transmitted_bytes": 5,
 			"announces_peak": 5, "subscriptions_peak": 5, "tracks_peak": 5,

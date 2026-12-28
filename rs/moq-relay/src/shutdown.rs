@@ -487,6 +487,12 @@ impl Observer {
 				.map_or(0, |external| external.state.borrow().draining)
 	}
 
+	/// The accepted sessions the external drain of a two-phase relay force-closed, by grant
+	/// tier; `None` without a [separate peer drain](crate::Builder::with_cluster_shutdown).
+	pub(crate) fn external_forced(&self) -> Option<HashMap<Tier, usize>> {
+		self.external.as_ref().map(|external| external.forced_by_tier())
+	}
+
 	/// Resolve once the drain is over and return the final [`Drained`] tally:
 	/// every admitted connection has left, refusing any that arrives after that,
 	/// or the deadline passed and every established session it closed has
@@ -554,11 +560,11 @@ impl Observer {
 			.clone()
 	}
 
-	/// Count a session as draining until the returned guard drops, and as forced
-	/// if it is still open at `deadline`.
+	/// Count a session of `tier` as draining until the returned guard drops, and as
+	/// forced if it is still open at `deadline`.
 	#[cfg(test)]
-	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
-		self.draining(deadline, Role::Client, None)
+	pub(crate) fn test_draining(&self, deadline: Instant, tier: Tier) -> impl Drop + use<> {
+		self.draining(deadline, Role::Client, Some(&LiveTier::new(tier)))
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced
@@ -1278,7 +1284,7 @@ mod tests {
 		let window = Duration::from_secs(10);
 		let (trigger, shutdown) = Observer::new(window);
 		let mut established = shutdown.serve();
-		let draining = shutdown.test_draining(kio::clock::now().saturating_add(window));
+		let draining = shutdown.test_draining(kio::clock::now().saturating_add(window), Tier::default());
 		trigger.start();
 		kio::clock::sleep(window / 2).await;
 		established.closed();

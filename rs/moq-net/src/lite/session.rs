@@ -499,6 +499,8 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		auth: auth.clone(),
 		beside,
 		ended: None,
+		version,
+		stats,
 		publisher,
 		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, routes),
 		control: None,
@@ -527,6 +529,9 @@ pub(crate) struct Driver {
 	beside: Beside,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
+	/// The negotiated version and the stats context naming the transport, for the closing log.
+	version: Version,
+	stats: crate::stats::Session,
 	publisher: Publisher,
 	subscriber: SubscriberDriver,
 	/// Skips auth, SETUP, GOAWAY and the legacy session stream while nothing they wait on
@@ -619,6 +624,7 @@ impl Driver {
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
 		// The machine's last act reports the outcome to the peer through the transport.
 		let session = self.publisher.session();
+		let (version, transport) = (self.version, self.stats.transport());
 		self.subscriber.close_direct();
 		self.auth.close(match &res {
 			Ok(()) => Error::Stream(crate::StreamError::Cancel),
@@ -626,14 +632,14 @@ impl Driver {
 		});
 		match &res {
 			Err(err @ (Error::Transport(_) | Error::IdleTimeout)) => {
-				tracing::info!("session terminated");
+				tracing::info!(%err, %version, transport, "session terminated");
 				session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
 				if session.closing().is_local() {
 					tracing::info!("session closed");
 				} else {
-					tracing::warn!(%err, "session error");
+					tracing::warn!(%err, %version, transport, "session error");
 				}
 				session.abort(
 					err,

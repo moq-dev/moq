@@ -75,7 +75,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 	let first = shutdown.clone();
 	let second = shutdown.clone();
 	let serving = shutdown.serve();
-	let draining = shutdown.test_draining(kio::clock::now().saturating_add(window));
+	let draining = shutdown.test_draining(kio::clock::now().saturating_add(window), Default::default());
 	trigger.start();
 
 	let ((), tally_a, tally_b, ()) = tokio::join!(
@@ -124,7 +124,10 @@ async fn two_phase_drain_logs_each_phase_once() {
 	let cluster_obs = cluster.clone();
 	let ext_serving = shutdown.serve();
 	let cluster_serving = cluster.serve();
-	let cluster_draining = cluster.test_draining(kio::clock::now().saturating_add(Duration::from_secs(2) + window));
+	let cluster_draining = cluster.test_draining(
+		kio::clock::now().saturating_add(Duration::from_secs(2) + window),
+		Default::default(),
+	);
 	trigger.start();
 
 	let ((), ext_tally, cluster_tally, ()) = tokio::join!(

@@ -34,7 +34,10 @@
 //! trusted. Unset by default (opt-in). A push can only cause
 //! re-checks, never close a session on its own, so it belongs on this plane.
 
-use std::net;
+use std::{
+	collections::{BTreeMap, HashMap},
+	net,
+};
 
 use anyhow::Context as _;
 use axum::{
@@ -509,7 +512,8 @@ async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	scrape.certificates = state.certificates;
 	scrape.tokio = state.tokio;
 	scrape.demux = state.demux;
-	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
+	scrape.draining = state.shutdown.as_ref().map(|shutdown| shutdown.draining_count());
+	scrape.forced = state.shutdown.and_then(|shutdown| shutdown.external_forced());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
 	scrape.cache = state
 		.pool
@@ -678,6 +682,8 @@ struct Scrape {
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	draining: Option<usize>,
+	/// Sessions the external phase of a two-phase drain cut, by grant tier.
+	forced: Option<HashMap<moq_net::stats::Tier, usize>>,
 	refusals: Option<moq_net::stats::Refusals>,
 	cache: Option<CacheUsage>,
 	panics: u64,
@@ -752,6 +758,7 @@ impl Scrape {
 			uring: uring.to_vec(),
 			demux: None,
 			draining: None,
+			forced: None,
 			refusals: None,
 			cache: None,
 			panics: moq_tokio::panic::count(),
@@ -797,10 +804,10 @@ impl Scrape {
 		}
 
 		// The sessions a shutdown drain is still waiting on: 0 until the drain
-		// starts, and back to 0 when every session has left, which is when the
-		// relay exits. A scrape that last saw it above 0 shortly before the
-		// deadline means the deadline force-closed the rest; the exit log records
-		// how many.
+		// starts, and back to 0 when every session has left, which is when a
+		// single-phase relay exits. A scrape that last saw it above 0 shortly before
+		// the deadline means the deadline force-closed the rest; the exit log records
+		// how many, and a two-phase relay counts them below.
 		if let Some(draining) = self.draining {
 			single(
 				encoder,
@@ -808,6 +815,10 @@ impl Scrape {
 				"Sessions sent a shutdown GOAWAY that have not left yet.",
 				ConstGauge::new(draining as u64),
 			)?;
+		}
+
+		if let Some(forced) = &self.forced {
+			self.encode_forced(encoder, forced)?;
 		}
 
 		// Sessions admission turned away, one row per reason, every reason present
@@ -1018,6 +1029,33 @@ impl Scrape {
 					)
 				})
 			}),
+		)
+	}
+
+	/// Forced closes of a two-phase drain's external phase, one row per tier the stats keep apart.
+	/// The rest, every tier under aggregate or disabled stats, count under the default tier as
+	/// their other series do.
+	fn encode_forced(
+		&self,
+		encoder: &mut DescriptorEncoder,
+		forced: &HashMap<moq_net::stats::Tier, usize>,
+	) -> std::fmt::Result {
+		let sessions = self.stats.sessions();
+		let mut rows: BTreeMap<&str, u64> = sessions.iter().map(|(tier, _)| (tier.as_str(), 0)).collect();
+		for (tier, &count) in forced {
+			let tier = match rows.contains_key(tier.as_str()) {
+				true => tier.as_str(),
+				false => "",
+			};
+			*rows.entry(tier).or_default() += count as u64;
+		}
+		counter(
+			encoder,
+			"moq_relay_drain_forced",
+			"Accepted sessions the external phase of a two-phase drain force-closed at its deadline. \
+			 Absent on a single-phase relay, whose final drain exits at the deadline: watch \
+			 moq_relay_draining_sessions and the exit log there.",
+			rows.into_iter().map(|(tier, count)| ([("tier", tier)], count)),
 		)
 	}
 

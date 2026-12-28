@@ -153,15 +153,23 @@ impl RefusalCounters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
+// Explicit discriminants keep existing `as` values: `#[serde(other)]` must stay last.
 pub enum Failure {
 	/// The transport reached its idle deadline.
-	IdleTimeout,
+	IdleTimeout = 0,
 	/// The transport failed.
-	Transport,
-	/// The application or protocol failed.
-	Application,
+	Transport = 1,
 	/// The session credential expired.
-	Expired,
+	Expired = 3,
+	/// Either side broke a protocol rule.
+	ProtocolViolation = 4,
+	/// The credential was malformed or does not grant what the session asked for.
+	Unauthorized = 5,
+	/// The session went past a limit on what it may hold.
+	TooManyRequests = 6,
+	/// Any other application or internal failure, or a kind this version does not know.
+	#[serde(other)]
+	Application = 2,
 }
 
 impl Failure {
@@ -176,13 +184,24 @@ impl Failure {
 			_ => match SessionError::from(err) {
 				SessionError::Cancel | SessionError::GoawayTimeout => None,
 				SessionError::Expired => Some(Self::Expired),
+				SessionError::ProtocolViolation => Some(Self::ProtocolViolation),
+				SessionError::Unauthorized | SessionError::MalformedAuthToken => Some(Self::Unauthorized),
+				SessionError::TooManyRequests => Some(Self::TooManyRequests),
 				_ => Some(Self::Application),
 			},
 		}
 	}
 
 	/// Every currently defined kind, in display order.
-	pub const ALL: &'static [Self] = &[Self::IdleTimeout, Self::Transport, Self::Application, Self::Expired];
+	pub const ALL: &'static [Self] = &[
+		Self::IdleTimeout,
+		Self::Transport,
+		Self::Application,
+		Self::Expired,
+		Self::ProtocolViolation,
+		Self::Unauthorized,
+		Self::TooManyRequests,
+	];
 	/// The stable stats and metrics name.
 	pub const fn as_str(self) -> &'static str {
 		match self {
@@ -190,6 +209,9 @@ impl Failure {
 			Self::Transport => "transport",
 			Self::Application => "application",
 			Self::Expired => "expired",
+			Self::ProtocolViolation => "protocol_violation",
+			Self::Unauthorized => "unauthorized",
+			Self::TooManyRequests => "too_many_requests",
 		}
 	}
 }
@@ -203,10 +225,16 @@ pub struct Failures {
 	pub idle_timeout: u64,
 	/// The transport failed.
 	pub transport: u64,
-	/// The application or protocol failed.
+	/// Any other application or internal failure.
 	pub application: u64,
 	/// The session credential expired.
 	pub expired: u64,
+	/// Either side broke a protocol rule.
+	pub protocol_violation: u64,
+	/// The credential was malformed or does not grant what the session asked for.
+	pub unauthorized: u64,
+	/// The session went past a limit on what it may hold.
+	pub too_many_requests: u64,
 }
 
 impl Failures {
@@ -217,6 +245,9 @@ impl Failures {
 			Failure::Transport => self.transport,
 			Failure::Application => self.application,
 			Failure::Expired => self.expired,
+			Failure::ProtocolViolation => self.protocol_violation,
+			Failure::Unauthorized => self.unauthorized,
+			Failure::TooManyRequests => self.too_many_requests,
 		}
 	}
 	/// Add every kind from another readout.
@@ -225,6 +256,9 @@ impl Failures {
 		self.transport = self.transport.saturating_add(other.transport);
 		self.application = self.application.saturating_add(other.application);
 		self.expired = self.expired.saturating_add(other.expired);
+		self.protocol_violation = self.protocol_violation.saturating_add(other.protocol_violation);
+		self.unauthorized = self.unauthorized.saturating_add(other.unauthorized);
+		self.too_many_requests = self.too_many_requests.saturating_add(other.too_many_requests);
 	}
 	/// Whether any cumulative count went backwards.
 	pub fn regressed(&self, previous: &Self) -> bool {
@@ -232,6 +266,9 @@ impl Failures {
 			|| self.transport < previous.transport
 			|| self.application < previous.application
 			|| self.expired < previous.expired
+			|| self.protocol_violation < previous.protocol_violation
+			|| self.unauthorized < previous.unauthorized
+			|| self.too_many_requests < previous.too_many_requests
 	}
 }
 
@@ -241,6 +278,9 @@ pub(super) struct FailureCounters {
 	transport: AtomicU64,
 	application: AtomicU64,
 	expired: AtomicU64,
+	protocol_violation: AtomicU64,
+	unauthorized: AtomicU64,
+	too_many_requests: AtomicU64,
 }
 
 impl FailureCounters {
@@ -250,6 +290,9 @@ impl FailureCounters {
 			Failure::Transport => &self.transport,
 			Failure::Application => &self.application,
 			Failure::Expired => &self.expired,
+			Failure::ProtocolViolation => &self.protocol_violation,
+			Failure::Unauthorized => &self.unauthorized,
+			Failure::TooManyRequests => &self.too_many_requests,
 		}
 	}
 	pub(super) fn snapshot(&self) -> Failures {
@@ -258,6 +301,9 @@ impl FailureCounters {
 			transport: self.transport.load(Ordering::Acquire),
 			application: self.application.load(Ordering::Acquire),
 			expired: self.expired.load(Ordering::Acquire),
+			protocol_violation: self.protocol_violation.load(Ordering::Acquire),
+			unauthorized: self.unauthorized.load(Ordering::Acquire),
+			too_many_requests: self.too_many_requests.load(Ordering::Acquire),
 		}
 	}
 }

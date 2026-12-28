@@ -19,6 +19,27 @@
 		"duration_ms": 250
 	},
 	{
+		"type": "failed",
+		"at": 1800000000300,
+		"reason": "protocol_violation",
+		"endpoint": null,
+		"duration_ms": 250
+	},
+	{
+		"type": "failed",
+		"at": 1800000000350,
+		"reason": "unauthorized",
+		"endpoint": null,
+		"duration_ms": 250
+	},
+	{
+		"type": "failed",
+		"at": 1800000000400,
+		"reason": "too_many_requests",
+		"endpoint": null,
+		"duration_ms": 250
+	},
+	{
 		"type": "summary",
 		"at": 1800000001000,
 		"refused": {
@@ -34,7 +55,10 @@
 			"idle_timeout": 0,
 			"transport": 0,
 			"application": 0,
-			"expired": 0
+			"expired": 0,
+			"protocol_violation": 3,
+			"unauthorized": 2,
+			"too_many_requests": 1
 		}
 	}
 ]

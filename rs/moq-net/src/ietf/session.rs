@@ -481,6 +481,8 @@ impl Launch {
 				subscriber,
 				tasks: task_set,
 				session,
+				version,
+				stats,
 			},
 			ended: None,
 			auth,
@@ -505,7 +507,7 @@ impl Running {
 			None => {
 				let res = ready!(self.race.poll(waiter));
 				close_direct_queue(&self.race.direct);
-				close(&mut self.race.session, &res);
+				close(&mut self.race, &res);
 				self.auth.close(match &res {
 					Ok(()) => Error::Stream(StreamError::Cancel),
 					Err(err) => err.clone(),
@@ -578,6 +580,9 @@ struct Race {
 	subscriber: Subscriber,
 	tasks: TaskSet,
 	session: Transport,
+	/// The negotiated version and the stats context naming the transport, for the closing log.
+	version: Version,
+	stats: crate::stats::Session,
 }
 
 impl Race {
@@ -649,14 +654,21 @@ fn poll_failed<T>(half: &mut Option<T>, poll: impl FnOnce(&mut T) -> Poll<Result
 ///
 /// Dropping them first would reset the control stream ahead of the close, and a strict peer
 /// closes over that reset with its own PROTOCOL_VIOLATION before it reads our code.
-fn close(session: &mut Transport, res: &Result<(), Error>) {
+fn close(race: &mut Race, res: &Result<(), Error>) {
+	let Race {
+		session,
+		version,
+		stats,
+		..
+	} = race;
+	let transport = stats.transport();
 	match res {
 		Err(err @ (Error::Transport(_) | Error::IdleTimeout)) => {
-			tracing::info!(%err, "session terminated");
+			tracing::info!(%err, %version, transport, "session terminated");
 			session.abort(err, super::error::to_session_code(&SessionError::Internal), "");
 		}
 		Err(err) => {
-			tracing::warn!(%err, "session error");
+			tracing::warn!(%err, %version, transport, "session error");
 			session.abort(
 				err,
 				super::error::to_session_code(&SessionError::from(err)),
