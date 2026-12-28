@@ -24,7 +24,6 @@ INTERNAL = {
     "_fuzz",
     "_manual",
     "_model",
-    "_multipath",
     "_probe",
     "_retransmits",
     "_sim",

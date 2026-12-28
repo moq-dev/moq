@@ -3,6 +3,7 @@
 use std::{net::SocketAddr, task::Poll, time::Duration};
 
 use super::*;
+use crate::path;
 
 /// Runs `$body` with `$c` bound to the connection compiled for its route
 macro_rules! route {
@@ -91,13 +92,14 @@ impl Connection {
 		matches!(self.inner, Inner::Many(_))
 	}
 
-	/// The path limit this end negotiated multipath with, once it did, which runs the many-path
-	/// route
-	#[cfg(any(test, all(feature = "_fuzz", feature = "_multipath")))]
-	pub(crate) fn max_paths(&self) -> Option<std::num::NonZeroU8> {
+	/// This end's [path limit](crate::transport::Config::max_paths) after negotiating multipath,
+	/// or `None` before handshake completion or when either end opted out.
+	///
+	/// The peer's limit can further restrict how many paths can be opened.
+	pub fn max_paths(&self) -> Option<std::num::NonZeroU8> {
 		match &self.inner {
 			Inner::One(_) => None,
-			Inner::Many(c) => c.max_paths(),
+			Inner::Many(c) => c.path_limit(),
 		}
 	}
 
@@ -119,86 +121,71 @@ impl Connection {
 		route!(&mut self.inner, c => c.forge_packet_on(now, id, payload))
 	}
 
-	/// Open a path from `open.local` to `open.remote`, once the handshake completed having
-	/// negotiated multipath; see [`Conn::open_path`]
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn open_path(
-		&mut self,
-		now: Instant,
-		open: crate::path::Open,
-	) -> Result<crate::path::Id, crate::path::Error> {
+	/// Open a path from `open.local` to `open.remote` after negotiating multipath as a client.
+	///
+	/// The path waits for handshake confirmation and a connection ID from the peer before
+	/// sending. [`Self::poll_path_event`] reports when it validates or is abandoned.
+	/// [`Transmit::local`] identifies the local end to send from, including during validation.
+	pub fn open_path(&mut self, now: Instant, open: path::Open) -> Result<path::Id, path::Error> {
 		match &mut self.inner {
-			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
-			Inner::One(_) => Err(crate::path::Error::NotNegotiated),
+			Inner::One(c) if c.is_closed() => Err(path::Error::ConnectionLost),
+			Inner::One(_) => Err(path::Error::NotNegotiated),
 			Inner::Many(c) => c.open_path(now, open),
 		}
 	}
 
-	/// Abandon path `id`, telling the peer; see [`Conn::abandon_path`]
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn abandon_path(&mut self, now: Instant, id: crate::path::Id) -> Result<(), crate::path::Error> {
+	/// Stop sending on a path, tell the peer, and retransmit outstanding data on another path.
+	///
+	/// Returns [`path::Error::Last`] if no other live path can take over. Use [`Self::close`]
+	/// to end the connection. An abandoned path still occupies a slot while it drains.
+	pub fn abandon_path(&mut self, now: Instant, id: path::Id) -> Result<(), path::Error> {
 		match &mut self.inner {
-			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
+			Inner::One(c) if c.is_closed() => Err(path::Error::ConnectionLost),
 			// Its one path carries the connection, which only a close ends
-			Inner::One(_) if id == crate::path::Id::ZERO => Err(crate::path::Error::Last),
-			Inner::One(_) => Err(crate::path::Error::Unknown),
+			Inner::One(_) if id == path::Id::ZERO => Err(path::Error::Last),
+			Inner::One(_) => Err(path::Error::Unknown),
 			Inner::Many(c) => c.abandon_path(now, id),
 		}
 	}
 
 	/// Where path `id` stands, or `None` once it is freed or if it never was
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn path_state(&self, id: crate::path::Id) -> Option<crate::path::State> {
+	pub fn path_state(&self, id: path::Id) -> Option<path::State> {
 		match &self.inner {
-			Inner::One(c) => (id == crate::path::Id::ZERO).then(|| c.first_path_state()),
+			Inner::One(c) => (id == path::Id::ZERO).then(|| c.first_path_state()),
 			Inner::Many(c) => c.path_state(id),
 		}
 	}
 
-	/// Every path this end still holds, in ID order
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn paths(&self) -> Vec<crate::path::Id> {
+	/// Every path this end still holds in ID order, including abandoned paths still draining
+	pub fn paths(&self) -> Vec<path::Id> {
 		match &self.inner {
-			Inner::One(_) => vec![crate::path::Id::ZERO],
+			Inner::One(_) => vec![path::Id::ZERO],
 			Inner::Many(c) => c.paths().collect(),
 		}
 	}
 
-	/// Wait for a path to change state, returning its latest state; see [`Conn::poll_path_event`]
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<crate::path::Event, Error>> {
+	/// Wait for a path to change state. Changes between polls coalesce into the latest state.
+	///
+	/// For freed paths, at most [`Self::max_paths`] unreported abandonments are kept, dropping
+	/// the oldest first. Use [`Self::paths`] for the current set.
+	/// After pending events, connection loss ends the wait with an error. Without multipath
+	/// this waits only for connection loss.
+	pub fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
 		route!(&mut self.inner, c => c.poll_path_event(waiter))
 	}
 
 	/// Path `id`'s own counters, with its own RTT, window, and MTU, or `None` once it is freed
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn path_stats(&self, id: crate::path::Id) -> Option<PathStats> {
-		match &self.inner {
-			Inner::One(c) => (id == crate::path::Id::ZERO).then(|| c.stats().path),
-			Inner::Many(c) => c.path_stats(id),
-		}
+	pub fn path_stats(&self, id: path::Id) -> Option<PathStats> {
+		route!(&self.inner, c => c.path_stats(id))
 	}
 
-	/// Tell the peer how this end wants path `id` used; see [`Conn::set_path_status`]
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn set_path_status(
-		&mut self,
-		id: crate::path::Id,
-		status: crate::path::Status,
-	) -> Result<(), crate::path::Error> {
+	/// Tell the peer how this end wants path `id` used and reconsider which path carries data.
+	/// A path either end calls a backup carries data only while no available path answers.
+	pub fn set_path_status(&mut self, id: path::Id, status: path::Status) -> Result<(), path::Error> {
 		match &mut self.inner {
-			Inner::One(c) if c.is_closed() => Err(crate::path::Error::ConnectionLost),
-			Inner::One(_) => Err(crate::path::Error::NotNegotiated),
+			Inner::One(c) if c.is_closed() => Err(path::Error::ConnectionLost),
+			Inner::One(_) => Err(path::Error::NotNegotiated),
 			Inner::Many(c) => c.set_path_status(id, status),
-		}
-	}
-
-	/// The RFC 10069 frames without an RFC 9000 form sent and received, or `None` on one path
-	#[cfg(any(test, feature = "_fuzz"))]
-	pub(crate) fn path_frame_stats(&self) -> Option<(super::PathFrameStats, super::PathFrameStats)> {
-		match &self.inner {
-			Inner::One(_) => None,
-			Inner::Many(c) => Some((c.route.frame_tx, c.route.frame_rx)),
 		}
 	}
 
@@ -345,16 +332,10 @@ impl Connection {
 		route!(&mut self.inner, c => c.poll_transmit(waiter, now, max_datagrams, buf))
 	}
 
-	/// [`Self::poll_transmit`] without the wait, with the local end of the path the packets leave
-	/// from, which the simulator routes by
+	/// [`Self::poll_transmit`] without the wait
 	#[cfg(any(test, feature = "_fuzz"))]
 	#[must_use]
-	pub(crate) fn transmit(
-		&mut self,
-		now: Instant,
-		max_datagrams: usize,
-		buf: &mut Vec<u8>,
-	) -> Option<(Transmit, Option<crate::path::Local>)> {
+	pub(crate) fn transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
 		route!(&mut self.inner, c => c.transmit(now, max_datagrams, buf))
 	}
 

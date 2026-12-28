@@ -92,13 +92,11 @@ pub(crate) enum ConnectionEvent {
 }
 
 fn udp_transmit<'a>(t: &Transmit, buffer: &'a [u8]) -> kuic_sock::udp::Transmit<'a> {
-	kuic_sock::udp::Transmit {
-		destination: t.remote,
-		ecn: t.ecn.map(udp_ecn),
-		contents: buffer,
-		segment_size: t.segment_size,
-		src_ip: t.local_ip,
-	}
+	let mut transmit = kuic_sock::udp::Transmit::new(t.remote, buffer);
+	transmit.ecn = t.ecn.map(udp_ecn);
+	transmit.segment_size = t.segment_size;
+	transmit.src_ip = t.local_ip;
+	transmit
 }
 
 fn udp_ecn(ecn: EcnCodepoint) -> kuic_sock::udp::EcnCodepoint {

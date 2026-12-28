@@ -24,7 +24,7 @@ hang = { workspace = true, optional = true, features = ["default"] }
 kio = { workspace = true, optional = true, features = ["default", "manual", "model", "runtime", "serde", "sim"] }
 kixel-net = { workspace = true, optional = true, features = ["_fuzz", "_kixel", "_wire", "default", "test-support"] }
 kongest = { workspace = true, optional = true, features = ["_ablation", "lab"] }
-kuic = { workspace = true, optional = true, features = ["_fuzz", "_multipath", "_quiesce", "_retransmits", "default", "lab", "sim"] }
+kuic = { workspace = true, optional = true, features = ["_fuzz", "_quiesce", "_retransmits", "default", "lab", "sim"] }
 moq-audio = { workspace = true, optional = true, features = ["capture", "default", "filter", "playback"] }
 moq-auth = { workspace = true, optional = true, features = ["client", "default", "serve", "test-support"] }
 moq-crypto = { workspace = true, optional = true, features = ["cpu", "provider", "tls", "watch"] }

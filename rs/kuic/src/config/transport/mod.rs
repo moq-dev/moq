@@ -200,12 +200,10 @@ pub struct Config {
 	/// A path holds its slot until it is freed, a few probe timeouts after it is abandoned, and no
 	/// slot is kept spare: with every slot held, opening one more fails with
 	/// [`Error::Limit`](crate::path::Error::Limit). Set 3 or more to open a replacement path while
-	/// an abandoned one drains beside the one that carries data. Crate-private until the public path API
-	/// lands: kuic's tests set it, and its benches through `fuzz::set_max_paths`, under the `fuzz`
-	/// and private `_multipath` features.
+	/// an abandoned one drains beside the one that carries data.
 	///
 	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
-	pub(crate) max_paths: Option<NonZeroU8>,
+	pub max_paths: Option<NonZeroU8>,
 
 	/// How this endpoint exchanges peer address observations.
 	pub address_discovery: AddressDiscovery,

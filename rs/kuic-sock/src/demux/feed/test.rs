@@ -64,13 +64,7 @@ fn bind(demux: &Demux, port: u16) -> (Listener, Arc<Stub>) {
 }
 
 fn transmit(destination: SocketAddr) -> Transmit<'static> {
-	Transmit {
-		destination,
-		ecn: None,
-		contents: &[0x80, 0],
-		segment_size: None,
-		src_ip: None,
-	}
+	Transmit::new(destination, &[0x80, 0])
 }
 
 fn answer(srt: &Srt) {

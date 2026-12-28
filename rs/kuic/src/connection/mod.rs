@@ -56,8 +56,6 @@ mod lost_packets;
 mod migration;
 mod mtud;
 mod multipath;
-#[cfg(any(test, feature = "_fuzz"))]
-pub(crate) use multipath::PathFrameStats;
 pub mod mux;
 
 mod packet_builder;
@@ -661,16 +659,22 @@ impl<R: Route> Conn<R> {
 			sum.add_counters(&p.stats);
 			sum
 		});
-		// The paths a multipath connection freed still count
-		if let Some(mp) = R::many_ref(self).and_then(|conn| conn.route.multipath.as_ref()) {
-			path.add_counters(&mp.freed_stats);
-		}
+		let (tx, rx) = match R::many_ref(self) {
+			Some(conn) => {
+				// The paths a multipath connection freed still count.
+				if let Some(mp) = &conn.route.multipath {
+					path.add_counters(&mp.freed_stats);
+				}
+				(conn.route.frame_tx, conn.route.frame_rx)
+			}
+			None => Default::default(),
+		};
 		path.set_gauges(&self.paths[R::data_path(self)].data);
 		Stats {
 			udp_tx,
 			udp_rx,
-			frame_tx,
-			frame_rx,
+			frame_tx: frame_tx.snapshot(tx),
+			frame_rx: frame_rx.snapshot(rx),
 			path,
 			credit: self.streams.credit_stats(),
 			send_credit: self.streams.send_credit_stats(),

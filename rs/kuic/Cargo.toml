@@ -31,11 +31,6 @@ lab = ["kongest/lab"]
 # `discard_unread`, which only those drivers can call, as only they count the handles.
 _quiesce = []
 
-# Exposes `fuzz::set_max_paths` and `fuzz::max_paths`, with which kuic's benches count connections
-# that negotiate RFC 10069 multipath while the path limit is crate-private. Private: the leading
-# `_` keeps it out of the API diff, and the public path API replaces it. Needs `_fuzz`.
-_multipath = []
-
 # Exposes `sim::retransmitted_stream_bytes`, this thread's count of STREAM payload bytes sent
 # again, with which moq-relay's simulated benches measure retransmission across a fault. Private:
 # the leading `_` keeps it out of the API diff, and any release may change it. Needs `sim`.
@@ -85,9 +80,9 @@ klaw = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
 # ablations the probe suite's nightly guards hold KBR against.
 kongest = { path = "../kongest", features = ["lab", "_ablation"] }
-# The probe hook GoogCC overrides, so the comparisons run it as it probes, the quiesce the
-# tests drive, and the path limit the benches set.
-kuic = { path = ".", features = ["lab", "_quiesce", "_multipath"] }
+# The probe hook GoogCC overrides, so the comparisons run it as it probes, and the quiesce
+# the tests drive.
+kuic = { path = ".", features = ["lab", "_quiesce"] }
 proptest = { workspace = true }
 rand_pcg = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

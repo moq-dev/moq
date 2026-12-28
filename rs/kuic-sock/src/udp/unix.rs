@@ -163,6 +163,12 @@ impl UdpSocketState {
 
 	/// Sends a [`Transmit`] on the given socket without any additional error handling
 	pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
+		#[cfg(not(any(target_os = "linux", target_os = "android", apple)))]
+		if transmit.interface_index.is_some()
+			&& (is_ipv4(transmit.destination) || cfg!(any(target_os = "redox", target_os = "hurd")))
+		{
+			return Err(io::ErrorKind::Unsupported.into());
+		}
 		send(self, socket.0, transmit)
 	}
 
@@ -309,7 +315,7 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 		&mut cmsgs,
 		encode_src_ip,
 		sendmsg_einval,
-	);
+	)?;
 
 	loop {
 		let n = unsafe { libc::sendmsg(io.as_raw_fd(), &msg_hdr, 0) };
@@ -359,7 +365,7 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
 						&mut cmsgs,
 						encode_src_ip,
 						sendmsg_einval,
-					);
+					)?;
 					continue;
 				}
 
@@ -382,11 +388,9 @@ fn send_individual_datagrams(
 	for contents in transmit.contents.chunks(segment_size) {
 		let io = SockRef::from(&*io);
 		let transmit = Transmit {
-			destination: transmit.destination,
-			ecn: transmit.ecn,
 			contents,
 			segment_size: None,
-			src_ip: transmit.src_ip,
+			..*transmit
 		};
 		send(state, io, &transmit)?;
 
@@ -418,7 +422,7 @@ pub(crate) fn send_single(state: &UdpSocketState, io: SockRef<'_>, transmit: &Tr
 		&mut ctrl,
 		cfg!(apple) || cfg!(target_os = "openbsd") || cfg!(target_os = "netbsd"),
 		state.sendmsg_einval(),
-	);
+	)?;
 	#[cfg(apple)]
 	state.check_send_buffer_limit(transmit.contents.len(), &hdr)?;
 	retry_if_interrupted(|| unsafe { libc::sendmsg(io.as_raw_fd(), &hdr, 0) })?;
@@ -507,7 +511,7 @@ fn prepare_msg(
 	)]
 	encode_src_ip: bool,
 	sendmsg_einval: bool,
-) {
+) -> io::Result<()> {
 	iov.iov_base = transmit.contents.as_ptr() as *const _ as *mut _;
 	iov.iov_len = transmit.contents.len();
 
@@ -543,13 +547,13 @@ fn prepare_msg(
 		gso::set_segment_size(&mut encoder, segment_size as u16);
 	}
 
-	if let Some(ip) = &transmit.src_ip {
+	if let Some((ip, index)) = transmit.packet_info()? {
 		match ip {
 			IpAddr::V4(v4) => {
 				#[cfg(any(target_os = "linux", target_os = "android", apple))]
 				{
 					let pktinfo = libc::in_pktinfo {
-						ipi_ifindex: 0,
+						ipi_ifindex: index as _,
 						ipi_spec_dst: libc::in_addr {
 							s_addr: u32::from_ne_bytes(v4.octets()),
 						},
@@ -572,7 +576,7 @@ fn prepare_msg(
 			#[cfg(not(any(target_os = "redox", target_os = "hurd")))]
 			IpAddr::V6(v6) => {
 				let pktinfo = libc::in6_pktinfo {
-					ipi6_ifindex: 0,
+					ipi6_ifindex: index as _,
 					ipi6_addr: libc::in6_addr { s6_addr: v6.octets() },
 				};
 				encoder.push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, pktinfo);
@@ -581,6 +585,7 @@ fn prepare_msg(
 	}
 
 	encoder.finish();
+	Ok(())
 }
 
 fn prepare_recv(
@@ -921,6 +926,7 @@ mod tests {
 							contents: &contents,
 							segment_size: Some(SEGMENT),
 							src_ip: None,
+							interface_index: Some(loopback),
 						},
 					)
 					.unwrap();

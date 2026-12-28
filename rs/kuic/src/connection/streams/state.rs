@@ -20,7 +20,7 @@ use crate::{
 	coding::{BufMutExt, FrameBuf},
 	connection::ConnectionTag,
 	connection::rate::Bucket,
-	connection::stats::{CreditStats, FrameStats, HeldStats, SendCreditStats},
+	connection::stats::{CreditStats, FrameCounters, HeldStats, SendCreditStats},
 	connection::waits::{Wait, Waits},
 	frame::{self, FrameStruct, StreamMetaVec},
 	range_set::RangeSet,
@@ -955,7 +955,7 @@ impl StreamsState {
 		buf: &mut impl FrameBuf,
 		pending: &mut Retransmits,
 		retransmits: &mut ThinRetransmits,
-		stats: &mut FrameStats,
+		stats: &mut FrameCounters,
 		max_size: usize,
 	) {
 		// Most packets carry none, so this is all they pay. Only the body drains these queues, and
@@ -983,7 +983,7 @@ impl StreamsState {
 		buf: &mut impl FrameBuf,
 		pending: &mut Retransmits,
 		retransmits: &mut ThinRetransmits,
-		stats: &mut FrameStats,
+		stats: &mut FrameCounters,
 		max_size: usize,
 	) {
 		// RESET_STREAM

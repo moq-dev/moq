@@ -119,13 +119,9 @@ impl Link {
 }
 
 fn transmit(data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> kuic_sock::udp::Transmit<'_> {
-	kuic_sock::udp::Transmit {
-		destination: dst,
-		src_ip,
-		contents: data,
-		ecn: None,
-		segment_size: None,
-	}
+	let mut transmit = kuic_sock::udp::Transmit::new(dst, data);
+	transmit.src_ip = src_ip;
+	transmit
 }
 
 /// A routed datagram.

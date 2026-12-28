@@ -9,13 +9,13 @@ use crate::{
 	crypto,
 	endpoint::ConnectError,
 	frame::{EcnCounts, NewConnectionId, PathAbandon, PathAck, PathStatus, RetireConnectionId},
-	path::{Id as PathId, Status},
+	path::{self, Id as PathId, Status},
 };
 
 /// Writes one frame
 type Encode<'a> = &'a dyn Fn(&mut Vec<u8>);
 
-/// The one path limit this release negotiates
+/// Negotiate multipath without room for an extra path
 const ONE: Option<NonZeroU8> = Some(NonZeroU8::MIN);
 
 fn with_paths(transport: &mut transport::Config, paths: Option<NonZeroU8>) {
@@ -31,6 +31,58 @@ fn pair(server: Option<NonZeroU8>, client: Option<NonZeroU8>) -> (Pair, client::
 	let mut client_config = client_config();
 	with_paths(&mut client_config.transport, client);
 	(pair, client_config)
+}
+
+/// A path ID obtained on a multipath connection never aliases the only path of another.
+#[test]
+fn path_handles_and_frame_counters() {
+	let _guard = subscribe();
+	let limit = NonZeroU8::new(2);
+	let (mut multi, config) = pair(limit, limit);
+	let (client_ch, server_ch) = multi.connect_with(config);
+	multi.drive();
+	let local = path::Local(42);
+	multi.add_path(local);
+	let mut open = path::Open::new(local, multi.server.addr);
+	assert_eq!(open.status, Status::Available);
+	open.status = Status::Backup;
+	let now = multi.time;
+	let client = multi.client_conn_mut(client_ch);
+	let id = client.open_path(now, open).unwrap();
+	assert_eq!(id.index(), 1);
+	assert_eq!(client.open_path(now, open), Err(path::Error::Limit));
+	multi.drive();
+	let client = multi.client_conn_mut(client_ch);
+	assert_eq!(client.path_state(id), Some(path::State::Live));
+	assert!(client.path_stats(id).unwrap().sent_packets > 0);
+	let tx = client.stats().frame_tx;
+	let rx = multi.server_conn_mut(server_ch).stats().frame_rx;
+	assert_eq!((tx.path_status, tx.paths_blocked), (1, 1));
+	assert_eq!((rx.path_status, rx.paths_blocked), (1, 1));
+
+	let now = multi.time;
+	multi.client_conn_mut(client_ch).abandon_path(now, id).unwrap();
+	multi.drive();
+	assert_eq!(multi.client_conn_mut(client_ch).stats().frame_tx.path_abandon, 1);
+	assert_eq!(multi.server_conn_mut(server_ch).stats().frame_rx.path_abandon, 1);
+
+	let (mut single, config) = pair(None, None);
+	let (ch, _) = single.connect_with(config);
+	let now = single.time;
+	let conn = single.client_conn_mut(ch);
+	assert_eq!(conn.paths(), [PathId::default()]);
+	assert!(conn.path_stats(PathId::default()).is_some());
+	assert!(conn.path_stats(id).is_none());
+	assert_eq!(conn.path_state(id), None);
+	assert_eq!(conn.abandon_path(now, id), Err(path::Error::Unknown));
+	let stats = conn.stats();
+	for frames in [stats.frame_tx, stats.frame_rx] {
+		assert_eq!(frames.path_abandon, 0);
+		assert_eq!(frames.path_status, 0);
+		assert_eq!(frames.max_path_id, 0);
+		assert_eq!(frames.paths_blocked, 0);
+		assert_eq!(frames.path_cids_blocked, 0);
+	}
 }
 
 /// A connected pair that negotiated multipath at a limit of one path
@@ -371,6 +423,10 @@ fn path_zero_frames_are_taken() {
 	let server = pair.server_conn_mut(server_ch);
 	assert_eq!(server.error(), None);
 	assert_eq!(server.remote_max_path_id(), Some(PathId(7)));
+	let rx = server.stats().frame_rx;
+	assert_eq!(rx.path_status, 1);
+	assert_eq!(rx.paths_blocked, 1);
+	assert_eq!(rx.max_path_id, 2);
 }
 
 /// The PATH_ forms of the connection ID frames naming path 0 act as their RFC 9000 forms (RFC
@@ -1277,6 +1333,11 @@ pub(super) fn non_ack_frames(frames: &crate::connection::FrameStats) -> u64 {
 		+ frames.max_streams_uni
 		+ frames.new_connection_id
 		+ frames.new_token
+		+ frames.path_abandon
+		+ frames.path_status
+		+ frames.max_path_id
+		+ frames.paths_blocked
+		+ frames.path_cids_blocked
 		+ frames.path_challenge
 		+ frames.path_response
 		+ frames.ping

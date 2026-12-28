@@ -291,7 +291,7 @@ phase; and the stale rule above.
 Decided 2026-12-12 (maintainer, on
 [moq-dev/moq#11395](https://github.com/moq-dev/moq/pull/11395)): failover
 and the public API land as two PRs, failover in the additive phase with
-kuic's public API unchanged, and [the path API](/quest/0.23/quic-multipath/path-api.md)
+kuic's public API unchanged, and [the path API](https://github.com/moq-dev/moq/pull/14764)
 once the breaking phase opens, in the shapes settled on 2026-12-09
 (rejected: one PR held for the breaking phase). Failover ranks a path that
 answers first, then a live one, then available over backup, keeping the
@@ -301,11 +301,11 @@ keeps no path ID spare, so `open_path` returns `Limit` with every slot held
 (rejected: reserving a slot); and counts a new row with two paths open,
 one an idle backup.
 
-The remaining `0.23.0` breaking child, after
+The `0.23.0` breaking change after
 [the many-path route](https://github.com/moq-dev/moq/pull/11208),
 [the path lifecycle](https://github.com/moq-dev/moq/pull/11240), and
 [failover](https://github.com/moq-dev/moq/pull/11395), is
-[the path API](/quest/0.23/quic-multipath/path-api.md) (which also carries
+[the path API](https://github.com/moq-dev/moq/pull/14764) (which also carries
 `kuic_sock::udp::Transmit`'s `interface_index` and `#[non_exhaustive]` break,
 decided 2026-12-28). The strictly additive Linux driver wiring, striping, and
 bonded-contribution guide moved to

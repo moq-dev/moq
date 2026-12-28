@@ -119,15 +119,7 @@ async fn receive(socket: &sim::Socket) -> (SocketAddr, Vec<u8>) {
 }
 
 fn send_to(socket: &sim::Socket, destination: SocketAddr, contents: &[u8]) {
-	socket
-		.try_send(&Transmit {
-			destination,
-			contents,
-			ecn: None,
-			segment_size: None,
-			src_ip: None,
-		})
-		.unwrap();
+	socket.try_send(&Transmit::new(destination, contents)).unwrap();
 }
 
 /// Each source gets an independent upstream socket, and a blocked source is

@@ -122,14 +122,9 @@ impl Socket {
 			}
 			#[cfg(feature = "demux")]
 			Self::Fed(srt) => {
-				srt.send(&moq_tokio::quic::demux::Transmit {
-					destination: to,
-					ecn: None,
-					contents: datagram,
-					segment_size: None,
-					src_ip: local,
-				})
-				.await
+				let mut transmit = moq_tokio::quic::demux::Transmit::new(to, datagram);
+				transmit.src_ip = local;
+				srt.send(&transmit).await
 			}
 		}
 	}

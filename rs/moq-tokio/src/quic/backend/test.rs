@@ -787,15 +787,9 @@ async fn one_port_serves_quic_and_webrtc() {
 			assert_eq!(datagram.remote, peer.local_addr().unwrap());
 			received.push(datagram.data.to_vec());
 		}
-		feed.send(&kuic_sock::udp::Transmit {
-			destination: peer.local_addr().unwrap(),
-			ecn: None,
-			contents: b"reply",
-			segment_size: None,
-			src_ip: None,
-		})
-		.await
-		.unwrap();
+		feed.send(&kuic_sock::udp::Transmit::new(peer.local_addr().unwrap(), b"reply"))
+			.await
+			.unwrap();
 		let mut buf = [0; 16];
 		let (len, from) = peer.recv_from(&mut buf).await.unwrap();
 		(received, buf[..len].to_vec(), from.port())

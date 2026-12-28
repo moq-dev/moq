@@ -12,16 +12,6 @@ fn bound() -> udp::Bound {
 	std::net::UdpSocket::bind("127.0.0.1:0").expect("bind").into()
 }
 
-fn transmit(destination: SocketAddr, contents: &[u8]) -> Transmit<'_> {
-	Transmit {
-		destination,
-		ecn: None,
-		contents,
-		segment_size: None,
-		src_ip: None,
-	}
-}
-
 /// Counts its wakes.
 #[derive(Default)]
 struct Wakes(AtomicUsize);
@@ -46,12 +36,12 @@ fn answers_wait_for_their_worker() {
 	let (waiter, wakes) = waiter();
 	let big = [0x80; MAX_ANSWER];
 	let mut queued = 0;
-	while outbox.poll_send(&waiter, &transmit(remote(1), &big)).is_ready() {
+	while outbox.poll_send(&waiter, &Transmit::new(remote(1), &big)).is_ready() {
 		queued += big.len();
 		assert!(queued <= CAPACITY / 8, "one destination passed its share");
 	}
 	assert!(queued > 0);
-	assert!(outbox.poll_send(&waiter, &transmit(remote(2), &big)).is_ready());
+	assert!(outbox.poll_send(&waiter, &Transmit::new(remote(2), &big)).is_ready());
 
 	// Queueing more wakes nobody short of room; the worker taking some does.
 	assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
@@ -76,7 +66,7 @@ fn a_full_outbox_drains_to_half_before_taking_more() {
 	let datagram = [0x80; 1200];
 	let mut destinations = (1..).map(remote);
 	while outbox
-		.poll_send(&waiter, &transmit(destinations.next().unwrap(), &datagram))
+		.poll_send(&waiter, &Transmit::new(destinations.next().unwrap(), &datagram))
 		.is_ready()
 	{}
 	while queued() > CAPACITY / 2 {
@@ -84,7 +74,7 @@ fn a_full_outbox_drains_to_half_before_taking_more() {
 		let to = destinations.next().unwrap();
 		assert!(
 			outbox
-				.poll_send(&kio::Waiter::noop(), &transmit(to, &datagram))
+				.poll_send(&kio::Waiter::noop(), &Transmit::new(to, &datagram))
 				.is_pending()
 		);
 		assert!(matches!(
@@ -94,7 +84,7 @@ fn a_full_outbox_drains_to_half_before_taking_more() {
 	}
 	assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
 	let to = destinations.next().unwrap();
-	assert!(outbox.poll_send(&waiter, &transmit(to, &datagram)).is_ready());
+	assert!(outbox.poll_send(&waiter, &Transmit::new(to, &datagram)).is_ready());
 }
 
 /// However many destinations are owed answers, a worker holds a bounded number of bytes.
@@ -106,7 +96,7 @@ fn the_outbox_is_bounded() {
 		if port
 			.0
 			.outbox
-			.poll_send(&kio::Waiter::noop(), &transmit(remote(destination), &[0x80; 1200]))
+			.poll_send(&kio::Waiter::noop(), &Transmit::new(remote(destination), &[0x80; 1200]))
 			.is_pending()
 		{
 			break;
@@ -129,14 +119,14 @@ fn a_released_port_loses_its_answers() {
 
 	let big = [0x80; MAX_ANSWER];
 	let (waiter, wakes) = waiter();
-	while webrtc.poll_send(&waiter, &transmit(remote(1), &big)).is_ready() {}
+	while webrtc.poll_send(&waiter, &Transmit::new(remote(1), &big)).is_ready() {}
 	let clone = port.clone();
 	drop(port);
 	assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
 	drop(clone);
 	assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
 	assert!(matches!(
-		webrtc.poll_send(&waiter, &transmit(remote(1), &big)),
+		webrtc.poll_send(&waiter, &Transmit::new(remote(1), &big)),
 		Poll::Ready(Ok(()))
 	));
 	assert_eq!(webrtc.local_addr(), None);
@@ -147,11 +137,15 @@ fn a_released_port_loses_its_answers() {
 #[test]
 fn an_impossible_answer_is_refused() {
 	let port = Port::new(&Demux::default(), &bound()).unwrap();
+	let mut pinned = Transmit::new(remote(1), &[1]);
+	pinned.interface_index = Some(1);
+	assert!(matches!(
+		port.0.outbox.poll_send(&kio::Waiter::noop(), &pinned),
+		Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Unsupported
+	));
 	let send = |contents: &[u8], segment_size| {
-		let transmit = Transmit {
-			segment_size,
-			..transmit(remote(1), contents)
-		};
+		let mut transmit = Transmit::new(remote(1), contents);
+		transmit.segment_size = segment_size;
 		let Poll::Ready(sent) = port.0.outbox.poll_send(&kio::Waiter::noop(), &transmit) else {
 			panic!("an empty outbox has room");
 		};

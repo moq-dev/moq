@@ -377,13 +377,10 @@ async fn webrtc_feed(quic: SocketAddr, feed: &WebRtc) {
 		.send_to(&[0x4d; 32], peer.local_addr().expect("peer addr"))
 		.await
 		.expect("send stray");
-	feed.send(&moq_tokio::quic::demux::Transmit {
-		destination: peer.local_addr().expect("peer addr"),
-		ecn: None,
-		contents: b"reply",
-		segment_size: None,
-		src_ip: None,
-	})
+	feed.send(&moq_tokio::quic::demux::Transmit::new(
+		peer.local_addr().expect("peer addr"),
+		b"reply",
+	))
 	.await
 	.expect("send reply");
 	let mut buf = [0; 1500];
@@ -423,13 +420,10 @@ async fn srt_feed(quic: SocketAddr, srt: &Srt, webrtc: &WebRtc) {
 		.expect("feed open");
 	assert_eq!(datagram.remote, peer.local_addr().unwrap());
 
-	srt.send(&moq_tokio::quic::demux::Transmit {
-		destination: caller.local_addr().expect("caller addr"),
-		ecn: None,
-		contents: b"reply",
-		segment_size: None,
-		src_ip: None,
-	})
+	srt.send(&moq_tokio::quic::demux::Transmit::new(
+		caller.local_addr().expect("caller addr"),
+		b"reply",
+	))
 	.await
 	.expect("send reply");
 	let mut buf = [0; 16];

@@ -47,13 +47,10 @@ async fn peer(addr: SocketAddr) -> tokio::net::UdpSocket {
 
 /// Answer `datagram` with `contents`, from the address it reached.
 fn answer<'a>(datagram: &Datagram, contents: &'a [u8]) -> Transmit<'a> {
-	Transmit {
-		destination: datagram.remote,
-		ecn: Some(kuic_sock::udp::EcnCodepoint::Ect0),
-		contents,
-		segment_size: None,
-		src_ip: datagram.local,
-	}
+	let mut transmit = Transmit::new(datagram.remote, contents);
+	transmit.ecn = Some(kuic_sock::udp::EcnCodepoint::Ect0);
+	transmit.src_ip = datagram.local;
+	transmit
 }
 
 /// Run `test` on a tokio runtime, the feeds' side, or skip where the ring cannot run.
@@ -144,13 +141,7 @@ fn one_port_serves_quic_webrtc_and_srt() {
 		assert!(srt.recv().await.is_none(), "the SRT feed outlived its sockets");
 		drop(demux);
 		assert!(webrtc.recv().await.is_none(), "the WebRTC feed outlived its sockets");
-		let transmit = Transmit {
-			destination: port,
-			ecn: None,
-			contents: RTP,
-			segment_size: None,
-			src_ip: None,
-		};
+		let transmit = Transmit::new(port, RTP);
 		webrtc.send(&transmit).await.expect("lost");
 		srt.send(&transmit).await.expect("lost");
 	});
@@ -300,13 +291,7 @@ fn answers_leave_room_for_quic() {
 				tokio::spawn(async move {
 					let mut sent = 0u64;
 					loop {
-						let transmit = Transmit {
-							destination,
-							ecn: None,
-							contents: &[0x80; 1200],
-							segment_size: None,
-							src_ip: None,
-						};
+						let transmit = Transmit::new(destination, &[0x80; 1200]);
 						webrtc.send(&transmit).await.expect("answer");
 						sent += 1;
 						answers.fetch_add(1, Ordering::Relaxed);

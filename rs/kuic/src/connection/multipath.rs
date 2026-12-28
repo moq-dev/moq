@@ -33,7 +33,7 @@ use super::{
 	Challenge, Close, Conn, Error, Path, PathData, PathStats, PathTimer, Timer, bandwidth_probe,
 	cid_state::{CidState, Cids},
 	paths::{PathMap, PathState},
-	route::{Many, One, OnePath, OneState, Route},
+	route::{Many, One, OnePath, OneState, Paths, Route},
 	spaces::{PacketNumberFilter, PathFrames, Retransmits, Spaces},
 	streams::StreamsState,
 };
@@ -93,9 +93,7 @@ impl Default for ManyState {
 
 /// How many of each RFC 10069 frame without an RFC 9000 form one direction carried
 ///
-/// Kept by the many-path route alone, so a connection on one path holds none of them; the public
-/// path API adds them to [`FrameStats`](super::FrameStats)
-/// (`quest/0.23/quic-multipath/path-api.md`).
+/// Only the many-path route stores these. [`Conn::stats`] copies them into [`super::FrameStats`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PathFrameStats {
 	pub(crate) path_abandon: u64,
@@ -445,10 +443,6 @@ pub(crate) struct Multipath {
 	pub(super) freed_stats: PathStats,
 	/// The address the handshake reached, which a server's `disable_active_migration` keeps new
 	/// paths from
-	#[cfg_attr(
-		not(any(test, feature = "_fuzz")),
-		expect(dead_code, reason = "crate-private until the public path API lands")
-	)]
 	handshake_remote: SocketAddr,
 	/// How long each connection ID this end issues lives
 	cid_lifetime: Option<Duration>,
@@ -502,12 +496,6 @@ impl Multipath {
 	}
 }
 
-/// What only a test, the simulator, or the fuzz target asks a connection until the public path
-/// API lands (`quest/0.23/quic-multipath/path-api.md`)
-#[cfg_attr(
-	not(any(test, feature = "_fuzz")),
-	expect(dead_code, reason = "crate-private until the public path API lands")
-)]
 impl Conn<Many> {
 	/// Open a path from `open.local` to `open.remote`, which carries data once failover ranks it
 	///
@@ -650,16 +638,6 @@ impl Conn<Many> {
 		Poll::Pending
 	}
 
-	/// Path `id`'s own counters, with its own RTT, window, and MTU, or `None` once it is freed
-	pub(crate) fn path_stats(&self, id: PathId) -> Option<PathStats> {
-		let p = self.paths.get(id)?;
-		let mut stats = p.stats;
-		stats.set_gauges(&p.data);
-		Some(stats)
-	}
-}
-
-impl Conn<Many> {
 	/// Note that `path` changed state, for [`Self::poll_path_event`]
 	pub(super) fn report(&mut self, path: PathId) {
 		if let Some(p) = self.paths.get_mut(path) {
@@ -1954,18 +1932,17 @@ impl Conn<Many> {
 	pub(super) fn path_limit(&self) -> Option<NonZeroU8> {
 		Some(self.route.multipath.as_ref()?.paths)
 	}
-
-	/// [`Self::path_limit`], for the tests and benches
-	#[cfg(any(test, all(feature = "_fuzz", feature = "_multipath")))]
-	pub(crate) fn max_paths(&self) -> Option<NonZeroU8> {
-		self.path_limit()
-	}
 }
 
-/// What both routes answer for path events
 impl<R: Route> Conn<R> {
+	pub(super) fn path_stats(&self, id: PathId) -> Option<PathStats> {
+		let p = self.paths.get(R::path(id)?)?;
+		let mut stats = p.stats;
+		stats.set_gauges(&p.data);
+		Some(stats)
+	}
+
 	/// Where path 0 stands, which is all a one-path connection has
-	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn first_path_state(&self) -> State {
 		let p = &self.paths[R::ZERO];
 		match p.data.validated && p.data.challenge.is_none() {
@@ -1976,10 +1953,6 @@ impl<R: Route> Conn<R> {
 
 	/// Wait for a path event: on the one-path route only the connection's loss, which ends its one
 	/// path
-	#[cfg_attr(
-		not(any(test, feature = "_fuzz")),
-		expect(dead_code, reason = "crate-private until the public path API lands")
-	)]
 	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
 		match R::many(self) {
 			Some(conn) => conn.next_path_event(waiter),
@@ -2160,9 +2133,6 @@ impl Conn<One> {
 		conn
 	}
 }
-
-#[cfg(any(test, feature = "_fuzz"))]
-use super::route::Paths;
 
 /// What the multipath tests and the fuzz target read and forge
 #[cfg(any(test, feature = "_fuzz"))]

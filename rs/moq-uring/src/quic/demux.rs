@@ -208,6 +208,9 @@ impl Outbox {
 
 impl kuic_sock::demux::Socket for Outbox {
 	fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
+		if transmit.interface_index.is_some() {
+			return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+		}
 		let len = transmit.contents.len();
 		let segment = transmit.segment_size.unwrap_or(len);
 		// Refused here, where the caller hears of it, since the worker can only log it.

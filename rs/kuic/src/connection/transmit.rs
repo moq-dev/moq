@@ -72,7 +72,7 @@ impl<R: Route> Conn<R> {
 		buf: &mut Vec<u8>,
 	) -> Poll<Transmit> {
 		match self.transmit(now, max_datagrams, buf) {
-			Some((transmit, _)) => Poll::Ready(transmit),
+			Some(transmit) => Poll::Ready(transmit),
 			None => {
 				self.streams.waits.register_transmit(waiter);
 				Poll::Pending
@@ -80,15 +80,9 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// The packets to transmit now, if any, as [`Self::poll_transmit`] without the wait, with the
-	/// local end of the path they leave from, which the driver maps to a socket and an interface
+	/// The packets to transmit now, if any, as [`Self::poll_transmit`] without the wait
 	#[must_use]
-	pub(crate) fn transmit(
-		&mut self,
-		now: Instant,
-		max_datagrams: usize,
-		buf: &mut Vec<u8>,
-	) -> Option<(Transmit, Option<crate::path::Local>)> {
+	pub(crate) fn transmit(&mut self, now: Instant, max_datagrams: usize, buf: &mut Vec<u8>) -> Option<Transmit> {
 		assert!(max_datagrams != 0);
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
@@ -109,8 +103,7 @@ impl<R: Route> Conn<R> {
 			if data != R::ZERO && !self.sends_on(data) {
 				return None;
 			}
-			let transmit = self.transmit_data(now, data, max_datagrams, buf, send_window_full)?;
-			return Some((transmit, R::local_handle(self, data)));
+			return self.transmit_data(now, data, max_datagrams, buf, send_window_full);
 		}
 		self.transmit_paths(now, data, max_datagrams, buf, send_window_full)
 	}
@@ -139,7 +132,7 @@ impl<R: Route> Conn<R> {
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 		send_window_full: bool,
-	) -> Option<(Transmit, Option<crate::path::Local>)> {
+	) -> Option<Transmit> {
 		// Each path's pacer keeps its own deadline, so the order they send in moves none
 		let mut next = self.owing_path(data, None);
 		if next.is_none()
@@ -149,15 +142,14 @@ impl<R: Route> Conn<R> {
 		}
 		while let Some(path) = next {
 			if let Some(transmit) = self.transmit_on::<false>(now, path, max_datagrams, buf, send_window_full) {
-				return Some((transmit, R::local_handle(self, path)));
+				return Some(transmit);
 			}
 			next = self.owing_path(data, Some(path));
 		}
-		let transmit = match self.sends_on(data) {
+		match self.sends_on(data) {
 			true => self.transmit_data(now, data, max_datagrams, buf, send_window_full),
 			false => None,
-		};
-		Some((transmit?, R::local_handle(self, data)))
+		}
 	}
 
 	/// [`Self::transmit_on`] for `data`, the path that carries data
@@ -976,6 +968,7 @@ impl<R: Route> Conn<R> {
 					ecn: None,
 					segment_size: None,
 					local_ip,
+					local: R::local_handle(self, path),
 				});
 			}
 
@@ -1155,6 +1148,7 @@ impl<R: Route> Conn<R> {
 				_ => Some(segment_size),
 			},
 			local_ip: R::local(self, path),
+			local: R::local_handle(self, path),
 		})
 	}
 
@@ -1235,6 +1229,7 @@ impl<R: Route> Conn<R> {
 			ecn: None,
 			segment_size: None,
 			local_ip,
+			local: R::local_handle(self, path),
 		})
 	}
 

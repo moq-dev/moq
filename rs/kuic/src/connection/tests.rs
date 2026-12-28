@@ -197,7 +197,7 @@ fn ack_fits_receive_timestamps_to_its_room() {
 			&mut sent,
 			&mut space,
 			&mut buf,
-			&mut FrameStats::default(),
+			&mut stats::FrameCounters::default(),
 			room,
 			reserve,
 			false,

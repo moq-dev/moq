@@ -968,7 +968,7 @@ impl State {
 							};
 							// Classified now: black-hole detection may lower the MTU before a
 							// blocked retry, which would mistake a data train for a probe.
-							let payload = Payload::of(&t, self.inner.current_mtu());
+							let payload = Payload::of(t.size, t.segment_size, self.inner.current_mtu());
 							// This transmit carries the CONNECTION_CLOSE the loss owed.
 							(t, payload, owed && !self.inner.owes_close())
 						}

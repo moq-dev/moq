@@ -410,6 +410,7 @@ impl<R: Route> Conn<R> {
 			ecn: self.paths[path].data.sending_ecn.then_some(EcnCodepoint::Ect0),
 			segment_size: None,
 			local_ip: R::local(self, path),
+			local: R::local_handle(self, path),
 		})
 	}
 }

@@ -252,8 +252,8 @@ impl Payload {
 	///
 	/// kuic packs every datagram of a train at or under the confirmed MTU and sends a probe
 	/// alone, padded past it.
-	pub(crate) fn of(transmit: &kuic::Transmit, mtu: u16) -> Self {
-		match transmit.segment_size.unwrap_or(transmit.size) > usize::from(mtu) {
+	pub(crate) fn of(size: usize, segment_size: Option<usize>, mtu: u16) -> Self {
+		match segment_size.unwrap_or(size) > usize::from(mtu) {
 			true => Self::MtuProbe,
 			false => Self::Data,
 		}

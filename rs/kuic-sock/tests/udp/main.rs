@@ -25,17 +25,6 @@ fn loopback() -> (UdpSocket, UdpSocket) {
 	(bind(), bind())
 }
 
-/// `contents` to `destination` as one datagram, with nothing else asked for.
-fn plain(destination: SocketAddr, contents: &[u8]) -> Transmit<'_> {
-	Transmit {
-		destination,
-		ecn: None,
-		contents,
-		segment_size: None,
-		src_ip: None,
-	}
-}
-
 #[test]
 fn a_datagram_arrives_whole() {
 	// Larger than the 1500 byte segment size of the GSO probe, which must not leave segmentation
@@ -44,16 +33,45 @@ fn a_datagram_arrives_whole() {
 	let (send, recv) = loopback();
 	let (src_ip, dst) = (send.local_addr().unwrap().ip(), recv.local_addr().unwrap());
 	let (send, recv) = (send.into(), recv.into());
-	test_send_recv(&send, &recv, plain(dst, b"hello"));
-	test_send_recv(&send, &recv, plain(dst, &large));
-	test_send_recv(
-		&send,
-		&recv,
-		Transmit {
-			src_ip: Some(src_ip),
-			..plain(dst, b"hello")
-		},
-	);
+	test_send_recv(&send, &recv, Transmit::new(dst, b"hello"));
+	test_send_recv(&send, &recv, Transmit::new(dst, &large));
+	let mut transmit = Transmit::new(dst, b"hello");
+	transmit.src_ip = Some(src_ip);
+	test_send_recv(&send, &recv, transmit);
+}
+
+/// A missing interface must fail the send even when the kernel chooses the source IP.
+/// Loopback alone would also work if the send silently ignored the index.
+#[test]
+#[cfg(target_os = "linux")]
+fn egress_interface_selects_the_route() {
+	let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+	assert_ne!(loopback, 0);
+	for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+		let socket = match UdpSocket::bind((ip, 0)) {
+			Err(err) if ip.is_ipv6() && err.kind() == std::io::ErrorKind::AddrNotAvailable => continue,
+			socket => socket.unwrap(),
+		};
+		let state = UdpSocketState::new((&socket).into()).unwrap();
+		let mut transmit = Transmit::new(socket.local_addr().unwrap(), b"hello");
+		for src in [None, Some(ip)] {
+			transmit.src_ip = src;
+			transmit.interface_index = Some(0);
+			let err = state.try_send((&socket).into(), &transmit).unwrap_err();
+			assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+			transmit.interface_index = Some(i32::MAX as u32);
+			state.try_send((&socket).into(), &transmit).unwrap_err();
+			transmit.interface_index = Some(loopback);
+			state.try_send((&socket).into(), &transmit).unwrap();
+		}
+		// A packet-info message in the other family would silently lose the index.
+		transmit.src_ip = Some(match ip {
+			IpAddr::V4(_) => Ipv6Addr::LOCALHOST.into(),
+			IpAddr::V6(_) => Ipv4Addr::LOCALHOST.into(),
+		});
+		let err = state.try_send((&socket).into(), &transmit).unwrap_err();
+		assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+	}
 }
 
 #[test]
@@ -90,18 +108,9 @@ fn ipv4_source_address_override() {
 	UdpSockRef::from(&send).set_nonblocking(false).unwrap();
 
 	let contents = b"hello";
-	send_state
-		.try_send(
-			(&send).into(),
-			&Transmit {
-				destination: recv.local_addr().unwrap(),
-				ecn: None,
-				contents,
-				segment_size: None,
-				src_ip: Some(src_ip.into()),
-			},
-		)
-		.unwrap();
+	let mut transmit = Transmit::new(recv.local_addr().unwrap(), contents);
+	transmit.src_ip = Some(src_ip.into());
+	send_state.try_send((&send).into(), &transmit).unwrap();
 
 	let mut buf = [0; 32];
 	let (received, source) = recv.recv_from(&mut buf).unwrap();
@@ -138,10 +147,8 @@ fn ecn_crosses_every_address_family() {
 	for (send, recv, ip) in &pairs {
 		let port = recv.local_addr().unwrap().as_socket().unwrap().port();
 		for codepoint in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
-			let transmit = Transmit {
-				ecn: Some(codepoint),
-				..plain(SocketAddr::new(*ip, port), b"hello")
-			};
+			let mut transmit = Transmit::new(SocketAddr::new(*ip, port), b"hello");
+			transmit.ecn = Some(codepoint);
 			test_send_recv(send, recv, transmit);
 		}
 	}
@@ -166,10 +173,8 @@ fn a_dual_stack_socket_reports_ipv4_senders_as_mapped() {
 
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 		peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-		let ping = Transmit {
-			ecn: Some(EcnCodepoint::Ect0),
-			..plain((Ipv4Addr::LOCALHOST, port).into(), b"ping")
-		};
+		let mut ping = Transmit::new((Ipv4Addr::LOCALHOST, port).into(), b"ping");
+		ping.ecn = Some(EcnCodepoint::Ect0);
 		let peer_state = UdpSocketState::new((&peer).into()).unwrap();
 		peer.set_nonblocking(false).unwrap();
 		peer_state.try_send((&peer).into(), &ping).unwrap();
@@ -192,10 +197,8 @@ fn a_dual_stack_socket_reports_ipv4_senders_as_mapped() {
 			meta.dst_ip
 		);
 
-		let reply = Transmit {
-			src_ip: meta.dst_ip,
-			..plain(meta.addr, b"pong")
-		};
+		let mut reply = Transmit::new(meta.addr, b"pong");
+		reply.src_ip = meta.dst_ip;
 		state.try_send((&dual).into(), &reply).unwrap();
 		let (len, from) = peer.recv_from(&mut buf).unwrap();
 		assert_eq!(&buf[..len], b"pong", "{bind}");
@@ -211,10 +214,8 @@ fn gso() {
 	let (send, recv) = loopback();
 	let max_segments = UdpSocketState::new((&send).into()).unwrap().max_gso_segments();
 	let msg = vec![0xAB; SEGMENT_SIZE * max_segments];
-	let transmit = Transmit {
-		segment_size: Some(SEGMENT_SIZE),
-		..plain(recv.local_addr().unwrap(), &msg)
-	};
+	let mut transmit = Transmit::new(recv.local_addr().unwrap(), &msg);
+	transmit.segment_size = Some(SEGMENT_SIZE);
 	test_send_recv(&send.into(), &recv.into(), transmit);
 }
 
@@ -250,10 +251,8 @@ fn a_rejected_gso_batch_is_resent() {
 	recv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
 	let msg: Vec<u8> = (0..2 * SEGMENT_SIZE).map(|i| i as u8).collect();
-	let transmit = Transmit {
-		segment_size: Some(SEGMENT_SIZE),
-		..plain(recv.local_addr().unwrap(), &msg)
-	};
+	let mut transmit = Transmit::new(recv.local_addr().unwrap(), &msg);
+	transmit.segment_size = Some(SEGMENT_SIZE);
 	let mut buf = [0; SEGMENT_SIZE * 2];
 	for _ in 0..2 {
 		state.try_send((&send).into(), &transmit).unwrap();
@@ -297,13 +296,10 @@ fn unrelated_failure_keeps_offloads() {
 			let max_segments = state.max_gso_segments();
 			assert!(max_segments > 1, "GSO unsupported, so there is nothing to keep");
 
-			let mut transmit = Transmit {
-				destination: recv.local_addr().unwrap(),
-				ecn: Some(EcnCodepoint::Ect0),
-				contents: &msg,
-				segment_size,
-				src_ip: Some(src_ip),
-			};
+			let mut transmit = Transmit::new(recv.local_addr().unwrap(), &msg);
+			transmit.ecn = Some(EcnCodepoint::Ect0);
+			transmit.segment_size = segment_size;
+			transmit.src_ip = Some(src_ip);
 			let err = state.try_send((&send).into(), &transmit).unwrap_err();
 			assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{case}");
 			assert_eq!(state.max_gso_segments(), max_segments, "{case}");
@@ -459,13 +455,9 @@ fn assert_min_sndbuf_enforced(state: &UdpSocketState, send: &Socket, dst: Socket
 	let sndbuf = send.send_buffer_size().unwrap();
 	assert!(sndbuf >= 65535 + clen);
 
-	let transmit = Transmit {
-		destination: dst,
-		ecn: Some(EcnCodepoint::Ect0),
-		contents: &vec![0u8; 60_000],
-		segment_size: None,
-		src_ip: None,
-	};
+	let contents = vec![0u8; 60_000];
+	let mut transmit = Transmit::new(dst, &contents);
+	transmit.ecn = Some(EcnCodepoint::Ect0);
 	match state.try_send(send.into(), &transmit) {
 		Ok(()) => {}
 		Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {}

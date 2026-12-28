@@ -14,6 +14,7 @@ fn batch() -> Transmit<'static> {
 		contents: b"abcdefgh",
 		segment_size: Some(3),
 		src_ip: Some(Ipv4Addr::LOCALHOST.into()),
+		interface_index: None,
 	}
 }
 

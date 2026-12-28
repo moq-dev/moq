@@ -26,7 +26,6 @@ Prefer removing: check first whether the caller can use an existing public API. 
 | `moq-tokio/_relay` (the rest) | `moq-relay` | Promote `jemalloc::run_with_workers` (and split relay-only listen config cleanly per [cli-relay-flag-cleanup](/quest/0.23/cli-relay-flag-cleanup.md)) |
 | `moq-stats/_relay` | `moq-relay` | Promote `Publisher::hold` |
 | `kuic/_quiesce` | `moq-tokio`, `moq-uring` | Delete it if a shipping Chrome has [the close fix](/quest/parked/chromium-close-quiesce.md), else promote it |
-| `kuic/_multipath` | none (kuic's benches) | [path-api](/quest/0.23/quic-multipath/path-api.md) deletes it |
 | `moq-uring/_probe` | `moq-relay/jemalloc` | Not in the maintainer's list, but the same problem: expose the task count without it |
 
 - Add a check over `cargo metadata` that fails when a published crate's normal or build dependency, or one of its non-`_` features, enables another workspace crate's `_` feature. Exempt only a named list of test-only features (today `moq-stats/bench` and `moq-ffi/testing`).

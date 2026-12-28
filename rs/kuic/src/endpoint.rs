@@ -324,6 +324,7 @@ impl Endpoint {
 					size: buf.len(),
 					segment_size: None,
 					local_ip,
+					local: None,
 				}))
 			}
 			error => {
@@ -469,6 +470,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: addresses.local_ip,
+			local: None,
 		})
 	}
 
@@ -1146,6 +1148,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: incoming.addresses.local_ip,
+			local: None,
 		})
 	}
 
@@ -1307,6 +1310,7 @@ impl Endpoint {
 			size: buf.len(),
 			segment_size: None,
 			local_ip: addresses.local_ip,
+			local: None,
 		}
 	}
 

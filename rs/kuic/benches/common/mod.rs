@@ -25,7 +25,7 @@ use kuic::{
 	connection::Connection,
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received as Inbound},
 	fuzz::Plaintext,
-	recv, send, server,
+	path, recv, send, server,
 	stream::{Dir, Id as StreamId},
 	transport,
 };
@@ -584,7 +584,7 @@ impl Pair {
 		}));
 		let mut server_config = server_config(setup.server_receive_window, setup.tls);
 		server_config.transport.limits.stream_receive_window = NonZeroU64::new(setup.server_stream_receive_window);
-		kuic::fuzz::set_max_paths(&mut server_config.transport, setup.server_paths);
+		server_config.transport.max_paths = setup.server_paths;
 		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
@@ -607,7 +607,7 @@ impl Pair {
 		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
 		// empty ones keeps one path whatever its setup asks
 		let client_paths = setup.client_paths.filter(|_| setup.client_cid_len != 0);
-		kuic::fuzz::set_max_paths(&mut client_config.transport, client_paths);
+		client_config.transport.max_paths = client_paths;
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -653,7 +653,7 @@ impl Pair {
 					.conns
 					.values()
 					.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
-					.all(|c| kuic::fuzz::max_paths(c).is_some()),
+					.all(|c| c.max_paths().is_some()),
 				"a negotiated row's connection is not on the many-path route"
 			);
 		}
@@ -670,17 +670,24 @@ impl Pair {
 		for (index, client) in self.clients.iter_mut().enumerate() {
 			let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), BACKUP_PORT + index as u16);
 			self.by_addr.insert(addr, (index, true));
-			assert!(
-				kuic::fuzz::open_path(client.conn(), now, 1, SERVER_BACKUP, true),
-				"the backup path did not open"
-			);
+			let mut open = path::Open::new(path::Local(1), SERVER_BACKUP);
+			open.status = path::Status::Backup;
+			client
+				.conn()
+				.open_path(now, open)
+				.expect("the backup path did not open");
 		}
 		self.drive_until(|pair| {
 			pair.server
 				.conns
 				.values()
 				.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
-				.all(|c| kuic::fuzz::live_paths(c) == 2)
+				.all(|c| {
+					c.paths()
+						.into_iter()
+						.filter(|&id| c.path_state(id) == Some(path::State::Live))
+						.count() == 2
+				})
 		});
 		self.settle();
 	}

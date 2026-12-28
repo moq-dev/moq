@@ -961,15 +961,9 @@ impl AsyncUdpSocket for HoldUntilRetry {
 			let mut state = self.state.lock().unwrap();
 			state.received = true;
 			for (destination, contents, segment_size) in state.queue.drain(..) {
-				self.inner
-					.try_send(&kuic_sock::udp::Transmit {
-						destination,
-						ecn: None,
-						contents: &contents,
-						segment_size,
-						src_ip: None,
-					})
-					.unwrap();
+				let mut transmit = kuic_sock::udp::Transmit::new(destination, &contents);
+				transmit.segment_size = segment_size;
+				self.inner.try_send(&transmit).unwrap();
 			}
 		}
 		received

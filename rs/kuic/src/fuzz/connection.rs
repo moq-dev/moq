@@ -680,12 +680,12 @@ impl Pair {
 					conn.handle_event(event);
 				}
 			}
-			while let Some((transmit, local)) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
+			while let Some(transmit) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
 				transmits += 1;
 				assert!(transmits <= MAX_TRANSMITS, "{side:?}'s transmit never runs dry");
 				// A path the client opened leaves from an address of its own
-				let from = local.map_or(from, paths::path_addr);
+				let from = transmit.local.map_or(from, paths::path_addr);
 				wire.send(now, from, other, &buf[..transmit.size], transmit);
 				buf.clear();
 			}
