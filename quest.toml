@@ -33,6 +33,7 @@ paths = [
     "bench/cc-sim/Cargo.lock",
     "bench/fanout/session/Cargo.lock",
     "rattle/cache_cases/Cargo.lock",
+    "rattle/live_cases/Cargo.lock",
     "rattle/parity/Cargo.lock",
     "rs/kio/verify/Cargo.lock",
     "rs/kongest/verify/Cargo.lock",

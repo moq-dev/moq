@@ -1,0 +1,52 @@
+//! How groups are named, and how each names the one before.
+
+/// The group before another, as its publisher says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prev {
+    /// There is none.
+    First,
+    /// The one of this key, and none between.
+    Group(u64),
+    Unknown,
+}
+
+/// A group's key and what came before. That always has a lower key, so no chain of them has a cycle.
+#[derive(Clone, Copy)]
+pub struct Id {
+    key: u64,
+    prev: Prev,
+    ghost before: { specs.Before prev key },
+    ghost named: { key < 2 ^ 64 - 1 },
+}
+
+impl Id {
+    /// `None` if the one before isn't before it, or for the one key that no group may have.
+    pub fn new(key: u64, prev: Prev) -> Option<Id>
+        ensures { (id : _) → result ≡ Some id → (id.key ≡ key) × (id.prev ≡ prev) }
+    {
+        if key == u64::MAX {
+            return None;
+        }
+        if let Prev::Group(before) = prev {
+            if before >= key {
+                return None;
+            }
+        }
+        Some(Id { key, prev })
+    }
+
+    #[inline]
+    pub fn key(self) -> u64
+        ensures { result ≡ self.key }
+        ensures named { result < 2 ^ 64 - 1 }
+    {
+        self.key
+    }
+
+    #[inline]
+    pub fn prev(self) -> Prev
+        ensures { result ≡ self.prev }
+    {
+        self.prev
+    }
+}

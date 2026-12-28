@@ -1,0 +1,350 @@
+//! Which groups a track has, sorted by key, and what became of each. What is in them is somebody else's.
+//!
+//! A group's key says where it is in the track, and its number when it came. Readers go by the number, so one that comes
+//! late is new to all of them, whatever its key.
+//!
+//! A group that its publisher took back is here too, so that all are told. But there is no such group, so it is never the
+//! newest one, and no other gets old for it.
+
+use crate::id::Id;
+use kio::clock::Instant;
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// Why a group will never be whole.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// Its own publisher gave up on it.
+    Declared,
+    /// It was cut off on the way, so elsewhere there may be more of it.
+    Truncated,
+}
+
+/// How a group ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// It has all frames that it ever will. Its content stands until this time, or else until the next group starts.
+    Complete { end_ts: Option<u64> },
+    /// The frames that it has stay readable, but say nothing of what is missing.
+    Incomplete(Cause),
+}
+
+/// How the track ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TrackEnd {
+    /// The last group's key, if there ever was one.
+    pub last_key: Option<u64>,
+    /// When the content of that ends, if its publisher said so.
+    pub end_ts: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// More frames may come.
+    Open,
+    Ended(End),
+    /// The publisher took it back, and there will never be one of this key.
+    Skipped,
+}
+
+impl Fate {
+    /// Whether not even its publisher may take it back.
+    pub(crate) fn is_final(self) -> bool
+        ensures { result ≡ false → self ≢ types.Skipped }
+    {
+        match self {
+            Fate::Open | Fate::Ended(End::Incomplete(_)) => false,
+            Fate::Ended(End::Complete { end_ts: _ }) | Fate::Skipped => true,
+        }
+    }
+}
+
+/// Why the track didn't take something. It is as it was.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The track is over.
+    Ended,
+    /// It has, or had, a group of this key.
+    Duplicate,
+    /// The group is older than the oldest that there is room for.
+    Late,
+    /// There is no such group, or not any more.
+    Missing,
+    /// The group is over.
+    Closed,
+    /// The frame is too large, or says that it is, or doesn't say.
+    Frame,
+    /// There is no number left, or no room beside the newest group for one that was taken back.
+    Full,
+}
+
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub(crate) id: Id,
+    /// Which one it was to come.
+    pub(crate) seq: u64,
+    pub(crate) arrived_at: Instant,
+    pub(crate) fate: Fate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Life {
+    Live,
+    Ended(TrackEnd),
+    /// Its owner let go of it.
+    Closed,
+}
+
+/// Where a new group goes, once the oldest one made room.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub index: usize,
+    pub evicts: bool,
+}
+
+#[derive(Drop)]
+pub struct Ring {
+    pub(crate) heads: VecDeque<Head>,
+    depth: usize,
+    /// Each group below it was here and is gone, or is too late. Once there is no room, that is each below the oldest one.
+    pub(crate) low: u64,
+    /// The number of the last one to come of those that are gone, plus one.
+    pub(crate) lost: u64,
+    /// The next one's number.
+    pub(crate) next: u64,
+    pub(crate) life: Life,
+    /// By key, each once, and none below `low`.
+    ghost sorted: { specs.Above low heads },
+    ghost numbered: { specs.Numbered next heads },
+    ghost few: { (0 < depth) × (length heads ≤ depth) },
+    ghost past: { lost ≤ next },
+    ghost tight: { depth ≤ length heads → (first : _) → specs.head_at heads 0 ≡ Some first → low ≡ first.id.key },
+}
+
+impl Ring {
+    /// For `depth` groups, but at least one.
+    pub(crate) fn new(depth: usize) -> Ring
+        ensures { result.heads ≡ [] }
+    {
+        let depth = depth.max(1);
+        Ring { heads: VecDeque::new(), depth, low: 0, lost: 0, next: 0, life: Life::Live }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≡ length self.now.heads }
+    {
+        self.heads.len()
+    }
+
+    /// The newest group's key.
+    pub(crate) fn live_key(&self) -> Option<u64>
+        ensures some { (key : ℕ) → result ≡ Some key → specs.IsNewest key self.now.heads }
+    {
+        let mut count = self.heads.len();
+        'later: while count > 0 {
+            count -= 1;
+            let head = &self.heads[count];
+            if head.fate != Fate::Skipped {
+                return Some(head.id.key());
+            }
+        }
+        None
+    }
+
+    /// When the first of the groups came that are later than this one.
+    fn later_at(&self, at: usize) -> Option<Instant>
+        ensures some { result ≢ None → specs.HasLater at self.now.heads }
+    {
+        let mut first: Option<Instant> = None;
+        let mut count = self.heads.len();
+        'later: while count > at {
+            count -= 1;
+            if count == at {
+                return first;
+            }
+            let head = &self.heads[count];
+            if head.fate == Fate::Skipped {
+                continue;
+            }
+            first = Some(match first {
+                Some(first) => first.min(head.arrived_at),
+                None => head.arrived_at,
+            });
+        }
+        first
+    }
+
+    /// The first moment at which `is_stale` is true for the group of this key.
+    pub(crate) fn stale_at(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        let later_at = self.later_at(self.find(key)?)?;
+        later_at.checked_add(max_delay)?.checked_add(Duration::from_nanos(1))
+    }
+
+    /// How many groups have a lower key.
+    fn below(&self, key: u64) -> usize
+        ensures fits { result ≤ length self.now.heads }
+        ensures before { specs.AllBelow key (take result self.now.heads) }
+        ensures after { specs.AllFrom key (drop result self.now.heads) }
+    {
+        let mut at = self.heads.len();
+        'back: while at > 0 {
+            if self.heads[at - 1].id.key() < key {
+                return at;
+            }
+            at -= 1;
+        }
+        0
+    }
+
+    /// Where the group of this key is, or where it would go.
+    fn search(&self, key: u64) -> Result<usize, usize>
+        ensures { specs.Searches key self.now.heads result }
+    {
+        let at = self.below(key);
+        if at == self.heads.len() {
+            return Err(at);
+        }
+        if self.heads[at].id.key() != key {
+            return Err(at);
+        }
+        Ok(at)
+    }
+
+    /// Where the group of this key is.
+    pub(crate) fn find(&self, key: u64) -> Option<usize>
+        ensures some { (at : ℕ) → result ≡ Some at → (head : _) × (specs.head_at self.now.heads at ≡ Some head) × (head.id.key ≡ key) }
+        ensures fits { (at : ℕ) → result ≡ Some at → at < length self.now.heads }
+        ensures none { result ≡ None → specs.Lacks key self.now.heads }
+    {
+        let Ok(at) = self.search(key) else { return None };
+        Some(at)
+    }
+
+    /// Takes in a group. If there is no room, the oldest one goes, which is never the newest.
+    pub(crate) fn admit(&mut self, id: Id, now: Instant, fate: Fate) -> Result<Place, Refused>
+        ensures { specs.Admits id fate self.old result self.new }
+        ensures evolves { specs.Evolves self.old self.new }
+    {
+        if self.life != Life::Live {
+            return Err(Refused::Ended);
+        }
+        if id.key() < self.low {
+            return Err(Refused::Late);
+        }
+        let Err(at) = self.search(id.key()) else { return Err(Refused::Duplicate) };
+        if self.next == u64::MAX {
+            return Err(Refused::Full);
+        }
+        if self.heads.len() < self.depth {
+            self.insert(at, id, now, fate);
+            return Ok(Place { index: at, evicts: false });
+        }
+        if fate == Fate::Skipped && !self.is_spare() {
+            return Err(Refused::Full);
+        }
+        self.evict();
+        self.insert(at - 1, id, now, fate);
+        Ok(Place { index: at - 1, evicts: true })
+    }
+
+    /// Whether the oldest group isn't the newest one, too.
+    fn is_spare(&self) -> bool
+        ensures { result ≡ true → specs.IsSpare self.now.heads }
+    {
+        if self.later_at(0).is_some() {
+            return true;
+        }
+        match self.heads.get(0) {
+            Some(head) => head.fate == Fate::Skipped,
+            None => true,
+        }
+    }
+
+    /// Puts a group before all that have a higher key.
+    fn insert(&mut self, at: usize, id: Id, now: Instant, fate: Fate)
+        requires fits { at ≤ length self.old.heads }
+        requires between { specs.Between id.key at self.old.heads }
+        requires low { self.old.low ≤ id.key }
+        requires room { length self.old.heads < self.old.depth }
+        requires number { self.old.next + 1 < 2 ^ 64 }
+        ensures { specs.Inserts at id fate self.old self.new }
+        ensures evolves { specs.Evolves self.old self.new }
+    {
+        let seq = self.next;
+        self.next += 1;
+        self.heads.insert(at, Head { id, seq, arrived_at: now, fate });
+        if self.heads.len() == self.depth {
+            self.low = self.heads[0].id.key();
+        }
+    }
+
+    /// The oldest group goes.
+    pub(crate) fn evict(&mut self)
+        ensures { self.new.heads ≡ drop 1 self.old.heads }
+        ensures same { (self.new.next ≡ self.old.next) × (self.new.life ≡ self.old.life) × (self.new.depth ≡ self.old.depth) }
+        ensures low { (first : _) → specs.head_at self.old.heads 0 ≡ Some first → self.new.low ≡ first.id.key + 1 }
+        ensures evolves { specs.Evolves self.old self.new }
+    {
+        let Some(head) = self.heads.pop_front() else { return };
+        self.low = head.id.key() + 1;
+        self.lost = self.lost.max(head.seq + 1);
+    }
+
+    /// What became of a group that nobody took back.
+    pub(crate) fn settle(&mut self, at: usize, fate: Fate)
+        requires { at < length self.old.heads }
+        requires real { (head : _) → specs.head_at self.old.heads at ≡ Some head → head.fate ≢ types.Skipped }
+        ensures { specs.Settles at fate self.old self.new }
+        ensures evolves { specs.Evolves self.old self.new }
+    {
+        self.heads[at].fate = fate;
+    }
+
+    /// The publisher took a group back. Whoever is done with the group has to hear of that too, so it comes again, as a new
+    /// number.
+    pub(crate) fn retract(&mut self, at: usize, id: Id)
+        requires { at < length self.old.heads }
+        requires real {
+            (head : _) → specs.head_at self.old.heads at ≡ Some head → (head.id.key ≡ id.key) × (head.fate ≢ types.Skipped)
+        }
+        requires number { self.old.next + 1 < 2 ^ 64 }
+        ensures { specs.Retracts at id self.old self.new }
+        ensures evolves { specs.Evolves self.old self.new }
+    {
+        let seq = self.next;
+        self.next += 1;
+        let head = &mut self.heads[at];
+        *head = Head { id, seq, arrived_at: head.arrived_at, fate: Fate::Skipped };
+    }
+
+    /// No group comes any more.
+    pub(crate) fn finish(&mut self, life: Life)
+        ensures { self.new ≡ record self.old { life = life } }
+    {
+        self.life = life;
+    }
+
+    /// Whether there will never be a group of this key, if there is none now.
+    pub(crate) fn is_gone(&self, key: u64) -> bool
+        ensures { result ≡ false → (self.now.low ≤ key) × (self.now.life ≡ types.Live) }
+        ensures gone { result ≡ true → (key < self.now.low) ⊎ (self.now.life ≢ types.Live) }
+    {
+        if key < self.low {
+            return true;
+        }
+        self.life != Life::Live
+    }
+
+    /// Whether whoever waits so long at most doesn't want this group any more. It always wants the newest.
+    pub(crate) fn is_stale(&self, at: usize, now: Instant, max_delay: Option<Duration>) -> bool
+        ensures { result ≡ true → specs.HasLater at self.now.heads }
+    {
+        let Some(max_delay) = max_delay else { return false };
+        let Some(later_at) = self.later_at(at) else { return false };
+        if now.saturating_duration_since(later_at) <= max_delay {
+            return false;
+        }
+        true
+    }
+}

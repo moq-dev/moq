@@ -1,0 +1,121 @@
+-- Which pieces of the slabs a track has. If everyone's are accounted for before a call, then so they are after it, so none is
+-- lost and none is given back twice.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, false, length, true, ⊤, ◌*◌, ◌+◌, ◌++◌, ◌≡◌, ◌≤◌, ◌∷◌, drop, ◌-◌, ◌<◌
+from Rattle.live_track.types use body-Body, body-Stamps, frame-Frame, frame-Payload, track-LiveTrack
+use Rattle.live_track.types as types
+from Rattle.slab_store.specs use Accounts, Follows, Unmoved, content
+from Rattle.slab_store.types use store-Slab, store-SliceRef
+from native.List use get_elem?
+
+abbrev pub Pieces : Type 0
+Pieces = List store-SliceRef
+
+abbrev pub Slabs : Type 0
+Slabs = List store-Slab
+
+abbrev pub of_option : Option store-SliceRef → Pieces
+of_option None = []
+of_option (Some piece) = [ piece ]
+
+abbrev pub size : Pieces → ℕ
+size [] = 0
+size (piece ∷ rest) = piece.len + size rest
+
+abbrev pub payload_pieces : frame-Payload → Pieces
+payload_pieces payload = of_option payload.first ++ payload.rest
+
+abbrev pub frame_pieces : frame-Frame → Pieces
+frame_pieces frame = payload_pieces frame.payload ++ of_option frame.ext
+
+abbrev pub pieces : List frame-Frame → Pieces
+pieces [] = []
+pieces (frame ∷ rest) = frame_pieces frame ++ pieces rest
+
+abbrev pub bodies_pieces : List body-Body → Pieces
+bodies_pieces [] = []
+bodies_pieces (body ∷ rest) = pieces body.frames ++ bodies_pieces rest
+
+abbrev pub track_pieces : track-LiveTrack → Pieces
+track_pieces track = of_option track.ext ++ bodies_pieces track.bodies
+
+-- It takes the piece, or gives it back.
+abbrev pub Pushes : frame-Payload → store-SliceRef → Option store-SliceRef → frame-Payload → Type 0
+Pushes old piece None new = (payload_pieces new ≡ payload_pieces old ++ [ piece ]) × (new.len ≡ old.len + piece.len)
+Pushes old piece (Some back) new = (back ≡ piece) × (new ≡ old)
+
+-- The payload is all that is new.
+abbrev pub Copies : Slabs → List ℕ → Option frame-Payload → Slabs → Type 0
+Copies old bytes (Some payload) new = Follows old (payload_pieces payload) new × (payload.len ≡ length bytes)
+Copies old _ None new = Follows old [] new
+
+-- These went back to the slabs. All others are still out, and read the same bytes.
+abbrev pub Frees : Slabs → Pieces → Slabs → Type 0
+Frees old gone new =
+    (lost : ℕ → ℕ) (others : Pieces) → Accounts old lost (gone ++ others) → Accounts new lost others × Unmoved old new others
+
+-- Of those before, just those after are still out, and read the same bytes. So do all of everyone else's.
+abbrev pub Lets : Slabs → Pieces → Slabs → Pieces → Type 0
+Lets old before new after =
+    (lost : ℕ → ℕ) (others : Pieces)
+    → Accounts old lost (before ++ others) → Accounts new lost (after ++ others) × Unmoved old new (after ++ others)
+
+-- What they read, one after another.
+abbrev pub content_of : Slabs → Pieces → List ℕ
+content_of _ [] = []
+content_of slabs (piece ∷ rest) = content slabs piece ++ content_of slabs rest
+
+-- ---- How much a group has
+
+abbrev pub ext_len : Option store-SliceRef → ℕ
+ext_len None = 0
+ext_len (Some ext) = ext.len
+
+abbrev pub weight : frame-Frame → ℕ
+weight frame = frame.payload.len + length frame.payload.rest * types.frame-PIECE_COST + ext_len frame.ext + types.frame-FRAME_COST
+
+abbrev pub max_weight : ℕ
+max_weight = types.frame-MAX_FRAME_BYTES + types.frame-MAX_PIECES * types.frame-PIECE_COST + types.frame-MAX_FRAME_EXT + types.frame-FRAME_COST
+
+abbrev pub total : List frame-Frame → ℕ
+total [] = 0
+total (frame ∷ rest) = weight frame + total rest
+
+-- No larger than a frame may be. A payload can't be, as its type says.
+abbrev pub Small : frame-Frame → Type 0
+Small frame =
+    (frame.payload.len ≤ types.frame-MAX_FRAME_BYTES) × (ext_len frame.ext ≤ types.frame-MAX_FRAME_EXT)
+    × (length frame.payload.rest ≤ types.frame-MAX_PIECES)
+
+abbrev pub AllSmall : List frame-Frame → Type 0
+AllSmall [] = ⊤
+AllSmall (frame ∷ rest) = Small frame × AllSmall rest
+
+-- It says how large it is once inflated, if it is compressed, and only then.
+abbrev pub Sized : Bool → frame-Frame → Type 0
+Sized true frame = (size : ℕ) × (frame.inflated_size ≡ Some size) × (size ≤ types.frame-MAX_FRAME_BYTES)
+Sized false frame = frame.inflated_size ≡ None
+
+abbrev pub frame_at : List frame-Frame → ℕ → Option frame-Frame
+frame_at frames at = get_elem? frames at
+
+abbrev pub delta_at : List ℕ → ℕ → Option ℕ
+delta_at deltas at = get_elem? deltas at
+
+-- A frame comes at the end, and the first ones go. Each that goes counts one up, and the new one stays.
+abbrev pub Slides : body-Body → frame-Frame → body-Body → Type 0
+Slides old frame new = record {
+  frames : new.frames ≡ drop (new.first - old.first) (old.frames ++ [ frame ]);
+  first : old.first ≤ new.first;
+  next : new.first + length new.frames ≡ old.first + length old.frames + 1;
+  some : 0 < length new.frames;
+  window : new.window ≡ old.window;
+}
+
+abbrev pub SlidesStamps : body-Stamps → ℕ → body-Stamps → Type 0
+SlidesStamps old delta new = record {
+  deltas : new.deltas ≡ drop (new.first - old.first) (old.deltas ++ [ delta ]);
+  first : old.first ≤ new.first;
+  next : new.first + length new.deltas ≡ old.first + length old.deltas + 1;
+  some : 0 < length new.deltas;
+  window : new.window ≡ old.window;
+}

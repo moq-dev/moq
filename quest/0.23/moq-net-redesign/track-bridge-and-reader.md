@@ -48,7 +48,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Implement lock-free SPMC LiveTrack, LiveDatagrams, and Timing track in Rattle](/quest/0.23/moq-net-redesign/live-track.md) - provides `rattle/live_track`, `rattle/live_datagrams`, and `Mode::Timing`
 - [Implement unified interned RouteNode, ScopeView, and HealthMonitor sidecar in Rattle](/quest/0.23/moq-net-redesign/route-node.md) - provides `rattle/route_node` and `rattle/health_monitor`
 
 ## Related

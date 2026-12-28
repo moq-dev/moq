@@ -34,6 +34,7 @@ This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cl
   - Mark PR title `!` and document every breaking API change and migration step in PR `## Impact` (for `MIGRATE.md` at release cut).
   - Document the proven-vs-tested trust boundary in `rs/moq-net/README.md`, `rs/moq-wire/README.md`, and `doc/lib/rs/moq-net.md`.
   - Run `snek prove --check`, `snek upload --check`, `snek rs verify-package`, `just ci`, `just test interop --all`, `just test wire-compat`, `rs/moq-net/tests/integration/push`, a before/after **single-reader front** benchmark against the pre-redesign engine (preventing `#13050`-style 1-reader regressions before deleting legacy code), and multi-worker relay benchmarks (`just bench-relay` / `just bench-profile instructions`) verifying lower instructions/frame and elimination of track-lock contention.
+  - Move `rattle/live_cases/benches/fanout.rs` into `rs/moq-net`'s benchmarks, which Nightly times, and drop its entry in `sh/gh/test-inventory.allow`.
 
 Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/moq-wire`, `rs/moq-ffi` + active bindings (`py/`, `cpp/`, `c/`), and workspace crates (single-range `Subscription`, `Prev`, `FetchHandler` replacing `_archive`, preserving per-track `Compression::Deflate` and `link::push`). Wire: activates redesigned `moq-lite-08-wip` and `kixel-00-wip` (`0x20..0x2F`) in Rust while preserving `moq-lite-01..07`, `Service::MoqPush`, and `moq-transport`.
 

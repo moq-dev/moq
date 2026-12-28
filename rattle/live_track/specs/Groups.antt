@@ -1,0 +1,120 @@
+-- Which groups a track has.
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, false, length, take, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.live_track.types use id-Id, id-Prev, ring-Fate, ring-Head, ring-Place, ring-Refused, ring-Ring
+use Rattle.live_track.types as types
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use get_elem?, set
+
+-- What came before a group has a lower key.
+abbrev pub Before : id-Prev → ℕ → Type 0
+Before types.id-Prev.First _ = ⊤
+Before (types.id-Prev.Group before) key = before < key
+Before types.id-Prev.Unknown _ = ⊤
+
+abbrev pub head_at : List ring-Head → ℕ → Option ring-Head
+head_at heads at = get_elem? heads at
+
+-- They are sorted, each key once, and none is below the first number.
+abbrev pub Above : ℕ → List ring-Head → Type 0
+Above _ [] = ⊤
+Above low (head ∷ rest) = (low ≤ head.id.key) × Above (head.id.key + 1) rest
+
+abbrev pub AllBelow : ℕ → List ring-Head → Type 0
+AllBelow _ [] = ⊤
+AllBelow key (head ∷ rest) = (head.id.key < key) × AllBelow key rest
+
+abbrev pub AllFrom : ℕ → List ring-Head → Type 0
+AllFrom _ [] = ⊤
+AllFrom key (head ∷ rest) = (key ≤ head.id.key) × AllFrom key rest
+
+abbrev pub Lacks : ℕ → List ring-Head → Type 0
+Lacks _ [] = ⊤
+Lacks key (head ∷ rest) = (head.id.key ≢ key) × Lacks key rest
+
+abbrev pub LacksSeq : ℕ → List ring-Head → Type 0
+LacksSeq _ [] = ⊤
+LacksSeq seq (head ∷ rest) = (head.seq ≢ seq) × LacksSeq seq rest
+
+-- No two came as the same number, and the next one's is new.
+abbrev pub Numbered : ℕ → List ring-Head → Type 0
+Numbered _ [] = ⊤
+Numbered next (head ∷ rest) = (head.seq < next) × LacksSeq head.seq rest × Numbered next rest
+
+-- There is a later group than the one here. One that was taken back is none.
+abbrev pub HasLater : ℕ → List ring-Head → Type 0
+HasLater at heads = (other : ℕ) × (head : ring-Head) × (at < other) × (get_elem? heads other ≡ Some head) × (head.fate ≢ types.ring-Fate.Skipped)
+
+-- This group is here, and there is no later one.
+abbrev pub IsNewest : ℕ → List ring-Head → Type 0
+IsNewest key heads =
+    (at : ℕ) × (head : ring-Head) × (get_elem? heads at ≡ Some head) × (head.id.key ≡ key) × (head.fate ≢ types.ring-Fate.Skipped)
+    × (HasLater at heads → ⊥)
+
+-- The first one isn't the newest group.
+abbrev pub IsSpare : List ring-Head → Type 0
+IsSpare heads = (key : ℕ) → IsNewest key heads → (first : ring-Head) → get_elem? heads 0 ≡ Some first → first.id.key ≢ key
+
+-- Just here a group of this key may go.
+abbrev pub Between : ℕ → ℕ → List ring-Head → Type 0
+Between key at heads = AllBelow key (take at heads) × AllFrom (key + 1) (drop at heads)
+
+abbrev pub Searches : ℕ → List ring-Head → Result ℕ ℕ → Type 0
+Searches key heads (Ok at) = (head : ring-Head) × (get_elem? heads at ≡ Some head) × (head.id.key ≡ key)
+Searches key heads (Err at) = (at ≤ length heads) × Between key at heads
+
+-- There is a group of this key, which came as this number.
+abbrev pub Has : List ring-Head → (key seq : ℕ) → Type 0
+Has [] _ _ = ⊥
+Has (head ∷ rest) key seq = ((head.id.key ≡ key) × (head.seq ≡ seq)) ⊎ Has rest key seq
+
+-- The same, and its publisher took it back.
+abbrev pub Skips : List ring-Head → (key seq : ℕ) → Type 0
+Skips [] _ _ = ⊥
+Skips (head ∷ rest) key seq = ((head.id.key ≡ key) × (head.seq ≡ seq) × (head.fate ≡ types.ring-Fate.Skipped)) ⊎ Skips rest key seq
+
+-- What may become of a track's groups, in one step or in many: one that is gone is below `low` for good, and a new one has a
+-- key that none had before. One that was taken back comes again, but never as a group.
+abbrev pub Evolves : ring-Ring → ring-Ring → Type 0
+Evolves old new = record {
+  low : old.low ≤ new.low;
+  next : old.next ≤ new.next;
+  kept : (key seq : ℕ) → Has old.heads key seq
+    → Has new.heads key seq ⊎ ((key < new.low) ⊎ ((other : ℕ) × (old.next ≤ other) × Skips new.heads key other));
+  came : (key seq : ℕ) → Has new.heads key seq
+    → Has old.heads key seq
+      ⊎ (((old.next ≤ seq) × (old.low ≤ key) × ((other : ℕ) → Has old.heads key other → ⊥)) ⊎ ((old.next ≤ seq) × Skips new.heads key seq));
+  still : (key seq : ℕ) → Has new.heads key seq → Skips old.heads key seq → Skips new.heads key seq;
+}
+
+abbrev pub Inserts : ℕ → id-Id → ring-Fate → ring-Ring → ring-Ring → Type 0
+Inserts at id fate old new = record {
+  length : length new.heads ≡ length old.heads + 1;
+  head : (it : ring-Head) × (get_elem? new.heads at ≡ Some it) × (it.id ≡ id) × (it.fate ≡ fate) × (it.seq ≡ old.next);
+  life : new.life ≡ old.life;
+}
+
+abbrev pub AdmitsAt : id-Id → ring-Fate → ring-Ring → ring-Place → ring-Ring → Type 0
+AdmitsAt id fate old place new = record {
+  low : old.low ≤ id.key;
+  is_new : Lacks id.key old.heads;
+  fits : place.index < length new.heads;
+  grows : place.evicts ≡ false → length new.heads ≡ length old.heads + 1;
+  stays : place.evicts ≡ true → (length new.heads ≡ length old.heads) × (0 < length old.heads);
+  spares : place.evicts ≡ true → fate ≡ types.ring-Fate.Skipped → IsSpare old.heads;
+  head : (it : ring-Head) × (get_elem? new.heads place.index ≡ Some it) × (it.id ≡ id) × (it.fate ≡ fate) × (it.seq ≡ old.next);
+  life : new.life ≡ old.life;
+}
+
+abbrev pub Admits : id-Id → ring-Fate → ring-Ring → Result ring-Place ring-Refused → ring-Ring → Type 0
+Admits id fate old (Ok place) new = AdmitsAt id fate old place new
+Admits _ _ old (Err _) new = new ≡ old
+
+abbrev pub Settles : ℕ → ring-Fate → ring-Ring → ring-Ring → Type 0
+Settles at fate old new =
+    (head : ring-Head) → get_elem? old.heads at ≡ Some head → new ≡ record old { heads = set old.heads at (record head { fate = fate }) }
+
+abbrev pub Retracts : ℕ → id-Id → ring-Ring → ring-Ring → Type 0
+Retracts at id old new =
+    (head : ring-Head) → get_elem? old.heads at ≡ Some head
+    → new ≡ record old { next = old.next + 1; heads = set old.heads at (record head { id = id; seq = old.next; fate = types.ring-Fate.Skipped }) }

@@ -1,0 +1,115 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.live_track.crate.given use body-impl-Body-clear-given, body-impl-Body-push-given, frame-impl-Payload-copy-given, frame-impl-Payload-release-given, reader-impl-Reader-first-given, ring-impl-Ring-below-given, ring-impl-Ring-later_at-given, ring-impl-Ring-live_key-given, timing-impl-Timing-close-given, track-impl-LiveTrack-close-given, track-impl-LiveTrack-trim-given
+from Rattle.live_track.specs use AllFrom, AllSmall, Best, HasLater, IsNewest, Lets, content_of, frame_pieces, payload_pieces, pieces, total, track_pieces
+from Rattle.slab_store.specs use Accounts, Follows
+from RattleGenerated.Prelude use drop, length, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌≡◌, [], ◌∷◌, ℕ, ◌-◌, ◌≤◌, ◌≢◌, None, Some
+from Rattle.live_track.types use ring-Head
+use Rattle.live_track.types as types
+from native.List use get_elem?
+
+abbrev pub ring-impl-Ring-below {𝓁} : ring-impl-Ring-below-given {𝓁, _}
+ring-impl-Ring-below = record {
+  back = λ now. record {
+    fits : now.at ≤ length now.self.now.heads;
+    after : AllFrom now.key (drop now.at now.self.now.heads);
+  };
+  back-measure = λ now. now.at;
+}
+
+abbrev pub ring-impl-Ring-live_key {𝓁} : ring-impl-Ring-live_key-given {𝓁, _}
+ring-impl-Ring-live_key = record {
+  later = λ now. record {
+    fits : now.count ≤ length now.self.now.heads;
+    none : (at : ℕ) (head : ring-Head) → now.count ≤ at → get_elem? now.self.now.heads at ≡ Some head → head.fate ≡ types.ring-Fate.Skipped;
+  };
+  later-measure = λ now. now.count;
+}
+
+abbrev pub ring-impl-Ring-later_at {𝓁} : ring-impl-Ring-later_at-given {𝓁, _}
+ring-impl-Ring-later_at = record {
+  later = λ now. record {
+    fits : now.count ≤ length now.self.now.heads;
+    found : now.first ≢ None → HasLater now.at now.self.now.heads;
+  };
+  later-measure = λ now. now.count;
+}
+
+abbrev pub reader-impl-Reader-first {𝓁} : reader-impl-Reader-first-given {𝓁, _}
+reader-impl-Reader-first = record {
+  heads = λ now. Best now.self.now now.ring.now.heads now.ring.now.next now.count now.best now.least;
+  heads-measure = λ now. length now.ring.heads - now.count;
+}
+
+abbrev pub frame-impl-Payload-release {𝓁} : frame-impl-Payload-release-given {𝓁, _}
+frame-impl-Payload-release = record {
+  rest = λ now. Lets now.args.store.old.slabs now.args.self.rest now.store.old.slabs now.rest;
+  rest-measure = λ now. length now.rest;
+}
+
+abbrev pub frame-impl-Payload-copy {𝓁} : frame-impl-Payload-copy-given {𝓁, _}
+frame-impl-Payload-copy = record {
+  pieces = λ now. record {
+    follows : Follows now.args.store.old.slabs (payload_pieces now.payload) now.store.old.slabs;
+    long : now.payload.len + length now.rest.now ≡ length now.args.bytes.now;
+    reads : (lost : ℕ → ℕ) (others : _) → Accounts now.args.store.old.slabs lost others
+      → content_of now.store.old.slabs (payload_pieces now.payload) ++ now.rest.now ≡ now.args.bytes.now;
+  };
+  pieces-measure = λ now. length now.rest;
+}
+
+abbrev pub body-impl-Body-clear {𝓁} : body-impl-Body-clear-given {𝓁, _}
+body-impl-Body-clear = record {
+  frames = λ now. record {
+    weighed : now.self.old.weight ≡ total now.self.old.frames;
+    counted : now.self.old.first + length now.self.old.frames < 2 ^ 64;
+    small : AllSmall now.self.old.frames;
+    lets : Lets now.args.store.old.slabs (pieces now.args.self.old.frames) now.store.old.slabs (pieces now.self.old.frames);
+  };
+  frames-measure = λ now. length now.self.frames;
+}
+
+abbrev pub body-impl-Body-push {𝓁} : body-impl-Body-push-given {𝓁, _}
+body-impl-Body-push = record {
+  shed = λ now. record {
+    weighed : now.self.old.weight ≡ total now.self.old.frames;
+    small : AllSmall now.self.old.frames;
+    some : 0 < length now.self.old.frames;
+    first : now.args.self.old.first ≤ now.self.old.first;
+    next : now.self.old.first + length now.self.old.frames ≡ now.args.self.old.first + length now.args.self.old.frames + 1;
+    frames : now.self.old.frames ≡ drop (now.self.old.first - now.args.self.old.first) (now.args.self.old.frames ++ [ now.args.frame ]);
+    lets : Lets now.args.store.old.slabs (pieces now.args.self.old.frames ++ frame_pieces now.args.frame) now.store.old.slabs (pieces now.self.old.frames);
+  };
+  shed-measure = λ now. length now.self.frames;
+}
+
+abbrev pub track-impl-LiveTrack-close {𝓁} : track-impl-LiveTrack-close-given {𝓁, _}
+track-impl-LiveTrack-close = record {
+  bodies = λ now. record {
+    lets : Lets now.args.store.old.slabs (track_pieces now.args.self.old) now.store.old.slabs (track_pieces now.self.old);
+    paired : length now.self.old.bodies ≡ length now.self.old.ring.heads;
+    waiters : now.self.old.waiters ≡ now.args.self.old.waiters;
+  };
+  bodies-measure = λ now. length now.self.ring.heads;
+}
+
+abbrev pub track-impl-LiveTrack-trim {𝓁} : track-impl-LiveTrack-trim-given {𝓁, _}
+track-impl-LiveTrack-trim = record {
+  stale = λ now. record {
+    lets : Lets now.args.store.old.slabs (track_pieces now.args.self.old) now.store.old.slabs (track_pieces now.self.old);
+    paired : length now.self.old.bodies ≡ length now.self.old.ring.heads;
+    waiters : now.self.old.waiters ≡ now.args.self.old.waiters;
+    newest : (key : ℕ) → IsNewest key now.args.self.old.ring.heads → IsNewest key now.self.old.ring.heads;
+  };
+  stale-measure = λ now. length now.self.ring.heads;
+}
+
+abbrev pub timing-impl-Timing-close {𝓁} : timing-impl-Timing-close-given {𝓁, _}
+timing-impl-Timing-close = record {
+  bodies = λ now. record {
+    paired : length now.self.old.bodies ≡ length now.self.old.ring.heads;
+    waiters : now.self.old.waiters ≡ now.args.self.old.waiters;
+  };
+  bodies-measure = λ now. length now.self.ring.heads;
+}

@@ -1,0 +1,156 @@
+//! What a group has: its newest frames, or their times. The oldest go once there are too many, so a group may last
+//! forever, and whoever reads along sees all of it.
+
+use crate::frame::Frame;
+use slab_store::store::StreamSlab;
+use std::collections::VecDeque;
+
+#[derive(Drop)]
+pub struct Body {
+    /// How many frames are gone, or were never here.
+    first: u64,
+    frames: VecDeque<Frame>,
+    weight: u64,
+    /// What they may weigh, unless there is just one.
+    window: u32,
+    ghost weighed: { weight ≡ specs.total frames },
+    ghost light: { (weight ≤ window) ⊎ (length frames ≤ 1) },
+    ghost small: { specs.AllSmall frames },
+    ghost counted: { first + length frames < 2 ^ 64 },
+}
+
+impl Body {
+    /// Of a group that starts at this frame here.
+    pub(crate) fn new(first: u64, window: u32) -> Body
+        ensures { (result.first ≡ first) × (result.frames ≡ []) × (result.window ≡ window) }
+    {
+        Body { first, frames: VecDeque::new(), weight: 0, window }
+    }
+
+    /// The first frame that is still here.
+    #[inline]
+    pub fn first(&self) -> u64
+        ensures { result ≡ self.now.first }
+    {
+        self.first
+    }
+
+    /// The number of the next frame to come.
+    #[inline]
+    pub fn next(&self) -> u64
+        ensures { result ≡ self.now.first + length self.now.frames }
+    {
+        self.first + self.frames.len() as u64
+    }
+
+    /// `None` if it is gone, or if it didn't come yet.
+    #[inline]
+    pub fn get(&self, frame: u64) -> Option<&Frame>
+        ensures some {
+            (it : _) → result ≡ Some it
+            → (self.now.first ≤ frame) × (specs.frame_at self.now.frames (frame - self.now.first) ≡ Some it.now)
+        }
+        ensures none { result ≡ None → (frame < self.now.first) ⊎ (self.now.first + length self.now.frames ≤ frame) }
+    {
+        if frame < self.first || frame - self.first >= self.frames.len() as u64 {
+            return None;
+        }
+        Some(&self.frames[(frame - self.first) as usize])
+    }
+
+    /// Adds a frame, and lets go of the oldest that are too many.
+    pub(crate) fn push(&mut self, frame: Frame, store: &mut StreamSlab)
+        requires small { specs.Small frame }
+        requires counted { self.old.first + length self.old.frames + 1 < 2 ^ 64 }
+        ensures { specs.Slides self.old frame self.new }
+        ensures frees {
+            specs.Lets store.old.slabs (specs.pieces self.old.frames ++ specs.frame_pieces frame) store.new.slabs
+              (specs.pieces self.new.frames)
+        }
+    {
+        self.weight += frame.weight();
+        self.frames.push_back(frame);
+        'shed: while self.weight > self.window as u64 && self.frames.len() > 1 {
+            let Some(oldest) = self.frames.pop_front() else { return };
+            self.weight -= oldest.weight();
+            self.first += 1;
+            oldest.release(store);
+        }
+    }
+
+    /// Lets go of all frames.
+    pub(crate) fn clear(&mut self, store: &mut StreamSlab)
+        ensures empty { self.new.frames ≡ [] }
+        ensures frees { specs.Frees store.old.slabs (specs.pieces self.old.frames) store.new.slabs }
+    {
+        'frames: while let Some(frame) = self.frames.pop_front() {
+            self.weight -= frame.weight();
+            self.first += 1;
+            frame.release(store);
+        }
+    }
+}
+
+/// The same, but only when each frame is, in ticks after the group's key.
+#[derive(Drop)]
+pub struct Stamps {
+    first: u64,
+    deltas: VecDeque<u64>,
+    window: u32,
+    ghost few: { (length deltas ≤ window) ⊎ (length deltas ≤ 1) },
+    ghost counted: { first + length deltas < 2 ^ 64 },
+}
+
+impl Stamps {
+    pub(crate) fn new(first: u64, window: u32) -> Stamps
+        ensures { (result.first ≡ first) × (result.deltas ≡ []) × (result.window ≡ window) }
+    {
+        Stamps { first, deltas: VecDeque::new(), window }
+    }
+
+    #[inline]
+    pub fn first(&self) -> u64
+        ensures { result ≡ self.now.first }
+    {
+        self.first
+    }
+
+    #[inline]
+    pub fn next(&self) -> u64
+        ensures { result ≡ self.now.first + length self.now.deltas }
+    {
+        self.first + self.deltas.len() as u64
+    }
+
+    #[inline]
+    pub fn get(&self, frame: u64) -> Option<u64>
+        ensures some {
+            (it : ℕ) → result ≡ Some it
+            → (self.now.first ≤ frame) × (specs.delta_at self.now.deltas (frame - self.now.first) ≡ Some it)
+        }
+        ensures none { result ≡ None → (frame < self.now.first) ⊎ (self.now.first + length self.now.deltas ≤ frame) }
+    {
+        if frame < self.first || frame - self.first >= self.deltas.len() as u64 {
+            return None;
+        }
+        Some(self.deltas[(frame - self.first) as usize])
+    }
+
+    pub(crate) fn push(&mut self, delta: u64)
+        requires counted { self.old.first + length self.old.deltas + 1 < 2 ^ 64 }
+        ensures { specs.SlidesStamps self.old delta self.new }
+    {
+        self.deltas.push_back(delta);
+        if self.deltas.len() > self.window as usize && self.deltas.len() > 1 {
+            self.deltas.pop_front();
+            self.first += 1;
+        }
+    }
+
+    pub(crate) fn clear(&mut self)
+        ensures { self.new.deltas ≡ [] }
+    {
+        self.first += self.deltas.len() as u64;
+        self.deltas.clear();
+    }
+}

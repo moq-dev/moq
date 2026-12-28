@@ -1,0 +1,28 @@
+//! `live_track` and `live_datagrams` as calls that safe Rust can make, for the tests and the benchmark beside this.
+//!
+//! Each `_cases` function takes the steps that some bytes say, and folds all that readers see into a hash.
+//! `mir/cases.txt` has the bytes and what Rattle's interpreter answered.
+
+#![total]
+
+pub mod feed;
+mod script;
+pub mod tail;
+pub mod times;
+
+/// `live_track`, with frames and with only their times.
+pub fn track_cases(bytes: &[u8]) -> u64 {
+    script::tracks(bytes)
+}
+
+/// `live_datagrams`.
+pub fn datagram_cases(bytes: &[u8]) -> u64 {
+    script::datagrams(bytes)
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let bytes = [0, 1, 9, 6, 7, 2, 11, 6, 7, 5];
+    if track_cases(&bytes) ^ datagram_cases(&bytes) == 0 { 1 } else { 0 }
+}

@@ -11,7 +11,7 @@ Non-goals: modifying `rattle/kixel_{route,relay,node}` to depend on `moq_*` (pre
 
 ## Plan
 
-Runs in Wave 2 in parallel with [live-track.md](/quest/0.23/moq-net-redesign/live-track.md). Directly absorbs deleted `quest/0.24/perf/unified-route-table-spike.md` and `quest/0.24/route-forward-states.md` into `0.23`.
+Runs in Wave 2. Directly absorbs deleted `quest/0.24/perf/unified-route-table-spike.md` and `quest/0.24/route-forward-states.md` into `0.23`.
 
 - **Unified interned `RouteNode` (`rattle/route_node`, splitting sub-crates such as `rattle/route_intern` / `rattle/scope_view` if approaching ~1,000 LOC each):**
   - **Dense `u32` interning:** Intern `Path`, `Identity`, `NodeId`, and `SessionId` once at ingress/egress boundaries with bounded refcounted intern tables so hot-path route lookups, rankings, announce diffs, and split-horizon exclusions operate on `u32` indices instead of heap-allocated strings and clones.

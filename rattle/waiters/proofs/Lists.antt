@@ -1,0 +1,185 @@
+-- How the chairs and the list of those that wait change together. No goal is cited here.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, at_front, at_set, at_set_other, at_set_same, at_take, same_or_not
+from Rattle.waiters.specs use Listed, Seated, Waits, tasks
+from Rattle.waiters.types use Chair, Parked
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?, length-append, length-set, length-take, set
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Both : List Chair → List Parked → Type 0
+Both chairs parked = Listed chairs parked × Seated chairs parked
+
+abbrev pub idle : Chair
+idle = record { at = None }
+
+abbrev pub sits_at : ℕ → Chair
+sits_at at = record { at = Some at }
+
+abbrev pub entry : ℕ → ℕ → Parked
+entry slot task = record { slot = slot; task = task }
+
+pub pushed : {A : Type 0} (xs : List A) (x y : A) (i : ℕ) → get_elem? (xs ++ [ x ]) i ≡ Some y
+    → (get_elem? xs i ≡ Some y) ⊎ ((i ≡ length xs) × (x ≡ y))
+pushed [] x y zero is = inr (refl, grind only is)
+pushed [] x y (suc i) is = absurd (grind only is)
+pushed (_ ∷ _) x y zero is = inl is
+pushed (_ ∷ xs) x y (suc i) is = elim (pushed xs x y i is) [ inl old ↦ inl old | inr new ↦ inr (ap suc new.0, new.1) ]
+
+pub one_chair : (chairs : List Chair) (parked : List Parked) → Both chairs parked → Both (chairs ++ [ idle ]) parked
+one_chair chairs parked both =
+    ((λ slot at chair found has. elim (pushed chairs idle chair slot found) [
+        | inl old ↦ both.0 slot at chair old has
+        | inr new ↦ absurd (grind only (new.1, has))
+      ]),
+      λ at it found.
+        let was = both.1 at it found in
+        (was.0, at_front chairs [ idle ] it.slot (at_bound chairs it.slot was.1) ∙ was.1, was.2))
+
+-- It has another task from now on.
+pub renamed : (chairs : List Chair) (parked : List Parked) (slot at task : ℕ) (chair : Chair)
+    → get_elem? chairs slot ≡ Some chair → chair.at ≡ Some at
+    → Both chairs parked → Both chairs (set parked at (entry slot task))
+renamed chairs parked slot at task chair here has both =
+    let mine = both.0 slot at chair here has in
+    let inside = at_bound parked at mine.1 in
+    ((λ slot2 at2 chair2 found2 has2.
+        let old = both.0 slot2 at2 chair2 found2 has2 in
+        elim (same_or_not at2 at) [
+          | inl same ↦
+            let slots : slot2 ≡ slot = grind (old.1, old.2, mine.1, mine.2, same) in
+            (entry slot task, ap (get_elem? (set parked at (entry slot task))) same ∙ at_set_same parked at _ inside, sym slots)
+          | inr other ↦ (old.0, at_set_other parked at at2 _ other ∙ old.1, old.2)
+        ]),
+      λ at2 it found. elim (at_set parked at at2 (entry slot task) found) [
+        | inl same ↦
+          (chair, ap (λ it. get_elem? chairs it.slot) same.1 ∙ here, has ∙ ap (λ n. Some n) (sym same.0))
+        | inr other ↦ both.1 at2 it other.1
+      ])
+
+pub inside_list : (chairs : List Chair) (parked : List Parked) (slot at : ℕ) (chair : Chair)
+    → get_elem? chairs slot ≡ Some chair → chair.at ≡ Some at → Both chairs parked → at < length parked
+inside_list chairs parked slot at chair here has both = at_bound parked at (both.0 slot at chair here has).1
+
+-- One more waits.
+pub parks : (chairs : List Chair) (parked : List Parked) (slot task : ℕ) (chair : Chair)
+    → get_elem? chairs slot ≡ Some chair → chair.at ≡ None
+    → Both chairs parked → Both (set chairs slot (sits_at (length parked))) (parked ++ [ entry slot task ])
+parks chairs parked slot task chair here none both =
+    let inside = at_bound chairs slot here in
+    ((λ slot2 at2 chair2 found has. elim (at_set chairs slot slot2 (sits_at (length parked)) found) [
+        | inl same ↦
+          let at_is : at2 ≡ length parked = grind (has, same.1) in
+          (entry slot task, ap (get_elem? (parked ++ [ entry slot task ])) at_is ∙ at_end parked (entry slot task), sym same.0)
+        | inr other ↦
+          let old = both.0 slot2 at2 chair2 other.1 has in
+          (old.0, at_front parked [ entry slot task ] at2 (at_bound parked at2 old.1) ∙ old.1, old.2)
+      ]),
+      λ at2 it found. elim (pushed parked (entry slot task) it at2 found) [
+        | inl old ↦
+          let was = both.1 at2 it old in
+          let other : it.slot ≢ slot = λ same. absurd (grind (was.1, was.2, here, none, same)) in
+          (was.0, at_set_other chairs slot it.slot _ other ∙ was.1, was.2)
+        | inr new ↦
+          (sits_at (length parked),
+            ap (get_elem? (set chairs slot (sits_at (length parked)))) (ap (λ it. it.slot) (sym new.1)) ∙ at_set_same chairs slot _ inside,
+            ap (λ n. Some n) (sym new.0))
+      ])
+
+-- The last one leaves the list.
+pub popped : (chairs : List Chair) (parked : List Parked) (last : Parked)
+    → Both chairs (parked ++ [ last ]) → Both (set chairs last.slot idle) parked
+popped chairs parked last both =
+    let mine = both.1 (length parked) last (at_end parked last) in
+    ((λ slot at chair found has. elim (at_set chairs last.slot slot idle found) [
+        | inl same ↦ absurd (grind only (same.1, has))
+        | inr other ↦
+          let old = both.0 slot at chair other.1 has in
+          elim (pushed parked last old.0 at old.1) [
+            | inl before ↦ (old.0, before, old.2)
+            | inr end ↦ absurd (other.0 (sym old.2 ∙ ap (λ it. it.slot) (sym end.1)))
+          ]
+      ]),
+      λ at it found.
+        let was = both.1 at it (at_front parked [ last ] at (at_bound parked at found) ∙ found) in
+        let other : it.slot ≢ last.slot = λ same.
+          let ats : at ≡ length parked = grind (was.1, was.2, mine.1, mine.2, same) in
+          absurd (omega (at_bound parked at found, ats)) in
+        (was.0, at_set_other chairs last.slot it.slot idle other ∙ was.1, was.2))
+
+-- One before it leaves, and the last one takes its place.
+pub replaced : (chairs : List Chair) (parked : List Parked) (last : Parked) (slot at : ℕ) (chair : Chair)
+    → get_elem? chairs slot ≡ Some chair → chair.at ≡ Some at → at < length parked
+    → Both chairs (parked ++ [ last ]) → Both (set (set chairs slot idle) last.slot (sits_at at)) (set parked at last)
+replaced chairs parked last slot at chair here has inside both =
+    let mine = both.0 slot at chair here has in
+    let mine_at : get_elem? parked at ≡ Some mine.0 = sym (at_front parked [ last ] at inside) ∙ mine.1 in
+    let ends = both.1 (length parked) last (at_end parked last) in
+    let differ : last.slot ≢ slot = λ same.
+      let ats : length parked ≡ at = grind (ends.1, ends.2, here, has, same) in
+      absurd (omega (ats, inside)) in
+    let room : last.slot < length (set chairs slot idle) = omega (length-set chairs slot idle, at_bound chairs last.slot ends.1) in
+    ((λ slot2 at2 chair2 found has2. elim (at_set (set chairs slot idle) last.slot slot2 (sits_at at) found) [
+        | inl same ↦
+          let ats : at2 ≡ at = grind (has2, same.1) in
+          (last, ap (get_elem? (set parked at last)) ats ∙ at_set_same parked at last inside, sym same.0)
+        | inr other ↦ elim (at_set chairs slot slot2 idle other.1) [
+          | inl gone ↦ absurd (grind only (gone.1, has2))
+          | inr third ↦
+            let old = both.0 slot2 at2 chair2 third.1 has2 in
+            let not_at : at2 ≢ at = λ same. third.0 (grind (old.1, old.2, mine.1, mine.2, same)) in
+            elim (pushed parked last old.0 at2 old.1) [
+              | inl before ↦ (old.0, at_set_other parked at at2 last not_at ∙ before, old.2)
+              | inr end ↦ absurd (other.0 (sym old.2 ∙ ap (λ it. it.slot) (sym end.1)))
+            ]
+        ]
+      ]),
+      λ at2 it found. elim (at_set parked at at2 last found) [
+        | inl same ↦
+          (sits_at at, ap (get_elem? (set (set chairs slot idle) last.slot (sits_at at))) (ap (λ it. it.slot) same.1) ∙ at_set_same _ last.slot _ room,
+            ap (λ n. Some n) (sym same.0))
+        | inr other ↦
+          let was = both.1 at2 it (at_front parked [ last ] at2 (at_bound parked at2 other.1) ∙ other.1) in
+          let not_last : it.slot ≢ last.slot = λ same.
+            let ats : at2 ≡ length parked = grind (was.1, was.2, ends.1, ends.2, same) in
+            absurd (omega (at_bound parked at2 other.1, ats)) in
+          let not_slot : it.slot ≢ slot = λ same. other.0 (grind (was.1, was.2, here, has, same)) in
+          (was.0, at_set_other _ last.slot it.slot _ not_last ∙ at_set_other chairs slot it.slot idle not_slot ∙ was.1, was.2)
+      ])
+
+-- Nobody in an idle chair waits.
+pub none_waits : (chairs : List Chair) (parked : List Parked) (slot task : ℕ) (chair : Chair)
+    → get_elem? chairs slot ≡ Some chair → chair.at ≡ None → Both chairs parked → Waits slot task parked → ⊥
+none_waits chairs parked slot task chair here none both waits =
+    let was = both.1 waits.0 _ waits.1 in
+    grind (was.1, was.2, here, none)
+
+pub no_chair : (chairs : List Chair) (parked : List Parked) (slot task : ℕ)
+    → length chairs ≤ slot → Both chairs parked → Waits slot task parked → ⊥
+no_chair chairs parked slot task beyond both waits =
+    let was = both.1 waits.0 _ waits.1 in
+    omega (at_bound chairs slot was.1, beyond)
+
+pub tasks_pushed : (parked : List Parked) (it : Parked) → tasks (parked ++ [ it ]) ≡ it.task ∷ tasks parked
+tasks_pushed [] _ = refl
+tasks_pushed (first ∷ rest) it = ap (λ all. all ++ [ first.task ]) (tasks_pushed rest it)
+
+pub others_popped : (parked : List Parked) (last : Parked) (slot task : ℕ) → slot ≢ last.slot
+    → Waits slot task (parked ++ [ last ]) → Waits slot task parked
+others_popped parked last slot task other waits = elim (pushed parked last _ waits.0 waits.1) [
+    | inl before ↦ (waits.0, before)
+    | inr end ↦ absurd (other (sym (ap (λ it. it.slot) end.1)))
+  ]
+
+pub others_replaced : (parked : List Parked) (last mine : Parked) (at slot task : ℕ)
+    → get_elem? parked at ≡ Some mine → slot ≢ mine.slot
+    → Waits slot task (parked ++ [ last ]) → Waits slot task (set parked at last)
+others_replaced parked last mine at slot task here other waits = elim (pushed parked last _ waits.0 waits.1) [
+    | inl before ↦
+      let not_at : waits.0 ≢ at = λ same. other (grind (before, here, same)) in
+      (waits.0, at_set_other parked at waits.0 last not_at ∙ before)
+    | inr end ↦ (at, at_set_same parked at last (at_bound parked at here) ∙ ap (λ it. Some it) end.1)
+  ]

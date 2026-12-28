@@ -1,0 +1,121 @@
+//! A track of datagrams, behind calls that safe Rust can make.
+
+use super::tail::{delay, settle};
+use kio::clock::Instant;
+use live_datagrams::{Datagram, LiveDatagrams, Next, Reader, Refused};
+use slab_store::store::StreamSlab;
+use waiters::{Epoch, Seat};
+
+/// Why a datagram wasn't taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    NoRoom,
+    Ended,
+    TooLarge,
+    Full,
+}
+
+/// What a listener does next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    Datagram { seq: u64, ts: u64 },
+    Lost(u64),
+    End,
+    Closed,
+    Pending,
+}
+
+/// Who follows a `Feed`.
+#[derive(Drop)]
+pub struct Listener {
+    reader: Reader,
+}
+
+#[derive(Drop)]
+pub struct Feed {
+    store: StreamSlab,
+    track: LiveDatagrams,
+    tasks: Vec<u64>,
+}
+
+impl Feed {
+    pub fn new(datagrams: u32, size: u32, slabs: u32) -> Option<Feed> {
+        let mut store = StreamSlab::new(size, slabs);
+        let track = LiveDatagrams::new(None, datagrams, &mut store)?;
+        Some(Feed { store, track, tasks: Vec::new() })
+    }
+
+    pub fn in_use(&self) -> u32 {
+        self.store.in_use()
+    }
+
+    pub fn woken(&mut self) -> Option<u64> {
+        self.tasks.pop()
+    }
+
+    pub fn publish(&mut self, ts: u64, bytes: &[u8], now: u64) -> Result<u64, Unsent> {
+        let payload = if bytes.is_empty() {
+            None
+        } else {
+            let Some(piece) = self.store.append_whole(bytes) else { return Err(Unsent::NoRoom) };
+            Some(piece)
+        };
+        let mut woken = Vec::new();
+        let datagram = Datagram { ts, payload, ext: None };
+        let result = self.track.publish(datagram, Instant::from_nanos(now), &mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+        match result {
+            Ok(seq) => Ok(seq),
+            Err(Refused::Ended) => Err(Unsent::Ended),
+            Err(Refused::TooLarge) => Err(Unsent::TooLarge),
+            Err(Refused::Full) => Err(Unsent::Full),
+        }
+    }
+
+    pub fn finish(&mut self) {
+        let mut woken = Vec::new();
+        self.track.finish(&mut woken);
+        settle(woken, &mut self.tasks);
+    }
+
+    pub fn close(&mut self) {
+        let mut woken = Vec::new();
+        self.track.close(&mut self.store, &mut woken);
+        settle(woken, &mut self.tasks);
+    }
+
+    /// Whoever gets what comes after this.
+    pub fn listen(&self, max_delay: Option<u64>) -> Listener {
+        Listener { reader: self.track.reader(delay(max_delay)) }
+    }
+
+    /// A listener's next datagram, and its bytes unless it has none.
+    #[inline]
+    pub fn poll(&self, listener: &mut Listener, now: u64) -> (Heard, Option<&[u8]>) {
+        match self.track.poll(&mut listener.reader, Instant::from_nanos(now)) {
+            Next::Got { seq, datagram } => {
+                let bytes = match &datagram.payload {
+                    Some(piece) => self.store.get(piece),
+                    None => None,
+                };
+                (Heard::Datagram { seq, ts: datagram.ts }, bytes)
+            }
+            Next::Lost(count) => (Heard::Lost(count), None),
+            Next::End => (Heard::End, None),
+            Next::Closed => (Heard::Closed, None),
+            Next::Pending => (Heard::Pending, None),
+        }
+    }
+
+    pub fn sit(&mut self) -> Seat {
+        self.track.waiters().sit()
+    }
+
+    pub fn epoch(&mut self) -> Epoch {
+        self.track.waiters().epoch()
+    }
+
+    pub fn park(&mut self, seat: &Seat, epoch: Epoch, task: u64) -> bool {
+        self.track.waiters().park(seat, epoch, task)
+    }
+}

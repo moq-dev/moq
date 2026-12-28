@@ -1,0 +1,486 @@
+-- How the list of groups changes. No goal is cited here.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.live_track.specs use Above, AllBelow, AllFrom, Between, Evolves, Has, HasLater, IsNewest, Lacks, LacksSeq, Numbered, Skips
+from Rattle.live_track.types use ring-Head, ring-Ring
+use Rattle.live_track.types as types
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], drop, inl, inr, length, refl, take, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?, length-append, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Heads : Type 0
+Heads = List ring-Head
+
+-- ---- Where a key is
+
+pub above_from : (low key : ℕ) (heads : Heads) → Above low heads → key ≤ low → AllFrom key heads
+above_from _ _ [] _ _ = tt
+above_from low key (head ∷ rest) above le =
+    (omega (above.0, le), above_from (head.id.key + 1) key rest above.1 (omega (above.0, le)))
+
+pub above_raise : (low key : ℕ) (heads : Heads) → Above low heads → AllFrom key heads → Above key heads
+above_raise _ _ [] _ _ = tt
+above_raise _ _ (_ ∷ _) above from_ = (from_.0, above.1)
+
+pub above_lower : (low key : ℕ) (heads : Heads) → Above low heads → key ≤ low → Above key heads
+above_lower _ _ [] _ _ = tt
+above_lower low key (_ ∷ _) above le = (omega (above.0, le), above.1)
+
+-- What is here is from `low` on.
+pub at_from : (low key i : ℕ) (heads : Heads) (head : ring-Head) → Above low heads → key ≤ low
+    → get_elem? heads i ≡ Some head → key ≤ head.id.key
+at_from _ _ _ [] _ _ _ is = absurd (grind only is)
+at_from low key zero (one ∷ _) head above le is = grind (above.0, le, is)
+at_from low key (suc i) (one ∷ rest) head above le is =
+    at_from (one.id.key + 1) key i rest head above.1 (omega (above.0, le)) is
+
+-- If this one is below, then so are all before it.
+pub below_all : (low key i : ℕ) (heads : Heads) (head : ring-Head) → Above low heads
+    → get_elem? heads i ≡ Some head → head.id.key < key → AllBelow key (take (suc i) heads)
+below_all _ _ _ [] _ _ is _ = absurd (grind only is)
+below_all _ key zero (one ∷ rest) head _ is less = (grind (is, less), tt)
+below_all _ key (suc i) (one ∷ rest) head above is less =
+    let later = below_all (one.id.key + 1) key i rest head above.1 is less in
+    (omega (first_below (one.id.key + 1) key i rest head above.1 is less), later)
+  where
+  first_below : (low key i : ℕ) (heads : Heads) (head : ring-Head) → Above low heads
+      → get_elem? heads i ≡ Some head → head.id.key < key → low - 1 < key
+  first_below low key i heads head above is less = omega (at_from low low i heads head above omega is, less)
+
+pub from_step : (key i : ℕ) (heads : Heads) (head : ring-Head)
+    → get_elem? heads i ≡ Some head → key ≤ head.id.key → AllFrom key (drop (suc i) heads) → AllFrom key (drop i heads)
+from_step _ _ [] _ is _ _ = absurd (grind only is)
+from_step key zero (one ∷ rest) head is le from_ = (grind (is, le), from_)
+from_step key (suc i) (_ ∷ rest) head is le from_ = from_step key i rest head is le from_
+
+pub drop_all : (key : ℕ) (heads : Heads) → AllFrom key (drop (length heads) heads)
+drop_all _ [] = tt
+drop_all key (_ ∷ rest) = drop_all key rest
+
+-- If the first one that isn't below isn't it, all the others are above.
+pub between : (low key at : ℕ) (heads : Heads) → Above low heads
+    → AllBelow key (take at heads) → AllFrom key (drop at heads)
+    → ((head : ring-Head) → get_elem? heads at ≡ Some head → head.id.key ≢ key)
+    → Between key at heads
+between _ _ zero [] _ before _ _ = (tt, tt)
+between _ _ (suc _) [] _ before _ _ = (tt, tt)
+between low key zero (head ∷ rest) above _ after differs =
+    let more : key + 1 ≤ head.id.key = omega (after.0, differs head refl) in
+    (tt, (more, above_from (head.id.key + 1) (key + 1) rest above.1 (omega more)))
+between low key (suc at) (head ∷ rest) above before after differs =
+    let rest_is = between (head.id.key + 1) key at rest above.1 before.1 after differs in
+    ((before.0, rest_is.0), rest_is.1)
+
+pub from_lacks : (key : ℕ) (heads : Heads) → AllFrom (key + 1) heads → Lacks key heads
+from_lacks _ [] _ = tt
+from_lacks key (head ∷ rest) from_ = ((λ same. omega (from_.0, same)), from_lacks key rest from_.1)
+
+pub between_lacks : (key at : ℕ) (heads : Heads) → Between key at heads → Lacks key heads
+between_lacks _ _ [] _ = tt
+between_lacks key zero heads is = from_lacks key heads is.1
+between_lacks key (suc at) (head ∷ rest) is =
+    ((λ same. omega (is.0.0, same)), between_lacks key at rest (is.0.1, is.1))
+
+pub between_rest : (key at : ℕ) (heads : Heads) → Between key (suc at) heads → Between key at (drop 1 heads)
+between_rest _ zero [] _ = (tt, tt)
+between_rest _ (suc _) [] _ = (tt, tt)
+between_rest key at (_ ∷ rest) is = (is.0.1, is.1)
+
+pub first_less : (key at : ℕ) (heads : Heads) (one : ring-Head) → Between key (suc at) heads → get_elem? heads 0 ≡ Some one → one.id.key < key
+first_less _ _ [] _ _ is = absurd (grind only is)
+first_less _ _ (_ ∷ _) _ between is = grind (between.0.0, is)
+
+-- If any are below this key, then so is all that the oldest one takes along.
+pub low_after : (key at low : ℕ) (heads : Heads) → Between key at heads → at ≢ 0 → at ≤ length heads
+    → ((first : ring-Head) → get_elem? heads 0 ≡ Some first → low ≡ first.id.key + 1) → low ≤ key
+low_after _ zero _ _ _ some _ _ = absurd (some refl)
+low_after _ (suc _) _ [] _ _ le _ = absurd (omega le)
+low_after key (suc at) _ (one ∷ rest) between _ _ is = omega (is one refl, first_less key at (one ∷ rest) one between refl)
+
+-- Without room, none goes before the oldest one, as `low` is that one's key.
+pub not_first : (low key at : ℕ) (heads : Heads) → 0 < length heads → Between key at heads → low ≤ key
+    → ((first : ring-Head) → get_elem? heads 0 ≡ Some first → low ≡ first.id.key) → at ≢ 0
+not_first _ _ _ [] some _ _ _ = absurd (omega some)
+not_first _ _ zero (one ∷ _) _ between from_ is = absurd (omega (between.1.0, from_, is one refl))
+not_first _ _ (suc _) (_ ∷ _) _ _ _ _ = omega
+
+pub above_less : (low i j : ℕ) (heads : Heads) (one other : ring-Head) → Above low heads → i < j
+    → get_elem? heads i ≡ Some one → get_elem? heads j ≡ Some other → one.id.key < other.id.key
+above_less _ _ _ [] _ _ _ _ is _ = absurd (grind only is)
+above_less _ _ zero (_ ∷ _) _ _ _ less _ _ = absurd (omega less)
+above_less _ zero (suc j) (it ∷ rest) one other above _ is that =
+    let more = at_from (it.id.key + 1) (it.id.key + 1) j rest other above.1 omega that in
+    grind (more, is)
+above_less _ (suc i) (suc j) (it ∷ rest) one other above less is that =
+    above_less (it.id.key + 1) i j rest one other above.1 (omega less) is that
+
+pub numbered_at : (next i : ℕ) (heads : Heads) (head : ring-Head) → Numbered next heads → get_elem? heads i ≡ Some head → head.seq < next
+numbered_at _ _ [] _ _ is = absurd (grind only is)
+numbered_at _ zero (_ ∷ _) head numbered is = grind (numbered.0, is)
+numbered_at next (suc i) (_ ∷ rest) head numbered is = numbered_at next i rest head numbered.2 is
+
+-- ---- One goes in
+
+abbrev pub ins : ℕ → ring-Head → Heads → Heads
+ins at head heads = take at heads ++ (head ∷ drop at heads)
+
+pub ins_length : (at : ℕ) (head : ring-Head) (heads : Heads) → length (ins at head heads) ≡ length heads + 1
+ins_length zero _ [] = refl
+ins_length (suc _) _ [] = refl
+ins_length zero _ (_ ∷ rest) = omega
+ins_length (suc at) head (_ ∷ rest) = omega (ins_length at head rest)
+
+pub ins_at : (at : ℕ) (head : ring-Head) (heads : Heads) → at ≤ length heads → get_elem? (ins at head heads) at ≡ Some head
+ins_at zero _ [] _ = refl
+ins_at (suc _) _ [] le = absurd (omega le)
+ins_at zero _ (_ ∷ _) _ = refl
+ins_at (suc at) head (_ ∷ rest) le = ins_at at head rest (omega le)
+
+pub ins_above : (low at : ℕ) (head : ring-Head) (heads : Heads) → Above low heads → low ≤ head.id.key
+    → Between head.id.key at heads → Above low (ins at head heads)
+ins_above _ zero _ [] _ le _ = (le, tt)
+ins_above _ (suc _) _ [] _ le _ = (le, tt)
+ins_above low zero head (one ∷ rest) above le is =
+    (le, above_raise low (head.id.key + 1) (one ∷ rest) above is.1)
+ins_above low (suc at) head (one ∷ rest) above le is =
+    (above.0, ins_above (one.id.key + 1) at head rest above.1 (omega is.0.0) (is.0.1, is.1))
+
+pub raise_numbered : (next : ℕ) (heads : Heads) → Numbered next heads → Numbered (next + 1) heads
+raise_numbered _ [] _ = tt
+raise_numbered next (_ ∷ rest) is = (omega is.0, is.1, raise_numbered next rest is.2)
+
+pub next_is_new : (next : ℕ) (heads : Heads) → Numbered next heads → LacksSeq next heads
+next_is_new _ [] _ = tt
+next_is_new next (_ ∷ rest) is = ((λ same. omega (is.0, same)), next_is_new next rest is.2)
+
+pub ins_lacks_seq : (seq at : ℕ) (head : ring-Head) (heads : Heads) → LacksSeq seq heads → head.seq ≢ seq
+    → LacksSeq seq (ins at head heads)
+ins_lacks_seq _ zero _ [] _ differs = (differs, tt)
+ins_lacks_seq _ (suc _) _ [] _ differs = (differs, tt)
+ins_lacks_seq _ zero _ (_ ∷ _) lacks differs = (differs, lacks)
+ins_lacks_seq seq (suc at) head (_ ∷ rest) lacks differs = (lacks.0, ins_lacks_seq seq at head rest lacks.1 differs)
+
+pub ins_numbered : (at : ℕ) (head : ring-Head) (heads : Heads) → Numbered head.seq heads → Numbered (head.seq + 1) (ins at head heads)
+ins_numbered zero _ [] _ = (omega, tt, tt)
+ins_numbered (suc _) _ [] _ = (omega, tt, tt)
+ins_numbered zero head (one ∷ rest) is =
+    (omega, next_is_new head.seq (one ∷ rest) is, raise_numbered head.seq (one ∷ rest) is)
+ins_numbered (suc at) head (one ∷ rest) is =
+    (omega is.0, ins_lacks_seq one.seq at head rest is.1 (λ same. omega (is.0, same)), ins_numbered at head rest is.2)
+
+-- ---- Which ones there are
+
+pub lacks_has : (key seq : ℕ) (heads : Heads) → Lacks key heads → Has heads key seq → ⊥
+lacks_has _ _ [] _ has = has
+lacks_has key seq (_ ∷ rest) lacks has = elim has [ inl this ↦ lacks.0 this.0 | inr later ↦ lacks_has key seq rest lacks.1 later ]
+
+pub has_from : (low key seq : ℕ) (heads : Heads) → Above low heads → Has heads key seq → low ≤ key
+has_from _ _ _ [] _ has = absurd has
+has_from low key seq (one ∷ rest) above has = elim has [
+  | inl this ↦ omega (above.0, this.0)
+  | inr later ↦ omega (above.0, has_from (one.id.key + 1) key seq rest above.1 later)
+  ]
+
+pub at_has : (i : ℕ) (heads : Heads) (head : ring-Head) → get_elem? heads i ≡ Some head → Has heads head.id.key head.seq
+at_has _ [] _ is = absurd (grind only is)
+at_has zero (one ∷ _) head is = inl (grind only is, grind only is)
+at_has (suc i) (_ ∷ rest) head is = inr (at_has i rest head is)
+
+pub ins_has : (at : ℕ) (head : ring-Head) (heads : Heads) (key seq : ℕ) → Has heads key seq → Has (ins at head heads) key seq
+ins_has _ _ [] _ _ has = absurd has
+ins_has zero _ (_ ∷ _) _ _ has = inr has
+ins_has (suc at) head (_ ∷ rest) key seq has = elim has [ inl this ↦ inl this | inr later ↦ inr (ins_has at head rest key seq later) ]
+
+pub has_ins : (at : ℕ) (head : ring-Head) (heads : Heads) (key seq : ℕ) → Has (ins at head heads) key seq
+    → Has heads key seq ⊎ ((head.id.key ≡ key) × (head.seq ≡ seq))
+has_ins zero _ [] _ _ has = elim has [ inl this ↦ inr this | inr none ↦ absurd none ]
+has_ins (suc _) _ [] _ _ has = elim has [ inl this ↦ inr this | inr none ↦ absurd none ]
+has_ins zero _ (_ ∷ _) _ _ has = elim has [ inl this ↦ inr this | inr later ↦ inl later ]
+has_ins (suc at) head (_ ∷ rest) key seq has = elim has [
+  | inl this ↦ inl (inl this)
+  | inr later ↦ elim (has_ins at head rest key seq later) [ inl old ↦ inl (inr old) | inr new ↦ inr new ]
+  ]
+
+pub skips_has : (key seq : ℕ) (heads : Heads) → Skips heads key seq → Has heads key seq
+skips_has _ _ [] skips = absurd skips
+skips_has key seq (_ ∷ rest) skips = elim skips [ inl this ↦ inl (this.0, this.1) | inr later ↦ inr (skips_has key seq rest later) ]
+
+pub ins_skips : (at : ℕ) (head : ring-Head) (heads : Heads) (key seq : ℕ) → Skips heads key seq → Skips (ins at head heads) key seq
+ins_skips _ _ [] _ _ skips = absurd skips
+ins_skips zero _ (_ ∷ _) _ _ skips = inr skips
+ins_skips (suc at) head (_ ∷ rest) key seq skips =
+    elim skips [ inl this ↦ inl this | inr later ↦ inr (ins_skips at head rest key seq later) ]
+
+-- As each key is here once, this is the group that was taken back.
+pub skips_at : (low at seq : ℕ) (heads : Heads) (head : ring-Head) → Above low heads → get_elem? heads at ≡ Some head
+    → Skips heads head.id.key seq → head.fate ≡ types.ring-Fate.Skipped
+skips_at _ _ _ [] _ _ _ skips = absurd skips
+skips_at _ zero seq (one ∷ rest) head above is skips = elim skips [
+  | inl this ↦ grind only (is, this.2)
+  | inr later ↦
+    let it : one ≡ head = grind only is in
+    let same : one.id.key ≡ head.id.key = ap (λ (it : ring-Head). it.id.key) it in
+    absurd (omega (same, has_from (one.id.key + 1) head.id.key seq rest above.1 (skips_has head.id.key seq rest later)))
+  ]
+skips_at _ (suc at) seq (one ∷ rest) head above is skips = elim skips [
+  | inl this ↦ absurd (omega (this.0, at_from (one.id.key + 1) (one.id.key + 1) at rest head above.1 omega is))
+  | inr later ↦ skips_at (one.id.key + 1) at seq rest head above.1 is later
+  ]
+
+-- ---- What becomes of them
+
+pub evolves_not : (ring : ring-Ring) → Evolves ring ring
+evolves_not ring = record { low = omega; next = omega; kept = λ _ _ has. inl has; came = λ _ _ has. inl has; still = λ _ _ _ skips. skips }
+
+pub evolves : (one two three : ring-Ring) → Evolves one two → Evolves two three → Evolves one three
+evolves one two three first second = record {
+  low = omega (first.low, second.low);
+  next = omega (first.next, second.next);
+  kept = λ key seq has. elim (first.kept key seq has) [
+    | inl here ↦ elim (second.kept key seq here) [
+      | inl still ↦ inl still
+      | inr (inl gone) ↦ inr (inl gone)
+      | inr (inr (other, later, skips)) ↦ inr (inr (other, omega (later, first.next), skips))
+      ]
+    | inr (inl gone) ↦ inr (inl (omega (gone, second.low)))
+    | inr (inr (other, later, skips)) ↦ elim (second.kept key other (skips_has key other two.heads skips)) [
+      | inl still ↦ inr (inr (other, later, second.still key other still skips))
+      | inr (inl gone) ↦ inr (inl gone)
+      | inr (inr (last, after, skipped)) ↦ inr (inr (last, omega (after, first.next), skipped))
+      ]
+    ];
+  came = λ key seq has. elim (second.came key seq has) [
+    | inl before ↦ elim (first.came key seq before) [
+      | inl old ↦ inl old
+      | inr (inl new) ↦ inr (inl new)
+      | inr (inr (later, skips)) ↦ inr (inr (later, second.still key seq has skips))
+      ]
+    | inr (inl new) ↦ inr (inl (omega (new.0, first.next), omega (new.1, first.low), λ other had. new_to_both key other had new.1 new.2))
+    | inr (inr (later, skips)) ↦ inr (inr (omega (later, first.next), skips))
+    ];
+  still = λ key seq has skips. elim (second.came key seq has) [
+    | inl before ↦ second.still key seq has (first.still key seq before skips)
+    | inr (inl new) ↦ absurd (new_to_both key seq (skips_has key seq one.heads skips) new.1 new.2)
+    | inr (inr (_, skipped)) ↦ skipped
+    ];
+}
+  where
+  new_to_both : (key other : ℕ) → Has one.heads key other → two.low ≤ key → ((it : ℕ) → Has two.heads key it → ⊥) → ⊥
+  new_to_both key other had from_ none = elim (first.kept key other had) [
+    | inl still ↦ none other still
+    | inr (inl gone) ↦ omega (gone, from_)
+    | inr (inr (it, _, skips)) ↦ none it (skips_has key it two.heads skips)
+    ]
+
+-- A new group's number says that it came after all before, and nobody had its key.
+pub evolves_ins : (old new : ring-Ring) (at : ℕ) (head : ring-Head) (heads : Heads)
+    → old.heads ≡ heads → new.heads ≡ ins at head heads → old.low ≤ new.low → new.next ≡ old.next + 1 → head.seq ≡ old.next → old.low ≤ head.id.key
+    → Lacks head.id.key old.heads → Evolves old new
+evolves_ins old new at head heads was is low next seq_is from_ lacks = record {
+  low = omega low;
+  next = omega next;
+  kept = λ key seq has. inl (subst (λ all. Has all key seq) (sym is) (ins_has at head heads key seq (subst (λ all. Has all key seq) was has)));
+  came = λ key seq has. elim (has_ins at head heads key seq (subst (λ all. Has all key seq) is has)) [
+    | inl before ↦ inl (subst (λ all. Has all key seq) (sym was) before)
+    | inr this ↦ inr (inl (omega (this.1, seq_is), omega (this.0, from_),
+        λ other had. lacks_has key other old.heads (subst (λ it. Lacks it old.heads) this.0 lacks) had))
+    ];
+  still = λ key seq _ skips.
+    subst (λ all. Skips all key seq) (sym is) (ins_skips at head heads key seq (subst (λ all. Skips all key seq) was skips));
+}
+
+-- The first one goes, and `low` is above it.
+pub drops : (low next : ℕ) (one : ring-Head) (rest : Heads) → Above low (one ∷ rest) → Numbered next (one ∷ rest)
+    → Above (one.id.key + 1) rest × Numbered next rest
+drops _ _ _ _ above numbered = (above.1, numbered.2)
+
+pub evolves_drop : (old new : ring-Ring) (one : ring-Head) → get_elem? old.heads 0 ≡ Some one → Above old.low old.heads
+    → new.heads ≡ drop 1 old.heads → new.low ≡ one.id.key + 1 → new.next ≡ old.next → Evolves old new
+evolves_drop old new one first above is low next = record {
+  low = omega (low, at_from old.low old.low 0 old.heads one above omega first);
+  next = omega next;
+  kept = λ key seq has. elim (first_or_rest old.heads one key seq first has) [
+    | inl this ↦ inr (inl (omega (low, this)))
+    | inr rest ↦ inl (subst (λ all. Has all key seq) (sym is) rest)
+    ];
+  came = λ key seq has. inl (rest_has old.heads key seq (subst (λ all. Has all key seq) is has));
+  still = λ key seq has skips.
+    subst (λ all. Skips all key seq) (sym is) (rest_skips old.low old.heads key seq above (subst (λ all. Has all key seq) is has) skips);
+}
+  where
+  first_or_rest : (heads : Heads) (one : ring-Head) (key seq : ℕ) → get_elem? heads 0 ≡ Some one → Has heads key seq
+      → (one.id.key ≡ key) ⊎ Has (drop 1 heads) key seq
+  first_or_rest [] _ _ _ _ has = absurd has
+  first_or_rest (it ∷ rest) one key seq first has = elim has [ inl this ↦ inl (grind only (first, this.0)) | inr later ↦ inr later ]
+  rest_has : (heads : Heads) (key seq : ℕ) → Has (drop 1 heads) key seq → Has heads key seq
+  rest_has [] _ _ has = has
+  rest_has (_ ∷ _) _ _ has = inr has
+  rest_skips : (low : ℕ) (heads : Heads) (key seq : ℕ) → Above low heads → Has (drop 1 heads) key seq → Skips heads key seq
+      → Skips (drop 1 heads) key seq
+  rest_skips _ [] _ _ _ _ skips = skips
+  rest_skips _ (it ∷ rest) key seq above has skips =
+      elim skips [ inl this ↦ absurd (omega (this.0, has_from (it.id.key + 1) key seq rest above.1 has)) | inr later ↦ later ]
+
+-- ---- The newest group
+
+pub compare : (one other : ℕ) → (one < other) ⊎ ((one ≡ other) ⊎ (other < one))
+compare zero zero = inr (inl refl)
+compare zero (suc _) = inl omega
+compare (suc _) zero = inr (inr omega)
+compare (suc one) (suc other) = elim (compare one other) [
+  | inl less ↦ inl (omega less)
+  | inr (inl same) ↦ inr (inl (ap suc same))
+  | inr (inr more) ↦ inr (inr (omega more))
+  ]
+
+-- So whoever has a later group isn't the newest one.
+pub not_newest : (low at key : ℕ) (heads : Heads) (head : ring-Head) → Above low heads → get_elem? heads at ≡ Some head → HasLater at heads
+    → head.id.key ≡ key → IsNewest key heads → ⊥
+not_newest low at key heads head above is later same (place, newest, here, named, _, none) = elim (compare at place) [
+  | inl less ↦ omega (above_less low at place heads head newest above less is here, same, named)
+  | inr (inl equal) ↦ none (subst (λ n. HasLater n heads) equal later)
+  | inr (inr more) ↦ omega (above_less low place at heads newest head above more here is, same, named)
+  ]
+
+-- Nor is one that was taken back.
+pub skipped_not : (low at key : ℕ) (heads : Heads) (head : ring-Head) → Above low heads → get_elem? heads at ≡ Some head
+    → head.fate ≡ types.ring-Fate.Skipped → head.id.key ≡ key → IsNewest key heads → ⊥
+skipped_not low at key heads head above is skipped same (place, newest, here, named, fate, _) = elim (compare at place) [
+  | inl less ↦ omega (above_less low at place heads head newest above less is here, same, named)
+  | inr (inl equal) ↦ fate (grind (equal, is, here, skipped))
+  | inr (inr more) ↦ omega (above_less low place at heads newest head above more here is, same, named)
+  ]
+
+pub still_newest : (key : ℕ) (heads : Heads) → HasLater 0 heads → IsNewest key heads → IsNewest key (drop 1 heads)
+still_newest _ [] later _ = absurd (grind only later.3)
+still_newest _ (_ ∷ _) later (zero, _, _, _, _, none) = absurd (none later)
+still_newest _ (_ ∷ _) _ (suc at, head, here, named, fate, none) =
+    (at, head, here, named, fate, λ later. none (suc later.0, later.1, omega later.2, later.3, later.4))
+
+-- ---- Another fate
+
+abbrev pub SameButFate : ring-Head → ring-Head → Type 0
+SameButFate old new = (new.id ≡ old.id) × (new.seq ≡ old.seq)
+
+pub set_above : (low at : ℕ) (heads : Heads) (old new : ring-Head) → get_elem? heads at ≡ Some old → SameButFate old new
+    → Above low heads → Above low (set heads at new)
+set_above _ _ [] _ _ _ _ _ = tt
+set_above low zero (one ∷ rest) old new is same above =
+    let key : new.id.key ≡ one.id.key = grind only (is, same.0) in
+    (omega (key, above.0), subst (λ it. Above (it + 1) rest) (sym key) above.1)
+set_above low (suc at) (one ∷ rest) old new is same above = (above.0, set_above (one.id.key + 1) at rest old new is same above.1)
+
+pub set_lacks_seq : (seq at : ℕ) (heads : Heads) (old new : ring-Head) → get_elem? heads at ≡ Some old → SameButFate old new
+    → LacksSeq seq heads → LacksSeq seq (set heads at new)
+set_lacks_seq _ _ [] _ _ _ _ _ = tt
+set_lacks_seq seq zero (one ∷ rest) old new is same lacks = ((λ it. lacks.0 (grind only (is, same.1, it))), lacks.1)
+set_lacks_seq seq (suc at) (_ ∷ rest) old new is same lacks = (lacks.0, set_lacks_seq seq at rest old new is same lacks.1)
+
+pub set_numbered : (next at : ℕ) (heads : Heads) (old new : ring-Head) → get_elem? heads at ≡ Some old → SameButFate old new
+    → Numbered next heads → Numbered next (set heads at new)
+set_numbered _ _ [] _ _ _ _ _ = tt
+set_numbered next zero (one ∷ rest) old new is same it =
+    let seq : one.seq ≡ new.seq = grind only (is, same.1) in
+    (subst (λ n. n < next) seq it.0, subst (λ n. LacksSeq n rest) seq it.1, it.2)
+set_numbered next (suc at) (one ∷ rest) old new is same it =
+    (it.0, set_lacks_seq one.seq at rest old new is same it.1, set_numbered next at rest old new is same it.2)
+
+pub set_has : (at : ℕ) (heads : Heads) (old new : ring-Head) (key seq : ℕ) → get_elem? heads at ≡ Some old → SameButFate old new
+    → Has heads key seq → Has (set heads at new) key seq
+set_has _ [] _ _ _ _ _ _ has = has
+set_has zero (one ∷ rest) old new key seq is same has = elim has [
+  | inl this ↦ inl (grind only (is, same.0, this.0), grind only (is, same.1, this.1))
+  | inr later ↦ inr later
+  ]
+set_has (suc at) (_ ∷ rest) old new key seq is same has =
+    elim has [ inl this ↦ inl this | inr later ↦ inr (set_has at rest old new key seq is same later) ]
+
+pub has_set : (at : ℕ) (heads : Heads) (old new : ring-Head) (key seq : ℕ) → get_elem? heads at ≡ Some old → SameButFate old new
+    → Has (set heads at new) key seq → Has heads key seq
+has_set _ [] _ _ _ _ _ _ has = has
+has_set zero (one ∷ rest) old new key seq is same has = elim has [
+  | inl this ↦ inl (grind only (is, same.0, this.0), grind only (is, same.1, this.1))
+  | inr later ↦ inr later
+  ]
+has_set (suc at) (_ ∷ rest) old new key seq is same has =
+    elim has [ inl this ↦ inl this | inr later ↦ inr (has_set at rest old new key seq is same later) ]
+
+pub set_skips : (at : ℕ) (heads : Heads) (old new : ring-Head) (key seq : ℕ) → get_elem? heads at ≡ Some old → old.fate ≢ types.ring-Fate.Skipped
+    → Skips heads key seq → Skips (set heads at new) key seq
+set_skips _ [] _ _ _ _ _ _ skips = skips
+set_skips zero (_ ∷ _) old new key seq is real skips = elim skips [ inl this ↦ absurd (real (grind only (is, this.2))) | inr later ↦ inr later ]
+set_skips (suc at) (_ ∷ rest) old new key seq is real skips =
+    elim skips [ inl this ↦ inl this | inr later ↦ inr (set_skips at rest old new key seq is real later) ]
+
+-- ---- The first one
+
+-- `low` may be as high as the first key.
+pub above_first : (low first_key : ℕ) (heads : Heads) → Above low heads
+    → ((first : ring-Head) → get_elem? heads 0 ≡ Some first → first_key ≡ first.id.key) → Above first_key heads
+above_first _ _ [] _ _ = tt
+above_first _ _ (one ∷ _) above is = (omega (is one refl), above.1)
+
+pub set_first : (at : ℕ) (heads : Heads) (old new first : ring-Head) → get_elem? heads at ≡ Some old → new.id.key ≡ old.id.key
+    → get_elem? (set heads at new) 0 ≡ Some first → (was : ring-Head) × (get_elem? heads 0 ≡ Some was) × (first.id.key ≡ was.id.key)
+set_first _ [] _ _ _ is _ _ = absurd (grind only is)
+set_first zero (one ∷ _) old new first is same here = (one, refl, grind only (is, same, here))
+set_first (suc _) (one ∷ _) _ _ first _ _ here = (one, refl, grind only here)
+
+-- ---- One that was taken back
+
+pub numbered_more : (next : ℕ) (heads : Heads) → Numbered next heads → Numbered (next + 1) heads
+numbered_more _ [] _ = tt
+numbered_more next (_ ∷ rest) is = (omega is.0, is.1, numbered_more next rest is.2)
+
+pub lacks_next : (next : ℕ) (heads : Heads) → Numbered next heads → LacksSeq next heads
+lacks_next _ [] _ = tt
+lacks_next next (_ ∷ rest) is = (omega is.0, lacks_next next rest is.2)
+
+retracts_lacks : (seq next at : ℕ) (heads : Heads) (new : ring-Head) → new.seq ≡ next → seq < next → LacksSeq seq heads
+    → LacksSeq seq (set heads at new)
+retracts_lacks _ _ _ [] _ _ _ _ = tt
+retracts_lacks _ _ zero (_ ∷ _) _ is less lacks = (omega (is, less), lacks.1)
+retracts_lacks seq next (suc at) (_ ∷ rest) new is less lacks = (lacks.0, retracts_lacks seq next at rest new is less lacks.1)
+
+pub retracts_numbered : (next at : ℕ) (heads : Heads) (new : ring-Head) → new.seq ≡ next → Numbered next heads
+    → Numbered (next + 1) (set heads at new)
+retracts_numbered _ _ [] _ _ _ = tt
+retracts_numbered next zero (_ ∷ rest) new is it =
+    (omega is, subst (λ n. LacksSeq n rest) (sym is) (lacks_next next rest it.2), numbered_more next rest it.2)
+retracts_numbered next (suc at) (one ∷ rest) new is it =
+    (omega it.0, retracts_lacks one.seq next at rest new is it.0 it.1, retracts_numbered next at rest new is it.2)
+
+pub retracts_above : (low at : ℕ) (heads : Heads) (old new : ring-Head) → get_elem? heads at ≡ Some old → new.id.key ≡ old.id.key
+    → Above low heads → Above low (set heads at new)
+retracts_above _ _ [] _ _ _ _ _ = tt
+retracts_above _ zero (one ∷ rest) old new is same above =
+    let key : new.id.key ≡ one.id.key = grind only (is, same) in
+    (omega (key, above.0), subst (λ it. Above (it + 1) rest) (sym key) above.1)
+retracts_above _ (suc at) (one ∷ rest) old new is same above = (above.0, retracts_above (one.id.key + 1) at rest old new is same above.1)
+
+pub retracts_has : (at : ℕ) (heads : Heads) (old new : ring-Head) (key seq : ℕ) → get_elem? heads at ≡ Some old → new.id.key ≡ old.id.key
+    → new.fate ≡ types.ring-Fate.Skipped → Has heads key seq
+    → Has (set heads at new) key seq ⊎ Skips (set heads at new) key new.seq
+retracts_has _ [] _ _ _ _ _ _ _ has = absurd has
+retracts_has zero (one ∷ _) old new key seq is same fate has = elim has [
+  | inl this ↦ inr (inl (grind only (is, same, this.0), refl, fate))
+  | inr later ↦ inl (inr later)
+  ]
+retracts_has (suc at) (_ ∷ rest) old new key seq is same fate has = elim has [
+  | inl this ↦ inl (inl this)
+  | inr later ↦ elim (retracts_has at rest old new key seq is same fate later) [ inl it ↦ inl (inr it) | inr it ↦ inr (inr it) ]
+  ]
+
+pub has_retracts : (at : ℕ) (heads : Heads) (new : ring-Head) (key seq : ℕ) → new.fate ≡ types.ring-Fate.Skipped
+    → Has (set heads at new) key seq → Has heads key seq ⊎ ((new.seq ≡ seq) × Skips (set heads at new) key seq)
+has_retracts _ [] _ _ _ _ has = absurd has
+has_retracts zero (_ ∷ _) new key seq fate has = elim has [
+  | inl this ↦ inr (this.1, inl (this.0, this.1, fate))
+  | inr later ↦ inl (inr later)
+  ]
+has_retracts (suc at) (_ ∷ rest) new key seq fate has = elim has [
+  | inl this ↦ inl (inl this)
+  | inr later ↦ elim (has_retracts at rest new key seq fate later) [ inl it ↦ inl (inr it) | inr it ↦ inr (it.0, inr it.1) ]
+  ]

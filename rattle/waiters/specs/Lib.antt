@@ -1,0 +1,25 @@
+pub mod Allows
+from RattleGenerated.Prelude use List, Some, [], ℕ, ◌++◌, ◌≡◌, ◌∷◌
+from Rattle.waiters.types use Chair, Parked
+from native.List use get_elem?
+
+-- Whoever sits in a chair that has a place in the list is there.
+abbrev pub Listed : List Chair → List Parked → Type 0
+Listed chairs parked =
+    (slot at : ℕ) (chair : Chair) → get_elem? chairs slot ≡ Some chair → chair.at ≡ Some at
+    → (it : Parked) × (get_elem? parked at ≡ Some it) × (it.slot ≡ slot)
+
+-- And each in the list has a chair that says so. So nobody is there twice.
+abbrev pub Seated : List Chair → List Parked → Type 0
+Seated chairs parked =
+    (at : ℕ) (it : Parked) → get_elem? parked at ≡ Some it
+    → (chair : Chair) × (get_elem? chairs it.slot ≡ Some chair) × (chair.at ≡ Some at)
+
+-- This reader waits, and a wake is for this task.
+abbrev pub Waits : (slot task : ℕ) → List Parked → Type 0
+Waits slot task parked = (at : ℕ) × (get_elem? parked at ≡ Some (record { slot = slot; task = task }))
+
+-- Whom a wake is for, the last one first.
+abbrev pub tasks : List Parked → List ℕ
+tasks [] = []
+tasks (it ∷ rest) = tasks rest ++ [ it.task ]

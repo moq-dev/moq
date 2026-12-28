@@ -1,0 +1,23 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.live_datagrams.crate.given use impl-LiveDatagrams-wanted-given, release_all-given
+from Rattle.live_datagrams.specs use first, slots_pieces
+from Rattle.live_track.specs use Lets
+from RattleGenerated.Prelude use length, ◌-◌, ◌≤◌, ◌⊎◌
+
+abbrev pub impl-LiveDatagrams-wanted {𝓁} : impl-LiveDatagrams-wanted-given {𝓁, _}
+impl-LiveDatagrams-wanted = record {
+  stale = λ now. record {
+    after : now.reader.now.next ≤ now.seq;
+    kept : first now.self.now ≤ now.seq;
+    ends : (now.seq ≤ now.reader.now.next) ⊎ (now.seq ≤ now.self.now.next);
+  };
+  stale-measure = λ now. now.self.next - now.seq;
+}
+
+abbrev pub release_all {𝓁} : release_all-given {𝓁, _}
+release_all = record {
+  slots = λ now. Lets now.args.store.old.slabs (slots_pieces now.args.slots) now.store.old.slabs (slots_pieces now.slots);
+  slots-measure = λ now. length now.slots;
+}

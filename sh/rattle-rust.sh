@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Test what Rattle's proofs don't cover: sh/rattle-rust.sh [asan|miri]
 #
-# - The Rust that `snek` makes of rattle/parity and rattle/cache_cases, and so of every crate there, answers what Rattle's
-#   interpreter answered, in debug and in release, and slab_store, rangemap and the group cache also from safe Rust.
+# - The Rust that `snek` makes of rattle/parity, rattle/live_cases and rattle/cache_cases, and so of every crate there,
+#   answers what Rattle's interpreter answered, in debug and in release, and slab_store, rangemap, the live rings and the
+#   group cache also from safe Rust.
 # - The Rust that ships, in rs/kixel-net and rs/moq-net, answers the same as the port of it.
 #
 # `asan` runs the first under AddressSanitizer with its leak check instead, and `miri` some of its cases under Miri. They
@@ -19,7 +20,7 @@ case "$mode" in
         ;;
 esac
 
-crates=(parity cache_cases)
+crates=(parity live_cases cache_cases)
 snek fetch "${crates[@]}"
 # Runs Cargo in each crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
 translated() {
@@ -32,6 +33,8 @@ translated() {
 if [[ -z "$mode" ]]; then
     translated nextest run
     translated nextest run --release
+    # Each benchmark once, which checks what its readers got. `rattle/README.md` says how to count or time them.
+    env -u NEXTEST_PROFILE cargo bench --locked --manifest-path rattle/live_cases/Cargo.toml --target-dir target/rattle
     cargo nextest run --locked -p kixel-net -p moq-net --lib -E 'test(/::parity::[a-z]+_agree$/)'
     exit
 fi

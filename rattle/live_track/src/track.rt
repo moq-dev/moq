@@ -1,0 +1,384 @@
+//! A track of frames. See the crate's documentation.
+
+use crate::body::Body;
+use crate::frame::Frame;
+use crate::id::Id;
+use crate::reader::{Cursor, Next, Reader};
+use crate::ring::{End, Fate, Life, Refused, Ring, TrackEnd};
+use kio::clock::Instant;
+use slab_store::store::{SliceRef, StreamSlab};
+use std::collections::VecDeque;
+use std::time::Duration;
+use waiters::{Owed, Waiters};
+
+/// The largest `ext` of a track.
+pub const MAX_TRACK_EXT: u32 = 4096;
+
+/// How the frames of a track are compressed. Here they only pass through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    /// Those of a group are one DEFLATE stream.
+    Deflate,
+}
+
+/// What a track says of itself, which never changes.
+#[derive(Drop)]
+pub struct Info {
+    pub compression: Compression,
+    /// Bytes that only some other protocol reads.
+    pub ext: Option<SliceRef>,
+}
+
+/// How much a track keeps. A peer can make it hold `groups * window` bytes, and one frame more for each group.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// How many groups there are at most. One that comes after so many later ones is too late.
+    pub groups: u32,
+    /// What the frames of a group may weigh before the oldest go.
+    pub window: u32,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { groups: 32, window: 32 * 1024 * 1024 };
+}
+
+/// What a reader of a group does next.
+#[derive(Clone, Copy)]
+pub enum Step<'a> {
+    Frame { index: u64, frame: &'a Frame },
+    /// It had all frames, and there will be no more.
+    End(End),
+    /// The publisher took the group back.
+    Skipped,
+    /// The next frame is gone from here. If the group isn't, this is the first one that is left.
+    Evicted { first: Option<u64> },
+    /// A later group came too long ago.
+    Stale,
+    /// Nothing for now.
+    Pending,
+}
+
+/// A whole group, for a cache.
+#[derive(Clone, Copy)]
+pub struct Whole<'a> {
+    pub id: Id,
+    pub end: End,
+    pub body: &'a Body,
+}
+
+#[derive(Drop)]
+pub struct LiveTrack {
+    compression: Compression,
+    ext: Option<SliceRef>,
+    window: u32,
+    ring: Ring,
+    /// What each group has, in the order of `ring`.
+    bodies: VecDeque<Body>,
+    waiters: Waiters,
+    ghost paired: { length bodies ≡ length ring.heads },
+}
+
+impl LiveTrack {
+    /// `None` if the track's `ext` is too large.
+    pub fn new(info: Info, limits: Limits, store: &mut StreamSlab) -> Option<LiveTrack>
+        ensures {
+            elim result [
+                | Some it ↦ (store.new ≡ store.old) × (specs.track_pieces it ≡ specs.of_option info.ext)
+                | None ↦ specs.Frees store.old.slabs (specs.of_option info.ext) store.new.slabs
+            ]
+        }
+    {
+        let Info { compression, ext } = info;
+        if let Some(ext) = ext {
+            if ext.len() > MAX_TRACK_EXT {
+                store.release(ext);
+                return None;
+            }
+            return Some(LiveTrack::empty(compression, Some(ext), limits));
+        }
+        Some(LiveTrack::empty(compression, None, limits))
+    }
+
+    fn empty(compression: Compression, ext: Option<SliceRef>, limits: Limits) -> LiveTrack
+        ensures { (result.ext ≡ ext) × (result.bodies ≡ []) }
+    {
+        LiveTrack {
+            compression,
+            ext,
+            window: limits.window,
+            ring: Ring::new(limits.groups as usize),
+            bodies: VecDeque::new(),
+            waiters: Waiters::new(),
+        }
+    }
+
+    pub fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    pub fn ext(&self) -> Option<&SliceRef> {
+        self.ext.as_ref()
+    }
+
+    /// The newest group's key.
+    pub fn live_key(&self) -> Option<u64>
+        ensures some { (key : ℕ) → result ≡ Some key → specs.IsNewest key self.now.ring.heads }
+    {
+        self.ring.live_key()
+    }
+
+    /// Where readers wait for whatever comes next, in any group. Each writer's call below wakes them all.
+    #[inline]
+    pub fn waiters(&mut self) -> &mut Waiters
+        ensures { (result.old ≡ self.old.waiters) × (self.new ≡ record self.old { waiters = result.new }) }
+    {
+        &mut self.waiters
+    }
+
+    // ---- The writer
+
+    /// A group came. It starts at frame `first_frame` here, which is above 0 if the frames before are only elsewhere. The oldest
+    /// group goes if there is no room.
+    pub fn open(&mut self, id: Id, first_frame: u64, now: Instant, store: &mut StreamSlab, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures { specs.Opens id first_frame self.old result self.new }
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+        ensures frees { specs.Lets store.old.slabs (specs.track_pieces self.old) store.new.slabs (specs.track_pieces self.new) }
+    {
+        self.place(id, first_frame, Fate::Open, now, store)?;
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    fn place(&mut self, id: Id, first: u64, fate: Fate, now: Instant, store: &mut StreamSlab) -> Result<(), Refused>
+        ensures { specs.Placed id first fate self.old result self.new }
+        ensures frees { specs.Lets store.old.slabs (specs.track_pieces self.old) store.new.slabs (specs.track_pieces self.new) }
+    {
+        let place = self.ring.admit(id, now, fate)?;
+        if !place.evicts {
+            self.bodies.insert(place.index, Body::new(first, self.window));
+            return Ok(());
+        }
+        shed(&mut self.bodies, store);
+        self.bodies.insert(place.index, Body::new(first, self.window));
+        Ok(())
+    }
+
+    /// The next frame of a group. If it isn't taken, its bytes are given back.
+    pub fn append(&mut self, key: u64, frame: Frame, store: &mut StreamSlab, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures { specs.Appends key frame self.old result self.new }
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+        ensures frees {
+            specs.Lets store.old.slabs (specs.track_pieces self.old ++ specs.frame_pieces frame) store.new.slabs (specs.track_pieces self.new)
+        }
+    {
+        let at = match self.writes(key, &frame) {
+            Ok(at) => at,
+            Err(refused) => {
+                frame.release(store);
+                return Err(refused);
+            }
+        };
+        self.bodies[at].push(frame, store);
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// Where this frame goes.
+    fn writes(&self, key: u64, frame: &Frame) -> Result<usize, Refused>
+        ensures { (at : ℕ) → result ≡ Ok at → specs.Writes key frame.now self.now at }
+    {
+        let Some(at) = self.ring.find(key) else { return Err(Refused::Missing) };
+        if self.ring.heads[at].fate != Fate::Open {
+            return Err(Refused::Closed);
+        }
+        if !frame.fits(self.compression == Compression::Deflate) {
+            return Err(Refused::Frame);
+        }
+        if self.bodies[at].next() >= u64::MAX {
+            return Err(Refused::Full);
+        }
+        Ok(at)
+    }
+
+    /// No more frames come for a group.
+    pub fn end(&mut self, key: u64, end: End, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures { specs.Ends key end self.old result self.new }
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+    {
+        let Some(at) = self.ring.find(key) else { return Err(Refused::Missing) };
+        if self.ring.heads[at].fate != Fate::Open {
+            return Err(Refused::Closed);
+        }
+        self.ring.settle(at, Fate::Ended(end));
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// The publisher took a group back, whether it came yet or not. One that is complete stays, as the two contradict each
+    /// other. Each reader hears of it once, even one that had the group.
+    pub fn skip(&mut self, id: Id, now: Instant, store: &mut StreamSlab, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+        ensures frees { specs.Lets store.old.slabs (specs.track_pieces self.old) store.new.slabs (specs.track_pieces self.new) }
+    {
+        let Some(at) = self.ring.find(id.key()) else {
+            self.place(id, 0, Fate::Skipped, now, store)?;
+            self.waiters.wake(woken);
+            return Ok(());
+        };
+        if self.ring.heads[at].fate.is_final() {
+            return Err(Refused::Closed);
+        }
+        if self.ring.next == u64::MAX {
+            return Err(Refused::Full);
+        }
+        self.bodies[at].clear(store);
+        self.ring.retract(at, id);
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// The track is over: no group comes after this. Those that are open may still get frames.
+    pub fn finish(&mut self, end: TrackEnd, woken: &mut Vec<Owed>) -> Result<(), Refused>
+        ensures wakes { specs.Wakes self.old woken.old result self.new woken.new }
+        ensures ends { result ≡ Ok tt → self.new.ring.life ≡ types.Ended end }
+    {
+        if self.ring.life != Life::Live {
+            return Err(Refused::Ended);
+        }
+        self.ring.finish(Life::Ended(end));
+        self.waiters.wake(woken);
+        Ok(())
+    }
+
+    /// Lets go of groups that no reader wants that waits so long at most, but never of the newest.
+    pub fn trim(&mut self, now: Instant, max_delay: Duration, store: &mut StreamSlab, woken: &mut Vec<Owed>)
+        ensures frees { specs.Lets store.old.slabs (specs.track_pieces self.old) store.new.slabs (specs.track_pieces self.new) }
+        ensures wakes {
+            (self.new ≡ self.old × woken.new ≡ woken.old) ⊎ specs.WakesAll self.old woken.old self.new woken.new
+        }
+        ensures newest { (key : ℕ) → specs.IsNewest key self.old.ring.heads → specs.IsNewest key self.new.ring.heads }
+    {
+        if !self.ring.is_stale(0, now, Some(max_delay)) {
+            return;
+        }
+        'stale: while self.ring.is_stale(0, now, Some(max_delay)) {
+            self.evict(store);
+        }
+        // Someone may wait for more of a group that is gone now.
+        self.waiters.wake(woken);
+    }
+
+    /// Lets go of all, once its owner has no use for it.
+    pub fn close(&mut self, store: &mut StreamSlab, woken: &mut Vec<Owed>)
+        ensures frees { specs.Frees store.old.slabs (specs.track_pieces self.old) store.new.slabs }
+        ensures empty { specs.track_pieces self.new ≡ [] }
+        ensures wakes { specs.WakesAll self.old woken.old self.new woken.new }
+    {
+        self.ring.finish(Life::Closed);
+        'bodies: while self.ring.len() > 0 {
+            self.evict(store);
+        }
+        self.waiters.wake(woken);
+        let Some(ext) = self.ext.take() else { return };
+        store.release(ext);
+    }
+
+    /// The oldest group goes.
+    fn evict(&mut self, store: &mut StreamSlab)
+        ensures heads { self.new.ring.heads ≡ drop 1 self.old.ring.heads }
+        ensures bodies { self.new.bodies ≡ drop 1 self.old.bodies }
+        ensures same { (self.new.waiters ≡ self.old.waiters) × (self.new.ext ≡ self.old.ext) }
+        ensures frees { specs.Lets store.old.slabs (specs.track_pieces self.old) store.new.slabs (specs.track_pieces self.new) }
+    {
+        self.ring.evict();
+        shed(&mut self.bodies, store);
+    }
+
+    // ---- What there is
+
+    /// The frames of this group that are here are from the first one of these to before the other. A source that has the first may
+    /// go on for one that is gone, from the other.
+    pub fn frames(&self, key: u64) -> Option<(u64, u64)> {
+        let at = self.ring.find(key)?;
+        let body = &self.bodies[at];
+        Some((body.first(), body.next()))
+    }
+
+    /// A group that is over, if all of its frames that ever came are here, so that a cache may have it.
+    pub fn whole(&self, key: u64) -> Option<Whole<'_>>
+        ensures { (it : _) → result ≡ Some it → (it.body.now.first ≡ 0) × (it.id.key ≡ key) }
+    {
+        let at = self.ring.find(key)?;
+        let body = &self.bodies[at];
+        let head = self.ring.heads[at];
+        if body.first() != 0 {
+            return None;
+        }
+        match head.fate {
+            Fate::Ended(end) => Some(Whole { id: head.id, end, body }),
+            _ => None,
+        }
+    }
+
+    // ---- Readers
+
+    /// A reader's next group.
+    pub fn next_group(&self, reader: &mut Reader, now: Instant) -> Next
+        ensures { specs.Steps self.now.ring reader.old result reader.new }
+    {
+        reader.step(&self.ring, now)
+    }
+
+    /// The next frame of a group. A reader that waits too long for one loses it, unless there is no later group.
+    pub fn next_frame(&self, cursor: &mut Cursor, now: Instant, max_delay: Option<Duration>) -> Step<'_>
+        ensures { specs.Read self.now cursor.old result cursor.new }
+    {
+        let Some(at) = self.ring.find(cursor.key) else {
+            // Then it never comes.
+            if self.ring.is_gone(cursor.key) {
+                return Step::Evicted { first: None };
+            }
+            return Step::Pending;
+        };
+        let fate = self.ring.heads[at].fate;
+        if fate == Fate::Skipped {
+            return Step::Skipped;
+        }
+        let body = &self.bodies[at];
+        let is_done = cursor.frame >= body.next();
+        if is_done {
+            if let Fate::Ended(end) = fate {
+                return Step::End(end);
+            }
+        }
+        if self.ring.is_stale(at, now, max_delay) {
+            return Step::Stale;
+        }
+        if is_done {
+            return Step::Pending;
+        }
+        let index = cursor.frame;
+        match body.get(index) {
+            Some(frame) => {
+                cursor.frame = index + 1;
+                Step::Frame { index, frame }
+            }
+            None => Step::Evicted { first: Some(body.first()) },
+        }
+    }
+
+    /// From when on a reader that waits so long at most no longer wants this group, if a later one came.
+    pub fn stale_at(&self, key: u64, max_delay: Duration) -> Option<Instant> {
+        self.ring.stale_at(key, max_delay)
+    }
+}
+
+/// The first of these goes, and gives back what it has.
+fn shed(bodies: &mut VecDeque<Body>, store: &mut StreamSlab)
+    ensures { bodies.new ≡ drop 1 bodies.old }
+    ensures frees { specs.Lets store.old.slabs (specs.bodies_pieces bodies.old) store.new.slabs (specs.bodies_pieces bodies.new) }
+{
+    let Some(mut body) = bodies.pop_front() else { return };
+    body.clear(store);
+}

@@ -1,0 +1,2 @@
+# The live tail of a track, for one writer and many readers.
+deps = ["kio", "slab_store", "waiters"]

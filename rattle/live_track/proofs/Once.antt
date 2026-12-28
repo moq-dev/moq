@@ -1,0 +1,56 @@
+-- What the contracts say of a track's whole life. `Evolves` holds for each call, and `evolves` joins them, so `Evolves a b`
+-- is any number of calls.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.live_track.crate.proofs.Heads use Heads, at_has, evolves, has_from, skips_at
+from Rattle.live_track.specs use Above, AllSmall, Evolves, Got, Has, Skips, Takes, max_weight, total
+from Rattle.live_track.specs.Lemmas.Accounting use one_weighs
+from Rattle.live_track.types use body-Body, reader-Reader, ring-Head, ring-Ring
+use Rattle.live_track.types as types
+from RattleGenerated.Prelude use List, Some, [], inl, inr, length, refl, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A key came once, as one number.
+pub one_number : (low key one other : ℕ) (heads : Heads) → Above low heads → Has heads key one → Has heads key other → one ≡ other
+one_number _ _ _ _ [] _ has _ = absurd has
+one_number _ key one other (head ∷ rest) above has had = elim has [
+  | inl this ↦ elim had [
+    | inl that ↦ sym this.1 ∙ that.1
+    | inr later ↦ absurd (omega (this.0, has_from (head.id.key + 1) key other rest above.1 later))
+    ]
+  | inr later ↦ elim had [
+    | inl that ↦ absurd (omega (that.0, has_from (head.id.key + 1) key one rest above.1 later))
+    | inr also ↦ one_number (head.id.key + 1) key one other rest above.1 later also
+    ]
+  ]
+
+-- It keeps that number until its publisher takes it back, and once it is gone it never comes back.
+pub same_number : (old new : ring-Ring) (key one other : ℕ) → Above old.low old.heads → Evolves old new
+    → Has old.heads key one → Has new.heads key other → (one ≡ other) ⊎ Skips new.heads key other
+same_number old new key one other above life had has = elim (life.came key other has) [
+  | inl before ↦ inl (one_number old.low key one other old.heads above had before)
+  | inr (inl new_one) ↦ absurd (new_one.2 one had)
+  | inr (inr (_, skips)) ↦ inr skips
+  ]
+
+-- Each group that a reader takes, it takes once: if it takes the same key later, then as one that was taken back.
+pub never_twice : (old new : ring-Ring) (a b c d : reader-Reader) → Above old.low old.heads → Above new.low new.heads → Evolves old new
+    → (first : Takes old a b (λ _. ⊤)) → b.next ≤ c.next → (second : Takes new c d (λ head. head.fate ≢ types.ring-Fate.Skipped))
+    → first.1.id.key ≡ second.1.id.key → ⊥
+never_twice old new a b c d above still_above life first later second same =
+    let had = at_has first.0 old.heads first.1 first.2.0 in
+    let has = at_has second.0 new.heads second.1 second.2.0 in
+    elim (same_number old new second.1.id.key first.1.seq second.1.seq above life
+      (subst (λ key. Has old.heads key first.1.seq) same had) has) [
+    | inl number ↦ omega (number, first.3, later, second.2.1.0)
+    | inr skips ↦ second.4 (skips_at new.low second.0 second.1.seq new.heads second.1 still_above second.2.0 skips)
+    ]
+
+-- ---- What a group holds
+
+-- So the window is the limit, unless a single frame is above it. That has a limit of its own, whatever its publisher sends.
+pub holds_no_more : (body : body-Body) → body.weight ≡ total body.frames → (body.weight ≤ body.window) ⊎ (length body.frames ≤ 1) → AllSmall body.frames
+    → (body.weight ≤ body.window) ⊎ (body.weight ≤ max_weight)
+holds_no_more body weighed light small =
+    elim light [ inl within ↦ inl within | inr one ↦ inr (omega (weighed, one_weighs body.frames small one)) ]

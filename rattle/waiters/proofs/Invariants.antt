@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.waiters.crate.given use impl-Waiters-wake-given
+from Rattle.waiters.specs use Listed, Seated, tasks
+from RattleGenerated.Prelude use length, ◌++◌, ◌≡◌
+
+abbrev pub impl-Waiters-wake {𝓁} : impl-Waiters-wake-given {𝓁, _}
+impl-Waiters-wake = record {
+  parked = λ now. record {
+    listed : Listed now.self.old.chairs now.self.old.parked;
+    seated : Seated now.self.old.chairs now.self.old.parked;
+    told : now.woken.old ++ tasks now.self.old.parked ≡ now.args.woken.old ++ tasks now.args.self.old.parked;
+  };
+  parked-measure = λ now. length now.self.parked;
+}
