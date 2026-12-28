@@ -79,12 +79,12 @@ pub struct EncodeArgs {
 	pub codec: VideoCodec,
 
 	/// Force a hardware encoder (error if none is available).
-	#[usage(long, conflicts = "--software")]
-	pub hardware: bool,
+	#[usage(long, conflicts = "--software", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub hardware: Option<bool>,
 
 	/// Force the software encoder (openh264 or kodecs-h264 when built in).
-	#[usage(long)]
-	pub software: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub software: Option<bool>,
 
 	/// Audio bitrate ceiling in bits per second (Opus). Capture adapts below this ceiling when
 	/// the uplink grant is constrained. Raw-file publishing keeps a fixed target. Omit for the
@@ -107,9 +107,9 @@ pub struct EncodeArgs {
 impl EncodeArgs {
 	/// The encoder implementation `--software` / `--hardware` ask for.
 	pub(crate) fn backend(&self) -> moq_video::encode::Backend {
-		if self.software {
+		if self.software.unwrap_or_default() {
 			moq_video::encode::Backend::Software
-		} else if self.hardware {
+		} else if self.hardware.unwrap_or_default() {
 			moq_video::encode::Backend::Hardware
 		} else {
 			moq_video::encode::Backend::Auto
@@ -160,12 +160,12 @@ pub struct CaptureArgs {
 	pub app: Option<String>,
 
 	/// Hide the mouse cursor. Display/window/app capture only.
-	#[usage(long)]
-	pub no_cursor: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub no_cursor: Option<bool>,
 
 	/// Do not publish the on-demand JPEG thumbnail rendition.
-	#[usage(long)]
-	pub no_thumbnail: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub no_thumbnail: Option<bool>,
 
 	/// Requested capture width. The source snaps to its nearest supported mode.
 	#[usage(long)]
@@ -189,8 +189,8 @@ pub struct CaptureArgs {
 	/// machine is playing. macOS and Windows leave out this process, and macOS
 	/// needs the Screen Recording permission. Linux records the default output's
 	/// monitor and needs the `pipewire` feature. It is encoded as music.
-	#[usage(long, group = "audio-source")]
-	pub system_audio: bool,
+	#[usage(long, group = "audio-source", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub system_audio: Option<bool>,
 
 	/// Capture one application's audio instead of a microphone, by the id
 	/// `moq devices` reports (a macOS bundle identifier, an executable's path, or
@@ -216,12 +216,12 @@ pub struct CaptureArgs {
 	pub audio: Mode,
 
 	/// The released spelling of `--video off`.
-	#[usage(long = "no-video", hide = true)]
-	no_video: bool,
+	#[usage(long = "no-video", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	no_video: Option<bool>,
 
 	/// The released spelling of `--audio off`.
-	#[usage(long = "no-audio", hide = true)]
-	no_audio: bool,
+	#[usage(long = "no-audio", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	no_audio: Option<bool>,
 
 	/// Shared encoder options.
 	#[usage(flatten)]
@@ -267,12 +267,12 @@ pub struct RawArgs {
 
 	/// Start `--video-file` and `--audio-file` over at their end rather than finishing the
 	/// broadcast, publishing until stopped.
-	#[usage(long = "loop")]
-	pub looping: bool,
+	#[usage(long = "loop", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub looping: Option<bool>,
 
 	/// Wait for a subscriber before pacing the files, rather than encoding from startup.
-	#[usage(long)]
-	pub demand: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub demand: Option<bool>,
 
 	/// Shared encoder options.
 	#[usage(flatten)]
@@ -526,8 +526,8 @@ pub struct TestsrcArgs {
 	pub duration: Option<moq_tokio::cli::Duration>,
 
 	/// Wait for a subscriber before starting, then encode video only while watched.
-	#[usage(long)]
-	pub demand: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub demand: Option<bool>,
 
 	/// The beep: on encodes it for the whole publish; demand only while subscribed; off
 	/// publishes no audio.
@@ -1648,10 +1648,10 @@ fn feed(
 impl CaptureArgs {
 	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.no_video {
+		if self.no_video.is_some() {
 			found.flag("--no-video", None, "--video off");
 		}
-		if self.no_audio {
+		if self.no_audio.is_some() {
 			found.flag("--no-audio", None, "--audio off");
 		}
 		found
@@ -1681,7 +1681,7 @@ impl CaptureArgs {
 
 	/// Whether a flag names an audio device.
 	fn audio_device_named(&self) -> bool {
-		self.microphone.is_some() || self.system_audio || self.app_audio.is_some()
+		self.microphone.is_some() || self.system_audio.unwrap_or_default() || self.app_audio.is_some()
 	}
 
 	/// The video source named by the flags, defaulting to the default camera.
@@ -1739,7 +1739,7 @@ impl CaptureArgs {
 			.map(|fps| moq_video::FrameRate::new(fps, 1))
 			.transpose()
 			.map_err(anyhow::Error::from)?;
-		config.cursor = match self.no_cursor {
+		config.cursor = match self.no_cursor.unwrap_or_default() {
 			true => moq_video::capture::Cursor::Hidden,
 			false => moq_video::capture::Cursor::Drawn,
 		};
@@ -1755,7 +1755,7 @@ impl CaptureArgs {
 		options.on_demand = self.video == Mode::Demand;
 		options.encode.device = crate::device(&self.encode.vaapi_device, &self.encode.v4l2_encoder);
 		options.renditions = self.encode.renditions.clone();
-		options.thumbnail = !self.no_thumbnail;
+		options.thumbnail = !self.no_thumbnail.unwrap_or_default();
 		Ok(options)
 	}
 
@@ -1765,7 +1765,7 @@ impl CaptureArgs {
 	fn audio_source(&self) -> moq_audio::capture::Source {
 		use moq_audio::capture::Source;
 
-		if self.system_audio {
+		if self.system_audio.unwrap_or_default() {
 			Source::System
 		} else if let Some(id) = &self.app_audio {
 			Source::App(id.clone())

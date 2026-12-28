@@ -327,8 +327,8 @@ impl RelayHost {
 /// A public relay on an ephemeral loopback port with a generated certificate.
 fn relay_config() -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config
 }
@@ -1149,7 +1149,7 @@ impl Cluster {
 	async fn impaired(relays: Relays) -> Self {
 		let mut config = relay_config();
 		config.quic = relays.quic.clone();
-		config.listen.version = relays.origin;
+		config.listen.config.version = relays.origin;
 		let origin = RelayHost::start(config).await;
 		let seed = seed(Lane::Impaired);
 		let peer = Path::through(&origin, bursty(), seed).await;
@@ -1160,7 +1160,7 @@ impl Cluster {
 		let mut config = relay_config();
 		config.quic = relays.quic;
 		config.connect = relays.connect;
-		config.listen.version = relays.edge;
+		config.listen.config.version = relays.edge;
 		config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 		let edge = RelayHost::start(config).await;
 
@@ -1839,7 +1839,7 @@ async fn lite_subscriber_max_age_skips_bufferbloat() {
 async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	let version: moq_net::Version = version.parse().unwrap();
 	let mut config = relay_config();
-	config.listen.version = vec![version];
+	config.listen.config.version = vec![version];
 	let mut relay = RelayHost::start(config).await;
 	let path = Path::through(
 		&relay,
@@ -2029,7 +2029,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
-	config.listen.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
+	config.listen.config.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
 	let edge = RelayHost::start(config).await;
 
 	let publisher = moq_tokio::origin::spawn();

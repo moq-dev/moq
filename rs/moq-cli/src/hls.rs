@@ -28,8 +28,8 @@ pub struct ImportArgs {
 
 	/// Publish each fMP4 fragment whole as CMAF instead of splitting it into one frame per
 	/// sample. Keeps the source's exact sample timing, but every player has to parse ISO BMFF.
-	#[usage(long)]
-	pub cmaf: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub cmaf: Option<bool>,
 }
 
 /// HLS export (serve over HTTP, record to a directory) args.
@@ -62,8 +62,8 @@ pub struct ExportArgs {
 
 	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Fetches recent segments to
 	/// index their parts, and needs any CDN in front to key playlists by the full query.
-	#[usage(long)]
-	pub low_latency: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub low_latency: Option<bool>,
 
 	/// Browser CORS policy for the HLS listener.
 	#[usage(flatten)]
@@ -209,7 +209,7 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	let mut listed = catalog.consume()?;
 
 	let mut config = moq_hls::import::Config::new(playlist_url(&args.playlist)?);
-	config.cmaf = args.cmaf;
+	config.cmaf = args.cmaf.unwrap_or_default();
 	let mut importer = moq_hls::import::Import::new(route.broadcast().clone(), catalog, config)?;
 
 	tracing::info!(%name, "importing HLS");
@@ -299,7 +299,7 @@ pub async fn export(
 	config.catalog_format = catalog;
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = server(&origin, &path, config, args.low_latency)?;
+	let server = server(&origin, &path, config, args.low_latency.unwrap_or_default())?;
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -318,7 +318,7 @@ pub async fn export(
 				"`--cors-origin` only applies to `export hls --hls-listen`"
 			);
 			anyhow::ensure!(
-				!args.low_latency,
+				!args.low_latency.unwrap_or_default(),
 				"`--low-latency` only applies to `export hls --hls-listen`"
 			);
 			None
@@ -514,7 +514,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
-			low_latency: false,
+			low_latency: Some(false),
 			cors: Default::default(),
 		};
 		let origin = moq_tokio::origin::spawn();
@@ -582,7 +582,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
-			low_latency: false,
+			low_latency: Some(false),
 			cors: Default::default(),
 		};
 		let format = Some(moq_mux::catalog::CatalogFormat::Msf);
@@ -625,7 +625,7 @@ pub(crate) mod test {
 		};
 		let args = ImportArgs {
 			playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
-			cmaf: false,
+			cmaf: Some(false),
 		};
 		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 
@@ -666,7 +666,7 @@ pub(crate) mod test {
 			};
 			let args = ImportArgs {
 				playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
-				cmaf: false,
+				cmaf: Some(false),
 			};
 			let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 			let kept = crate::moq::test::cached(&consumer, "hls", std::time::Duration::from_secs(10)).await;
@@ -724,7 +724,7 @@ pub(crate) mod test {
 		};
 		let args = ImportArgs {
 			playlist: playlist.to_str().unwrap().to_string(),
-			cmaf: false,
+			cmaf: Some(false),
 		};
 		let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
 

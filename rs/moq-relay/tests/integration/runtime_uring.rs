@@ -35,12 +35,12 @@ pub(crate) fn supported() -> bool {
 /// CI container may restrict which cores it may run on.
 fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config
 }
@@ -439,7 +439,7 @@ async fn workers_publish_their_rotated_certificate_fingerprint() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let (cert, key) = certificate(dir.path());
 		let mut config = uring_config(&cert, &key);
-		config.runtime.io_uring = io_uring;
+		config.runtime.io_uring = Some(io_uring);
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("worker address").port();
 		let trigger = relay.shutdown_trigger().clone();
@@ -503,11 +503,11 @@ async fn workers_share_a_generated_identity() {
 			continue;
 		}
 		let mut config = Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = io_uring;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(io_uring);
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		let relay = Relay::load(config)
 			.await
@@ -559,7 +559,7 @@ async fn an_mtls_client_authenticates_without_a_token() {
 	let mut config = uring_config(&cert, &key);
 	config.auth.public = Vec::new();
 	config.auth.url = Some(spawn_auth_server(mtls_only()).await);
-	config.listen.tls.root = vec![root];
+	config.listen.config.tls.root = vec![root];
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
@@ -1015,7 +1015,7 @@ fn uring_workers_bound_stalled_handshakes() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let (cert, key) = certificate(dir.path());
 		let mut config = uring_config(&cert, &key);
-		config.listen.timeout = Some(LISTEN.into());
+		config.listen.config.timeout = Some(LISTEN.into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Unlimited);
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();

@@ -542,8 +542,6 @@ fn verbs_refuse_flags_they_never_read() {
 		"--listen [::]:0",
 		"--listen-version moq-lite-02",
 		"--listen-tls-generate localhost",
-		"--listen-preferred-v4 127.0.0.1:443",
-		"--listen-lb-id 01",
 		"--listen-tcp-bind 127.0.0.1:0",
 		#[cfg(unix)]
 		"--listen-unix-bind /tmp/moq.sock",
@@ -647,7 +645,11 @@ fn released_spellings_name_their_replacement() {
 		#[cfg(feature = "capture")]
 		("import capture --no-video", "--no-video -> --video off"),
 		#[cfg(feature = "capture")]
+		("import capture --no-video=false", "--no-video -> --video off"),
+		#[cfg(feature = "capture")]
 		("import capture --no-audio", "--no-audio -> --audio off"),
+		#[cfg(feature = "capture")]
+		("import capture --no-audio=false", "--no-audio -> --audio off"),
 	] {
 		let err = parse(line).err().unwrap_or_else(|| panic!("`{line}` parsed"));
 		assert_eq!(err.kind(), ParseErrorKind::ValueValidation, "{line}: {err}");
@@ -936,7 +938,7 @@ fn export_values() {
 	};
 	assert_eq!(
 		(Duration::from(srt.follow), srt.stitch),
-		(Duration::from_secs(10), true)
+		(Duration::from_secs(10), Some(true))
 	);
 
 	// RTP leaves stdout to another stage.
@@ -982,7 +984,7 @@ fn export_values() {
 		assert_eq!(export.catalog_format.map(CatalogFormat::from), Some(format));
 	}
 	for (line, expected) in [("export hls", false), ("export hls --low-latency", true)] {
-		assert!(matches!(export(line).sink, ExportSink::Hls(args) if args.low_latency == expected));
+		assert!(matches!(export(line).sink, ExportSink::Hls(args) if args.low_latency.unwrap_or_default() == expected));
 	}
 }
 
@@ -1041,7 +1043,7 @@ fn transcode_thumbnail_is_opt_out() {
 		let Command::Transcode(args) = parse(line).unwrap().stages.remove(0) else {
 			panic!("not a transcode");
 		};
-		assert_eq!(args.no_thumbnail, disabled);
+		assert_eq!(args.no_thumbnail.unwrap_or_default(), disabled);
 	}
 }
 
@@ -1154,9 +1156,6 @@ fn grouped_help() {
 		30,
 		"{short}"
 	);
-	for page in [&short, &full] {
-		assert!(!page.contains("--listen-lb-") && !page.contains("--listen-preferred-"));
-	}
 	let flags: Vec<_> = short
 		.lines()
 		.filter_map(|line| line.trim_start().strip_prefix("--")?.split_whitespace().next())
@@ -1173,16 +1172,82 @@ fn grouped_help() {
 			"listen-tls-generate",
 			"auth-url",
 			"auth-public",
-			"cluster-lan"
+			"cluster-lan[=BOOL]"
 		]
 	);
-	// The hidden ones still parse.
-	parse(
-		"--listen-lb-id 01 --listen-lb-nonce 8 --listen-lb-forward-bind 127.0.0.1:9000 \
-		 --listen-lb-forward-key key --listen-lb-forward-peers peers \
-		 --listen-preferred-v4 127.0.0.1:443 --listen-preferred-v6 [::1]:443 import ts",
-	)
-	.unwrap();
+}
+
+/// Only a relay shares its address with others, so `moq` has none of the flags for it.
+#[test]
+fn relay_only_listen_flags_are_unknown() {
+	for flag in [
+		"--listen-lb-id 01",
+		"--listen-lb-nonce 8",
+		"--listen-lb-forward-bind 127.0.0.1:9000",
+		"--listen-lb-forward-key key",
+		"--listen-lb-forward-peers peers",
+		"--listen-preferred-v4 127.0.0.1:443",
+		"--listen-preferred-v6 [::1]:443",
+	] {
+		let err = parse(&format!("{flag} import ts")).err().expect(flag);
+		assert_eq!(err.kind(), ParseErrorKind::UnknownArgument, "{flag}: {err}");
+	}
+}
+
+/// Every boolean flag of every command is `--flag[=BOOL]`: bare means true, and only an
+/// attached value overrides it.
+#[test]
+fn boolean_flags_share_one_form() {
+	fn walk(command: &usage_rs::argv::spec::CommandMeta<'_>, found: &mut Vec<String>) {
+		for meta in command.flags.iter().filter(|meta| !meta.builtin) {
+			let flag = meta.flag;
+			let name = format!("{} --{}", command.cmd.name, flag.longs[0]);
+			assert!(
+				flag.takes_value,
+				"{name} is a switch, so it renders apart from the rest"
+			);
+			if flag.default_missing == Some(b"true".as_slice()) {
+				assert!(flag.require_equals && meta.value_optional, "{name} takes the next word");
+				assert_eq!(
+					flag.binding_type.map(usage_rs::argv::BindingType::name),
+					Some("bool"),
+					"{name}"
+				);
+				found.push(name);
+			}
+		}
+		for command in command.subcommands {
+			walk(command, found);
+		}
+	}
+	let mut found = Vec::new();
+	walk(Cli::spec().root, &mut found);
+	walk(Stage::spec().root, &mut found);
+	for name in ["moq --quic-gso", "moq --cluster-lan", "fetch --json", "fmp4 --cmaf"] {
+		assert!(found.iter().any(|found| found == name), "{name} is not in {found:?}");
+	}
+
+	let fetch = |line: &str| match parse(line).unwrap().stages.remove(0) {
+		Command::Fetch(args) => (args.json, args.track),
+		_ => panic!("not a fetch"),
+	};
+	for (flag, json) in [
+		("", None),
+		("--json", Some(true)),
+		("--json=true", Some(true)),
+		("--json=false", Some(false)),
+	] {
+		let line = format!("--connect http://relay fetch {flag} video");
+		assert_eq!(fetch(&line), (json, "video".to_string()), "{line}");
+	}
+	assert!(parse("--connect http://relay fetch --json=1 video").is_err());
+
+	let page = parse("fetch --help").err().unwrap().to_string();
+	assert!(page.contains("--json[=BOOL]"), "{page}");
+	let page = parse("--help").err().unwrap().to_string();
+	for flag in ["--cluster-lan", "--quic-gso", "--connect-tls-insecure"] {
+		assert!(page.contains(&format!("{flag}[=BOOL]")), "{flag}: {page}");
+	}
 }
 
 /// Help and version are answered with their page, in any stage and under a released verb.

@@ -28,7 +28,7 @@ description: All-in-one CLI media router for publishing, playing, converting, tr
 moq <MoQ connection/listen flags> <verb> [options]
 ```
 
-The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag.
+The MoQ side comes first (`--connect <url>`, `--connect-token <jwt>`, `--broadcast <name>`, or `--listen`). Run `moq <verb> --help` for every flag. A bare boolean flag such as `--listen-tcp-tls` turns it on, and `=false` turns one off, as in `--quic-gso=false`.
 
 `--listen` serves QUIC on UDP and WebSocket fallback on TCP. With `--listen-tls-cert` and `--listen-tls-key`, clients use HTTPS and `wss://`. With `--listen-tls-generate`, clients can fetch `/certificate.sha256` over HTTP to pin the QUIC certificate or connect over `ws://`. Port 0 allocates each port independently. Look for the MoQ address in the first `listening` line and the web address under `kind="http"` or `kind="https"`.
 

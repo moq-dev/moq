@@ -83,10 +83,13 @@ pub struct Config {
 		long = "handoff-supervise",
 		env = "MOQ_HANDOFF_SUPERVISE",
 		setting = "handoff.supervise",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub supervise: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub supervise: Option<bool>,
 }
 
 /// What one handed-on socket serves, which is how the successor finds it again.

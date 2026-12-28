@@ -158,15 +158,19 @@ pub struct Config {
 	/// otherwise waits out the idle timeout, or forever while the session stays up.
 	/// While such a track is read, another publisher at the path is also watched in turn, and
 	/// once the one it reads shows no new frame for that budget while the other advances,
-	/// followers here move to the other. Boolean flag, off by default.
+	/// followers here move to the other. Off by default.
 	#[usage(
 		name = "cluster-standby",
 		long = "cluster-standby",
 		env = "MOQ_CLUSTER_STANDBY",
 		setting = "cluster.standby",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub standby: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub standby: Option<bool>,
 }
 
 impl Config {
@@ -256,8 +260,7 @@ impl Config {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LanConfig {
-	/// Enable mDNS discovery. Boolean flag: pass `--cluster-lan` (or `=true` /
-	/// `=false`). Advertises the listener fingerprint when the certificate was
+	/// Enable mDNS discovery. Advertises the listener fingerprint when the certificate was
 	/// generated or supplied in-memory, the `--cluster-node` URL when one
 	/// is configured, and needs at least one of them.
 	#[usage(
@@ -265,9 +268,13 @@ pub struct LanConfig {
 		long = "cluster-lan",
 		env = "MOQ_CLUSTER_LAN",
 		setting = "cluster.lan.enabled",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub enabled: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
 
 	/// A file holding the shared key admitting a peer to the LAN mesh, as 64
 	/// hexadecimal characters (`openssl rand -hex 32`).
@@ -341,18 +348,23 @@ impl LanConfig {
 		scope
 	}
 
+	/// Whether the LAN mesh is on.
+	pub fn enabled(&self) -> bool {
+		self.enabled.unwrap_or_default()
+	}
+
 	/// Reject a secret or app configured without the mesh that would read it.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.secret.is_none() || self.enabled,
+			self.secret.is_none() || self.enabled(),
 			"--cluster-lan-secret requires --cluster-lan=true"
 		);
 		anyhow::ensure!(
-			self.app.is_none() || self.enabled,
+			self.app.is_none() || self.enabled(),
 			"--cluster-lan-app requires --cluster-lan=true"
 		);
 		anyhow::ensure!(
-			self.priority.is_none() || self.enabled,
+			self.priority.is_none() || self.enabled(),
 			"--cluster-lan-priority requires --cluster-lan=true"
 		);
 		Ok(())

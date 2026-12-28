@@ -154,7 +154,7 @@ impl Relay {
 		cache.duration = Some(Duration::MAX.into());
 		cache.headroom = Some(moq_relay::Size::NONE);
 		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.kixel.enabled = kixel;
+		options.kixel.enabled = Some(kixel);
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 		drop(kio::clock::sim::spawn(async move {
 			if let Err(err) = driver.run().await {

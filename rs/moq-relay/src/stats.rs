@@ -55,9 +55,13 @@ pub struct Config {
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",
 		setting = "stats.enabled",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub enabled: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
 
 	/// Stats broadcast prefix, excluded from media totals in both collection modes. Defaults
 	/// to `.stats`. Future stats categories (e.g. host-level node stats)
@@ -122,8 +126,17 @@ pub struct Config {
 	/// read-only, so no session can publish at `<root>/<prefix>` and reading it counts
 	/// as no root's traffic. Each view's tracks are built only while someone reads
 	/// them. Requires full publishing.
-	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
-	pub roots: bool,
+	#[usage(
+		long = "stats-roots",
+		env = "MOQ_STATS_ROOTS",
+		setting = "stats.roots",
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
+	)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub roots: Option<bool>,
 
 	/// Most distinct named tiers (from grants and `cluster.tier`) in full mode, at least 1.
 	/// Defaults to 64.
@@ -152,13 +165,13 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			mode: None,
-			enabled: false,
+			enabled: None,
 			prefix: ".stats".into(),
 			interval: None,
 			node: None,
 			depth: 0,
 			linger: None,
-			roots: false,
+			roots: None,
 			max_tiers: None,
 		}
 	}
@@ -169,14 +182,22 @@ impl Default for Config {
 	reason = "the legacy stats.enabled field remains as a compatibility input"
 )]
 impl Config {
+	fn enabled(&self) -> bool {
+		self.enabled.unwrap_or_default()
+	}
+
+	fn root_views(&self) -> bool {
+		self.roots.unwrap_or_default()
+	}
+
 	fn mode(&self) -> Mode {
-		self.mode.unwrap_or(if self.enabled { Mode::Full } else { Mode::Off })
+		self.mode.unwrap_or(if self.enabled() { Mode::Full } else { Mode::Off })
 	}
 
 	/// Collect aggregate totals when an internal listener will serve `/metrics` and
 	/// neither `mode` nor `enabled` chose otherwise, so its counters are not all zero.
 	pub(crate) fn default_mode(&mut self, internal: bool) {
-		if internal && self.mode.is_none() && !self.enabled {
+		if internal && self.mode.is_none() && !self.enabled() {
 			self.mode = Some(Mode::Aggregate);
 		}
 	}
@@ -202,11 +223,11 @@ impl Config {
 		}
 		if self.mode() != Mode::Full {
 			anyhow::ensure!(
-				!self.enabled,
+				!self.enabled(),
 				"--stats-enabled conflicts with --stats-mode=off or aggregate"
 			);
 			anyhow::ensure!(
-				!self.roots,
+				!self.root_views(),
 				"--stats-roots requires --stats-enabled or --stats-mode=full"
 			);
 			return Ok(None);
@@ -220,10 +241,10 @@ impl Config {
 			.context("invalid stats.node")?;
 		let paths = crate::cluster::StatsPaths {
 			prefix: Path::new(&self.prefix).context("invalid stats.prefix")?,
-			roots: self.roots,
+			roots: self.root_views(),
 			named: node.is_some_and(|node| !node.is_empty()),
 		};
-		if cluster.dials_statics() || cluster.node.is_some() || cluster.lan.enabled {
+		if cluster.dials_statics() || cluster.node.is_some() || cluster.lan.enabled() {
 			paths.check_clustered()?;
 		}
 		Ok(Some(paths))
@@ -286,7 +307,7 @@ impl Config {
 			.context("invalid stats.node")?;
 		let depth = self.depth;
 		let linger = self.linger();
-		let roots = self.roots;
+		let roots = self.root_views();
 		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
 		let mut config = moq_stats::produce::Config::new(origin)
 			.with_registry(registry)

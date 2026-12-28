@@ -20,9 +20,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 fn relay_config(dir: &std::path::Path, listen: SocketAddr, peers: Vec<moq_relay::cluster::Peer>) -> Config {
 	let (cert, key) = crate::certificate(dir);
 	let mut config = Config::default();
-	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(listen));
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
+	config.listen.config.bind = Some(moq_tokio::listen::Bind::Addr(listen));
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
 	config.connect.tls.insecure = Some(true);
 	config.connect.websocket.enabled = Some(false);
 	// Redial at once, so the test sees a second dial well inside its timeout.
@@ -89,7 +89,7 @@ async fn a_worker_relay_dials_and_redials_from_its_listener() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = relay_config(dir.path(), "127.0.0.1:0".parse().unwrap(), Vec::new());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	dials_from_the_listener(config).await;
 }
 

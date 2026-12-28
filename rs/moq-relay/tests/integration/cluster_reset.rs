@@ -62,10 +62,10 @@ impl Fixture {
 		let mut config = crate::relay_config();
 		// The runtime then owns every socket, so dropping it is the crash.
 		config.runtime.workers = moq_relay::runtime::Workers::Shared;
-		config.listen.bind = Some(public.to_string().parse().unwrap());
-		config.listen.tls.cert = vec![self.cert.clone()];
-		config.listen.tls.key = vec![self.key.clone()];
-		config.listen.reset.secret = Some(self.reset_secret.clone());
+		config.listen.config.bind = Some(public.to_string().parse().unwrap());
+		config.listen.config.tls.cert = vec![self.cert.clone()];
+		config.listen.config.tls.key = vec![self.key.clone()];
+		config.listen.config.reset.secret = Some(self.reset_secret.clone());
 		config.cluster.listen.bind = Some(cluster.to_string().parse().unwrap());
 		config.cluster.listen.cert = vec![self.cert.clone()];
 		config.cluster.listen.key = vec![self.key.clone()];

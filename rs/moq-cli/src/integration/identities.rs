@@ -46,7 +46,7 @@ async fn relay() -> Relay {
 	let mut config = moq_relay::test_config();
 	config.web.http.listen = None;
 	config.cache.pins = Some((1u64 << 20).into());
-	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
+	config.listen.config.version = std::iter::once(LITE_07.parse().unwrap())
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	// The unit tests sharing this process raise SIGINT and SIGTERM, which must not stop it.

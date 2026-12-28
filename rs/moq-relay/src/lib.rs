@@ -39,6 +39,7 @@ pub mod kixel;
 #[expect(dead_code, reason = "only `_kixel` exposes it")]
 mod kixel;
 pub mod limits;
+pub mod listen;
 pub mod listener;
 mod nodes;
 mod refusals;

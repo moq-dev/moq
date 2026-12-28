@@ -1098,6 +1098,9 @@ pub(crate) enum PreHandshakePermit {
 
 pub(crate) struct Options {
 	pub config: listen::Config,
+	pub routing: listen::Routing,
+	#[cfg(any(feature = "_relay", test))]
+	pub relay: crate::server::Relay,
 	pub quic: Resolved,
 	/// The application protocols offered, most preferred first.
 	pub alpns: Vec<&'static str>,
@@ -1113,6 +1116,9 @@ impl Server {
 	pub fn new(options: Options) -> Result<Self> {
 		let Options {
 			config,
+			routing,
+			#[cfg(any(feature = "_relay", test))]
+			relay,
 			quic,
 			alpns,
 			member,
@@ -1147,8 +1153,8 @@ impl Server {
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
 		// The driver allocates a fresh CID + reset token for the address during the handshake.
-		server.preferred_address_v4 = config.preferred_v4;
-		server.preferred_address_v6 = config.preferred_v6;
+		server.preferred_address_v4 = routing.preferred_v4;
+		server.preferred_address_v6 = routing.preferred_v6;
 
 		let listen = config
 			.bind
@@ -1157,7 +1163,7 @@ impl Server {
 			.transpose()
 			.map_err(Error::ResolveBind)?
 			.unwrap_or(crate::server::DEFAULT_BIND);
-		let load_balancer = config.load_balancer();
+		let load_balancer = routing.load_balancer();
 
 		let mut endpoint_config = driver::endpoint::Config::default().with_server(server);
 		// The demux, and the shard steering filter, tell QUIC from the WebRTC media
@@ -1168,7 +1174,7 @@ impl Server {
 		if let Some(secret) = &config.reset.secret {
 			let secret = crate::secret::Secret::read(secret).map_err(Error::ResetSecret)?;
 			#[cfg(any(feature = "_relay", test))]
-			let secret = match &config.reset.label {
+			let secret = match &relay.reset_label {
 				Some(label) => secret.derive(&provider, label)?,
 				None => secret,
 			};
@@ -1258,7 +1264,7 @@ impl Server {
 		.map_err(endpoint_error)?;
 		super::demux::attach(&listener, &quic);
 		#[cfg(any(feature = "_relay", test))]
-		let per_source = config
+		let per_source = relay
 			.pre_handshake
 			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get()), None));
 		#[cfg(not(any(feature = "_relay", test)))]

@@ -455,7 +455,7 @@ async fn only_peers_publish_under_the_stats_prefix() {
 #[tokio::test(start_paused = true)]
 async fn a_root_reads_its_own_stats() {
 	let mut options = with_stats();
-	options.stats.roots = true;
+	options.stats.roots = Some(true);
 	let registry = &mut options.stats_registry;
 	let direct = registry.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
 	let mounted = registry.track_excluded_egress("a/.stats".parse().unwrap(), Tier::default());
@@ -589,7 +589,7 @@ async fn cluster_settings_reach_the_shared_origin() {
 	assert!(!default.standby);
 	assert_eq!(default.max_hops.get(), 32);
 	let set = Config {
-		standby: true,
+		standby: Some(true),
 		max_hops: Some(6),
 		..Default::default()
 	};
@@ -1091,7 +1091,7 @@ fn peer_scope_refusals() {
 			connect: vec![serde_json::from_str(tunnels).unwrap()],
 			..Default::default()
 		});
-		options.kixel.enabled = kixel;
+		options.kixel.enabled = Some(kixel);
 		let err = Cluster::new(options).err().map(|err| format!("{err:#}"));
 		assert_eq!(err.is_none(), taken, "{err:?}");
 		assert!(err.is_none_or(|err| err.contains("--kixel")));
@@ -1482,7 +1482,7 @@ async fn lan_startup_names_what_is_missing() {
 		let config = Config {
 			node: node.map(str::to_owned),
 			lan: LanConfig {
-				enabled: true,
+				enabled: Some(true),
 				..Default::default()
 			},
 			..Default::default()

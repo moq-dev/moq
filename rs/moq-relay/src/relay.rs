@@ -166,7 +166,7 @@ impl Relay {
 			https: https_hooks,
 		} = resolved;
 		config.quic = quic;
-		config.listen.cids = listen_cids;
+		config.listen.config.cids = listen_cids;
 		let drain_timeout = config.drain_timeout();
 		// The name this relay reports in every auth request: the stats node label,
 		// else the cluster node URL, else nothing.
@@ -195,7 +195,7 @@ impl Relay {
 		let (mut shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
 		shutdown_trigger.cluster = cluster_shutdown.map(|peers| peers.with_external(&shutdown));
 		let peer_shutdown = shutdown_trigger.cluster.as_ref().unwrap_or(&shutdown);
-		let handshake_timeout = config.listen.resolved_timeout()?;
+		let handshake_timeout = config.listen.config.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
 		// every listener below takes in place of binding its own.
@@ -207,7 +207,7 @@ impl Relay {
 
 		// Load once for all workers and streams, leaving plaintext-only configurations
 		// intact for the server to reject unused TLS settings.
-		let mut listen = config.listen.clone();
+		let mut listen = config.listen.config.clone();
 		if let Some(generated) = &https_hooks.generated {
 			// Already generated, and HTTPS serves it even with no TLS listener here.
 			listen.tls.generate.clear();
@@ -223,6 +223,13 @@ impl Relay {
 			.transpose()
 			.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
 
+		// A relay keeps the moq-transport object state it forwards across a moq-lite hop to
+		// another relay. Only negotiated when both sides offer it, so other peers never see it.
+		let relay = moq_tokio::server::Relay {
+			ietf: true,
+			..Default::default()
+		};
+
 		// Every port that takes MoQ sessions takes links too.
 		let link = config.kixel.listen(
 			config.quic.resolve().receive_window,
@@ -237,6 +244,8 @@ impl Relay {
 			Some(worker) if !io_uring => {
 				let mut server = moq_tokio::server::Config::default();
 				server.listen = listen.clone();
+				server.routing = config.listen.routing.clone();
+				server.relay = relay.clone();
 				server.tls = served.clone();
 				server.implementation = Some(implementation.clone());
 				server.quic = config.quic.clone();
@@ -249,6 +258,7 @@ impl Relay {
 						"failed to start the QUIC workers at {}",
 						config
 							.listen
+							.config
 							.bind
 							.clone()
 							.unwrap_or(moq_tokio::listen::Bind::Addr(moq_tokio::server::DEFAULT_BIND))
@@ -268,6 +278,8 @@ impl Relay {
 			Some(worker) if io_uring => {
 				let mut server = moq_tokio::server::Config::default();
 				server.listen = listen.clone();
+				server.routing = config.listen.routing.clone();
+				server.relay = relay.clone();
 				server.quic = config.quic.clone();
 				server.tls = served.clone();
 				server.implementation = Some(implementation.clone());
@@ -295,6 +307,8 @@ impl Relay {
 			server_config.streams.unix = sockets.unix(crate::handoff::Role::Unix, path)?;
 		}
 		server_config.listen = listen;
+		server_config.routing = config.listen.routing.clone();
+		server_config.relay = relay;
 		server_config.tls = served;
 		server_config.implementation = Some(implementation.clone());
 		server_config.quic = config.quic.clone();
@@ -311,11 +325,12 @@ impl Relay {
 		let peers = match config
 			.cluster
 			.listen
-			.server(&config.listen, cluster_provider, cluster_cids)
+			.server(&config.listen.config, cluster_provider, cluster_cids)
 		{
-			Some((listen, tls)) => {
+			Some((listen, tls, relay)) => {
 				let mut peers = moq_tokio::server::Config::default();
 				peers.listen = listen;
+				peers.relay = relay;
 				peers.implementation = Some(implementation.clone());
 				peers.quic = config.quic.clone();
 				peers.admission = peer_shutdown.admission.clone();
@@ -424,7 +439,8 @@ impl Relay {
 		};
 		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen)?
+			.with_listen(&config.listen.config)?
+			.with_ietf()
 			.with_implementation(implementation)
 			.with_hooks(https_hooks)
 			.with_quic(&config.quic)
@@ -1306,7 +1322,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_stop_during_startup_skips_readiness() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
 		let ready = relay.ready();
@@ -1319,7 +1335,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_startup_failure_reaches_the_waiter() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let ready = relay.ready();
 		let running = tokio::spawn(crate::task::boxed(relay.run()));
@@ -1364,7 +1380,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_critical_failure_stops_the_relay() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
 		relay.cluster().shared.critical.fail(anyhow::anyhow!("injected"));
@@ -1378,7 +1394,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_cluster_driver_panic_stops_the_relay() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
 		relay.driver.as_mut().expect("driver").inject_panic("origin driver");

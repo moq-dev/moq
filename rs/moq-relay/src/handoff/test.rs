@@ -152,7 +152,7 @@ async fn replace(new: &Cluster) -> (Old, Handoff) {
 /// A cluster that takes tunnels if `kixel` says so.
 fn cluster(kixel: bool) -> Cluster {
 	let mut options = crate::cluster::Options::new(Default::default());
-	options.kixel.enabled = kixel;
+	options.kixel.enabled = Some(kixel);
 	Cluster::spawn(options).unwrap()
 }
 

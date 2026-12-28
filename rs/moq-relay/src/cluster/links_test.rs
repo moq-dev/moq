@@ -197,9 +197,9 @@ impl Net {
 		let mut set = Options::new(config).with_cache(cache.init().unwrap());
 		set.sim = Some(moq_tokio::client::Sim::Host(self.network.host(addr.ip())));
 		set.shutdown = Some(observer.clone());
-		set.kixel.enabled = true;
+		set.kixel.enabled = Some(true);
 		options(&mut set);
-		let lan = set.config.lan.enabled;
+		let lan = set.config.lan.enabled();
 
 		let (cluster, driver) = Cluster::new(set).unwrap();
 		sim::spawn(async move { driver.run().await.expect("cluster driver failed") });
@@ -853,7 +853,7 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 	run(|| async {
 		for secret in [None, Some("shared")] {
 			let lan = LanConfig {
-				enabled: true,
+				enabled: Some(true),
 				secret: secret.map(Into::into),
 				..Default::default()
 			};
@@ -1749,7 +1749,7 @@ fn relays_speak_moq_lite_unless_both_take_links() {
 			let set = |links: bool| {
 				move |options: &mut Options| {
 					options.kixel = Default::default();
-					options.kixel.enabled |= links;
+					options.kixel.enabled = links.then_some(true);
 				}
 			};
 			let b = net.relay_with(vec![], set(accepts)).await;
@@ -1781,7 +1781,7 @@ fn a_reader_fails_over_between_links_and_moq_lite() {
 			let source = net.relay(vec![]).await;
 			source.authority.grant("relay", all());
 			let linking = net.relay(vec![source.peer("relay")]).await;
-			let older = |options: &mut Options| options.kixel.enabled = false;
+			let older = |options: &mut Options| options.kixel.enabled = Some(false);
 			let plain = net.relay_with(vec![source.peer("relay")], older).await;
 			let (first, second) = match links_first {
 				true => (&linking, &plain),

@@ -40,8 +40,17 @@ pub struct Config {
 	/// NUMA machine with the cores to itself. It is off by default because every
 	/// process pins its workers to the same first cores: two relays, or a relay
 	/// limited to fewer CPUs than the host has, would crowd onto those cores.
-	#[usage(long = "runtime-pin", env = "MOQ_RUNTIME_PIN", setting = "runtime.pin", bool_value)]
-	pub pin: bool,
+	#[usage(
+		long = "runtime-pin",
+		env = "MOQ_RUNTIME_PIN",
+		setting = "runtime.pin",
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
+	)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pin: Option<bool>,
 
 	/// Drive the QUIC workers with io_uring instead of tokio.
 	///
@@ -56,9 +65,13 @@ pub struct Config {
 		long = "runtime-io-uring",
 		env = "MOQ_RUNTIME_IO_URING",
 		setting = "runtime.io_uring",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub io_uring: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub io_uring: Option<bool>,
 }
 
 /// Where the relay serves QUIC, as `runtime.workers` spells it.
@@ -135,13 +148,13 @@ impl Config {
 			Workers::Auto => moq_tokio::worker::Config::auto(),
 			Workers::Count(count) => moq_tokio::worker::Config::new(count),
 		};
-		config.pin = self.pin;
+		config.pin = self.pin.unwrap_or_default();
 		Some(config)
 	}
 
 	/// Whether the workers should run on io_uring instead of tokio.
 	pub fn io_uring(&self) -> bool {
-		self.io_uring
+		self.io_uring.unwrap_or_default()
 	}
 }
 

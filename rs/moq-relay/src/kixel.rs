@@ -36,15 +36,19 @@ use crate::{Size, auth, cluster::Scoped, connection::Session};
 pub struct Config {
 	/// Carry 1:1 byte-stream tunnels and datagram flows, and tracks pushed to a listener, over kixel
 	/// links on every listener and to every cluster peer, which carry MoQ sessions too. Off by
-	/// default: the protocol is a draft that changes between releases. Boolean flag: pass `--kixel` (or `=true` / `=false`).
+	/// default: the protocol is a draft that changes between releases.
 	#[usage(
 		name = "kixel",
 		long = "kixel",
 		env = "MOQ_KIXEL",
 		setting = "kixel.enabled",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub enabled: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub enabled: Option<bool>,
 
 	/// What this relay says of itself on the tunnels it dials for itself, as an auth server's
 	/// `metadata` does of a client on theirs. At most 64 entries and 4,096 bytes of keys and
@@ -268,10 +272,15 @@ impl Peer {
 }
 
 impl Config {
+	/// Whether links are on.
+	fn enabled(&self) -> bool {
+		self.enabled.unwrap_or_default()
+	}
+
 	/// Refuse limits or metadata no tunnel could run with, and metadata nothing would say.
 	pub(crate) fn check(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.enabled || self.metadata.is_empty(),
+			self.enabled() || self.metadata.is_empty(),
 			"[kixel.metadata] requires --kixel=true"
 		);
 		self.resolve().map(drop)
@@ -287,7 +296,7 @@ impl Config {
 
 	/// How the listeners take links, or `None` while this is off; see [`Resolved::listen`].
 	pub(crate) fn listen(&self, client: u64, peer: NonZeroU64) -> anyhow::Result<Option<moq_tokio::link::Config>> {
-		match self.enabled {
+		match self.enabled() {
 			true => Ok(Some(self.resolve()?.listen(client, peer))),
 			false => Ok(None),
 		}
@@ -344,7 +353,7 @@ impl Tunnels {
 		implementation: Option<&str>,
 	) -> anyhow::Result<Option<(Self, impl Future<Output = ()> + Send + 'static)>> {
 		config.check()?;
-		if !config.enabled {
+		if !config.enabled() {
 			return Ok(None);
 		}
 		let mut resolved = config.resolve()?;

@@ -4,6 +4,18 @@ How to update your invocation and config for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### `--listen-lb-*` and `--listen-preferred-*` are removed ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`--listen-lb-id`, `--listen-lb-nonce`, `--listen-lb-forward-bind`, `--listen-lb-forward-key`, `--listen-lb-forward-peers`, `--listen-preferred-v4`, and `--listen-preferred-v6` are unknown flags, and their `MOQ_LISTEN_LB_*` and `MOQ_LISTEN_PREFERRED_*` variables stop startup.
+They serve a fleet sharing one address: run `moq-relay`, which keeps them, and point `moq --connect` at it.
+
+### Every boolean flag is `--flag[=BOOL]` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`--flag` and `--flag=true` turn it on, and `--flag=false` turns it off, for every boolean flag.
+Switches such as `fetch --json` now read an attached value; any value but `true` or `false` is refused.
+A separate word is never read as the value: write `--flag=false`, not `--flag false`.
+`MOQ_CLUSTER_LAN` and `MOQ_CLUSTER_STANDBY` also take only `true` or `false` now: any other value, such as `1`, `0`, `yes`, or empty, stops startup.
+
 ### `moq auth` writes bare prefixes
 
 Upgrade readers to at least 0.22 before deploying 0.23 writers. `generate`, `sign`,

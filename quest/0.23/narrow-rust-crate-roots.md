@@ -46,5 +46,4 @@ Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` 
 
 ## Related
 
-- [Clean up relay CLI flags](/quest/0.23/cli-relay-flag-cleanup.md) - companion `0.23` relay config cleanup
 - [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

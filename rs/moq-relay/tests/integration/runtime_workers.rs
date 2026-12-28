@@ -19,8 +19,8 @@ const SUBSCRIBERS: usize = 4;
 /// Use one generated identity per listener without a certificate watcher.
 fn config(workers: Workers) -> Config {
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.runtime.workers = workers;
 	config
@@ -140,7 +140,7 @@ async fn serve_and_share_one_origin(workers: Workers) {
 async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = config(Workers::Auto);
-	config.listen.lb.id = Some("ab".parse().unwrap());
+	config.listen.routing.lb.id = Some("ab".parse().unwrap());
 
 	let mut counted = config.clone();
 	counted.runtime.workers = Workers::Count(std::num::NonZeroU16::MIN);

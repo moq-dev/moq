@@ -4,6 +4,18 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### QUIC-LB and preferred addresses are `listen::Routing` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`listen::Config` and `listen::Resolved` no longer carry `lb`, `preferred_v4`, or `preferred_v6`, so a binary flattening `listen::Config` no longer takes `--listen-lb-*` or `--listen-preferred-*`.
+Only servers sharing one address need them. Flatten `listen::Routing` beside it to keep them, and pass both:
+
+```rust
+let mut server = moq_tokio::server::Config::default();
+server.listen = listen;
+server.routing = routing;
+let server = server.init()?;
+```
+
 ### Watch connection changes and sample one session ([#14761](https://github.com/moq-dev/moq/pull/14761))
 
 Replace `Monitor::state_changed(after)` and `Observation::revision` with a cursor from

@@ -244,21 +244,21 @@ async fn qmux(scheme: &'static str) {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let mut config = crate::relay_config();
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	let addr = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
 	#[cfg(unix)]
 	let dir = tempfile::tempdir_in("/tmp").unwrap();
 	match scheme {
 		#[cfg(unix)]
-		"unix" => config.listen.unix.bind = Some(dir.path().join("relay.sock")),
+		"unix" => config.listen.config.unix.bind = Some(dir.path().join("relay.sock")),
 		"ws" => {
-			config.web.ws = true;
+			config.web.ws = Some(true);
 			config.web.http.listen = addr;
 		}
 		_ => {
-			config.listen.tcp.bind = addr;
-			config.listen.tcp.tls = Some(scheme == "tls");
+			config.listen.config.tcp.bind = addr;
+			config.listen.config.tcp.tls = Some(scheme == "tls");
 		}
 	}
 	let mut relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
@@ -464,8 +464,8 @@ mod uring {
 		let mut config: Config = crate::peer_limits::config(dir.path());
 		config.quic.max_streams = None;
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 		let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();
 		let mut admissions = relay.admissions().expect("embedded auth");

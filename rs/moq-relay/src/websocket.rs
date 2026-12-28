@@ -469,9 +469,9 @@ mod tests {
 	#[tokio::test]
 	async fn upgrade_rejects_authority_smuggling() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
-		config.web.ws = true;
+		config.web.ws = Some(true);
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let addr = relay.web_addrs().http.unwrap();

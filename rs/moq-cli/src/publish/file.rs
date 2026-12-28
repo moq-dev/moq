@@ -198,7 +198,7 @@ impl Files {
 		Ok(Self {
 			video,
 			audio,
-			demand: args.demand,
+			demand: args.demand.unwrap_or_default(),
 		})
 	}
 
@@ -207,7 +207,7 @@ impl Files {
 		let source = Pictures::Test(testsrc::Pictures::new(args)?);
 		let mut config = config(&source);
 		config.bitrate = args.bitrate.map(moq_net::bandwidth::Rate::from_bps);
-		let video = Video::new(source, config, args.demand, bandwidth.clone());
+		let video = Video::new(source, config, args.demand.unwrap_or_default(), bandwidth.clone());
 		let audio = (args.audio != Mode::Off).then(|| {
 			let mut audio = Audio::new(Samples::Test(Tone::new(args)), bandwidth);
 			audio.on_demand = args.audio == Mode::Demand;
@@ -216,7 +216,7 @@ impl Files {
 		Ok(Self {
 			video: Some(video),
 			audio,
-			demand: args.demand,
+			demand: args.demand.unwrap_or_default(),
 		})
 	}
 
@@ -328,14 +328,14 @@ impl Video {
 			y4m::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let source = Pictures::File {
 			reader,
-			looping: args.looping,
+			looping: args.looping.unwrap_or_default(),
 		};
 		let mut config = config(&source);
 		config.bitrate = args.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		config.codec = args.encode.codec.into();
 		config.backend = args.encode.backend();
 		config.device = crate::device(&args.encode.vaapi_device, &args.encode.v4l2_encoder);
-		let mut video = Self::new(source, config, args.demand, bandwidth);
+		let mut video = Self::new(source, config, args.demand.unwrap_or_default(), bandwidth);
 		video.renditions = args.encode.renditions.clone();
 		video.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 		Ok(video)
@@ -448,7 +448,7 @@ impl Audio {
 			wav::Reader::new(BufReader::new(file)).with_context(|| format!("failed to read {}", path.display()))?;
 		let source = Samples::File {
 			reader,
-			looping: args.looping,
+			looping: args.looping.unwrap_or_default(),
 		};
 		let mut audio = Self::new(source, bandwidth);
 		audio.options.config.kind = Some(args.audio_kind.into());

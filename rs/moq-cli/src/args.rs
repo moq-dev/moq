@@ -340,7 +340,7 @@ impl Invocation {
 				testsrc.validate()?;
 			}
 			if let Command::Import(import) = command
-				&& import.report
+				&& import.report.unwrap_or_default()
 				&& let Some(reason) = import.source.catalog_refusal()
 			{
 				anyhow::bail!("--report names a track in the catalog the import builds, but {reason}");
@@ -449,7 +449,7 @@ impl Invocation {
 			if let Some(sink) = export.sink.ignores_shared_selection()
 				&& let Some(flag) = export.select.flag()
 			{
-				if matches!(&export.sink, ExportSink::Ts(ts) if !ts.passthrough) {
+				if matches!(&export.sink, ExportSink::Ts(ts) if !ts.passthrough.unwrap_or_default()) {
 					anyhow::bail!("`export ts` takes --track after ts instead of {flag}");
 				}
 				anyhow::bail!("`export {sink}` can't select renditions; remove {flag}");
@@ -500,7 +500,6 @@ fn parse_error(
 	let mut flags = spec.root.flags.to_vec();
 	for flag in &mut flags {
 		let name = flag.flag.longs.first().copied().unwrap_or_default();
-		flag.hide |= name.starts_with("listen-lb-") || name.starts_with("listen-preferred-");
 		if matches!(
 			&err,
 			usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }
@@ -641,7 +640,7 @@ impl MoqSide {
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.
 	pub fn lan(&self) -> bool {
-		self.cluster.lan.enabled
+		self.cluster.lan.enabled()
 	}
 
 	/// The server to bind, which the LAN mesh shares with ordinary clients.
@@ -905,8 +904,8 @@ pub struct Import {
 
 	/// Name a media report track in the catalog's `stats` section and fill it with what each
 	/// track has written, about once a second while subscribed. Available on media imports that build a catalog.
-	#[usage(long)]
-	pub report: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub report: Option<bool>,
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
@@ -997,9 +996,11 @@ impl ImportSource {
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {
 			Self::H264 => PublishFormat::H264,
-			Self::Fmp4(args) => PublishFormat::Fmp4 { cmaf: args.cmaf },
+			Self::Fmp4(args) => PublishFormat::Fmp4 {
+				cmaf: args.cmaf.unwrap_or_default(),
+			},
 			Self::Mp4 => PublishFormat::Mp4,
-			Self::Ts(args) if args.passthrough => PublishFormat::TsPassthrough {
+			Self::Ts(args) if args.passthrough.unwrap_or_default() => PublishFormat::TsPassthrough {
 				pcr_pid: args.pcr_pid.map(|pid| pid.0),
 			},
 			Self::Ts(args) => PublishFormat::Ts {
@@ -1040,7 +1041,7 @@ impl ImportSource {
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => Some("`import capture` has no clean end"),
-			Self::Raw(raw) if raw.looping => Some("`import raw --loop` has no clean end"),
+			Self::Raw(raw) if raw.looping.unwrap_or_default() => Some("`import raw --loop` has no clean end"),
 			Self::Testsrc(testsrc) if testsrc.duration.is_none() => {
 				Some("`import testsrc` without `--duration` has no clean end")
 			}
@@ -1065,8 +1066,8 @@ impl ImportSource {
 pub struct Fmp4Import {
 	/// Publish each fragment whole as CMAF instead of splitting it into one frame per sample.
 	/// Keeps the source's exact sample timing, but every player has to parse ISO BMFF.
-	#[usage(long)]
-	pub cmaf: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub cmaf: Option<bool>,
 }
 
 /// The MPEG-TS stdin container: which programs of a multiplex to publish.
@@ -1082,8 +1083,8 @@ pub struct TsImport {
 	/// Publish the multiplex whole instead of demultiplexing it: every 188-byte packet verbatim,
 	/// on one track the catalog's `mpegts` section names. Scrambled streams, private PIDs, and the
 	/// PSI and SI ride through as authored. Bytes before the first group are dropped.
-	#[usage(long, conflicts = "--program")]
-	pub passthrough: bool,
+	#[usage(long, conflicts = "--program", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 
 	/// Pace `--passthrough` on this PID's PCR rather than the `PCR_PID` of the PAT's first
 	/// program. Decimal, or hex with `0x`.
@@ -1346,8 +1347,8 @@ impl ExportSink {
 			Self::Ts(args) => ExportMode::Ts {
 				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
-				stitch: args.stitch,
-				mode: if args.passthrough {
+				stitch: args.stitch.unwrap_or_default(),
+				mode: if args.passthrough.unwrap_or_default() {
 					TsMode::Passthrough {
 						rtp: args.rtp.clone().map(|destination| RtpArgs {
 							destination,
@@ -1482,8 +1483,8 @@ pub struct Transport {
 
 	/// Follow another publisher identity that replaces the broadcast, as a full program switch:
 	/// a new PMT from its catalog, flagged as a break on every PID.
-	#[usage(long)]
-	pub stitch: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub stitch: Option<bool>,
 
 	/// Subscribe to matching streams. Repeat for a union. By default take all video and data
 	/// and automatically selectable audio. Only a name, language or PID selects opt-in audio.
@@ -1511,8 +1512,8 @@ pub struct Transport {
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
 	/// packets verbatim from its first group, behind added packets that declare the
 	/// seam on each PID buffered across it.
-	#[usage(long, conflicts("--mux-rate"))]
-	pub passthrough: bool,
+	#[usage(long, conflicts("--mux-rate"), value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub passthrough: Option<bool>,
 
 	/// Send `--passthrough`'s multiplex as RTP (RFC 2250) to `udp://HOST:PORT` instead of
 	/// stdout, for an SMPTE ST 2022-7 pair: seven packets a datagram, numbered and stamped by

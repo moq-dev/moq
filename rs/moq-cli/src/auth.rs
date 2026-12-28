@@ -22,7 +22,8 @@ impl Args {
 	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
 		if let Command::Sign {
-			legacy_unbounded: true, ..
+			legacy_unbounded: Some(_),
+			..
 		} = &self.command
 		{
 			found.flag("--unbounded", None, "--ttl");
@@ -307,8 +308,8 @@ enum Command {
 		id: Option<String>,
 
 		/// The released flag that wrote no `exp`.
-		#[usage(name = "unbounded", long = "unbounded", hide = true)]
-		legacy_unbounded: bool,
+		#[usage(name = "unbounded", long = "unbounded", hide = true, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+		legacy_unbounded: Option<bool>,
 	},
 
 	/// Answer a relay's auth requests with keys, public rules, an mTLS grant, tiers, and session limits.

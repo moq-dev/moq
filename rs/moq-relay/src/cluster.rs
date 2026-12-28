@@ -295,7 +295,7 @@ impl Cluster {
 		}
 		// A relay carries every peer's traffic to every other (moq-lite-07).
 		origin_config.proxy = true;
-		origin_config.standby = config.standby;
+		origin_config.standby = config.standby.unwrap_or_default();
 		let (origin, driver) = origin::Producer::new(origin_config);
 		let inspection = driver.inspection();
 		work.push(Child::new("origin driver", async move {

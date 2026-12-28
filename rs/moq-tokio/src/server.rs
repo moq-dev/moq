@@ -125,19 +125,16 @@ impl crate::listen::Config {
 		}
 	}
 
-	/// The moq-net server every listener accepts sessions with: its versions, the
-	/// extensions its SETUP offers, and its accept deadline.
+	/// The moq-net server every listener accepts sessions with: its versions
+	/// and its accept deadline.
 	///
 	/// [`server::Config::server`](Config::server) adds what no flag or file can set.
 	///
 	/// Refuses a zero timeout, as [`resolved_timeout`](Self::resolved_timeout) does.
 	pub fn server(&self) -> crate::Result<moq_net::Server> {
-		let server = moq_net::Server::new()
+		Ok(moq_net::Server::new()
 			.with_timeout(self.resolved_timeout()?)
-			.with_versions(self.versions());
-		#[cfg(feature = "_relay")]
-		let server = server.with_ietf(self.ietf);
-		Ok(server)
+			.with_versions(self.versions()))
 	}
 
 	/// Whether a QUIC, TCP, or Unix bind is explicitly configured.
@@ -247,6 +244,13 @@ pub struct Config {
 	/// The accept side of the endpoint: what to listen on and how to be trusted.
 	pub listen: crate::listen::Config,
 
+	/// How clients keep reaching this server when others share its address.
+	pub routing: crate::listen::Routing,
+
+	/// What only moq-relay's own listeners set, via the private `_relay` feature.
+	#[cfg(any(feature = "_relay", test))]
+	pub relay: Relay,
+
 	/// QUIC socket and transport settings, shared with [`crate::Client`].
 	pub quic: crate::quic::Config,
 
@@ -280,6 +284,31 @@ pub struct Config {
 	/// a UDP socket. For tests on `kio::clock::sim`; see [`crate::quic::driver::sim`].
 	#[cfg(feature = "test-support")]
 	pub sim: Option<crate::quic::driver::sim::Host>,
+}
+
+/// The settings of moq-relay's own listeners, for [`Config::relay`].
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Debug, Default)]
+pub struct Relay {
+	/// Offer the `ietf` extension on moq-lite-07.
+	#[cfg(feature = "_relay")]
+	pub ietf: bool,
+
+	/// Admission policy applied before a QUIC TLS handshake, or `None` for the public backlog.
+	pub pre_handshake: Option<PreHandshake>,
+
+	/// The role of this listener among those configured with the same
+	/// [`reset.secret`](crate::listen::Reset::secret), or `None` for the secret's own key.
+	pub reset_label: Option<String>,
+}
+
+/// Bounds work that an untrusted QUIC source can hold before TLS completes.
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreHandshake {
+	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
+	/// IPv6 /64 prefix.
+	pub max_per_source: std::num::NonZeroUsize,
 }
 
 /// Stream listeners bound outside the [`Server`], for [`Config::streams`]: the
@@ -326,6 +355,10 @@ impl Config {
 		if let Some(implementation) = &self.implementation {
 			server = server.with_implementation(implementation);
 		}
+		#[cfg(feature = "_relay")]
+		{
+			server = server.with_ietf(self.relay.ietf);
+		}
 		Ok(server)
 	}
 
@@ -345,6 +378,9 @@ impl Config {
 	pub(crate) fn worker(&self) -> Self {
 		Self {
 			listen: self.listen.clone(),
+			routing: self.routing.clone(),
+			#[cfg(any(feature = "_relay", test))]
+			relay: self.relay.clone(),
 			tls: self.tls.clone(),
 			implementation: self.implementation.clone(),
 			#[cfg(feature = "test-support")]
@@ -401,6 +437,7 @@ impl Server {
 		// Refuse here rather than in `init`, so a caller that skipped its own check
 		// can't reach a listener that quietly ignored half of what it was given.
 		let mut deprecated = config.listen.deprecated();
+		deprecated.extend(config.routing.deprecated());
 		deprecated.extend(config.quic.deprecated());
 		if !deprecated.is_empty() {
 			return Err(Error::Deprecated(deprecated));
@@ -417,6 +454,12 @@ impl Server {
 			config.listen.tcp.tls = Some(config.listen.tcp.tls.unwrap_or(has_tls_identity));
 		}
 		config.listen.validate()?;
+		config.routing.validate()?;
+		if config.listen.cids.is_some() && config.routing.lb.id.is_some() {
+			return Err(Error::NoBackend(
+				"listen.cids cannot be combined with --listen-lb-id, which encodes its own connection IDs",
+			));
+		}
 
 		// Build a QUIC backend when `--listen` is set, or when nothing else
 		// is (the default). A stream-only server (`--listen-unix-bind` with no
@@ -430,6 +473,7 @@ impl Server {
 		let stream_only = parts.quic() && !build_quic;
 		if stream_only {
 			config.listen.validate_stream_only()?;
+			config.routing.validate_stream_only()?;
 			// The QUIC backend and a `tls://` listener verify client certificates; the
 			// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
 			// server with neither would ignore client authentication.
@@ -454,6 +498,9 @@ impl Server {
 		let Config {
 			admission,
 			listen: config,
+			routing,
+			#[cfg(any(feature = "_relay", test))]
+			relay,
 			quic,
 			#[cfg(feature = "_kixel")]
 			link,
@@ -497,6 +544,9 @@ impl Server {
 			.then(|| {
 				crate::quic::Server::new(crate::quic::Options {
 					config: config.clone(),
+					routing: routing.clone(),
+					#[cfg(any(feature = "_relay", test))]
+					relay: relay.clone(),
 					// Every qmux session this server accepts starts at the same windows.
 					quic: resolved.clone(),
 					alpns: protocols.alpns(),

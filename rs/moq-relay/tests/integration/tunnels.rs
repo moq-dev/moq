@@ -45,14 +45,14 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = crate::certificate(dir.path());
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tcp.tls = Some(false);
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
-	config.web.ws = true;
-	config.kixel.enabled = true;
+	config.web.ws = Some(true);
+	config.kixel.enabled = Some(true);
 	set(&mut config);
 	let relay = Relay::builder(config).with_implementation("edge/1");
 	let mut relay = relay.load().await.expect("load relay").with_signals(false);
@@ -360,8 +360,8 @@ async fn tunnels_and_pushes_cross_every_transport() {
 #[cfg(uring)]
 fn io_uring(config: &mut Config) {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 }
 
 #[cfg(uring)]

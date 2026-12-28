@@ -5,7 +5,7 @@ async fn capped_grant_requires_a_metered_connection() {
 	kio::clock::host_time();
 	let mut config = Config::default();
 	config.http.listen = Some("127.0.0.1:0".parse().unwrap());
-	config.ws = true;
+	config.ws = Some(true);
 	let (auth, mut admissions) = crate::auth::Auth::embedded("test");
 	let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 		.build()

@@ -1010,7 +1010,7 @@ mod tests {
 	async fn pending_admission_holds_drain() {
 		use futures_util::FutureExt;
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
@@ -1041,10 +1041,10 @@ mod tests {
 	async fn withheld_websocket_setup_ends_at_the_deadline() {
 		let window = Duration::from_secs(1);
 		let mut config = crate::Config::default();
-		config.listen.timeout = Some(moq_tokio::cli::Bound::NONE);
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
-		config.web.ws = true;
+		config.listen.config.timeout = Some(moq_tokio::cli::Bound::NONE);
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
+		config.web.ws = Some(true);
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		config.drain_timeout = Some((window).into());
@@ -1076,7 +1076,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn embedder_admission_holds_drain() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
 		let active = relay.shutdown().admission().enter().unwrap();
@@ -1112,7 +1112,7 @@ mod tests {
 	async fn pending_admission_is_abandoned_at_the_deadline() {
 		let window = Duration::from_secs(1);
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some((window).into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
@@ -1147,7 +1147,7 @@ mod tests {
 	#[tokio::test]
 	async fn pending_admission_receives_goaway_after_drain_starts() {
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();

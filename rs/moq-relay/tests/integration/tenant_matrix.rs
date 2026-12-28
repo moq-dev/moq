@@ -130,8 +130,8 @@ async fn start(io_uring: bool) -> Running {
 	config.auth.url = Some(tenants.spawn().await);
 	if io_uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 	}
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let quic = relay.quic_addr().expect("quic listener bound");

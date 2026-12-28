@@ -20,10 +20,10 @@ async fn spawn_relay(
 ) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = crate::relay_config();
-	config.kixel.enabled = linked;
-	config.listen.version = vec!["moq-lite-07".parse().expect("lite-07")];
-	config.connect.version = config.listen.version.clone();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
+	config.kixel.enabled = Some(linked);
+	config.listen.config.version = vec!["moq-lite-07".parse().expect("lite-07")];
+	config.connect.version = config.listen.config.version.clone();
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
 	set(&mut config);
 	let mut relay = Relay::builder(config);
 	if let Some(name) = name {

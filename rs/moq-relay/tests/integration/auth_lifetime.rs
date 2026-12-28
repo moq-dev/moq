@@ -262,7 +262,7 @@ async fn spawn_ws_relay_with(
 	let _ = rind_rustls::default_provider().install_default();
 
 	let mut web_config = web::Config::default();
-	web_config.ws = true;
+	web_config.ws = Some(true);
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	let listen = moq_tokio::listen::Config::default();
 	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
@@ -1549,8 +1549,8 @@ async fn the_cluster_listener_requires_a_certificate() {
 	.expect("write key");
 
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.cert = vec![cert];
 	config.cluster.listen.key = vec![cert_key];
@@ -1847,7 +1847,7 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 	let _ = rind_rustls::default_provider().install_default();
 	let config = || {
 		let mut config = Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 		// The sessions are gone by the time the trigger fires; no need to wait out the default window.
 		config.drain_timeout = Some((Duration::from_millis(100)).into());
 		config
@@ -1888,8 +1888,8 @@ async fn connect_through_embedded_admission(
 ) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	config.listen.timeout = Some((timeout).into());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	config.listen.config.timeout = Some((timeout).into());
 	config.drain_timeout = Some((Duration::from_millis(100)).into());
 	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.tcp_addr().expect("TCP listener bound").port();

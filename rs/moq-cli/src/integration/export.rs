@@ -101,9 +101,9 @@ async fn relay() -> Relay {
 	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
+	config.listen.config.version = std::iter::once(LITE_07.parse().unwrap())
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.auth.public = vec![moq_auth::Prefix::all()];

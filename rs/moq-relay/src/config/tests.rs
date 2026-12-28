@@ -403,12 +403,131 @@ fn unusable_settings_are_refused() {
 	load("", &template).and_then(settle).unwrap();
 	// A nonce with no server id is only seen by the listener when a file sets it.
 	let listen = load("[listen.lb]\nnonce = 8\n", &[]).unwrap().listen;
-	let err = listen
-		.init(Default::default())
-		.err()
-		.expect("a nonce alone started")
-		.to_string();
+	let mut server = moq_tokio::server::Config::default();
+	server.listen = listen.config;
+	server.routing = listen.routing;
+	let err = server.init().err().expect("a nonce alone started").to_string();
 	assert!(err.contains("requires --listen-lb-id"), "{err}");
+}
+
+/// The `[listen]` halves share one section: the relay takes the flags `moq` does not, a file's
+/// keys reach the half that declares them, and a key neither declares is refused.
+#[test]
+fn listen_takes_both_halves() {
+	if !clean().isolate() {
+		return;
+	}
+	let args = [
+		"--listen=127.0.0.1:4443",
+		"--listen-lb-id=01",
+		"--listen-lb-nonce=8",
+		"--listen-lb-forward-bind=127.0.0.1:9000",
+		"--listen-lb-forward-key=forward.key",
+		"--listen-lb-forward-peers=peers.toml",
+		"--listen-preferred-v4=192.0.2.1:443",
+		"--listen-preferred-v6=[2001:db8::1]:443",
+	];
+	let file = r#"
+[listen]
+bind = "127.0.0.1:4443"
+preferred_v4 = "192.0.2.1:443"
+preferred_v6 = "[2001:db8::1]:443"
+[listen.lb]
+id = "01"
+nonce = 8
+[listen.lb.forward]
+bind = "127.0.0.1:9000"
+key = "forward.key"
+peers = "peers.toml"
+"#;
+	// The flags beside a file cross the merge's TOML round trip.
+	for config in [
+		load("", &args),
+		load("[listen]\ntimeout = '5s'", &args),
+		load(file, &[]),
+	] {
+		let listen = config.unwrap().listen;
+		assert!(listen.config.bind.is_some());
+		assert_eq!(listen.routing.preferred_v4, Some("192.0.2.1:443".parse().unwrap()));
+		assert_eq!(listen.routing.preferred_v6, Some("[2001:db8::1]:443".parse().unwrap()));
+		assert_eq!(listen.routing.lb.id, Some("01".parse().unwrap()));
+		assert_eq!(listen.routing.lb.nonce, Some(8));
+		let forward = &listen.routing.lb.forward;
+		assert_eq!(forward.bind, Some("127.0.0.1:9000".parse().unwrap()));
+		assert_eq!(forward.key.as_deref(), Some("forward.key".as_ref()));
+		assert_eq!(forward.peers.as_deref(), Some("peers.toml".as_ref()));
+	}
+	for (toml, key) in [
+		("[listen]\npreferred = '192.0.2.1:443'", "preferred"),
+		("[listen.lb]\nserver = '01'", "server"),
+	] {
+		let err = format!("{:#}", load(toml, &[]).unwrap_err());
+		assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+	}
+}
+
+/// A boolean variable is `true` or `false`, so a typo or `0` is refused rather than guessed at.
+#[test]
+fn boolean_variables_take_only_true_or_false() {
+	if !clean().set("MOQ_STATS_ROOTS", "false").set("MOQ_WEB_WS", "0").isolate() {
+		return;
+	}
+	let err = load("", &[]).unwrap_err();
+	assert!(format!("{err:?}").contains("--web-ws"), "{err:?}");
+	// A flag outranks its variable, so only the other one is read.
+	let config = load("", &["--web-ws"]).unwrap();
+	assert_eq!((config.web.ws, config.stats.roots), (Some(true), Some(false)));
+}
+
+/// Every boolean flag is `--flag[=BOOL]`: bare means true, only an attached value overrides
+/// it, and the next word stays the config file. `moq` holds its own to the same form.
+#[test]
+fn boolean_flags_share_one_form() {
+	if !clean().isolate() {
+		return;
+	}
+	let help = match Config::parse_and_merge(["moq-relay", "--help"]).unwrap() {
+		Parsed::Answer(help) => help,
+		Parsed::Run(_) => panic!("--help ran"),
+	};
+	let mut found = Vec::new();
+	for meta in spec().root.flags.iter().filter(|meta| !meta.builtin) {
+		let flag = meta.flag;
+		let name = format!("--{}", flag.longs[0]);
+		assert!(
+			flag.takes_value,
+			"{name} is a switch, so it renders apart from the rest"
+		);
+		if flag.default_missing != Some(b"true".as_slice()) {
+			continue;
+		}
+		assert!(meta.hide || help.contains(&format!("{name}[=BOOL]")), "{name}: {help}");
+		for spelling in [name.clone(), format!("{name}=true"), format!("{name}=false")] {
+			let args = [spelling.as_ref(), "relay.toml".as_ref()];
+			let cli = Cli::parse_from(&args).unwrap_or_else(|err| panic!("{spelling}: {err:?}"));
+			assert_eq!(cli.config.file.as_deref(), Some("relay.toml"), "{spelling}");
+		}
+		assert!(Cli::parse_from(&[format!("{name}=1").as_ref()]).is_err(), "{name}=1");
+		found.push(name);
+	}
+	for name in [
+		"--web-ws",
+		"--quic-gso",
+		"--quic-mtu-discovery",
+		"--connect-websocket-enabled",
+	] {
+		assert!(found.iter().any(|found| found == name), "{name} is not in {found:?}");
+	}
+
+	// Bare is true and `false` overrides, the default-on ones included.
+	let on = load("", &["--web-ws", "--quic-gso", "--cluster-standby"]).unwrap();
+	assert_eq!(
+		(on.web.ws, on.quic.gso, on.cluster.standby),
+		(Some(true), Some(true), Some(true))
+	);
+	let off = load("[web]\nws = true", &["--web-ws=false", "--quic-gso=false"]).unwrap();
+	assert_eq!((off.web.resolved_ws(), off.quic.gso), (false, Some(false)));
+	assert!(load("", &[]).unwrap().web.resolved_ws());
 }
 
 /// Released variables are refused together, even set to the old default, naming their replacements.
@@ -856,7 +975,7 @@ async fn cli_stats_build_without_an_interval() {
 		std::ffi::OsString::from("--stats-enabled"),
 	];
 	let config = Config::parse(args).expect("config load");
-	assert!(config.stats.enabled);
+	assert_eq!(config.stats.enabled, Some(true));
 	let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
 }
 
@@ -898,7 +1017,7 @@ fn the_config_can_be_embedded() {
 
 	assert_eq!(parsed.own.as_deref(), Some("mine"));
 	assert_eq!(
-		parsed.relay.listen.bind.map(|bind| bind.to_string()),
+		parsed.relay.listen.config.bind.map(|bind| bind.to_string()),
 		Some("[::]:4443".to_string()),
 		"the flattened relay config received its own flag"
 	);

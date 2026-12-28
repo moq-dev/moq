@@ -16,10 +16,10 @@ async fn a_whep_viewer_plays_a_publisher_on_its_own_port() {
 		Err(err) => panic!("io_uring worker setup failed: {err}"),
 	}
 	let mut config = moq_relay::test_config();
-	config.listen.bind = Some("[::]:0".parse().unwrap());
+	config.listen.config.bind = Some("[::]:0".parse().unwrap());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	let mut relay = moq_relay::TestRelay::start(config).await.unwrap();
 	let port = relay.quic.port();
 

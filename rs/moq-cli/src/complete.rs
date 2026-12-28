@@ -214,12 +214,12 @@ pub struct Args {
 	pub shell: ShellArg,
 
 	/// Write it where this shell looks for completions, instead of to stdout.
-	#[usage(long)]
-	pub install: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub install: Option<bool>,
 
 	/// Replace a file already at that path that this binary did not write.
-	#[usage(long, requires = "--install")]
-	pub force: bool,
+	#[usage(long, requires = "--install", value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub force: Option<bool>,
 }
 
 impl Args {
@@ -230,12 +230,12 @@ impl Args {
 	/// a script with a report on the end of it.
 	pub fn run(self) -> anyhow::Result<()> {
 		let shell = self.shell.into();
-		if !self.install {
+		if !self.install.unwrap_or_default() {
 			print!("{}", Cli::completion_script(shell));
 			return Ok(());
 		}
 
-		let on_foreign = match self.force {
+		let on_foreign = match self.force.unwrap_or_default() {
 			true => usage_rs::install::OnForeign::Overwrite,
 			false => usage_rs::install::OnForeign::Refuse,
 		};

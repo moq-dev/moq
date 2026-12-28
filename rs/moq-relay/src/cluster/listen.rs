@@ -126,13 +126,17 @@ impl Config {
 
 	/// The cluster listener's accept side and TLS policy, or `None` when unset: `public`'s
 	/// versions, timeout, and reset secret under a label of its own, with this address
-	/// and identity and none of its stream listeners, preferred addresses, or QUIC-LB encoding.
+	/// and identity and none of its stream listeners.
 	pub(crate) fn server(
 		&self,
 		public: &moq_tokio::listen::Config,
 		provider: Option<moq_tokio::crypto::Provider>,
 		cids: Option<moq_tokio::quic::Cids>,
-	) -> Option<(moq_tokio::listen::Config, moq_tokio::tls::Listen)> {
+	) -> Option<(
+		moq_tokio::listen::Config,
+		moq_tokio::tls::Listen,
+		moq_tokio::server::Relay,
+	)> {
 		let bind = self.bind.clone()?;
 		let mut listen = public.clone();
 		listen.bind = Some(bind);
@@ -141,18 +145,16 @@ impl Config {
 		{
 			listen.unix = Default::default();
 		}
-		listen.preferred_v4 = None;
-		listen.preferred_v6 = None;
-		listen.lb = Default::default();
 		listen.cids = cids;
-		// Its own reset key: neither port's tokens are valid for the other's connections.
-		// Extending the public label keeps the two apart whatever an embedder set.
-		let label = public.reset.label.as_deref().unwrap_or_default();
-		listen.reset.label = Some(format!("cluster{label}"));
-		listen.pre_handshake = Some(moq_tokio::listen::PreHandshake {
-			max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
-				.expect("cluster listener admission was validated"),
-		});
+		let relay = moq_tokio::server::Relay {
+			ietf: true,
+			// Its own reset key: neither port's tokens are valid for the other's connections.
+			reset_label: Some("cluster".to_string()),
+			pre_handshake: Some(moq_tokio::server::PreHandshake {
+				max_per_source: std::num::NonZeroUsize::new(self.max_handshakes_per_source)
+					.expect("cluster listener admission was validated"),
+			}),
+		};
 		listen.tls = Default::default();
 		let mut tls = moq_tokio::tls::Listen::default();
 		tls.provider = provider;
@@ -162,7 +164,7 @@ impl Config {
 			roots: self.root.clone(),
 			require: true,
 		};
-		Some((listen, tls))
+		Some((listen, tls, relay))
 	}
 }
 

@@ -11,9 +11,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn relay(name: &str, peers: Vec<Peer>, version: &str) -> (url::Url, Registry) {
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.version = vec!["moq-lite-07".parse().unwrap(), "moq-lite-06".parse().unwrap()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
+	config.listen.config.version = vec!["moq-lite-07".parse().unwrap(), "moq-lite-06".parse().unwrap()];
 	config.connect.tls.insecure = Some(true);
 	config.connect.websocket.enabled = Some(false);
 	config.connect.version = vec![version.parse().unwrap()];

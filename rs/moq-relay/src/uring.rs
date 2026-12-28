@@ -160,32 +160,30 @@ impl Workers {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
 		// A setting added to `listen` must be honored or refused here too. The TLS policy
-		// is loaded by `load_tls`, and the load balancer's nonce and forwarding need an
-		// id, refused below.
+		// is loaded by `load_tls`.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
 			timeout,
-			preferred_v4,
-			preferred_v6,
-			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
 			cids,
 			reset_secret,
 			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.server()?;
+		// Refuses a load balancer's nonce or forwarding without an id, which is refused below.
+		server.routing.validate()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
-			(preferred_v4.is_some(), "listen.preferred_v4"),
-			(preferred_v6.is_some(), "listen.preferred_v6"),
+			(server.routing.preferred_v4.is_some(), "listen.preferred_v4"),
+			(server.routing.preferred_v6.is_some(), "listen.preferred_v6"),
 		] {
 			anyhow::ensure!(
 				!configured,
 				"io_uring workers cannot advertise a QUIC preferred address ({setting}); use the tokio runtime"
 			);
 		}
-		if lb_id.is_some() {
+		if server.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"io_uring workers issue shard-steered connection ids and cannot also carry a \
 				 QUIC-LB server id (listen.lb.id)"
@@ -1161,13 +1159,13 @@ mod tests {
 	#[test]
 	fn bind_refuses_preferred_addresses() {
 		moq_tokio::crypto::install_default();
-		type Set = fn(&mut moq_tokio::listen::Config);
+		type Set = fn(&mut moq_tokio::listen::Routing);
 		let cases: [(&str, Set); 2] = [
-			("listen.preferred_v4", |listen| {
-				listen.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
+			("listen.preferred_v4", |routing| {
+				routing.preferred_v4 = Some("192.0.2.1:443".parse().unwrap());
 			}),
-			("listen.preferred_v6", |listen| {
-				listen.preferred_v6 = Some("[2001:db8::1]:443".parse().unwrap());
+			("listen.preferred_v6", |routing| {
+				routing.preferred_v6 = Some("[2001:db8::1]:443".parse().unwrap());
 			}),
 		];
 		for (setting, set) in cases {
@@ -1177,7 +1175,7 @@ mod tests {
 					server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 					server.listen.tls.generate = vec!["localhost".into()];
 				}
-				set(&mut server.listen);
+				set(&mut server.routing);
 				let err = Workers::bind(
 					server,
 					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
@@ -1196,7 +1194,7 @@ mod tests {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		server.listen.tls.generate = vec!["localhost".into()];
-		server.listen.lb.nonce = Some(8);
+		server.routing.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
 			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
@@ -1373,12 +1371,12 @@ mod tests {
 
 			let window = std::time::Duration::from_secs(1);
 			let mut config = crate::Config::default();
-			config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-			config.listen.tls.cert = vec![cert_path];
-			config.listen.tls.key = vec![key_path];
+			config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+			config.listen.config.tls.cert = vec![cert_path];
+			config.listen.config.tls.key = vec![key_path];
 			config.runtime.workers = crate::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-			config.runtime.pin = false;
-			config.runtime.io_uring = true;
+			config.runtime.pin = Some(false);
+			config.runtime.io_uring = Some(true);
 			config.drain_timeout = Some(window.into());
 			let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 			let port = relay.quic_addr().unwrap().port();
@@ -1442,13 +1440,13 @@ mod tests {
 
 			let timeout = std::time::Duration::from_secs(1);
 			let mut config = crate::Config::default();
-			config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-			config.listen.tls.cert = vec![cert_path];
-			config.listen.tls.key = vec![key_path];
-			config.listen.timeout = Some(timeout.into());
+			config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+			config.listen.config.tls.cert = vec![cert_path];
+			config.listen.config.tls.key = vec![key_path];
+			config.listen.config.timeout = Some(timeout.into());
 			config.runtime.workers = crate::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-			config.runtime.pin = false;
-			config.runtime.io_uring = true;
+			config.runtime.pin = Some(false);
+			config.runtime.io_uring = Some(true);
 			config.drain_timeout = Some(std::time::Duration::from_millis(100).into());
 			let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 			let port = relay.quic_addr().unwrap().port();

@@ -27,8 +27,8 @@ pub struct Args {
 	pub group: Option<u64>,
 
 	/// Print one JSON object per frame instead of the concatenated payloads.
-	#[usage(long)]
-	pub json: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub json: Option<bool>,
 }
 
 /// One frame of `--json` output.
@@ -180,7 +180,7 @@ async fn fetch_from(
 			.await
 			.with_context(|| format!("failed to read group {start} of `{}`", args.track))?
 		{
-			match args.json {
+			match args.json.unwrap_or_default() {
 				true => {
 					let mut line = serde_json::to_vec(&Frame {
 						group: start,

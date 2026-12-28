@@ -34,8 +34,8 @@ pub struct Args {
 	rungs: Vec<RungArg>,
 
 	/// Treat rungs whose codec differs from the source as fallbacks for players that cannot decode it.
-	#[usage(long)]
-	codec_fallback: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	codec_fallback: Option<bool>,
 
 	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
 	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
@@ -44,12 +44,12 @@ pub struct Args {
 	audio: Vec<AudioArg>,
 
 	/// Do not publish JPEG previews on demand.
-	#[usage(long)]
-	pub no_thumbnail: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub no_thumbnail: Option<bool>,
 
 	/// Reference source video directly without opening a video decoder or encoder.
-	#[usage(long, requires = "--audio-rung", conflicts("--rung"))]
-	no_video_rungs: bool,
+	#[usage(long, requires = "--audio-rung", conflicts("--rung"), value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	no_video_rungs: Option<bool>,
 
 	/// The video encoder: `auto` (hardware first), `hardware`, `software`, or a
 	/// backend name like `nvenc`.
@@ -239,12 +239,12 @@ impl std::str::FromStr for OutputArg {
 pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	let mut config = moq_transcode::Config::default();
 	config.audio = args.audio.iter().map(|rung| rung.0).collect();
-	if args.no_video_rungs || !args.rungs.is_empty() {
+	if args.no_video_rungs.unwrap_or_default() || !args.rungs.is_empty() {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
-	config.thumbnail = !args.no_thumbnail && !args.no_video_rungs;
-	config.codec_fallback = args.codec_fallback;
+	config.thumbnail = !args.no_thumbnail.unwrap_or_default() && !args.no_video_rungs.unwrap_or_default();
+	config.codec_fallback = args.codec_fallback.unwrap_or_default();
 	config.encoder.backend = match args.encoder.as_str() {
 		"auto" => moq_video::encode::Backend::Auto,
 		"hardware" => moq_video::encode::Backend::Hardware,

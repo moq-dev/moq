@@ -17,8 +17,8 @@ async fn relay() -> Option<(Server, SocketAddr, origin::Producer)> {
 	}
 	let mut config = moq_relay::test_config();
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	let relay = moq_relay::TestRelay::start(config).await.unwrap();
 	let server = fed(relay.relay.srt().expect("the workers share their port"));
 	let origin = relay.relay.cluster().origin.clone();

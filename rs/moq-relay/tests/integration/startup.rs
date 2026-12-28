@@ -264,10 +264,10 @@ async fn tls_settings_inherit_only_complete_pairs() {
 	let relay = load(&args).await.unwrap();
 	assert!(relay.cluster_addr().is_some() && relay.web_addrs().https.is_some());
 	let config = relay.config();
-	assert_eq!(config.web.https.cert, config.listen.tls.cert);
-	assert_eq!(config.web.https.key, config.listen.tls.key);
-	assert_eq!(config.cluster.listen.cert, config.listen.tls.cert);
-	assert_eq!(config.cluster.listen.key, config.listen.tls.key);
+	assert_eq!(config.web.https.cert, config.listen.config.tls.cert);
+	assert_eq!(config.web.https.key, config.listen.config.tls.key);
+	assert_eq!(config.cluster.listen.cert, config.listen.config.tls.cert);
+	assert_eq!(config.cluster.listen.key, config.listen.config.tls.key);
 
 	for (listen, prefix) in [
 		("--web-https-listen", "--web-https"),

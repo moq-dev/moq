@@ -3,6 +3,34 @@
 How to update your code, invocation, and config for each breaking change, newest first.
 Rolling a cluster across a release also follows the [upgrade guide](https://moq.dev/setup/upgrade).
 
+## 0.22 -> 0.23
+
+### Boolean flags render as `--flag[=BOOL]`, and their fields are `Option<bool>` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+Flags and TOML keys work as before.
+
+Set each variable to exactly `true` or `false`, as `MOQ_QUIC_GSO` already required.
+Anything else, such as `1`, `0`, `yes`, `off`, or an empty value, now stops startup. Before, `0`, `no`, `off`, and empty meant off, and any other word meant on.
+This applies to `MOQ_CLUSTER_LAN`, `MOQ_CLUSTER_STANDBY`, `MOQ_HANDOFF_SUPERVISE`, `MOQ_KIXEL`, `MOQ_RUNTIME_IO_URING`, `MOQ_RUNTIME_PIN`, `MOQ_STATS_ENABLED`, `MOQ_STATS_ROOTS`, and `MOQ_WEB_WS`.
+
+In Rust, these are `None` until set, so a default can be told from a choice: wrap what you assign in `Some`.
+
+| Field | Read it with |
+| --- | --- |
+| `web.ws` | `web::Config::resolved_ws()` (unset is on) |
+| `runtime.io_uring` | `runtime::Config::io_uring()` |
+| `cluster.lan.enabled` | `cluster::LanConfig::enabled()` |
+| `runtime.pin`, `stats.enabled`, `stats.roots`, `cluster.standby`, `handoff.supervise` | `unwrap_or_default()` |
+
+### `Config::listen` is `listen::Config` ([#14741](https://github.com/moq-dev/moq/pull/14741))
+
+`[listen]`, its flags, and its variables are unchanged. In Rust, the section flattens two groups:
+
+| Before | After |
+| --- | --- |
+| `config.listen.bind`, `.tls`, `.tcp`, ... | `config.listen.config.bind`, `.tls`, `.tcp`, ... |
+| `config.listen.lb`, `.preferred_v4`, `.preferred_v6` | `config.listen.routing.lb`, `.preferred_v4`, `.preferred_v6` |
+
 ## 0.17 -> 0.22
 
 ### Grants are prefixes, and QUIC enforces bitrate caps ([#9251](https://github.com/moq-dev/moq/pull/9251), [#7535](https://github.com/moq-dev/moq/pull/7535))

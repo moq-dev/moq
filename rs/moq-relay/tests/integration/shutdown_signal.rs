@@ -521,7 +521,7 @@ async fn a_reconnecting_client_rides_out_a_restart_inner() {
 	}
 
 	let mut config = relay_config();
-	config.listen.tcp.bind = Some(addr);
+	config.listen.config.tcp.bind = Some(addr);
 	let relay = Relay::load(config)
 		.await
 		.expect("restart on the same address")
@@ -590,7 +590,7 @@ async fn connect(client: &moq_tokio::Client, port: u16) -> moq_tokio::Connection
 fn relay_config() -> Config {
 	// Fully public auth: any no-JWT stream client gets the whole root.
 	let mut config = crate::relay_config();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.drain_timeout = Some((DRAIN_TIMEOUT).into());
 	config

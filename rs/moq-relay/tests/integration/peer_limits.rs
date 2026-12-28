@@ -22,9 +22,9 @@ pub(crate) const BARE_IDLE: Duration = Duration::from_secs(300);
 pub(crate) fn config(dir: &std::path::Path) -> Config {
 	let (cert, key) = certificate(dir);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
 	config.quic.max_streams = Some(VIEWER_STREAMS);
 	config.limits.peer.quic.max_streams = std::num::NonZeroU64::new(4 * PROBE as u64).unwrap();
 	config
@@ -325,7 +325,7 @@ async fn tokio_worker_peer_session_widens_quic_limits() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 	peer_widens_and_viewer_does_not(relay, port).await;
@@ -346,8 +346,8 @@ async fn uring_peer_session_widens_quic_limits() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 	peer_widens_and_viewer_does_not(relay, port).await;

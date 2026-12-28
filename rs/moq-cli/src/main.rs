@@ -972,7 +972,7 @@ fn spawn_stages(
 				if import.source.stdin_format().is_some() {
 					claim("stdin", &mut stdin, &name)?;
 				}
-				let report = import.report;
+				let report = import.report.unwrap_or_default();
 				let mut ingest = moq_mux::Ingest::default();
 				ingest.bandwidth = bandwidth.clone();
 				let echo = import

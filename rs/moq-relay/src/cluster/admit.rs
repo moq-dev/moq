@@ -341,7 +341,7 @@ impl Cluster {
 
 	/// Whether `--cluster-lan` asked this relay to discover peers over mDNS.
 	pub(super) fn lan(&self) -> bool {
-		self.shared.config.lan.enabled
+		self.shared.config.lan.enabled()
 	}
 
 	/// The credential a LAN path carries, if `path` is `/.cluster/<credential>`.

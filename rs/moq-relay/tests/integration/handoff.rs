@@ -51,15 +51,15 @@ enum Backend {
 /// the old one bound".
 fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tcp.tls = Some(false);
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
@@ -72,7 +72,7 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	match backend {
 		Backend::Tokio => {}
 		#[cfg(uring)]
-		Backend::Uring => config.runtime.io_uring = true,
+		Backend::Uring => config.runtime.io_uring = Some(true),
 	}
 	config
 }
@@ -606,7 +606,7 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 	let config = |kixel| {
 		let mut config = config(dir.path(), &cert, &key, backend);
 		config.auth.public.clear();
-		config.kixel.enabled = kixel;
+		config.kixel.enabled = Some(kixel);
 		config
 	};
 	let [on_old, on_new] = kixel;
@@ -625,15 +625,15 @@ async fn hands_off(backend: Backend, kixel: [bool; 2], slow: Option<Option<Loss>
 
 	// Another node of the cluster, which dials this one.
 	let mut config_peer = Config::default();
-	config_peer.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config_peer.listen.tls.generate = vec!["localhost".into()];
+	config_peer.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config_peer.listen.config.tls.generate = vec!["localhost".into()];
 	config_peer.quic = quic();
 	config_peer.connect.tls.insecure = Some(true);
 	config_peer.connect.websocket.enabled = Some(false);
 	config_peer.connect.goaway.handover = Some(HANDOVER.into());
 	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
-	config_peer.kixel.enabled = on_old || on_new;
-	if config_peer.kixel.enabled {
+	config_peer.kixel.enabled = Some(on_old || on_new);
+	if config_peer.kixel.enabled.unwrap_or_default() {
 		config_peer.kixel.metadata.insert("service".into(), "peer".into());
 	}
 	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.

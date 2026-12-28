@@ -31,8 +31,8 @@ fn refused(builder: Builder, needles: &[&str]) {
 /// A listener serving QUIC on an ephemeral port with a generated certificate.
 fn quic() -> Config {
 	let mut config = Config::default();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	// On the test's one thread.
 	config.runtime.workers = crate::runtime::Workers::Shared;
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
@@ -48,8 +48,8 @@ fn tls_hooks_join_the_flags() {
 	let (inbound, outbound) = (identity(), identity());
 
 	let mut config = quic();
-	config.listen.tls.cert = vec!["edge.crt".into()];
-	config.listen.tls.key = vec!["edge.key".into()];
+	config.listen.config.tls.cert = vec!["edge.crt".into()];
+	config.listen.config.tls.key = vec!["edge.key".into()];
 	config.connect.tls.root = vec!["mesh.pem".into()];
 	let resolved = Relay::builder(config)
 		.with_listen_provider(listen.clone())
@@ -109,11 +109,11 @@ fn a_hook_without_its_listener_is_refused() {
 	];
 	for (name, set) in listen {
 		let mut config = Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tcp.tls = Some(false);
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.tls = Some(false);
 		refused(set(config.clone().into()), &[name, "--listen"]);
 		// The same port with TLS serves it.
-		config.listen.tcp.tls = Some(true);
+		config.listen.config.tcp.tls = Some(true);
 		set(config.into()).resolve().unwrap();
 		set(quic().into()).resolve().unwrap();
 	}
@@ -129,7 +129,7 @@ fn a_hook_without_its_listener_is_refused() {
 #[test]
 fn a_hook_never_overrides_a_flag() {
 	let mut config = quic();
-	config.listen.tls.root = vec!["ca.pem".into()];
+	config.listen.config.tls.root = vec!["ca.pem".into()];
 	let policy = ClientAuth::Roots {
 		roots: vec!["ca.pem".into()],
 		require: true,
@@ -189,7 +189,7 @@ fn the_resolved_config_round_trips() {
 		.unwrap();
 	assert_eq!(resolved.implementation, "edge/1");
 	let read: Config = toml::from_str(&toml::to_string(&resolved.config).unwrap()).unwrap();
-	assert_eq!(read.listen.tls, resolved.config.listen.tls);
+	assert_eq!(read.listen.config.tls, resolved.config.listen.config.tls);
 	assert_eq!(read.quic, resolved.config.quic);
 }
 
@@ -285,7 +285,7 @@ fn cid_hooks_stay_out_of_serialized_config() {
 		Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
 	let resolved = Relay::builder(quic()).with_listen_cids(generator).resolve().unwrap();
 	assert!(resolved.listen_cids.is_some());
-	assert!(resolved.config.listen.cids.is_none());
+	assert!(resolved.config.listen.config.cids.is_none());
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn cid_fields_on_relay_config_are_refused() {
 	let generator = Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
 	let cids = moq_tokio::quic::Cids::new(move |_, _| generator.clone());
 	let mut config = quic();
-	config.listen.cids = Some(cids);
+	config.listen.config.cids = Some(cids);
 	refused(
 		Relay::builder(config),
 		["Relay::builder(config).with_listen_cids"].as_slice(),
@@ -303,7 +303,7 @@ fn cid_fields_on_relay_config_are_refused() {
 #[test]
 fn cid_hooks_reject_quic_lb_ids() {
 	let mut config = quic();
-	config.listen.lb.id = Some("ab".parse().unwrap());
+	config.listen.routing.lb.id = Some("ab".parse().unwrap());
 	let generator = Arc::new(moq_tokio::quic::RandomConnectionIdGenerator::default());
 	let cids = moq_tokio::quic::Cids::new(move |_, _| generator.clone());
 	refused(

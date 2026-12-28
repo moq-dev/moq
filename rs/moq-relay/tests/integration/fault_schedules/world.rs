@@ -471,7 +471,7 @@ impl Relay {
 		let mut stats = moq_relay::stats::Config::default();
 		stats.mode = Some(moq_relay::stats::Mode::Aggregate);
 		let mut options = cluster::Options::new(config).with_cache(cache).with_stats(stats);
-		options.kixel.enabled = world.mesh == Mesh::Kixel;
+		options.kixel.enabled = Some(world.mesh == Mesh::Kixel);
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 		let driver = kio::clock::sim::spawn(async move {
 			let ran = driver.run().await;

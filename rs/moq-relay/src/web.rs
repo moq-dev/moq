@@ -26,7 +26,7 @@ use crate::{auth, cluster};
 pub mod rtmp;
 
 /// Configuration for the HTTP/HTTPS web server.
-#[derive(usage_rs::Args, Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(usage_rs::Args, Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
@@ -47,25 +47,19 @@ pub struct Config {
 		env = "MOQ_WEB_WS",
 		setting = "web.ws",
 		default = "true",
-		bool_value
+		value_name = "BOOL",
+		default_missing = "true",
+		num_args = 0..=1,
+		require_equals = true,
 	)]
-	pub ws: bool,
-}
-
-impl Default for Config {
-	fn default() -> Self {
-		Self {
-			http: Http::default(),
-			https: Https::default(),
-			ws: true,
-		}
-	}
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ws: Option<bool>,
 }
 
 impl Config {
 	/// Whether the WebSocket polyfill is served.
 	pub fn resolved_ws(&self) -> bool {
-		self.ws
+		self.ws.unwrap_or(true)
 	}
 }
 
@@ -260,6 +254,12 @@ impl Builder {
 		self.state.server = listen.server()?;
 		self.versions = listen.versions();
 		Ok(self)
+	}
+
+	/// Offer the `ietf` extension, as the relay's other listeners do.
+	pub(crate) fn with_ietf(mut self) -> Self {
+		self.state.server = self.state.server.with_ietf(true);
+		self
 	}
 
 	/// Name this server to each WebSocket client, as space-separated `name/version` product
@@ -2798,7 +2798,7 @@ mod tests {
 		config.https.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.https.cert = vec![cert.clone()];
 		config.https.key = vec![key];
-		config.ws = true;
+		config.ws = Some(true);
 		let (auth, mut admissions) = crate::auth::Auth::embedded("test");
 		let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 			.build()
@@ -2887,8 +2887,8 @@ mod tests {
 		let dir = TempDir::new().unwrap();
 		let (_, cert, key) = make_certs(&dir);
 		let mut config = crate::Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.web.https.cert = vec![cert];
 		config.web.https.key = vec![key];
@@ -2934,9 +2934,9 @@ mod tests {
 		let (ca, cert, key) = make_certs(&dir);
 		let (client_ca, client_cert, client_key) = make_named_certs(&dir, "client", "client.invalid");
 		let mut config = crate::Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
-		config.listen.tls.root = vec![client_ca];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
+		config.listen.config.tls.root = vec![client_ca];
 		config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.web.https.cert = vec![cert.clone()];
 		config.web.https.key = vec![key.clone()];
@@ -3349,9 +3349,9 @@ mod tests {
 		}
 
 		let mut config = crate::Config::default();
-		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
-		config.web.ws = true;
+		config.web.ws = Some(true);
 		config.auth.public = vec![moq_auth::Prefix::all()];
 		config.quic.receive_window = Some(3 << 20);
 		config.quic.stream_receive_window = Some(384 << 10);
@@ -3418,7 +3418,7 @@ mod tests {
 
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
-		config.ws = true;
+		config.ws = Some(true);
 		let web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 			.with_listen(&listen(None))
 			.unwrap()
@@ -3562,9 +3562,9 @@ mod tests {
 				let certs = TempDir::new().unwrap();
 				let (ca, cert, key) = make_certs(&certs);
 				let mut config = crate::Config::default();
-				config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-				config.listen.timeout = Some(moq_tokio::cli::Bound::NONE);
-				config.web.ws = true;
+				config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+				config.listen.config.timeout = Some(moq_tokio::cli::Bound::NONE);
+				config.web.ws = Some(true);
 				config.auth.public = vec![moq_auth::Prefix::all()];
 				config.drain_timeout = Some((DRAIN_WINDOW).into());
 				if tls {

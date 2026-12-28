@@ -42,7 +42,7 @@ async fn moq_import_cluster_lan_beside_a_relay() {
 	connect.tls.fingerprint = vec![fingerprint.clone()];
 
 	let mut lan = cluster::LanConfig::default();
-	lan.enabled = true;
+	lan.enabled = Some(true);
 	let mut config = cluster::Config::default();
 	config.lan = lan;
 	config.node = Some(format!("https://127.0.0.1:{port}/"));

@@ -17,11 +17,11 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) fn config(dir: &std::path::Path, ws: bool) -> Config {
 	let (cert, key) = certificate(dir);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert];
-	config.listen.tls.key = vec![key];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert];
+	config.listen.config.tls.key = vec![key];
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse http"));
-	config.web.ws = ws;
+	config.web.ws = Some(ws);
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some((Duration::ZERO).into());
 	config
@@ -429,8 +429,8 @@ async fn migration(io_uring: bool, scheme: &str) {
 	let mut config = config(dir.path(), false);
 	config.auth.url = Some(auth_url);
 	if io_uring {
-		config.runtime.io_uring = true;
-		config.runtime.pin = false;
+		config.runtime.io_uring = Some(true);
+		config.runtime.pin = Some(false);
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
 	}
 	let relay = start(config).await;
@@ -719,11 +719,11 @@ async fn uri_setup_paths(io_uring: bool) {
 	.collect();
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
-	config.listen.version = versions.clone();
+	config.listen.config.version = versions.clone();
 	if io_uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 	}
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
 	let addr = relay.quic_addr().unwrap();
@@ -827,7 +827,7 @@ async fn an_abnormal_end_logs_its_error_version_and_transport() {
 	kio::clock::host_time(); // real sockets
 	moq_tokio::crypto::install_default();
 	let mut config = crate::relay_config();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.drain_timeout = Some(Duration::ZERO.into());
 	let relay = Relay::load(config).await.unwrap().with_signals(false);

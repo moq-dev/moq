@@ -56,6 +56,7 @@ pub struct Config {
 		name = "listen-tcp-tls",
 		env = "MOQ_LISTEN_TCP_TLS",
 		setting = "listen.tcp.tls",
+		value_name = "BOOL",
 		default_missing = "true",
 		num_args = 0..=1,
 		require_equals = true,

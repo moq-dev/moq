@@ -289,11 +289,11 @@ async fn embed_and_stop(mut config: Config) {
 
 fn http_and_quic(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.cert = vec![cert.to_path_buf()];
+	config.listen.config.tls.key = vec![key.to_path_buf()];
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse http"));
-	config.web.ws = false;
+	config.web.ws = Some(false);
 	public_auth(&mut config);
 	config
 }
@@ -316,7 +316,7 @@ async fn worker_tokio_custom_route_and_quic() {
 	let (cert, key) = certificate(dir.path());
 	let mut config = http_and_quic(&cert, &key);
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
+	config.runtime.pin = Some(false);
 	embed_and_stop(config).await;
 }
 
@@ -329,8 +329,8 @@ fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Option<Config>
 	}
 	let mut config = http_and_quic(cert, key);
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
-	config.runtime.pin = false;
-	config.runtime.io_uring = true;
+	config.runtime.pin = Some(false);
+	config.runtime.io_uring = Some(true);
 	Some(config)
 }
 
@@ -467,12 +467,12 @@ fn embedded_cli_merges_only_relay_settings() {
 	assert_eq!(parsed.worker_name.as_deref(), Some("recorder"));
 	assert_eq!(parsed.relay.cluster.max_hops, Some(9));
 	assert_eq!(parsed.relay.source("cluster.max_hops"), Some("--cluster-max-hops"));
-	assert!(!parsed.relay.stats.enabled);
+	assert_eq!(parsed.relay.stats.enabled, Some(false));
 	assert!(parsed.relay.source("stats.enabled").unwrap().contains("enabled"));
-	// The explicit file value equals the runtime default but still has file provenance.
+	// The explicit file value means the same as the runtime default, but can be told from it.
 	let (mut defaults, cli) = EmbeddedConfig::parse_from_with_settings(&[]).unwrap();
 	defaults.relay.merge(&cli).unwrap();
-	assert_eq!(defaults.relay.stats.enabled, parsed.relay.stats.enabled);
+	assert_eq!(defaults.relay.stats.enabled, None);
 	assert_ne!(
 		defaults.relay.source("stats.enabled"),
 		parsed.relay.source("stats.enabled")
@@ -582,9 +582,9 @@ async fn cluster_listener_outlives_external_drain() {
 	let (server_cert, server_key) = certificate(dir.path());
 	let (finish, peers) = Observer::new(Duration::ZERO);
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -692,7 +692,7 @@ async fn dialed_peer_outlives_external_drain() {
 	let (finish, peers) = Observer::new(Duration::ZERO);
 	let mut config = crate::relay_config();
 	public_auth(&mut config);
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some(window.into());
 	let relay = Relay::builder(config).with_cluster_shutdown(peers.clone());

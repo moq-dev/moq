@@ -20,12 +20,12 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
 	let mut config = crate::relay_config();
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	// Keep TCP plaintext explicitly. A configured [listen.tls] identity otherwise enables TLS.
 	// The WebSocket upgrade and byte streams still count their qmux bytes through the kernel.
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tcp.tls = Some(false);
+	config.listen.config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.config.tcp.tls = Some(false);
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.mode = mode;
@@ -34,8 +34,8 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 	config.drain_timeout = Some(Duration::ZERO.into());
 	if io_uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
-		config.runtime.pin = false;
-		config.runtime.io_uring = true;
+		config.runtime.pin = Some(false);
+		config.runtime.io_uring = Some(true);
 	}
 	let relay = Relay::load(config).await.unwrap().with_signals(false);
 	// An internal listener with no chosen mode resolves to aggregate.

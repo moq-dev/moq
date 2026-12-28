@@ -18,8 +18,8 @@ pub struct Args {
 	pub prefix: Option<String>,
 
 	/// Print each start and end as a line of JSON.
-	#[usage(long)]
-	pub json: bool,
+	#[usage(long, value_name = "BOOL", default_missing = "true", num_args = 0..=1, require_equals = true)]
+	pub json: Option<bool>,
 }
 
 /// One `--json` line.
@@ -42,7 +42,7 @@ enum Output {
 /// Follow what is announced under the prefix `args` names, writing to stdout until
 /// the session ends.
 pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()> {
-	let output = match args.json {
+	let output = match args.json.unwrap_or_default() {
 		true => Output::Json,
 		false if std::io::stdout().is_terminal() => Output::View(View::default()),
 		false => Output::Lines,
@@ -248,7 +248,7 @@ mod tests {
 			tokio::task::JoinHandle<anyhow::Result<()>>,
 		) {
 			let (moq, args) = parse(&self.connect, args);
-			let output = match args.json {
+			let output = match args.json.unwrap_or_default() {
 				true => Output::Json,
 				false => Output::Lines,
 			};

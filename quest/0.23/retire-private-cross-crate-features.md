@@ -23,7 +23,7 @@ Prefer removing: check first whether the caller can use an existing public API. 
 | `with_ietf` in `moq-net/_relay` and the `ietf` fields in `moq-tokio/_relay` | `moq-relay` | Never promote: `AGENTS.md` bars public API for IETF-only features. Derive the offer from what only a relay already declares, or delete it |
 | `moq-net/_web` | `moq-tokio`, `moq-uring` | Promote `transport::web` |
 | `moq-net/_loopback` | `moq-auth`, `moq-relay`, `moq-tokio` | Promote `loopback` |
-| `moq-tokio/_relay` (the rest) | `moq-relay` | Promote `jemalloc::run_with_workers` (and split relay-only listen config cleanly per [cli-relay-flag-cleanup](/quest/0.23/cli-relay-flag-cleanup.md)) |
+| `moq-tokio/_relay` (the rest) | `moq-relay` | Promote `jemalloc::run_with_workers`, and `server::Config::relay`'s `pre_handshake` and `reset_label` |
 | `moq-stats/_relay` | `moq-relay` | Promote `Publisher::hold` |
 | `kuic/_quiesce` | `moq-tokio`, `moq-uring` | Delete it if a shipping Chrome has [the close fix](/quest/parked/chromium-close-quiesce.md), else promote it |
 | `moq-uring/_probe` | `moq-relay/jemalloc` | Not in the maintainer's list, but the same problem: expose the task count without it |

@@ -5,7 +5,7 @@ description: TOML configuration reference for moq-relay
 
 # Configuration
 
-Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. Run `moq-relay --help` for the complete flag list.
+Run `moq-relay relay.toml`. Every key is also a CLI flag and `MOQ_*` environment variable (`listen.tls.cert` -> `--listen-tls-cert` / `MOQ_LISTEN_TLS_CERT`; exceptions: `listen.bind` is `--listen` / `MOQ_LISTEN`, and `cluster.listen.bind` is `--cluster-listen` / `MOQ_CLUSTER_LISTEN`). Precedence is CLI, then env, then file, then defaults. Unknown `MOQ_*` variables fail startup. A bare boolean flag such as `--stats-roots` turns it on, and `=false` turns one off, as in `--web-ws=false`. Run `moq-relay --help` for the complete flag list.
 
 ## \[listen]
 

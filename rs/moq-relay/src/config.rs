@@ -44,12 +44,12 @@ pub struct Config {
 	/// The QUIC/TLS configuration for the server.
 	#[usage(flatten, help_heading = "Listen")]
 	#[serde(default)]
-	pub listen: moq_tokio::listen::Config,
+	pub listen: crate::listen::Config,
 
 	/// The released `[server]` table, kept so [`Config::resolve`] can name `[listen]`.
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
-	pub(crate) server: Option<moq_tokio::listen::Config>,
+	pub(crate) server: Option<crate::listen::Config>,
 
 	/// Authentication configuration.
 	#[usage(flatten, help_heading = "Auth")]
@@ -483,17 +483,17 @@ impl Config {
 	pub(crate) fn resolve(mut self, mut hooks: Hooks) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		if hooks.listen_cids.is_some() && self.listen.lb.id.is_some() {
+		if hooks.listen_cids.is_some() && self.listen.routing.lb.id.is_some() {
 			anyhow::bail!(
 				"with_listen_cids cannot be combined with listen.lb.id, which encodes its own connection IDs"
 			);
 		}
 		anyhow::ensure!(
-			hooks.listen_cids.is_none() || self.listen.serves_quic() || self.runtime.workers().is_some(),
+			hooks.listen_cids.is_none() || self.listen.config.serves_quic() || self.runtime.workers().is_some(),
 			"with_listen_cids needs a QUIC listener (--listen)"
 		);
 		anyhow::ensure!(
-			self.listen.cids.is_none(),
+			self.listen.config.cids.is_none(),
 			"configure public connection IDs with Relay::builder(config).with_listen_cids(...)"
 		);
 		anyhow::ensure!(
@@ -514,7 +514,7 @@ impl Config {
 		self.cluster.check_dials()?;
 		self.kixel.check()?;
 		let listen_hook = hooks.listen.configured();
-		let tls = hooks.listen.resolve(self.listen.tls.clone())?;
+		let tls = hooks.listen.resolve(self.listen.config.tls.clone())?;
 		// A TCP bind with an unset TLS flag follows a configured server identity,
 		// including one supplied by the embedder. Explicit false stays plaintext.
 		let has_tls_identity = !tls.cert.is_empty()
@@ -522,8 +522,8 @@ impl Config {
 			|| !tls.generate.is_empty()
 			|| tls.identity.is_some()
 			|| tls.resolver.is_some();
-		if self.listen.tcp.bind.is_some() {
-			self.listen.tcp.tls = Some(self.listen.tcp.tls.unwrap_or(has_tls_identity));
+		if self.listen.config.tcp.bind.is_some() {
+			self.listen.config.tcp.tls = Some(self.listen.config.tcp.tls.unwrap_or(has_tls_identity));
 		}
 		// Refused rather than ignored, as the listener itself refuses unused TLS hooks.
 		if !self.serves_tls()
@@ -575,7 +575,6 @@ impl Config {
 			.get_or_insert(moq_tokio::quic::DEFAULT_MAX_STREAMS);
 		// A relay keeps the moq-transport object state it forwards across a moq-lite hop to
 		// another relay. Only negotiated when both sides offer it, so other peers never see it.
-		self.listen.ietf = true;
 		self.connect.ietf = true;
 		// Name the relay ahead of its core unless the embedder set a name (empty omits it),
 		// and dial cluster peers under the same name.
@@ -602,8 +601,10 @@ impl Config {
 
 	/// Whether a listener serves the `listen.tls` identity: QUIC, or TCP with TLS.
 	pub(crate) fn serves_tls(&self) -> bool {
-		let tcp = &self.listen.tcp;
-		self.runtime.workers().is_some() || self.listen.serves_quic() || (tcp.bind.is_some() && tcp.tls == Some(true))
+		let tcp = &self.listen.config.tcp;
+		self.runtime.workers().is_some()
+			|| self.listen.config.serves_quic()
+			|| (tcp.bind.is_some() && tcp.tls == Some(true))
 	}
 
 	/// Keep an `auto` relay the workers cannot serve on the shared runtime: one with no
@@ -611,8 +612,8 @@ impl Config {
 	/// the connection ID bytes that steer packets to a worker. A count, or io_uring,
 	/// stays as asked and is refused where it cannot be served.
 	fn settle_workers(&mut self) {
-		let served = self.listen.serves_quic() && self.listen.lb.id.is_none();
-		if self.runtime.workers == crate::runtime::Workers::Auto && !self.runtime.io_uring && !served {
+		let served = self.listen.config.serves_quic() && self.listen.routing.lb.id.is_none();
+		if self.runtime.workers == crate::runtime::Workers::Auto && !self.runtime.io_uring() && !served {
 			self.runtime.workers = crate::runtime::Workers::Shared;
 		}
 	}
@@ -621,7 +622,7 @@ impl Config {
 	fn check_runtime(&self) -> anyhow::Result<()> {
 		let workers = self.runtime.workers().is_some();
 		anyhow::ensure!(
-			!self.runtime.pin || workers,
+			!self.runtime.pin.unwrap_or_default() || workers,
 			"runtime.pin requires QUIC workers (runtime.workers)"
 		);
 		let io_uring = self.runtime.io_uring();
@@ -632,7 +633,7 @@ impl Config {
 		// The io_uring workers never default a bind: unset means stream-only when a
 		// tcp/unix listener is configured, which they cannot serve.
 		anyhow::ensure!(
-			!io_uring || self.listen.bind.is_some(),
+			!io_uring || self.listen.config.bind.is_some(),
 			"runtime.io_uring requires listen.bind"
 		);
 		#[cfg(not(uring))]
@@ -649,12 +650,12 @@ impl Config {
 	/// them: the cluster port, else the QUIC port unless the io_uring workers own it.
 	fn dials_from_listener(&self) -> bool {
 		self.cluster.listen.bind.is_some()
-			|| (!self.runtime.io_uring() && (self.listen.serves_quic() || self.runtime.workers().is_some()))
+			|| (!self.runtime.io_uring() && (self.listen.config.serves_quic() || self.runtime.workers().is_some()))
 	}
 
 	/// Refuse a dial bind that cluster dials would not use.
 	fn check_dial_bind(&self) -> anyhow::Result<()> {
-		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled;
+		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled();
 		anyhow::ensure!(
 			!(dials && self.dials_from_listener() && self.connect.bind.is_some()),
 			"connect.bind does not apply to cluster dials, which leave from the QUIC listener: leave it unset"
@@ -667,7 +668,7 @@ impl Config {
 		// A stand-in whose relay cannot take over would leave the old relay serving
 		// after every restart, and the new one failing to bind beside it.
 		anyhow::ensure!(
-			!self.handoff.supervise || self.handoff.socket.is_some(),
+			!self.handoff.supervise.unwrap_or_default() || self.handoff.socket.is_some(),
 			"handoff.supervise needs handoff.socket"
 		);
 		if self.handoff.socket.is_none() {
@@ -690,7 +691,7 @@ impl Config {
 		// The QUIC port is handed on as a reuseport group with room for a successor,
 		// which only a worker group binds.
 		anyhow::ensure!(
-			self.runtime.workers().is_some() || self.runtime.io_uring() || !self.listen.serves_quic(),
+			self.runtime.workers().is_some() || self.runtime.io_uring() || !self.listen.config.serves_quic(),
 			"handoff.socket requires QUIC workers (runtime.workers): the QUIC port is handed on as a worker group"
 		);
 		Ok(())
@@ -698,12 +699,12 @@ impl Config {
 
 	/// Refuse LAN discovery this relay cannot advertise or dial.
 	fn check_lan(&self, tls: &tls::Listen) -> anyhow::Result<()> {
-		if !self.cluster.lan.enabled {
+		if !self.cluster.lan.enabled() {
 			return Ok(());
 		}
 		// The io_uring workers always bind QUIC (`check_runtime` requires their bind). The
 		// tokio workers bind the default address when `--listen` is unset.
-		let tokio = self.listen.serves_quic() || self.runtime.workers().is_some();
+		let tokio = self.listen.config.serves_quic() || self.runtime.workers().is_some();
 		anyhow::ensure!(
 			self.runtime.io_uring() || tokio,
 			"--cluster-lan needs a QUIC listener (--listen) to advertise. See https://doc.moq.dev/bin/relay/cluster."
@@ -713,7 +714,7 @@ impl Config {
 			"`--cluster-lan` needs `--cluster-node <self-url>` or a generated certificate to advertise. \
 			 See https://doc.moq.dev/bin/relay/cluster."
 		);
-		cluster::Cluster::validate_lan_versions(&self.connect, &self.listen)
+		cluster::Cluster::validate_lan_versions(&self.connect, &self.listen.config)
 	}
 }
 

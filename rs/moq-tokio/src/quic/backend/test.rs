@@ -44,7 +44,7 @@ fn only_an_unavailable_family_changes_the_default_client_bind() {
 fn sim_server(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
-	pre_handshake: Option<listen::PreHandshake>,
+	pre_handshake: Option<crate::server::PreHandshake>,
 ) -> Server {
 	sim_server_with(network, addr, pre_handshake, crate::tls::serve())
 }
@@ -53,16 +53,20 @@ fn sim_server(
 fn sim_server_with(
 	network: &driver::sim::Network,
 	addr: net::SocketAddr,
-	pre_handshake: Option<listen::PreHandshake>,
+	pre_handshake: Option<crate::server::PreHandshake>,
 	tls: crate::tls::Serve,
 ) -> Server {
 	let config = listen::Config {
 		bind: Some(listen::Bind::Addr(addr)),
-		pre_handshake,
 		..Default::default()
 	};
 	Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: crate::server::Relay {
+			pre_handshake,
+			..Default::default()
+		},
 		quic: crate::quic::Config::default().resolve(),
 		alpns: moq_net::Versions::default().alpns(),
 		member: None,
@@ -117,7 +121,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let protected = sim_server(
 			&network,
 			protected_addr,
-			Some(listen::PreHandshake {
+			Some(crate::server::PreHandshake {
 				max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
 			}),
 		);
@@ -243,7 +247,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 		let protected = sim_server(
 			&network,
 			protected_addr,
-			Some(listen::PreHandshake {
+			Some(crate::server::PreHandshake {
 				max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
 			}),
 		);
@@ -774,6 +778,8 @@ async fn one_port_serves_quic_and_webrtc() {
 	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
 		member: None,
@@ -852,14 +858,18 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 	let quic = crate::quic::Config::default();
 	let config = listen::Config {
 		bind: Some(bind.parse().unwrap()),
-		pre_handshake: Some(listen::PreHandshake {
-			max_per_source: std::num::NonZeroUsize::new(4).unwrap(),
-		}),
 		..Default::default()
 	};
 	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config,
+		routing: Default::default(),
+		relay: crate::server::Relay {
+			pre_handshake: Some(crate::server::PreHandshake {
+				max_per_source: std::num::NonZeroUsize::new(4).unwrap(),
+			}),
+			..Default::default()
+		},
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
 		member: None,
@@ -984,6 +994,8 @@ async fn live(quic: crate::quic::Config) -> Live {
 	let tls = crate::tls::serve();
 	let server = Server::new(Options {
 		config: server_config,
+		routing: Default::default(),
+		relay: Default::default(),
 		quic: quic.resolve(),
 		alpns: moq_net::Versions::default().alpns(),
 		member: None,

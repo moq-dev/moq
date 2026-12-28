@@ -40,8 +40,8 @@ impl Node {
 	/// peer and admitting every session as one.
 	async fn start(name: &str, peers: &[u16], drain: Duration) -> Self {
 		let mut config = crate::relay_config();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.config.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.config.tls.generate = vec!["localhost".into()];
 		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some(drain.into());
 		// Counted, but published only once.
@@ -52,7 +52,7 @@ impl Node {
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.
 		let lite07: moq_net::Version = "moq-lite-07".parse().unwrap();
-		config.listen.version = vec![lite07];
+		config.listen.config.version = vec![lite07];
 		config.connect.version = vec![lite07];
 		config.cluster.connect = peers
 			.iter()

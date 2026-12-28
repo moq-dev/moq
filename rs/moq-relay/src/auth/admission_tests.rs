@@ -354,7 +354,7 @@ fn tunnel(dial: &[&str], accept: &[&str]) -> Grant {
 #[tokio::test]
 async fn a_tunnel_or_push_grant_admits_without_an_origin() {
 	let mut options = cluster::Options::default();
-	options.kixel.enabled = true;
+	options.kixel.enabled = Some(true);
 	let cluster = cluster::Cluster::spawn(options).unwrap();
 	let plain = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let mut push = Grant::default();

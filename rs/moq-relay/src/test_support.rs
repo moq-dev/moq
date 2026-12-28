@@ -26,8 +26,8 @@ pub struct TestRelay {
 pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
-	config.listen.bind = Some("127.0.0.1:0".parse().expect("valid address"));
-	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.config.bind = Some("127.0.0.1:0".parse().expect("valid address"));
+	config.listen.config.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	// The default governor follows the host's free memory, so what a test's relay keeps would
