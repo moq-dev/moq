@@ -1815,6 +1815,11 @@ impl Change {
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
+	/// Read under the same lock as a subsequent write, without marking the catalog dirty.
+	pub(super) fn config<C: super::RenditionConfig<E>>(&mut self, name: &str) -> Option<C> {
+		C::get_mut(&mut self.state.catalog, name).cloned()
+	}
+
 	/// The catalog to edit, marked for publishing, and copied first for a caller's guard so an
 	/// unwinding panic can put it back.
 	fn catalog_mut(&mut self) -> &mut Catalog<E> {

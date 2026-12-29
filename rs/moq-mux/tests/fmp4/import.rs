@@ -1583,6 +1583,7 @@ async fn ttml_samples_become_timed_text_with_source_metadata() {
 	assert_eq!(config.format, ::hang::catalog::TextFormat::Ttml);
 	assert_eq!(config.lang.as_deref(), Some("en"));
 	assert_eq!(config.label.as_deref(), Some("English captions"));
+	assert_eq!(config.jitter, Some(std::time::Duration::from_secs(4)));
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_000);
 	assert_eq!(
 		&frame.payload[..],
@@ -1874,4 +1875,190 @@ async fn partial_finish_discards_held_ttml_cue_and_ends_text_track_cleanly() {
 		frames.push(frame.timestamp.as_millis().unwrap());
 	}
 	assert_eq!(frames, [100_000]);
+}
+
+/// Published text cues raise catalog `jitter` monotonically (ignoring dropped cue-free documents),
+/// including durationless cues as longer spans arrive, and honor `with_jitter`.
+#[tokio::test(start_paused = true)]
+async fn ttml_declares_fragment_jitter_and_honors_with_jitter() {
+	let doc = || TTML.as_bytes().to_vec();
+	let bare = || br#"<tt xml:lang="" xmlns="http://www.w3.org/ns/ttml" />"#.to_vec();
+	let text_jitter =
+		|catalog: &moq_mux::catalog::Producer| catalog.snapshot().text.renditions.values().next().unwrap().jitter;
+
+	// Dropped cue-free documents (as ffmpeg emits before cues) must not lock jitter; a later
+	// published durationless cue raises it to its actual span.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[bare()], 100)).unwrap();
+		importer.decode(&webvtt_fragment(500, &[bare()], 67)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(1500, &[empty()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(1000)));
+	}
+
+	// Durationless cues: jitter rises monotonically to the longest held span and never decreases.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), None);
+		importer.decode(&webvtt_fragment(500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(500)));
+		importer.decode(&webvtt_fragment(3500, &[doc()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
+		importer.decode(&webvtt_fragment(4000, &[empty()], 0)).unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
+	}
+
+	// `with_jitter` acts as a floor on text tracks too, while a longer published cue still raises it.
+	for (fragment_ms, expected_ms) in [(1000, 2500), (4000, 4000)] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve())
+			.with_jitter(std::time::Duration::from_millis(2500));
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		importer.decode(&webvtt_fragment(0, &[doc()], fragment_ms)).unwrap();
+		assert_eq!(
+			text_jitter(&catalog),
+			Some(std::time::Duration::from_millis(expected_ms)),
+			"fragment_ms: {fragment_ms}"
+		);
+	}
+
+	// Trailing cue-free gaps (`vtte`) in a durationed WebVTT fragment still count toward how late
+	// the published cue (`vttc`) arrives once the whole fragment finishes muxing.
+	{
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer.decode(&webvtt_init("WEBVTT\n")).unwrap();
+		let vtte = subtitle_box(b"vtte", &[]);
+		let vttc = subtitle_box(b"vttc", &subtitle_box(b"payl", b"Hello"));
+		// 4 s fragment: vtte [0..1s], vttc [1..2s], vtte [2..3s], vtte [3..4s].
+		// The cue at 1 s waits until 4 s (3 s behind its timestamp).
+		importer
+			.decode(&webvtt_fragment(0, &[vtte.clone(), vttc, vtte.clone(), vtte], 1000))
+			.unwrap();
+		assert_eq!(text_jitter(&catalog), Some(std::time::Duration::from_millis(3000)));
+	}
+}
+
+/// A single text moof with one sample per traf (decode time, composition offset, duration, payload).
+fn text_runs(runs: &[(u64, i64, u32, &[u8])]) -> Vec<u8> {
+	let mut moof = mp4_atom::Moof {
+		mfhd: mp4_atom::Mfhd { sequence_number: 1 },
+		traf: runs
+			.iter()
+			.map(|&(dts, cts, duration, data)| mp4_atom::Traf {
+				tfhd: mp4_atom::Tfhd {
+					track_id: 1,
+					default_sample_duration: Some(duration),
+					default_sample_size: Some(data.len() as u32),
+					..Default::default()
+				},
+				tfdt: Some(mp4_atom::Tfdt {
+					base_media_decode_time: dts,
+				}),
+				trun: vec![mp4_atom::Trun {
+					data_offset: Some(0),
+					samples: vec![mp4_atom::TrunEntry {
+						cts: Some(cts),
+						..Default::default()
+					}]
+					.into(),
+				}],
+				..Default::default()
+			})
+			.collect(),
+	};
+	let mut buf = Vec::new();
+	moof.encode(&mut buf).unwrap();
+	let mut data = Vec::new();
+	for (traf, &(_, _, _, payload)) in moof.traf.iter_mut().zip(runs) {
+		traf.trun[0].data_offset = Some((buf.len() + 8 + data.len()) as i32);
+		data.extend_from_slice(payload);
+	}
+	buf.clear();
+	moof.encode(&mut buf).unwrap();
+	mp4_atom::Mdat { data }.encode(&mut buf).unwrap();
+	buf
+}
+
+#[tokio::test(start_paused = true)]
+async fn webvtt_jitter_tracks_received_gaps_across_trafs_in_one_moof() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+	importer.decode(&webvtt_init("WEBVTT")).unwrap();
+	let gap = subtitle_box(b"vtte", &[]);
+	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"Hello"));
+	let fragment = text_runs(&[(0, 0, 1000, &cue), (1000, 0, 3000, &gap), (4000, 0, 0, &gap)]);
+	let jitter = || catalog.snapshot().text.renditions.values().next().unwrap().jitter;
+	// A partial mdat must not count the unread trailing gap. The last traf has no duration.
+	let (head, tail) = fragment.split_at(fragment.len() - 2 * gap.len());
+	importer.decode(head).unwrap();
+	assert_eq!(jitter(), Some(std::time::Duration::from_secs(1)));
+	importer.decode(tail).unwrap();
+	assert_eq!(jitter(), Some(std::time::Duration::from_secs(4)));
+	importer.decode(&webvtt_fragment(4000, &[gap], 5000)).unwrap();
+	assert_eq!(jitter(), Some(std::time::Duration::from_secs(4)));
+	let _finished = importer.finish().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn webvtt_skipped_cue_neither_raises_jitter_nor_starts_a_fragment_span() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+	importer.decode(&webvtt_init("WEBVTT")).unwrap();
+	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"Hello"));
+	importer.decode(&text_runs(&[(0, 1000, 1000, &cue)])).unwrap();
+	// The first sample repeats the previous group's presentation timestamp. Only the second
+	// opens a new group, so this fragment contributes just that cue's one second.
+	importer
+		.decode(&text_runs(&[(1000, 0, 10000, &cue), (11000, 0, 1000, &cue)]))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
+	assert_eq!(config.jitter, Some(std::time::Duration::from_secs(1)));
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader = moq_mux::container::Consumer::new(
+		track,
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+	);
+	let mut times = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		times.push(frame.timestamp.as_millis().unwrap());
+	}
+	assert_eq!(times, [1000, 11000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn webvtt_jitter_does_not_restore_a_removed_rendition_or_stop_import() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"Hello"));
+	importer.decode(&webvtt_input(cue.clone(), 1000)).unwrap();
+	assert_eq!(catalog.snapshot().text.renditions.len(), 1);
+	catalog.modify(None).unwrap().text.renditions.clear();
+	importer.decode(&webvtt_fragment(1250, &[cue], 2000)).unwrap();
+	assert!(catalog.snapshot().text.renditions.is_empty());
+	let _finished = importer.finish().unwrap();
 }

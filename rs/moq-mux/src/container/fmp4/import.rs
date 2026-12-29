@@ -60,7 +60,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	audio_lang: Option<String>,
 	audio_label: Option<String>,
 	audio_preference: i32,
-	/// The least jitter each video and audio track declares.
+	/// The least jitter each track declares.
 	jitter: Option<Duration>,
 
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
@@ -566,7 +566,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self
 	}
 
-	/// Declare at least `jitter` on every video and audio track, for a source handed over in larger
+	/// Declare at least `jitter` on every track, for a source handed over in larger
 	/// batches than its fragments say, such as HLS segments read whole. A first fragment that spans
 	/// longer still raises it.
 	pub fn with_jitter(mut self, jitter: Duration) -> Self {
@@ -951,6 +951,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		config.lang = super::config::lang(trak);
 		// The picker label is the HandlerBox name; `vlab` is an opaque source identifier.
 		config.label = (!trak.mdia.hdlr.name.is_empty()).then(|| trak.mdia.hdlr.name.clone());
+		config.jitter = config.jitter.max(self.jitter);
 		let wire = crate::catalog::hang::Wire::new(&config.container, crate::container::Kind::Data)?;
 		let track = self
 			.broadcast
@@ -969,6 +970,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				discontinuity: false,
 				held: None,
 				ended: None,
+				fragment_earliest: None,
 			},
 		);
 		Ok(true)
@@ -1222,9 +1224,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				writer: None,
 			});
 		}
-		// Every track validated, so a text sample this moof ended may publish.
+		// Once all trafs validate, flush held cues and start one span per track for the whole moof.
 		for track in self.text.values_mut() {
-			track.flush()?;
+			track.begin_fragment()?;
 		}
 		mdat.chunks
 			.make_contiguous()

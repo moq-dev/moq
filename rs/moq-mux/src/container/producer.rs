@@ -1007,7 +1007,14 @@ where
 	/// carries each frame's decode time. Elsewhere decode times are ignored and the transport
 	/// carries the latest presentation time so far in the group, which never decreases either,
 	/// while the payload keeps the frame's own.
-	pub fn write(&mut self, mut frame: Frame) -> crate::Result<()> {
+	pub fn write(&mut self, frame: Frame) -> crate::Result<()> {
+		self.write_accepted(frame).map(|_| ())
+	}
+
+	/// Write a frame and report whether the producer accepted it. A frame can be skipped without an
+	/// error when it cannot join the current group, which callers may need to distinguish from a
+	/// published frame when maintaining derived metadata.
+	pub(crate) fn write_accepted(&mut self, mut frame: Frame) -> crate::Result<bool> {
 		self.check_failed()?;
 		timed(frame.timestamp, frame.duration)?;
 		if !self.container.decode_order() {
@@ -1022,7 +1029,7 @@ where
 		let presentation = frame.timestamp;
 		let source = frame.decode.unwrap_or(presentation);
 		let Some(timestamp) = self.prepare(source, frame.keyframe, frame.decode.is_some())? else {
-			return Ok(());
+			return Ok(false);
 		};
 		self.place(&mut frame, source, timestamp)?;
 
@@ -1074,7 +1081,7 @@ where
 		// The group may outlast the wait, which is bounded by the media written rather than cut.
 		self.measure(false);
 
-		Ok(())
+		Ok(true)
 	}
 
 	/// Check `timestamp` against the groups before it and open a group for a keyframe, returning

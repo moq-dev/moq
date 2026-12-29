@@ -3,9 +3,9 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import type { BroadcastReader } from "../broadcast.ts";
 import type { Origin } from "../sync.ts";
 
-// The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
-// are still listed in `available` for a picker, but selecting one warns and renders nothing.
-const FORMATS = new Set(["vtt", "utf8", "transcript", "cea608"]);
+// The cue formats the renderer knows how to display. Renditions in any other format are still listed
+// in `available` for a picker, but selecting one warns and renders nothing.
+const FORMATS = new Set(["vtt", "ttml", "utf8", "transcript", "cea608"]);
 
 // The containers the renderer reads a cue payload from.
 const CONTAINERS = new Set(["legacy", "loc", "raw", "cts"]);

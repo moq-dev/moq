@@ -966,14 +966,23 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 
 	/// Advertise at least `jitter`, leaving every other field as published.
 	pub(crate) fn raise_jitter(&mut self, jitter: Duration) -> crate::Result<()> {
-		let mut config = self.config()?;
+		if !self.present {
+			return Err(self.unpublished());
+		}
+		// A direct catalog edit can remove a rendition while the importer is still writing.
+		// Keep the read and update under one lock so an estimate never restores a removed entry.
+		let mut guard = self.catalog.edit_by(self.change)?;
+		let Some(mut config) = guard.config::<C>(&self.name) else {
+			return Ok(());
+		};
 		let mut estimate = config.estimate();
 		if estimate.jitter >= Some(jitter) {
 			return Ok(());
 		}
 		estimate.jitter = Some(jitter);
 		config.set_estimate(estimate);
-		self.replace(config)
+		guard.write(&self.name, config, None)?;
+		guard.commit()
 	}
 
 	/// Refuse a config that lowers the jitter or delay already advertised to subscribers.

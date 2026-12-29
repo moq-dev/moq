@@ -48,6 +48,8 @@ pub(super) struct Track {
 	pub held: Option<Held>,
 	/// The held sample a later fragment ended, published once that fragment is validated.
 	pub ended: Option<(Sample, Timestamp, bytes::Bytes)>,
+	/// Earliest presentation timestamp of a durationed cue published from the current moof.
+	pub fragment_earliest: Option<Timestamp>,
 }
 
 /// The largest text sample held across fragments for its duration: one per track stays within
@@ -154,7 +156,12 @@ impl Track {
 		if !cues {
 			// Rendered over no time only to refuse one that is malformed.
 			self.render(sample, sample.timestamp, data)?;
-			if sample.duration.is_none() {
+			if let Some(duration) = sample.duration {
+				// A received trailing gap delays the fragment's cues too. Gaps alone declare nothing.
+				if let Some(start) = self.fragment_earliest {
+					self.observe_span(start, sample.timestamp.checked_add(duration)?)?;
+				}
+			} else {
 				self.held = None;
 			}
 			return Ok(());
@@ -176,7 +183,8 @@ impl Track {
 	///
 	/// One ended where it starts is shown for no time, so it is dropped like a sample without
 	/// cues, once validated: ffmpeg writes a cue starting and ending on one video frame this way.
-	pub fn flush(&mut self) -> crate::Result<()> {
+	pub fn begin_fragment(&mut self) -> crate::Result<()> {
+		self.fragment_earliest = None;
 		if let Some((sample, duration, data)) = self.ended.clone() {
 			match duration.value() {
 				0 => drop(self.render(&sample, sample.timestamp, &data)?),
@@ -214,21 +222,44 @@ impl Track {
 		if self.published_end.is_some_and(|end| sample.dts < end) {
 			return Err(Error::InvalidSubtitle("subtitle sample overlaps the previous one").into());
 		}
+		let end = sample.timestamp.checked_add(duration)?;
+		let payload = self.render(sample, end, data)?;
 		if self.discontinuity {
 			self.producer.discontinuity()?;
 			self.discontinuity = false;
 		}
-		let end = sample.timestamp.checked_add(duration)?;
-		let payload = self.render(sample, end, data)?;
-		self.producer.write(crate::container::Frame {
+		let accepted = self.producer.write_accepted(crate::container::Frame {
 			timestamp: sample.timestamp,
 			decode: None,
 			duration: Some(duration),
 			keyframe: true,
 			payload,
 		})?;
+		// A skipped keyframe leaves no group to cut or measure.
+		if !accepted {
+			return Ok(());
+		}
+		// A durationless cue belongs to a previous moof. Measure only its own held duration.
+		let start = if sample.duration.is_some() {
+			// Every accepted keyframe starts after the last cut's presentation timestamp.
+			*self.fragment_earliest.get_or_insert(sample.timestamp)
+		} else {
+			sample.timestamp
+		};
+		self.observe_span(start, end)?;
 		self.producer.cut(None)?;
 		self.published_end = Some(sample.dts.checked_add(duration.value()).ok_or(Error::PtsOverflow)?);
+		Ok(())
+	}
+
+	// Accepted cues are in presentation order, but an overlapping blank sample can end earlier.
+	// Both measurements keep their maximum, so each received end can extend the span in place.
+	fn observe_span(&mut self, start: Timestamp, end: Timestamp) -> crate::Result<()> {
+		if end > start {
+			let span = std::time::Duration::try_from(end.checked_sub(start)?)?;
+			self.producer.reorder(span);
+			self.producer.raise_jitter(span)?;
+		}
 		Ok(())
 	}
 

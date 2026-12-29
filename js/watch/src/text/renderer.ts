@@ -12,6 +12,7 @@ import type * as Cea608 from "./cea608/index.ts";
 import { rendition } from "./cea608/model.ts";
 import { DEFAULT_DELAY_MS, renderable, type Source } from "./source.ts";
 import type { TranscriptOverlay } from "./transcript.ts";
+import type * as Ttml from "./ttml.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -25,7 +26,7 @@ const MAX_CUE = Duration.millis(30_000);
  *
  * The prune horizon keeps an honest stream far below this. It bounds a publisher whose timestamps
  * run ahead of the playhead, because the renderer rescans every retained cue on each animation frame
- * and rebuilds them all on each group. Exported for tests.
+ * and rebuilds them all on each object. Exported for tests.
  *
  * @internal
  */
@@ -171,14 +172,15 @@ export function rollUp(store: CueStore, cue: VTTCue): void {
 }
 
 /**
- * End whichever roll-up cue is showing at `time`, adding nothing.
+ * End whichever roll-up cue is showing at `time`, adding nothing. Returns whether a retained cue
+ * changed.
  *
  * An empty `utf8` payload clears the caption rather than displaying an empty one, so the clear is
  * a scheduled event in its own right. Exported for tests.
  *
  * @internal
  */
-export function clearCue(store: CueStore, time: number): void {
+export function clearCue(store: CueStore, time: number): boolean {
 	// Remember it first: the cue this clear terminates may not have arrived yet.
 	if (!store.clears.includes(time)) store.clears = merge(store.clears, [time], (t) => t);
 
@@ -186,9 +188,60 @@ export function clearCue(store: CueStore, time: number): void {
 	for (let i = cues.length - 1; i >= 0; i--) {
 		const cue = cues[i];
 		if (cue.startTime > time) continue;
-		if (cue.endTime > time) cue.endTime = time;
-		return;
+		if (cue.endTime > time) {
+			cue.endTime = time;
+			return true;
+		}
+		return false;
 	}
+	return false;
+}
+
+/** What one track has already warned about, so each warning shows once per track. @internal */
+export type TtmlWarned = { skew: boolean; refused: boolean };
+
+/**
+ * Decode one `ttml` frame into the store: refuse a document outside the subset, warning once per
+ * track; warn once when its body sits far from its frame timestamp; and add its cues. Returns
+ * whether any cues were added. The caller passes the decoder, which loads only once a `ttml` track
+ * is selected. Exported for tests.
+ *
+ * @internal
+ */
+export function ingestTtml(
+	store: CueStore,
+	text: string,
+	frame: Duration,
+	warned: TtmlWarned,
+	decode: typeof Ttml.document,
+): boolean {
+	let doc: Ttml.Document;
+	try {
+		doc = decode(text);
+	} catch (err) {
+		if (!warned.refused) console.warn("captions: refused a TTML document", err);
+		warned.refused = true;
+		return false;
+	}
+	// As for vtt: a body away from its frame means the publisher's times are on another clock.
+	if (!warned.skew && doc.start && doc.start.absDiff(frame).gt(SKEW_TOLERANCE)) {
+		warned.skew = true;
+		console.warn(
+			`captions: TTML body begins ${(doc.start.asSecs() - frame.asSecs()).toFixed(3)}s off its frame timestamp; ` +
+				"the document must carry absolute times on the media clock",
+		);
+	}
+	if (doc.cues.length === 0) return false;
+	// The renderer finds DOM nodes by id but deduplicates positioned regions by identity.
+	// Reuse the same object while any retained cue draws into this geometry.
+	const regions = new Map(cueRegions(store.cues).map((region) => [region.id, region]));
+	for (const cue of doc.cues) {
+		if (!cue.region) continue;
+		cue.region = regions.get(cue.region.id) ?? cue.region;
+		regions.set(cue.region.id, cue.region);
+	}
+	insertCues(store, doc.cues);
+	return true;
 }
 
 /** Signals the renderer reads. */
@@ -213,7 +266,7 @@ export type RendererProps = Inputs<RendererInput> & {
 
 /**
  * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element.
- * WebVTT and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
+ * WebVTT, TTML and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
  * revisions render as plain DOM text via `TranscriptOverlay`.
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
@@ -234,8 +287,8 @@ export class Renderer {
 
 	#signals = new Effect();
 
-	// The captions' hold on the clock: the selected rendition's catalog delay, so cues from a
-	// rendition that trails the others still line up with them.
+	// The captions' hold on the clock: the selected rendition's catalog jitter and delay, so cues
+	// from a rendition batched in fragments or trailing the others still arrive in time.
 	readonly #clock: Track;
 	readonly #selection: Getter<
 		| (Pick<Catalog.TextConfig, "broadcast" | "track" | "format" | "container"> & { channel?: Cea608.Channel })
@@ -245,6 +298,7 @@ export class Renderer {
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
 	#skewWarned = false;
+	#ttmlWarned: TtmlWarned = { skew: false, refused: false };
 
 	constructor(props: RendererProps) {
 		this.source = props.source;
@@ -259,13 +313,14 @@ export class Renderer {
 			if (!effect.get(this.in.enabled) || !effect.get(this.in.container)) return undefined;
 			const config = effect.get(this.source.out.config);
 			if (!config || !renderable(config)) return undefined;
-			const delay = config.delay;
-			return delay !== undefined ? { network: Duration.ZERO, extra: Duration.millis(delay) } : undefined;
+			const { delay, jitter } = config;
+			if (delay === undefined && jitter === undefined) return undefined;
+			return { network: Duration.millis(jitter ?? 0), extra: Duration.millis(delay ?? 0) };
 		});
-		this.#clock = this.sync.track({ target });
+		this.#clock = this.sync.track({ target, fixed: true });
 		this.#signals.cleanup(() => this.#clock.close());
 
-		// Catalog updates to language or delay keep the subscription and its original arrival times.
+		// Catalog updates to language, jitter or delay keep the subscription and its original arrival times.
 		this.#selection = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
 			if (!config || !renderable(config)) return undefined;
@@ -295,6 +350,7 @@ export class Renderer {
 
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
+		this.#ttmlWarned = { skew: false, refused: false };
 
 		// Pick the frame container.
 		let format: Container.Format;
@@ -391,6 +447,7 @@ export class Renderer {
 				};
 				adoptCaptionStyles();
 				const overlay = captionRoot.appendChild(ownerDocument.createElement("div"));
+				if (config.format === "ttml") overlay.className = "moq-ttml";
 				renderer = new CaptionsRenderer(overlay);
 				effect.cleanup(() => renderer?.destroy());
 			}
@@ -455,9 +512,10 @@ export class Renderer {
 									decodeWarned = true;
 									break;
 								}
+								let changed = false;
 								for (const sample of samples) {
 									if (!transcript) {
-										await this.#ingest(config.format, sample, store);
+										if (await this.#ingest(config.format, sample, store)) changed = true;
 										continue;
 									}
 									try {
@@ -474,12 +532,14 @@ export class Renderer {
 										revisionWarned = true;
 									}
 								}
+								// Draw each object's cues as it arrives: a group may hold many objects, and
+								// waiting for its end would show them up to a group late. Skip no-op updates
+								// so empty or refused payloads never trigger redundant track rebuilds.
+								if (changed) commit();
 							}
 						} finally {
 							group.close();
 						}
-
-						commit();
 					});
 				}
 			});
@@ -548,9 +608,27 @@ export class Renderer {
 		});
 	}
 
-	// Parse one cue payload into the cue/region store. The frame timestamp is the authoritative cue
-	// start on the media clock; a VTT payload also carries its own absolute timing.
-	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<void> {
+	// Parse one cue payload into the cue/region store, returning whether the store changed. The
+	// frame timestamp is the authoritative cue start on the media clock; a VTT or TTML payload also
+	// carries its own absolute timing.
+	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<boolean> {
+		if (format === "ttml") {
+			if (sample.payload.byteLength === 0) return false;
+			const { document, MAX_LENGTH } = await import("./ttml.ts");
+			if (sample.payload.byteLength > MAX_LENGTH) {
+				if (!this.#ttmlWarned.refused) {
+					console.warn(
+						"captions: refused a TTML document",
+						new Error(`TTML document exceeds ${MAX_LENGTH} bytes`),
+					);
+				}
+				this.#ttmlWarned.refused = true;
+				return false;
+			}
+			const text = new TextDecoder().decode(sample.payload);
+			return ingestTtml(store, text, sample.timestamp, this.#ttmlWarned, document);
+		}
+
 		const { VTTCue, parseVtt } = await import("./captions.ts");
 		const text = new TextDecoder().decode(sample.payload);
 		const start = sample.timestamp.asSecs();
@@ -558,18 +636,15 @@ export class Renderer {
 		if (format === "utf8") {
 			// An empty payload clears the caption (per the hang draft) rather than showing nothing,
 			// so it still has to be scheduled: it just ends the current cue instead of adding one.
-			if (text.length === 0) {
-				clearCue(store, start);
-				return;
-			}
+			if (text.length === 0) return clearCue(store, start);
 
 			const cue = new VTTCue(start, start + MAX_CUE.asSecs(), sanitizeCue(text));
 			insertCues(store, [cue]);
 			rollUp(store, cue);
-			return;
+			return true;
 		}
 
-		if (text.length === 0) return;
+		if (text.length === 0) return false;
 
 		// vtt: a self-contained WEBVTT segment. `strict: false` (the default) tolerates a missing header.
 		let cues: VTTCue[];
@@ -577,8 +652,9 @@ export class Renderer {
 			cues = await parseVtt(text);
 		} catch (err) {
 			console.warn("captions: failed to parse VTT cue", err);
-			return;
+			return false;
 		}
+		if (cues.length === 0) return false;
 
 		// The spec requires the payload's timing to be absolute on the same clock as the frame
 		// timestamp. A publisher emitting segment-relative times (the usual WebVTT-in-fMP4 habit)
@@ -593,6 +669,7 @@ export class Renderer {
 		}
 
 		insertCues(store, cues);
+		return true;
 	}
 
 	/** Stop and release everything this holds. */

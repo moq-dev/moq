@@ -13,8 +13,8 @@ import { state, Timeline, type TimelineState, type Verdict, zeroOf } from "./tim
  * `"auto"` (the default) holds the largest playout target the registered decoders measure from how
  * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. An object with
  * optional `min` and `max` bounds adapts the same way while keeping the final shared delay within
- * those bounds. An empty object is equivalent to `"auto"`. A `Duration` fixes the delay at exactly
- * that value and disables adaptation.
+ * those bounds. An empty object is equivalent to `"auto"`. A `Duration` disables adaptation to measured
+ * jitter. Batched captions can still raise it to their declared delay plus jitter, up to 10 s.
  *
  * `"instant"` drops the buffer and the pacing together: nothing is held, and the wait before
  * presenting a frame never sleeps, so it presents as soon as it exists. It also overrides
@@ -197,9 +197,9 @@ export type SyncOutput = {
 	reference: Getter<number | undefined>;
 
 	/**
-	 * The resolved delay from the live edge to the playhead: the configured number, or in automatic
-	 * mode the largest registered playout target within the configured bounds, at most DELAY_MAX. Zero
-	 * for "instant". On a timeline this is the gap between the reference and the shared playhead.
+	 * The resolved delay from the live edge to the playhead, including any caption fragment span
+	 * and subject to the configured bounds in automatic mode. Zero for "instant". On a timeline
+	 * this is the gap between the reference and the shared playhead.
 	 */
 	delay: Getter<Duration>;
 
@@ -258,6 +258,8 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
 	target: Getter<TrackTarget | undefined>;
+	/** Include this track's declared target when the playback delay is fixed. @internal */
+	fixed?: boolean;
 	/** How long its output takes to show a frame once released, so {@link Track.wait} releases it that early. */
 	lead?: Getter<Duration>;
 	/** Whether this track is audio and currently has an established output. @internal */
@@ -783,6 +785,13 @@ export class Clock {
 		let output = Duration.ZERO;
 		if (Duration.is(mode)) {
 			delay = mode;
+			for (const part of effect.get(this.parts)) {
+				// A fixed delay ignores measured arrivals, but a whole caption fragment can arrive at once.
+				if (!part.props.fixed) continue;
+				const target = effect.get(part.props.target);
+				if (!target || Duration.is(target)) continue;
+				delay = delay.max(target.network.add(target.extra).min(DELAY_MAX));
+			}
 		} else if (isAutoDelay(mode)) {
 			const reference = effect.get(this.out.reference);
 			for (const part of effect.get(this.parts)) {

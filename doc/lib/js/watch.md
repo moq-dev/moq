@@ -34,7 +34,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). Bound automatic delay with `delay-min` and `delay-max`. |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
-| `captions` | Active caption/transcript track ID; see [Captions](#captions). |
+| `captions` | Active caption/transcript track ID; see [Captions](#captions). `vtt`, `ttml`, `utf8`, `transcript` and `cea608` tracks in a `legacy`, `loc`, `raw` or `cts` container draw; any other track is listed but draws nothing. |
 | `visible` | Only download video while visible in/near the viewport (default `"20%"`). |
 | `backend` | Canvas renderer: `"auto"` (default: WebGPU then Canvas2D), `"webgpu"`, or `"2d"`. |
 | `follow` | Follow announcements and publisher restarts (default on). |
@@ -102,7 +102,7 @@ Import `@moq/watch/element` and wrap the players in `<moq-sync>` to show the sam
 
 The nearest enclosing `<moq-sync>` groups players, including those in slots and shadow roots. It uses `display: contents` by default. Each broadcast's [`sync.clock`](/lib/js/hang#wall-clock) maps media timestamps to capture times. The publishers' clocks must agree. The viewer's wall clock never enters the comparison.
 
-The group replaces each member's delay, including automatic bounds, while they play together. With `delay="auto"` (the default), each player contributes its own jitter and presentation costs. A fixed duration like `delay="200ms"` replaces those costs. Faster paths hold the additional time needed to match slower ones. Each player keeps its own mute control.
+The group replaces each member's delay, including automatic bounds, while they play together. With `delay="auto"` (the default), each player contributes its own jitter and presentation costs. A fixed duration like `delay="200ms"` replaces those costs, subject to the [caption delay](#captions). Faster paths hold the additional time needed to match slower ones. Each player keeps its own mute control.
 
 `cap` limits how far each player can trail its fastest arrival. Choose a positive duration up to the default of 10 seconds. The group picks the earliest playhead that fits the most players, favoring players already in step and then the first linked in a tie. An inaccurate publisher clock can shift playback within this cap. Suspended tiles stop holding the playhead back, and new arrivals can join without waiting for the whole group.
 
@@ -134,6 +134,8 @@ el.broadcast.out.catalog.subscribe(handler);
 ```
 
 ## Captions
+
+When the selected caption track declares jitter, the player allows for the whole fragment to arrive together. Even with a fixed delay, it holds at least the track's declared delay plus jitter, up to 10 seconds. A longer fixed delay still applies. Automatic bounds and `"instant"` keep their usual behavior.
 
 Watch `el.text.out.available` to discover caption or transcript tracks dynamically (including ones added later via catalog `include`):
 

@@ -1,16 +1,17 @@
-import { beforeAll, describe, expect, onTestFinished, test } from "bun:test";
+import { beforeAll, describe, expect, mock, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import type * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
-import { Sync } from "../sync.ts";
+import { DELAY_MAX, type Delay, Sync } from "../sync.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import {
 	type CueStore,
 	clearCue,
 	cueRegions,
+	ingestTtml,
 	insertCues,
 	MAX_RETAINED,
 	pruneCues,
@@ -19,6 +20,8 @@ import {
 	sanitizeCue,
 } from "./renderer.ts";
 import type { Source } from "./source.ts";
+import * as Ttml from "./ttml.ts";
+import { parseVtt } from "./vtt.ts";
 
 function store(cues: VTTCue[] = []): CueStore {
 	return { cues, clears: [] };
@@ -205,6 +208,61 @@ describe("clearCue", () => {
 	});
 });
 
+describe("ingestTtml", () => {
+	const region = (y: number, begin: number) =>
+		`<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"><head><layout><region xml:id="r" tts:origin="0% ${y}%" tts:extent="100% 10%" tts:displayAlign="after"/></layout></head><body begin="${begin}s" end="${begin + 1}s"><p region="r">x</p></body></tt>`;
+
+	test("keeps each document's regions apart when they reuse an id", () => {
+		const s = store();
+		const warned = { skew: false, refused: false };
+		expect(ingestTtml(s, region(10, 1), Duration.secs(1), warned, Ttml.document)).toBe(true);
+		expect(ingestTtml(s, region(80, 2), Duration.secs(2), warned, Ttml.document)).toBe(true);
+		expect(cueRegions(s.cues).map((r) => r.viewportAnchorY)).toEqual([20, 90]);
+	});
+
+	test("shares one region id between documents that repeat a region", () => {
+		const s = store();
+		const warned = { skew: false, refused: false };
+		ingestTtml(s, region(80, 1), Duration.secs(1), warned, Ttml.document);
+		ingestTtml(s, region(80, 2), Duration.secs(2), warned, Ttml.document);
+		expect(s.cues).toHaveLength(2);
+		expect(cueRegions(s.cues)).toHaveLength(1);
+		expect(s.cues[0].region).toBe(s.cues[1].region);
+	});
+
+	test("returns false for an empty document and warns once per track about refused or skewed ones", () => {
+		const warn = console.warn;
+		const calls: unknown[][] = [];
+		console.warn = (...args: unknown[]) => calls.push(args);
+		try {
+			const s = store();
+			const warned = { skew: false, refused: false };
+			expect(
+				ingestTtml(
+					s,
+					`<tt xmlns="http://www.w3.org/ns/ttml"><body begin="1s" end="2s"/></tt>`,
+					Duration.secs(1),
+					warned,
+					Ttml.document,
+				),
+			).toBe(false);
+			expect(calls).toHaveLength(0);
+
+			expect(ingestTtml(s, "<not ttml/>", Duration.secs(1), warned, Ttml.document)).toBe(false);
+			expect(ingestTtml(s, "<still not/>", Duration.secs(2), warned, Ttml.document)).toBe(false);
+			expect(calls).toHaveLength(1);
+			expect(warned.refused).toBe(true);
+
+			expect(ingestTtml(s, region(80, 0), Duration.secs(10), warned, Ttml.document)).toBe(true);
+			expect(ingestTtml(s, region(80, 0), Duration.secs(11), warned, Ttml.document)).toBe(true);
+			expect(calls).toHaveLength(2);
+			expect(warned.skew).toBe(true);
+		} finally {
+			console.warn = warn;
+		}
+	});
+});
+
 describe("pruneCues", () => {
 	test("drops expired cues and reports the change", () => {
 		const s = store([new VTTCue(0, 1, "old"), new VTTCue(2, 3, "old"), new VTTCue(9, 10, "fresh")]);
@@ -309,7 +367,8 @@ describe("Renderer", () => {
 			out: { config, track: new Signal(undefined) },
 		} as unknown as Source;
 		const enabled = new Signal(true);
-		const sync = new Sync();
+		const delay = new Signal<Delay>("auto");
+		const sync = new Sync({ delay });
 		// Never touched: with no track selected, nothing subscribes or renders.
 		const container = new Signal<HTMLElement | undefined>({} as HTMLElement);
 		const renderer = new Renderer({ source, sync, enabled, container });
@@ -329,11 +388,32 @@ describe("Renderer", () => {
 			container.set({} as HTMLElement);
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
 			expect(sync.out.delay.peek()).toEqual(Duration.millis(300));
-			// Nor does a rendition it cannot render, for its format or its container.
+			// A ttml rendition renders, so it holds both its catalog jitter (fragment span) and delay.
 			const loc = { kind: "loc" } as const;
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(400) });
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(400)));
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(400), delay: u53(500) });
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(900)));
+			// Fixed playout covers the catalog sum once. A larger viewer delay wins, even above the cap.
+			delay.set(Duration.secs(20));
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.secs(20)));
+			delay.set(Duration.millis(300));
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(900)));
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(400) });
+			await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(400)));
+			enabled.set(false);
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(300)));
+			config.set({ format: "ttml", role: "caption", container: loc, jitter: u53(20000) });
+			enabled.set(true);
+			await waitFor(sync.out.delay, (value) => value.eq(DELAY_MAX));
+			delay.set("instant");
+			await waitFor(sync.out.delay, (value) => value.isZero());
+			delay.set("auto");
+			await waitFor(sync.out.delay, (value) => value.eq(DELAY_MAX));
+			// Nor does a rendition it cannot render, for its format or its container.
 			const events = { kind: "unknown", raw: { kind: "eventtimeline" } } as const;
 			for (const [format, container] of [
-				["ttml", loc],
+				["srt", loc],
 				["vtt", events],
 			] as const) {
 				config.set({ format, role: "caption", container, delay: u53(500) });
@@ -347,6 +427,157 @@ describe("Renderer", () => {
 		} finally {
 			renderer.close();
 			sync.close();
+		}
+	});
+
+	// A queue of pushed values; `next()` waits for the next one, and `undefined` ends it.
+	function queue<T>() {
+		const items: (T | undefined)[] = [];
+		const waiters: ((value: T | undefined) => void)[] = [];
+		return {
+			push(value: T | undefined) {
+				const waiter = waiters.shift();
+				if (waiter) waiter(value);
+				else items.push(value);
+			},
+			next(): Promise<T | undefined> {
+				if (items.length > 0) return Promise.resolve(items.shift());
+				return new Promise((resolve) => waiters.push(resolve));
+			},
+		};
+	}
+
+	// One `legacy` data object at timestamp 0: a varint timestamp, then the payload.
+	function object(text: string) {
+		const body = new TextEncoder().encode(text);
+		const payload = new Uint8Array(body.length + 1);
+		payload.set(body, 1);
+		return { payload, timestamp: 0n };
+	}
+
+	// A Renderer reading one track of `format` from groups the test opens and writes, recording the
+	// cue text of each changeTrack, since media-captions needs a real DOM.
+	function subscribed(format: "vtt" | "ttml") {
+		const drawn: string[][] = [];
+		class Captions {
+			currentTime = 0;
+			changeTrack({ cues }: { cues: VTTCue[] }) {
+				drawn.push(cues.map((cue) => cue.text));
+			}
+			destroy() {}
+		}
+		// Mocked per test: a module mock is process-wide, and another file's may have replaced this one.
+		mock.module("./captions.ts", () => ({ CaptionsRenderer: Captions, OVERLAY_CSS: "", VTTCue, parseVtt }));
+		const restore = new Manual().install();
+		const globals = globalThis as Record<string, unknown>;
+		const saved = {
+			document: globals.document,
+			raf: globals.requestAnimationFrame,
+			caf: globals.cancelAnimationFrame,
+		};
+		const element = () => ({
+			style: { cssText: "" },
+			remove() {},
+			appendChild() {},
+			attachShadow: () => ({ appendChild: (node: unknown) => node }),
+		});
+		globals.document = { createElement: element };
+		globals.requestAnimationFrame = () => 1;
+		globals.cancelAnimationFrame = () => {};
+
+		type Group = { start: bigint; readFrame: () => Promise<ReturnType<typeof object> | undefined>; close(): void };
+		const groups = queue<Group>();
+		const sub = {
+			recvGroup: () => groups.next(),
+			closed: new Signal<Error | undefined>(undefined),
+			subscription: new Signal({}),
+			update() {},
+			close() {},
+		};
+		const consumer = { closed: new Signal(undefined), track: () => ({ subscribe: () => sub }) };
+		const config = { format, track: "captions", container: { kind: "legacy" } } as unknown as Catalog.TextConfig;
+		const source = {
+			// An inactive broadcast never waits on a catalog selection, so the renderer subscribes at once.
+			in: { broadcast: new Signal({ relativeBroadcast: () => consumer, out: { active: new Signal(false) } }) },
+			out: { config: new Signal(config), track: new Signal("captions") },
+			origin: new Signal(undefined),
+		} as unknown as Source;
+		const sync = new Sync();
+		const renderer = new Renderer({
+			source,
+			sync,
+			enabled: new Signal(true),
+			container: new Signal({ appendChild() {} } as unknown as HTMLElement),
+		});
+
+		const open = (start: number) => {
+			const frames = queue<ReturnType<typeof object>>();
+			groups.push({ start: BigInt(start), readFrame: () => frames.next(), close() {} });
+			return frames;
+		};
+		const close = () => {
+			renderer.close();
+			sync.close();
+			globals.document = saved.document;
+			globals.requestAnimationFrame = saved.raf;
+			globals.cancelAnimationFrame = saved.caf;
+			restore.close();
+		};
+		return { drawn, open, close };
+	}
+
+	async function settle() {
+		for (let i = 0; i < 50; i++) await yieldNow();
+	}
+
+	const vtt = (start: string, end: string, text: string) => `WEBVTT\n\n${start} --> ${end}\n${text}\n`;
+
+	// A group may hold many objects, so waiting for its end would draw its cues up to a group late.
+	test("draws each vtt object's cues while its group is still open", async () => {
+		const { drawn, open, close } = subscribed("vtt");
+		try {
+			const group = open(0);
+			group.push(object(vtt("00:00:00.000", "00:00:00.400", "one")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one"]);
+
+			group.push(object(vtt("00:00:00.400", "00:00:00.800", "two")));
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one", "two"]);
+
+			group.push(undefined);
+			await settle();
+			expect(drawn.at(-1)).toEqual(["one", "two"]);
+		} finally {
+			close();
+		}
+	});
+
+	test("draws each ttml object's cues while its group is still open and skips no-op commits", async () => {
+		const { drawn, open, close } = subscribed("ttml");
+		const warn = console.warn;
+		console.warn = () => {};
+		try {
+			const doc = (begin: number, text: string) =>
+				`<tt xmlns="http://www.w3.org/ns/ttml"><body begin="${begin}s" end="${begin + 0.4}s"><p>${text}</p></body></tt>`;
+			const group = open(0);
+			group.push(object(doc(0, "one")));
+			await settle();
+			expect(drawn).toEqual([["one"]]);
+
+			// Empty, refused, and oversized payloads must not trigger redundant changeTrack commits.
+			group.push(object(""));
+			group.push(object("<not ttml/>"));
+			group.push(object("x".repeat(Ttml.MAX_LENGTH + 1)));
+			await settle();
+			expect(drawn).toEqual([["one"]]);
+
+			group.push(object(doc(0.4, "two")));
+			await settle();
+			expect(drawn).toEqual([["one"], ["one", "two"]]);
+		} finally {
+			console.warn = warn;
+			close();
 		}
 	});
 });
