@@ -5,6 +5,16 @@ Rolling a cluster across a release also follows the [upgrade guide](https://moq.
 
 ## 0.22 -> 0.23
 
+### Typed errors from `Cluster::connect`
+
+Change explicit return types from `anyhow::Result<Dial>` to
+`Result<Dial, moq_relay::cluster::ConnectError>`. Functions returning
+`anyhow::Result` can still use `?`. Match `ConnectError::Draining` and
+`ConnectError::Closed` for shutdown refusals and keep a wildcard arm for
+other failures. Invalid peers and static configuration errors still surface
+during shutdown. Treat `Failed(String)` as diagnostic text only, since it
+also covers transient socket errors.
+
 ### Linux relay workers default to `auto` ([#13744](https://github.com/moq-dev/moq/issues/13744))
 
 On Linux, an unset `runtime.workers` now defaults to `auto`, serving QUIC from one

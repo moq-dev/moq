@@ -54,6 +54,84 @@ fn programmatic_peers_require_named_stats() {
 	}
 }
 
+#[tokio::test]
+async fn shutdown_preserves_registration_errors() {
+	let (stop, shutdown) = crate::shutdown::Observer::new(Duration::ZERO);
+	let mut options = Options {
+		shutdown: Some(shutdown),
+		..Default::default()
+	};
+	let (bare, _driver) = Cluster::new(Options {
+		shutdown: options.shutdown.clone(),
+		..Default::default()
+	})
+	.unwrap();
+	let cluster = bare.clone().with_connect(Default::default());
+	options.stats.mode = Some(crate::stats::Mode::Full);
+	let (stats, _stats_driver) = Cluster::new(options).unwrap();
+	let stats = stats.with_connect(Default::default());
+	let mut client = moq_tokio::client::Config::default();
+	client.connect.bind = Some("127.0.0.1:4443".parse().unwrap());
+	let mut handoff = bare.clone().with_connect(client);
+	handoff.shared_mut().handoff = true;
+
+	let peer = Peer::new("https://peer.example");
+	let check = || {
+		for (cluster, peer, message) in [
+			(
+				&cluster,
+				Peer::new("https://["),
+				"invalid cluster peer URL: invalid IPv6 address",
+			),
+			(&bare, peer.clone(), "dial template"),
+			(&stats, peer.clone(), "--stats-node"),
+			(&handoff, peer.clone(), "handoff.socket"),
+		] {
+			let err = cluster.connect(peer).unwrap_err();
+			assert!(matches!(err, ConnectError::Failed(_)), "{err}");
+			assert!(err.to_string().contains(message), "{err}");
+		}
+	};
+	stop.start();
+	check();
+	cluster.close().await;
+	stats.close().await;
+	check();
+}
+
+#[tokio::test]
+async fn shutdown_precedes_dialability_on_a_closed_listener() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let mut listen = moq_tokio::listen::Config::default();
+	listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	listen.tls.generate = vec!["localhost".into()];
+	let server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	let (stop, shutdown) = crate::shutdown::Observer::new(Duration::ZERO);
+	let (cluster, _driver) = Cluster::new(Options {
+		shutdown: Some(shutdown),
+		..Default::default()
+	})
+	.unwrap();
+	let cluster = cluster
+		.with_connect(Default::default())
+		.with_dialer(server.dialer().unwrap());
+	let register = || cluster.connect(Peer::new("moqt://peer.example"));
+	drop(register().unwrap());
+	drop(server);
+	assert!(matches!(register(), Err(ConnectError::Failed(_))));
+	stop.start();
+	assert!(matches!(register(), Err(ConnectError::Draining)));
+	let propagate = || -> anyhow::Result<()> {
+		let _dial = register()?;
+		Ok(())
+	};
+	assert_eq!(propagate().unwrap_err().to_string(), "cluster draining");
+	cluster.close().await;
+	assert!(matches!(register(), Err(ConnectError::Closed)));
+	assert_eq!(propagate().unwrap_err().to_string(), "cluster closed");
+}
+
 #[test]
 fn register_peer_without_runtime() {
 	let (cluster, _driver) = Cluster::new(Options::default()).unwrap();
@@ -77,7 +155,7 @@ async fn peer_handles_restore_policy_and_respect_other_sources() {
 	};
 	let cluster = Cluster::spawn(Options::new(config)).unwrap();
 	let peer = Peer::new("https://peer.example").with_cost(3);
-	assert!(cluster.connect(peer.clone()).is_err());
+	assert!(matches!(cluster.connect(peer.clone()), Err(ConnectError::Failed(_))));
 	let cluster = cluster.with_connect(Default::default());
 	let _own = cluster.connect(Peer::new("https://SELF.example:443/")).unwrap();
 	let static_peer = cluster
@@ -113,8 +191,11 @@ async fn peer_handles_restore_policy_and_respect_other_sources() {
 	mesh.apply(DialCommand::Lost(key));
 	assert_eq!(mesh.dialed.tasks.len(), 1);
 	cluster.close().await;
-	assert!(cluster.connect(peer).is_err());
-	assert!(cluster.connect(Peer::new("https://self.example")).is_err());
+	assert!(matches!(cluster.connect(peer), Err(ConnectError::Closed)));
+	assert!(matches!(
+		cluster.connect(Peer::new("https://self.example")),
+		Err(ConnectError::Closed)
+	));
 	assert!(mesh.poll_handles(&waiter).is_ready());
 }
 
@@ -131,12 +212,20 @@ async fn idle_mesh_leaves_a_fixed_bind_to_its_owner() {
 		.with_connect(connect.into());
 	let started = cluster.clone().start().await.unwrap();
 	let peer = Peer::new("https://peer.example");
-	assert!(cluster.connect(peer.clone()).is_err());
+	let err = cluster.connect(peer.clone()).unwrap_err();
+	assert!(matches!(err, ConnectError::Failed(_)));
+	assert!(
+		err.to_string().contains(&owner.local_addr().unwrap().to_string()),
+		"{err}"
+	);
 	drop(owner);
 	cluster.shared_mut().handoff = true;
-	assert!(cluster.connect(peer.clone()).is_err());
+	assert!(matches!(cluster.connect(peer.clone()), Err(ConnectError::Failed(_))));
 	cluster.shared_mut().handoff = false;
-	assert!(cluster.connect(Peer::new("ftp://peer.example")).is_err());
+	assert!(matches!(
+		cluster.connect(Peer::new("ftp://peer.example")),
+		Err(ConnectError::Failed(_))
+	));
 	let _first = cluster.connect(peer.clone()).unwrap();
 	let _second = cluster.connect(peer).unwrap();
 	drop(started);

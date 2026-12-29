@@ -38,7 +38,7 @@ pub use admit::Admitted;
 pub(crate) use admit::Scoped;
 use config::LanAuth;
 pub use config::{Config, LanAdvertise, LanConfig, Options};
-pub use dial::Dial;
+pub use dial::{ConnectError, Dial};
 use dial::{DialCommand, DialTarget, Dialers, parse_peer_list};
 pub(crate) use key::PeerKey;
 pub use link::{PeerLink, PeerLinkConfig};

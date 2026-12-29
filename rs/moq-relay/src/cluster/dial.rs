@@ -667,6 +667,28 @@ impl Drop for Held {
 	}
 }
 
+/// Why [registering a peer](Cluster::connect) failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectError {
+	/// The cluster is draining and refuses new registrations.
+	#[error("cluster draining")]
+	Draining,
+	/// The cluster has closed its peer registry.
+	#[error("cluster closed")]
+	Closed,
+	/// Peer validation, configuration or transport setup failed. This includes
+	/// transient socket bind failures. The message is for diagnostics only.
+	#[error("{0}")]
+	Failed(String),
+}
+
+impl ConnectError {
+	fn failed(err: impl Into<anyhow::Error>) -> Self {
+		Self::Failed(format!("{:#}", err.into()))
+	}
+}
+
 impl Cluster {
 	/// Dial a peer while its handle lives, before or after starting the cluster.
 	///
@@ -680,44 +702,49 @@ impl Cluster {
 	/// A fixed dial port stays bound until [close](Self::close) and cannot be used
 	/// with relay handoff. Ephemeral registrations open no sockets here.
 	/// When publishing stats, set a distinct `stats.node` before registering peers.
-	pub fn connect(&self, peer: Peer) -> anyhow::Result<Dial> {
-		let target = Arc::new(DialTarget::from_peer(&peer)?);
-		self.configured(&target)?;
-		anyhow::ensure!(self.shared.shutdown.deadline().is_none(), "cluster draining");
-		let config = self.peer_config(false, None)?;
+	///
+	/// Invalid peers and static configuration errors take precedence over
+	/// [closure](ConnectError::Closed) and [draining](ConnectError::Draining).
+	pub fn connect(&self, peer: Peer) -> Result<Dial, ConnectError> {
+		let target = Arc::new(DialTarget::from_peer(&peer).map_err(ConnectError::failed)?);
+		self.configured(&target).map_err(ConnectError::failed)?;
+		let config = self.peer_config(false, None).map_err(ConnectError::failed)?;
 		let own = self.shared.config.node.as_deref().map(PeerKey::canonicalize).as_ref() == Some(&target.key);
-		if !own {
-			if let Some(stats) = &self.shared.stats_paths {
-				stats.check_clustered()?;
-			}
-			config.dialable(&target.url)?;
+		if !own && let Some(stats) = &self.shared.stats_paths {
+			stats.check_clustered().map_err(ConnectError::failed)?;
 		}
-		// Serialize registration with close, always taking state before peers.
+		// Static/API peers reserve their socket at startup.
+		let bind = !own && !self.shared.config.dials_statics() && config.connect.resolve().bind.port() != 0;
+		if bind && self.shared.handoff {
+			return Err(ConnectError::Failed(
+				"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0".into(),
+			));
+		}
+
+		// Serialize registration with close. Drain can still start independently
+		// after this check, in which case Mesh::apply ignores the registration.
 		let mut phase = self.shared.dialers.lock();
 		let DialersPhase::Open(state) = &mut *phase else {
-			anyhow::bail!("cluster closed")
+			return Err(ConnectError::Closed);
 		};
+		if self.shared.shutdown.deadline().is_some() {
+			return Err(ConnectError::Draining);
+		}
 		if own {
 			return Ok(Dial {
 				peers: kio::Weak::new(),
 				target,
 			});
 		}
-		// Static/API peers reserve their socket at startup. An idle embedder may
-		// already use the configured port for a different client.
-		if config.connect.resolve().bind.port() != 0 && !self.shared.config.dials_statics() {
-			anyhow::ensure!(
-				!self.shared.handoff,
-				"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0"
-			);
-			if state.shared_client.is_none() {
-				state.shared_client = Some(config.init()?);
-			}
+		// Dialability depends on the listener's QUIC endpoint still running.
+		config.dialable(&target.url).map_err(ConnectError::failed)?;
+		if bind && state.shared_client.is_none() {
+			state.shared_client = Some(config.init().map_err(ConnectError::failed)?);
 		}
 		let peers = &self.shared.dialers.peers;
 		peers
 			.write()
-			.map_err(|_| anyhow::anyhow!("cluster closed"))?
+			.map_err(|_| ConnectError::Closed)?
 			.entry(target.key.clone())
 			.or_default()
 			.push(target.clone());

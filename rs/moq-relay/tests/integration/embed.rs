@@ -493,7 +493,7 @@ fn embedded_loader_refuses_obsolete_file_settings() {
 
 #[tokio::test]
 async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
-	use moq_relay::cluster::Peer;
+	use moq_relay::cluster::{ConnectError, Peer};
 
 	kio::clock::host_time();
 	let _ = rind_rustls::default_provider().install_default();
@@ -515,7 +515,7 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 			.with_mount("a", "b")
 			.with_mount("a/c", "d"),
 	] {
-		assert!(cluster.connect(peer).is_err());
+		assert!(matches!(cluster.connect(peer), Err(ConnectError::Failed(_))));
 	}
 
 	let mut listen = moq_tokio::listen::Config::default();
@@ -567,6 +567,7 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 	.await
 	.expect("peer did not forward or withdraw the broadcast");
 	stop(trigger, running).await;
+	assert!(matches!(cluster.connect(peer), Err(ConnectError::Closed)));
 }
 
 /// A peer can still receive a new announcement from a peer connected before the cutoff.

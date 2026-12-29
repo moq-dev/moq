@@ -11,6 +11,7 @@ fn reserved_paths_never_become_peer_identities() {
 		let peer = Peer::new(&url);
 		assert!(!format!("{peer:?}").contains("private"));
 		let err = cluster.connect(peer.clone()).unwrap_err();
+		assert!(matches!(err, ConnectError::Failed(_)));
 		assert!(!format!("{err:#}").contains("private"));
 		let config = Config {
 			connect: vec![peer],
