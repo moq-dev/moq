@@ -329,11 +329,17 @@ impl Lines {
 		self.listing().streams.remove(&key);
 	}
 
-	/// Make room again after a listed stream's rank fell, since nothing polls the opens already
-	/// waiting for that. Only unidirectional streams are listed.
+	/// Have the head of the line make room again after a listed stream's rank fell or its group
+	/// changed, since nothing else polls the opens already waiting for that.
+	///
+	/// Waking it rather than resetting here ranks the open anew first, as its own group may have
+	/// moved too, and lets one update move many streams before a single pass picks among them.
+	/// Only unidirectional streams are listed.
 	pub(super) fn lowered(&self) {
 		let _hold = kio::hold();
-		self.make_room(&mut self.line(Dir::Uni).state.line);
+		let mut driver = self.line(Dir::Uni);
+		let head = driver.state.line.wake_head(true);
+		driver.wake(head);
 	}
 
 	/// Reset the lowest-ranked open group stream each waiting open not yet owed a reset preempts.
