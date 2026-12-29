@@ -2131,3 +2131,884 @@ async fn live_join_keeps_an_aborted_group_without_a_successor() {
 	let fragment = chunk_now(&mut export).await.fragment().unwrap();
 	assert_eq!(presentation_times(&init, &[fragment])[&1], [0]);
 }
+
+/// A Legacy text rendition in `format` beside `live`'s video, tagged English.
+fn add_text(
+	live: &mut Live,
+	format: hang::catalog::TextFormat,
+) -> crate::container::Producer<crate::catalog::hang::Wire> {
+	live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(format);
+		config.container = hang::catalog::Container::Legacy;
+		config.lang = Some("en".into());
+		config.label = Some("English".into());
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	})
+}
+
+/// A text frame opening its own group at `ms`.
+fn text_frame(ms: u64, payload: &[u8]) -> crate::container::Frame {
+	crate::container::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), payload.to_vec()).with_keyframe(true)
+}
+
+/// The only `trak` with `handler` in an init segment.
+fn handler_trak(init: &Bytes, handler: &[u8; 4]) -> mp4_atom::Trak {
+	let mut cursor = Cursor::new(init.as_ref());
+	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).expect("decode init") {
+		if let mp4_atom::Any::Moov(moov) = atom {
+			let mut traks = moov
+				.trak
+				.into_iter()
+				.filter(|trak| trak.mdia.hdlr.handler == handler.into());
+			let trak = traks.next().expect("a trak with the handler");
+			assert!(traks.next().is_none(), "one trak with the handler");
+			return trak;
+		}
+	}
+	panic!("no moov in the init");
+}
+
+/// Every sample track `id` carries across `fragments`: its decode time, duration, and bytes.
+fn track_samples(fragments: &[crate::container::fmp4::Fragment], id: u32) -> Vec<(u64, u32, Bytes)> {
+	let mut samples = Vec::new();
+	for fragment in fragments {
+		let mut cursor = Cursor::new(fragment.data.as_ref());
+		let mut moof = None;
+		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).expect("decode fragment") {
+			match atom {
+				mp4_atom::Any::Moof(atom) => moof = Some(atom),
+				mp4_atom::Any::Mdat(mdat) => {
+					let moof: mp4_atom::Moof = moof.take().expect("a moof before its mdat");
+					let [traf] = moof.traf.as_slice() else {
+						panic!("one traf per fragment");
+					};
+					if traf.tfhd.track_id != id {
+						continue;
+					}
+					let mut decode = traf.tfdt.as_ref().expect("a tfdt").base_media_decode_time;
+					let mut data = Bytes::from(mdat.data);
+					for entry in traf.trun.iter().flat_map(|trun| trun.samples.iter()) {
+						let duration = entry.duration.expect("a sample duration");
+						let bytes = data.split_to(entry.size.expect("a sample size") as usize);
+						samples.push((decode, duration, bytes));
+						decode += u64::from(duration);
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+	samples
+}
+
+/// An ISOBMFF box of `kind` around `body`.
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+	[&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+}
+
+/// A `wvtt` sample showing one cue with `text`.
+fn vttc(text: &str) -> Bytes {
+	boxed(b"vttc", &boxed(b"payl", text.as_bytes())).into()
+}
+
+/// Each cue a broadcast's only text rendition carries, read back as `(start ms, end ms, text)`.
+async fn imported_cues(file: &[u8]) -> Vec<(u128, u128, String)> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(file).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let mut renditions = snapshot.text.renditions.iter();
+	let (name, config) = renditions.next().expect("a text rendition");
+	assert!(renditions.next().is_none(), "one text rendition");
+	assert_eq!(config.format, hang::catalog::TextFormat::Vtt);
+	assert_eq!(config.lang.as_deref(), Some("en"));
+	assert_eq!(config.label.as_deref(), Some("English"));
+	let track = consumer
+		.track(name)
+		.unwrap()
+		.subscribe(crate::container::test_util::within(RECORDING_MAX_DELAY))
+		.await
+		.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut decoder = crate::container::text::Decoder::new(&hang::catalog::TextFormat::Vtt).unwrap();
+	let mut cues = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		for cue in decoder.decode(&frame).unwrap() {
+			cues.push((cue.start.as_millis().unwrap(), cue.end.as_millis().unwrap(), cue.text));
+		}
+	}
+	cues
+}
+
+/// A `utf8` rendition beside video becomes a `wvtt` track: its cues tile the timeline as samples,
+/// with an empty one where none shows, and an fMP4 import reads the same cues back.
+#[tokio::test(start_paused = true)]
+async fn text_renditions_are_written_as_wvtt() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	for i in 0..5u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	text.write(text_frame(1000, b"hello")).unwrap();
+	text.write(text_frame(2000, b"a < b")).unwrap();
+	// An empty cue clears the caption.
+	text.write(text_frame(2500, b"")).unwrap();
+	text.write(text_frame(3000, b"last")).unwrap();
+	// A cue lasts until the next, so the last one needs a clearing frame to end.
+	text.write(text_frame(3500, b"")).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = text.finish().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let trak = handler_trak(&init, b"text");
+	assert_eq!(trak.mdia.mdhd.timescale, 1000);
+	assert_eq!(trak.mdia.mdhd.language, "eng");
+	assert_eq!(trak.mdia.hdlr.name, "English");
+	assert!(trak.mdia.minf.nmhd.is_some(), "a WebVTT track has a null media header");
+	let [mp4_atom::Codec::Wvtt(wvtt)] = trak.mdia.minf.stbl.stsd.codecs.as_slice() else {
+		panic!("a wvtt sample entry: {:?}", trak.mdia.minf.stbl.stsd);
+	};
+	assert_eq!(wvtt.config.config, "WEBVTT");
+	assert_eq!(wvtt.plaintext.data_reference_index, 1);
+	let video = handler_trak(&init, b"vide");
+	assert!(video.tkhd.track_id < trak.tkhd.track_id, "video is declared first");
+
+	let fragments = drain_now(&mut exporter).await;
+	assert_each_track_ascends(&init, &fragments);
+	assert_ascending_sequence_numbers(&fragments);
+	assert_stats_match(&exporter, &fragments);
+	assert_eq!(
+		track_samples(&fragments, trak.tkhd.track_id),
+		[
+			(1000, 1000, vttc("hello")),
+			(2000, 500, vttc("a &lt; b")),
+			(2500, 500, boxed(b"vtte", b"").into()),
+			(3000, 500, vttc("last")),
+		]
+	);
+	assert_eq!(track_samples(&fragments, video.tkhd.track_id).len(), 5);
+
+	let mut file = init.to_vec();
+	for fragment in &fragments {
+		file.extend_from_slice(&fragment.data);
+	}
+	assert_eq!(
+		imported_cues(&file).await,
+		[
+			(1000, 2000, "hello".to_string()),
+			(2000, 2500, "a &lt; b".to_string()),
+			(3000, 3500, "last".to_string()),
+		]
+	);
+}
+
+/// A text track is described from its catalog entry, so the init does not wait for its first
+/// cue, and a cue it cannot settle yet holds back none of the video.
+#[tokio::test(start_paused = true)]
+async fn sparse_text_holds_back_nothing() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Transcript);
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	live.track.write(video_frame(0, true)).unwrap();
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+
+	// A final segment the transcriber may still precede with another: nothing settles it.
+	let revision = |id: u64, start: f64, end: f64, text: &str| {
+		format!(r#"{{"id":{id},"final":true,"start":{start},"end":{end},"text":"{text}"}}"#).into_bytes()
+	};
+	text.write(text_frame(500, &revision(0, 0.5, 2.0, "hello"))).unwrap();
+	for i in 1..4u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(samples_per_track(&fragments).get(&id), None);
+	assert_eq!(fragments.len(), 3, "every closed video group is written");
+
+	// A later frame settles the cue and the gap before the next, which waits on a later frame
+	// in turn.
+	text.write(text_frame(2500, &revision(1, 2.5, 3.0, "next"))).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(
+		track_samples(&fragments, id),
+		[(500, 1500, vttc("hello")), (2000, 500, boxed(b"vtte", b"").into())]
+	);
+}
+
+/// A text rendition sharing its name with a media one, as English audio and English captions both
+/// named `en` may, still gets its own `wvtt` track: tracks are keyed by medium and name.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_named_like_a_media_one_keeps_its_track() {
+	let mut live = Live::avc3();
+	let video = live.track.name().to_string();
+	let mut text = live.add_track(".captions", |catalog, track| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.track = Some(track);
+		config.container = hang::catalog::Container::Legacy;
+		catalog
+			.modify(None)
+			.unwrap()
+			.text
+			.renditions
+			.insert(video.clone(), config);
+	});
+	for i in 0..3u64 {
+		live.track.write(video_frame(i * 1_000_000, true)).unwrap();
+	}
+	text.write(text_frame(500, b"hello")).unwrap();
+	text.write(text_frame(1500, b"")).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = text.finish().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let text = handler_trak(&init, b"text").tkhd.track_id;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, text), [(500, 1000, vttc("hello"))]);
+	assert_eq!(track_samples(&fragments, video).len(), 3);
+}
+
+/// A frame the text format refuses fails the text track alone, and the video plays on.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_text_frame_fails_only_its_track() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	text.write(text_frame(0, b"\xff")).unwrap();
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// A text frame whose Legacy timestamp prefix is cut short fails the text track alone, like a
+/// frame its format refuses, and the video plays on.
+#[tokio::test(start_paused = true)]
+async fn a_truncated_text_frame_fails_only_its_track() {
+	let mut live = Live::avc3();
+	// A raw producer writes no prefix, so the Legacy reader takes `0xff` as an 8-byte varint.
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	text.write(text_frame(0, b"\xff")).unwrap();
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// A caption failing after the video ended still lets the last fragment out: captions never cost
+/// the media.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_the_last_fragment() {
+	let mut live = Live::avc3();
+	let raw = crate::catalog::hang::Wire::raw(crate::container::Kind::Data);
+	let mut text = live.add_track_in(".text", raw, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	text.write(text_frame(2500, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+}
+
+/// A caption track that fails once the video has drained and the catalog has ended still writes
+/// the cue it accepted but hadn't settled before the export ends.
+#[tokio::test(start_paused = true)]
+async fn a_caption_failing_after_the_video_ends_keeps_its_held_cue() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut fragments = drain_now(&mut exporter).await;
+
+	// The cue outlasts the latest text frame, so it is still held when the next frame fails.
+	text.write(text_frame(2500, b"WEBVTT\n\n00:00:02.500 --> 00:00:04.000\nlast\n"))
+		.unwrap();
+	text.write(text_frame(3000, b"\xff")).unwrap();
+	let _finished = text.finish().unwrap();
+	live.catalog.finish().unwrap();
+	fragments.extend(drain_now(&mut exporter).await);
+	let end = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
+	assert!(matches!(end, Ok(Ok(None))), "the export ends: {end:?}");
+
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments)[&video], 3, "every video frame");
+	let captions = handler_trak(&init, b"text").tkhd.track_id;
+	assert_eq!(
+		track_samples(&fragments, captions),
+		[(2500, 1500, vttc("last"))],
+		"the held cue is written"
+	);
+}
+
+/// A `vtt` rendition in a CMAF container, whose init the fMP4 wire refuses, is left out instead of
+/// failing the catalog update and with it the video.
+#[tokio::test(start_paused = true)]
+async fn a_cmaf_text_rendition_is_ignored() {
+	let mut live = Live::avc3();
+	let _text = live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		config.container = hang::catalog::Container::Cmaf {
+			init: Bytes::from_static(b"not an init"),
+		};
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	live.track.write(video_frame(0, true)).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(samples_per_track(&fragments).keys().collect::<Vec<_>>(), [&video]);
+}
+
+/// The init is out, so a text rendition that joins later has no track; it is ignored rather than
+/// failing the export.
+#[tokio::test(start_paused = true)]
+async fn a_text_rendition_joining_after_the_init_is_ignored() {
+	let mut live = Live::avc3();
+	live.track.write(video_frame(0, true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	chunk_now(&mut exporter).await.init().expect("init");
+
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	text.write(text_frame(500, b"late")).unwrap();
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(samples_per_track(&fragments).len(), 1, "only the video is written");
+}
+
+/// The marker has no later frame timestamp. The preceding group's end
+/// completes the cue while both the publisher and its track stay live.
+#[tokio::test(start_paused = true)]
+async fn held_text_emits_at_the_marker_without_a_successor() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	text.write(text_frame(1000, b"held")).unwrap();
+	text.cut(Some(moq_net::Timestamp::from_millis(4000).unwrap())).unwrap();
+	assert!(drain_now(&mut exporter).await.is_empty());
+	text.discontinuity().unwrap();
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(1000, 3000, vttc("held"))]
+	);
+}
+
+/// Loss between groups must not extend the first cue to the next frame.
+#[tokio::test(start_paused = true)]
+async fn a_cut_keeps_only_the_declared_extent_of_held_text() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	text.write(text_frame(1000, b"held")).unwrap();
+	text.cut(Some(moq_net::Timestamp::from_millis(2000).unwrap())).unwrap();
+	assert!(drain_now(&mut exporter).await.is_empty());
+	text.track().requests().drop_groups(2_000_000..4_000_000).unwrap();
+	text.write(text_frame(4000, b"next")).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, id), [(1000, 1000, vttc("held"))]);
+}
+
+/// A long cue repeated by a succession of short ones stops at the output
+/// limit even during the final drain. The video continues independently.
+#[tokio::test(start_paused = true)]
+async fn repeated_text_is_bounded_without_losing_video() {
+	use std::fmt::Write;
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	let mut document = String::from("WEBVTT\n\n00:00:00.000 --> 10:00:00.000\nlong\n");
+	for i in 0..256 {
+		writeln!(document, "\n00:00:00.{i:03} --> 00:00:00.{:03}\nshort", i + 1).unwrap();
+	}
+	text.write(text_frame(0, document.as_bytes())).unwrap();
+	let _finished = text.finish().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, id).len(), 256);
+	live.track.write(video_frame(1_000_000, true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let video = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(track_samples(&drain_now(&mut exporter).await, video).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_captions_do_not_prepend_a_blank_movie() {
+	for max in [Some(std::time::Duration::ZERO), None] {
+		let mut live = Live::avc3();
+		let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+		text.write(text_frame(
+			1000,
+			b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nold\n\n00:00:03.000 --> 00:10:01.000\nstill\n",
+		))
+		.unwrap();
+		let _finished = text.finish().unwrap();
+		live.track.write(video_frame(600_000_000, true)).unwrap();
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(max));
+		let init = chunk_now(&mut exporter).await.init().unwrap();
+		let id = handler_trak(&init, b"text").tkhd.track_id;
+		assert_eq!(
+			track_samples(&drain_now(&mut exporter).await, id),
+			[(600_000, 1000, vttc("still"))],
+			"max={max:?}"
+		);
+	}
+}
+
+/// Audio is still in flight when live joining discards the first video group.
+#[tokio::test(start_paused = true)]
+async fn captions_ignore_a_live_join_prefix_discarded_on_a_later_poll() {
+	use crate::catalog::hang::Wire;
+	use crate::container::{Container as _, Delay, Kind};
+
+	let (mut live, audio) = live_av();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	text.write(text_frame(0, b"WEBVTT\n\n00:00:00.000 --> 00:00:03.000\nhello\n"))
+		.unwrap();
+	let _text = text.finish().unwrap();
+	let timestamp = moq_net::Timestamp::from_millis(2000).unwrap();
+	let mut data = BytesMut::new();
+	hang::container::Frame {
+		timestamp,
+		payload: Bytes::from_static(OPUS),
+	}
+	.encode(&mut data)
+	.unwrap();
+	let mut pending = audio
+		.track()
+		.append_frame(moq_net::frame::Info {
+			timestamp,
+			size: data.len() as u64,
+		})
+		.unwrap();
+	let track = live.track.track();
+	let requests = track.requests();
+	let wire = Wire::legacy(Kind::Video);
+	let mut first = Lazy::creating(track, &requests);
+	wire.write(&mut first.writer(), &[video_frame(0, true)]).unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(Delay::default().with_max(std::time::Duration::from_millis(500)));
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	assert!(drain_now(&mut exporter).await.is_empty());
+	requests.drop_groups(1..2_000_000).unwrap();
+	let mut newer = Lazy::creating(track, &requests);
+	wire.write(
+		&mut newer.writer(),
+		&[video_frame(2_000_000, true), video_frame(2_500_000, false)],
+	)
+	.unwrap();
+	newer.finish().unwrap();
+	pending.write(data.freeze()).unwrap();
+	let _group = pending.finish().unwrap();
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(2000, 1000, vttc("hello"))]
+	);
+}
+
+/// Declared lookahead reads past the opening caption before releasing any video.
+#[tokio::test(start_paused = true)]
+async fn captions_start_at_the_earliest_reordered_picture() {
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.reorder = Some(2);
+	}
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	for (index, ms) in [0, 160, 80].into_iter().enumerate() {
+		live.track.write(video_frame(ms * 1000, index == 0)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	text.write(text_frame(0, b"WEBVTT\n\n00:00:00.000 --> 00:00:00.080\nopening\n"))
+		.unwrap();
+	let _text = text.finish().unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(track_samples(&fragments, id), [(0, 80, vttc("opening"))]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn captions_wait_for_the_first_media_subscription_to_answer() {
+	let mut live = Live::avc3();
+	let mut requests = live.broadcast.requests();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.track = Some("camera".into());
+	}
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	text.write(text_frame(
+		1000,
+		b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nold\n\n00:00:03.000 --> 00:10:01.000\nstill\n",
+	))
+	.unwrap();
+	let _text = text.finish().unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	let request = requests.requested_track().await.unwrap();
+	assert_eq!(request.name(), "camera");
+	assert!(drain_now(&mut exporter).await.is_empty());
+
+	let track = request.accept(hang::container::track_info(hang::catalog::PRIORITY.video));
+	let mut camera =
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video));
+	camera.write(video_frame(600_000_000, true)).unwrap();
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(600_000, 1000, vttc("still"))]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn captions_continue_while_another_media_source_is_unresolved() {
+	for unannounced in [true, false] {
+		let (mut live, _audio) = live_av();
+		let mut requests = live.broadcast.requests();
+		for config in live.catalog.modify(None).unwrap().audio.renditions.values_mut() {
+			if unannounced {
+				config.broadcast = Some(moq_net::path::Relative::new("missing").unwrap());
+			} else {
+				config.track = Some("unanswered".into());
+			}
+		}
+		let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+		live.track.write(video_frame(0, true)).unwrap();
+		text.write(text_frame(0, b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n"))
+			.unwrap();
+		let _text = text.finish().unwrap();
+		let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+		let init = chunk_now(&mut exporter).await.init().unwrap();
+		handler_trak(&init, b"soun");
+		let _pending = if unannounced {
+			None
+		} else {
+			let request = requests.requested_track().await.unwrap();
+			assert_eq!(request.name(), "unanswered");
+			Some(request)
+		};
+		let id = handler_trak(&init, b"text").tkhd.track_id;
+		assert_eq!(
+			track_samples(&drain_now(&mut exporter).await, id),
+			[(0, 1000, vttc("hello"))]
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn captions_do_not_start_the_camera_description_deadline() {
+	let mut live = Live::avc3();
+	wait_for_sps(&mut live);
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	text.write(text_frame(0, b"held")).unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+	assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+	tokio::time::advance(std::time::Duration::from_secs(31)).await;
+	assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+	live.track.write(annexb_frame(0, &[SPS, PPS, IDR])).unwrap();
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	handler_trak(&init, b"vide");
+	handler_trak(&init, b"text");
+}
+
+#[tokio::test(start_paused = true)]
+async fn captions_finish_at_a_decoder_format_change() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	live.track.write(video_frame(0, true)).unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await).with_late_tracks();
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	text.write(text_frame(1000, b"held")).unwrap();
+	text.cut(Some(moq_net::Timestamp::from_millis(4000).unwrap())).unwrap();
+	live.track.write(video_frame(2_000_000, true)).unwrap();
+	assert!(track_samples(&drain_now(&mut exporter).await, id).is_empty());
+	live.catalog
+		.modify(None)
+		.unwrap()
+		.text
+		.renditions
+		.get_mut(text.name())
+		.unwrap()
+		.format = hang::catalog::TextFormat::Vtt;
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(1000, 1000, vttc("held"))]
+	);
+}
+
+/// The first keyframe is announced, but its bytes arrive after several
+/// audio groups. Both the earlier video and the earlier audio must count.
+#[tokio::test(start_paused = true)]
+async fn captions_start_at_the_first_media_even_when_video_is_in_flight() {
+	for (video_ms, audio_ms) in [(9000, 10000), (10000, 9000)] {
+		let (mut live, mut audio) = live_av();
+		let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+		text.write(text_frame(9000, b"WEBVTT\n\n00:00:09.000 --> 00:00:09.500\nearly\n"))
+			.unwrap();
+		let _text = text.finish().unwrap();
+		let video = video_frame(video_ms * 1000, true);
+		let mut data = BytesMut::new();
+		let timestamp = video.timestamp;
+		hang::container::Frame {
+			timestamp,
+			payload: video.payload,
+		}
+		.encode(&mut data)
+		.unwrap();
+		let mut frame = live
+			.track
+			.track()
+			.append_frame(moq_net::frame::Info {
+				timestamp,
+				size: data.len() as u64,
+			})
+			.unwrap();
+		for at in [audio_ms, audio_ms + 1000, audio_ms + 2000] {
+			audio.write(raw_frame(at * 1000, OPUS, true)).unwrap();
+		}
+		let _audio = audio.finish().unwrap();
+		let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(None));
+		let init = chunk_now(&mut exporter).await.init().unwrap();
+		let id = handler_trak(&init, b"text").tkhd.track_id;
+		let fragments = drain_now(&mut exporter).await;
+		assert_eq!(
+			track_samples(&fragments, handler_trak(&init, b"soun").tkhd.track_id).len(),
+			3
+		);
+		assert!(track_samples(&fragments, id).is_empty());
+		frame.write(data.freeze()).unwrap();
+		let _group = frame.finish().unwrap();
+		assert_eq!(
+			track_samples(&drain_now(&mut exporter).await, id),
+			[(9000, 500, vttc("early"))]
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_clips_a_held_caption_after_its_group_ends() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	live.track.write(video_frame(0, true)).unwrap();
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await).with_late_tracks();
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	text.write(text_frame(1000, b"held")).unwrap();
+	text.cut(Some(moq_net::Timestamp::from_millis(4000).unwrap())).unwrap();
+	live.track.write(video_frame(2_000_000, true)).unwrap();
+	assert!(track_samples(&drain_now(&mut exporter).await, id).is_empty());
+	exporter.stop();
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(1000, 1000, vttc("held"))]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalid_final_caption_does_not_discard_video_or_the_previous_sample() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Vtt);
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	text.write(text_frame(
+		0,
+		b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nfirst\n\n00:00:01.000 --> 1200:00:00.000\ntoo long\n",
+	))
+	.unwrap();
+	assert!(drain_now(&mut exporter).await.is_empty());
+	live.catalog.modify(None).unwrap().text.renditions.clear();
+	let fragments = drain_now(&mut exporter).await;
+	assert_eq!(
+		track_samples(&fragments, handler_trak(&init, b"text").tkhd.track_id),
+		[(0, 1000, vttc("first"))]
+	);
+	live.track.write(video_frame(2_000_000, true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	assert_eq!(
+		track_samples(
+			&drain_now(&mut exporter).await,
+			handler_trak(&init, b"vide").tkhd.track_id
+		)
+		.len(),
+		1
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_caption_listing_leaves_room_for_the_camera() {
+	for max in [Some(std::time::Duration::ZERO), None] {
+		let mut live = Live::text(hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8));
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(max));
+		assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+		tokio::time::advance(std::time::Duration::from_secs(31)).await;
+		assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+		let _camera = live.add_track(".camera", Live::insert_avc3);
+		let init = chunk_now(&mut exporter).await.init().unwrap();
+		handler_trak(&init, b"text");
+		handler_trak(&init, b"vide");
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_caption_can_start_the_export_without_a_camera() {
+	let mut live = Live::text(hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8));
+	let mut exporter = super::Export::new(live.source().await, live.catalog_stream().await);
+	assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+	live.track.write(text_frame(0, b"hello")).unwrap();
+	assert!(exporter.poll_next_chunk(&kio::Waiter::noop()).is_pending());
+	live.track.write(text_frame(1000, b"")).unwrap();
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let id = handler_trak(&init, b"text").tkhd.track_id;
+	assert_eq!(
+		track_samples(&drain_now(&mut exporter).await, id),
+		[(0, 1000, vttc("hello"))]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_oversized_cue_at_removal_does_not_stop_video() {
+	let mut live = Live::avc3();
+	let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	text.write(text_frame(1000, &vec![b'x'; super::MAX_HELD_BYTES / super::MAX_TRACKS]))
+		.unwrap();
+	text.cut(Some(moq_net::Timestamp::from_millis(2000).unwrap())).unwrap();
+	assert!(drain_now(&mut exporter).await.is_empty());
+	live.catalog.modify(None).unwrap().text.renditions.clear();
+	live.track.write(video_frame(2_000_000, true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let id = handler_trak(&init, b"vide").tkhd.track_id;
+	assert_eq!(track_samples(&drain_now(&mut exporter).await, id).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_language_split_finishes_the_held_caption_on_the_old_track() {
+	use crate::container::test_util::Recording;
+
+	let mut recording = Recording::new();
+	let mut text = recording.track("cc", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		config.lang = Some("en".into());
+		catalog.text.renditions.insert("cc".into(), config);
+	});
+	let mut exporter = super::Export::new(recording.source().await, recording.history().await)
+		.with_delay(crate::container::Delay::default().with_max(None))
+		.with_late_tracks();
+	let init = chunk_now(&mut exporter).await.init().unwrap();
+	let english = handler_trak(&init, b"text").tkhd.track_id;
+	text.write(text_frame(1000, b"one")).unwrap();
+	text.cut(Some(Recording::ms(4000))).unwrap();
+	assert!(drain_now(&mut exporter).await.is_empty());
+	recording.at(2000, |catalog| {
+		catalog.text.renditions.get_mut("cc").unwrap().lang = Some("es".into());
+	});
+	text.write(text_frame(4000, b"dos")).unwrap();
+	text.write(text_frame(5000, b"")).unwrap();
+	let fragments = drain_now(&mut exporter).await;
+	let spanish = exporter
+		.declarations()
+		.find(|(_, trak, _)| trak.mdia.mdhd.language == "spa")
+		.unwrap()
+		.0;
+	assert_ne!(english, spanish);
+	assert_eq!(track_samples(&fragments, english), [(1000, 1000, vttc("one"))]);
+	assert_eq!(
+		track_samples(&fragments, spanish).last(),
+		Some(&(4000, 1000, vttc("dos")))
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_caption_relabel_keeps_the_video_and_caption_track() {
+	for late in [false, true] {
+		let mut live = Live::avc3();
+		let mut text = add_text(&mut live, hang::catalog::TextFormat::Utf8);
+		live.track.write(video_frame(0, true)).unwrap();
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+		if late {
+			exporter = exporter.with_late_tracks();
+		}
+		let init = chunk_now(&mut exporter).await.init().unwrap();
+		text.write(text_frame(500, b"hello")).unwrap();
+		assert!(drain_now(&mut exporter).await.is_empty());
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.text
+			.renditions
+			.get_mut(text.name())
+			.unwrap()
+			.label = Some("English CC".into());
+		text.write(text_frame(1500, b"")).unwrap();
+		live.track.write(video_frame(2_000_000, true)).unwrap();
+		let fragments = drain_now(&mut exporter).await;
+		let old_text = handler_trak(&init, b"text").tkhd.track_id;
+		let video = handler_trak(&init, b"vide").tkhd.track_id;
+		let mut counts = samples_per_track(&fragments);
+		assert_eq!(counts.remove(&video), Some(1));
+		assert_eq!(counts.len(), 1);
+		let id = *counts.first_key_value().unwrap().0;
+		assert_eq!(id != old_text, late);
+		if late {
+			assert_eq!(exporter.declaration(id).unwrap().0.mdia.hdlr.name, "English CC");
+		}
+		assert_eq!(track_samples(&fragments, id), [(500, 1000, vttc("hello"))]);
+	}
+}

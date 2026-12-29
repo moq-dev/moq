@@ -59,6 +59,7 @@ fn a_held_cue_never_bridges_a_cut() {
 		let cut: Vec<Cue> = decoder.cut().into_iter().collect();
 		assert_eq!(texts(&cut), Vec::from_iter(expected), "{end:?}");
 		assert_eq!(decoder.pending(), None);
+		assert_eq!(decoder.settled(), Some(ms(end.unwrap_or(1000).max(1000))));
 		assert!(decoder.decode(&frame(9000, "next")).unwrap().is_empty());
 	}
 

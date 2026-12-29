@@ -659,6 +659,19 @@ impl ExportSource {
 		(self.held.as_ref()).map_or(self.latest, |(_, mark)| mark.latest)
 	}
 
+	/// The presentation time of an event held at a catalog boundary, if it is a media event.
+	/// Unlike [`Self::latest`], this includes the frame that has not gone out yet. Exporters use
+	/// it to establish a caption origin without waiting for a source whose first frame is already
+	/// available behind the boundary.
+	pub(crate) fn pending_latest(&self) -> Option<Duration> {
+		let (event, _) = self.held.as_ref()?;
+		match event {
+			Event::Frame { frame, .. } => crate::container::time(frame.timestamp),
+			Event::FrameEnd { end, .. } => crate::container::time(*end),
+			Event::GroupEnd | Event::Cut { .. } => None,
+		}
+	}
+
 	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
 	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
 		self.delivery = Some((delay, order));
@@ -853,6 +866,16 @@ impl ExportSource {
 	pub(crate) fn unread(&mut self, event: Event) {
 		// Only a source that goes on reading takes an event back, so where it stood does not matter.
 		self.held = Some((event, self.mark()));
+	}
+
+	/// A request has reached the subscription step, past waiting for a broadcast.
+	pub(crate) fn awaiting_answer(&self) -> bool {
+		matches!(&self.state, SourceState::Requesting(request) if !matches!(request.subscribing, Opening::Unasked))
+	}
+
+	/// Whether the resolved subscription still has media to deliver.
+	pub(crate) fn in_flight(&mut self, waiter: &kio::Waiter) -> bool {
+		matches!(self.state, SourceState::Active(_)) && !self.caught_up(waiter)
 	}
 
 	/// Whether a pending read waits on media yet to be published, having read everything up to

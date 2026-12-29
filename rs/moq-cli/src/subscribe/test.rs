@@ -20,6 +20,10 @@ fn formats() -> [ExportMode; 3] {
 }
 
 async fn snapshot(mode: ExportMode, mixed: bool, names: &[&str]) -> anyhow::Result<Catalog> {
+	snapshot_with_text(mode, mixed, names, false).await
+}
+
+async fn snapshot_with_text(mode: ExportMode, mixed: bool, names: &[&str], text: bool) -> anyhow::Result<Catalog> {
 	let origin = moq_tokio::origin::spawn();
 	let publication = origin.route("demo", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut producer = catalog::Producer::<()>::new(&mut publication.broadcast().clone(), Default::default()).unwrap();
@@ -28,6 +32,11 @@ async fn snapshot(mode: ExportMode, mixed: bool, names: &[&str]) -> anyhow::Resu
 		.audio
 		.renditions
 		.insert("dolby".into(), AudioConfig::new(AudioCodec::Ac3, 48_000, 2));
+	if text {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.text.renditions.insert("en".into(), config);
+	}
 	if mixed {
 		let mut dub = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
 		dub.autoselect = false;
@@ -97,6 +106,15 @@ async fn explicit_dolby_fails_even_with_video() {
 async fn dolby_alone_fails() {
 	for format in formats() {
 		assert!(snapshot(format, false, &[]).await.is_err());
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp4_keeps_captions_when_only_the_audio_is_unsupported() {
+	for mode in formats().into_iter().take(2) {
+		let catalog = snapshot_with_text(mode, false, &[], true).await.unwrap();
+		assert!(catalog.audio.renditions.is_empty());
+		assert!(catalog.text.renditions.contains_key("en"));
 	}
 }
 

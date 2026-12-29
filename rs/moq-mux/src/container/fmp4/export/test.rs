@@ -17,7 +17,10 @@ async fn a_keyframe_before_the_latest_presentation_is_refused() {
 	};
 	export.update_catalog(update).unwrap();
 	let name = live.track.name();
-	let key = export.names.get(name).unwrap().clone();
+	let key = Name {
+		name: export.names.get(name).unwrap().clone(),
+		text: false,
+	};
 	let track = export.tracks.get_mut(&key).unwrap();
 	track.observe(name, ts(0), true).unwrap();
 	track.observe(name, ts(40_000), false).unwrap();
@@ -51,6 +54,16 @@ fn closing_a_closed_buffer_keeps_its_frames() {
 	buffer.close();
 	assert!(buffer.is_closed());
 	assert_eq!(buffer.take().map(|batch| batch.frames.len()), Some(1));
+}
+
+#[test]
+fn appending_a_departing_caption_keeps_a_closed_batch() {
+	let mut buffer = Buffer::Empty;
+	buffer.push(group_start(0));
+	buffer.close();
+	buffer.append(group_start(1));
+	assert!(buffer.is_closed());
+	assert_eq!(buffer.take().map(|batch| batch.frames.len()), Some(2));
 }
 
 /// A frame that opens a group. Every group starts with a keyframe, so this is what
@@ -531,4 +544,24 @@ async fn removed_renditions_are_pruned_from_interned_names_before_init() {
 		export.names.get(&name).is_none(),
 		"unreferenced name should be pruned from the interning table"
 	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_failed_late_caption_releases_its_name() {
+	use crate::test_support::fmp4_export::{chunk_now, drain_now};
+	let mut live = Live::avc3();
+	let mut export = Export::new(live.source().await, live.catalog_stream().await).with_late_tracks();
+	chunk_now(&mut export).await.init().unwrap();
+	let mut text = live.add_track(".late", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
+		config.container = Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
+	text.write(Frame::new(ts(0), Bytes::from_static(b"\xff")).with_keyframe(true))
+		.unwrap();
+	assert!(drain_now(&mut export).await.is_empty());
+	assert!(export.tracks.values().any(Fmp4Track::lost));
+	live.catalog.modify(None).unwrap().text.renditions.clear();
+	assert!(drain_now(&mut export).await.is_empty());
+	assert!(export.names.get(text.name()).is_none());
 }

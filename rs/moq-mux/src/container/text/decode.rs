@@ -157,7 +157,14 @@ impl Decoder {
 			}
 			Format::Utf8(held) => {
 				let held = held.take()?;
-				Some(Cue::new(held.start, held.until?, held.text))
+				let until = held.until?;
+				// A bare marker can refer back to the last frame. Completing its cue
+				// still settles the entire interval through the declared group end.
+				self.latest = Some(
+					self.latest
+						.map_or(until, |latest| crate::container::later(latest, until)),
+				);
+				Some(Cue::new(held.start, until, held.text))
 			}
 			_ => None,
 		}

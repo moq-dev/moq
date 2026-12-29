@@ -624,7 +624,24 @@ impl ExportCatalog {
 			rejected = Some(err);
 		}
 		// An empty update can retire tracks that are still draining.
-		if !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty() {
+		let captions = !mkv
+			&& catalog.text.renditions.values().any(|config| {
+				use hang::catalog::TextFormat;
+				matches!(
+					config.format,
+					TextFormat::Vtt | TextFormat::Utf8 | TextFormat::Transcript
+				) && matches!(
+					config.container,
+					Container::Legacy | Container::Loc | Container::Raw | Container::Cts
+				)
+			});
+		let media = !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty();
+		if captions
+			&& !media && let Some(err) = &rejected
+		{
+			tracing::warn!(%err, "exporting only captions because no audio or video codec is supported");
+		}
+		if captions || media {
 			self.started = true;
 			self.rejected = None;
 		} else if !self.started && rejected.is_some() {

@@ -33,13 +33,9 @@ Confirm that the port preserved the decode clock from
 from [moq-dev/moq#9598](https://github.com/moq-dev/moq/pull/9598), and the
 Matroska zero-duration open-cluster fix.
 
-The original implementation guidance lives with the owning child in
-[the staged epic](/quest/0.23/text-export/README.md). This quest records the final
-verification evidence and closes #10965 only after all checks pass.
-
-## Required
-
-- [Restore fMP4 and MP4 text export](/quest/0.23/text-export/fmp4.md)
+See the [original plan](https://github.com/moq-dev/moq/blob/ae49aa0cf1540749669433212e0fea0f20a7f43e/quest/0.23/text-export/README.md)
+for the scope of each stage. Record the final verification evidence here and
+close #10965 only after all checks pass.
 
 ## Closes
 

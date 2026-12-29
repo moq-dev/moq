@@ -59,16 +59,26 @@ impl Live {
 		name: &str,
 		insert: impl FnOnce(&mut moq_mux::catalog::Producer, String),
 	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+		self.add_track_in(
+			name,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+			insert,
+		)
+	}
+
+	pub(crate) fn add_track_in(
+		&mut self,
+		name: &str,
+		wire: moq_mux::catalog::hang::Wire,
+		insert: impl FnOnce(&mut moq_mux::catalog::Producer, String),
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let name = self.broadcast.unique_name(name);
 		let track = self
 			.broadcast
 			.create_track(name, hang::container::track_info(::hang::catalog::PRIORITY.audio))
 			.unwrap();
 		insert(&mut self.catalog, track.name().to_string());
-		moq_mux::container::Producer::new(
-			track,
-			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
-		)
+		moq_mux::container::Producer::new(track, wire)
 	}
 
 	/// One Avc3-shape H.264 rendition (320x240 at 30 fps).

@@ -491,6 +491,11 @@ async fn synthesized_init_has_empty_chunk_offsets() {
 	use mp4_atom::Decode;
 
 	let (mut live, mut audio) = live_av();
+	let _text = live.add_track(".text", |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	});
 	live.track.write(video_frame(0, true)).unwrap();
 	audio.write(raw_frame(0, &[0x08, 0xaa], true)).unwrap();
 	let mut exporter = moq_mux::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
@@ -498,7 +503,7 @@ async fn synthesized_init_has_empty_chunk_offsets() {
 	let mut data = init.as_ref();
 	mp4_atom::Ftyp::decode(&mut data).unwrap();
 	let moov = mp4_atom::Moov::decode(&mut data).unwrap();
-	assert_eq!(moov.trak.len(), 2);
+	assert_eq!(moov.trak.len(), 3);
 	for trak in moov.trak {
 		let stbl = trak.mdia.minf.stbl;
 		assert!(stbl.stco.expect("missing stco").entries.is_empty());

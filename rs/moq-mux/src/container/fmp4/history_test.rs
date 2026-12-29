@@ -950,3 +950,220 @@ async fn an_update_before_the_removal_of_a_track_never_written_stalls_nothing() 
 		}
 	}
 }
+
+fn captions(lang: &str) -> hang::catalog::TextConfig {
+	let mut config = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt);
+	config.container = hang::catalog::Container::Legacy;
+	config.lang = Some(lang.into());
+	config
+}
+
+#[tokio::test(start_paused = true)]
+async fn captions_follow_leading_pictures_after_a_catalog_boundary() {
+	let mut recording = Recording::new();
+	let mut video = recording.video("v");
+	let mut text = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		let mut config = Recording::video_config("v", SPS);
+		config.reorder = Some(1);
+		catalog.video.renditions.insert("v".into(), config);
+		catalog.text.renditions.insert("en".into(), captions("en"));
+	});
+	recording.at(500, |catalog| {
+		catalog.video.renditions.get_mut("v").unwrap().framerate = Some(25.0);
+	});
+	Recording::film(&mut video, 1000..1100, V);
+	Recording::film(&mut video, 960..1000, V);
+	text.write(
+		crate::container::Frame::new(
+			Recording::ms(960),
+			Bytes::from_static(b"WEBVTT\n\n00:00:00.960 --> 00:00:01.000\nA\n"),
+		)
+		.with_keyframe(true),
+	)
+	.unwrap();
+	let _finished = finish([text, video]);
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(written.tracks()[&2], [(b'A', 960, 1000)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_cannot_settle_captions_past_removal() {
+	let mut recording = Recording::new();
+	let mut text = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		let mut config = captions("en");
+		config.format = hang::catalog::TextFormat::Utf8;
+		catalog.text.renditions.insert("en".into(), config);
+	});
+	recording.at(2000, |catalog| catalog.text.renditions.clear());
+	text.write(crate::container::Frame::new(Recording::ms(1000), Bytes::from_static(b"A")).with_keyframe(true))
+		.unwrap();
+	text.cut(Some(Recording::ms(4000))).unwrap();
+	text.discontinuity().unwrap();
+	let _finished = finish([text]);
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(written.tracks()[&1], [(b'A', 1000, 2000)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relabel_in_history_preserves_a_cue_spanning_the_update() {
+	let mut recording = Recording::new();
+	let mut text = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		catalog.text.renditions.insert("en".into(), captions("en"));
+	});
+	recording.at(5000, |catalog| {
+		catalog.text.renditions.get_mut("en").unwrap().label = Some("English CC".into());
+	});
+	text.write(
+		crate::container::Frame::new(
+			Recording::ms(0),
+			Bytes::from_static(b"WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nhello\n"),
+		)
+		.with_keyframe(true),
+	)
+	.unwrap();
+	let _finished = finish([text]);
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks().into_values().collect::<Vec<_>>(),
+		[vec![(b'o', 0, 10_000)]]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caption_relabel_before_the_first_keyframe_cannot_set_the_recording_origin() {
+	let mut recording = Recording::new();
+	let mut video = recording.video("v");
+	let mut text = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		catalog
+			.video
+			.renditions
+			.insert("v".into(), Recording::video_config("v", SPS));
+		catalog.text.renditions.insert("en".into(), captions("en"));
+	});
+	recording.at(1000, |catalog| {
+		catalog.text.renditions.get_mut("en").unwrap().label = Some("English CC".into());
+	});
+	text.write(
+		crate::container::Frame::new(
+			Recording::ms(2000),
+			Bytes::from_static(
+				b"WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nold\n\n00:00:04.000 --> 00:10:01.000\nstill\n",
+			),
+		)
+		.with_keyframe(true),
+	)
+	.unwrap();
+	Recording::film(&mut video, 600_000..601_000, V);
+	let _finished = finish([text, video]);
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+	let tracks = written.tracks();
+	assert_eq!(tracks.len(), 2);
+	assert!(tracks.values().any(|runs| runs == &[(b'l', 600_000, 601_000)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caption_removed_behind_an_open_gop_keeps_both_intervals() {
+	let mut recording = Recording::new();
+	let mut video = recording.video("v");
+	let mut text = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		catalog
+			.video
+			.renditions
+			.insert("v".into(), Recording::video_config("v", SPS));
+		catalog.text.renditions.insert("en".into(), captions("en"));
+	});
+	recording.at(2500, |catalog| catalog.text.renditions.clear());
+	Recording::film(&mut video, 0..500, V);
+	video.cut(Some(Recording::ms(4000))).unwrap();
+	for (ms, doc) in [
+		(1000, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA\n"),
+		(2000, "WEBVTT\n\n00:00:02.000 --> 00:00:05.000\nB\n"),
+	] {
+		text.write(
+			crate::container::Frame::new(Recording::ms(ms), Bytes::from_static(doc.as_bytes())).with_keyframe(true),
+		)
+		.unwrap();
+	}
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(written.tracks()[&2], [(b'A', 1000, 2000), (b'B', 2000, 2500)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_caption_does_not_block_a_camera_move() {
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.video("old"), recording.video("new"));
+	let _silent = recording.track("en", crate::container::Kind::Data, 0);
+	recording.at(0, |catalog| {
+		catalog
+			.video
+			.renditions
+			.insert("v".into(), Recording::video_config("old", SPS));
+		catalog.text.renditions.insert("en".into(), captions("en"));
+	});
+	Recording::film(&mut old, 0..1000, V);
+	old.cut(Some(Recording::ms(1000))).unwrap();
+	let mut export = export(&recording).await;
+	let mut written = Written::read(&mut export).await;
+	recording.at(1000, |catalog| {
+		catalog
+			.video
+			.renditions
+			.insert("v".into(), Recording::video_config("new", SPS));
+	});
+	Recording::film(&mut new, 1000..3000, W);
+	written.extend(&mut export).await.unwrap();
+	assert_eq!(written.tracks()[&1], [(V, 0, 1000), (W, 1000, 2000)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caption_switch_clips_the_old_cue_and_declares_each_language() {
+	for name in ["en", "es"] {
+		let mut recording = Recording::new();
+		let mut english = recording.track("en", crate::container::Kind::Data, 0);
+		let mut spanish = recording.track("es", crate::container::Kind::Data, 0);
+		recording.at(0, |catalog| {
+			catalog.text.renditions.insert("en".into(), captions("en"));
+		});
+		recording.at(2000, |catalog| {
+			catalog.text.renditions.clear();
+			let mut config = captions("es");
+			config.track = Some("es".into());
+			catalog.text.renditions.insert(name.into(), config);
+		});
+		english
+			.write(
+				crate::container::Frame::new(
+					Recording::ms(1000),
+					Bytes::from_static(b"WEBVTT\n\n00:00:01.000 --> 00:10:00.000\none\n"),
+				)
+				.with_keyframe(true),
+			)
+			.unwrap();
+		spanish
+			.write(
+				crate::container::Frame::new(
+					Recording::ms(2000),
+					Bytes::from_static(b"WEBVTT\n\n00:00:02.000 --> 00:00:03.000\ndos\n"),
+				)
+				.with_keyframe(true),
+			)
+			.unwrap();
+		let _tracks = finish([english, spanish]);
+		recording.catalog.finish().unwrap();
+		let written = Written::read(&mut export(&recording).await).await;
+		assert_eq!(written.declared().len(), 2);
+		assert_eq!(
+			written.tracks(),
+			Tracks::from([(1, vec![(b'e', 1000, 2000)]), (2, vec![(b's', 2000, 3000)])])
+		);
+	}
+}
