@@ -10,9 +10,10 @@ independently reviewable child after the shared text-export core.
 Restore HLS WebVTT subtitle renditions, playlist and master declarations, and
 the CLI HLS recording integration from
 [moq-dev/moq#10828](https://github.com/moq-dev/moq/pull/10828), including the
-original HLS tests. Because `export::rendition::Kind` and `master::Playlist` are
-`#[non_exhaustive]` in `0.23.0`, adding `Kind::Text` and `Playlist::subtitles` is strictly
-semver-additive in `0.23.x` (`just api-diff --deny` passes).
+original HLS tests. Because `export::rendition::Kind` and `master::Playlist` are already
+`#[non_exhaustive]` on `main`, adding `Kind::Text` and `Playlist::subtitles` is
+additive on `main` (promoted from `0.23.x` to `0.23` in `#14848` to ship in
+`0.23.0`).
 
 Add regressions for discontinuity and reset on a forward text-horizon jump and
 for resetting the text-watch index on `set_generation` or `restart`. Add the
@@ -41,7 +42,7 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-GO937XPE.
 
 ## Required
 
-- [Restore shared text export core](/quest/0.23.x/text-export/core.md)
+- [Restore shared text export core](/quest/0.23/text-export/core.md)
 
 ## Role
 

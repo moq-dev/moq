@@ -5,7 +5,7 @@
 Restore text export in independently reviewable stages. The shared cue decoder
 and CLI sidecars land first, followed by fMP4/MP4, Matroska, and HLS children.
 Each child includes the matching tests from [the original change](https://github.com/moq-dev/moq/pull/10828)
-and its owned regressions before it merges. The [edge-case quest](/quest/0.23.x/text-export-edge-cases.md)
+and its owned regressions before it merges. The [edge-case quest](/quest/0.23/text-export-edge-cases.md)
 remains the final cross-format verification and the sole owner that closes
 [moq-dev/moq#10965](https://github.com/moq-dev/moq/issues/10965).
 
@@ -34,14 +34,14 @@ frame.
 
 Children
 
-- [Restore shared text export core](/quest/0.23.x/text-export/core.md)
-- [Restore fMP4 and MP4 text export](/quest/0.23.x/text-export/fmp4.md)
-- [Restore Matroska text export](/quest/0.23.x/text-export/mkv.md)
-- [Restore HLS WebVTT text export](/quest/0.23.x/text-export/hls.md)
+- [Restore shared text export core](/quest/0.23/text-export/core.md)
+- [Restore fMP4 and MP4 text export](/quest/0.23/text-export/fmp4.md)
+- [Restore Matroska text export](/quest/0.23/text-export/mkv.md)
+- [Restore HLS WebVTT text export](/quest/0.23/text-export/hls.md)
 
 Final cross-format verification
 
-Keep [text-export-edge-cases](/quest/0.23.x/text-export-edge-cases.md) as the
+Keep [text-export-edge-cases](/quest/0.23/text-export-edge-cases.md) as the
 last child after the core, fMP4/MP4, Matroska, and HLS children. It verifies
 the six approved cases across their owners, checks that every case has an
 owner and a focused regression, and alone closes #10965. It must also compare
@@ -58,7 +58,7 @@ Dependencies and ownership
 
 Decided 2026-12-25 (afk, /quest-afk): ✅ pruned the separate `caption-export`
 and `try-text-export` follow-up quests during backlog cleanup while keeping
-[text-export-edge-cases](/quest/0.23.x/text-export-edge-cases.md) and
+[text-export-edge-cases](/quest/0.23/text-export-edge-cases.md) and
 [text-export-stpp](/quest/0.23.x/text-export-stpp.md) (rejected: keeping
 speculative caption insertion and manual try-and-promote quests open in `0.23`).
 

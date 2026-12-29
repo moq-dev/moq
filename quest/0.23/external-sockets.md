@@ -125,8 +125,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     - `Workers::Count(c)` -> require `c.get() == N`; fail loud on mismatch.
   - Also fail loud at load if a worker socket vector is supplied without a
     per-worker `CidGenerator`.
-- **Release timing**: strictly semver-additive on `Relay::builder(config)` in
-  `0.23.x` once the callback API ships in `0.23.0`.
+- **Release timing**: additive on `Relay::builder(config)` (already on `main`,
+  promoted from `0.23.x` to `0.23` in `#14848` to ship in `0.23.0`).
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
   single-socket tokio (including default `listen.bind == None` with
   `serves_quic() == true`, plus `--cluster-listen` and `--web-https-listen`),
