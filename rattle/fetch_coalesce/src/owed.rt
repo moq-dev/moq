@@ -181,6 +181,17 @@ pub(crate) fn is_waiting(waits: &[Owed], waiter: u64) -> bool
     false
 }
 
+/// The lanes that the waiter waits for.
+pub(crate) fn lanes(waits: &[Owed], waiter: u64) -> Vec<Option<u64>> {
+    let mut lanes = Vec::new();
+    for owed in waits.iter() {
+        if owed.waiter == waiter {
+            lanes.push(owed.lane);
+        }
+    }
+    lanes
+}
+
 /// Who gets what a lane brings, each once.
 pub(crate) fn readers(waits: &[Owed], lane: u64) -> Vec<u64> {
     let mut readers = Vec::new();

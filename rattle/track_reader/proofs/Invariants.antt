@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.track_reader.crate.given use
+    past-impl-Past-ask-given, past-impl-Past-close-given, past-impl-Past-descend-given,
+    past-impl-Past-fall_back-given, past-impl-Past-mark-given, past-impl-Past-next_held-given,
+    past-impl-Past-next_ready-given, past-impl-Past-resolve-given, past-impl-Past-settle-given, past-impl-Past-walk-given,
+    pump-pump-given, reader-impl-TrackReader-poll_live-given
+from Rattle.rangemap.contracts use set-Set-read-Hidden
+from Rattle.std.contracts use
+    collections-btree_map-BTreeMap-read-Hidden, collections-vec_deque-VecDeque-read-Hidden
+from Rattle.waiters.contracts use Owed-read-Hidden
+from Rattle.track_reader.specs use Grows, Meets, Settled
+from RattleGenerated.Prelude use length, ⊤, ◌≡◌
+
+abbrev pub past-impl-Past-close {𝓁} : past-impl-Past-close-given {𝓁, _}
+past-impl-Past-close = record { ready = λ now. ⊤; ready-measure = λ now. length now.ready; }
+
+abbrev pub pump-pump {𝓁} :
+    ⦃map-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    ⦃deque-read : collections-vec_deque-VecDeque-read-Hidden {𝓁}⦄
+    ⦃set-read : set-Set-read-Hidden {𝓁}⦄
+    ⦃owed-read : Owed-read-Hidden {𝓁}⦄
+    → (g : _) → pump-pump-given {𝓁, _} g
+pump-pump _ = record {
+  readers-in-Got = λ now. ⊤;
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.coalescer.settled;
+}
+
+abbrev pub past-impl-Past-resolve {𝓁} : past-impl-Past-resolve-given {𝓁, _}
+past-impl-Past-resolve = record { sift = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-next_ready {𝓁} : past-impl-Past-next_ready-given {𝓁, _}
+past-impl-Past-next_ready = record { ready = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-next_held {𝓁} : past-impl-Past-next_held-given {𝓁, _}
+past-impl-Past-next_held = record { plan = λ now. (now.self.old.ledger ≡ now.args.self.old.ledger) × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-settle {𝓁} : past-impl-Past-settle-given {𝓁, _}
+past-impl-Past-settle = record { asked = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-mark {𝓁} : past-impl-Past-mark-given {𝓁, _}
+past-impl-Past-mark = record { held = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-fall_back {𝓁} : past-impl-Past-fall_back-given {𝓁, _}
+past-impl-Past-fall_back = record { pieces = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-ask {𝓁} : past-impl-Past-ask-given {𝓁, _}
+past-impl-Past-ask = record { aside = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-walk {𝓁} : past-impl-Past-walk-given {𝓁, _}
+past-impl-Past-walk = record { pieces = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit; }
+
+abbrev pub past-impl-Past-descend {𝓁} : past-impl-Past-descend-given {𝓁, _}
+past-impl-Past-descend = record {
+  parts = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit;
+  pieces = λ now. Grows now.args.self.old.ledger now.self.old.ledger × Settled now.args.self.old.limit now.self.old.limit;
+}
+
+abbrev pub reader-impl-TrackReader-poll_live {𝓁} : reader-impl-TrackReader-poll_live-given {𝓁, _}
+reader-impl-TrackReader-poll_live = record { 
+  steps = λ now. Grows now.args.self.old.past.ledger now.self.old.past.ledger
+    × (now.self.old.past.from ≡ now.args.self.old.past.from) × (now.self.old.past.limit ≡ now.args.self.old.past.limit)
+    × Meets now.self.old.boundary now.self.old.stop now.self.old.past.limit now.self.old.live;
+ }

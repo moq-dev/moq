@@ -46,10 +46,6 @@ Public API: none. Wire: preserves published `moq-lite-01..07` wire compatibility
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) - provides the redesigned core engine
-
 ## Related
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - wires `moq_wire_lite07` / `lite06` into `rs/moq-net` / `rs/moq-wire-lite`

@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.track_bridge.crate.needs use line-impl-Line-frame-returns-goal, seam-impl-Seam-part-returns-goal
+from Rattle.track_bridge.specs use HasPart, Reaches, open_at, part_at
+from Rattle.track_bridge.types use seam-Open as Open, seam-Side as Side
+from RattleGenerated.Prelude use List, Option, Some, [], inl, inr, refl, ℕ, ◌≡◌, ◌∷◌
+from std.Path use subst
+
+pub ruleset default_tactic = (auto)
+
+part_there : (opens : List Open) (at key : ℕ) (side : Side) (it : Open) → open_at opens at ≡ Some it → it.key ≡ key
+    → HasPart key side (part_at side it) opens
+part_there [] _ _ _ _ found _ = absurd (grind only (found))
+part_there (_ ∷ _) zero _ _ _ found is = inl (grind only (found, is))
+part_there (_ ∷ rest) (suc at) key side it found is = inr (part_there rest at key side it found is)
+
+pub seam-impl-Seam-part-returns {𝓁} : seam-impl-Seam-part-returns-goal {𝓁}
+seam-impl-Seam-part-returns known _ is =
+    let there = known.find.ensures.some _ known.in_ok-find.is in
+    grind (there, part_there, known.part.ensures.value, is)
+
+pub line-impl-Line-frame-returns {𝓁} : line-impl-Line-frame-returns-goal {𝓁}
+line-impl-Line-frame-returns known _ =
+    let it = known.place-side.ensures.value _ known.in-Some.is in
+    let same : known.in-Some.field-0.2 ≡ known.in-Some.field-0.1 = omega (known.if-at-next.is) in
+    (known.in-Some.field-0.0, known.in-Some.field-0.1, (it.0, it.1, subst (λ n. Reaches known.args.self.old.track known.args.key n) same it.2))

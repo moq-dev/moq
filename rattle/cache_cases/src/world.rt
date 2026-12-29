@@ -139,7 +139,8 @@ fn make(slab: &mut StreamSlab, group: Made) -> Option<Group> {
         let bytes = [(group.key % 256) as u8, index, 0, 0];
         match slab.append_whole(&bytes) {
             Some(payload) => {
-                frames.push(Frame { ts: group.key.saturating_add(index as u64), payload, inflated_size: None, ext: None });
+                let ts = group.key.saturating_add(index as u64);
+                frames.push(Frame { ts, payload: Some(payload), rest: Vec::new(), inflated_size: None, ext: None });
             }
             None => {
                 release_all(frames, slab);
@@ -155,7 +156,8 @@ fn read(slab: &StreamSlab, group: &Group) -> u64 {
     let mut count: u64 = 0;
     for frame in group.frames().iter() {
         let wanted = [(group.key() % 256) as u8, (count % 256) as u8, 0, 0];
-        match slab.get(&frame.payload) {
+        let Some(payload) = &frame.payload else { return u64::MAX };
+        match slab.get(payload) {
             Some(bytes) if *bytes == wanted => {}
             _ => return u64::MAX,
         }

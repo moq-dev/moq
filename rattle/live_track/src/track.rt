@@ -269,6 +269,31 @@ impl LiveTrack {
         self.waiters.wake(woken);
     }
 
+    /// Whether the oldest group would go for the next one, though a reader that waits so long at most still wants it. Without
+    /// a `max_delay` each group is still wanted.
+    pub fn is_crowded(&self, now: Instant, max_delay: Option<Duration>) -> bool {
+        self.ring.is_full() && !self.ring.is_stale(0, now, max_delay)
+    }
+
+    /// How much the largest group that is here weighs, without the frames that it has lost.
+    pub fn heaviest(&self) -> u64 {
+        let mut most = 0;
+        for body in self.bodies.iter() {
+            most = most.max(body.weight());
+        }
+        most
+    }
+
+    /// Keeps up to `limits.groups` groups from now on, and never fewer than before. The groups that come from now on have the
+    /// window of `limits`, and those that are here keep theirs.
+    pub fn deepen(&mut self, limits: Limits)
+        ensures { specs.track_pieces self.new ≡ specs.track_pieces self.old }
+        ensures same { (self.new.waiters ≡ self.old.waiters) × (self.new.ring.heads ≡ self.old.ring.heads) }
+    {
+        self.ring.deepen(limits.groups as usize);
+        self.window = limits.window;
+    }
+
     /// Lets go of all, once its owner has no use for it.
     pub fn close(&mut self, store: &mut StreamSlab, woken: &mut Vec<Owed>)
         ensures frees { specs.Frees store.old.slabs (specs.track_pieces self.old) store.new.slabs }
@@ -297,12 +322,47 @@ impl LiveTrack {
 
     // ---- What there is
 
+    /// How the track ended, if it did.
+    pub fn ended(&self) -> Option<TrackEnd>
+        ensures { (end : _) → result ≡ Some end → self.now.ring.life ≡ types.Ended end }
+    {
+        match self.ring.life {
+            Life::Ended(end) => Some(end),
+            _ => None,
+        }
+    }
+
     /// The frames of this group that are here are from the first one of these to before the other. A source that has the first may
     /// go on for one that is gone, from the other.
-    pub fn frames(&self, key: u64) -> Option<(u64, u64)> {
+    pub fn frames(&self, key: u64) -> Option<(u64, u64)>
+        ensures { (it : _) → result ≡ Some it → specs.HasFrames self.now key it.0 it.1 }
+    {
         let at = self.ring.find(key)?;
         let body = &self.bodies[at];
         Some((body.first(), body.next()))
+    }
+
+    /// The first group that is here with this key or a higher one, but for those that were taken back.
+    pub fn key_from(&self, key: u64) -> Option<u64> {
+        self.ring.key_from(key)
+    }
+
+    /// When this group came.
+    pub fn arrived_at(&self, key: u64) -> Option<Instant> {
+        Some(self.ring.heads[self.ring.find(key)?].arrived_at)
+    }
+
+    /// When the first group came that is later than this one.
+    pub fn superseded_at(&self, key: u64) -> Option<Instant> {
+        self.ring.later_at(self.ring.find(key)?)
+    }
+
+    /// How this group ended, if it did.
+    pub fn end_of(&self, key: u64) -> Option<End> {
+        match self.ring.heads[self.ring.find(key)?].fate {
+            Fate::Ended(end) => Some(end),
+            _ => None,
+        }
     }
 
     /// A group that is over, if all of its frames that ever came are here, so that a cache may have it.

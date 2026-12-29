@@ -1,0 +1,77 @@
+//! Where a line asks for its track, once its routes changed or a source of it ended.
+
+use kixel_route::NodeName;
+use route_node::{Answer, PeerId, RouteId};
+
+/// Whom a source asks.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// A route of this origin's own, so its writer is the track's publisher.
+    Local(RouteId),
+    /// A peer, which names the node that the request goes on to.
+    Peer(PeerId, Option<NodeName>),
+}
+
+/// What the route table says.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub(crate) enum Want {
+    Way(Via),
+    /// Nothing serves the track now, and something may.
+    Wait,
+    /// Nothing does or will.
+    Nowhere,
+}
+
+pub(crate) fn want(answer: Answer) -> Want
+    ensures { specs.WaitsFor answer result }
+{
+    match answer {
+        Answer::Local(route) => Want::Way(Via::Local(route)),
+        Answer::Upstream(peer, node) => Want::Way(Via::Peer(peer, node)),
+        Answer::Waiting => Want::Wait,
+        Answer::Ended | Answer::Unroutable(_) | Answer::Unauthorized => Want::Nowhere,
+    }
+}
+
+/// What a line does about it.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub(crate) enum Choice {
+    /// Ask there too, and let that source take over.
+    Go(Via),
+    /// The active source is the right one, so any other goes.
+    Stay,
+    /// Nothing for now.
+    Keep,
+    /// The track can't go on.
+    Fail,
+}
+
+/// Picks what to do. `closed` is the source that just went without saying that the track is over. If the table still names it, it
+/// went for a reason that the table doesn't know, and asking it again would only repeat that.
+///
+/// So the end of a source never ends the track while another may come: only the table does, by saying that there is none.
+pub(crate) fn choose(want: Want, active: Option<Via>, next: Option<Via>, closed: Option<Via>) -> Choice
+    ensures waits { want ≡ types.route-Want.Wait → result ≡ types.route-Choice.Keep }
+    ensures held { active ≢ None → result ≢ types.route-Choice.Fail }
+    ensures goes {
+        (via : types.route-Via) → want ≡ types.route-Want.Way via → active ≡ None → next ≡ None → closed ≢ Some via
+        → result ≡ types.route-Choice.Go via
+    }
+    ensures ends { want ≡ types.route-Want.Nowhere → active ≡ None → result ≡ types.route-Choice.Fail }
+{
+    match want {
+        Want::Wait => Choice::Keep,
+        Want::Nowhere => if active.is_some() { Choice::Keep } else { Choice::Fail },
+        Want::Way(via) => {
+            if next == Some(via) {
+                Choice::Keep
+            } else if active == Some(via) {
+                Choice::Stay
+            } else if closed == Some(via) {
+                if active.is_some() { Choice::Keep } else { Choice::Fail }
+            } else {
+                Choice::Go(via)
+            }
+        }
+    }
+}

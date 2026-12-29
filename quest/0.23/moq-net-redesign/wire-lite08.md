@@ -38,10 +38,6 @@ Public API: none. Wire: implements unpublished `moq-lite-08-wip` and `kixel-00-w
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
 
-## Required
-
-- [Implement single-writer TrackBridge failover, TrackReader composer, and slim oracle in Rattle](/quest/0.23/moq-net-redesign/track-bridge-and-reader.md) - provides the redesigned core engine
-
 ## Related
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - wires `moq_lite08` and `kixel_moq` into `rs/moq-net` / `rs/moq-wire-lite`

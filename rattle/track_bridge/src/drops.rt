@@ -1,0 +1,59 @@
+//! What upstream said that it won't send on this subscription. No cache has it, for it says nothing of whether the groups exist.
+
+use std::collections::VecDeque;
+
+/// The most that wait for a reader. For one that is further behind, the oldest become one that has all between them too, which is
+/// as true: a drop says nothing of a group that comes all the same.
+pub(crate) const MAX_DROPS: usize = 64;
+
+/// Groups that won't come on this subscription, if there are any from `start` to before `end`.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Drops {
+    log: VecDeque<Dropped>,
+    /// How many came before those.
+    base: u64,
+    ghost few: { length log ≤ types.drops-MAX_DROPS },
+}
+
+impl Drops {
+    pub(crate) fn new() -> Drops {
+        Drops { log: VecDeque::new(), base: 0 }
+    }
+
+    pub(crate) fn push(&mut self, dropped: Dropped) {
+        if self.log.len() < MAX_DROPS {
+            self.log.push_back(dropped);
+            return;
+        }
+        if let (Some(one), Some(other)) = (self.log.pop_front(), self.log.pop_front()) {
+            self.log.push_front(Dropped { start: one.start.min(other.start), end: one.end.max(other.end) });
+            self.base = self.base.saturating_add(1);
+        }
+        self.log.push_back(dropped);
+    }
+
+    /// Where a new reader begins, for the live group itself may have been dropped before it came. The oldest one may be many in one
+    /// that is of no use to it.
+    pub(crate) fn start(&self) -> u64 {
+        if self.base > 0 { self.base.saturating_add(1) } else { 0 }
+    }
+
+    pub(crate) fn has(&self, key: u64) -> bool {
+        self.log.iter().any(|it| it.start <= key && key < it.end)
+    }
+
+    /// The next one for a reader that had all before `at`.
+    pub(crate) fn next(&self, at: &mut u64) -> Option<Dropped> {
+        let from = if *at < self.base { self.base } else { *at };
+        let at_log = usize::try_from(from - self.base).ok()?;
+        let dropped = *self.log.get(at_log)?;
+        *at = from.saturating_add(1);
+        Some(dropped)
+    }
+}

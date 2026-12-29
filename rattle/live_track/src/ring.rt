@@ -137,6 +137,18 @@ impl Ring {
         self.heads.len()
     }
 
+    /// Whether the next group that comes makes the oldest one go.
+    pub(crate) fn is_full(&self) -> bool {
+        self.heads.len() >= self.depth
+    }
+
+    /// Has room for `depth` groups from now on, and never for fewer than before.
+    pub(crate) fn deepen(&mut self, depth: usize)
+        ensures { self.new ≡ record self.old { depth = max self.old.depth depth } }
+    {
+        self.depth = self.depth.max(depth);
+    }
+
     /// The newest group's key.
     pub(crate) fn live_key(&self) -> Option<u64>
         ensures some { (key : ℕ) → result ≡ Some key → specs.IsNewest key self.now.heads }
@@ -153,7 +165,7 @@ impl Ring {
     }
 
     /// When the first of the groups came that are later than this one.
-    fn later_at(&self, at: usize) -> Option<Instant>
+    pub(crate) fn later_at(&self, at: usize) -> Option<Instant>
         ensures some { result ≢ None → specs.HasLater at self.now.heads }
     {
         let mut first: Option<Instant> = None;
@@ -195,6 +207,17 @@ impl Ring {
             at -= 1;
         }
         0
+    }
+
+    /// The lowest key from this one on that a group has.
+    pub(crate) fn key_from(&self, key: u64) -> Option<u64> {
+        'heads: for at in self.below(key)..self.heads.len() {
+            let Some(head) = self.heads.get(at) else { return None };
+            if head.fate != Fate::Skipped {
+                return Some(head.id.key());
+            }
+        }
+        None
     }
 
     /// Where the group of this key is, or where it would go.

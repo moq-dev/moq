@@ -20,6 +20,11 @@ pub struct Body {
 }
 
 impl Body {
+    /// How much its frames weigh.
+    pub(crate) fn weight(&self) -> u64 {
+        self.weight
+    }
+
     /// Of a group that starts at this frame here.
     pub(crate) fn new(first: u64, window: u32) -> Body
         ensures { (result.first ≡ first) × (result.frames ≡ []) × (result.window ≡ window) }

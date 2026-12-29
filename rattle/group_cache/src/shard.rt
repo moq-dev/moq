@@ -459,6 +459,11 @@ impl Shard {
         Some(entry.view((*at - base) as u64))
     }
 
+    /// The highest key before this one that the cache knows something of.
+    pub fn below(&self, track: u32, key: u64) -> Option<u64> {
+        Some(self.at_or_below(track, key.checked_sub(1)?)?.key)
+    }
+
     fn at_or_above(&self, track: u32, key: u64) -> Option<View>
         ensures from { specs.IfFrom key result }
         ensures honest { (pasts : specs.Pasts) → specs.Honest pasts self.now → specs.IfHeld (pasts track) result }

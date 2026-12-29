@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use None, Option, Some, [], ℕ, ⊤, ◌-◌, ◌≡◌
+from Rattle.core.specs.Traits.Iterator use YieldsFirstBy
+from Rattle.rangemap.contracts use shape-impl-Shape-for-Range-u64-members
+from Rattle.rangemap.specs.Queries use AreGaps, gap_of
+from Rattle.track_reader.crate.proofs.Gaps use closed, gap_fits
+from std.Path use subst
+from Rattle.track_reader.crate.needs use ledger-impl-Ledger-gap-returns-clause-some-goal
+pub mod Gaps
+
+from Rattle.core.specs.Lemmas.Auto use auto
+
+pub ruleset default_tactic = (auto)
+
+pub ledger-impl-Ledger-gap-returns-clause-some {𝓁} : ledger-impl-Ledger-gap-returns-clause-some-goal {𝓁}
+ledger-impl-Ledger-gap-returns-clause-some known it is =
+    let range = known.in_ok-start.field-0 in
+    let gives = subst (λ next. YieldsFirstBy (gap_of (shape-impl-Shape-for-Range-u64-members {𝓁}).closed) known.gaps.result next known.borrow-next.new)
+      known.in_ok-start.is known.next-start.ensures.value.lower in
+    let asked : closed known.args.from known.args.to ≡ Some (known.args.from, known.args.to - 1) = grind only (known.if-from-to.is) in
+    let are = subst (λ (asked : Option (ℕ × ℕ)). elim asked [
+        | Some it ↦ AreGaps it.0 it.1 known.args.self.now.done known.gaps.result
+        | None ↦ known.gaps.result ≡ []
+      ]) asked known.gaps.ensures.value in
+    let fits = gap_fits known.args.from known.args.to range.start range.end known.args.self.now.done known.borrow-next.new known.gaps.result
+      known.if-from-to.is are gives in
+    grind only (is, fits)

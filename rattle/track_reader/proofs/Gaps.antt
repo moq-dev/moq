@@ -1,0 +1,44 @@
+-- The first gap of a range set lies within what was asked for. No goal is cited here.
+
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.rangemap.specs.Queries use AreGaps
+from Rattle.rangemap.specs.Ranges use Has, Runs, at, covers, within
+from Rattle.std.specs.Collections.BTree use lookup
+from Rattle.std.specs.Lemmas.BTree use equal
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌, inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+starts : (a b : ℕ) (u : ⊤) (rest : Runs ⊤) → Has ((a, (b, u)) ∷ rest) a (b, u)
+starts a b u rest = grind
+
+pub first_gap : (from last a b : ℕ) (u : ⊤) (runs rest : Runs ⊤) → AreGaps from last runs ((a, (b, u)) ∷ rest)
+    → (from ≤ a) × (a ≤ b) × (b ≤ last)
+first_gap from last a b u runs rest gaps =
+    let ordered : a ≤ b = (gaps.kept.1 a (b, u) (starts a b u rest)).0 in
+    let low = gaps.covers a in
+    let high = gaps.covers b in
+    grind (ordered, low, high)
+
+abbrev pub closed : ℕ → ℕ → Option (ℕ × ℕ)
+closed start end = cond (ltb start end) (Some (start, end - 1)) None
+
+abbrev pub run_of : Option (ℕ × ℕ) → ℕ × (ℕ × ⊤)
+run_of (Some it) = (it.0, (it.1, tt))
+run_of None = (1, (0, tt))
+
+pub gap_fits : (from to start end : ℕ) (runs rest gaps : Runs ⊤) → from < to → AreGaps from (to - 1) runs gaps
+    → gaps ≡ run_of (closed start end) ∷ rest → (from ≤ start) × (start < end) × (end ≤ to)
+gap_fits from to start end runs rest gaps some are is =
+    let it = subst (AreGaps from (to - 1) runs) is are in
+    let cases : (start < end) ⊎ (end ≤ start) = omega in
+    elim cases [
+      | inl lt ↦
+          let run : run_of (closed start end) ≡ (start, (end - 1, tt)) = grind only (lt) in
+          let fits = first_gap from (to - 1) start (end - 1) tt runs rest (subst (λ run. AreGaps from (to - 1) runs (run ∷ rest)) run it) in
+          omega (fits, lt, some)
+      | inr ge ↦
+          let run : run_of (closed start end) ≡ (1, (0, tt)) = grind only (ge) in
+          let fits = first_gap from (to - 1) 1 0 tt runs rest (subst (λ run. AreGaps from (to - 1) runs (run ∷ rest)) run it) in
+          absurd (omega (fits.1))
+    ]

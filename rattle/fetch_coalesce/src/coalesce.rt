@@ -1,6 +1,6 @@
 //! Shares the fetches of one track between all who ask for its groups.
 
-use crate::lanes::{Lane, Seek, Table};
+use crate::lanes::{Edge, Lane, Seek, Table};
 use crate::owed::{self, Event, Outcome, Owed, Settled, Until};
 use crate::span::{End, Order, Start, Span};
 
@@ -96,6 +96,29 @@ impl Coalescer {
     /// The waiters that what `fetch` brings is for.
     pub fn readers(&self, fetch: u64) -> Vec<u64> {
         owed::readers(&self.waits, fetch)
+    }
+
+    /// What the answers so far to the fetches that it waits for say of the live edge.
+    pub fn edge(&self, waiter: u64) -> Option<Edge> {
+        let mut best = None;
+        for lane in owed::lanes(&self.waits, waiter) {
+            match (best, self.find(lane).and_then(Lane::edge)) {
+                (_, None) => {}
+                (Some(Edge::Beyond(one)), Some(Edge::Beyond(other))) if other <= one => {}
+                (None | Some(Edge::Beyond(_)), edge) => best = edge,
+                _ => {}
+            }
+        }
+        best
+    }
+
+    /// The same for one fetch.
+    pub fn edge_of(&self, fetch: u64) -> Option<Edge> {
+        self.table.find(fetch)?.edge()
+    }
+
+    fn find(&self, lane: Option<u64>) -> Option<Lane> {
+        self.table.find(lane?)
     }
 
     fn wait(&mut self, waiter: u64, lane: u64, until: Until, priority: i8)
@@ -259,6 +282,7 @@ impl Coalescer {
     /// The next waiter that has to know something.
     pub fn settled(&mut self) -> Option<Settled>
         ensures none { result ≡ None → self.new.settled ≡ [] }
+        ensures some { result ≢ None → length self.new.settled < length self.old.settled }
         ensures waits { (self.new.waits ≡ self.old.waits) × (self.new.table ≡ self.old.table) }
     {
         self.settled.pop()
@@ -269,7 +293,9 @@ impl Coalescer {
     /// `FETCH_OK`: the span starts with the group at `start`, or has none, and ends at `end`.
     pub fn resolved(&mut self, fetch: u64, start: Option<u64>, end: Option<u64>) {
         let Some(lane) = self.table.find(fetch) else { return };
-        let end = end.unwrap_or(0).min(lane.end);
+        let end = end.unwrap_or(0);
+        let lane = Lane { said: Some(end), ..lane };
+        let end = end.min(lane.end);
         let now = match lane.from {
             Start::Key(_) => Lane { end: end.max(lane.at), is_resolved: true, ..lane },
             _ => match start {

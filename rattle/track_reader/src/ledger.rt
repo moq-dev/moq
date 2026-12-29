@@ -1,0 +1,75 @@
+//! The keys that a reader is done with: it had the group, or there is none, or it was told that it won't get it.
+
+use std::ops::Range;
+
+use rangemap::set::RangeSet;
+
+/// It only grows, and has as many ranges as groups that came, at most.
+#[derive(Drop)]
+pub struct Ledger {
+    done: RangeSet,
+}
+
+impl Ledger {
+    pub fn new() -> Ledger
+        ensures { result.done ≡ [] }
+    {
+        Ledger { done: RangeSet::new() }
+    }
+
+    pub fn has(&self, key: u64) -> bool
+        ensures { result ≡ specs.covers self.now.done key }
+    {
+        self.done.contains(key)
+    }
+
+    /// From now on it has the keys from one up to the other.
+    pub fn mark(&mut self, from: u64, to: u64)
+        ensures { specs.Marks from to self.old self.new }
+    {
+        if from < to {
+            self.done.insert(&(from..to));
+        }
+    }
+
+    /// Whether the reader gets the group at this key: once, and never again.
+    pub fn take(&mut self, key: u64) -> bool
+        ensures { specs.Takes key self.old result self.new }
+    {
+        if key == u64::MAX || self.has(key) {
+            return false;
+        }
+        self.mark(key, key + 1);
+        true
+    }
+
+    /// The first keys from one up to the other that it doesn't have, all that are next to each other.
+    pub fn gap(&self, from: u64, to: u64) -> Option<(u64, u64)>
+        ensures some { (it : _) → result ≡ Some it → (from ≤ it.0) × (it.0 < it.1) × (it.1 ≤ to) }
+        ensures none { result ≡ None → specs.AllDone from to self.now }
+    {
+        if from >= to {
+            return None;
+        }
+        let Range { start, end } = self.done.gaps(&(from..to)).next()?;
+        Some((start, end))
+    }
+
+    /// The end of the keys before `to` that it doesn't have all of: from there up to `to` it has them.
+    pub fn back(&self, to: u64) -> u64 {
+        let Some(last) = to.checked_sub(1) else { return to };
+        self.done.get(last).map_or(to, |it| it.start)
+    }
+
+    /// Whether it has all keys from one up to the other.
+    pub fn is_done(&self, from: u64, to: u64) -> bool
+        ensures { result ≡ true → specs.AllDone from to self.now }
+    {
+        self.gap(from, to).is_none()
+    }
+
+    /// How many ranges it takes to say so.
+    pub fn len(&self) -> usize {
+        self.done.len()
+    }
+}

@@ -1,0 +1,192 @@
+//! What each of two sources does for the groups that are open, and which frames of theirs are new.
+
+use crate::drops::{Dropped, Drops};
+
+/// Which of a line's sources.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Active,
+    /// It takes over once it brings all that the other one does.
+    Next,
+}
+
+/// What a source does for a group.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// It may still send it.
+    May,
+    /// It sends it, and this frame is the next one to come.
+    At(u64),
+    /// It won't send more of it.
+    No,
+}
+
+/// An open group.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Open {
+    pub(crate) key: u64,
+    pub(crate) active: Part,
+    pub(crate) next: Part,
+}
+
+impl Open {
+    fn part(self, side: Side) -> Part
+        ensures { result ≡ specs.part_at side self }
+    {
+        match side {
+            Side::Active => self.active,
+            Side::Next => self.next,
+        }
+    }
+
+    fn with(self, side: Side, part: Part) -> Open {
+        match side {
+            Side::Active => Open { active: part, ..self },
+            Side::Next => Open { next: part, ..self },
+        }
+    }
+
+    /// Whether no source sends more of it.
+    pub(crate) fn is_dead(self) -> bool
+        ensures { result ≡ true → (self.active ≡ types.seam-Part.No) × (self.next ≡ types.seam-Part.No) }
+    {
+        self.active == Part::No && self.next == Part::No
+    }
+
+    /// Whether the active source may go, as far as this group is concerned: the other one brings all from `next` on, or the
+    /// active one brings nothing of it.
+    pub(crate) fn is_taken_over(self, next: u64) -> bool
+        ensures { result ≡ true → specs.TakenOver next self }
+    {
+        match (self.active, self.next) {
+            (Part::No, _) => true,
+            (_, Part::At(at)) => at >= next,
+            _ => false,
+        }
+    }
+}
+
+/// The groups that are open, in the order that they came. There are as many as the track has at most.
+#[derive(Drop)]
+pub(crate) struct Seam {
+    pub(crate) opens: Vec<Open>,
+    /// What each source said that it won't send, for the other one may still open some of that.
+    pub(crate) refused: Drops,
+    next_refused: Drops,
+}
+
+impl Seam {
+    pub(crate) fn new() -> Seam {
+        Seam { opens: Vec::new(), refused: Drops::new(), next_refused: Drops::new() }
+    }
+
+    fn find(&self, key: u64) -> Option<usize>
+        ensures { (at : ℕ) → result ≡ Some at → at < length self.now.opens }
+        ensures some { (at : ℕ) → result ≡ Some at → (it : _) × (specs.open_at self.now.opens at ≡ Some it) × (it.key ≡ key) }
+    {
+        'find: for at in 0..self.opens.len() {
+            if self.opens[at].key == key {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn part(&self, key: u64, side: Side) -> Option<Part>
+        ensures { (part : _) → result ≡ Some part → specs.HasPart key side part self.now.opens }
+    {
+        Some(self.opens[self.find(key)?].part(side))
+    }
+
+    pub(crate) fn set(&mut self, key: u64, side: Side, part: Part) {
+        let Some(at) = self.find(key) else { return };
+        self.opens[at] = self.opens[at].with(side, part);
+    }
+
+    pub(crate) fn add(&mut self, open: Open) {
+        self.opens.push(open);
+    }
+
+    pub(crate) fn remove(&mut self, key: u64) {
+        let Some(at) = self.find(key) else { return };
+        self.opens.remove(at);
+    }
+
+    /// A source comes, and sends the groups from this key on.
+    pub(crate) fn join(&mut self, side: Side, from: u64) {
+        match side {
+            Side::Active => self.refused = Drops::new(),
+            Side::Next => self.next_refused = Drops::new(),
+        }
+        'join: for at in 0..self.opens.len() {
+            let open = self.opens[at];
+            self.opens[at] = open.with(side, if open.key >= from { Part::May } else { Part::No });
+        }
+    }
+
+    /// A source is gone. The one that is left is the active one from now on.
+    pub(crate) fn leave(&mut self, side: Side) {
+        let left = std::mem::replace(&mut self.next_refused, Drops::new());
+        if side == Side::Active {
+            self.refused = left;
+        }
+        'leave: for at in 0..self.opens.len() {
+            let open = self.opens[at];
+            let left = match side {
+                Side::Active => open.next,
+                Side::Next => open.active,
+            };
+            self.opens[at] = Open { key: open.key, active: left, next: Part::No };
+        }
+    }
+
+    pub(crate) fn is_refused(&self, side: Side, key: u64) -> bool {
+        match side {
+            Side::Active => self.refused.has(key),
+            Side::Next => self.next_refused.has(key),
+        }
+    }
+
+    /// A source says that it won't begin these, open or not.
+    pub(crate) fn refuse(&mut self, side: Side, dropped: Dropped) {
+        if dropped.start < dropped.end {
+            match side {
+                Side::Active => self.refused.push(dropped),
+                Side::Next => self.next_refused.push(dropped),
+            }
+            self.deny(side, dropped.start, dropped.end);
+        }
+    }
+
+    /// A source won't begin the groups from one key up to the other. It goes on with those that it did begin.
+    pub(crate) fn deny(&mut self, side: Side, from: u64, to: u64) {
+        'deny: for at in 0..self.opens.len() {
+            let open = self.opens[at];
+            if from <= open.key && open.key < to && open.part(side) == Part::May {
+                self.opens[at] = open.with(side, Part::No);
+            }
+        }
+    }
+
+    pub(crate) fn newest(&self) -> Option<u64> {
+        let mut newest = None;
+        for open in self.opens.iter() {
+            if newest.is_none_or(|newest| open.key > newest) {
+                newest = Some(open.key);
+            }
+        }
+        newest
+    }
+
+    /// A group that no source sends more of.
+    pub(crate) fn dead(&self) -> Option<u64>
+        ensures { (key : ℕ) → result ≡ Some key → specs.IsDead key self.now.opens }
+    {
+        for open in self.opens.iter() {
+            if open.active == Part::No && open.next == Part::No {
+                return Some(open.key);
+            }
+        }
+        None
+    }
+}

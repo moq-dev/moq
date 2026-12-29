@@ -22,8 +22,22 @@ pub(crate) struct Lane {
     pub(crate) is_resolved: bool,
     /// It has yet to bring a group at `at`, so it has whichever group holds a time from there on.
     pub(crate) is_anchored: bool,
+    /// Where it was to end when it was asked for, and where upstream then said that it does.
+    pub(crate) asked: u64,
+    pub(crate) said: Option<u64>,
     /// The priority that upstream knows, once it was asked.
     pub(crate) told: Option<i8>,
+}
+
+/// What an answer to a fetch says of the live edge.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The latest group is the last one before this key.
+    Below(u64),
+    /// The latest group is the first one from this key on.
+    From(u64),
+    /// There are groups up to this key, and maybe later ones.
+    Beyond(u64),
 }
 
 /// Which lane to look for.
@@ -66,6 +80,16 @@ impl Lane {
     /// upstream says which one that is.
     pub(crate) fn reaches(self, end: End) -> bool {
         self.end < u64::MAX || self.tail != End::BeforeLatest || end == End::BeforeLatest
+    }
+
+    /// What upstream's answer says of the live edge.
+    pub(crate) fn edge(self) -> Option<Edge> {
+        let end = self.said?;
+        Some(match self.tail {
+            _ if self.asked < u64::MAX => if end < self.asked { Edge::Below(end) } else { Edge::Beyond(end) },
+            End::BeforeLatest => Edge::From(end),
+            _ => Edge::Below(end),
+        })
     }
 
     fn is_sought(self, seek: Seek) -> bool
@@ -247,6 +271,8 @@ impl Table {
             is_probe,
             is_resolved,
             is_anchored: false,
+            asked: end,
+            said: None,
             told: None,
         });
         Some(id)

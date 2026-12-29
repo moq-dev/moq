@@ -1,0 +1,81 @@
+//! Hands what a handler answers to the cache and to each reader that waits for it.
+
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::handler::{Answer, FetchHandler, Step, step};
+use group_cache::group::Prev;
+use group_cache::shard::Arrival;
+use track_bridge::Desk;
+
+use crate::past::Past;
+use crate::reader::TrackReader;
+
+/// Those who wait at a track's coalescer, by their numbers there.
+pub trait Waiting {
+    /// A reader here.
+    fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader>;
+
+    /// A peer's fetch that is served from here.
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past>;
+}
+
+/// Takes one step between a track's handler and all who wait for it. False if there is nothing to do for
+/// now. Those that have to be polled again are put in `polled`.
+pub fn pump<W: Waiting, H: FetchHandler>(
+    waiting: &mut W,
+    coalescer: &mut Coalescer,
+    handler: &mut H,
+    polled: &mut Vec<u64>,
+    desk: &mut Desk<'_>,
+) -> bool {
+    let is_busy = match step(coalescer, handler, desk.slab) {
+        Step::Told => true,
+        Step::Idle => false,
+        Step::Got { fetch, answer } => {
+            // Once, however many wait for it.
+            let edge = match &answer {
+                Answer::Resolved { .. } => coalescer.edge_of(fetch),
+                _ => None,
+            };
+            'readers: for waiter in coalescer.readers(fetch) {
+                if let Some(reader) = waiting.reader(waiter) {
+                    reader.hear(&answer, edge, desk);
+                } else if let Some(past) = waiting.fetch(waiter) {
+                    past.hear(&answer, edge, desk);
+                }
+                polled.push(waiter);
+            }
+            hold(answer, desk);
+            true
+        }
+    };
+    'settled: while let Some(settled) = coalescer.settled() {
+        let (waiter, outcome) = settled.redeem();
+        if let Some(reader) = waiting.reader(waiter) {
+            reader.told(outcome);
+        } else if let Some(past) = waiting.fetch(waiter) {
+            past.told(outcome);
+        }
+        polled.push(waiter);
+    }
+    is_busy
+}
+
+/// Has the cache keep what is for good. That upstream can't serve something isn't.
+fn hold(answer: Answer, desk: &mut Desk<'_>) {
+    match answer {
+        Answer::Group(group) => {
+            desk.shard.insert(desk.number, group, Arrival::Fetched, desk.now, desk.slab);
+        }
+        Answer::Skipped { from, to } => {
+            if from >= to {
+                return;
+            }
+            let prev = match from.checked_sub(1) {
+                Some(before) => Prev::Group(before),
+                None => Prev::First,
+            };
+            desk.shard.skip(desk.number, to - 1, prev, desk.slab);
+        }
+        Answer::Resolved { start: _, end: _ } | Answer::Gone { from: _, to: _ } | Answer::End | Answer::Failed => {}
+    }
+}

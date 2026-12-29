@@ -1,0 +1,113 @@
+-- What the clauses of this crate say.
+
+from Rattle.group_cache.types use group-Cut as Cut, group-Group as Group, group-State as State
+from Rattle.live_track.specs use HasFrames
+from Rattle.live_track.types use ring-Cause as Cause, ring-End as End, track-LiveTrack as LiveTrack, track-Whole as Whole
+from Rattle.route_node.types use decide-Answer as Answer, peers-PeerId as PeerId
+from Rattle.track_bridge.types use
+    bridge-Which as Which, route-Want as Want,
+    line-Line as Line, line-Source as Source, route-Via as Via, seam-Open as Open, seam-Part as Part, seam-Side as Side
+from Rattle.core.types use time-Duration as Duration
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, ltb, length, true, false, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?
+
+-- ---- Frames
+
+abbrev pub Brings : ℕ → Part → Type 0
+Brings next (Part.At at) = next ≤ at
+Brings _ _ = ⊥
+
+-- The active source has nothing left to send of this group, or the next one goes on from where the track is.
+abbrev pub TakenOver : ℕ → Open → Type 0
+TakenOver next it = (it.active ≡ Part.No) ⊎ Brings next it.next
+
+abbrev pub IsDead : ℕ → List Open → Type 0
+IsDead _ [] = ⊥
+IsDead key (it ∷ rest) = ((it.key ≡ key) × (it.active ≡ Part.No) × (it.next ≡ Part.No)) ⊎ IsDead key rest
+
+-- ---- Sources
+
+abbrev pub IsSource : ℕ → Option Source → Type 0
+IsSource _ None = ⊥
+IsSource id (Some it) = it.id ≡ id
+
+abbrev pub source_at : Side → Line → Option Source
+source_at Side.Active line = line.active
+source_at Side.Next line = line.next
+
+abbrev pub part_at : Side → Open → Part
+part_at Side.Active it = it.active
+part_at Side.Next it = it.next
+
+abbrev pub HasPart : ℕ → Side → Part → List Open → Type 0
+HasPart _ _ _ [] = ⊥
+HasPart key side part (it ∷ rest) = ((it.key ≡ key) × (part_at side it ≡ part)) ⊎ HasPart key side part rest
+
+abbrev pub open_at : List Open → ℕ → Option Open
+open_at opens at = get_elem? opens at
+
+abbrev pub Reaches : Option LiveTrack → ℕ → ℕ → Type 0
+Reaches None _ _ = ⊥
+Reaches (Some track) key next = (first : ℕ) × HasFrames track key first next
+
+-- The source is one of the line's two, and is at this frame of a group, while the track has all before that other one.
+abbrev pub IsAt : ℕ → ℕ → Line → Side × ℕ × ℕ → Type 0
+IsAt source key line it =
+    IsSource source (source_at it.0 line) × HasPart key it.0 (Part.At it.1) line.seam.opens × Reaches line.track key it.2
+
+-- The frame that the source brings is the very one that the track needs next.
+abbrev pub IsNext : ℕ → ℕ → Line → Type 0
+IsNext source key line = (side : Side) × (at : ℕ) × IsAt source key line (side, at, at)
+
+-- For each open group, the active source has nothing left that the next one doesn't bring.
+abbrev pub AllTaken : LiveTrack → List Open → Type 0
+AllTaken _ [] = ⊤
+AllTaken track (it ∷ rest) = ((next : ℕ) × Reaches (Some track) it.key next × TakenOver next it) × AllTaken track rest
+
+abbrev pub Caught : Line → Type 0
+Caught line = (track : LiveTrack) × (line.track ≡ Some track) × AllTaken track line.seam.opens
+
+abbrev pub NotVia : PeerId → Option Source → Type 0
+NotVia _ None = ⊤
+NotVia peer (Some it) = (node : _) → it.via ≢ Via.Peer peer node
+
+abbrev pub NotAsked : PeerId → Line → Type 0
+NotAsked peer line = NotVia peer line.active × NotVia peer line.next
+
+-- ---- Demand
+
+-- No longer than the publisher has a group be kept.
+abbrev pub WithinAge : Option Duration → Option Duration → Type 0
+WithinAge None _ = ⊤
+WithinAge (Some _) None = ⊥
+WithinAge (Some age) (Some delay) = nanos delay ≤ nanos age
+
+-- ---- The cache
+
+abbrev pub state_of : End → State
+state_of (End.Complete end_ts) = State.Complete end_ts
+state_of (End.Incomplete Cause.Declared) = State.Incomplete Cut.Declared
+state_of (End.Incomplete Cause.Truncated) = State.Incomplete Cut.Truncated
+
+-- A whole group from its first frame on, which ended as the track says.
+abbrev pub Hands : Whole → Group → Type 0
+Hands whole group = (whole.body.now.first ≡ 0) × (group.key ≡ whole.id.key) × (group.state ≡ state_of whole.end)
+
+-- Only the track's own publisher can say that a group will never be whole.
+abbrev pub IsLocal : Via → Type 0
+IsLocal (Via.Local _) = ⊤
+IsLocal (Via.Peer _ _) = ⊥
+
+abbrev pub IsDeclared : Cause → Type 0
+IsDeclared Cause.Declared = ⊤
+IsDeclared Cause.Truncated = ⊥
+
+abbrev pub WaitsFor : Answer → Want → Type 0
+WaitsFor Answer.Waiting want = want ≡ Want.Wait
+WaitsFor _ want = want ≢ Want.Wait
+
+abbrev pub PlacedAway : PeerId → Result Which Answer → Line → Type 0
+PlacedAway peer (Ok Which.Primary) line = NotAsked peer line
+PlacedAway _ _ _ = ⊤

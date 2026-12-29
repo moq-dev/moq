@@ -103,6 +103,11 @@ GroupAt key ring bodies Is =
     (at : ℕ) × (head : ring-Head) × (body : body-Body)
     × (get_elem? ring.heads at ≡ Some head) × (head.id.key ≡ key) × (get_elem? bodies at ≡ Some body) × Is at head body
 
+-- The frames of the group that are here are these, up to before `next`.
+abbrev pub HasFrames : track-LiveTrack → (key first next : ℕ) → Type 0
+HasFrames track key first next =
+    GroupAt key track.ring track.bodies (λ _ _ body. (body.first ≡ first) × (body.first + length body.frames ≡ next))
+
 abbrev pub StampsAt : ℕ → ring-Ring → List body-Stamps → (ℕ → ring-Head → body-Stamps → Type 0) → Type 0
 StampsAt key ring bodies Is =
     (at : ℕ) × (head : ring-Head) × (body : body-Stamps)

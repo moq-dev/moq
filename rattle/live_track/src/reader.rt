@@ -43,6 +43,11 @@ impl Reader {
         Reader { from, next: 0, low: from, max_delay }
     }
 
+    /// No group below this key comes any more.
+    pub fn low(&self) -> u64 {
+        self.low
+    }
+
     /// Goes one step on in a track. A reader is for one track only.
     pub(crate) fn step(&mut self, ring: &Ring, now: Instant) -> Next
         ensures { specs.Steps ring.now self.old result self.new }

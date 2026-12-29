@@ -19,3 +19,4 @@ pub mod request;
 pub mod span;
 
 pub use coalesce::Coalescer;
+pub use lanes::Edge;

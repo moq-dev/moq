@@ -9,6 +9,9 @@ pub const ENTRY_BYTES: u64 = 256;
 /// The same for each frame.
 pub const FRAME_BYTES: u64 = 64;
 
+/// The same for each piece of a payload after its first.
+pub const PIECE_BYTES: u64 = 16;
+
 /// What the publisher used below a group.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Prev {
@@ -57,10 +60,22 @@ pub enum State {
     Incomplete(Cut),
 }
 
+fn len(piece: &Option<SliceRef>) -> u64
+    ensures { result < 2 ^ 32 }
+{
+    match piece {
+        Some(piece) => piece.len() as u64,
+        None => 0,
+    }
+}
+
 /// It has to be released, since its bytes are in a slab.
 pub struct Frame {
     pub ts: u64,
-    pub payload: SliceRef,
+    /// The first piece of the payload, or `None` if that is empty.
+    pub payload: Option<SliceRef>,
+    /// The pieces that follow, if it arrived in more than one.
+    pub rest: Vec<SliceRef>,
     /// How long the payload is once inflated, on a track with compression.
     pub inflated_size: Option<u32>,
     pub ext: Option<SliceRef>,
@@ -69,16 +84,45 @@ pub struct Frame {
 impl Frame {
     /// What it is billed.
     pub fn cost(&self) -> u64 {
-        let ext = match &self.ext {
-            Some(ext) => ext.len() as u64,
-            None => 0,
+        let mut cost = FRAME_BYTES + len(&self.payload) + len(&self.ext);
+        'pieces: for piece in self.rest.iter() {
+            cost = cost.saturating_add(PIECE_BYTES).saturating_add(piece.len() as u64);
+        }
+        cost
+    }
+
+    /// One more reader of the same bytes. `None` if a slab has too many.
+    pub fn share(&self, slab: &mut StreamSlab) -> Option<Frame> {
+        let mut frame =
+            Frame { ts: self.ts, payload: None, rest: Vec::new(), inflated_size: self.inflated_size, ext: None };
+        let is_whole = 'rest: {
+            if let Some(payload) = &self.payload {
+                let Some(payload) = slab.slice(payload, 0, payload.len()) else { break 'rest false };
+                frame.payload = Some(payload);
+            }
+            for piece in self.rest.iter() {
+                let Some(piece) = slab.slice(piece, 0, piece.len()) else { break 'rest false };
+                frame.rest.push(piece);
+            }
+            let Some(ext) = &self.ext else { break 'rest true };
+            frame.ext = slab.slice(ext, 0, ext.len());
+            frame.ext.is_some()
         };
-        FRAME_BYTES + self.payload.len() as u64 + ext
+        if !is_whole {
+            frame.release(slab);
+            return None;
+        }
+        Some(frame)
     }
 
     pub fn release(self, slab: &mut StreamSlab) {
-        let Frame { ts: _, payload, inflated_size: _, ext } = self;
-        slab.release(payload);
+        let Frame { ts: _, payload, rest, inflated_size: _, ext } = self;
+        if let Some(payload) = payload {
+            slab.release(payload);
+        }
+        'rest: for piece in rest {
+            slab.release(piece);
+        }
         if let Some(ext) = ext {
             slab.release(ext);
         }
@@ -164,6 +208,24 @@ impl Group {
             cost = cost.saturating_add(frame.cost());
         }
         cost
+    }
+
+    /// One more reader of the same bytes, to hold for longer than the cache might. `None` if a slab has too many.
+    pub fn share(&self, slab: &mut StreamSlab) -> Option<Group>
+        ensures {
+            (group : types.group-Group) → result ≡ Some group
+            → (group.key ≡ self.now.key) × (group.prev ≡ self.now.prev) × (group.state ≡ self.now.state)
+        }
+    {
+        let mut frames = Vec::new();
+        'frames: for frame in self.frames.iter() {
+            let Some(frame) = frame.share(slab) else {
+                release_all(frames, slab);
+                return None;
+            };
+            frames.push(frame);
+        }
+        Some(Group { key: self.key, prev: self.prev, state: self.state, frames })
     }
 
     pub fn release(self, slab: &mut StreamSlab) {

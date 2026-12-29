@@ -1,0 +1,99 @@
+//! What all readers of a track want together.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// How a subscription wants a track.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub priority: i8,
+    /// How long a group is still wanted once a later one came. `None` is forever.
+    pub max_delay: Option<Duration>,
+}
+
+/// How many readers want what, so that the most of it is known without a look at each.
+#[derive(Drop)]
+pub(crate) struct Demand {
+    priorities: BTreeMap<i8, u64>,
+    delays: BTreeMap<Duration, u64>,
+    endless: u64,
+    readers: u64,
+}
+
+fn count<K: Ord + Copy + Drop>(counts: &mut BTreeMap<K, u64>, key: K) {
+    let before = counts.get(&key).copied().unwrap_or(0);
+    counts.insert(key, before.saturating_add(1));
+}
+
+fn uncount<K: Ord + Copy + Drop>(counts: &mut BTreeMap<K, u64>, key: K) {
+    let before = counts.get(&key).copied().unwrap_or(0);
+    if before > 1 {
+        counts.insert(key, before - 1);
+    } else {
+        counts.remove(&key);
+    }
+}
+
+impl Demand {
+    pub(crate) fn new() -> Demand {
+        Demand { priorities: BTreeMap::new(), delays: BTreeMap::new(), endless: 0, readers: 0 }
+    }
+
+    pub(crate) fn add(&mut self, ask: Ask) {
+        self.readers = self.readers.saturating_add(1);
+        count(&mut self.priorities, ask.priority);
+        match ask.max_delay {
+            Some(delay) => count(&mut self.delays, delay),
+            None => self.endless = self.endless.saturating_add(1),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, ask: Ask) {
+        self.readers = self.readers.saturating_sub(1);
+        uncount(&mut self.priorities, ask.priority);
+        match ask.max_delay {
+            Some(delay) => uncount(&mut self.delays, delay),
+            None => self.endless = self.endless.saturating_sub(1),
+        }
+    }
+
+    pub(crate) fn readers(&self) -> u64 {
+        self.readers
+    }
+
+    /// The longest delay of those that end, but none longer than the publisher keeps a group. The live track is as deep as that
+    /// takes. Whoever wants groups forever fetches those that it misses.
+    pub(crate) fn longest(&self, max_age: Option<Duration>) -> Option<Duration> {
+        let (delay, _) = self.delays.last_key_value()?;
+        within(Some(*delay), max_age)
+    }
+
+    /// The highest priority and the longest delay, but none longer than the publisher keeps a group.
+    pub(crate) fn most(&self, max_age: Option<Duration>) -> Ask
+        ensures { specs.WithinAge max_age result.max_delay }
+    {
+        let priority = match self.priorities.last_key_value() {
+            Some((priority, _)) => *priority,
+            None => 0,
+        };
+        let wanted = if self.endless > 0 {
+            None
+        } else {
+            match self.delays.last_key_value() {
+                Some((delay, _)) => Some(*delay),
+                None => Some(Duration::ZERO),
+            }
+        };
+        Ask { priority, max_delay: within(wanted, max_age) }
+    }
+}
+
+fn within(wanted: Option<Duration>, max_age: Option<Duration>) -> Option<Duration>
+    ensures { specs.WithinAge max_age result }
+{
+    match (wanted, max_age) {
+        (Some(wanted), Some(max_age)) => Some(if wanted < max_age { wanted } else { max_age }),
+        (None, max_age) => max_age,
+        (wanted, None) => wanted,
+    }
+}
