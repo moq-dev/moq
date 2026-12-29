@@ -81,7 +81,7 @@ mod stats {
 
 	/// Every broadcast records under every tier.
 	fn registry(Case(broadcasts, tiers): Case) -> Registry {
-		let registry = stats::Registry::new(stats::Config::new());
+		let registry = stats::Registry::new(stats::Config::new().with_max_entries_per_prefix(broadcasts));
 		let (producer, driver) = origin::Producer::new(origin::Config::default());
 		let publishers = (0..broadcasts)
 			.map(|i| {

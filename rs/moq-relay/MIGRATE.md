@@ -23,6 +23,19 @@ other failures. Invalid peers and static configuration errors still surface
 during shutdown. Treat `Failed(String)` as diagnostic text only, since it
 also covers transient socket errors.
 
+### Stats are scoped per authorization level and bounded by prefix ([#14789](https://github.com/moq-dev/moq/pull/14789))
+
+`stats.roots`, `--stats-roots`, and `MOQ_STATS_ROOTS` are removed. Full stats are published for
+each authorization level, and a root-scoped session reads that level's stats under
+`<level>/<prefix>/node/<node>` when `stats.node` is set, or `<level>/<prefix>/node` when it is
+unset.
+
+Set `stats.max_entries_per_prefix`, `--stats-max-entries-per-prefix`, or
+`MOQ_STATS_MAX_ENTRIES_PER_PREFIX` to control how many paths are counted apart directly beneath a
+prefix. It defaults to 256. Additional paths roll up to their prefix's own entry. A level also
+rolls up once it reaches 33 times this limit, even when an individual prefix still has room, while
+totals stay exact.
+
 ### Linux relay workers default to `auto` ([#13744](https://github.com/moq-dev/moq/issues/13744))
 
 On Linux, an unset `runtime.workers` now defaults to `auto`, serving QUIC from one
@@ -52,7 +65,7 @@ Flags and TOML keys work as before.
 
 Set each variable to exactly `true` or `false`, as `MOQ_QUIC_GSO` already required.
 Anything else, such as `1`, `0`, `yes`, `off`, or an empty value, now stops startup. Before, `0`, `no`, `off`, and empty meant off, and any other word meant on.
-This applies to `MOQ_CLUSTER_LAN`, `MOQ_CLUSTER_STANDBY`, `MOQ_HANDOFF_SUPERVISE`, `MOQ_KIXEL`, `MOQ_RUNTIME_IO_URING`, `MOQ_RUNTIME_PIN`, `MOQ_STATS_ENABLED`, `MOQ_STATS_ROOTS`, and `MOQ_WEB_WS`.
+This applies to `MOQ_CLUSTER_LAN`, `MOQ_CLUSTER_STANDBY`, `MOQ_HANDOFF_SUPERVISE`, `MOQ_KIXEL`, `MOQ_RUNTIME_IO_URING`, `MOQ_RUNTIME_PIN`, `MOQ_STATS_ENABLED`, and `MOQ_WEB_WS`.
 
 In Rust, these are `None` until set, so a default can be told from a choice: wrap what you assign in `Some`.
 
@@ -61,7 +74,7 @@ In Rust, these are `None` until set, so a default can be told from a choice: wra
 | `web.ws` | `web::Config::resolved_ws()` (unset is on) |
 | `runtime.io_uring` | `runtime::Config::io_uring()` |
 | `cluster.lan.enabled` | `cluster::LanConfig::enabled()` |
-| `runtime.pin`, `stats.enabled`, `stats.roots`, `cluster.standby`, `handoff.supervise` | `unwrap_or_default()` |
+| `runtime.pin`, `stats.enabled`, `cluster.standby`, `handoff.supervise` | `unwrap_or_default()` |
 
 ### `Config::listen` is `listen::Config` ([#14741](https://github.com/moq-dev/moq/pull/14741))
 

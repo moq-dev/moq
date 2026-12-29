@@ -36,5 +36,4 @@ Public API: breaking in `moq-net` (`0.23`, `phase = "breaking"`). Wire: none.
 ## Related
 
 - [#14828](https://github.com/moq-dev/moq/pull/14828) - PR that introduced `retag_with_publisher` and `try_retag_with_publisher`
-- [Fix stats::report benchmark after Registry cardinality cap and clean stale MIGRATE.md entries](/quest/0.22.0/fix-stats-bench-and-migrate.md) - sibling `moq-net::stats` follow-up
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - preserves `stats.rs` cleanly
