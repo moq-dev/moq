@@ -151,7 +151,8 @@ STAGE_WRAPPER="$STAGE_PARENT/go-wrapper-pkg"
 rm -rf "$STAGE_LIBS" "$STAGE_BINDINGS" "$STAGE_FFI" "$STAGE_WRAPPER"
 mkdir -p "$STAGE_LIBS" "$STAGE_BINDINGS"
 
-cp "$STATICLIB" "$STAGE_LIBS/"
+# The packager reads this input and strips LTO from its own private copy.
+ln -L "$STATICLIB" "$STAGE_LIBS/" 2>/dev/null || cp "$STATICLIB" "$STAGE_LIBS/"
 
 echo "go stage: generating bindings..." >&2
 uniffi-bindgen-go --library "$CDYLIB" --out-dir "$STAGE_BINDINGS" >&2

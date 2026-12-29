@@ -175,7 +175,7 @@ version *args:
 release-audit *args:
     python3 sh/release-audit.py "$@"
 
-# Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
+# Delete this checkout's build outputs and saved runs. On idle hosts, `all` cleans the main and all linked worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}
 

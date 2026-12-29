@@ -49,8 +49,14 @@ if ! command -v uniffi-bindgen-go >/dev/null 2>&1; then
     exit 0
 fi
 
-# Stage into the workspace's dist/ (gitignored at repo root).
+# Give a local check its own stage so it can remove the entire tree without
+# touching modules staged by other commands. Keep only the latest failure.
 STAGE_PARENT="$WORKSPACE_DIR/dist"
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    STAGE_PARENT="$STAGE_PARENT/go-check"
+    rm -rf "$STAGE_PARENT"
+    echo "go check: staging in $STAGE_PARENT"
+fi
 STAGED=$(bash "$SCRIPT_DIR/stage.sh" --output "$STAGE_PARENT")
 FFI_PKG=$(printf '%s\n' "$STAGED" | sed -n 1p)
 WRAPPER_PKG=$(printf '%s\n' "$STAGED" | sed -n 2p)
@@ -85,4 +91,8 @@ go test -race -count=1 ./...
 echo "go check: building the interop client..."
 bash "$WORKSPACE_DIR/test/interop/clients/go/build.sh" "$FFI_PKG" "$WRAPPER_PKG" \
     "$STAGE_PARENT/go-interop" "$STAGE_PARENT/go-interop/interop"
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    cd "$WORKSPACE_DIR"
+    rm -rf "$STAGE_PARENT"
+fi
 echo "go check: ok"

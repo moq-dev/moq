@@ -60,8 +60,22 @@ module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' 
 # Under CI_STRICT, check also runs rustdoc and the isolated Rust lints;
 # the test phase enforces the remaining clippy checks in its existing build.
 check_rs() { if [[ "$rs_list" == --all ]]; then run just rs lint-changed "$rs_list"; else MOQ_CHANGED_FILES="$rs_list" run just rs lint-changed "$rs_list"; fi; }
-check_rs_doc() { CARGO_TARGET_DIR="$PWD/target/check-doc" run just rs doc-changed "$rs_list"; }
-check_rs_lint_targets() { CARGO_TARGET_DIR="$PWD/target/check-lint-targets" run just rs lint-targets-changed "$rs_list"; }
+check_rs_target() {
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        CARGO_TARGET_DIR="$PWD/target/check-$1" run just rs "$1-changed" "$rs_list"
+    elif [[ -n "${CHECK_PARALLEL_RUST:-}" ]]; then
+        # The phase runs in its own shell. Remove only this run's target when it exits.
+        # mbx may have evicted the directory behind the target symlink.
+        mkdir -p "$(realpath -m "$PWD/target")"
+        check_target=$(mktemp -d "$PWD/target/check-$1.XXXXXX")
+        trap 'rm -rf "$check_target"' EXIT
+        CARGO_TARGET_DIR="$check_target" run just rs "$1-changed" "$rs_list"
+    else
+        run just rs "$1-changed" "$rs_list"
+    fi
+}
+check_rs_doc() { check_rs_target doc; }
+check_rs_lint_targets() { check_rs_target lint-targets; }
 test_rs() { run just rs test-changed "$rs_list"; }
 fix_rs() { run just rs fix-changed "$rs_list"; }
 check_rs_snippets() { run python3 doc/lib/snippets/check.py rust; }

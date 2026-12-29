@@ -174,15 +174,17 @@ fi
 
 # The rest builds with `cc`, which on Windows is MinGW GCC and can't link the MSVC-built
 # package. MSVC consumers use the CMake package.
-if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
-    exit 0
-fi
-
-if command -v pkg-config >/dev/null 2>&1; then
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]] && command -v pkg-config >/dev/null 2>&1; then
     # Assigned first: set -e ignores a failing substitution inside a command's arguments.
     flags=$(pkg-config --cflags --libs "$prefix/$libdir/pkgconfig/moq-c.pc")
     mkdir -p "$build/pkg-config"
     # shellcheck disable=SC2086 # flags is a flag list.
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic-errors -o "$build/pkg-config/probe" moq/test/probe.c $flags
     run "$build/pkg-config"
+fi
+
+# Keep failed checks intact. A successful local check needs neither the
+# installed archive nor the executables statically linked against it.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    rm -rf "$prefix" "$build/package/moq-ffi" "$build/test" "$build/pkg-config" "$build/xcode"
 fi

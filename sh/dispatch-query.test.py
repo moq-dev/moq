@@ -777,10 +777,30 @@ esac
             ],
         )
 
+    def test_serial_rust_reuses_the_callers_target(self):
+        calls = self.rust_ci(
+            "if [[ $1 == rs ]]; then [[ $CARGO_TARGET_DIR == shared ]] || exit 1; fi",
+            extra="rs_doc rs_lint_targets",
+            CARGO_TARGET_DIR="shared",
+        )
+        self.assertIn("rs doc-changed", calls)
+        self.assertIn("rs lint-targets-changed", calls)
+
     def test_parallel_rust_gives_each_target_directory_a_lane(self):
         self.env["CHECK_PARALLEL_RUST"] = "1"
+        (self.repo / "target").symlink_to(self.root / "evicted")
         self.assert_parallel_rust(CHECK_JOBS="6")
         self.assert_parallel_rust(CHECK_JOBS="6", extra="rs_doc rs_lint_targets")
+
+    def test_actions_keeps_stable_rust_targets(self):
+        self.rust_ci(
+            """case "$2" in
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+esac""",
+            extra="rs_doc rs_lint_targets",
+            GITHUB_ACTIONS="true",
+        )
 
     def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
         self.cpus(64)
@@ -793,8 +813,8 @@ esac
         started.mkdir()
         calls = self.rust_ci(
             f"""case "$2" in
-    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
-    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc."* ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets."* ]] || exit 1 ;;
 esac
 case "$*" in
     "rs test-changed "*) ;;
@@ -811,6 +831,7 @@ esac
             **env,
         )
         self.assertEqual(len(calls), 5, calls)
+        self.assertFalse(list(self.repo.glob("target/check-*")))
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
 
     def commit_base(self, *paths):

@@ -76,7 +76,10 @@ esac
 
 RES_DIR="$KT_DIR/moq-ffi/src/jvmMain/resources/${OS_TAG}-${ARCH_TAG}"
 mkdir -p "$RES_DIR"
-cp "$CDYLIB" "$RES_DIR/"
+# Unlink the previous resource first: a cross-device copy must never write
+# through a hard link left by an earlier build.
+rm -f "$RES_DIR/${CDYLIB##*/}"
+ln -L "$CDYLIB" "$RES_DIR/" 2>/dev/null || cp "$CDYLIB" "$RES_DIR/"
 
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT

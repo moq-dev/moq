@@ -45,4 +45,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Bound local per-worktree parallelism and unify quest gate admission](/quest/0.22.0/local-concurrency-budgets.md) - coordinates lane counts and local worker budgets
-- [Reclaim per-worktree build bloat across target dirs, FFI copies, and clean](/quest/0.22.0/worktree-disk-and-clean.md) - avoids copying 535 MiB FFI archives across bindings

@@ -241,8 +241,10 @@ class Rust(unittest.TestCase):
         # The newest release first, so the second run finds a baseline cached against it.
         for version in ("1.1.0", "1.0.0"):
             with self.subTest(locked=version):
+                self.env["GITHUB_ACTIONS"] = "false"
                 self.lock(version)
                 report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
+                self.assertFalse(any((self.repo / "target/api-diff-lanes").iterdir()))
                 for name in CRATES:
                     self.assertIn(f"| {name} | 0.1.0 | unchanged |", report)
 
@@ -305,9 +307,11 @@ class Rust(unittest.TestCase):
                 self.assertNotIn("store (sibling features)", report)
 
     def test_a_verified_reexport_reports_no_failure(self):
+        self.env["GITHUB_ACTIONS"] = "false"
         self.add_moved()
         report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
         self.assertIn("| facade | 0.1.0 | re-exported |", report)
+        self.assertFalse(any((self.repo / "target/api-diff-lanes").iterdir()))
         self.assertNotIn("semver requires new major version", report)
         self.assertNotIn("## Changes", report)
 
@@ -323,6 +327,7 @@ class Rust(unittest.TestCase):
         self.assertIn("field dropped of struct Item", done.stdout)
 
     def test_a_failed_crate_fails_the_run(self):
+        self.env["GITHUB_ACTIONS"] = "false"
         self.add_hooked()
         write(self.repo / "base/src/lib.rs", "pub fn broken(\n")
         done = subprocess.run(
@@ -330,7 +335,28 @@ class Rust(unittest.TestCase):
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("pub fn broken(", done.stderr)
+        self.assertFalse(any((self.repo / "target/api-diff-lanes").iterdir()))
         self.assertNotIn("Public API diff", done.stdout)
+
+    def test_terminated_run_removes_partial_lanes(self):
+        self.lock("1.1.0")
+        # Interrupt the supervisor while the Rust backend owns a partial target.
+        write(
+            self.repo / "sh/api-diff/isolated.py",
+            """import os, signal, sys
+from pathlib import Path
+Path(sys.argv[1], "partial").touch()
+os.kill(int(os.environ["SUPERVISOR"]), signal.SIGTERM)
+""",
+        )
+        done = subprocess.run(
+            ["bash", "-c", "export SUPERVISOR=$$; exec sh/api-diff/run.sh rust"],
+            cwd=self.repo,
+            env=dict(self.env, GITHUB_ACTIONS="false"),
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 143, done.stderr)
+        self.assertFalse(any((self.repo / "target/api-diff-lanes").iterdir()))
 
     def test_an_index_failure_fails_the_run(self):
         self.lock("1.1.0")

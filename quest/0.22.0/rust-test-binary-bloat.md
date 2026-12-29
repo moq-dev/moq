@@ -33,5 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Reclaim per-worktree build bloat across target dirs, FFI copies, and clean](/quest/0.22.0/worktree-disk-and-clean.md) - covers secondary `target/*` directories and FFI copies
 - [Prune redundant moq-ffi and binding tests to focus on FFI boundary contracts](/quest/0.24/prune-ffi-binding-tests.md) - reduces redundant test code in `moq-ffi` and bindings

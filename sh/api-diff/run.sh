@@ -166,7 +166,7 @@ rust() {
     local -A statuses=() releases=() sibling_features=() missing=()
     local -A released=() isolated=() isolated_released=() sources=() source_ids=() source_features=() documented=()
     # The rustdoc JSON of each side, and the lanes that write it.
-    local docs=$root/target/api-diff-docs lanes=$root/target/api-diff-lanes
+    local docs=$root/target/api-diff-docs lanes=${local_lanes:-$root/target/api-diff-lanes}
     local manifest=$root/target/api-diff-baseline/shared/Cargo.toml dependencies=
     mkdir -p "$out/rust"
     rm -rf "$docs"
@@ -664,18 +664,26 @@ floors() {
 # The backends share no output, so they run at once, each in a process group of its own: one that
 # fails, or an interrupt, stops the others with everything they started.
 declare -A running=()
+local_lanes=
 stop() {
     local pid
     for pid in "${!running[@]}"; do
         kill -- "-$pid" 2>/dev/null || true
     done
     wait
+    if [[ -n "$local_lanes" ]]; then rm -rf "$local_lanes"; fi
 }
 trap stop EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 set -m
 for backend in "${backends[@]}"; do
+    # The supervisor outlives both rustdoc passes, even if a sibling backend
+    # fails and we terminate the entire Rust process group. Keep CI lanes warm.
+    if [[ "$backend" == rust && "${GITHUB_ACTIONS:-}" != true && -z "$local_lanes" ]]; then
+        mkdir -p "$root/target/api-diff-lanes"
+        local_lanes=$(mktemp -d "$root/target/api-diff-lanes/run.XXXXXX")
+    fi
     rows=$out/$backend.rows.md
     details=$out/$backend.details.md
     : >"$rows"
@@ -694,7 +702,6 @@ while ((${#running[@]})); do
         exit "$status"
     fi
 done
-trap - EXIT INT TERM
 
 # In the backends' order, whichever finished first.
 printf '| Surface | Baseline | Result |\n| --- | --- | --- |\n' >"$summary"

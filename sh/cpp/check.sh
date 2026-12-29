@@ -180,3 +180,9 @@ if [[ -z "$windows" ]]; then
     start benchmark benchmark
 fi
 finish
+
+# Wait for every consumer to pass before dropping the install and linked
+# probes (including test-17's interop client). Leave other builds, e.g. bench, alone.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    rm -rf "$prefix" "$build/package/moq-ffi" "$build/test-17" "$build/test-23" "$build/pkg-config" "$build/xcode"
+fi

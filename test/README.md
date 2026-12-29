@@ -104,10 +104,10 @@ groups, release the reservations, remove the run directory. Startup failure take
 the same path, so a run cancelled before its relay ever bound leaves nothing
 behind either.
 
-Teardown never touches the source tree, another worktree, or a shared cache. Nor
-does `just clean`, which cleans this checkout only; `just clean all` opts into
-agent worktrees and is for a machine you know is idle, since `cargo clean` under
-a running build fails it.
+Teardown leaves the source tree, other worktrees and shared caches alone.
+`just clean` removes build outputs and saved harness runs in this checkout only.
+`just clean all` covers the main checkout and every linked worktree. Run it only
+on an idle machine, since `cargo clean` during a build fails that build.
 
 ### Keeping a failure
 

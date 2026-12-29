@@ -10,7 +10,7 @@ A crate with a private feature needs a command of its own, since Cargo unifies f
 packages one command selects. Selecting only crates that leave each other's private features off is
 not enough: their public ones pull more crates into a shared dependency, whose blanket impls
 then show on every type. Cargo locks a target directory for a whole build, so each lane has one,
-kept under LANES_DIR for the next run.
+under LANES_DIR. The supervisor keeps these for the re-export checks, then discards them locally.
 
 The job with the most crates below it starts first. A job compiles everything below its own crates,
 so those are the long ones, and the last to start sets when the run ends. None waits for the crates

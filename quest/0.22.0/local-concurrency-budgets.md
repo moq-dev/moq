@@ -43,5 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Reclaim per-worktree build bloat across target dirs, FFI copies, and clean](/quest/0.22.0/worktree-disk-and-clean.md) - caps local secondary target directories left behind by `send-depth` and `api-diff-lanes`
 - [Remove check-lane lock contention and narrow quest.toml cache keys](/quest/0.22.0/dispatch-locks-and-task-cache.md) - removes lock contention across parallel lanes and `quest test` units

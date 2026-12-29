@@ -93,7 +93,6 @@ done
 # small host gets one lane, and so one copy of the dependencies, as a hosted
 # runner has little disk. Separate commands stay apart in a shared directory.
 # Nightly shares no artifacts with stable target/, so none thrash its fingerprints.
-target_dir="$target/send-depth"
 # The proofs together start about as many compilers as one Cargo would.
 cpus=$(nproc)
 lanes=$((cpus / 4))
@@ -110,10 +109,18 @@ cleanup() {
     for pid in "${!running[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
     until wait; do :; done
     rm -rf "$logs"
+    if [[ -n "${local_target:-}" ]]; then rm -rf "$local_target"; fi
 }
+local_target=
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Keep the queue runner's warm lanes. Locally, each invocation owns its
+# lanes until all its cargo jobs have exited, even on cancellation.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    local_target=$(mktemp -d "$target/send-depth.XXXXXX")
+fi
+target_dir=${local_target:-"$target/send-depth"}
 # Each proof runs in its own process group, since the mbx shim exits on a TERM
 # without passing it to its cargo.
 set -m
