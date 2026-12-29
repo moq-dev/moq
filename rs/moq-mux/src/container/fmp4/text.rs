@@ -273,7 +273,7 @@ impl Track {
 				source,
 				timestamp.convert(hang::container::TIMESCALE)?..end.convert(hang::container::TIMESCALE)?,
 			)
-			.map_err(Error::InvalidSubtitle)?
+			.map_err(|error| Error::InvalidSubtitle(error.message()))?
 			.into(),
 		})
 	}

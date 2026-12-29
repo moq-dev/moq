@@ -4,7 +4,7 @@
 
 Restore the two compilation regressions on `main` caught by Nightly ([#14947](https://github.com/moq-dev/moq/issues/14947)): `rs/moq-hls/src/export/text_tests.rs:215` failing under `just rs features crates` (`--no-default-features --all-targets`, introduced by [#14909](https://github.com/moq-dev/moq/pull/14909)) and `rs/moq-relay/tests/integration/supplied_sockets.rs:9` failing on Windows with denied `unused_imports` for `next_update` (introduced by [#14888](https://github.com/moq-dev/moq/pull/14888)).
 
-Non-goals: changing runtime behavior of `moq-hls` WebVTT export or `moq-relay` supplied sockets, or refactoring `moq-hls` text error handling (tracked in [hls-text-opaque-decode-errors.md](/quest/0.23/hls-text-opaque-decode-errors.md)).
+Non-goals: changing runtime behavior of `moq-hls` WebVTT export or `moq-relay` supplied sockets, or refactoring `moq-hls` text error handling.
 
 ## Plan
 
@@ -35,4 +35,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [#14947](https://github.com/moq-dev/moq/issues/14947) - Nightly `features / Features (crates)` and `platform / Windows` failures
-- [Replace TextError variant and string branching in moq-hls text export](/quest/0.23/hls-text-opaque-decode-errors.md) - sibling `moq-hls` text-export cleanup

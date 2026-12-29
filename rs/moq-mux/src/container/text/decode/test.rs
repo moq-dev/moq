@@ -8,6 +8,10 @@ fn frame(at: u64, payload: &str) -> Frame {
 	Frame::new(ms(at), bytes::Bytes::copy_from_slice(payload.as_bytes()))
 }
 
+fn raw_frame(at: u64, payload: &[u8]) -> Frame {
+	Frame::new(ms(at), bytes::Bytes::copy_from_slice(payload))
+}
+
 fn texts(cues: &[Cue]) -> Vec<(u128, u128, &str)> {
 	cues.iter()
 		.map(|cue| {
@@ -107,6 +111,55 @@ fn times_that_do_not_fit_are_refused() {
 		decode(TextFormat::Transcript, frame(0, revision)),
 		Err(Error::Overflow)
 	));
+}
+
+#[test]
+fn lenient_decode_skips_bad_payloads_but_fails_on_overflow() {
+	let cases = [
+		(TextFormat::Vtt, raw_frame(1000, b"not WebVTT")),
+		(TextFormat::Ttml, frame(1000, "not XML")),
+		(TextFormat::Utf8, raw_frame(1000, &[0xff])),
+		(TextFormat::Transcript, raw_frame(1000, b"not JSON")),
+	];
+	for (format, frame) in cases {
+		let mut decoder = Decoder::new(&format).unwrap();
+		assert_eq!(decoder.decode_lenient(&frame).unwrap(), None, "{format:?}");
+	}
+
+	let mut decoder = Decoder::new(&TextFormat::Vtt).unwrap();
+	let vtt = frame(
+		1000,
+		"WEBVTT\n\n999999999999:00:00.000 --> 999999999999:00:01.000\nfar\n",
+	);
+	assert!(matches!(decoder.decode_lenient(&vtt), Err(Error::Overflow)));
+
+	let mut decoder = Decoder::new(&TextFormat::Ttml).unwrap();
+	let ttml = frame(
+		1000,
+		r#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="999999999999h" end="999999999999.5h">far</p></div></body></tt>"#,
+	);
+	assert!(matches!(decoder.decode_lenient(&ttml), Err(Error::Overflow)));
+
+	let mut decoder = Decoder::new(&TextFormat::Transcript).unwrap();
+	let far = Timestamp::from_secs((1 << 61) - 1).unwrap();
+	assert!(matches!(
+		decoder.decode_lenient(&Frame::new(far, bytes::Bytes::from_static(b"x"))),
+		Err(Error::Overflow)
+	));
+}
+
+#[test]
+fn lenient_decode_skips_an_overfull_transcript_backlog() {
+	let mut decoder = Decoder::new(&TextFormat::Transcript).unwrap();
+	for id in 0..=MAX_SEGMENTS as u64 {
+		let revision = format!(r#"{{"id":{id},"final":false,"start":0,"end":1,"text":"pending"}}"#);
+		let result = decoder.decode_lenient(&frame(1000, &revision)).unwrap();
+		if id == MAX_SEGMENTS as u64 {
+			assert_eq!(result, None);
+		} else {
+			assert_eq!(result, Some(Vec::new()));
+		}
+	}
 }
 
 #[test]

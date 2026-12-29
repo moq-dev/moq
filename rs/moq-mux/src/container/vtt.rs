@@ -50,8 +50,14 @@ pub(crate) fn parse(payload: &str) -> Result<Vec<Cue>, Error> {
 			.ok_or(Error::InvalidVtt("missing cue timing"))?;
 		let rest = rest.trim_start();
 		let (end, settings) = rest.split_once([' ', '\t']).unwrap_or((rest, ""));
-		let start = text::timestamp(start.trim()).map_err(Error::InvalidVtt)?;
-		let end = text::timestamp(end.trim()).map_err(Error::InvalidVtt)?;
+		let start = text::timestamp_kind(start.trim()).map_err(|error| match error {
+			text::TimestampError::Invalid => Error::InvalidVtt("invalid inline timestamp"),
+			text::TimestampError::Overflow => Error::Overflow,
+		})?;
+		let end = text::timestamp_kind(end.trim()).map_err(|error| match error {
+			text::TimestampError::Invalid => Error::InvalidVtt("invalid inline timestamp"),
+			text::TimestampError::Overflow => Error::Overflow,
+		})?;
 		if end <= start {
 			continue;
 		}

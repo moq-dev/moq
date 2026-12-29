@@ -24,6 +24,29 @@ pub struct Decoder {
 	latest: Option<Timestamp>,
 }
 
+enum DecodeFailure {
+	Skip(Error),
+	Fatal(Error),
+}
+
+impl DecodeFailure {
+	fn fatal(error: Error) -> Self {
+		Self::Fatal(error)
+	}
+
+	fn error(self) -> Error {
+		match self {
+			Self::Skip(error) | Self::Fatal(error) => error,
+		}
+	}
+}
+
+impl From<Error> for DecodeFailure {
+	fn from(error: Error) -> Self {
+		Self::Skip(error)
+	}
+}
+
 enum Format {
 	Vtt,
 	Ttml,
@@ -67,7 +90,21 @@ impl Decoder {
 
 	/// Decode one frame, returning the cues it makes final, in start order, timed in microseconds.
 	pub fn decode(&mut self, frame: &Frame) -> Result<Vec<Cue>, Error> {
-		let timestamp = micros(frame.timestamp)?;
+		self.decode_inner(frame).map_err(DecodeFailure::error)
+	}
+
+	/// Decode one frame for a live exporter. Malformed payloads and an overfull transcript backlog
+	/// return `Ok(None)` so the caller can skip them, while timestamp overflow remains an error.
+	pub fn decode_lenient(&mut self, frame: &Frame) -> Result<Option<Vec<Cue>>, Error> {
+		match self.decode_inner(frame) {
+			Ok(cues) => Ok(Some(cues)),
+			Err(DecodeFailure::Skip(_)) => Ok(None),
+			Err(DecodeFailure::Fatal(error)) => Err(error),
+		}
+	}
+
+	fn decode_inner(&mut self, frame: &Frame) -> Result<Vec<Cue>, DecodeFailure> {
+		let timestamp = micros(frame.timestamp).map_err(DecodeFailure::fatal)?;
 		self.latest = Some(match self.latest {
 			Some(latest) => crate::container::later(latest, timestamp),
 			None => timestamp,
@@ -75,16 +112,21 @@ impl Decoder {
 		let end = frame
 			.duration
 			.map(|duration| add(timestamp, duration))
-			.transpose()?
+			.transpose()
+			.map_err(DecodeFailure::fatal)?
 			.filter(|end| *end > timestamp);
 		let mut cues = match &mut self.format {
 			Format::Vtt => {
-				let payload = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidVtt("invalid UTF-8"))?;
-				crate::container::vtt::parse(payload)?
+				let payload = std::str::from_utf8(&frame.payload)
+					.map_err(|_| DecodeFailure::from(Error::InvalidVtt("invalid UTF-8")))?;
+				crate::container::vtt::parse(payload).map_err(|error| match error {
+					Error::Overflow => DecodeFailure::fatal(Error::Overflow),
+					error => DecodeFailure::from(error),
+				})?
 			}
 			Format::Ttml => ttml(&frame.payload, end)?,
 			Format::Utf8(held) => {
-				let text = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
+				let text = std::str::from_utf8(&frame.payload).map_err(|_| DecodeFailure::from(Error::InvalidUtf8))?;
 				let mut cues = Vec::new();
 				// The next cue ends the one showing, even an empty one that only clears it.
 				if let Some(previous) = held.take()
@@ -108,12 +150,12 @@ impl Decoder {
 				cues
 			}
 			Format::Transcript(pending) => {
-				let revision = Revision::parse(&frame.payload)?;
+				let revision = Revision::parse(&frame.payload).map_err(DecodeFailure::from)?;
 				if !revision.done {
-					pending.insert(revision.id, timestamp);
-					if pending.len() > MAX_SEGMENTS {
-						return Err(Error::TooManySegments);
+					if !pending.contains_key(&revision.id) && pending.len() >= MAX_SEGMENTS {
+						return Err(DecodeFailure::from(Error::TooManySegments));
 					}
+					pending.insert(revision.id, timestamp);
 					return Ok(Vec::new());
 				}
 				pending.remove(&revision.id);
@@ -122,8 +164,12 @@ impl Decoder {
 					return Ok(Vec::new());
 				}
 				let micros = revision.duration_micros().max(1000);
-				let duration = Timestamp::from_micros(micros).map_err(|_| Error::Overflow)?;
-				vec![Cue::new(timestamp, add(timestamp, duration)?, text)]
+				let duration = Timestamp::from_micros(micros).map_err(|_| DecodeFailure::fatal(Error::Overflow))?;
+				vec![Cue::new(
+					timestamp,
+					add(timestamp, duration).map_err(DecodeFailure::fatal)?,
+					text,
+				)]
 			}
 		};
 		// Every cue time is in microseconds by now, so the values compare as times.
@@ -237,17 +283,20 @@ fn add(timestamp: Timestamp, duration: Timestamp) -> Result<Timestamp, Error> {
 
 /// The cues of a catalog TTML document, one per paragraph, ending at `end` when the document
 /// leaves a paragraph open.
-fn ttml(payload: &[u8], end: Option<Timestamp>) -> Result<Vec<Cue>, Error> {
+fn ttml(payload: &[u8], end: Option<Timestamp>) -> Result<Vec<Cue>, DecodeFailure> {
 	let nanos = |value: u128| -> Result<Timestamp, Error> {
 		Timestamp::from_micros(u64::try_from(value / 1000).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)
 	};
 	let mut cues = Vec::new();
-	for paragraph in crate::container::ttml::paragraphs(payload).map_err(Error::InvalidTtml)? {
-		let start = nanos(paragraph.begin)?;
+	for paragraph in crate::container::ttml::paragraphs(payload).map_err(|error| match error {
+		crate::container::ttml::Error::Overflow => DecodeFailure::fatal(Error::Overflow),
+		crate::container::ttml::Error::Invalid(error) => DecodeFailure::from(Error::InvalidTtml(error)),
+	})? {
+		let start = nanos(paragraph.begin).map_err(DecodeFailure::fatal)?;
 		let stop = match (paragraph.end, end) {
-			(Some(stop), _) => nanos(stop)?,
+			(Some(stop), _) => nanos(stop).map_err(DecodeFailure::fatal)?,
 			(None, Some(end)) => end,
-			(None, None) => return Err(Error::InvalidTtml("paragraph has no end")),
+			(None, None) => return Err(DecodeFailure::from(Error::InvalidTtml("paragraph has no end"))),
 		};
 		if stop > start {
 			cues.push(Cue::new(start, stop, super::escape(&paragraph.text)));

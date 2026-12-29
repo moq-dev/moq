@@ -300,39 +300,54 @@ pub(crate) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Re
 
 /// Parse a WebVTT timestamp.
 pub(crate) fn timestamp(value: &str) -> Result<Timestamp, &'static str> {
+	timestamp_kind(value).map_err(|error| match error {
+		TimestampError::Invalid => "invalid inline timestamp",
+		TimestampError::Overflow => "inline timestamp overflow",
+	})
+}
+
+/// The reason a WebVTT timestamp could not be parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimestampError {
+	Invalid,
+	Overflow,
+}
+
+/// Parse a WebVTT timestamp while preserving whether its syntax or range failed.
+pub(crate) fn timestamp_kind(value: &str) -> Result<Timestamp, TimestampError> {
 	let mut parts: Vec<&str> = value.split(':').collect();
 	if !(2..=3).contains(&parts.len()) {
-		return Err("invalid inline timestamp");
+		return Err(TimestampError::Invalid);
 	}
 	let seconds = parts.pop().unwrap();
-	let (seconds, millis) = seconds.split_once('.').ok_or("invalid inline timestamp")?;
-	let number = |value: &str| -> Result<u64, &'static str> {
+	let (seconds, millis) = seconds.split_once('.').ok_or(TimestampError::Invalid)?;
+	let number = |value: &str| -> Result<u64, TimestampError> {
 		if value.len() < 2 || !value.bytes().all(|value| value.is_ascii_digit()) {
-			return Err("invalid inline timestamp");
+			return Err(TimestampError::Invalid);
 		}
-		value.parse().map_err(|_| "inline timestamp overflow")
+		value.parse().map_err(|_| TimestampError::Overflow)
 	};
 	if millis.len() != 3 || seconds.len() != 2 {
-		return Err("invalid inline timestamp");
+		return Err(TimestampError::Invalid);
 	}
 	let seconds = number(seconds)?;
 	let minutes = parts.pop().unwrap();
 	if minutes.len() != 2 {
-		return Err("invalid inline timestamp");
+		return Err(TimestampError::Invalid);
 	}
 	let minutes = number(minutes)?;
 	let hours = parts.pop().map(number).transpose()?.unwrap_or(0);
 	if seconds >= 60 || minutes >= 60 {
-		return Err("invalid inline timestamp");
+		return Err(TimestampError::Invalid);
 	}
 	let millis = hours
 		.checked_mul(3600)
 		.and_then(|value| value.checked_add(minutes * 60 + seconds))
 		.and_then(|value| value.checked_mul(1000))
 		.and_then(|value| value.checked_add(number(millis).ok()?))
-		.ok_or("inline timestamp overflow")?;
-	Timestamp::from_micros(millis.checked_mul(1000).ok_or("inline timestamp overflow")?)
-		.map_err(|_| "inline timestamp overflow")
+		.ok_or(TimestampError::Overflow)?;
+	Timestamp::from_micros(millis.checked_mul(1000).ok_or(TimestampError::Overflow)?)
+		.map_err(|_| TimestampError::Overflow)
 }
 
 /// Append a validated WebVTT comment block.

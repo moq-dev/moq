@@ -15,17 +15,32 @@ const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 const NANOS: u128 = 1_000_000_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+	Invalid(&'static str),
+	Overflow,
+}
+
+impl Error {
+	pub(super) fn message(self) -> &'static str {
+		match self {
+			Self::Invalid(message) => message,
+			Self::Overflow => "TTML time overflow",
+		}
+	}
+}
+
 /// Rewrite every time expression in a TTML `document` onto the catalog clock.
 ///
 /// The document's times are on the source track's media timeline (ISO/IEC 14496-30), where the
 /// sample starts at `source`. The sample spans `sample` on the catalog clock, and the document only
 /// presents within it, so every time is also clipped to it: the payload then renders on its own.
-pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestamp>) -> Result<String, &'static str> {
-	let document = std::str::from_utf8(document).map_err(|_| "invalid TTML UTF-8")?;
+pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestamp>) -> Result<String, Error> {
+	let document = std::str::from_utf8(document).map_err(|_| Error::Invalid("invalid TTML UTF-8"))?;
 	// A strict parse: the output keeps every source byte it does not retime, so it is only as
 	// well-formed as the input. DTDs stay refused, since their entities and defaults could change
 	// what the attributes say.
-	let tree = roxmltree::Document::parse(document).map_err(|_| "malformed TTML document")?;
+	let tree = roxmltree::Document::parse(document).map_err(|_| Error::Invalid("malformed TTML document"))?;
 	// The text was decoded as UTF-8, whatever the (already validated) declaration says.
 	let declaration = document
 		.trim_start_matches('\u{feff}')
@@ -37,15 +52,18 @@ pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestam
 		let quote = encoding.chars().next().unwrap_or('"');
 		let name = encoding[quote.len_utf8()..].split(quote).next().unwrap_or_default();
 		if !name.eq_ignore_ascii_case("UTF-8") {
-			return Err("TTML document is not UTF-8");
+			return Err(Error::Invalid("TTML document is not UTF-8"));
 		}
 	}
 	let root = tree.root_element();
 	if root.tag_name().namespace() != Some(NAMESPACE) || root.tag_name().name() != "tt" {
-		return Err("TTML root is not a tt element in the TTML namespace");
+		return Err(Error::Invalid("TTML root is not a tt element in the TTML namespace"));
 	}
 	let rates = Rates::from_root(root)?;
-	let nanos = |time: Timestamp| time.as_nanos().map_err(|_| "TTML sample timestamp has no timescale");
+	let nanos = |time: Timestamp| {
+		time.as_nanos()
+			.map_err(|_| Error::Invalid("TTML sample timestamp has no timescale"))
+	};
 	let (start, end) = (nanos(sample.start)?, nanos(sample.end)?);
 	let clock = Clock {
 		offset: start as i128 - nanos(source)? as i128,
@@ -114,12 +132,12 @@ pub(crate) struct Paragraph {
 /// The document is on the catalog clock already, as a `ttml` rendition's frames are. Only the
 /// paragraph's timing applies: a timed `span` inside it shows for the whole paragraph, and styling
 /// is dropped.
-pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str> {
-	let document = std::str::from_utf8(document).map_err(|_| "invalid TTML UTF-8")?;
-	let tree = roxmltree::Document::parse(document).map_err(|_| "malformed TTML document")?;
+pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, Error> {
+	let document = std::str::from_utf8(document).map_err(|_| Error::Invalid("invalid TTML UTF-8"))?;
+	let tree = roxmltree::Document::parse(document).map_err(|_| Error::Invalid("malformed TTML document"))?;
 	let root = tree.root_element();
 	if !is(root, "tt") {
-		return Err("TTML root is not a tt element in the TTML namespace");
+		return Err(Error::Invalid("TTML root is not a tt element in the TTML namespace"));
 	}
 	let rates = Rates::from_root(root)?;
 	let mut output = Vec::new();
@@ -132,19 +150,15 @@ pub(crate) fn paragraphs(document: &[u8]) -> Result<Vec<Paragraph>, &'static str
 		for attribute in element.attributes().filter(|attribute| attribute.namespace().is_none()) {
 			let value = attribute.value();
 			match attribute.name() {
-				"begin" => {
-					begin = parent_begin
-						.checked_add(rates.time(value)?)
-						.ok_or("TTML time overflow")?
-				}
+				"begin" => begin = parent_begin.checked_add(rates.time(value)?).ok_or(Error::Overflow)?,
 				"end" => end = Some(rates.time(value)?),
 				"dur" => dur = Some(rates.time(value)?),
-				"timeContainer" if value != "par" => return Err("unsupported TTML time container"),
+				"timeContainer" if value != "par" => return Err(Error::Invalid("unsupported TTML time container")),
 				_ => {}
 			}
 		}
 		let after = |from: u128, offset: Option<u128>| {
-			let sum = offset.map(|offset| from.checked_add(offset).ok_or("TTML time overflow"));
+			let sum = offset.map(|offset| from.checked_add(offset).ok_or(Error::Overflow));
 			sum.transpose()
 		};
 		// Whichever comes first ends it, and a child never outlasts its parent.
@@ -305,7 +319,7 @@ fn timing(
 	clock: &Clock,
 	parent: Scope,
 	edit: &mut Edit,
-) -> Result<Scope, &'static str> {
+) -> Result<Scope, Error> {
 	let mut begin = None;
 	let mut end = None;
 	let mut dur = None;
@@ -318,13 +332,13 @@ fn timing(
 			"end" => end = Some((raw, value)),
 			"dur" => dur = Some((raw, value)),
 			// `seq` would make each child's begin relative to its previous sibling's end.
-			"timeContainer" if value != "par" => return Err("unsupported TTML time container"),
+			"timeContainer" if value != "par" => return Err(Error::Invalid("unsupported TTML time container")),
 			_ => {}
 		}
 	}
 	// Timing on the root is not TTML, and would give the body a parent begin past its frame.
 	if element.tag_name().name() == "tt" && (begin.is_some() || end.is_some() || dur.is_some()) {
-		return Err("timing on the TTML root element");
+		return Err(Error::Invalid("timing on the TTML root element"));
 	}
 	let body = element.tag_name().name() == "body";
 
@@ -332,7 +346,7 @@ fn timing(
 	let source = parent
 		.source
 		.checked_add(offset.unwrap_or_default())
-		.ok_or("TTML time overflow")?;
+		.ok_or(Error::Overflow)?;
 	let (mapped, implicit) = match (offset, body) {
 		(_, true) => (clock.start, clock.map(source)),
 		(None, false) => (parent.implicit, parent.implicit),
@@ -341,7 +355,7 @@ fn timing(
 	// Only a body nested in timed content can begin before its parent.
 	let relative = mapped
 		.checked_sub(parent.mapped)
-		.ok_or("TTML body inside timed content")?;
+		.ok_or(Error::Invalid("TTML body inside timed content"))?;
 	match (begin, offset) {
 		(Some((raw, _)), Some(offset)) if offset != relative => edit.replace(raw, relative),
 		(None, _) if body || relative != 0 => edit.insert(element, "begin", relative),
@@ -353,7 +367,7 @@ fn timing(
 	let ends = end.is_some() || dur.is_some();
 	if let Some((raw, value)) = end {
 		let offset = rates.time(value)?;
-		let at = parent.source.checked_add(offset).ok_or("TTML time overflow")?;
+		let at = parent.source.checked_add(offset).ok_or(Error::Overflow)?;
 		let relative = clock.map(at) - parent.mapped;
 		if relative != offset {
 			edit.replace(raw, relative);
@@ -361,7 +375,7 @@ fn timing(
 	}
 	if let Some((raw, value)) = dur {
 		let offset = rates.time(value)?;
-		let at = source.checked_add(offset).ok_or("TTML time overflow")?;
+		let at = source.checked_add(offset).ok_or(Error::Overflow)?;
 		let relative = clock.map(at) - mapped;
 		if relative != offset {
 			edit.replace(raw, relative);
@@ -387,7 +401,7 @@ struct Rates {
 }
 
 impl Rates {
-	fn from_root(root: roxmltree::Node) -> Result<Self, &'static str> {
+	fn from_root(root: roxmltree::Node) -> Result<Self, Error> {
 		let mut frame = None;
 		let mut multiplier = None;
 		let mut tick = None;
@@ -397,12 +411,12 @@ impl Rates {
 		{
 			let value = attribute.value();
 			match attribute.name() {
-				"timeBase" if value != "media" => return Err("unsupported TTML time base"),
+				"timeBase" if value != "media" => return Err(Error::Invalid("unsupported TTML time base")),
 				"frameRate" => frame = Some(positive(value)?),
 				"frameRateMultiplier" => {
 					let mut parts = value.split_whitespace();
 					let (Some(num), Some(den), None) = (parts.next(), parts.next(), parts.next()) else {
-						return Err("invalid TTML frame rate multiplier");
+						return Err(Error::Invalid("invalid TTML frame rate multiplier"));
 					};
 					multiplier = Some((positive(num)?, positive(den)?));
 				}
@@ -415,11 +429,11 @@ impl Rates {
 				let (num, den) = multiplier.unwrap_or((1, 1));
 				Some(FrameRate {
 					nominal,
-					num: nominal.checked_mul(num).ok_or("TTML time overflow")?,
+					num: nominal.checked_mul(num).ok_or(Error::Overflow)?,
 					den,
 				})
 			}
-			(None, Some(_)) => return Err("TTML frame rate multiplier without a frame rate"),
+			(None, Some(_)) => return Err(Error::Invalid("TTML frame rate multiplier without a frame rate")),
 			(None, None) => None,
 		};
 		Ok(Self { frame, tick })
@@ -429,53 +443,58 @@ impl Rates {
 	///
 	/// IMSC1 requires the rate a frame or tick expression depends on to be declared, so the TTML
 	/// defaults are not assumed.
-	fn time(&self, value: &str) -> Result<u128, &'static str> {
+	fn time(&self, value: &str) -> Result<u128, Error> {
 		const INVALID: &str = "invalid TTML time expression";
 		if value.contains(':') {
 			let mut parts = value.split(':');
 			let (Some(hours), Some(minutes), Some(seconds)) = (parts.next(), parts.next(), parts.next()) else {
-				return Err(INVALID);
+				return Err(Error::Invalid(INVALID));
 			};
 			let frames = parts.next();
 			if parts.next().is_some() || hours.len() < 2 || minutes.len() != 2 {
-				return Err(INVALID);
+				return Err(Error::Invalid(INVALID));
 			}
 			let (whole, fraction) = seconds.split_once('.').map_or((seconds, None), |(a, b)| (a, Some(b)));
 			if whole.len() != 2 || (frames.is_some() && fraction.is_some()) {
-				return Err(INVALID);
+				return Err(Error::Invalid(INVALID));
 			}
 			let hours = integer(hours)?;
 			let minutes = integer(minutes)?;
 			let seconds = integer(whole)?;
 			if minutes >= 60 || seconds >= 60 {
-				return Err(INVALID);
+				return Err(Error::Invalid(INVALID));
 			}
 			let whole = hours
 				.checked_mul(3600)
 				.and_then(|value| value.checked_add(minutes * 60 + seconds))
 				.and_then(|value| value.checked_mul(NANOS))
-				.ok_or("TTML time overflow")?;
+				.ok_or(Error::Overflow)?;
 			let part = match (fraction, frames) {
 				(Some(fraction), None) => decimal("0", Some(fraction), NANOS, 1)?,
 				(None, Some(frames)) => {
 					if frames.len() < 2 || frames.contains('.') {
-						return Err("unsupported TTML sub-frame time expression");
+						return Err(Error::Invalid("unsupported TTML sub-frame time expression"));
 					}
-					let rate = self.frame.as_ref().ok_or("TTML frame time without ttp:frameRate")?;
+					let rate = self
+						.frame
+						.as_ref()
+						.ok_or(Error::Invalid("TTML frame time without ttp:frameRate"))?;
 					let frames = integer(frames)?;
 					// The frame field counts nominal frames, whatever the multiplier.
 					if frames >= rate.nominal {
-						return Err(INVALID);
+						return Err(Error::Invalid(INVALID));
 					}
-					let unit = NANOS.checked_mul(rate.den).ok_or("TTML time overflow")?;
+					let unit = NANOS.checked_mul(rate.den).ok_or(Error::Overflow)?;
 					decimal_ratio(frames, 0, unit, rate.num)?
 				}
 				_ => 0,
 			};
-			return whole.checked_add(part).ok_or("TTML time overflow");
+			return whole.checked_add(part).ok_or(Error::Overflow);
 		}
 
-		let split = value.find(|c: char| !c.is_ascii_digit() && c != '.').ok_or(INVALID)?;
+		let split = value
+			.find(|c: char| !c.is_ascii_digit() && c != '.')
+			.ok_or(Error::Invalid(INVALID))?;
 		let (count, metric) = value.split_at(split);
 		let (whole, fraction) = count.split_once('.').map_or((count, None), |(a, b)| (a, Some(b)));
 		let (num, den) = match metric {
@@ -484,11 +503,17 @@ impl Rates {
 			"s" => (NANOS, 1),
 			"ms" => (NANOS / 1000, 1),
 			"f" => {
-				let rate = self.frame.as_ref().ok_or("TTML frame time without ttp:frameRate")?;
-				(NANOS.checked_mul(rate.den).ok_or("TTML time overflow")?, rate.num)
+				let rate = self
+					.frame
+					.as_ref()
+					.ok_or(Error::Invalid("TTML frame time without ttp:frameRate"))?;
+				(NANOS.checked_mul(rate.den).ok_or(Error::Overflow)?, rate.num)
 			}
-			"t" => (NANOS, self.tick.ok_or("TTML tick time without ttp:tickRate")?),
-			_ => return Err(INVALID),
+			"t" => (
+				NANOS,
+				self.tick.ok_or(Error::Invalid("TTML tick time without ttp:tickRate"))?,
+			),
+			_ => return Err(Error::Invalid(INVALID)),
 		};
 		decimal(whole, fraction, num, den)
 	}
@@ -502,7 +527,7 @@ struct FrameRate {
 }
 
 /// `whole.fraction` times `num / den`, rounded to the nearest.
-fn decimal(whole: &str, fraction: Option<&str>, num: u128, den: u128) -> Result<u128, &'static str> {
+fn decimal(whole: &str, fraction: Option<&str>, num: u128, den: u128) -> Result<u128, Error> {
 	let (places, fraction) = match fraction {
 		Some(fraction) => (fraction.len() as u32, integer(fraction)?),
 		None => (0, 0),
@@ -511,30 +536,30 @@ fn decimal(whole: &str, fraction: Option<&str>, num: u128, den: u128) -> Result<
 		.checked_pow(places)
 		.and_then(|scale| integer(whole).ok()?.checked_mul(scale))
 		.and_then(|value| value.checked_add(fraction))
-		.ok_or("invalid TTML time expression")?;
+		.ok_or(Error::Invalid("invalid TTML time expression"))?;
 	decimal_ratio(mantissa, places, num, den)
 }
 
 /// `mantissa / 10^places` times `num / den`, rounded to the nearest.
-fn decimal_ratio(mantissa: u128, places: u32, num: u128, den: u128) -> Result<u128, &'static str> {
+fn decimal_ratio(mantissa: u128, places: u32, num: u128, den: u128) -> Result<u128, Error> {
 	let den = 10u128
 		.checked_pow(places)
 		.and_then(|scale| scale.checked_mul(den))
-		.ok_or("TTML time overflow")?;
-	let product = mantissa.checked_mul(num).ok_or("TTML time overflow")?;
+		.ok_or(Error::Overflow)?;
+	let product = mantissa.checked_mul(num).ok_or(Error::Overflow)?;
 	Ok(product / den + u128::from(product % den >= den - den / 2))
 }
 
-fn integer(value: &str) -> Result<u128, &'static str> {
+fn integer(value: &str) -> Result<u128, Error> {
 	if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-		return Err("invalid TTML time expression");
+		return Err(Error::Invalid("invalid TTML time expression"));
 	}
-	value.parse().map_err(|_| "TTML time overflow")
+	value.parse().map_err(|_| Error::Overflow)
 }
 
-fn positive(value: &str) -> Result<u128, &'static str> {
+fn positive(value: &str) -> Result<u128, Error> {
 	match integer(value) {
-		Ok(0) | Err(_) => Err("invalid TTML timing parameter"),
+		Ok(0) | Err(_) => Err(Error::Invalid("invalid TTML timing parameter")),
 		Ok(value) => Ok(value),
 	}
 }

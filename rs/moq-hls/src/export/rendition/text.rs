@@ -26,7 +26,7 @@ use std::task::{Poll, ready};
 
 use bytes::Bytes;
 use moq_mux::container::Container as _;
-use moq_mux::container::text::{Cue, Decoder, Error as TextError};
+use moq_mux::container::text::{Cue, Decoder};
 
 use super::super::grid;
 use super::Rendition;
@@ -42,29 +42,17 @@ fn decode(decoder: &mut Decoder, frame: &moq_mux::container::Frame) -> Result<Ve
 	if frame.payload.is_empty() {
 		return match decoder.end(frame.timestamp) {
 			Ok(cue) => Ok(cue.into_iter().collect()),
-			Err(err) if unmappable(&err) => Err(moq_mux::Error::from(err).into()),
-			Err(err) => {
-				tracing::debug!(%err, "skipping a text frame that failed to decode");
-				Ok(Vec::new())
-			}
+			Err(err) => Err(moq_mux::Error::from(err).into()),
 		};
 	}
-	match decoder.decode(frame) {
-		Ok(cues) => Ok(cues),
-		Err(err) if unmappable(&err) => Err(moq_mux::Error::from(err).into()),
-		Err(err) => {
-			tracing::debug!(%err, "skipping a text frame that failed to decode");
+	match decoder.decode_lenient(frame) {
+		Ok(Some(cues)) => Ok(cues),
+		Ok(None) => {
+			tracing::debug!("skipping a text frame that failed to decode");
 			Ok(Vec::new())
 		}
+		Err(err) => Err(moq_mux::Error::from(err).into()),
 	}
-}
-
-/// A malformed payload can be ignored, but a timestamp outside HLS's representable range must
-/// fail the rendition.
-fn unmappable(error: &TextError) -> bool {
-	matches!(error, TextError::Overflow)
-		|| matches!(error, TextError::InvalidVtt(message) if message.contains("overflow"))
-		|| matches!(error, TextError::InvalidTtml(message) if message.contains("overflow"))
 }
 
 /// A time in nanoseconds, or `None` for a key without a timescale, which places nothing.

@@ -330,6 +330,21 @@ async fn subtitles_never_hold_back_the_video() {
 	);
 }
 
+/// Malformed text frames are skipped while later valid cues continue to export.
+#[tokio::test(start_paused = true)]
+async fn malformed_text_frames_do_not_fail_the_rendition() {
+	let mut live = Live::new(TextConfig::new(TextFormat::Vtt)).await;
+	live.text.write(text(500, "not WebVTT", true)).unwrap();
+	live.text
+		.write(text(500, "WEBVTT\n\n00:00.500 --> 00:01.500\nhello\n", false))
+		.unwrap();
+	live.video_through(0, 4_000);
+	let (_broadcaster, _video, subs) = live.serve().await;
+	listed(&subs, 0).await;
+	let segment = subs.listed_segment(0).await.unwrap().expect("segment 0");
+	assert_eq!(cues(&segment), [cue(500, 1_500, "hello")]);
+}
+
 /// Text that jumps far ahead of the media lists only the window behind it, rather than a row per
 /// segment of the gap.
 #[tokio::test(start_paused = true)]
