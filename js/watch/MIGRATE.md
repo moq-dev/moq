@@ -2,6 +2,14 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### Boolean attributes fail closed, and delay bounds require `delay="auto"`
+
+Boolean attributes now accept only bare presence, the attribute name, `true`, `1`, `false`, or `0`, with whitespace and case ignored. Values such as `"yes"`, `"no"`, `"on"`, `"off"`, and misspellings now suspend `<moq-watch>` until corrected or removed. Update generated markup to use a supported value, for example `muted="true"` or `muted="false"`.
+
+`delay-min` and `delay-max` are now rejected whenever an author-written bound appears with a non-`"auto"` `delay`, regardless of attribute order. Remove the bounds before setting a fixed delay, or assign `el.delay` so the element can clear its own reflected bounds.
+
 ## 0.6 -> 0.22
 
 ### `buffer` is `lookahead` ([#8057](https://github.com/moq-dev/moq/pull/8057), [#10716](https://github.com/moq-dev/moq/pull/10716))

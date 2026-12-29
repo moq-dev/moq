@@ -94,6 +94,38 @@ test("a corrected attribute resumes the element", async () => {
 	}
 });
 
+test("boolean attributes accept only explicit true and false forms and recover after invalid markup", async () => {
+	const el = new MoqPublish();
+	el.connectedCallback();
+	try {
+		for (const [name, read] of [
+			["muted", () => el.muted],
+			["stats", () => el.stats],
+		] as const) {
+			for (const [value, expected] of [
+				["", true],
+				[name, true],
+				[name.toUpperCase(), true],
+				["TRUE", true],
+				["1", true],
+				["false", false],
+				["0", false],
+			] as const) {
+				el.attributeChangedCallback(name, `old-${name}-${value}`, value);
+				expect(read()).toBe(expected);
+			}
+			for (const value of ["no", "off", "yes", "flase"]) {
+				expect(() => el.attributeChangedCallback(name, "0", value)).toThrow(`invalid ${name}`);
+				expect(el.connection.enabled.peek()).toBe(false);
+				el.attributeChangedCallback(name, value, "0");
+				expect(el.connection.enabled.peek()).toBe(true);
+			}
+		}
+	} finally {
+		el.close();
+	}
+});
+
 // A page's explicit disable wins: correcting a refused attribute must not turn the element back on.
 test("an explicit disable survives an invalid attribute being corrected", async () => {
 	const el = new MoqPublish();

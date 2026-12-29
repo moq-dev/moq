@@ -88,6 +88,43 @@ test("only an explicit DVR mode starts in history", () => {
 	expect(() => parseMode("")).toThrow("mode");
 });
 
+test("boolean attributes accept only explicit true and false forms and recover after invalid markup", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	el.connectedCallback();
+	try {
+		const attributes = [
+			["paused", () => el.paused],
+			["muted", () => el.muted],
+			["follow", () => el.follow],
+		] as const;
+		for (const [name, read] of attributes) {
+			const valid: [string, boolean][] = [
+				["", true],
+				[name, true],
+				[name.toUpperCase(), true],
+				["TRUE", true],
+				["1", true],
+				["false", false],
+				["0", false],
+			];
+			for (const [value, expected] of valid) {
+				el.attributeChangedCallback(name, `old-${name}-${value}`, value);
+				expect(read()).toBe(expected);
+			}
+			for (const value of ["no", "off", "yes", "flase"]) {
+				expect(() => el.attributeChangedCallback(name, "0", value)).toThrow(`invalid ${name}`);
+				expect(el.connection.enabled.peek()).toBe(false);
+				el.attributeChangedCallback(name, value, "0");
+				expect(el.connection.enabled.peek()).toBe(true);
+			}
+		}
+	} finally {
+		el.close();
+	}
+});
+
 test("mode and archive are attributes like any other, shared with the controls", async () => {
 	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
@@ -142,11 +179,24 @@ test("bounded delay properties and attributes use separate duration attributes",
 		expect(reflected).toContainEqual(["delay-min", "100ms"]);
 		expect(reflected).toContainEqual(["delay-max", "500ms"]);
 
+		// Element-reflected bounds may be cleared when markup switches to a fixed delay.
+		attributes.set("delay", "instant");
+		el.attributeChangedCallback("delay", "auto", "instant");
+		expect(el.delay as unknown).toBe("instant");
+		expect(reflected).toContainEqual(["delay-min", null]);
+		expect(reflected).toContainEqual(["delay-max", null]);
+		el.delay = { min, max };
+		await yieldNow();
+
 		attributes.set("delay-min", "250ms");
 		el.attributeChangedCallback("delay-min", "100ms", "250ms");
 		expect(el.delay).toEqual({ min: Duration.millis(250), max });
 		attributes.set("delay", "instant");
-		el.attributeChangedCallback("delay", "auto", "instant");
+		expect(() => el.attributeChangedCallback("delay", "auto", "instant")).toThrow('only when delay is "auto"');
+		attributes.delete("delay-min");
+		el.attributeChangedCallback("delay-min", "250ms", null);
+		attributes.delete("delay-max");
+		el.attributeChangedCallback("delay-max", "500ms", null);
 		expect(el.delay as unknown).toBe("instant");
 		await yieldNow();
 		expect(reflected).toContainEqual(["delay-min", null]);
@@ -174,7 +224,65 @@ test("bounded delay properties and attributes use separate duration attributes",
 		expect(removed).toEqual({ min: Duration.millis(300), max: Duration.millis(500) });
 
 		attributes.set("delay", "instant");
-		el.attributeChangedCallback("delay", null, "instant");
+		expect(() => el.attributeChangedCallback("delay", null, "instant")).toThrow('only when delay is "auto"');
+		attributes.delete("delay-min");
+		expect(() => el.attributeChangedCallback("delay-min", "300ms", null)).toThrow('only when delay is "auto"');
+		attributes.delete("delay-max");
+		el.attributeChangedCallback("delay-max", "500ms", null);
+
+		// Author-written bounds conflict with a fixed delay regardless of attribute order.
+		for (const [delay, bound] of [["200ms", "delay-min"] as const, ["instant", "delay-max"] as const]) {
+			const first = new MoqWatch();
+			const firstAttributes = new Map<string, string>();
+			first.getAttribute = (name) => firstAttributes.get(name) ?? null;
+			first.setAttribute = (name, value) => void firstAttributes.set(name, value);
+			first.removeAttribute = (name) => void firstAttributes.delete(name);
+			try {
+				firstAttributes.set(bound, bound === "delay-min" ? "100ms" : "300ms");
+				firstAttributes.set("delay", delay);
+				const firstValue = firstAttributes.get(bound);
+				expect(firstValue).toBeDefined();
+				expect(() => first.attributeChangedCallback(bound, null, firstValue ?? "")).toThrow(
+					'only when delay is "auto"',
+				);
+			} finally {
+				first.close();
+			}
+
+			const second = new MoqWatch();
+			const secondAttributes = new Map<string, string>();
+			second.getAttribute = (name) => secondAttributes.get(name) ?? null;
+			second.setAttribute = (name, value) => void secondAttributes.set(name, value);
+			second.removeAttribute = (name) => void secondAttributes.delete(name);
+			try {
+				secondAttributes.set("delay", delay);
+				second.attributeChangedCallback("delay", null, delay);
+				secondAttributes.set(bound, bound === "delay-min" ? "100ms" : "300ms");
+				const secondValue = secondAttributes.get(bound);
+				expect(secondValue).toBeDefined();
+				expect(() => second.attributeChangedCallback(bound, null, secondValue ?? "")).toThrow(
+					'only when delay is "auto"',
+				);
+			} finally {
+				second.close();
+			}
+		}
+
+		// Canonicalizing a page-written seconds bound must not turn it into reflected state.
+		const seconds = new MoqWatch();
+		const secondsAttributes = new Map<string, string>();
+		seconds.getAttribute = (name) => secondsAttributes.get(name) ?? null;
+		seconds.setAttribute = (name, value) => void secondsAttributes.set(name, value);
+		seconds.removeAttribute = (name) => void secondsAttributes.delete(name);
+		try {
+			secondsAttributes.set("delay-max", "2s");
+			seconds.attributeChangedCallback("delay-max", null, "2s");
+			expect(secondsAttributes.get("delay-max")).toBe("2000ms");
+			secondsAttributes.set("delay", "200ms");
+			expect(() => seconds.attributeChangedCallback("delay", null, "200ms")).toThrow('only when delay is "auto"');
+		} finally {
+			seconds.close();
+		}
 
 		// Bounds written before a fixed delay switches to auto stay pending instead of being erased.
 		attributes.set("delay", "300ms");
@@ -187,6 +295,9 @@ test("bounded delay properties and attributes use separate duration attributes",
 
 		// The property setter composes the same pending bound attributes.
 		attributes.set("delay", "300ms");
+		expect(() => el.attributeChangedCallback("delay", "auto", "300ms")).toThrow('only when delay is "auto"');
+		attributes.delete("delay-max");
+		el.attributeChangedCallback("delay-max", "250ms", null);
 		el.attributeChangedCallback("delay", "auto", "300ms");
 		attributes.set("delay-max", "250ms");
 		expect(() => el.attributeChangedCallback("delay-max", null, "250ms")).toThrow('only when delay is "auto"');

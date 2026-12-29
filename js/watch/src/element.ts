@@ -180,14 +180,15 @@ export function parseCatalogFormat(value: string | null): CatalogFormat | undefi
 }
 
 /**
- * Parse a boolean attribute: absent uses `defaultValue`, bare presence is true, and an explicit
- * `"false"`/`"0"` is false. Presence alone can't express false, and attributes that default to
- * true (`follow`) need to, so every boolean attribute accepts the explicit form.
+ * Parse a boolean attribute: absent uses `defaultValue`, and only the attribute name, bare
+ * presence, or an explicit true/false form is accepted.
  */
-function parseBoolean(value: string | null, defaultValue: boolean): boolean {
+function parseBoolean(name: string, value: string | null, defaultValue: boolean): boolean {
 	if (value === null) return defaultValue;
 	const normalized = value.trim().toLowerCase();
-	return normalized !== "false" && normalized !== "0";
+	if (normalized === "" || normalized === name || normalized === "true" || normalized === "1") return true;
+	if (normalized === "false" || normalized === "0") return false;
+	throw invalidAttribute(name, value, '"" (present), "true", "false", "1", or "0"');
 }
 
 // Rules on the shadow host lose to any page CSS, layered or not, unlike an inline style. They also beat
@@ -347,6 +348,9 @@ export default class MoqWatch extends HTMLElement {
 	#closed = false;
 	// Each mirrored attribute's value as the property currently formats it.
 	#mirrors = new Map<Attribute, () => string | undefined>();
+	// Values written by the element for delay bounds. A matching callback is reflection; a different
+	// callback is page-authored and must participate in delay conflict validation.
+	#reflectedDelayBounds = new Map<"delay-min" | "delay-max", string | null>();
 
 	constructor() {
 		super();
@@ -569,6 +573,9 @@ export default class MoqWatch extends HTMLElement {
 	/** Called by the browser when an observed attribute changes. */
 	attributeChangedCallback(name: (typeof OBSERVED)[number], oldValue: string | null, newValue: string | null) {
 		if (oldValue === newValue) return;
+		if (name === "delay-min" || name === "delay-max") {
+			if (this.#reflectedDelayBounds.get(name) !== newValue) this.#reflectedDelayBounds.delete(name);
+		}
 		// Our own reflection, or a value the property already holds. Reflecting drains the element's
 		// queued callbacks (such as other attributes during upgrade), so this compares values rather
 		// than skipping every callback while a reflection runs.
@@ -584,15 +591,15 @@ export default class MoqWatch extends HTMLElement {
 			if (name === "url") this.url = parseUrl(newValue);
 			else if (name === "versions") this.versions = parseVersions(newValue);
 			else if (name === "name") this.name = newValue ?? "";
-			else if (name === "paused") this.paused = parseBoolean(newValue, false);
+			else if (name === "paused") this.paused = parseBoolean(name, newValue, false);
 			else if (name === "volume") this.volume = parseVolume(newValue);
 			else if (name === "speed") this.speed = parseSpeed(newValue);
-			else if (name === "muted") this.muted = parseBoolean(newValue, false);
+			else if (name === "muted") this.muted = parseBoolean(name, newValue, false);
 			else if (name === "visible") this.visible = parseVisible(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
-			else if (name === "follow") this.follow = parseBoolean(newValue, true);
+			else if (name === "follow") this.follow = parseBoolean(name, newValue, true);
 			else if (name === "mode") this.mode = parseMode(newValue);
 			else if (name === "archive") this.archive = newValue || undefined;
 			else if (name === "delay" || name === "delay-min" || name === "delay-max") this.#setDelayAttributes(name);
@@ -643,6 +650,16 @@ export default class MoqWatch extends HTMLElement {
 
 	#reflect(name: Attribute, value: string | undefined) {
 		if (this.#invalid.peek().has(name)) return;
+		if (name === "delay-min" || name === "delay-max") {
+			const current = this.getAttribute(name);
+			const next = value ?? null;
+			const canonicalizesAuthorValue =
+				current !== null &&
+				value !== undefined &&
+				!this.#reflectedDelayBounds.has(name) &&
+				parseDuration(current)?.asMillis() === parseDuration(value)?.asMillis();
+			if (current !== next && !canonicalizesAuthorValue) this.#reflectedDelayBounds.set(name, next);
+		}
 		if (value === undefined) this.removeAttribute(name);
 		else if (this.getAttribute(name) !== value) this.setAttribute(name, value);
 	}
@@ -864,10 +881,14 @@ export default class MoqWatch extends HTMLElement {
 			const delay = parseDelay(this.getAttribute("delay"));
 			const min = parseDelayBound("delay-min", this.getAttribute("delay-min"));
 			const max = parseDelayBound("delay-max", this.getAttribute("delay-max"));
+			const reflectedMin = this.#reflectedDelayBounds.get("delay-min");
+			const reflectedMax = this.#reflectedDelayBounds.get("delay-max");
+			const hasAuthorBound =
+				(min !== undefined && reflectedMin !== this.getAttribute("delay-min")) ||
+				(max !== undefined && reflectedMax !== this.getAttribute("delay-max"));
 			if (
-				(name === "delay-min" || name === "delay-max") &&
-				this.getAttribute(name) !== null &&
-				!isAutoDelay(delay)
+				!isAutoDelay(delay) &&
+				(hasAuthorBound || ((name === "delay-min" || name === "delay-max") && this.getAttribute(name) !== null))
 			) {
 				throw new Error('only when delay is "auto"');
 			}
