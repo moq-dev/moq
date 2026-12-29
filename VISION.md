@@ -26,6 +26,7 @@ Calls, broadcasts, telemetry, AI turns, and state are one problem: named streams
 - **No internet P2P**: LAN P2P belongs; internet traffic uses relays so it fans out.
 - **No relay business logic**: Never parse codecs, inspect payloads, or break E2EE.
 - **No special client/relay divide**: Clients and relays should not be special and should operate the same way; avoid client-only or relay-only protocol rules and invariants where uniform behavior works.
+- **No head-of-line blocking (stream everything, never block)**: Every group travels on its own unidirectional stream and frames forward as they arrive, whether live, cached, or historical; never serialize groups onto one stream, buffer a whole group before forwarding, or hold back ready data behind a slow or missing neighbor, except where a published or IETF wire version requires otherwise. Bound concurrency with transport flow control, not protocol-imposed ordering.
 - **No mutable sync or wildcards**: Immutable by identity only: no CRDTs, cache invalidation, or wildcard grants.
 - **No N:M push flooding**: Push is N:1 anycast; fan-out pairs N:1 push with 1:N pull.
 - **No DRM or legacy-TV baggage**: Keep DRM on an existing HLS stack; legacy players use `moq export hls`.

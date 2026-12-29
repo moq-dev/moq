@@ -13,8 +13,8 @@ CLI/config/env, Cargo feature/crate-graph, binding, and wire/catalog changes:
   `remove-deprecated-apis`.
 - **Wave 1 (Core Model, Wire, & Relay/Auth/Tokio)**: `moq-auth-rattle/*`
   (standalone `snek-v0.2.0` + foundation crates), `moq-net-redesign/*` (clean-slate
-  native-Rattle `moq-net` + `moq-wire*` + `moq-lite-08` split `SUBSCRIBE`/`FETCH`
-  redesign across Rust and JS), `origin-scope/*` (with settled `origin::View`,
+  native-Rattle `moq-net` + `moq-wire*` + `moq-lite-08` unified streaming
+  `SUBSCRIBE` redesign across Rust and JS), `origin-scope/*` (with settled `origin::View`,
   listing options, `RouteMeta`, and route-drop closes broadcast),
   `routes-start-hidden` (compile-time visible), `group-finish-end`,
   `track-finish-unification`, `timestamp-explicit-epochs`, `kixel-net/*`
@@ -61,7 +61,7 @@ Opened 2026-12-28 (maintainer, `0.23` audit & roadmap plan):
   `moq-net-bounded-groups-spike`, `moq-wire-crate`, and `0.24`
   `rattle-sansio-sessions` / SPMC / route / cache-sharding quests with
   [moq-net-redesign](/quest/0.23/moq-net-redesign/README.md) (clean-slate native
-  Rattle `moq-net` + `moq-lite-08` split `SUBSCRIBE`/`FETCH` redesign for
+  Rattle `moq-net` + `moq-lite-08` unified streaming `SUBSCRIBE` redesign for
   `0.23`, keeping `moq-auth-rattle/{rs,js}-cutover.md` in
   [0.24](/quest/0.24/moq-auth-rattle/README.md)).
 - ✅ Completed the `0.22.x` -> `0.23.0` API audit at `origin/main`
