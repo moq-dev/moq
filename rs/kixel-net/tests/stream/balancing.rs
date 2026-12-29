@@ -11,7 +11,7 @@ use kixel_net::{
 	transport::poll::{RecvStream as _, SendStream as _},
 };
 
-use crate::support::*;
+use crate::stream::support::*;
 
 /// Accept at `svc` as `name`.
 fn serve(switch: &Switch, name: &str) -> Acceptor {

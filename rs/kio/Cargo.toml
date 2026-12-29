@@ -19,9 +19,6 @@ include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md", "/MIGRAT
 features = ["runtime", "manual", "sim", "model", "serde"]
 
 # Compile-fail fixtures are loaded by trybuild.
-[package.metadata.cargo-shear]
-ignored-paths = ["macros/tests/ui/*.rs"]
-
 [features]
 # Lean by default: without `runtime`, the clock compiles no host timer backend.
 default = []

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "moq-shaper"
 description = "Media over QUIC - Seeded userspace UDP impairment for tests"
 authors = ["Luke Curley <kixelated@gmail.com>"]
@@ -37,11 +38,15 @@ usage-rs = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# A real WebRTC session through the shaper (tests/webrtc.rs), on rind's crypto.
+# A real WebRTC session through the shaper (tests/integration/webrtc.rs), on rind's crypto.
 rind-str0m = { workspace = true }
 str0m = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack = { path = "../workspace-hack" }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
 
 [lints]
 workspace = true

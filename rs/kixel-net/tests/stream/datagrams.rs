@@ -17,7 +17,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::{HOP, dial, identity, path, prefixes, settle, who};
+use crate::stream::support::{HOP, dial, identity, path, prefixes, settle, who};
 
 fn switch(id: Option<u64>) -> Switch {
 	let (switch, timers) = Switch::new(id.map(|id| NodeId::new(id).unwrap()), now());

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "moq-mux"
 description = "Media muxers and demuxers for MoQ"
 authors = ["Luke Curley <kixelated@gmail.com>"]
@@ -132,6 +133,26 @@ harness = false
 [[bench]]
 name = "parameter_sets"
 harness = false
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[[test]]
+name = "catalog"
+path = "tests/catalog/main.rs"
+
+[[test]]
+name = "fmp4"
+path = "tests/fmp4/main.rs"
+
+[[test]]
+name = "mkv_flv"
+path = "tests/mkv_flv/main.rs"
+
+[[test]]
+name = "ts"
+path = "tests/ts/main.rs"
 
 [lints]
 workspace = true

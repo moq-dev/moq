@@ -7,7 +7,7 @@ use kixel_net::{
 	route::relay::Edit,
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 /// The work of a link is under way from the first thing started until the last one ends, whichever
 /// handle counted it, and whoever waits hears of the end.

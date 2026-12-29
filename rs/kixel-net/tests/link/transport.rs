@@ -21,7 +21,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 fn on(node: &Node) -> Attach {
 	Attach::new(node.clone())

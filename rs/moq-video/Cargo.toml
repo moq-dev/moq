@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "moq-video"
 description = "Native video capture/encoding/decoding for Media over QUIC"
 authors = ["Luke Curley <kixelated@gmail.com>"]
@@ -510,6 +511,10 @@ required-features = ["capture"]
 name = "exclude_self"
 harness = false
 required-features = ["capture"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
 
 [[bench]]
 name = "convert"

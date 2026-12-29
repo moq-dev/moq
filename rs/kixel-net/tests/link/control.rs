@@ -7,7 +7,7 @@ use kixel_net::{
 	transport::memory,
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 /// GOAWAY tells the peer where to go and how long it has, and the deadline closes the link.
 #[test]

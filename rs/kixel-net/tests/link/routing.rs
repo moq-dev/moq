@@ -9,7 +9,7 @@ use kixel_net::{
 };
 use std::task::Poll;
 
-use crate::support::*;
+use crate::link::support::*;
 
 fn relay(id: u64, node: &Node) -> Config {
 	Config::new()

@@ -219,6 +219,6 @@ harness catches that from the report: hold the impaired direction's `up.bytes` o
 media bytes it measured being sent that way. A WebRTC session stays on the shaper when the peer behind
 it advertises the shaper's listen address as its candidate and never learns the other peer's own
 address: the other peer's SDP carries no host candidate, so the peer behind the shaper sees it only as
-the peer-reflexive address its checks arrive from, the shaper's (`tests/webrtc.rs`). Keep the name, the
+the peer-reflexive address its checks arrive from, the shaper's (`tests/integration/webrtc.rs`). Keep the name, the
 seed and the counters with the run's artifacts: the seed is what turns a failing run into one that can
 be looked at again.

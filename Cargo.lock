@@ -9553,7 +9553,6 @@ dependencies = [
  "moq-watch",
  "moq-webrtc",
  "qmux 0.8.7",
- "wgpu",
 ]
 
 [[package]]

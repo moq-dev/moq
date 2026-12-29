@@ -11,7 +11,7 @@ use kixel_net::{
 	transport::memory::Session,
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 fn prefix(path: &str) -> Prefixes {
 	Prefixes::from(path.parse::<kixel_net::Prefix>().unwrap())

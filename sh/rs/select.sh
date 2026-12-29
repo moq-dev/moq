@@ -385,7 +385,8 @@ case "$action" in
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).
         if [[ "$fail" -eq 0 && "$action" == lint ]] && seeded libmoq; then just rs c-tests --syntax || fail=1; fi
-        # moq-cli's media tasks are behind `play`; only check-test runs tests.
+        # moq-cli's media tasks are behind `play`; run their dedicated player and
+        # renderer tests after the shared test build when the crate is selected.
         if [[ "$fail" -eq 0 && "$action" == check-test ]] && wants moq-cli; then just rs play || fail=1; fi
         # kuic's suite again on the many-path route, matched as a whole name, since `wants` takes
         # `kuic-sock` for kuic.
@@ -406,7 +407,9 @@ case "$action" in
             if [[ "$action" == sweep ]]; then build+=(--exclude moq-gst); fi
         else
             # Unify features even on transitive workspace dependencies. The
-            # unifier has no test target, so only selected tests are linked.
+            # unifier has no test target, so only selected tests are linked. Keep
+            # moq-cli/play out of this shared build because just rs play enables
+            # its wgpu/winit stack in a dedicated lane.
             build+=(--package workspace-features)
             for name in $names; do features+=("workspace-features/$name"); done
         fi
@@ -439,6 +442,9 @@ case "$action" in
             run=(--no-tests=pass -E "$filter")
         fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
+        # Run the isolated player and renderer tests after the shared build so
+        # `play` coverage remains in the merge gate without enlarging it.
+        if wants '(moq-cli|moq-video)'; then just rs play || exit 1; fi
         # The merge gate's default test run covers the pinned corpus under FIFO. Replay it once
         # under the schedule and seed that exposed the schedule-dependent cache-oracle bugs too.
         if wants moq-net; then

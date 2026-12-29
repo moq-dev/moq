@@ -17,7 +17,7 @@ import parallel_tests
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE_FEATURES = (
     "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback "
-    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264"
+    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/openh264"
 )
 
 
@@ -525,6 +525,8 @@ class SelectTest(unittest.TestCase):
     def test_only_selected_packages_and_the_unifier_are_built(self):
         (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
         self.assertIn(f" --features {DEVICE_FEATURES} ", full)
+        self.assertIn("rs play", self.selected("rs/moq-cli/src/main.rs", action="test"))
+        self.assertIn("rs play", self.selected("rs/moq-video/src/render/color/tests.rs", action="test"))
         for path, crates in (
             ("rs/moq-audio/src/lib.rs", {"moq-audio", "moq-cli"}),
             ("rs/moq-transcode/src/lib.rs", {"moq-transcode", "moq-cli"}),
@@ -565,13 +567,13 @@ class SelectTest(unittest.TestCase):
         self.assertNotIn("runtime_uring", random)
 
     def test_moq_net_tests_replay_cache_oracle_under_random_schedule(self):
-        calls = self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True)
+        calls = test_calls(self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True))
         self.assertEqual(len(calls), 3)
         self.assertTrue(calls[1].endswith("test(/^cache_oracle::found_bugs_stay_fixed::/)"))
         self.assertTrue(calls[2].endswith("test(=route_change::outage_tail_seed_36)"))
 
     def test_non_moq_net_tests_skip_cache_oracle_replay(self):
-        calls = self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True)
+        calls = test_calls(self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True))
         self.assertEqual(len(calls), 1)
 
     def test_kuic_many_reruns_the_test_build(self):
@@ -760,7 +762,7 @@ class SelectTest(unittest.TestCase):
     def test_io_uring_changes_test_the_relay(self):
         for path in ("rs/moq-uring/src/lib.rs", "rs/moq-relay/src/lib.rs"):
             with self.subTest(path=path):
-                calls = self.selected(path, action="test")
+                calls = test_calls(self.selected(path, action="test"))
                 self.assertEqual(len(calls), 1, calls)
                 self.assertIn("moq-relay", tested(calls[0]))
 
@@ -1067,7 +1069,7 @@ class SelectTest(unittest.TestCase):
     def test_a_nested_crate_owns_its_files(self):
         # kio-macros sits at rs/kio/macros, inside kio's directory.
         self.assertTrue({"kio-macros", "kio", "moq-net"} <= self.selected_crates("rs/kio/macros/src/lib.rs"))
-        for path in ("rs/kio/macros/tests/ui.rs", "rs/kio/macros/tests/ui/added.rs"):
+        for path in ("rs/kio/macros/tests/integration/ui.rs", "rs/kio/macros/tests/ui/added.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected_crates(path), {"kio-macros"})
 

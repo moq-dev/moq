@@ -99,11 +99,8 @@ name = "interop-server"
 required-features = ["native"]
 
 [[test]]
-name = "interop"
-required-features = ["native"]
-
-[[test]]
-name = "tcp"
+name = "integration"
+path = "tests/integration/main.rs"
 required-features = ["native"]
 
 [[bench]]

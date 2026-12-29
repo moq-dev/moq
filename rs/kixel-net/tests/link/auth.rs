@@ -8,7 +8,7 @@ use kixel_net::{
 	transport::memory,
 };
 
-use crate::support::*;
+use crate::link::support::*;
 
 fn credential(text: &str) -> Credential {
 	Credential::new(text.as_bytes().to_vec()).unwrap()

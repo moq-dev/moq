@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "kongest"
 description = "QUIC congestion controllers for Media over QUIC"
 version = "0.1.5"
@@ -32,6 +33,10 @@ cpu-time = "1.0.0"
 kio = { path = "../kio", features = ["runtime"] }
 stats_alloc = "0.1.10"
 workspace-hack = { path = "../workspace-hack" }
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
 
 # Kani builds the same sources as the transport. Keep the workspace's clippy lints.
 [lints.rust]

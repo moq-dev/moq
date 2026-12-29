@@ -13,7 +13,7 @@ Follow the [epic's rules](/quest/0.24/strict-tests/README.md).
 - **Own process**: `provider.rs`'s `the_installed_provider_runs_every_primitive`, `tcp::tests::tls_runs_on_a_provider_without_quic` and `mdns::tests::a_stolen_proof_does_not_transfer` install a process-wide provider or need a fresh one. Pass the provider to the endpoint. Where the process default is what the test covers, use the helper from [the isolation quest](/quest/0.24/strict-tests/isolation.md), or add it here if this lands first.
 - **Files**: `src/server.rs` and `src/server/test.rs` put sockets and certificates in `/tmp`.
 - **`qmux`**: `pacing::test::tcp_publisher_stalls…` waits out real pacing, so pace on the clock.
-- **`moq-shaper`**: `tests/cli.rs` waits for a 100 ms report interval and `tests/webrtc.rs` runs a session through real delays. Drive the shaper in process on a `Manual` clock, with the loop that prints a line each `--report-interval`, and leave the CLI test the report it writes on exit.
+- **`moq-shaper`**: `tests/integration/cli.rs` waits for a 100 ms report interval and `tests/integration/webrtc.rs` runs a session through real delays. Drive the shaper in process on a `Manual` clock, with the loop that prints a line each `--report-interval`, and leave the CLI test the report it writes on exit.
 - **macOS**: `src/mdns.rs` has more failures there.
 
 Public API: none. Wire: none.

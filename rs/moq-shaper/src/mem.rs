@@ -2,7 +2,7 @@
 //! on a paused clock. A paused clock jumps to the next timer whenever the
 //! runtime idles, which would fire timeouts and steps while a real datagram
 //! sat in the kernel; a datagram here is delivered inside the runtime, so the
-//! clock only moves once nothing is in flight. `tests/cli.rs` covers real sockets.
+//! clock only moves once nothing is in flight. `tests/integration/cli.rs` covers real sockets.
 
 use std::{
 	collections::HashMap,
@@ -36,7 +36,7 @@ pub async fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
 	UdpSocket::bind(addr).await
 }
 
-/// The queue here is unbounded, so it never drops. `tests/socket.rs` covers real drops.
+/// The queue here is unbounded, so it never drops. `tests/integration/socket.rs` covers real drops.
 pub fn drops(_socket: &UdpSocket) -> Option<u64> {
 	Some(0)
 }

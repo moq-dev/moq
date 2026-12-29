@@ -14,7 +14,7 @@ use kixel_net::{
 	},
 };
 
-use crate::support::{World, edge, noop};
+use crate::link::support::{World, edge, noop};
 
 /// Bytes a session's streams may still write between them, `None` without limit.
 type Credit = kio::Shared<Option<usize>>;

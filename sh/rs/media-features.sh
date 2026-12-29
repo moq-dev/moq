@@ -59,7 +59,7 @@ run cargo nextest run --locked -p moq-video --no-default-features --features kod
 
 # Build each capture API in isolation, including the legacy umbrella feature.
 for feature in capture-camera capture-screen capture; do
-    run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test capture
+    run cargo nextest run --locked -p moq-video --no-default-features --features "$feature" --test integration -E 'test(/^capture::/)'
 done
 camera=$(tree -p moq-video --no-default-features --features capture-camera)
 screen=$(tree -p moq-video --no-default-features --features capture-screen)
