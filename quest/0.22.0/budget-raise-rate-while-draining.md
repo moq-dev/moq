@@ -12,11 +12,11 @@ Decided 2026-12-25 (maintainer, closing [moq-dev/moq#13867](https://github.com/m
 
 Decided 2026-12-25 (maintainer): ✅ reset the queued video group on uplink drop and restart on a keyframe (rejected: capping how much video can queue beforehand).
 
-Decided 2026-12-29 (maintainer, closing [moq-dev/moq#14302](https://github.com/moq-dev/moq/pull/14302)): ✅ replan around the source of the excess keyframes first. Investigate why `video/mid` emits about 7–7.5 keyframes/s before the uplink drop, then redesign the draining or reset fix around that root cause (rejected: raising the budget rate while draining without explaining the keyframe burst).
+Decided 2026-12-29 (maintainer, closing [moq-dev/moq#14302](https://github.com/moq-dev/moq/pull/14302)): ✅ the queued-group reset was measured and is superseded pending investigation of the source of the excess keyframes. First investigate why `video/mid` emits about 7–7.5 keyframes/s before the uplink drop, then redesign the draining or reset fix around that root cause (rejected: raising the budget rate while draining without explaining the keyframe burst).
 
 ### What #14302 measured
 
-The closed PR's quiet three-seed `cellular-step` run on `fedora` measured a mean longest freeze of 2.06 s, versus 2.02 s on `main` and the 1.35 s pre-#13496 target. Time frozen was 38.6% versus 32.2% on `main`, and frames received were 59.5% versus 66.0%. Captures are in `/home/kixelated/.t3/worktrees/bench/pr14302/out`. The run confirms that the previous budget-raise approach did not recover the target, while the pre-drop `video/mid` keyframe rate needs explanation before choosing the next fix.
+The closed PR's queued-group-reset branch and quiet three-seed `cellular-step` run on `fedora` measured a mean longest freeze of 2.06 s, versus 2.02 s on `main` and the 1.35 s pre-#13496 target. Time frozen was 38.6% versus 32.2% on `main`, and frames received were 59.5% versus 66.0%. Captures are in `/home/kixelated/.t3/worktrees/bench/pr14302/out`. The run confirms that the queued-group reset alone did not recover the target, while the pre-drop `video/mid` keyframe rate needs explanation before choosing the next fix.
 
 ### What #13867 measured
 
