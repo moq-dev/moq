@@ -244,7 +244,7 @@ test("a private connection still exposes an allocator", async () => {
 	const connection = new Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	try {
 		await waitUntil(() => connection.status.peek() === "connected");

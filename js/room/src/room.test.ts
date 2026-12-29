@@ -194,7 +194,7 @@ function dial(relay: Net.Origin.Producer, leaving: number[] = []) {
 	const connection = new Net.Connection({
 		url,
 		share: false,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
 	});
 	onTestFinished(() => connection.close());

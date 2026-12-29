@@ -147,7 +147,7 @@ test("handover() moves a reader to the successor session without losing a frame"
 	const consume = new OriginProducer();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		consume,
 		// Long, so the predecessor closing shows its readers moved rather than its window ending.
@@ -209,7 +209,7 @@ test("handover() moves a reader to the successor session without losing a frame"
 test("handover() during a dial hands over once that session serves, and calls coalesce", async () => {
 	const clock = manual();
 	const { dials } = relay();
-	const reload = new Reload({ url, websocket: { enabled: false }, versions: [Lite.ALPN_07], goaway: { handover } });
+	const reload = new Reload({ url, websocket: false, versions: [Lite.ALPN_07], goaway: { handover } });
 	try {
 		// Asked twice while the first dial is under way: one handover follows it.
 		await elapse(clock, () => dials.length === 1);
@@ -240,7 +240,7 @@ test("handover() during a dial that then fails is met by the next dial", async (
 		return client;
 	};
 	globalThis.WebTransport = stub as typeof WebTransport;
-	const reload = new Reload({ url, websocket: { enabled: false }, versions: [Lite.ALPN_07], goaway: { handover } });
+	const reload = new Reload({ url, websocket: false, versions: [Lite.ALPN_07], goaway: { handover } });
 	try {
 		await elapse(clock, () => reload.established.peek() !== undefined);
 		dials[0]?.server.close();
@@ -260,7 +260,7 @@ test("handover() while a predecessor still drains waits until it is gone", async
 	const { dials } = relay({ serving: (dial) => (dial === 0 ? served : new OriginProducer()) });
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		goaway: { handover: Duration.secs(5) },
 	});
@@ -294,7 +294,7 @@ test("a predecessor serving again after its synced successor closed is not retir
 	const { dials } = relay({ serving: (dial) => (dial === 0 ? served : new OriginProducer()) });
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		goaway: { handover: Duration.secs(5) },
 	});
@@ -337,7 +337,7 @@ test("a successor that closes stops the window of the session we left", async ()
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		goaway: { handover: Duration.secs(5) },
 	});
@@ -383,7 +383,7 @@ for (const [version, protocol, timeout] of [
 		const window = Duration.secs(5);
 		const reload = new Reload({
 			url,
-			websocket: { enabled: false },
+			websocket: false,
 			versions: [version],
 			goaway: { handover: window },
 		});
@@ -433,7 +433,7 @@ test("a drained session nothing replaces ends once the redials give up", async (
 	const timeout = Duration.secs(20);
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { timeout },
 		goaway: { handover: Duration.secs(1) },
 	});
@@ -464,7 +464,7 @@ test("the peer's deadline ends a drained session within its replacement's window
 	});
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: ["moq-transport-22"],
 		goaway: { handover: Duration.secs(5) },
 	});
@@ -489,7 +489,7 @@ test("a broadcast on both sessions that nobody reads shows no end across a hando
 	const { dials, origin } = relay();
 	const route = origin.route(Path.from("cam"));
 	const consume = new OriginProducer();
-	const reload = new Reload({ url, websocket: { enabled: false }, versions: [Lite.ALPN_07], consume });
+	const reload = new Reload({ url, websocket: false, versions: [Lite.ALPN_07], consume });
 	const { kinds, stop } = watch(consume);
 	try {
 		await elapse(clock, () => kinds.length > 0);
@@ -517,7 +517,7 @@ test("an idle predecessor lasts its window where the version marks no initial se
 	const consume = new OriginProducer();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_04],
 		consume,
 		goaway: { handover: Duration.secs(5) },
@@ -561,7 +561,7 @@ for (const [version, protocol] of [
 		const watching = watch(seen);
 		const reload = new Reload({
 			url,
-			websocket: { enabled: false },
+			websocket: false,
 			versions: [version],
 			publish: publish.consume(),
 			goaway: { handover: Duration.secs(5) },
@@ -611,7 +611,7 @@ test("a predecessor stays until its successor's every token is answered", async 
 	const watching = watch(consume);
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		tokens: ["room/a", "room/b"],
 		consume,
@@ -678,7 +678,7 @@ test("a session whose grant widens owes what it now shows", async () => {
 test("handover() with no session and no dial does nothing", async () => {
 	const clock = manual();
 	const { dials } = relay();
-	const reload = new Reload({ url, websocket: { enabled: false }, enabled: false, versions: [Lite.ALPN_07] });
+	const reload = new Reload({ url, websocket: false, enabled: false, versions: [Lite.ALPN_07] });
 	try {
 		reload.handover();
 		reload.enabled.set(true);
@@ -695,7 +695,7 @@ test("a handover asked again right away waits out the backoff", async () => {
 	const { dials } = relay();
 	const reload = new Reload({
 		url,
-		websocket: { enabled: false },
+		websocket: false,
 		versions: [Lite.ALPN_07],
 		goaway: { handover },
 		backoff: { initial: Duration.secs(1), healthy: Duration.secs(10) },

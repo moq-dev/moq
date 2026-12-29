@@ -17,6 +17,7 @@ import {
 	type ConnectProps,
 	callerJwtConflicts,
 	establish,
+	fallbackUrl,
 	normalizeVersions,
 	Reached,
 	reachable,
@@ -501,7 +502,8 @@ export class Reload {
 		const given = props?.webtransport;
 		const webtransport = given && { ...given, serverCertificateHashes: given.serverCertificateHashes?.slice() };
 		this.#pinned =
-			(webtransport?.serverCertificateHashes?.length ?? 0) > 0 || webtransport?.serverCertificate !== undefined;
+			!!webtransport &&
+			((webtransport.serverCertificateHashes?.length ?? 0) > 0 || webtransport.serverCertificate !== undefined);
 		this.#dial = {
 			urlAuth: props?.urlAuth,
 			versions: normalizeVersions(props),
@@ -804,7 +806,8 @@ export class Reload {
 								url: dialing,
 								tokens: signed.tokens,
 								// A redirect names the relay; a fallback URL pinned for the old one does not follow.
-								websocket: this.#redirect.peek() ? { ...websocket, url: undefined } : websocket,
+								websocket:
+									this.#redirect.peek() && websocket ? { ...websocket, url: undefined } : websocket,
 								timeout: signed.left,
 								auth: this.auth,
 								viewers: this.viewers,
@@ -945,7 +948,7 @@ export class Reload {
 					current = undefined;
 					// A pinned WebSocket URL can win the race against the primary. Judge the
 					// redirect against that endpoint, not the primary we never reached.
-					const socket = this.#redirect.peek() ? undefined : this.#dial.websocket?.url;
+					const socket = this.#redirect.peek() ? undefined : fallbackUrl(this.#dial.websocket);
 					const at = dialed(dialing, connection.transport, socket);
 					const before = this.#redirect.peek();
 					if (!this.#migrate(connection, at, ended, reached !== undefined || handing)) {

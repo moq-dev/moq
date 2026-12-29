@@ -1,3 +1,5 @@
+import type { WebSocketProps, WebTransportProps } from "./connect.ts";
+
 const FIREFOX = /Firefox\/(\d+)/;
 
 /** Whether this browser is Firefox. @internal */
@@ -22,15 +24,15 @@ function webSocketOnly(url: URL): boolean {
 }
 
 /** Reject an impossible dial before requesting credentials or starting either transport. @internal */
-export function checkWebSocket(url: URL, options?: { enabled?: boolean }): void {
-	if (options?.enabled === false && webSocketOnly(url)) {
-		throw new Error(`WebSocket is disabled but required for ${url.protocol}// URLs`);
+export function checkWebSocket(url: URL, options?: false | WebSocketProps): void {
+	if (options === false && webSocketOnly(url)) {
+		throw new TypeError(`WebSocket is disabled but required for ${url.protocol}// URLs`);
 	}
 }
 
 /** Whether this dial can use WebTransport given the scheme, options and runtime. @internal */
-export function webTransportDialedFor(url: URL, options?: { enabled?: boolean }): boolean {
-	return !webSocketOnly(url) && options?.enabled !== false && isWebTransportSupported();
+export function webTransportDialedFor(url: URL, options?: false | WebTransportProps): boolean {
+	return !webSocketOnly(url) && options !== false && isWebTransportSupported();
 }
 
 /** Returns whether this runtime can connect with WebTransport. */

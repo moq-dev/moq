@@ -249,7 +249,7 @@ async function run(): Promise<void> {
 		url: new URL(url as string),
 		consume: origin,
 		...(values.version ? { versions: [values.version] } : {}),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	// The grant the relay sent, in the Rust client's `auth granted` shape, so the harness can
 	// check it against the token this cell minted.

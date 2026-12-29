@@ -123,7 +123,7 @@ async function change(tracks: Moq.Broadcast.Tracks): Promise<string> {
 const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect({
 	url: new URL(url),
-	websocket: { enabled: false },
+	websocket: false,
 	versions: [VERSION],
 	...(role === "publish" ? { publish: origin.consume() } : { consume: origin }),
 });

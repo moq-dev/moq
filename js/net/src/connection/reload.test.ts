@@ -138,7 +138,7 @@ function world({
 			dial.server.catch(() => {});
 		},
 		reload(props: ReloadProps = {}): Reload {
-			const reload = new Reload({ url, websocket: { enabled: false }, ...props });
+			const reload = new Reload({ url, websocket: false, ...props });
 			loops.push(reload);
 			return reload;
 		},
@@ -573,7 +573,7 @@ test("caller URL jwt is refused, while a GOAWAY redirect jwt is accepted with to
 		() =>
 			new Reload({
 				url: new URL("https://relay.example/room?jwt="),
-				websocket: { enabled: false },
+				websocket: false,
 				tokens: ["configured"],
 			}),
 	).toThrow(TypeError);
@@ -1078,7 +1078,7 @@ for (const scheme of ["ws", "wss"]) {
 		using net = world();
 		const tokens = net.own(new Dials());
 		const requests = spyOn(tokens, "request");
-		const reload = net.reload({ url: target, websocket: { enabled: false }, tokens });
+		const reload = net.reload({ url: target, websocket: false, tokens });
 		await net.clock.advance(Duration.ZERO);
 		expect(reload.error.peek()?.message).toContain("WebSocket is disabled");
 		expect(requests).not.toHaveBeenCalled();
@@ -1088,7 +1088,7 @@ for (const scheme of ["ws", "wss"]) {
 
 test("a redirect to a disabled WebSocket returns to the configured HTTPS relay", async () => {
 	using net = world();
-	const reload = net.reload({ websocket: { enabled: false }, backoff: constant(200) });
+	const reload = net.reload({ websocket: false, backoff: constant(200) });
 	await net.until(() => reload.status.peek() === "connected");
 	await net.clock.advance(ms(1_000));
 	await sendGoaway(defined(net.dials[0]?.quic), "wss://relay.example:4444/room");
@@ -1105,7 +1105,7 @@ for (const scheme of ["https", "ws", "wss"]) {
 		const reload = net.reload({
 			url: new URL(`${scheme}://relay.example/room`),
 			versions: [Lite.ALPN_06],
-			webtransport: scheme === "https" ? { enabled: false } : undefined,
+			webtransport: scheme === "https" ? false : undefined,
 			websocket: {},
 			backoff: { initial: ms(4_000) },
 		});

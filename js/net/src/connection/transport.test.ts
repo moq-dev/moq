@@ -26,10 +26,12 @@ test("the inlined WebTransport options stay the DOM's own", () => {
 
 test("certificate bytes are the DOM's BufferSource, refusing shared memory", () => {
 	const source = (bytes: BufferSource): CertificateHash => ({ value: bytes });
+	// @ts-expect-error Certificate hashes always use SHA-256.
+	const legacy = (value: string): CertificateHash => ({ value, algorithm: "sha-256" });
 	const native = (bytes: Exclude<CertificateHash["value"], string>): BufferSource => bytes;
 	// @ts-expect-error WebCrypto refuses a view over shared memory.
 	const hash = (bytes: Uint8Array<SharedArrayBuffer>) => certificateHash(bytes);
 	// @ts-expect-error Nor can one pin a certificate.
 	const pin = (bytes: Uint8Array<SharedArrayBuffer>): WebTransportProps => ({ serverCertificate: bytes });
-	for (const check of [source, native, hash, pin]) expect(check).toBeFunction();
+	for (const check of [source, legacy, native, hash, pin]) expect(check).toBeFunction();
 });

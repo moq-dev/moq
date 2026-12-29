@@ -565,7 +565,7 @@ test("a shared connection renews its credential across an expiry and outlives on
 	const shared = new Moq.Connection({
 		url: new URL("https://relay.test/"),
 		versions: ["moq-lite-06"],
-		websocket: { enabled: false },
+		websocket: false,
 		tokens,
 		backoff: { initial: Duration.millis(1), multiplier: 2, max: Duration.millis(1), timeout: null },
 	});

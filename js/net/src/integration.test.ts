@@ -7,14 +7,8 @@ import type * as Announce from "./announced.ts";
 import { Allocator } from "./bandwidth.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { useManualClock } from "./clock.test-util.ts";
-import {
-	type AcceptProps,
-	accept as acceptSession,
-	Connection,
-	type ConnectProps,
-	connect as connectSession,
-	type Session,
-} from "./connection/index.ts";
+import { connect } from "./connection/connect.test-util.ts";
+import { type AcceptProps, accept as acceptSession, Connection, type Session } from "./connection/index.ts";
 import { socketPair } from "./connection/websocket.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import {
@@ -58,10 +52,6 @@ function publish(origin: OriginProducer, path: Path.Valid) {
 }
 
 const url = new URL("https://localhost:4443/test");
-
-function connect(url: URL, props: Omit<ConnectProps, "url"> = {}): Promise<Session> {
-	return connectSession({ url, ...props });
-}
 
 function accept(
 	transport: WebTransport,
@@ -2527,7 +2517,7 @@ test("origin: a blind request ends with its session, and the next session answer
 	const reload = new Connection({
 		enabled: true,
 		url: reconnectUrl,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
 		consume: clientOrigin,
 		share: false,

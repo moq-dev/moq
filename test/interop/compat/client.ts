@@ -275,7 +275,7 @@ async function subscribe(url: URL, broadcast: string, read: Read) {
 	// subscription already open falls behind.
 	if (read.kind === "media" && !(await Libav.polyfill())) throw new Error("no AudioDecoder");
 	const origin = new Moq.Origin.Producer();
-	const connection = await connect({ url, consume: origin, websocket: { enabled: false } });
+	const connection = await connect({ url, consume: origin, websocket: false });
 	// Released packages follow with `request(path, { announced: true })`; current ones with `follow(path)`.
 	const path = Moq.Path.from(broadcast);
 	const requested =
@@ -410,7 +410,7 @@ if (command === "sign") {
 	const connection = await connect({
 		url: new URL(args[0]),
 		publish: origin.consume(),
-		websocket: { enabled: false },
+		websocket: false,
 	});
 	// Stopped by the harness with SIGTERM: close, so the relay sees a close rather than timing it out.
 	process.once("SIGTERM", () => void connection.close());

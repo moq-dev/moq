@@ -8,6 +8,9 @@ declare const broadcast: import("@moq/net").Broadcast.Consumer;
 declare const frame: import("@moq/hang/container").Legacy.Frame;
 @@ doc/lib/js/net.md#2
 import * as Moq from "@moq/net";
+declare const url: URL, fingerprint: string;
+@@ doc/lib/js/net.md#3
+import * as Moq from "@moq/net";
 declare const group: Moq.Group.Producer, consumer: Moq.Group.Consumer, file: File;
 declare function save(chunk: Uint8Array): void;
 @@ doc/lib/js/publish.md#1

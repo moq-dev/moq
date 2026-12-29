@@ -535,7 +535,7 @@ async function replay({
 	const reload = new Reload({
 		url,
 		consume: origin,
-		websocket: { enabled: false },
+		websocket: false,
 		backoff: { initial: Duration.ZERO },
 	});
 	scope.defer(() => reload.close());

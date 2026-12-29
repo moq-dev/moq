@@ -36,6 +36,29 @@ track.finish();
 route.announce();
 ```
 
+## Connection options
+
+By default, WebTransport gets a head start and WebSocket provides a fallback. Pass an options object to tune either transport, or `false` to disable one of them.
+
+```ts
+// WebTransport only, with a SHA-256 certificate pin.
+const pinned = await Moq.Connection.connect({
+    url,
+    websocket: false,
+    webtransport: { serverCertificateHashes: [{ value: fingerprint }] },
+});
+
+// WebSocket only, with automatic reconnects.
+const connection = new Moq.Connection({ url, webtransport: false });
+```
+
+If you already have a connected transport, pass `{ url, transport }` to `Moq.Connection.connect` and omit `versions`, `webtransport`, `websocket`, and `urlAuth`.
+For a binary credential in SETUP, pass `setupToken` and omit `tokens` and `urlAuth`.
+
+`new Moq.Connection` shares by URL and ordered versions when possible. Use `share: true` with only `url`, `versions`, and `enabled`.
+For custom origins, transport settings, credentials, or reconnect policies, omit `share` or set `share: false`.
+TypeScript checks these combinations. In JavaScript, invalid combinations throw a `TypeError` at construction or reject the one-shot connect promise.
+
 ## Key behaviors
 
 - **Origins outlive sessions**: `new Moq.Connection({ url })` pools connections by URL and reconnects automatically (including following `GOAWAY`). Publish routes on an `Origin.Producer` so broadcasts survive reconnects. On a `GOAWAY`, or once WebTransport replaces the WebSocket fallback, the old session keeps serving until it is idle and the new one has delivered its announcements, up to `goaway.handover` after the new one connects. One that announced a broadcast lasts that whole window. Use `{ hidden: true }` while setting up tracks, then call `route.announce()`.

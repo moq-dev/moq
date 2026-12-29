@@ -84,7 +84,7 @@ for (const urlAuth of [true, false]) {
 		const signed = sign(dials);
 		const reload = new Reload({
 			url: URL_,
-			websocket: { enabled: false },
+			websocket: false,
 			tokens: dials,
 			urlAuth,
 			backoff: BACKOFF,
@@ -118,7 +118,7 @@ test("a dropped session redials with a new set", async () => {
 	const signed = sign(dials);
 	const reload = new Reload({
 		url: URL_,
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: dials,
 		urlAuth: true,
 		backoff: BACKOFF,
@@ -142,7 +142,7 @@ test("a refused first credential stops the URL, as fixed tokens do", async () =>
 	const dials = new Dials();
 	const reload = new Reload({
 		url: URL_,
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: dials,
 		urlAuth: true,
 		backoff: BACKOFF,
@@ -167,7 +167,7 @@ test("once a session served, a refused credential arrives as the next dial's fai
 	const dials = new Dials();
 	const reload = new Reload({
 		url: URL_,
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: dials,
 		urlAuth: true,
 		backoff: BACKOFF,
@@ -204,7 +204,7 @@ test("an unreachable URL stops at its first dial, as fixed tokens do", async () 
 		dialed++;
 		throw new Error("unreachable");
 	} as unknown as typeof WebTransport;
-	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	const reload = new Reload({ url: URL_, websocket: false, tokens: dials, backoff: BACKOFF });
 	try {
 		(await clock.drive(dials.next()))?.present(["token"]);
 		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
@@ -222,7 +222,7 @@ test("once a session served, a dial left unanswered times out like a slow attemp
 	const dials = new Dials();
 	const reload = new Reload({
 		url: URL_,
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: dials,
 		timeout: Duration.millis(50),
 		backoff: BACKOFF,
@@ -251,7 +251,7 @@ test("a redirect's dial left unanswered falls back to the URL", async () => {
 	const dials = new Dials();
 	const reload = new Reload({
 		url: URL_,
-		websocket: { enabled: false },
+		websocket: false,
 		tokens: dials,
 		backoff: BACKOFF,
 		timeout: Duration.millis(50),
@@ -278,7 +278,7 @@ test("a dial the app fails stops the connection with its error", async () => {
 	using clock = manual();
 	const served = relay();
 	const dials = new Dials();
-	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	const reload = new Reload({ url: URL_, websocket: false, tokens: dials, backoff: BACKOFF });
 	try {
 		const dial = await clock.drive(dials.next());
 		expect(dial?.url.href).toBe(URL_.href);
@@ -296,7 +296,7 @@ test("a closed connection ends its dials, and a dial it abandoned is never hande
 	using clock = manual();
 	relay();
 	const dials = new Dials();
-	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	const reload = new Reload({ url: URL_, websocket: false, tokens: dials, backoff: BACKOFF });
 	// Unanswered, the dial is abandoned once the loop goes.
 	await clock.advance(Duration.millis(1));
 	reload.close();
@@ -309,7 +309,7 @@ for (const url of [URL_]) {
 		using clock = manual();
 		const served = relay();
 		const dials = new Dials();
-		const reload = new Reload({ url, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+		const reload = new Reload({ url, websocket: false, tokens: dials, backoff: BACKOFF });
 		try {
 			for (const name of ["one", "two"]) {
 				const dial = await clock.drive(dials.next());
@@ -342,7 +342,7 @@ test("a failed handover leaves the predecessor's signed extras alone", async () 
 	using clock = manual();
 	const served = relay();
 	const dials = new Dials();
-	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	const reload = new Reload({ url: URL_, websocket: false, tokens: dials, backoff: BACKOFF });
 	try {
 		(await clock.drive(dials.next()))?.present(["first", "old"]);
 		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
@@ -371,7 +371,7 @@ test("losing the session clears a signed grant without revoking it", async () =>
 	using clock = manual();
 	const served = relay();
 	const dials = new Dials();
-	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	const reload = new Reload({ url: URL_, websocket: false, tokens: dials, backoff: BACKOFF });
 	try {
 		(await clock.drive(dials.next()))?.present(["first", "extra"]);
 		await clock.drive(waitFor(reload.status, (status) => status === "connected"));

@@ -60,7 +60,7 @@ export function finish(
 			url: new URL(url),
 			consume: origin,
 			publish: origin.consume(),
-			websocket: { enabled: false },
+			websocket: false,
 			...(version ? { versions: [version] } : {}),
 		});
 		if (role === "finish-subscribe") {

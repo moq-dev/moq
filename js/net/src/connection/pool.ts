@@ -45,7 +45,7 @@ import type { Transport as TransportType, WebTransportLike as WebTransportLikeTy
 const LINGER = Duration.millis(2000);
 
 /** Options for {@link Connection}. */
-export interface ConnectionProps {
+export type ConnectionProps = {
 	/** The relay to connect to; pass a `Signal` to switch relays live. */
 	url?: URL | Signal<URL | undefined>;
 
@@ -53,70 +53,99 @@ export interface ConnectionProps {
 	enabled?: boolean | Signal<boolean>;
 
 	/**
-	 * Share a pooled transport keyed on the URL and ordered versions. By default, options specific to this
-	 * handle use a private reconnect loop; otherwise connections share by URL and versions.
-	 * Explicit `true` refuses options a pool cannot honor.
-	 */
-	share?: boolean;
-
-	/**
 	 * Protocol versions to offer, most preferred first. Use `Versions.supporting({ auth: true })`
 	 * to require in-band auth. Connections pool by URL and this list. Pass a `Signal` to switch versions live.
 	 */
 	versions?: readonly string[] | Signal<readonly string[] | undefined>;
-
-	/** WebTransport options applied to each connection attempt (not reactive). */
-	webtransport?: WebTransportPropsType;
-
-	/** WebSocket fallback options applied to each connection attempt (not reactive). */
-	websocket?: WebSocketPropsType;
-
-	/** The origin whose broadcasts are served, spanning reconnects. Implies a private loop. */
-	publish?: Origin.Consumer;
-
-	/** The origin fed with the peer's announced broadcasts, spanning reconnects. Implies a private loop. */
-	consume?: Origin.Producer;
-
-	/** Price each session's link; see the `cost` connect option. Implies a private loop. */
-	cost?: Origin.Cost;
-
-	/** Backoff settings for the reconnect loop; an unset field uses its default. */
-	backoff?: BackoffType;
-
-	/**
-	 * Credentials to present, kept apart from the URL; see the `tokens` connect option. Pass a
-	 * `Signal` to replace them before they expire, or {@link Connection.Dials} to sign a set for
-	 * each dial when it starts, which serves one connection: passing it to another throws.
-	 * Implies a private loop.
-	 */
-	tokens?: readonly string[] | Signal<readonly string[]> | DialsClass;
-
-	/**
-	 * Carry the connection credential, the first token, in the URL's `auth` query parameter
-	 * instead of SETUP and `jwt`; see the `urlAuth` connect option. Implies a private loop.
-	 */
-	urlAuth?: boolean;
-
-	/**
-	 * Maximum time for each connection attempt, the dial and the MoQ handshake (default:
-	 * 30 s; `null` waits forever). An attempt that outlives it is retried like any other
-	 * failure. The same bound as the `timeout` option of {@link Connection.connect}.
-	 */
-	timeout?: Duration | null;
-
-	/**
-	 * How to react to the relay's GOAWAY; an unset field uses its default. Every connection
-	 * migrates on GOAWAY, dialing the replacement while the old session finishes its groups.
-	 * This only tunes where it may go and for how long the old session serves.
-	 */
-	goaway?: HandoverType;
 
 	/** A Connection owns the abort signal for each connection attempt. */
 	signal?: never;
 
 	/** A one-shot transport cannot be reused by the reconnect loop; call {@link Connection.connect} instead. */
 	transport?: never;
-}
+} & (
+	| {
+			/** Share a pooled transport keyed on the URL and ordered versions. */
+			share: true;
+			/** The pool publishes its own origin. */
+			publish?: never;
+			/** The pool feeds its own origin. */
+			consume?: never;
+			/** Shared connections use the default WebTransport options. */
+			webtransport?: never;
+			/** Shared connections use the default WebSocket fallback. */
+			websocket?: never;
+			/** A shared dial cannot carry a handle’s credential. */
+			urlAuth?: never;
+			/** The pool controls reconnect backoff. */
+			backoff?: never;
+			/** Tokens belong to a private handle. */
+			tokens?: never;
+			/** The pool controls the dial deadline. */
+			timeout?: never;
+			/** The pool controls migration. */
+			goaway?: never;
+			/** The link cost applies to every handle sharing the session. */
+			cost?: never;
+	  }
+	| {
+			/** Use a private reconnect loop. By default, only options specific to this handle make it private. */
+			share?: false;
+			/** The origin whose broadcasts are served, spanning reconnects. Implies a private loop. */
+			publish?: Origin.Consumer;
+
+			/** The origin fed with the peer's announced broadcasts, spanning reconnects. Implies a private loop. */
+			consume?: Origin.Producer;
+
+			/** Price each session's link; see the `cost` connect option. Implies a private loop. */
+			cost?: Origin.Cost;
+
+			/** Backoff settings for the reconnect loop; an unset field uses its default. */
+			backoff?: BackoffType;
+
+			/**
+			 * Credentials to present, kept apart from the URL; see the `tokens` connect option. Pass a
+			 * `Signal` to replace them before they expire, or {@link Connection.Dials} to sign a set for
+			 * each dial when it starts, which serves one connection: passing it to another throws.
+			 * Implies a private loop.
+			 */
+			tokens?: readonly string[] | Signal<readonly string[]> | DialsClass;
+
+			/**
+			 * Carry the connection credential, the first token, in the URL's `auth` query parameter
+			 * instead of SETUP and `jwt`; see the `urlAuth` connect option. Implies a private loop.
+			 */
+			urlAuth?: boolean;
+
+			/**
+			 * Maximum time for each connection attempt, the dial and the MoQ handshake (default:
+			 * 30 s; `null` waits forever). An attempt that outlives it is retried like any other
+			 * failure. The same bound as the `timeout` option of {@link Connection.connect}.
+			 */
+			timeout?: Duration | null;
+
+			/**
+			 * How to react to the relay's GOAWAY; an unset field uses its default. Every connection
+			 * migrates on GOAWAY, dialing the replacement while the old session finishes its groups.
+			 * This only tunes where it may go and for how long the old session serves.
+			 */
+			goaway?: HandoverType;
+	  }
+) &
+	(
+		| {
+				/** Race WebTransport wherever the runtime and URL support it. */
+				webtransport?: WebTransportPropsType;
+				/** Tune the WebSocket fallback or pass `false` to require WebTransport. */
+				websocket?: false | WebSocketPropsType;
+		  }
+		| {
+				/** Pass `false` to use WebSocket alone. It probes its peer and reports session `liveness`. */
+				webtransport?: false | WebTransportPropsType;
+				/** WebSocket fallback settings. Explicit WebSocket URLs dial immediately. */
+				websocket?: WebSocketPropsType;
+		  }
+	);
 
 /**
  * A cloneable handle on a MoQ connection: `new Connection({ url })` reconnects and, by
@@ -509,7 +538,7 @@ export class Connection {
 	}
 
 	/**
-	 * Resolve once the peer first answers the latest {@link ConnectionProps.tokens}, as Rust's
+	 * Resolve once the peer first answers the latest set of `tokens`, as Rust's
 	 * `Tokens::poll_answered` does: each token the latest set newly presented, or the initial
 	 * ones before any set, is granted in band, or is the connection credential a dial carried and
 	 * the peer accepted. A token the set kept, the connection credential included, counts only
@@ -549,7 +578,7 @@ export class Connection {
 
 	/**
 	 * Watch the peer's verdict on configured `token` and the grant it holds, like Rust's
-	 * `Tokens::watch`: while it is in {@link ConnectionProps.tokens}, the connection credential the
+	 * `Tokens::watch`: while it is in `tokens`, the connection credential the
 	 * latest dial carried, or a replaced token whose grant is still held. Any other token reads as
 	 * unanswered with no grant, and so does every token while no connection is held. It follows
 	 * a new connection, such as one a version change built.
@@ -672,11 +701,13 @@ function offered(versions: readonly string[] | undefined): string[] | undefined 
 function refuse(props?: ConnectionProps): boolean {
 	if (!props) return false;
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
-	if (props.transport) throw new Error("a supplied transport cannot reconnect; call Connection.connect() instead");
-	if (props.signal) throw new Error("a Connection owns its abort signal; do not pass one");
+	if (props.transport)
+		throw new TypeError("a supplied transport cannot reconnect; call Connection.connect() instead");
+	if (props.signal) throw new TypeError("a Connection owns its abort signal; do not pass one");
 
 	const option = privateOption(props);
-	if (option !== undefined && props.share === true) throw new Error(`${option} cannot be shared; pass share: false`);
+	if (option !== undefined && props.share === true)
+		throw new TypeError(`${option} cannot be shared; pass share: false`);
 	return props.share === false || option !== undefined;
 }
 
@@ -685,7 +716,8 @@ function privateOption(props: ConnectionProps): string | undefined {
 	if (props.publish !== undefined || props.consume !== undefined) return "caller-owned origins";
 	if (props.webtransport !== undefined) return "webtransport options";
 	if (props.websocket !== undefined) return "websocket options";
-	if (props.urlAuth) return "urlAuth";
+	// Automatic pooling keeps the default carrier, but explicit sharing accepts no private options.
+	if (props.urlAuth || (props.share === true && props.urlAuth !== undefined)) return "urlAuth";
 	for (const option of ["backoff", "tokens", "timeout", "goaway", "cost"] as const) {
 		if (props[option] !== undefined) return option;
 	}

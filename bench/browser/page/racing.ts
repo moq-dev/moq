@@ -76,9 +76,9 @@ async function dial(config: Racing, index: number, attempt: number): Promise<Dia
 	if (refuse) refused.add(index);
 	else refused.delete(index);
 	const url = address(config, index, attempt);
-	const websocket: Moq.Connection.WebSocketProps =
+	const websocket =
 		config.mode === "disabled"
-			? { enabled: false }
+			? false
 			: config.mode === "alternate"
 				? { url: new URL(`fallback/${index}`, `${config.url}/`) }
 				: {};

@@ -139,7 +139,7 @@ async function read(group: Moq.Group.Consumer) {
 const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect({
 	url: new URL(url),
-	websocket: { enabled: false },
+	websocket: false,
 	...(version ? { versions: [version] } : {}),
 	...(role === "publish" ? { publish: origin.consume() } : { consume: origin }),
 });

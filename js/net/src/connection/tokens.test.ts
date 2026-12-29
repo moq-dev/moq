@@ -193,7 +193,13 @@ const binary = { kind: 300n, value: new Uint8Array([0, 255, 128]) };
 
 test("a binary SETUP token excludes other credentials before dialing", async () => {
 	const jwt = new URL("?jwt=", URL_);
-	for (const props of [{ tokens: [] }, { url: jwt }, { websocket: { url: jwt } }]) {
+	// @ts-expect-error SETUP takes the place of the tokens list, even an empty one.
+	await expect(Connection.connect({ url: URL_, setupToken: binary, tokens: [] })).rejects.toThrow(TypeError);
+	for (const urlAuth of [true, false]) {
+		// @ts-expect-error A binary credential cannot ride in the URL.
+		await expect(Connection.connect({ url: URL_, setupToken: binary, urlAuth })).rejects.toThrow(TypeError);
+	}
+	for (const props of [{ url: jwt }, { websocket: { url: jwt } }]) {
 		await expect(Connection.connect({ url: URL_, setupToken: binary, ...props })).rejects.toThrow(TypeError);
 	}
 });

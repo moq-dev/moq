@@ -27,27 +27,42 @@ export namespace Connection {
 		timeout?: Duration | null;
 	};
 	export interface CertificateHash {
-		algorithm?: "sha-256";
 		value: ArrayBuffer | ArrayBufferView<ArrayBuffer> | string;
 	}
-	export interface ConnectProps {
+	export type ConnectProps = {
 		auth?: Auth.Handle;
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
 		publish?: Origin.Consumer;
-		setupToken?: Connection.SetupToken;
 		signal?: AbortSignal;
 		timeout?: Duration | null;
-		tokens?: readonly string[];
-		transport?: Connection.WebTransportLike;
 		url: URL;
-		urlAuth?: boolean;
-		versions?: readonly string[];
 		viewers?: Bandwidth.Viewers;
-		websocket?: Connection.WebSocketProps;
+	} & ({
+		setupToken: Connection.SetupToken;
+		tokens?: never;
+		urlAuth?: never;
+	} | {
+		setupToken?: never;
+		tokens?: readonly string[];
+		urlAuth?: boolean;
+	}) & ({
+		transport: Connection.WebTransportLike;
+		urlAuth?: never;
+		versions?: never;
+		websocket?: never;
+		webtransport?: never;
+	} | {
+		transport?: never;
+		versions?: readonly string[];
+	}) & ({
+		websocket?: Connection.WebSocketProps | false;
 		webtransport?: Connection.WebTransportProps;
-	}
+	} | {
+		websocket?: Connection.WebSocketProps;
+		webtransport?: Connection.WebTransportProps | false;
+	});
 	export class Dial {
 		fail(err: Error): void;
 		readonly failure?: Error;
@@ -73,24 +88,41 @@ export namespace Connection {
 		estimatedRecvRate?: number;
 		rtt?: Duration;
 	}
-	export interface Props {
+	export type Props = {
+		enabled?: Signal<boolean> | boolean;
+		signal?: never;
+		transport?: never;
+		url?: URL | Signal<URL | undefined>;
+		versions?: Signal<readonly string[] | undefined> | readonly string[];
+	} & ({
 		backoff?: Connection.Backoff;
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
-		enabled?: Signal<boolean> | boolean;
 		goaway?: Connection.Handover;
 		publish?: Origin.Consumer;
-		share?: boolean;
-		signal?: never;
+		share?: false;
 		timeout?: Duration | null;
 		tokens?: Connection.Dials | Signal<readonly string[]> | readonly string[];
-		transport?: never;
-		url?: URL | Signal<URL | undefined>;
 		urlAuth?: boolean;
-		versions?: Signal<readonly string[] | undefined> | readonly string[];
-		websocket?: Connection.WebSocketProps;
+	} | {
+		backoff?: never;
+		consume?: never;
+		cost?: never;
+		goaway?: never;
+		publish?: never;
+		share: true;
+		timeout?: never;
+		tokens?: never;
+		urlAuth?: never;
+		websocket?: never;
+		webtransport?: never;
+	}) & ({
+		websocket?: Connection.WebSocketProps | false;
 		webtransport?: Connection.WebTransportProps;
-	}
+	} | {
+		websocket?: Connection.WebSocketProps;
+		webtransport?: Connection.WebTransportProps | false;
+	});
 	export type Redirect = "follow" | "ignore" | "same-host";
 	export interface Sample extends Connection.Stats {
 		at: Instant;
@@ -136,7 +168,6 @@ export namespace Connection {
 	export type Transport = "websocket" | "webtransport";
 	export interface WebSocketProps {
 		delay?: Duration;
-		enabled?: boolean;
 		idleTimeout?: Duration | null;
 		maxStreams?: number;
 		receiveWindow?: number;
@@ -185,7 +216,6 @@ export namespace Connection {
 	export interface WebTransportProps {
 		allowPooling?: boolean;
 		congestionControl?: "default" | "low-latency" | "throughput";
-		enabled?: boolean;
 		requireUnreliable?: boolean;
 		serverCertificate?: ArrayBuffer | ArrayBufferView<ArrayBuffer> | string;
 		serverCertificateHashes?: Connection.CertificateHash[];

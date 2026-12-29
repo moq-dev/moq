@@ -5,15 +5,12 @@ import { useManualClock } from "../clock.test-util.ts";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair, type MockTransport } from "../mock.ts";
-import { type AcceptProps, accept as acceptSession, type ConnectProps, connect as connectSession } from "./index.ts";
+import { connect } from "./connect.test-util.ts";
+import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Reload } from "./reload.ts";
 import { canEstimate, estimates, sampling, type TransportStats, transportStats } from "./stats.ts";
 
 const manual = useManualClock();
-
-function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
-	return connectSession({ url, ...props });
-}
 
 function accept(transport: WebTransport, url: URL, props: Omit<AcceptProps, "transport" | "url"> = {}) {
 	return acceptSession({ transport, url, ...props });
@@ -214,7 +211,7 @@ test("Reload exposes its established session stats and probe only while connecte
 	};
 	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 	const url = new URL("https://example.com/");
-	const reload = new Reload({ enabled: true, url, websocket: { enabled: false } });
+	const reload = new Reload({ enabled: true, url, websocket: false });
 	try {
 		const server = await accept(pair.server, url);
 		while (!reload.established.peek()) {
@@ -247,7 +244,7 @@ test("Reload samples WebSocket credit stalls for observers", async () => {
 		return pair.client;
 	} as unknown as typeof WebTransport;
 	const url = new URL("https://example.com/");
-	const reload = new Reload({ enabled: true, url, websocket: { enabled: false } });
+	const reload = new Reload({ enabled: true, url, websocket: false });
 	const stop = reload.sample.subscribe(() => {});
 	try {
 		await accept(pair.server, url);

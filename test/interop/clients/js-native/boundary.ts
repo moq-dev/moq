@@ -41,7 +41,7 @@ const origin = new Moq.Origin.Producer();
 const connection = await Moq.Connection.connect(
 	fingerprint
 		? { url, consume: origin, transport: await pinned(fingerprint) }
-		: { url, consume: origin, websocket: { enabled: false }, versions: [VERSION] },
+		: { url, consume: origin, websocket: false, versions: [VERSION] },
 );
 assert.equal(connection.version, VERSION, "negotiated version");
 
