@@ -507,7 +507,7 @@ async fn peaks(link: bool, holding: Holding, limit: usize) -> Vec<u64> {
 	held.truncate(1);
 	// What a viewer asks for lingers after its reader.
 	kio::clock::sleep(Duration::from_secs(3)).await;
-	session.retag(tiers[1].clone(), label);
+	session.retag(tiers[1].clone(), label, None);
 	// The old tier's last, as its row goes once read.
 	let carried = peaks();
 	held.extend((5..7).map(hold));

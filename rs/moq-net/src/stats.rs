@@ -2783,55 +2783,28 @@ impl Session {
 
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
 	/// A new tier beyond [`Config::max_tiers`] records under the default tier.
-	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
+	/// The publisher identity is updated along with the session's scope.
+	pub fn retag(&self, tier: Tier, label: impl Into<Path>, publisher: impl Into<Option<String>>) {
 		let Some(inner) = &self.inner else { return };
-		self.retag_admitted(inner.registry.tier_or_default(tier), label.into(), None, false);
-	}
-
-	/// Retag a session and update its opaque publisher identity in place.
-	pub fn retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: impl Into<Option<String>>) {
-		let Some(inner) = &self.inner else { return };
-		self.retag_admitted(
-			inner.registry.tier_or_default(tier),
-			label.into(),
-			publisher.into(),
-			true,
-		);
+		self.retag_admitted(inner.registry.tier_or_default(tier), label.into(), publisher.into());
 	}
 
 	/// Retag a revalidated session only if its new tier can be admitted.
 	#[cfg(feature = "_relay")]
-	pub fn try_retag(&self, tier: Tier, label: impl Into<Path>) -> bool {
+	pub fn try_retag(&self, tier: Tier, label: impl Into<Path>, publisher: impl Into<Option<String>>) -> bool {
 		if let Some(inner) = &self.inner
 			&& !inner.registry.admit_tier(&tier)
 		{
 			return false;
 		}
-		self.retag_admitted(tier, label.into(), None, false);
+		self.retag_admitted(tier, label.into(), publisher.into());
 		true
 	}
 
-	/// Retag a revalidated session and update its opaque publisher identity in place.
-	#[cfg(feature = "_relay")]
-	pub fn try_retag_with_publisher(&self, tier: Tier, label: impl Into<Path>, publisher: Option<String>) -> bool {
-		if let Some(inner) = &self.inner
-			&& !inner.registry.admit_tier(&tier)
-		{
-			return false;
-		}
-		self.retag_admitted(tier, label.into(), publisher, true);
-		true
-	}
-
-	fn retag_admitted(&self, tier: Tier, label: Path, publisher: Option<String>, update_publisher: bool) {
+	fn retag_admitted(&self, tier: Tier, label: Path, publisher: Option<String>) {
 		let Some(inner) = &self.inner else { return };
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
-		let next_publisher = if update_publisher {
-			publisher
-		} else {
-			current.publisher.clone()
-		};
-		let publisher_changed = current.publisher != next_publisher;
+		let publisher_changed = current.publisher != publisher;
 		if current.disconnected || (current.tier == tier && current.label == label && !publisher_changed) {
 			return;
 		}
@@ -2846,8 +2819,8 @@ impl Session {
 				inner.generation.fetch_add(1, Ordering::Release);
 			}
 			if publisher_changed {
-				self.transfer_publisher(&current.publisher, &next_publisher);
-				current.publisher = next_publisher;
+				self.transfer_publisher(&current.publisher, &publisher);
+				current.publisher = publisher;
 				inner.generation.fetch_add(1, Ordering::Release);
 			}
 			return;
@@ -2889,8 +2862,8 @@ impl Session {
 		current.tier = tier;
 		current.label = label;
 		if publisher_changed {
-			self.transfer_publisher(&current.publisher, &next_publisher);
-			current.publisher = next_publisher;
+			self.transfer_publisher(&current.publisher, &publisher);
+			current.publisher = publisher;
 		}
 		inner.generation.fetch_add(1, Ordering::Release);
 	}

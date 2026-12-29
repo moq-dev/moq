@@ -514,12 +514,13 @@ mod stats {
 	#[bench(args = cases(&[1, 100], &[1, 100, 10_000]), setup = retagging, items = |Case(_, sessions)| sessions * 2)]
 	fn retag(input: &Retag) {
 		for session in input.moving.iter().rev() {
-			session.retag(input.tier.clone(), moq_net::Path::from_static("project/moved"));
+			session.retag(input.tier.clone(), moq_net::Path::from_static("project/moved"), None);
 		}
 		for session in input.moving.iter().rev() {
 			session.retag(
 				input.tier.clone(),
 				moq_net::Path::new(&format!("project/key/{}", input.labels - 1)).unwrap(),
+				None,
 			);
 		}
 	}

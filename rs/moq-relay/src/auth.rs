@@ -501,7 +501,7 @@ impl LiveTier {
 	}
 
 	fn retag(&self, stats: &moq_net::stats::Session, fresh: &Granted) -> Result<(), lease::Reason> {
-		if !stats.try_retag_with_publisher(fresh.tier.clone(), &fresh.label, fresh.publisher.clone()) {
+		if !stats.try_retag(fresh.tier.clone(), &fresh.label, fresh.publisher.clone()) {
 			return Err(TIER_LIMIT.into());
 		}
 		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = fresh.tier.clone();

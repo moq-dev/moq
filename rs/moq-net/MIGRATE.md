@@ -4,6 +4,10 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Session retagging updates publisher identity
+
+`Session::retag(tier, label)` now takes a third `publisher: impl Into<Option<String>>` argument and updates the opaque publisher identity along with the session's tier and label. Pass `None` to clear the identity.
+
 ### A refused local timestamp is `Error::Timestamp` ([#14799](https://github.com/moq-dev/moq/pull/14799))
 
 A local write whose timestamp its track refuses fails with `Error::Timestamp(TimestampError)` instead of `Error::Stream(StreamError::TimestampMismatch)`, and `Error::stream()` returns `None` for it.

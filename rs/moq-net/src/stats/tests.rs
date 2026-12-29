@@ -46,9 +46,9 @@ fn tier_limit_survives_retirement_and_applies_to_retags() {
 	let clone = registry.clone();
 	let edge = named("edge");
 	let session = registry.try_tier(edge.clone()).unwrap().session(info("a"));
-	assert!(!session.try_retag(named("other"), path("b")));
+	assert!(!session.try_retag(named("other"), path("b"), None));
 	assert_eq!(presence(&registry, &edge).active(), 1);
-	session.retag(named("other"), path("b"));
+	session.retag(named("other"), path("b"), None);
 	assert_eq!(presence(&registry, &Tier::default()).active(), 1);
 	drop(session);
 	assert_eq!(drain(&registry).sessions.len(), 2);
@@ -142,7 +142,7 @@ fn wire_deltas_follow_label_and_tier_changes() {
 	bytes.set_credit_held(ms(4), ms(1));
 	bytes.set_lost_bytes(3);
 	bytes.set_congestion_blocked(ms(6), ms(2));
-	session.retag(new.clone(), path("hall"));
+	session.retag(new.clone(), path("hall"), None);
 	bytes.set_sent_bytes(25);
 	bytes.set_received_bytes(50);
 	bytes.set_credit_stalls(5, ms(10));
@@ -224,7 +224,7 @@ async fn ingress_publisher_ids_are_refcounted_and_retagged() {
 	assert_eq!(publishers(&report, &path("p1")), ["alpha", "beta"]);
 	assert_eq!(publishers(&report, &path("p2")), ["alpha"]);
 
-	first.retag_with_publisher(Tier::default(), path("label"), Some("gamma".into()));
+	first.retag(Tier::default(), path("label"), Some("gamma".into()));
 	let report = drain(&registry);
 	assert_eq!(publishers(&report, &path("p1")), ["beta", "gamma"]);
 	assert_eq!(publishers(&report, &path("p2")), ["gamma"]);
@@ -267,7 +267,7 @@ fn a_wire_source_is_read_on_each_report_retag_and_close() {
 	assert_eq!(row(&drain(&registry), "old"), (9, 18));
 
 	kernel.store(12, Relaxed);
-	session.retag(Tier::default(), path("new"));
+	session.retag(Tier::default(), path("new"), None);
 	kernel.store(20, Relaxed);
 	let report = drain(&registry);
 	assert_eq!(row(&report, "old"), (12, 24));
@@ -347,7 +347,7 @@ async fn outcomes_follow_the_final_label_and_end_once() {
 	drop(handle.session(SessionInfo::new(&label)));
 	let session = handle.session(info("").with_endpoint(endpoint.clone()));
 	let clone = session.clone();
-	session.retag(Tier::default(), &label);
+	session.retag(Tier::default(), &label, None);
 	session.end(&crate::Error::IdleTimeout);
 	drop(session);
 	let noop = kio::Waiter::noop();
@@ -464,7 +464,7 @@ fn outcomes_survive_clones_tier_changes_and_pruning() {
 	handle.refuse(Refusal::new(path("root"), RefusalKind::Forbidden));
 	let session = handle.session(info("root"));
 	let clone = session.clone();
-	session.retag(named("next"), path("root"));
+	session.retag(named("next"), path("root"), None);
 	// A reconnect's later end replaces an earlier one.
 	clone.end(&crate::Error::Transport("lost".into()));
 	session.end(&crate::Error::IdleTimeout);
@@ -504,7 +504,7 @@ fn a_disconnect_ends_the_session_once() {
 		(presence.sessions_started, presence.sessions_ended, failed)
 	};
 	assert_eq!(ended(&stats), (1, 1, 1));
-	held.retag(named("next"), path("root"));
+	held.retag(named("next"), path("root"), None);
 	drop(held);
 	assert_eq!(ended(&stats), (1, 1, 1));
 }
@@ -589,7 +589,7 @@ fn a_tier_change_carries_the_slots_still_held() {
 	held.truncate(3);
 
 	let gold = named("gold");
-	session.retag(gold.clone(), path("acme"));
+	session.retag(gold.clone(), path("acme"), None);
 
 	assert_eq!(presence(&stats, &Tier::default()).subscriptions_peak, 5);
 	let held = presence(&stats, &gold).subscriptions_peak;
@@ -624,7 +624,7 @@ fn control_body_totals_follow_retags_and_survive_retirement() {
 	let second = named("edge");
 	let context = registry.tier(first.clone()).session(info(""));
 	context.control(Message::Announce, 17, false);
-	context.retag(second.clone(), path(""));
+	context.retag(second.clone(), path(""), None);
 	context.control(Message::TrackInfo, 23, true);
 	let mut received = Totals::default();
 	(received.rx, received.rx_messages) = (23, 1);
@@ -757,7 +757,7 @@ fn excluded_egress_isolated_by_prefix_side_and_tier() {
 	bill.deliver(11);
 	assert_eq!(observed.bytes(), 11);
 	session.egress(path(".stats/other")).meter().bytes(5);
-	session.retag(named("other"), path("peer"));
+	session.retag(named("other"), path("peer"), None);
 	bill.deliver(400);
 	assert_eq!((all.bytes(), node.bytes()), (16, 11));
 	assert!(session.tracks().is_empty());
@@ -771,7 +771,7 @@ fn excluded_egress_isolated_by_prefix_side_and_tier() {
 		assert_eq!(row.presence.received_bytes, 0);
 		assert_eq!(row.presence.sent_bytes, if row.tier == tier { 7 } else { 0 });
 	}
-	session.retag(tier, path("peer"));
+	session.retag(tier, path("peer"), None);
 	bill.deliver(3);
 	assert_eq!((all.bytes(), node.bytes(), observed.bytes()), (19, 14, 14));
 }
@@ -784,7 +784,7 @@ fn aggregate_retags_excluded_egress_without_reopening_the_session() {
 	let session = stats.tier(named("other")).session(info(""));
 	let scope = session.egress(path(".stats/node"));
 	scope.meter().bytes(10);
-	session.retag(Tier::default(), Path::empty());
+	session.retag(Tier::default(), Path::empty(), None);
 	scope.meter().bytes(3);
 	assert_eq!(total.bytes(), 3);
 	let presence = stats.snapshot().sessions()[0].1;
@@ -834,7 +834,7 @@ async fn retag_moves_subsequent_traffic() {
 	let announce = scope.announce();
 	before.bytes(10);
 
-	ctx.retag(gold.clone(), path("acme"));
+	ctx.retag(gold.clone(), path("acme"), None);
 	// A meter handed out earlier keeps its tier; everything after moves.
 	before.bytes(1);
 	scope.meter().bytes(5);
@@ -888,7 +888,7 @@ fn nested_exclusion_covers_every_depth() {
 	unrooted.egress(path(".stats/node")).meter().bytes(4);
 	unrooted.egress(path("a/.stats/node")).meter().bytes(8);
 	unrooted.egress(path("a/.statsish/node")).meter().bytes(32);
-	rooted.retag(tier.clone(), path("y"));
+	rooted.retag(tier.clone(), path("y"), None);
 	rooted.egress(path("a/live")).meter().bytes(16);
 
 	let report = drain(&stats);
@@ -999,9 +999,9 @@ fn retag_back_counts_bytes_once() {
 	let session = open(&stats, "a");
 	let meter = session.ingress(path("a/live")).meter();
 	meter.bytes(1);
-	session.retag(tier.clone(), path("b"));
+	session.retag(tier.clone(), path("b"), None);
 	meter.bytes(2);
-	session.retag(tier.clone(), path("a"));
+	session.retag(tier.clone(), path("a"), None);
 	meter.bytes(4);
 
 	let received = |label| session_snapshot(&stats, &tier, label).unwrap().received_bytes;
@@ -1061,9 +1061,9 @@ fn activity_follows_recent_payload() {
 	assert_eq!(activity(11), both(2, 0), "the window ends");
 
 	meter.bytes(1);
-	busy.retag(tier.clone(), path("other"));
+	busy.retag(tier.clone(), path("other"), None);
 	assert_eq!(activity(12), both(1, 1), "a move before a retag is still seen after it");
-	busy.retag(tier.clone(), path("acme"));
+	busy.retag(tier.clone(), path("acme"), None);
 	assert_eq!(activity(13), both(1, 1), "a retag keeps recent activity");
 
 	meter.datagram(1);
@@ -1102,7 +1102,7 @@ fn subscribers_follow_sessions_across_broadcasts_and_retags() {
 	assert_eq!(count("room"), Some(2));
 	drop((audio, other));
 	assert_eq!(count("room"), Some(2));
-	a.retag(Tier::default(), path("new"));
+	a.retag(Tier::default(), path("new"), None);
 	assert_eq!((count("room"), count("new")), (Some(1), Some(1)));
 	drop((video, peer));
 	assert_eq!((count("room"), count("new")), (Some(0), Some(0)));
@@ -1255,7 +1255,7 @@ fn request_admission_survives_clones_retiering_and_retirement_without_presence()
 	let request = stats.tier(named("old")).request(info("root"));
 	let clone = request.clone();
 	request.egress(path("root/video")).meter().bytes(7);
-	request.retag(named("new"), path("root"));
+	request.retag(named("new"), path("root"), None);
 	clone.egress(path("root/video")).meter().bytes(11);
 	drop(request);
 	drop(clone);
@@ -1368,7 +1368,7 @@ fn aggregate_reclaims_churn_without_a_scrape() {
 		session.egress(path(".stats/node/peer")).meter().bytes(13);
 		session.route_changed(2);
 		session.control(Message::Session, 5, false);
-		session.retag(Tier::default(), Path::empty());
+		session.retag(Tier::default(), Path::empty(), None);
 		assert_eq!(session.inner.as_ref().unwrap().generation.load(Relaxed), 0);
 		let scope = session.egress(&room);
 		let a = scope.subscribe();
@@ -1508,9 +1508,9 @@ async fn activity_windows_are_scoped_to_the_registry_run() {
 	let old = first.activity_windows().unwrap();
 	let ctx = first.tier(named("other")).session(info(""));
 	let track = ctx.egress(path("live")).track("video");
-	ctx.retag(Tier::default(), Path::empty());
+	ctx.retag(Tier::default(), Path::empty(), None);
 	let reader = track.subscribe();
-	ctx.retag(named("other"), Path::empty());
+	ctx.retag(named("other"), Path::empty(), None);
 	advance(Duration::from_secs(2)).await;
 	drop((reader, track, ctx));
 	let previous = old.snapshot().unwrap();
@@ -1794,12 +1794,12 @@ fn retag_moves_presence() {
 	let (default, gold) = (Tier::default(), named("gold"));
 	let session = open(&stats, "root");
 	session.egress(path("live")).meter().bytes(5);
-	session.retag(default.clone(), path("root"));
+	session.retag(default.clone(), path("root"), None);
 	assert_eq!(started_ended(&stats, &default, "root"), Some((1, 0)), "nothing changed");
 
-	session.retag(default.clone(), path("key"));
+	session.retag(default.clone(), path("key"), None);
 	session.egress(path("live")).meter().bytes(7);
-	session.retag(gold.clone(), path("key"));
+	session.retag(gold.clone(), path("key"), None);
 	session.egress(path("live")).meter().bytes(9);
 	drop(session);
 	for (tier, label, sent) in [(&default, "root", 5), (&default, "key", 7), (&gold, "key", 9)] {
@@ -1905,7 +1905,7 @@ async fn publishing_follows_the_first_and_last_announce() {
 		let first = session.ingress(path("one")).announce();
 		assert_eq!(poll(false), Poll::Ready(true));
 		assert_eq!(poll(true), Poll::Pending);
-		retagged.retag(named("gold"), path("other"));
+		retagged.retag(named("gold"), path("other"), None);
 		let second = session.ingress(path(".stats/two")).announce();
 		drop(first);
 		assert_eq!(poll(true), Poll::Pending);
