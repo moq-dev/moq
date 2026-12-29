@@ -1,0 +1,51 @@
+# [M] Spike: unified moq-lite-08 stateless timeline index for moq-hls
+
+## Goal
+
+Deliver a measured keep/drop verdict on collapsing `rs/moq-hls`'s dual live-watcher and VOD-scanner export engines into one pure sans-IO `PlaylistIndex` built on `moq-lite-08`'s explicit group predecessor links (`Prev::{First, Group(prev_key), Unknown}`), timing-only subscriptions, and fixed time-window LL-HLS parts, while evaluating whether dropping the embedded push-recorder cursor (`renditions::Consumer` / `segments::Consumer`) from live HTTP window state materially simplifies the crate.
+
+Non-goals: cutting `rs/moq-hls` over or deleting shipped HLS APIs in this spike; blocking or modifying existing `0.23.x` HLS quests (`hls-lazy-demand.md`, `hls-history-and-ts-recording.md`); changing HLS wire/playlist formats or breaking public `moq-hls` APIs (`version.json` `phase = "additive"`).
+
+## Plan
+
+Decided 2026-12-28 (maintainer, `/quest-plan` rewrite spike audit):
+
+- ✅ Plan as a time-boxed keep/drop evaluation spike in `0.23.x` (rejected: committing directly to a full `moq-hls` rewrite epic; holding in `0.24`).
+- ✅ Keep existing `0.23.x` HLS quests (`hls-lazy-demand.md` and `hls-history-and-ts-recording.md`) independent (`## Related` only) while letting the spike evaluate dropping the embedded push-recorder cursor from live HTTP window state (rejected: gating `hls-lazy-demand.md` on this spike; requiring the spike to preserve the embedded push-recorder cursor).
+
+### Problem baseline (verified on `main`)
+
+`rs/moq-hls` has grown to ~49.4k LOC (~44.1k Rust LOC inside `src/`), driven largely by two parallel playlist-indexing engines over the same underlying concept:
+
+- **Stateful live watcher:** `export/segments.rs` (1,665 LOC), `export/renditions.rs` (1,285 LOC), `export/grid.rs` (1,626 LOC, already at `RULES = 9`), and `export/rendition/{follow.rs,watch.rs,read.rs,lineage.rs,snapshot.rs,fetch.rs}` (~4.2k LOC) tracking `rows`, `listed`, `grace`, `retained`, `open`, `pending_gap`, `recovered_skip`, `after`, `succeeds`, and `Weak<Rendition>` fanout to serve both HTTP pulls and embedded push-recorder cursors.
+- **Stateless VOD scanner:** `export/rendition/vod.rs` (2,026 LOC) re-implementing catalog history scans, group windowing, keyframe probing, grid placement, and init loading separately.
+
+Recent friction includes `#14478`'s revert (rescan creep, `Step::Since` livelock, stale `relist` leaks), `#14268` (per-rendition full catalog rescans), `#14859` (init/master CODECS mismatch), `#14865` (live buffer stalls), and 8+ queued incremental HLS quests. Meanwhile `moq-lite-08` ([moq-net-redesign](/quest/0.23/moq-net-redesign/README.md)) proves arbitrary silent gaps empty in one `Prev` varint, and `#14725` already moved LL-HLS parts to fixed time windows cut on request.
+
+### What to prototype and measure
+
+1. **Single pure sans-IO `PlaylistIndex` prototype (~600-900 LOC):**
+   - Design one pure index function / state machine projecting `(CatalogHistory, GroupTimingWindow)`, where each group carries `(key, prev: Prev, end, frame_times)` from `moq-lite-08`, into `(MediaPlaylist, SegmentPlan)` identically for:
+     - Sliding-window live HLS
+     - Fixed-window LL-HLS parts (`#14725`) and lazy encoder activation (`#12403`)
+     - Bounded/full VOD range playlists (`Rendition::vod`)
+   - Isolate legacy fallbacks (inline-SPS keyframe size probing `Probe`, untimed tracks, `lite-07` gap recovery without `Prev`) behind an explicit edge adapter outside the core index.
+   - Evaluate removing the embedded push-recorder cursor (`retained`, `lost_before`, `resets`, `produced`) from `segments::State` in favor of either `moq-archive` native recording or an external HTTP/library consumer, auditing all workspace callers (`moq-cli/src/hls/record.rs` and tests) to quantify migration impact.
+2. **Verification and `klaw` invariants:**
+   - Replay the existing live, part-window, continuity/grace, and VOD test scenarios from `rs/moq-hls/src/export/tests.rs` (generations, resets, publisher replacement), `rs/moq-hls/src/export/tests/`, `rs/moq-hls/src/export/archive_tests.rs`, `rs/moq-hls/src/export/archive_tests/vod.rs`, `rs/moq-hls/src/export/archive_tests/history.rs`, and `rs/moq-hls/src/server/routes/tests/` (continuity, delta updates, and grace period) against the unified index prototype.
+   - Extend the existing `klaw` window model in `rs/moq-hls/src/export/segments/model.rs` (rather than starting a duplicate model) to verify cross-edge segment-number determinism, grace-period retention, discontinuity monotonicity across catalog switches/restarts, and zero `Step::Since` livelock under rapid catalog updates.
+3. **Keep/drop verdict and closeout:**
+   - Report net LOC reduction across `rs/moq-hls/src/export/`, which queued HLS quests (`hls-lazy-demand`, `hls-history-and-ts-recording`, `0.24/hls-*`) simplify or become obsolete on a keep verdict, the exact migration path for `moq export hls --output` (`doc/bin/hls.md`) if the embedded cursor is retired, and playlist-render CPU/allocation cost.
+   - Record a clear **keep** or **drop** verdict in the PR body. Do not merge prototype edits into shipped `moq-hls` in this quest: land only the verdict (deleting this quest) and, on a **keep** verdict, file follow-up GitHub issue(s) for the cutover and recorder decoupling.
+
+Public API: none (spike). Wire: none.
+
+## Related
+
+- [Redesign moq-net and moq-lite-08 in native Rattle for 0.23](/quest/0.23/moq-net-redesign/README.md) - introduces `Prev` predecessor links and `GroupCache` that eliminate `pending_gap`/`recovered_skip`
+- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - introduces timing-only subscriptions for lazy HLS renditions
+- [Start a lazy HLS encoder only when a player fetches media](/quest/0.23.x/hls-lazy-demand.md) - stays independent; evaluated for simplification if this spike keeps
+- [Redesign HLS shared catalog history and decoupled TS recording export](/quest/0.23.x/hls-history-and-ts-recording.md) - stays independent; catalog-history coalescing overlaps this index
+- [HLS recorder queue](/quest/0.24/hls-recorder-queue.md) - potentially obsolete if the embedded push-recorder cursor is retired
+- [HLS init build](/quest/0.24/hls-init-build.md) - adjacent HLS export cleanup
+- [HLS unread responses](/quest/0.24/hls-unread-responses.md) - adjacent HLS export cleanup
