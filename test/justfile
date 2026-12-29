@@ -328,10 +328,13 @@ mixed-cache *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
+# One server thread feeds up to 13 players. Unoptimized, it takes over a second to serve a 2 s audio
+# segment, so any slowdown stalls them.
+
 # Play HLS in Chrome: the conformance ladder over a rate-limited link, low latency, and a recording.
 hls-player:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
+    CARGO_PROFILE_TEST_OPT_LEVEL=1 just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
 
 # The @moq/browser/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:

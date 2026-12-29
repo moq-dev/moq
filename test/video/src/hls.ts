@@ -10,6 +10,7 @@ declare global {
 export interface Config {
 	startLevel: number;
 	errorPenaltyExpireMs?: number;
+	maxMaxBufferLength?: number;
 }
 
 /** Play `url` to its end through hls.js, on a page of its own, and report how that went. */

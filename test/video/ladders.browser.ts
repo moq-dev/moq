@@ -12,13 +12,16 @@ try {
 		start,
 		...(await play(browser, base, `/${name}/master.m3u8?start=${start}`, config)),
 	});
+	const returning = { startLevel: 1, errorPenaltyExpireMs: 2_000 };
 	const names = ["healthy", "damaged", "added", "root"];
 	// Nothing here is measured, so all at once.
 	const reports = await Promise.all([
 		...names.flatMap((name) => [
 			watch(name, { startLevel: 0 }),
 			watch(name, { startLevel: 1 }),
-			watch(name, { startLevel: 1, errorPenaltyExpireMs: 2_000 }),
+			// Load a ladder with gaps at most 6 s ahead, so playback, not the server's speed, leaves
+			// segments to load once the penalty expires.
+			watch(name, name === "healthy" ? returning : { ...returning, maxMaxBufferLength: 6 }),
 		]),
 		// Within a GOP of the video, whose segment starts earlier than the audio's.
 		watch("healthy", { startLevel: 1 }, 8.9),
