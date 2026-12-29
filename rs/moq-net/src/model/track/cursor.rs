@@ -4165,6 +4165,24 @@ impl Cursor {
 			let polled = self.poll(waiter, |state| {
 				began.set(Some(state.data.cached));
 				let next = state.poll_next_in_range(floor, end, window);
+				let blocked = match (
+					&next,
+					self.misses
+						.as_deref()
+						.and_then(|misses| misses.filled_from(floor).next()),
+				) {
+					(Poll::Ready(Ok(Some(group))), Some(key)) => {
+						key < group.start
+							&& self
+								.misses
+								.as_deref()
+								.is_some_and(|misses| misses.answer(state, key).is_none())
+					}
+					_ => false,
+				};
+				if blocked {
+					return Poll::Pending;
+				}
 				// One the cache let go of goes out in its turn, to board a flight once read.
 				let owed = floor..end.unwrap_or(u64::MAX);
 				let unheld = (self.misses.as_deref())

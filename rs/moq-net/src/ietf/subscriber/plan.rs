@@ -921,8 +921,9 @@ impl Plan {
 			false => wire_start(subscription),
 		});
 		let join = subscribe_join(start, subscription.as_ref().and_then(|s| s.end()), version);
+		let live = start.is_none();
 		Self {
-			live: !matches!(join.filter, Filter::Absolute { .. }),
+			live,
 			subscription,
 			start,
 			join,
@@ -2295,7 +2296,7 @@ impl SubscribeOnce {
 									end,
 								};
 							}
-							None => live.publisher_ended(&end),
+							None => live.publisher_ended(&end, self.plan.live),
 						}
 					}
 					Err(err) => {
@@ -2326,7 +2327,7 @@ impl SubscribeOnce {
 				Err(err) => fill.abort(err.clone()),
 			}
 		}
-		serving.live.publisher_ended(&end);
+		serving.live.publisher_ended(&end, self.plan.live);
 		if end.is_ok() && serving.live.shared.is_some() {
 			let mut state = this.state.lock();
 			let routed = state.datagram_ends.get_or_insert_with(Default::default).consume();
@@ -2439,7 +2440,7 @@ impl Established {
 	}
 
 	/// The publisher ended the subscription with `end`, its data streams accounted for.
-	pub(in crate::ietf::subscriber) fn publisher_ended(&mut self, end: &Result<(), Error>) {
+	pub(in crate::ietf::subscriber) fn publisher_ended(&mut self, end: &Result<(), Error>, live_join: bool) {
 		// Only TRACK_ENDED ends the track. Any other status ends just this
 		// subscription, so the copy fails rather than declare an end the
 		// track may run past: a later reader subscribes afresh to the same
@@ -2462,6 +2463,14 @@ impl Established {
 						};
 						self.track.settle_range(asked, None);
 						self.track.set_idle();
+					}
+					None if live_join => {
+						// A live-edge feed can end after serving only its newest group. The
+						// publisher's end is real, but this copy has not reached the older
+						// history. Keep it resumable so a later fill can reopen the feed for
+						// those groups instead of treating the newest group as the whole copy.
+						self.finished = true;
+						let _ = self.track.finish_shared();
 					}
 					None => {
 						self.finished = true;

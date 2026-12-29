@@ -29,11 +29,12 @@ const path = Path.from("vod");
 const payload = new TextEncoder().encode("x");
 const STALL = Duration.millis(10_000);
 
+const L5 = Lite.ALPN_05;
 const L6 = Lite.ALPN_06;
 const L7 = Lite.ALPN_07;
 const D18 = Ietf.ALPN.DRAFT_18;
 const D22 = Ietf.ALPN.DRAFT_22;
-type Alpn = typeof L6 | typeof L7 | typeof D18 | typeof D22;
+type Alpn = typeof L5 | typeof L6 | typeof L7 | typeof D18 | typeof D22;
 
 /** The default subscription: from the latest group. */
 const LATEST: Subscription = {};
@@ -73,15 +74,15 @@ async function chain({ hops, groups, passthrough = false, maxAge = null, empty =
 	);
 	const at = (micros: number) =>
 		passthrough ? Timestamp.unscaled(BigInt(micros)) : new Timestamp(micros, Timescale.MICRO);
-	const publish = () => {
-		for (let i = 0; i < groups; i++) {
+	const publish = (finish = true, start = 0, end = groups) => {
+		for (let i = start; i < end; i++) {
 			const key = FIRST + i * STEP;
 			const group = track.appendGroup({ payload, timestamp: at(key) });
 			for (let frame = 1; frame < FRAMES; frame++)
 				group.writeFrame({ payload, timestamp: at(passthrough ? key : key + (frame * STEP) / FRAMES) });
 			group.finish();
 		}
-		track.finish();
+		if (finish) track.finish();
 	};
 	if (!empty) publish();
 	const remotes: BroadcastConsumer[] = [];
@@ -283,6 +284,59 @@ for (const [name, hops] of [
 		expect(await read(viewer, LATEST)).toEqual(whole(4, 3));
 		expect(await read(viewer, ALL)).toEqual(whole(4));
 	});
+}
+
+const prefix: Subscription = { ranges: [{ start: 0n, end: BigInt(FIRST + STEP), order: "ascending" }] };
+
+for (const hops of [[L6], [D22], [D22, L6], [L6, D22]] as Alpn[][]) {
+	for (const retained of [false, true]) {
+		test(`latest then history, ${hops.join(" to ")}, retained bounded reader=${retained}`, async () => {
+			const { remotes, hold, drive, read } = await chain({ hops, groups: 4 });
+			const viewer = defined(remotes.at(-1));
+			if (retained) {
+				const bounded = hold(viewer.track("video").subscribe(prefix).ordered());
+				expect(await drive(drain(bounded))).toEqual(whole(2));
+			}
+			expect(await read(viewer, LATEST)).toEqual(whole(4, 3));
+			expect(await read(viewer, ALL)).toEqual(whole(4));
+		});
+	}
+}
+
+for (const alpn of [L5, L6] as const) {
+	test(`a capped latest join reads the first group before track end, ${alpn}`, async () => {
+		const { remotes, hold, drive, publish } = await chain({ hops: [alpn], groups: 1, empty: true });
+		const range = { start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, end: BigInt(FIRST + STEP) };
+		const reader = hold(
+			remotes[0]
+				.track("video")
+				.subscribe({ ranges: [range] })
+				.ordered(),
+		);
+		await drive(reader.info());
+		publish(false);
+		const group = hold(defined(await drive(reader.nextGroup())));
+		expect(group.start).toBe(BigInt(FIRST));
+	});
+
+	for (const groups of [2, 4]) {
+		test(`a latest join after a drained prefix on a quiet track of ${groups} groups, ${alpn}`, async () => {
+			const { remotes, hold, drive, publish, track } = await chain({ hops: [alpn], groups, empty: true });
+			const viewer = remotes[0];
+			const bounded = hold(viewer.track("video").subscribe(prefix).ordered());
+			const latest = hold(viewer.track("video").subscribe(LATEST).ordered());
+			await drive(bounded.info());
+			publish(false);
+			expect(await drive(drain(bounded))).toEqual(whole(2));
+			const group = hold(defined(await drive(latest.nextGroup())));
+			expect(group.start).toBe(BigInt(FIRST + (groups - 1) * STEP));
+			publish(false, groups, groups + 1);
+			const next = hold(defined(await drive(latest.nextGroup())));
+			expect(next.start).toBe(BigInt(FIRST + groups * STEP));
+			track.finish();
+			expect(await drive(latest.nextGroup())).toBeUndefined();
+		});
+	}
 }
 
 // A publisher's max age clamps an unlimited reader's budget to the one a finite reader asks, so only

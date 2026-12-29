@@ -1273,7 +1273,8 @@ impl TrackServe {
 								let _ = producer.start_at(active.start);
 							}
 							// One restating what is live tells the publisher nothing.
-							if edit != live || terms != (active.priority, active.order, active.max_delay) {
+							if start_moved || edit != live || terms != (active.priority, active.order, active.max_delay)
+							{
 								if let Some(cap) = subscription.cap.filter(|cap| cap.frame != 0) {
 									self.subscriber.cap_group(active.id, cap.group);
 								}

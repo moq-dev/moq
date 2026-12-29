@@ -3116,13 +3116,7 @@ export class Producer {
 				if (served.bounded) {
 					producer.#legacyFeed = "bounded";
 					producer.#boundedLatest = producer.#newestProduced;
-				} else if (
-					producer.#legacyFeed !== "bounded" ||
-					(producer.#boundedLatest !== undefined &&
-						served.start !== undefined &&
-						served.start !== null &&
-						served.start <= producer.#boundedLatest)
-				) {
+				} else if (producer.#legacyFeed !== "bounded") {
 					producer.#legacyFeed = "open";
 					producer.#boundedLatest = undefined;
 				}
@@ -7828,6 +7822,7 @@ export class Subscriber {
 	// resolve, which every read reports.
 	#settle(): Error | undefined {
 		if (this.#refusal || this.#resume) return this.#refusal;
+		if (this.#awaitedBounded && !this.#awaitsBounded()) this.#findEdge();
 		if (this.#window.settled) {
 			// The final group an open range parked on may be known by now.
 			this.#ask();
@@ -7847,7 +7842,7 @@ export class Subscriber {
 		const latest = this.#window.pending
 			? this.#awaitsBounded()
 				? this.#latestGroup()
-				: this.#state.first
+				: (this.#edge ?? this.#state.first)
 			: ((this.#awaitsAnswer && !this.#session ? this.#answeredLatest() : undefined) ?? this.#latestGroup());
 		// Settling may add a lookup. Only the lookup can place its start.
 		const reaching = this.#window.reaching;

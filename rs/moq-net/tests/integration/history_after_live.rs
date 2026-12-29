@@ -335,11 +335,11 @@ async fn a_latest_reader_beside_a_nonempty_bounded_one_gets_only_the_latest_grou
 			&["moq-transport-22", "moq-lite-06"][..],
 			&[false, true][..],
 		),
-		// The reverse chain ends at an IETF copy, which deliberately does not use the legacy-feed proof.
 		(
+			// The reverse chain retains the IETF copy and exercises its bounded recovery path.
 			"lite-06 to draft-22",
 			&["moq-lite-06", "moq-transport-22"][..],
-			&[false][..],
+			&[false, true][..],
 		),
 	] {
 		for &retained in retained_cases {

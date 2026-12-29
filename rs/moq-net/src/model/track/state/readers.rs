@@ -167,9 +167,18 @@ impl TrackState {
 	/// read, so it needs no subscription upstream: it ends within the
 	/// [history reached](Self::reached_end), or the track's own publisher serves fetches.
 	pub(in crate::model::track) fn reached(&self, subscription: &Subscription) -> bool {
+		let starts_within_feed = subscription.start().is_none_or(|start| {
+			self.data
+				.upstream
+				.start
+				.key()
+				.is_none_or(|feed| start >= feed || subscription.end().is_some_and(|end| end <= feed))
+		});
 		subscription.exact_bounded()
 			&& subscription.end().is_some_and(|end| {
-				end > 0 && (self.fills_fetches() || self.reached_end().is_some_and(|reached| end <= reached))
+				end > 0
+					&& (self.fills_fetches()
+						|| (starts_within_feed && self.reached_end().is_some_and(|reached| end <= reached)))
 			})
 	}
 
@@ -550,7 +559,6 @@ impl TrackState {
 			}
 			return Poll::Pending;
 		}
-
 		let best = self.walk(next_key, end_key, window).next().map(Slot::serving);
 
 		if let Some(group) = best {

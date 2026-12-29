@@ -315,7 +315,7 @@ impl TrackState {
 				let observed = self.data.upstream.bounded_feed_latest;
 				if observed.is_none() {
 					self.data.upstream.bounded_feed_latest = Some(key);
-				} else if self.data.upstream.fed.feeds_from(key) && observed.is_some_and(|latest| key > latest) {
+				} else if self.data.upstream.fed.feeds_from(key) && observed.is_some_and(|latest| key >= latest) {
 					self.data.upstream.bounded_feed_seen = false;
 					self.data.upstream.bounded_feed_latest = None;
 				}

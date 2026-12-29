@@ -746,6 +746,10 @@ impl FindLast {
 					// Groups arrive in any order: the newest one given is the range's last once
 					// the keys past it are proven never produced, which the read ending settles.
 					let ended = loop {
+						// A bounded reader cannot observe a later group outside its range.
+						if best.is_some() && track.source_ended() {
+							break false;
+						}
 						if let Some(past) = past {
 							let _ = past.poll_next_frame(waiter);
 						}

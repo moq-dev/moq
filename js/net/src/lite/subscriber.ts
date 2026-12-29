@@ -68,6 +68,7 @@ import { Budget } from "../util/yield.ts";
 import {
 	AT_KEYS,
 	EMPTY,
+	isLive,
 	latestAt,
 	type Policy,
 	placedAsTimes,
@@ -2141,7 +2142,10 @@ export class Subscriber {
 		// Lite-06+ resolves where the feed starts only with SUBSCRIBE_START, so a relay serving
 		// this copy holds its first group until the answer arrives.
 		if (resolvesStart(this.version) && !hasRanges(this.version))
-			hooks.startTrack(producer, { requested: msg.startGroup, bounded: msg.endGroup !== undefined });
+			hooks.startTrack(producer, {
+				requested: msg.startGroup,
+				bounded: msg.endGroup !== undefined && !asked.ranges.some(isLive),
+			});
 		// Lite-07 names every start, so the copy and its tail wait for the wire rather than a grace.
 		if (hasSkip(this.version)) hooks.proveTrack(producer);
 		// Nothing is wrong with the route, so it is asked again, as a tail that lost its proof leaves
@@ -2171,7 +2175,7 @@ export class Subscriber {
 			share,
 			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
-			legacyBounded: msg.endGroup !== undefined,
+			legacyBounded: msg.endGroup !== undefined && !asked.ranges.some(isLive),
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
 			askedPlaced: asked.placed,
@@ -2839,7 +2843,7 @@ export class Subscriber {
 					? Number.POSITIVE_INFINITY
 					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
-			legacyBounded: msg.endGroup !== undefined,
+			legacyBounded: msg.endGroup !== undefined && !ranges.some(isLive),
 			fillIds: new Set(),
 			probeIds: new Set(),
 			askedAt: new Map(),
@@ -3721,14 +3725,19 @@ export class Subscriber {
 				if (budget !== null) entry.dropBudget = Math.min(entry.dropBudget ?? budget, budget);
 				if (entry.staleCap !== span.end) entry.staleCap = undefined;
 				const before = wireSpan(placedAsTimes(last.ranges, last.placed));
-				const bounded = span.end !== undefined;
+				const bounded = span.end !== undefined && !ranges.some(isLive);
 				const boundedChanged = entry.legacyBounded !== bounded;
 				entry.legacyBounded = bounded;
 				// An update gets no fresh SUBSCRIBE_START, so the floor follows the requested start in
 				// both directions: one that moves back keeps the floor asked, not the stale START.
-				if (span.start !== before.start || boundedChanged)
-					hooks.startTrack(entry.track, { start: null, requested: span.start, bounded });
-				else if (
+				if (span.start !== before.start || boundedChanged) {
+					const start = span.start !== before.start ? null : entry.start;
+					hooks.startTrack(entry.track, {
+						start,
+						requested: span.start,
+						bounded,
+					});
+				} else if (
 					resolvesStart(this.version) &&
 					span.start === undefined &&
 					(span.end !== before.end || maxAge(ranges) !== maxAge(last.ranges))

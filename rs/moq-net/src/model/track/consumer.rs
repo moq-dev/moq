@@ -501,7 +501,7 @@ impl Consumer {
 			state.is_some_and(|state| {
 				let state = state.read();
 				let upstream = &state.data.upstream;
-				upstream.moq_transport || upstream.proven || state.fills_fetches()
+				upstream.moq_transport || upstream.proven || state.fills_fetches() || upstream.anchors.received()
 			})
 		})
 	}
@@ -1491,6 +1491,18 @@ impl Consumer {
 	/// settled and so ended its readers cleanly.
 	pub(in super::super) fn aborted(&self) -> Option<Error> {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().outcome.aborted().cloned()))
+	}
+
+	/// Whether the current upstream feed has ended and settled its declared range.
+	pub(crate) fn source_ended(&self) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.source_ended();
+		}
+		self.with_backend(|state| match state {
+			Some(Backend::Cached(copy)) => copy.read().source_ended(),
+			Some(Backend::Routed(front)) => front.read().data.serving().is_some_and(|copy| copy.source_ended()),
+			None => false,
+		})
 	}
 
 	/// Poll for the track closing: no producer is left to write it, so nothing more
