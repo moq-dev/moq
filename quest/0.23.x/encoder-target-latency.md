@@ -18,7 +18,7 @@ Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14218](https://g
 2. ✅ **Configured target only (default zero)**: do not derive the target from viewer `Max Age` demand (a single history/recorder reader counts as unlimited and would disable adaptation).
 3. ✅ **Measure first**: before implementing, measure whether older groups actually yield to newer groups in Chromium's WebTransport send buffer (`js/net/src/priority.ts` sets `sendOrder`, but browser send-buffer yielding under backlog is unproven); re-plan if Chromium does not yield.
 4. ✅ **Scope and coordination**:
-   - Sequence after [Clear the backlog queued when an uplink drops](/quest/0.22.0/budget-raise-rate-while-draining.md), making its queued-group reset on a drop respect the configured target latency.
+   - Sequence after [Clear the backlog queued when an uplink drops](/quest/0.22.0/budget-raise-rate-while-draining.md), making its uplink-drop backlog fix respect the configured target latency.
    - Change **both** `Budget` and the video encoder in JS (smoothing only the encoder will not work because `Budget` already cuts the grant), add unacknowledged-bytes visibility to `moq_net::session::Stats` (`#[non_exhaustive]`) so Rust and JS share test vectors, and add shaped-uplink tests verifying audio is unaffected.
    - Keep as a separate additive publisher option (not an extra knob in `moq_mux::rate::Policy`, respecting [publish-abr-rendition-chaining.md](/quest/0.23.x/publish-abr-rendition-chaining.md)), and leave simulcast rendition shedding out of v1.
 
@@ -48,7 +48,7 @@ Verified state on `origin/main` (`476f2aeecf`):
   - Do not derive the target from viewer `Max Age` demand.
 - **Joint `Budget` + encoder adaptation:**
   - Update **both** `Budget` (`js/net/src/connection/budget.ts`) and `Video.Encoder` (`js/publish/src/video/encoder.ts`), and the matching Rust session bandwidth budget driving `send_bandwidth()` / `Allocator`, so `Budget` does not cut the grant prematurely while the encoder absorbs a dip within the target latency.
-  - Expose the connection's configured `targetLatency` to `Video.Encoder` via the `Bandwidth` handle/reservation so `Video.Encoder` coordinates its overrun/drop behavior and [budget-raise-rate-while-draining.md](/quest/0.22.0/budget-raise-rate-while-draining.md)'s queued-group reset with the exact same target latency (resetting queued groups on an uplink drop only once they can no longer arrive within the configured target latency).
+  - Expose the connection's configured `targetLatency` to `Video.Encoder` via the `Bandwidth` handle/reservation so `Video.Encoder` coordinates its overrun/drop behavior and [budget-raise-rate-while-draining.md](/quest/0.22.0/budget-raise-rate-while-draining.md)'s uplink-drop backlog fix with the exact same target latency, applying the root-cause redesign that lands there rather than assuming a particular reset mechanism.
   - Adapt over a rolling window of the configured target latency: compare encoded/owed bytes against bytes the link actually delivered across the window, treating app-limited intervals as a lower bound rather than true link capacity.
   - Lower the bitrate only when the standing backlog can no longer be delivered inside the target-latency window, and recover as the window clears once the link returns.
   - At target latency `0` (default), preserve today's live-edge reaction (`50 ms` `Budget` queue target / immediate drop).
@@ -71,7 +71,7 @@ Public API: additive connection-level publisher target-latency option (defaultin
 
 ## Required
 
-- [Clear the backlog queued when an uplink drops](/quest/0.22.0/budget-raise-rate-while-draining.md) - queued-group reset on uplink drop must respect the configured target latency
+- [Clear the backlog queued when an uplink drops](/quest/0.22.0/budget-raise-rate-while-draining.md) - uplink-drop backlog fix must respect the configured target latency
 
 ## Closes
 
