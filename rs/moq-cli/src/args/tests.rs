@@ -1053,6 +1053,36 @@ fn transcode_thumbnail_is_opt_out() {
 	}
 }
 
+#[cfg(feature = "transcode")]
+#[test]
+fn transcode_warm_encoders_and_decoder_pool() {
+	use moq_transcode::Lifecycle;
+
+	let config = |line: &str| {
+		let Command::Transcode(args) = parse(line).unwrap().stages.remove(0) else {
+			panic!("not a transcode");
+		};
+		args.config().unwrap()
+	};
+
+	let cold = config("transcode");
+	assert!(matches!(cold.lifecycle, Lifecycle::OnDemand { linger } if linger.is_zero()));
+	assert!(cold.decoder.pool.is_none());
+
+	let warm = config("transcode --encoder-warm --decoder-pool 2");
+	assert!(matches!(warm.lifecycle, Lifecycle::Warm { linger } if linger.is_zero()));
+	let pool = warm.decoder.pool.unwrap();
+	assert_eq!(pool.config().max_idle.get(), 2);
+	// The help and doc/bin/cli/transcode.md state this cap.
+	assert_eq!(pool.config().max_picture, moq_video::Size::new(1920, 1088));
+
+	let limited = config("transcode --encoder-sessions 2 --decoder-pool 1");
+	assert!(matches!(limited.lifecycle, Lifecycle::Limited(_)));
+
+	assert!(parse("transcode --decoder-pool 0").is_err());
+	assert!(parse("transcode --encoder-warm --encoder-sessions 2").is_err());
+}
+
 /// `--cluster-lan` supplies the listener the user would otherwise spell out, and an explicit
 /// one wins, so the mesh shares its port and certificate.
 #[test]

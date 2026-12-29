@@ -34,7 +34,11 @@ moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=
 
 **Deinterlacing** (`--deinterlace auto|off|always`) runs once before scaling and keeps one frame per source frame, so 1080i at 60 fields per second becomes 30 fps without an `fps` cap. Use `always` for combed video marked progressive. On Linux, interlaced H.264 needs NVDEC.
 
-Use `--encoder-sessions N` to cap concurrent encoder sessions on shared GPUs.
+**Startup and GPU sessions**:
+
+- `--encoder-sessions N` caps concurrent encoder sessions on shared GPUs.
+- `--encoder-warm` keeps every video rung's encoder open while nobody watches it, so viewers rarely wait for one to open. Each holds an idle hardware session, so leave room on the GPU for every rung plus one. It conflicts with `--encoder-sessions`.
+- `--decoder-pool N` keeps up to N idle NVDEC decoders for H.264 and H.265 sources to reuse. Each allocates GPU buffers for coded pictures up to 1920x1088, whatever its stream's size: over 60 MB. Portrait 1080x1920 and larger streams bypass the pool and open their own decoder, and other decoders ignore it.
 
 To serve the result from a gateway, name the transcoded broadcast. Its references to the source play as long as the session can read the source too:
 
