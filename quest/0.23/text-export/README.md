@@ -71,6 +71,10 @@ Public API: breaking in `moq-hls`, additive in `moq-mux` and the CLI. Wire:
 none. Run `quest check` after every child-plan update and before the epic is
 considered complete.
 
+Decided 2026-12-18 (maintainer, `/quest-run`): ✅ stage text export restoration
+by format with regressions tested before each lands (rejected: one 0.23
+re-land with separate follow-up fixes).
+
 ## Role
 
 - advice
@@ -81,7 +85,3 @@ considered complete.
 - [moq-dev/moq#10965](https://github.com/moq-dev/moq/issues/10965) - six verified regressions, closed only by final verification
 - [moq-dev/moq#10852](https://github.com/moq-dev/moq/issues/10852) - live text-only HLS playlist listing
 - [moq-dev/moq#10854](https://github.com/moq-dev/moq/issues/10854) - try and promote text export
-
-Decided 2026-12-18 (maintainer, `/quest-run`): ✅ stage text export restoration
-by format with regressions tested before each lands (rejected: one 0.23
-re-land with separate follow-up fixes).

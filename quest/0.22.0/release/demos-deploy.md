@@ -38,6 +38,8 @@ element from its `moq` submodule, and on 2026-11-12 it still lists the
 cut. The demo hosts keep building the emulator from the flake's `moq-boy`
 package.
 
+Public API: none. Wire: none.
+
 ## Waiting
 
 - Maintainer: after the cut publishes, deploy moq.dev:
@@ -54,5 +56,3 @@ package.
 
   Then open both demos in a browser and drive a truck and a game; an agent can
   drive Chrome for that check.
-
-Public API: none. Wire: none.
