@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Poll, ready};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -76,6 +76,10 @@ pub(crate) struct WsTransport<T> {
 	recv_limit: usize,
 	/// Where received records are copied, so each pins no more than the session counts.
 	read: BytesMut,
+	/// The peer's Close, the end of the stream, or an error was read, so nothing follows.
+	ended: bool,
+	/// Our Close went out.
+	shutdown: bool,
 	socket_stats: Option<crate::SharedSocketStats>,
 	address: kixel_net::transport::Address,
 }
@@ -93,6 +97,8 @@ impl<T: WsStream> WsTransport<T> {
 			deadline: None,
 			recv_limit: MAX_FRAME_SIZE,
 			read: BytesMut::new(),
+			ended: false,
+			shutdown: false,
 			socket_stats: None,
 			address,
 		}
@@ -135,6 +141,13 @@ impl<T: WsStream> WsTransport<T> {
 		}
 		self.read.extend_from_slice(data);
 		self.read.split().freeze()
+	}
+
+	/// Read the peer's next message, setting `ended` once nothing can follow it.
+	fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Message, tungstenite::Error>>> {
+		let message = ready!(Pin::new(&mut self.ws).poll_next(cx));
+		self.ended = matches!(message, Some(Ok(Message::Close(_))) | Some(Err(_)) | None);
+		Poll::Ready(message)
 	}
 
 	/// Note a Ping that came due; the driver's next flush sends it.
@@ -191,7 +204,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 
 		let mut cx = waiter.context();
 		// Prefer a message over the deadline: if both are ready, the peer is alive.
-		while let Poll::Ready(message) = Pin::new(&mut self.ws).poll_next(&mut cx) {
+		while let Poll::Ready(message) = self.poll_message(&mut cx) {
 			// Any message, data or control, proves the peer is alive.
 			if let Some((sleep, timeout)) = &mut self.deadline {
 				sleep.reset(kio::clock::now().saturating_add(*timeout));
@@ -262,9 +275,18 @@ impl<T: WsStream> Transport for WsTransport<T> {
 	}
 
 	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		Pin::new(&mut self.ws)
-			.poll_close(&mut waiter.context())
-			.map_err(|_| Error::Closed)
+		let mut cx = waiter.context();
+		if !self.shutdown {
+			ready!(Pin::new(&mut self.ws).poll_close(&mut cx)).map_err(|_| Error::Closed)?;
+			self.shutdown = true;
+		}
+		// Closing a TCP socket with unread peer data can reset it and discard our close, so
+		// discard what the peer still sends until its own Close.
+		while !self.ended {
+			// An error ends the drain like a Close does: our close is already out.
+			let _ = ready!(self.poll_message(&mut cx));
+		}
+		Poll::Ready(Ok(()))
 	}
 
 	fn pacer(&self) -> Option<crate::Pacer> {

@@ -1184,6 +1184,64 @@ async fn an_application_close_drains_the_peer() {
 	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 }
 
+/// Start a client session over a WebSocket in a small pipe, and hand back the peer's end.
+async fn websocket_client() -> (Session, tokio_tungstenite::WebSocketStream<DuplexStream>) {
+	use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+	let config = config(Version::QMux02);
+	let (client, raw) = tokio::io::duplex(4096);
+	let ws = WebSocketStream::from_raw_socket(client, Role::Client, Some(crate::ws::capped(&config))).await;
+	let transport = crate::transport::WsTransport::new(ws, Address::Uri);
+	let session = spawn(Session::new(transport, Side::Client, config).unwrap());
+	(session, WebSocketStream::from_raw_socket(raw, Role::Server, None).await)
+}
+
+/// A local close over a WebSocket keeps reading the peer until its Close, as over a byte stream.
+#[tokio::test(start_paused = true)]
+async fn an_application_close_drains_the_websocket_peer() {
+	use futures_util::{SinkExt, StreamExt};
+	use tokio_tungstenite::tungstenite::Message;
+
+	let (session, mut raw) = websocket_client().await;
+	session.close(42, "bye");
+	// Let the driver write its close, so only the drain is left to read the peer.
+	kio::clock::sleep(Duration::from_millis(1)).await;
+
+	// More than the pipe holds, so it completes only if the session is still reading.
+	let start = kio::clock::now();
+	for _ in 0..16 {
+		raw.send(Message::Binary(vec![0; 1024].into()))
+			.await
+			.expect("session drains the peer");
+	}
+	let mut closed = false;
+	while let Some(message) = raw.next().await {
+		if let Message::Binary(data) = message.expect("clean close") {
+			closed |= data.windows(3).any(|w| w == b"bye");
+		}
+	}
+	assert!(closed, "no APPLICATION_CLOSE");
+	let err = session.closed().await;
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
+	assert!(
+		start.elapsed() < CLOSE_TIMEOUT,
+		"the peer's Close did not end the drain"
+	);
+}
+
+/// A WebSocket peer that never answers our Close is cut off at [`CLOSE_TIMEOUT`].
+#[tokio::test(start_paused = true)]
+async fn a_websocket_peer_that_never_finishes_is_bounded() {
+	let (session, _raw) = websocket_client().await;
+	let start = kio::clock::now();
+	session.close(42, "bye");
+	let err = session.closed().await;
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
+	let elapsed = start.elapsed();
+	assert!(elapsed >= CLOSE_TIMEOUT, "gave up early after {elapsed:?}");
+	assert!(elapsed <= CLOSE_TIMEOUT + Duration::from_millis(10), "took {elapsed:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn consumed_fin_returns_the_stream_slot() {
 	for together in [true, false] {
