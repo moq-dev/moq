@@ -403,7 +403,7 @@ impl Broadcaster {
 	}
 
 	/// The identity token every listed URL is under (`@{token}/{kind}/{rendition}/...`).
-	#[cfg(feature = "server")]
+	#[cfg(any(test, feature = "server"))]
 	pub(crate) fn token(&self) -> &Arc<str> {
 		&self.token
 	}

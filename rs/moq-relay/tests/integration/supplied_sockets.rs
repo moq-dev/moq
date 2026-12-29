@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use moq_relay::{Builder, Config, Relay};
 
-use crate::{certificate, client, next_update, signed_client};
+use crate::{certificate, client, signed_client};
 
 /// Only a hang reaches it.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -224,6 +224,7 @@ mod workers {
 	use moq_relay::{Cids, RandomConnectionIdGenerator, runtime::Workers};
 
 	use super::*;
+	use crate::next_update;
 
 	const WORKERS: u16 = 2;
 
