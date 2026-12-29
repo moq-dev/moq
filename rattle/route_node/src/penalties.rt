@@ -1,25 +1,25 @@
-//! The ways that a request avoids for a while.
+//! The ways that a request avoids for a while: it takes any other first, and one of these if there is none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use kio::clock::Instant;
-
-/// How much a request avoids a way.
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
-    /// It takes any other way first, and this one if there is none.
-    Avoided,
-    /// It never takes this one: the peer said that it has no way itself.
-    Refused,
-}
+use kixel_route::{Broadcast, Key};
 
 /// A broadcast by its number, and a peer.
 type Way = (u32, u64);
 
+/// A way that is avoided no more, as the router calls it.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Relaxed {
+    pub id: u32,
+    pub peer: Key,
+    pub broadcast: Broadcast,
+}
+
 #[derive(Clone, Drop)]
 pub struct Penalties {
-    until: BTreeMap<(Way, Severity), Instant>,
-    expiry: BTreeSet<(Instant, Way, Severity)>,
+    until: BTreeMap<Way, (Instant, Relaxed)>,
+    expiry: BTreeSet<(Instant, Way)>,
 }
 
 impl Penalties {
@@ -27,56 +27,60 @@ impl Penalties {
         Penalties { until: BTreeMap::new(), expiry: BTreeSet::new() }
     }
 
-    /// Avoid `way` until `until`, whatever was said before.
-    pub fn set(&mut self, way: Way, severity: Severity, until: Instant) {
-        self.clear(way, severity);
-        self.until.insert((way, severity), until);
-        self.expiry.insert((until, way, severity));
+    /// Avoid the way of `way` over the peer until `until`, whatever was said before.
+    pub fn set(&mut self, peer: u64, way: Relaxed, until: Instant) {
+        let at = (way.id, peer);
+        self.clear(at);
+        self.until.insert(at, (until, way));
+        self.expiry.insert((until, at));
     }
 
-    /// Whether it was avoided.
-    pub fn clear(&mut self, way: Way, severity: Severity) -> bool {
-        let Some(until) = self.until.remove(&(way, severity)) else { return false };
-        self.expiry.remove(&(until, way, severity));
-        true
+    /// Avoid `way` no more. What it was, if it was avoided.
+    pub fn clear(&mut self, way: Way) -> Option<Relaxed> {
+        let (until, gone) = self.until.remove(&way)?;
+        self.expiry.remove(&(until, way));
+        Some(gone)
     }
 
-    pub fn has(&self, way: Way, severity: Severity) -> bool {
-        self.until.contains_key(&(way, severity))
+    pub fn has(&self, way: Way) -> bool {
+        self.until.contains_key(&way)
     }
 
     /// Forget each that `broadcast` or `peer` is part of.
-    pub fn forget(&mut self, broadcast: Option<u32>, peer: Option<u64>) {
-        let mut gone = Vec::new();
-        for ((way, severity), _) in self.until.iter() {
+    pub fn forget(&mut self, broadcast: Option<u32>, peer: Option<u64>) -> Vec<Relaxed> {
+        let mut ways = Vec::new();
+        for (way, _) in self.until.iter() {
             if Some(way.0) == broadcast || Some(way.1) == peer {
-                gone.push((*way, *severity));
+                ways.push(*way);
             }
         }
-        for (way, severity) in gone {
-            self.clear(way, severity);
-        }
+        self.clear_all(ways)
     }
 
-    /// Forget each that ended by `now`. The broadcasts it was for.
-    pub fn expire(&mut self, now: Instant) -> Vec<u32> {
+    /// Forget each that ended by `now`.
+    pub fn expire(&mut self, now: Instant) -> Vec<Relaxed> {
         let mut due = Vec::new();
-        for (until, way, severity) in self.expiry.iter() {
+        for (until, way) in self.expiry.iter() {
             if *until > now {
                 break;
             }
-            due.push((*way, *severity));
+            due.push(*way);
         }
-        let mut broadcasts = Vec::new();
-        for (way, severity) in due {
-            self.clear(way, severity);
-            broadcasts.push(way.0);
+        self.clear_all(due)
+    }
+
+    fn clear_all(&mut self, ways: Vec<Way>) -> Vec<Relaxed> {
+        let mut gone = Vec::new();
+        for way in ways {
+            if let Some(way) = self.clear(way) {
+                gone.push(way);
+            }
         }
-        broadcasts
+        gone
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        let (until, _, _) = self.expiry.first()?;
+        let (until, _) = self.expiry.first()?;
         Some(*until)
     }
 

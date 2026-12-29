@@ -185,6 +185,7 @@ pub fn seeds() -> Vec<Seed> {
 				services: Service::ALL.into(),
 				probe: wire::ProbeLevel::Increase,
 				implementation: Some("a/1".to_owned()),
+				reach: Service::ALL.into(),
 			},
 		),
 		wire(

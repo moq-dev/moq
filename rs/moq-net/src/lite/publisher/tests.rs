@@ -2431,6 +2431,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: false,
 		role: relay::Role::Routing(name(7)),
 	};
 	let routing = origin.route_node().connect(crate::route::session_tag(), port).unwrap();
@@ -2542,8 +2543,7 @@ async fn a_request_naming_no_node_pins_a_local_identity_the_router_never_heard()
 
 /// The router's closest admitted claimant may lead only back
 /// through the peer asking while another claimant serves: a request naming no node from
-/// that peer finds no blocked tier, and the origin's lookup, which excludes routes through
-/// the peer, takes the other claimant.
+/// that peer takes the other claimant.
 #[kio::test]
 async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_peer() {
 	use crate::route::relay;
@@ -2557,6 +2557,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: false,
 		role: relay::Role::Routing(name(peer)),
 	};
 	// `claimant` claims `room` through the neighbour `peer`, at `cost`.
@@ -2626,8 +2627,13 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let _other = origin.forward("src", info).unwrap();
 
 	let waiter = kio::Waiter::noop();
-	assert_eq!(node.poll_forward(tag, None, &room, &waiter), Poll::Ready(None));
-	assert!(!node.blocks(&room), "the tier holds an available claim");
+	assert!(
+		node.poll_forward(tag, None, &room, &waiter).is_pending(),
+		"the session it leaves on has yet to serve the claim"
+	);
+	other.serving(name(5), &room, true);
+	let via = node.poll_forward(tag, None, &room, &waiter);
+	assert!(matches!(via, Poll::Ready(Some(crate::route::node::Via::Route { node, .. })) if node == name(5)));
 	let filtered = probe.shared.poll_node_filter(
 		origin.consume(),
 		&crate::Path::from_static("src/b"),
@@ -2637,7 +2643,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	);
 	assert!(
 		matches!(filtered, Poll::Ready(Some(_))),
-		"a pick only back through the peer leaves the origin's lookup to answer"
+		"the origin's lookup, which excludes routes through the peer, serves the request"
 	);
 }
 

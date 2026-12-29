@@ -63,8 +63,8 @@ node-impl-RouteNode-report-wakes-preserved known =
       | inr told ↦ inr (subst⁻¹ (Has (Woken ticket)) more (has-front events [ Woken id ] told))
     ])
 
-pub decide-impl-RouteNode-avoid-returns {𝓁} : needs.decide-impl-RouteNode-avoid-returns-goal {𝓁}
-decide-impl-RouteNode-avoid-returns known =
+pub decide-impl-RouteNode-penalize-returns {𝓁} : needs.decide-impl-RouteNode-penalize-returns-goal {𝓁}
+decide-impl-RouteNode-penalize-returns known =
     let told = known.wake.ensures in
     let said = known.report.ensures in
     let id = known.args.broadcast.field-0 in

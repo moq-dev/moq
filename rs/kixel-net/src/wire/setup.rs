@@ -13,6 +13,7 @@ const CREDENTIAL: u64 = 0x5;
 const SERVICES: u64 = 0x6;
 const PROBE: u64 = 0x7;
 const IMPLEMENTATION: u64 = 0x8;
+const REACH: u64 = 0x9;
 
 /// The most bytes an Implementation takes.
 pub(crate) const MAX_IMPLEMENTATION: usize = 1024;
@@ -36,6 +37,8 @@ pub(crate) struct Setup {
 	pub probe: ProbeLevel,
 	/// The software the sender runs, as space-separated `name/version` product tokens.
 	pub implementation: Option<String>,
+	/// The services whose routing Route Streams take CLAIM_REACH from the receiver.
+	pub reach: BTreeSet<Service>,
 }
 
 /// How one end of a link answers a PROBE. Each level does what the last one does too.
@@ -62,6 +65,7 @@ impl Default for Setup {
 			services: BTreeSet::new(),
 			probe: ProbeLevel::None,
 			implementation: None,
+			reach: BTreeSet::new(),
 		}
 	}
 }
@@ -78,6 +82,7 @@ impl std::fmt::Debug for Setup {
 			.field("services", &self.services)
 			.field("probe", &self.probe)
 			.field("implementation", &self.implementation)
+			.field("reach", &self.reach)
 			.finish()
 	}
 }
@@ -171,6 +176,11 @@ impl Message for Setup {
 						.ok_or(DecodeError::Invalid("an invalid SETUP Implementation"))?;
 					setup.implementation = Some(implementation.to_string());
 				}
+				REACH => {
+					while value.remaining() > 0 {
+						setup.reach.extend(Service::from_id(value.varint()?));
+					}
+				}
 				_ => continue,
 			}
 			value.finish()?;
@@ -211,6 +221,11 @@ impl Message for Setup {
 		}
 		if let Some(implementation) = &self.implementation {
 			param(IMPLEMENTATION, &|value| value.bytes(implementation.as_bytes()));
+		}
+		if !self.reach.is_empty() {
+			param(REACH, &|value| {
+				self.reach.iter().for_each(|service| value.varint(service.id()));
+			});
 		}
 		body.varint(params.len() as u64);
 		for (id, value) in params {

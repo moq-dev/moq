@@ -1,0 +1,475 @@
+//! Four relays that lose their ways to one broadcast, or to one below it that the same claim covers, and what becomes of a
+//! request at each while nobody's timer runs.
+//!
+//! Relays that lost their own way could each count on the next one's other way, in a circle that leads nowhere. Three
+//! beside whoever serves the broadcast are the fewest that can.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path, Prefixes};
+use kixel_route::{Edit, Msg, Port, Role};
+use route_node::{Answer, BroadcastRef, Grants, PeerId, RouteId, RouteNode, Rules, ScopeId};
+
+use super::script::{Script, claim, identity, name, path};
+
+/// Once everything arrived, a request goes in a circle of relays that all say when they have no way. Others find out by
+/// sending it, since a request names whom it crossed.
+const CIRCLE: u64 = 1;
+/// A relay sends a request to one that told it that there is no way, or would have if there was none.
+const DEAD_END: u64 = 2;
+/// A request waits at a relay whose neighbour has a way, or at one that can't say that it has none.
+const STALLED: u64 = 4;
+/// A session broke the protocol, though both sides follow it.
+const BROKEN: u64 = 8;
+/// Once all refusals ran out, a relay doesn't reach the broadcast, though a neighbour serves it.
+const LOST: u64 = 16;
+/// The relays never stop talking.
+const RESTLESS: u64 = 32;
+
+pub const RELAYS: u8 = 4;
+/// How often each session carries a message each way until all is said, at most: far more than four relays need.
+const PATIENCE: usize = 1 << 10;
+
+#[derive(Drop)]
+struct Link {
+    ends: [(u8, PeerId); 2],
+    to_left: VecDeque<Msg>,
+    to_right: VecDeque<Msg>,
+    /// Whether each end can be told that a claim has no way from the other.
+    reach: bool,
+}
+
+struct Relay {
+    node: RouteNode,
+    whole: ScopeId,
+    /// The broadcast that is claimed, and one below.
+    name: BroadcastRef,
+    below: BroadcastRef,
+    route: Option<RouteId>,
+}
+
+struct Mesh {
+    now: u64,
+    relays: Vec<Relay>,
+    links: Vec<Link>,
+    /// Each relay, and a session that refused it a request, maybe a while ago.
+    refused: BTreeSet<(u8, PeerId)>,
+    identity: Identity,
+    faults: u64,
+}
+
+impl Mesh {
+    /// Relay `at` serves the broadcast from now on, as a later run if `epoch` is 1, or has no way to it itself.
+    fn publish(&mut self, at: u8, epoch: u64, is_unavailable: bool) -> Option<()> {
+        let relay = self.relays.get_mut(at as usize)?;
+        let mut claim = claim(0);
+        claim.item.epoch = epoch;
+        if relay.route.is_none() {
+            let filing = kixel_node::Filing::default();
+            let route = relay.node.publish(relay.whole, &path(0), self.identity.clone(), claim.clone(), filing)?;
+            relay.node.announce(route);
+            relay.route = Some(route);
+        }
+        claim.unavailable = is_unavailable;
+        relay.node.update(relay.route?, claim);
+        Some(())
+    }
+
+    fn end(&mut self, at: u8) -> Option<()> {
+        let relay = self.relays.get_mut(at as usize)?;
+        relay.node.end(relay.route.take()?);
+        Some(())
+    }
+
+    fn open(&mut self, at: u8, other: u8, cost: u64, reach: bool) -> Option<PeerId> {
+        let role = Role::Routing(name(other as u64 + 1)?);
+        let port = Port { cost, priority: 0, upstream: false, local: false, view_local: false, reach, role };
+        let relay = self.relays.get_mut(at as usize)?;
+        relay.node.connect(port, Grants { publish: relay.whole, subscribe: relay.whole }).ok()
+    }
+
+    /// Which two relays `which` is about: each pair once, of 6.
+    fn pair(which: u8) -> (u8, u8) {
+        match which % 6 {
+            0 => (0, 1),
+            1 => (1, 2),
+            2 => (2, 3),
+            3 => (0, 3),
+            4 => (0, 2),
+            _ => (1, 3),
+        }
+    }
+
+    fn link(&self, which: u8) -> Option<usize> {
+        let (one, other) = Mesh::pair(which);
+        for (at, link) in self.links.iter().enumerate() {
+            let [(left, _), (right, _)] = link.ends;
+            if left == one && right == other {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn connect(&mut self, which: u8, cost: u64, reach: bool) -> Option<()> {
+        if self.link(which).is_some() {
+            return None;
+        }
+        let (one, other) = Mesh::pair(which);
+        let left = self.open(one, other, cost, reach)?;
+        let right = self.open(other, one, cost, reach)?;
+        self.links.push(Link {
+            ends: [(one, left), (other, right)],
+            to_left: VecDeque::new(),
+            to_right: VecDeque::new(),
+            reach,
+        });
+        Some(())
+    }
+
+    fn disconnect(&mut self, which: u8) -> Option<()> {
+        let at = self.link(which)?;
+        if at >= self.links.len() {
+            return None;
+        }
+        let link = self.links.swap_remove(at);
+        for (at, peer) in link.ends {
+            if let Some(relay) = self.relays.get_mut(at as usize) {
+                relay.node.disconnect(peer);
+            }
+        }
+        Some(())
+    }
+
+    /// Relay `at` asked where a request of its own goes, and is told that there is no way.
+    fn refuse(&mut self, at: u8, is_below: bool) -> Option<()> {
+        let relay = self.relays.get_mut(at as usize)?;
+        let id = if is_below { relay.below.id() } else { relay.name.id() };
+        let Answer::Upstream(peer, _) = relay.node.answer(id, None) else { return None };
+        relay.node.refused(peer, id);
+        self.refused.insert((at, peer));
+        Some(())
+    }
+
+    /// Relay `at` avoids the way of a request of its own for a while, as when what it reads there hangs.
+    fn avoid(&mut self, at: u8, is_below: bool) -> Option<()> {
+        let relay = self.relays.get_mut(at as usize)?;
+        let id = if is_below { relay.below.id() } else { relay.name.id() };
+        let Answer::Upstream(peer, _) = relay.node.answer(id, None) else { return None };
+        relay.node.penalize(peer, id, Duration::from_millis(500));
+        Some(())
+    }
+
+    fn drain(&mut self, which: u8, is_left: bool) -> Option<()> {
+        let at = self.link(which)?;
+        let [left, right] = self.links.get(at)?.ends;
+        let (at, peer) = if is_left { left } else { right };
+        self.relays.get_mut(at as usize)?.node.goaway(peer);
+        Some(())
+    }
+
+    /// Bring a message of each session, each way, one step further. Whether there was one.
+    fn carry(&mut self) -> bool {
+        let mut is_busy = false;
+        for link in self.links.iter_mut() {
+            let [(left, one), (right, other)] = link.ends;
+            let Link { to_left, to_right, .. } = link;
+            for is_left in [true, false] {
+                let (at, peer) = if is_left { (left, one) } else { (right, other) };
+                let Some(relay) = self.relays.get_mut(at as usize) else { continue };
+                if let Some(msg) = relay.node.wire(peer) {
+                    is_busy = true;
+                    if is_left { to_right.push_back(msg) } else { to_left.push_back(msg) }
+                }
+                let msg = if is_left { to_left.pop_front() } else { to_right.pop_front() };
+                if let Some(msg) = msg {
+                    is_busy = true;
+                    let mut msgs = Vec::new();
+                    msgs.push(msg);
+                    if relay.node.recv(peer, msgs).is_err() {
+                        self.faults |= BROKEN;
+                    }
+                }
+            }
+        }
+        is_busy
+    }
+
+    /// Let everything arrive, and look where requests go then.
+    fn calm(&mut self) {
+        let mut is_busy = true;
+        for _ in 0..PATIENCE {
+            if !self.carry() {
+                is_busy = false;
+                break;
+            }
+        }
+        if is_busy {
+            self.faults |= RESTLESS;
+        }
+        for relay in self.relays.iter_mut() {
+            for _ in 0..PATIENCE {
+                if relay.node.event().is_none() {
+                    break;
+                }
+            }
+        }
+        for from in 0..RELAYS {
+            self.follow(from);
+            self.follow_below(from);
+        }
+    }
+
+    fn answer(&mut self, at: u8, asker: Option<PeerId>) -> Option<Answer> {
+        let relay = self.relays.get_mut(at as usize)?;
+        Some(relay.node.answer(relay.name.id(), asker))
+    }
+
+    /// The sessions of relay `at`: how it calls each, who is at the other end and what that calls it, and whether that can be
+    /// told that there is no way.
+    fn sessions(&self, at: u8) -> Vec<(PeerId, u8, PeerId, bool)> {
+        let mut sessions = Vec::new();
+        for link in self.links.iter() {
+            let [(left, one), (right, other)] = link.ends;
+            if left == at {
+                sessions.push((one, right, other, link.reach));
+            }
+            if right == at {
+                sessions.push((other, left, one, link.reach));
+            }
+        }
+        sessions
+    }
+
+    /// Follow a request of relay `from` to who serves it.
+    fn follow(&mut self, from: u8) -> Option<()> {
+        let mut at = from;
+        let mut asker = None;
+        let mut crossed = BTreeSet::new();
+        crossed.insert(from);
+        // Whether the last session, and each on the way so far, can say that there is no way.
+        let mut is_told = true;
+        let mut is_all_told = true;
+        for _ in 0..RELAYS {
+            let answer = self.answer(at, asker)?;
+            let peer = match answer {
+                Answer::Local(_) => return None,
+                Answer::Upstream(peer, _) => peer,
+                Answer::Waiting => {
+                    if asker.is_some() {
+                        self.faults |= if is_told { DEAD_END } else { STALLED };
+                    } else if self.is_near(at) {
+                        self.faults |= STALLED;
+                    }
+                    return None;
+                }
+                _ => {
+                    if asker.is_some() && is_told {
+                        self.faults |= DEAD_END;
+                    } else if asker.is_none() && self.is_near(at) {
+                        self.faults |= STALLED;
+                    }
+                    return None;
+                }
+            };
+            for (its, far, back, reach) in self.sessions(at) {
+                if its == peer {
+                    at = far;
+                    asker = Some(back);
+                    is_told = reach;
+                }
+            }
+            is_all_told = is_all_told && is_told;
+            if !crossed.insert(at) {
+                if is_all_told {
+                    self.faults |= CIRCLE;
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Follow a request of relay `from` for what is below the claim. A neighbour is told of the claim alone, so it may be
+    /// refused, at once.
+    fn follow_below(&mut self, from: u8) -> Option<()> {
+        let mut at = from;
+        let mut asker = None;
+        let mut crossed = BTreeSet::new();
+        crossed.insert(from);
+        let mut is_all_told = true;
+        for _ in 0..RELAYS {
+            let relay = self.relays.get_mut(at as usize)?;
+            let peer = match relay.node.answer(relay.below.id(), asker) {
+                Answer::Upstream(peer, _) => peer,
+                Answer::Waiting => {
+                    if asker.is_some() {
+                        self.faults |= STALLED;
+                    }
+                    return None;
+                }
+                _ => return None,
+            };
+            for (its, far, back, reach) in self.sessions(at) {
+                if its == peer {
+                    at = far;
+                    asker = Some(back);
+                    is_all_told = is_all_told && reach;
+                }
+            }
+            if !crossed.insert(at) {
+                if is_all_told {
+                    self.faults |= CIRCLE;
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether a neighbour of relay `at`, which didn't refuse a request of it, serves the broadcast, or heeds no refusal and
+    /// has another neighbour that does. One that prefers a route through `at` itself offers it none, so that doesn't count.
+    fn is_near(&mut self, at: u8) -> bool {
+        let is_settled = match self.relays.get(at as usize) {
+            Some(relay) => relay.node.usage().penalties == 0,
+            None => false,
+        };
+        for (its, far, back, _) in self.sessions(at) {
+            let is_whole = match self.relays.get(far as usize) {
+                Some(relay) => relay.node.usage().penalties == 0,
+                None => false,
+            };
+            if !is_settled && self.refused.contains(&(at, its)) {
+                continue;
+            }
+            match self.answer(far, Some(back)) {
+                Some(Answer::Local(_)) => return true,
+                Some(Answer::Upstream(peer, _)) if is_whole => {
+                    let mut end = None;
+                    for (its, far, back, _) in self.sessions(far) {
+                        if its == peer {
+                            end = Some((far, back));
+                        }
+                    }
+                    let Some((end, back)) = end else { continue };
+                    if !self.is_offered(at, end, far) {
+                        continue;
+                    }
+                    if let Some(Answer::Local(_)) = self.answer(end, Some(back)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether relay `at` has a route to `end` that begins at its neighbour `far`.
+    fn is_offered(&self, at: u8, end: u8, far: u8) -> bool {
+        let Some(relay) = self.relays.get(at as usize) else { return false };
+        let (Some(end), Some(far)) = (name(end as u64 + 1), name(far as u64 + 1)) else { return false };
+        for route in relay.node.node().router().usable(end) {
+            if let Some(hop) = route.offer.path.last() {
+                if hop.node == far {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn advance(&mut self, millis: u64) {
+        self.now = self.now.saturating_add(millis);
+        for relay in self.relays.iter_mut() {
+            relay.node.timeout(Instant::from_nanos(self.now.saturating_mul(1_000_000)));
+        }
+    }
+
+    fn step(&mut self, op: u8, arg: u8) -> Option<()> {
+        match op % 16 {
+            0 => self.publish(arg % RELAYS, (arg / 4 % 2) as u64, arg / 8 % 2 != 0),
+            1 => self.end(arg % RELAYS),
+            2 | 3 | 4 => self.connect(arg, (arg / 6 % 3) as u64 + 1, arg / 18 % 3 != 0),
+            5 => self.disconnect(arg),
+            6 | 7 => self.refuse(arg % RELAYS, arg / 4 % 2 != 0),
+            8 => self.avoid(arg % RELAYS, arg / 4 % 2 != 0),
+            9 => self.drain(arg, arg / 6 % 2 == 0),
+            10 | 11 | 12 => {
+                for _ in 0..arg % 4 + 1 {
+                    self.carry();
+                }
+                Some(())
+            }
+            13 => {
+                self.advance((arg as u64 + 1) * 10);
+                Some(())
+            }
+            _ => {
+                self.calm();
+                Some(())
+            }
+        }
+    }
+
+    /// Let every refusal run out. Whoever has a neighbour that serves the broadcast as the latest run reaches it then.
+    fn finish(mut self) -> u64 {
+        for _ in 0..4 {
+            self.calm();
+            self.advance(1000);
+        }
+        self.calm();
+        for at in 0..RELAYS {
+            let Some(Answer::Waiting | Answer::Unroutable(_) | Answer::Ended) = self.answer(at, None) else { continue };
+            for (_, far, back, _) in self.sessions(at) {
+                if let Some(Answer::Local(_)) = self.answer(far, Some(back)) {
+                    self.faults |= LOST;
+                }
+            }
+        }
+        let Mesh { relays, faults, .. } = self;
+        close_all(relays);
+        faults
+    }
+}
+
+fn close_all(mut relays: Vec<Relay>) {
+    'relays: while let Some(Relay { mut node, name, below, .. }) = relays.pop() {
+        node.release(name);
+        node.release(below);
+    }
+    relays.destroy_empty();
+}
+
+fn relay(at: u8, identity: &Identity) -> Option<Relay> {
+    let mut node = RouteNode::new(name(at as u64 + 1)?, true, Instant::from_nanos(0));
+    let whole = node.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+    let name = node.open(path(0), identity.clone())?;
+    let below = match node.open(path(1), identity.clone()) {
+        Some(below) => below,
+        None => {
+            node.release(name);
+            return None;
+        }
+    };
+    Some(Relay { node, whole, name, below, route: None })
+}
+
+/// Runs a script of 2 bytes a step, and says what didn't hold: a bit each.
+pub fn run(bytes: &[u8]) -> u64 {
+    let Some(identity) = identity() else { return u64::MAX };
+    let mut mesh = Mesh { now: 0, relays: Vec::new(), links: Vec::new(), refused: BTreeSet::new(), identity, faults: 0 };
+    for at in 0..RELAYS {
+        if let Some(relay) = relay(at, &mesh.identity) {
+            mesh.relays.push(relay);
+        }
+    }
+    let mut script = Script::new(bytes);
+    for _ in 0..bytes.len() / 2 {
+        let (op, arg) = (script.byte(), script.byte());
+        mesh.step(op, arg);
+    }
+    mesh.finish()
+}

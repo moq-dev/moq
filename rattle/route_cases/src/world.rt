@@ -51,6 +51,8 @@ const CALM: usize = 12;
 struct Link {
     left: (u8, PeerId),
     right: (u8, PeerId),
+    /// Whether each end can be told that a claim it holds has no way from the other.
+    reach: bool,
     to_left: VecDeque<Msg>,
     to_right: VecDeque<Msg>,
 }
@@ -129,12 +131,12 @@ struct World {
     log: Vec<u64>,
 }
 
-fn port(cost: u64, role: Role) -> Port {
+fn port(cost: u64, reach: bool, role: Role) -> Port {
     let local = match &role {
         Role::Routing(_) => false,
         Role::Scoped(_) | Role::Endpoint => true,
     };
-    Port { cost, priority: 0, upstream: false, local, view_local: false, role }
+    Port { cost, priority: 0, upstream: false, local, view_local: false, reach, role }
 }
 
 fn number(answer: Answer) -> u64 {
@@ -393,21 +395,29 @@ impl World {
             return;
         }
         let cost = (arg % 4) as u64 + 1;
-        let Some(left) = self.open(at, other, cost) else { return };
-        let Some(right) = self.open(other, at, cost) else {
+        // Some relays are of the release before.
+        let reach = arg < 192;
+        let Some(left) = self.open(at, other, cost, reach) else { return };
+        let Some(right) = self.open(other, at, cost, reach) else {
             if let Some(relay) = self.relay(at) {
                 relay.node.disconnect(left);
             }
             return;
         };
-        self.links.push(Link { left: (at, left), right: (other, right), to_left: VecDeque::new(), to_right: VecDeque::new() });
+        self.links.push(Link {
+            left: (at, left),
+            right: (other, right),
+            reach,
+            to_left: VecDeque::new(),
+            to_right: VecDeque::new(),
+        });
     }
 
-    fn open(&mut self, at: u8, other: u8, cost: u64) -> Option<PeerId> {
+    fn open(&mut self, at: u8, other: u8, cost: u64, reach: bool) -> Option<PeerId> {
         let role = Role::Routing(name(other as u64 + 1)?);
         let relay = self.relay(at)?;
         let grants = Grants { publish: relay.whole, subscribe: relay.whole };
-        relay.node.connect(port(cost, role), grants).ok()
+        relay.node.connect(port(cost, reach, role), grants).ok()
     }
 
     fn disconnect(&mut self, arg: u8) {
@@ -447,7 +457,7 @@ impl World {
         };
         let grants = Grants { publish, subscribe };
         let role = if arg / 64 % 2 == 0 { Role::Endpoint } else { Role::Scoped(Vec::new()) };
-        let Ok(peer) = relay.node.connect(port(1, role), grants) else { return };
+        let Ok(peer) = relay.node.connect(port(1, true, role), grants) else { return };
         let mut sent = VecDeque::new();
         // It asks for everything, by whatever name it has for that.
         let mut add = Vec::new();
@@ -821,7 +831,7 @@ impl World {
         let mut askers = Vec::new();
         for link in self.links.iter() {
             for (here, peer) in [link.left, link.right] {
-                if here == at {
+                if here == at && !link.reach {
                     askers.push(peer);
                 }
             }
@@ -846,7 +856,7 @@ impl World {
                         self.faults |= WORSE;
                     }
                 }
-                // A relay may have another way, so it isn't kept waiting for one that was refused.
+                // A relay that isn't told of the refusal may have another way, so it isn't kept waiting for this one.
                 for asker in ways {
                     if relay.node.answer(name, Some(asker)) == Answer::Waiting {
                         self.faults |= STRANDED;

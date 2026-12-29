@@ -11,6 +11,7 @@ use kixel_route::{Broadcast, Change, Claim, Clear, Held, Key, Msg, NodeName, Pre
 
 use crate::index::covering;
 use crate::peer::Source;
+use crate::reach::Standing;
 use crate::requests::below_by;
 use crate::router::Router;
 
@@ -20,8 +21,8 @@ pub enum Told {
     /// The claim filed there.
     Filed(Claim),
     /// At a prefix it asks for, the claim a request there takes, `by` segments above it or filed at it: one resolution
-    /// shared by every such prefix it stands at.
-    Presented { stand: Arc<Stand>, by: u64 },
+    /// shared by every such prefix it stands at. `shut` where a request at this one alone has no way.
+    Presented { stand: Arc<Stand>, by: u64, shut: bool },
 }
 
 /// The claim a neighbour is shown of an Identity at the prefixes one filing is the nearest to.
@@ -41,7 +42,11 @@ impl Told {
     pub fn claim(&self) -> Claim {
         match self {
             Told::Filed(claim) => claim.clone(),
-            Told::Presented { stand, by } => stand.claim.clone().lowered(*by),
+            Told::Presented { stand, by, shut } => {
+                let mut claim = stand.claim.clone().lowered(*by);
+                claim.unavailable = claim.unavailable || *shut;
+                claim
+            }
         }
     }
 
@@ -49,9 +54,9 @@ impl Told {
     fn says(&self, other: &Told) -> bool {
         match (self, other) {
             (Told::Filed(one), Told::Filed(other)) => return *one == *other,
-            (Told::Presented { stand: one, by }, Told::Presented { stand: other, by: at }) => {
+            (Told::Presented { stand: one, by, shut }, Told::Presented { stand: other, by: at, shut: is_shut }) => {
                 if Arc::ptr_eq(one, other) {
-                    return *by == *at;
+                    return *by == *at && *shut == *is_shut;
                 }
             }
             _ => {}
@@ -163,7 +168,10 @@ impl Router {
 
     /// Tell each endpoint and scoped neighbour asking for `broadcast` what it shows there. One asking for several prefixes
     /// below it is resolved once, and told at each only where that changed.
-    pub(crate) fn exports(&mut self, broadcast: &Broadcast) {
+    ///
+    /// With `every`, each prefix is told what a request there finds now, though it stands on the same claim: whoever serves
+    /// it may serve only some of them.
+    pub(crate) fn exports(&mut self, broadcast: &Broadcast, every: bool) {
         if self.askers.is_empty() {
             return;
         }
@@ -194,13 +202,13 @@ impl Router {
             self.export(peer, path, identity);
         }
         for peer in under {
-            self.restand(peer, path, identity);
+            self.restand(peer, path, identity, every);
         }
     }
 
     /// What this node's reader shows of `identity` at `path` changed: resolve again what `peer` is shown at each filing that
     /// reaches, there and below, and tell it at the prefixes standing on each that changed.
-    fn restand(&mut self, peer: Key, path: &Path, identity: &Identity) {
+    fn restand(&mut self, peer: Key, path: &Path, identity: &Identity, every: bool) {
         let mut filings: Vec<Path> = Vec::new();
         filings.push(path.clone());
         if let Some(stands) = self.stands.get(&peer) {
@@ -221,6 +229,10 @@ impl Router {
             if !is_covered {
                 moved.push(at);
             }
+        }
+        if every {
+            moved.clear();
+            moved.push(path.clone());
         }
         for at in moved {
             let mut prefixes: Vec<Path> = Vec::new();
@@ -366,7 +378,12 @@ impl Router {
             let mut own = Vec::with_capacity(1);
             own.push(path.clone());
             let tier = self.tier(path, identity, own);
-            return Some(Told::Filed(self.stand(peer, identity, &tier)?.claim));
+            let mut claim = self.stand(peer, path, identity, &tier)?.claim;
+            // A request there may follow a newer run of a broader claim instead.
+            if claim.item.above > 0 {
+                claim.unavailable = self.is_shut(peer, path, identity)? || claim.unavailable;
+            }
+            return Some(Told::Filed(claim));
         }
         // At a prefix it asks for, the claim a request there takes, wherever its tier is filed. The claims covering the
         // prefix rank alike at every prefix they are nearest to, since each one's Above grows by the same segments, so one
@@ -393,7 +410,20 @@ impl Router {
         };
         let stand = stand?;
         let by = below_by(path, &stand.from);
-        Some(Told::Presented { stand, by })
+        // The claim may be served at the filing, and not all that is below it.
+        let is_alike = nearest == *path || self.serves_alike();
+        let shut = if is_alike { false } else { self.is_shut(peer, path, identity)? };
+        Some(Told::Presented { stand, by, shut })
+    }
+
+    /// Whether a request from `peer` at `path` has no way now, though `peer` is shown a claim there. `None` if it never has
+    /// one, so `peer` is shown none.
+    fn is_shut(&self, peer: Key, path: &Path, identity: &Identity) -> Option<bool> {
+        match self.standing(&(path.clone(), identity.clone()), Some(peer)) {
+            Standing::Open { .. } | Standing::Soon => Some(false),
+            Standing::Shut => Some(true),
+            Standing::Barred => None,
+        }
     }
 
     /// What `peer` is shown of `identity` at the prefixes the filing at `at` is nearest to.
@@ -405,22 +435,27 @@ impl Router {
         'tier: for (from, _) in tier.iter() {
             self.rank_all(&(from.clone(), identity.clone()));
         }
-        Some(Arc::new(self.stand(peer, identity, &tier)?))
+        Some(Arc::new(self.stand(peer, at, identity, &tier)?))
     }
 
-    /// What `peer` is shown of the claims of `identity` in `tier`, as filed, if this node's reader shows one and it did not
-    /// come from `peer`.
+    /// What `peer` is shown at `path` of the claims of `identity` in `tier`, as filed, if this node's reader shows one and
+    /// the closest did not come from `peer`.
     ///
-    /// It is the closest claim `peer` may be told while one is reachable; else the claim of the tier's precedence,
+    /// It is the closest claim `peer` may be told while a request at `path` has a way along one; else the claim of the tier's precedence,
     /// unavailable; else, while the reader waits to show it offline, the claim it showed, unavailable. Never a withdrawal
     /// while the reader still shows the claim. A claim that reached this node over a marked link is never told over another,
     /// as a route is never sent, and a neighbour reading the local view is told only this node's own claims that a local
     /// neighbour gave it.
-    fn stand(&self, peer: Key, identity: &Identity, tier: &Vec<(Path, Precedence)>) -> Option<Stand> {
+    fn stand(&self, peer: Key, path: &Path, identity: &Identity, tier: &Vec<(Path, Precedence)>) -> Option<Stand> {
         let state = self.peers.get(&peer)?;
         // It resolves among the claims `peer` may be told, so a better-ranked copy from elsewhere, or one that crossed a
         // marked link toward an upstream, hides nothing.
-        let (origin, from, source, claim) = match self.resolve(identity, tier, Some(peer)) {
+        if let Some(closest) = self.resolve(identity, tier, Some(peer), None) {
+            if self.is_from(peer, self.source_of(closest.key.3, closest.from, identity)) {
+                return None;
+            }
+        }
+        let (origin, from, source, claim) = match self.resolve(identity, tier, Some(peer), Some(path)) {
             Some(taken) => {
                 let origin = taken.key.3;
                 let mut claim = taken.claim.clone();
@@ -434,13 +469,18 @@ impl Router {
                 None => self.waited(peer, identity, tier)?,
             },
         };
-        if let Some(source) = source {
-            if source.peer == peer || (state.tag.is_some() && source.tag == state.tag) {
-                return None;
-            }
+        if self.is_from(peer, source) {
+            return None;
         }
         let claim = claim.exported(self.me().relay, self.stamps(origin, &claim), state.port.upstream)?;
         Some(Stand { claim, from })
+    }
+
+    /// Whether a claim came from the session that `peer` is on.
+    fn is_from(&self, peer: Key, source: Option<Source>) -> bool {
+        let Some(source) = source else { return false };
+        let Some(state) = self.peers.get(&peer) else { return false };
+        source.peer == peer || (state.tag.is_some() && source.tag == state.tag)
     }
 
     /// The neighbour behind `origin`'s claim, if it is this node's own.

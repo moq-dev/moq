@@ -35,7 +35,7 @@ use crate::Path;
 use super::{Broadcast, Change, Claim, Msg, Output};
 use crate::route::{
 	Rev,
-	relay::{Clear, Edit, Held, Hop, NodeName, Offer, Queued, precedence},
+	relay::{Clear, Edit, Held, Hop, NodeName, Offer, Queued, Reach, precedence},
 };
 
 /// How many changes later flushes may add to what waits as queued before the outbox
@@ -82,6 +82,8 @@ struct Wired {
 	/// A route reset implicitly withdraws all of these, including claims the
 	/// router no longer knows about when the peer catches up.
 	claims: BTreeSet<Broadcast>,
+	/// Those the peer was told have another way than the route, or none.
+	reach: BTreeMap<Broadcast, Reach>,
 	path: Arc<[Hop]>,
 	/// A closed session it names ended it at the peer, until the next offer.
 	ended: bool,
@@ -152,6 +154,8 @@ struct Origin {
 	/// The peer's copy of the claims starts empty before these: the route starts here.
 	fresh: bool,
 	claims: BTreeMap<Broadcast, Pending>,
+	/// What to tell of the ways to claims, once the peer holds these.
+	reach: BTreeMap<Broadcast, Reach>,
 	/// The newest floor queued, even when the changes cancel out.
 	floor: Option<Rev>,
 	/// When its newest claims message was queued.
@@ -182,6 +186,7 @@ impl Origin {
 			route,
 			fresh,
 			claims: BTreeMap::new(),
+			reach: BTreeMap::new(),
 			floor: None,
 			seq: 0,
 		}
@@ -190,6 +195,7 @@ impl Origin {
 	/// The peer drops its copy of the claims.
 	fn clear(&mut self) {
 		self.claims.clear();
+		self.reach.clear();
 		self.floor = None;
 		self.fresh = true;
 	}
@@ -197,6 +203,13 @@ impl Origin {
 	fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
 		let live = matches!(change, Change::Live(_));
 		let fresh = self.fresh;
+		if !live {
+			self.reach.remove(&broadcast);
+		} else if (self.claims.get(&broadcast)).is_some_and(|pending| !matches!(pending.change, Change::Live(_))) {
+			// It comes back before the peer hears that it went, and starts out with a way,
+			// whatever the peer was told.
+			self.reach.insert(broadcast.clone(), Reach::Open);
+		}
 		match self.claims.entry(broadcast) {
 			Entry::Vacant(entry) => {
 				let held = existed && !fresh;
@@ -216,7 +229,7 @@ impl Origin {
 
 	/// Whether it has nothing left to send.
 	fn idle(&self) -> bool {
-		matches!(self.route, Route::Same) && self.floor.is_none()
+		matches!(self.route, Route::Same) && self.floor.is_none() && self.reach.is_empty()
 	}
 }
 
@@ -250,16 +263,14 @@ impl Epoch {
 				self.phase = Phase::Ordered(self.order_origins(wire));
 			}
 		}
-		let live = |wire: &BTreeMap<NodeName, Wired>, named: &dyn Fn(&Hop) -> bool| {
-			(wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named))
-		};
-		// Only a route still standing at the peer can witness a closed hop.
-		if let Phase::Ordered(order) = &mut self.phase {
-			while let Some(&Step::Dead(hop, far)) = order.last() {
-				order.pop();
-				if live(wire, &|named| *named == hop) {
-					return Some(Msg::Dead { hop, far });
-				}
+		// Each turn takes an origin off that has nothing left to say, which may bring a closed
+		// session up next.
+		loop {
+			if let Some(msg) = self.next_dead(wire) {
+				return Some(msg);
+			}
+			if !self.settle(wire) {
+				break;
 			}
 		}
 		if !self.origins.is_empty() {
@@ -448,17 +459,68 @@ impl Epoch {
 		order
 	}
 
+	/// The closed session to name next. Only a route still standing at the peer can witness one.
+	fn next_dead(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+		let Phase::Ordered(order) = &mut self.phase else {
+			return None;
+		};
+		while let Some(&Step::Dead(hop, far)) = order.last() {
+			order.pop();
+			if (wire.values()).any(|wired| !wired.ended && wired.path.contains(&hop)) {
+				return Some(Msg::Dead { hop, far });
+			}
+		}
+		None
+	}
+
+	/// The forwarding node whose route and claims go next.
+	fn upcoming(&self) -> Option<NodeName> {
+		match &self.phase {
+			Phase::Ordered(order) => match order.last()? {
+				Step::Origin(id) => Some(*id),
+				Step::Dead(..) => None,
+			},
+			_ => self.origins.first_key_value().map(|(id, _)| *id),
+		}
+	}
+
+	/// Once the claims of the origin that goes next were sent, forget what is left to tell of
+	/// the ways to them that the peer knows already, or that is of a claim it doesn't hold.
+	/// Whether that was all there was of the origin.
+	fn settle(&mut self, wire: &BTreeMap<NodeName, Wired>) -> bool {
+		let Some(id) = self.upcoming() else { return false };
+		let Some(origin) = self.origins.get_mut(&id) else {
+			return false;
+		};
+		if !matches!(origin.route, Route::Same) || origin.floor.is_some() {
+			return false;
+		}
+		let wired = wire.get(&id);
+		while let Some(first) = origin.reach.first_entry() {
+			let news = wired.is_some_and(|wired| {
+				let was = wired.reach.get(first.key()).copied().unwrap_or(Reach::Open);
+				was != *first.get() && wired.claims.contains(first.key())
+			});
+			if news {
+				return false;
+			}
+			first.remove();
+		}
+		self.finish(id);
+		true
+	}
+
+	/// Nothing is left to say of this origin.
+	fn finish(&mut self, id: NodeName) {
+		self.origins.remove(&id);
+		if let Phase::Ordered(order) = &mut self.phase {
+			order.pop();
+		}
+	}
+
 	/// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
 	fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Msg {
-		let id = match &self.phase {
-			Phase::Ordered(order) => {
-				let Some(Step::Origin(id)) = order.last() else {
-					unreachable!("scheduled origin")
-				};
-				*id
-			}
-			_ => *self.origins.first_key_value().expect("one origin").0,
-		};
+		let id = self.upcoming().expect("a scheduled origin");
 		let origin = self.origins.get_mut(&id).expect("pending origin");
 		let msg = match std::mem::take(&mut origin.route) {
 			Route::Reset(offer) if wire.contains_key(&id) => {
@@ -476,6 +538,14 @@ impl Epoch {
 				origin: id,
 				offer: None,
 			},
+			Route::Same if origin.floor.is_none() => {
+				let (broadcast, reach) = origin.reach.pop_first().expect("a way to tell of");
+				Msg::Reach {
+					origin: id,
+					broadcast,
+					reach,
+				}
+			}
 			Route::Same => {
 				// A receiver charges Starts immediately but applies the delta only
 				// at its floor. Release slots first, even for a lower-sorting Start.
@@ -492,10 +562,7 @@ impl Epoch {
 			}
 		};
 		if origin.idle() {
-			self.origins.remove(&id);
-			if let Phase::Ordered(order) = &mut self.phase {
-				order.pop();
-			}
+			self.finish(id);
 		}
 		msg
 	}
@@ -605,6 +672,17 @@ impl Outbox {
 				pending.seq = seq;
 				for (index, (broadcast, change)) in changes.into_iter().enumerate() {
 					pending.change(broadcast, change, existed.at(index));
+				}
+			}
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} => {
+				let epoch = self.open();
+				let pending = (epoch.origins.entry(origin)).or_insert_with(|| Origin::new(Route::Same, false));
+				if !matches!(pending.route, Route::End) {
+					pending.reach.insert(broadcast, reach);
 				}
 			}
 			Msg::Dead { hop, far } => {
@@ -782,6 +860,7 @@ impl Outbox {
 				let path = offer.path.clone();
 				let wired = self.wire.entry(*origin).or_insert_with(|| Wired {
 					claims: BTreeSet::new(),
+					reach: BTreeMap::new(),
 					path: path.clone(),
 					ended: false,
 				});
@@ -795,8 +874,21 @@ impl Outbox {
 							wired.claims.insert(key.clone());
 						} else {
 							wired.claims.remove(key);
+							wired.reach.remove(key);
 						}
 					}
+				}
+			}
+			Msg::Reach {
+				origin,
+				broadcast,
+				reach,
+			} => {
+				if let Some(wired) = self.wire.get_mut(origin) {
+					match reach {
+						Reach::Open => wired.reach.remove(broadcast),
+						_ => wired.reach.insert(broadcast.clone(), *reach),
+					};
 				}
 			}
 			Msg::Route { origin, offer: None } => _ = self.wire.remove(origin),
@@ -825,7 +917,11 @@ impl Outbox {
 	#[cfg(test)]
 	pub fn pending(&self) -> usize {
 		let epoch = |epoch: &Epoch| {
-			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
+			let origins = epoch
+				.origins
+				.values()
+				.map(|origin| 1 + origin.claims.len() + origin.reach.len());
+			let origins: usize = origins.sum();
 			origins
 				+ epoch.dead.len()
 				+ epoch.parting.len()

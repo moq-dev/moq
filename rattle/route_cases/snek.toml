@@ -7,6 +7,7 @@ deps = ["kio", "kixel_net", "kixel_route", "kixel_node", "scope_view", "route_no
 exports = [
     "route_cases::health_cases",
     "route_cases::health_faults",
+    "route_cases::mesh_faults",
     "route_cases::near_faults",
     "route_cases::own_faults",
     "route_cases::route_cases",
@@ -14,4 +15,10 @@ exports = [
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.
-interpreted = ["route_cases::health_cases", "route_cases::near_faults", "route_cases::own_faults", "route_cases::route_cases"]
+interpreted = [
+    "route_cases::health_cases",
+    "route_cases::mesh_faults",
+    "route_cases::near_faults",
+    "route_cases::own_faults",
+    "route_cases::route_cases",
+]

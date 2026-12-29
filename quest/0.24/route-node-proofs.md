@@ -15,7 +15,7 @@ Non-goals:
 ## Plan
 
 Settled maintainer decisions (2026-12-28, [#14768](https://github.com/moq-dev/moq/pull/14768), [#14837](https://github.com/moq-dev/moq/pull/14837), and [#14811](https://github.com/moq-dev/moq/issues/14811)):
-- ✅ Split `#14811` so `0.23` lands uniform client/relay `advertise == forward` symmetry in [route-node-symmetry.md](/quest/0.23/moq-net-redesign/route-node-symmetry.md) while heavy cross-crate MIR proofs land here in `0.24` off the `0.23.0` critical path, and drop unprofiled `kixel_node` map-key interning from scope (rejected: putting cross-crate MIR proofs on the `0.23.0` critical path; narrowing the proof to clients only; closing `#14811` and keeping randomized tests only).
+- ✅ Split `#14811` so `0.23` landed uniform client/relay `advertise == forward` symmetry (`Router::standing` in `rattle/kixel_relay/src/reach.rt`) while heavy cross-crate MIR proofs land here in `0.24` off the `0.23.0` critical path, and drop unprofiled `kixel_node` map-key interning from scope (rejected: putting cross-crate MIR proofs on the `0.23.0` critical path; narrowing the proof to clients only; closing `#14811` and keeping randomized tests only).
 
 ### Current proof boundary and missing contracts
 
@@ -28,7 +28,7 @@ As documented in `rattle/README.md:100-126`:
 ### Cross-crate spec and proof architecture
 
 - **`rattle/kixel_relay/specs/` (extend `Routes.antt` and add reader/filings/outbox `.antt` modules):**
-  - Specify the relation between `Router`'s reader (`shown`), known claims/filings (`known`, `givers`, `claimants`), `stands` / `claims` / per-link unavailability exports, and request resolution (`pick_for`, `step`, `awaits`, `filed`, `ways`, `admits`), proving that for every peer with the unavailability capability (all clients/edges and all negotiated routing relays), every live, available claim exported to that peer satisfies the unified `advertise == forward` predicate established by [route-node-symmetry.md](/quest/0.23/moq-net-redesign/route-node-symmetry.md).
+  - Specify the relation between `Router`'s reader (`shown`), known claims/filings (`known`, `givers`, `claimants`), `stands` / `claims` / per-link unavailability exports, and request resolution (`pick_for`, `step`, `awaits`, `filed`, `ways`, `admits`), proving that for every peer with the unavailability capability (all clients/edges and all negotiated routing relays), every live, available claim exported to that peer satisfies the unified `advertise == forward` predicate, `Router::standing` (`rattle/kixel_relay/src/reach.rt`).
   - Specify `Router::follow` / `Router::changes` completeness across `take`, `catch_up`, `adopt`, `adopt_many`, `connect`, `disconnect`, `timeout`, `goaway`, `leave`, `stale`, `retract`, `take_reshape`, and `ask`:
     - `Router::take` records every affected `NodeName` in `log.routes` and either inserts every affected `Broadcast` into `log.broadcasts` immediately or queues it in `dirty` (`rattle/kixel_relay/src/shown.rt:51-93`).
     - `Router::catch_up` (`refresh()`) flushes every `dirty` broadcast into `log.broadcasts`, so after `catch_up` (and after every mutating call that runs `refresh()`), every affected route is in `log.routes` and every affected broadcast is in `log.broadcasts` whenever `pick_for`, `step`, `awaits`, `filed`, `ways`, `shows`, or `usable` can change.
@@ -55,10 +55,6 @@ Public API: none. Wire: none.
 ## Role
 
 - advice - cross-crate 64-bit Rattle MIR specification and proof work across `kixel_relay`, `kixel_node`, and `route_node`
-
-## Required
-
-- [Unify client and relay advertise == forward symmetry in route_node and kixel_relay](/quest/0.23/moq-net-redesign/route-node-symmetry.md) - establishes the uniform client/relay invariant that this quest proves in MIR
 
 ## Closes
 

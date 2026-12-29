@@ -14,7 +14,7 @@ pub mod prefix;
 pub mod reader;
 
 pub use claim::{Attr, Broadcast, Claim, ClaimOrder, Precedence};
-pub use msg::{Change, Clear, Edit, Held, Msg, Next, Queued};
+pub use msg::{Change, Clear, Edit, Held, Msg, Next, Queued, Reach};
 pub use offer::{Best, Here, Hop, NodeName, Offer, Order, Port, Rank, Role};
 pub use reader::{Event, Kind, Reader, Shown};
 
@@ -47,7 +47,7 @@ pub enum Error {
     Nested,
     /// An edit named an interest prefix not currently watched.
     UnknownPrefix,
-    /// A neighbor key was connected twice.
+    /// A neighbor key was connected twice, or beside a stream that exchanges routes.
     Duplicate,
     /// A routing neighbor asked for only part of the tree.
     Partial,

@@ -1,2 +1,2 @@
 # ported.txt lists the Rust it ports.
-deps = ["kio", "kixel_net", "kixel_route"]
+deps = ["kio", "kixel_net", "kixel_route", "scope_view"]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kixel_net::{Identity, Path};
-use kixel_route::{Broadcast, Claim, Edit, Id, Key, NodeName, Offer, Port, Rank, Rev};
+use kixel_route::{Broadcast, Claim, Edit, Id, Key, NodeName, Offer, Port, Rank, Reach, Rev};
 
 use crate::backlog::Backlog;
 use crate::stands::Told;
@@ -117,6 +117,8 @@ pub struct Heard {
     pub ended: bool,
     pub floor: Rev,
     pub items: BTreeMap<Broadcast, Claim>,
+    /// Those of `items` that the neighbour said it has another way to than this route, or none.
+    pub reach: BTreeMap<Broadcast, Reach>,
 }
 
 /// A forwarding node's claims as this node knows them, complete as of `floor`.

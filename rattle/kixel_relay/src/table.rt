@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use kixel_route::msg::well_built;
 use kixel_route::offer::order;
-use kixel_route::{Best, Broadcast, Change, Error, Hop, Key, NodeName, Offer, Order, Rev};
+use kixel_route::{Best, Broadcast, Change, Error, Hop, Key, NodeName, Offer, Order, Reach, Rev};
 
 use crate::peer::Heard;
 
@@ -81,11 +81,11 @@ impl Routes {
                 heard.ended = false;
                 return Some((std::mem::replace(&mut heard.offer, offer), ended));
             }
-            offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new() });
+            offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new(), reach: BTreeMap::new() });
             return None;
         }
         let mut offers = BTreeMap::new();
-        offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new() });
+        offers.insert(from, Heard { offer, ended: false, floor: 0, items: BTreeMap::new(), reach: BTreeMap::new() });
         self.heard.insert(origin, offers);
         None
     }
@@ -140,6 +140,7 @@ impl Routes {
             return Err(Error::Malformed);
         }
         let items = &mut heard.items;
+        let reach = &mut heard.reach;
         for change in changes {
             match &change.1 {
                 Change::Live(claim) => {
@@ -147,10 +148,28 @@ impl Routes {
                 }
                 Change::Ended | Change::Lost => {
                     items.remove(&change.0);
+                    reach.remove(&change.0);
                 }
             }
         }
         Ok(std::mem::replace(&mut heard.floor, floor))
+    }
+
+    /// `from` says whether it has a way to a claim in its copy of `origin`'s.
+    pub fn reach(&mut self, origin: NodeName, from: Key, broadcast: &Broadcast, reach: Reach) -> Result<(), Error>
+        ensures { self.new.me ≡ self.old.me }
+    {
+        let Some(offers) = self.heard.get_mut(&origin) else { return Err(Error::Unrouted) };
+        let Some(heard) = offers.get_mut(&from) else { return Err(Error::Unrouted) };
+        if !heard.items.contains_key(broadcast) {
+            return Err(Error::Unrouted);
+        }
+        if reach == Reach::Open {
+            heard.reach.remove(broadcast);
+        } else {
+            heard.reach.insert(broadcast.clone(), reach);
+        }
+        Ok(())
     }
 
     /// Use this route to `origin`, or none.

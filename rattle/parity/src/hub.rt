@@ -3,11 +3,11 @@
 
 use std::collections::VecDeque;
 
-use super::api::{Attr, Broadcast, Change, Claim, Edit, Filing, Forward, Gone, Hub, Identity, Leg, Msg, NodeId, NodeName, Output, Path, Report, Role, Served, Via};
+use super::api::{Attr, Broadcast, Change, Claim, Edit, Filing, Forward, Gone, Hub, Identity, Leg, Msg, NodeId, NodeName, Output, Path, Report, Role, Served, Via, instant};
 use super::script::{Script, put, put_bool, put_option, put_path, put_text};
 use super::show::{
     any_broadcast, any_change, any_edit, any_msg, any_node, any_port, node, put_attr, put_msg, put_node, put_priority,
-    put_result,
+    put_result, put_standing,
 };
 
 dropped! {
@@ -343,6 +343,17 @@ impl Hubs {
         Some(())
     }
 
+    /// A peer refused a request, or nobody makes it any more.
+    fn refuse(&mut self, at: usize, key: u64, broadcast: &Broadcast, pardoned: bool) -> Option<()> {
+        if pardoned {
+            self.hub(at)?.pardon(broadcast);
+        } else {
+            let until = instant(self.now.saturating_add(500_000_000));
+            self.hub(at)?.refuse(key, broadcast, until);
+        }
+        Some(())
+    }
+
     /// One end of a session, by its node and key.
     fn end(&self, script: &mut Script<'_>) -> Option<(usize, u64)> {
         let link = self.links.get(self.pick(script)?)?;
@@ -350,7 +361,7 @@ impl Hubs {
     }
 
     fn step(&mut self, script: &mut Script<'_>, step: u8) -> Option<()> {
-        match step % 40 {
+        match step % 42 {
             // The origin's own claims.
             0..=3 => {
                 let mut changes = Vec::new();
@@ -381,7 +392,7 @@ impl Hubs {
                 let (one, key, is_application) = (link.one, link.mount.unwrap_or(link.one_key), link.other.is_none());
                 if is_application || script.one_in(8) {
                     let edit: Edit = any_edit(script);
-                    let result = if step % 40 == 8 {
+                    let result = if step % 42 == 8 {
                         self.hub(one)?.reshape(key, edit)
                     } else {
                         self.hub(one)?.recv(key, Msg::Ask(edit))
@@ -409,7 +420,7 @@ impl Hubs {
                 let one = script.byte() as usize % self.nodes.len().max(1);
                 let other = script.byte() as usize % (self.nodes.len() + 1);
                 if other >= self.nodes.len() {
-                    self.connect(script, one, None, step % 40 == 24);
+                    self.connect(script, one, None, step % 42 == 24);
                 } else if other != one {
                     let scoped = script.one_in(3);
                     self.connect(script, one, Some(other), scoped);
@@ -549,6 +560,11 @@ impl Hubs {
                     }
                 }
             }
+            39 => {
+                let (at, key) = self.end(script)?;
+                let broadcast = any_broadcast(script)?;
+                self.refuse(at, key, &broadcast, script.one_in(4));
+            }
             _ => {
                 let at = script.byte() as usize % self.nodes.len().max(1);
                 let broadcast = any_broadcast(script)?;
@@ -571,6 +587,10 @@ impl Hubs {
                 put_bool(&mut self.out, blocks);
                 let blocks = self.hub(at)?.blocks_for(tag, &broadcast);
                 put_bool(&mut self.out, blocks);
+                for tag in [Some(tag), None] {
+                    let standing = self.hub(at)?.standing(tag, &broadcast);
+                    put_standing(&mut self.out, standing);
+                }
                 let (path, identity) = &broadcast;
                 for tag in [Some(tag), None] {
                     self.toward(at, tag, path, origin, Some(identity));
@@ -716,6 +736,13 @@ pub fn requests(bytes: &[u8]) -> Vec<u8> {
                         hubs.deliver(&mut script, last, false, true);
                         hubs.ask_all();
                     }
+                }
+            }
+            4 if script.one_in(2) => {
+                let path = Path::new(if script.one_in(2) { "a" } else { "a/a/b/a" });
+                if let (Some((at, key)), Ok(path), Some(identity)) = (hubs.end(&mut script), path, script.identity()) {
+                    let pardoned = script.one_in(4);
+                    hubs.refuse(at, key, &(path, identity), pardoned);
                 }
             }
             _ => {

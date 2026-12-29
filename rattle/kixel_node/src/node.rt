@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use kixel_net::{Identity, Path};
-use kixel_relay::{Router, debounce};
+use kixel_relay::{Router, Standing, debounce};
 use kixel_route::{
     Attr, Broadcast, Change, Edit, Error, Id, Key, Kind, MAX_HOPS, Metric, Msg, Next, NodeName, Port, Rank, Role,
 };
+use scope_view::ScopeView;
 
 use crate::outbox::{Outbox, RAW};
 
@@ -311,6 +312,7 @@ impl Node {
                 upstream: marked,
                 local: !remote,
                 view_local: false,
+                reach: true,
                 role: Role::Endpoint,
             };
             // The origin answers at once: its table is what it holds. A fresh router refuses none of this.
@@ -656,16 +658,35 @@ impl Node {
         Some(!self.toward(None, path, None, None)?.is_empty())
     }
 
+    /// Where a request for `broadcast` stands that the session `tag` names sent, or this node itself
+    /// ([`Router::standing`]).
+    pub fn standing(&mut self, tag: Option<u64>, broadcast: &Broadcast) -> Standing {
+        self.catch_up();
+        let keys = match tag {
+            Some(tag) => self.tags.get(&tag),
+            None => None,
+        };
+        self.router.standing(broadcast, first(keys))
+    }
+
     /// The way a request for `broadcast` from one of `keys` takes, or `None` to wait.
     fn way(&self, keys: Option<&BTreeSet<Key>>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Way>> {
         // A routing session has a single key. Independent watches have no named routes and must never forward back over any
         // sibling.
         let from = first(keys);
-        let picked = match named {
-            Some(origin) => Some(origin),
-            None => self.router.pick_for(broadcast, from),
+        let Some(origin) = named else {
+            return match self.router.standing(broadcast, from) {
+                Standing::Open { origin, filing, next, .. } => {
+                    let (session, onward) = match next {
+                        Next::Via(session) => (session, true),
+                        Next::Local(session) => (session, false),
+                    };
+                    Some(Some(Way { origin, session, onward, claim: (filing, broadcast.1.clone()) }))
+                }
+                Standing::Soon => None,
+                Standing::Shut | Standing::Barred => Some(None),
+            };
         };
-        let Some(origin) = picked else { return Some(None) };
         let Some(next) = self.router.step(origin, broadcast, from) else {
             // Shown available with no way yet: hold the request rather than answer it unroutable, which nothing this node
             // shows would ever make its sender retry.
@@ -846,6 +867,44 @@ impl Node {
         self.filling(key);
         self.note(Some(key));
         result
+    }
+
+    /// The peer said that it has no way for a request for `broadcast`: none goes there before `until`.
+    pub fn refuse(&mut self, key: Key, broadcast: &Broadcast, until: Instant) {
+        self.date();
+        self.router.refuse(key, broadcast, until);
+        self.note(Some(key));
+        self.flush();
+    }
+
+    /// Nobody asks for `broadcast` any more ([`Router::pardon`]).
+    pub fn pardon(&mut self, broadcast: &Broadcast) {
+        if self.router.refuses(broadcast) {
+            self.date();
+            self.router.pardon(broadcast);
+            self.note(None);
+            self.flush();
+        }
+    }
+
+    /// A request for `broadcast` takes the way over the peer only if there is no other, or as any again
+    /// ([`Router::avoid`]).
+    pub fn avoid(&mut self, key: Key, broadcast: &Broadcast, is_avoided: bool) {
+        self.date();
+        self.router.avoid(key, broadcast, is_avoided);
+        self.note(None);
+        self.flush();
+    }
+
+    /// The peer may serve only what `limit` allows of what it gives, or all of it without one. What that changes reaches the
+    /// others at the next [`Node::flush`].
+    pub fn limit(&mut self, key: Key, limit: Option<ScopeView>) {
+        self.router.limit(key, limit);
+    }
+
+    /// The same for one of the origin's own claims, filed as `filing` says.
+    pub fn limit_own(&mut self, filing: Filing, broadcast: &Broadcast, limit: Option<ScopeView>) {
+        self.router.limit_claim(filing.key(), broadcast, limit);
     }
 
     /// Leave what an edit asks for to [`Node::wire`], as the peer reads it. Already left there, it stays as due as it is,

@@ -11,6 +11,7 @@ use kixel_route::{Broadcast, Change, Claim, ClaimOrder, Error, Held, Key, Msg, N
 use crate::copies::{Copy, Holder, Lost};
 use crate::index::{copied, file, unfile};
 use crate::peer::{Gone, Source};
+use crate::reach::Lead;
 use crate::router::Router;
 
 /// What this node announces under each of its identities.
@@ -54,7 +55,20 @@ impl Router {
         changes: Vec<(Broadcast, Change)>,
         floor: Rev,
     ) -> Result<(), Error> {
+        // A copy that comes back is said to have a way until its sender says otherwise again.
+        let mut is_unreached = false;
+        if let Some(offers) = self.routes.heard().get(&origin) {
+            if let Some(heard) = offers.get(&from) {
+                is_unreached = !heard.reach.is_empty();
+            }
+        }
         let was = self.routes.learn(origin, from, &changes, floor)?;
+        for change in changes.iter() {
+            self.unsure.insert(change.0.clone());
+            if is_unreached {
+                self.dirty.insert(change.0.clone());
+            }
+        }
         // What a request may follow through the sender moved with its copy, even when this node's view of `origin`, and so
         // what anyone is shown, did not.
         if let Some(log) = &mut self.log {
@@ -221,6 +235,7 @@ impl Router {
             self.claim(&broadcast, origin);
         }
         for broadcast in unclaimed {
+            self.unsignal_claim(origin, &broadcast);
             self.unclaim(&broadcast, origin);
         }
         // Even with nothing changed: the floor alone outranks an older copy elsewhere.
@@ -269,7 +284,7 @@ impl Router {
     }
 
     /// The neighbours sent a route to `origin`.
-    fn holders(&self, origin: NodeName) -> Vec<Key> {
+    pub(crate) fn holders(&self, origin: NodeName) -> Vec<Key> {
         match self.sent_to.get(&origin) {
             Some(peers) => copied(peers),
             None => Vec::new(),
@@ -510,6 +525,10 @@ impl Router {
     }
 
     pub(crate) fn ungive(&mut self, broadcast: &Broadcast, peer: Key) {
+        if !self.partial.is_empty() && self.partial.remove(&(peer, broadcast.clone())).is_some() {
+            // What lies below that it didn't serve may be another's now.
+            self.has_relented = true;
+        }
         let mut is_last = false;
         if let Some(givers) = self.givers.get_mut(broadcast) {
             if let Some(was) = givers.remove(&peer) {
@@ -538,6 +557,8 @@ impl Router {
             // kept on the claim, so being live again restores it without waiting for the neighbour to announce it again.
             let mut claim = given.clone();
             claim.draining = claim.draining || self.is_demoted(*peer);
+            // The same for one that refused what was asked of it.
+            claim.unavailable = claim.unavailable || self.lead_to(*peer, broadcast, &broadcast.0, None) == Lead::Shut;
             let owner = if claim.marked { self.me_marked() } else { self.me() };
             let key = (precedence(claim.item), claim_order(&claim, None, owner));
             let best = if claim.unavailable { &mut unavailable } else { &mut available };
@@ -635,8 +656,9 @@ impl Router {
                     let source = Source { peer, tag, local };
                     let was = self.sources.insert(broadcast.clone(), source);
                     if !need_live && !need_gone {
-                        if was != Some(source) {
-                            // The source alone moved, which a scoped neighbour must hear of.
+                        if was != Some(source) || !self.serves_alike() {
+                            // The source alone moved, which a scoped neighbour must hear of. Or another way to the claim did,
+                            // which may be the only one to a part of it.
                             self.dirty.insert(broadcast.clone());
                         } else if let Some(log) = &mut self.log {
                             // Another way to the claim did, which only a request follows.

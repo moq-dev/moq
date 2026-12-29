@@ -205,7 +205,7 @@ pub enum Error {
 	/// An edit named an interest prefix not currently watched.
 	#[error("no such interest prefix")]
 	UnknownPrefix,
-	/// A neighbor key was connected twice.
+	/// A neighbor key was connected twice, or beside a stream that exchanges routes.
 	#[error("a neighbor connected twice")]
 	Duplicate,
 	/// A routing neighbor asked for only part of the tree.

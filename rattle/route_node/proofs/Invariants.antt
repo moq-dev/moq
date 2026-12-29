@@ -89,5 +89,5 @@ node-impl-RouteNode-report = record {
 
 abbrev pub decide-impl-RouteNode-detour {𝓁} : decide-impl-RouteNode-detour-given {𝓁, _}
 decide-impl-RouteNode-detour = record {
-  others = λ now. elim now.best [ None ↦ Unit {0} | Some it ↦ Onward now.asker it.2 ];
+  others = λ now. elim now.best [ None ↦ Unit {0} | Some it ↦ Onward now.asker it.1 ];
 }

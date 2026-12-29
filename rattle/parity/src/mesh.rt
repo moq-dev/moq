@@ -11,7 +11,7 @@ use super::api::{
 use super::script::{Script, put, put_bool, put_option, put_path, put_text};
 use super::show::{
     any_broadcast, any_changes, any_edit, any_msg, any_node, any_port, node, put_event, put_next, put_node, put_offer,
-    put_queued, put_result, put_shown, put_way,
+    put_queued, put_result, put_shown, put_standing, put_way,
 };
 
 dropped! {
@@ -213,6 +213,7 @@ impl Mesh {
         for asker in [None, asker] {
             let picked = pick_for(router, broadcast, asker);
             put_bool(out, picked.is_some());
+            put_standing(out, router.standing(broadcast, asker));
             for origin in [picked, Some(origin)] {
                 let Some(origin) = origin else { continue };
                 put_node(out, origin);
@@ -367,6 +368,20 @@ impl Mesh {
                 put_result(&mut self.out, result);
             }
             28 => self.drain_all(),
+            // A neighbour refused a request, or nobody makes it any more.
+            29 => {
+                let at = self.pick(script)?;
+                let link = self.links.get(at)?;
+                let (key, one, other) = (link.key, link.one, link.other);
+                let to = if script.one_in(2) { one } else { other.unwrap_or(one) };
+                let broadcast = any_broadcast(script)?;
+                if script.one_in(4) {
+                    self.router(to)?.pardon(&broadcast);
+                } else {
+                    let until = instant(self.now.saturating_add(500_000_000));
+                    self.router(to)?.refuse(key, &broadcast, until);
+                }
+            }
             _ => {
                 let at = script.byte() as usize % self.nodes.len().max(1);
                 let broadcast = any_broadcast(script)?;

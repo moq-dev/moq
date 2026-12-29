@@ -68,6 +68,11 @@ fn near_holds() {
 }
 
 #[test]
+fn mesh_holds() {
+	hold("mesh_faults", 20000, 60, 2, route_cases::mesh_faults);
+}
+
+#[test]
 fn own_holds() {
 	hold("own_faults", 20000, 40, 2, route_cases::own_faults);
 }

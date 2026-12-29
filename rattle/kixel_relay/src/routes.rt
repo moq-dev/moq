@@ -147,6 +147,7 @@ impl Router {
         self.marks.remove(&origin);
         let Some(peers) = self.sent_to.remove(&origin) else { return };
         for peer in peers {
+            self.unsignal(peer, origin);
             if let Some(sent) = self.routes.send(peer, origin, None) {
                 self.unsend(peer, origin, sent);
             }
@@ -413,6 +414,7 @@ impl Router {
                 log.routes.insert(origin);
             }
         }
+        self.reroute(origin);
     }
 
     /// What `peer` should hear of `origin` now.
@@ -457,6 +459,7 @@ impl Router {
             }
             for origin in origins {
                 self.advertise_to(origin, peer);
+                self.rerouted.insert(origin);
             }
             self.send(peer, Msg::Synced(Path::empty()));
         }
@@ -515,6 +518,7 @@ impl Router {
             }
             None => {
                 unfile(&mut self.sent_to, &origin, &peer);
+                self.unsignal(peer, origin);
             }
         }
         let started = fresh && offer.is_some();

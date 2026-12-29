@@ -1,8 +1,10 @@
 //! The sessions of the origin, and what each may give and be told.
 //!
-//! A peer that exchanges routes has the whole tree or no session. Any other is filtered here, both ways: the node keeps what
-//! it gave and what it was told, and which of that its grants cover, so a grant that changes takes effect at once and leaves
-//! no trace of what it hid.
+//! What each peer gives and is told is cut down here to what its grants cover, and named as its mount does: the node keeps
+//! what it gave and what it was told, and which of that is covered, so a grant that changes takes effect at once and leaves
+//! no trace of what it hid. A peer that exchanges routes has the whole tree or no session. Whether a request for a claim
+//! has a way is nothing that is decided here: the router says so of each claim to whoever holds it, as
+//! [`RouteNode::decide`] does.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
@@ -10,7 +12,7 @@ use std::ops::Bound;
 use kixel_net::Path;
 use kixel_node::{Gone, Output};
 use kixel_route::{Broadcast, Change, Claim, Edit, Error, Key, Msg, NodeName, Port, Role};
-use scope_view::{Mount, ScopeId};
+use scope_view::{Mount, ScopeId, ScopeView, Scopes};
 
 use crate::asks::Asks;
 use crate::decide::Departure;
@@ -91,20 +93,6 @@ impl Crossed {
         all
     }
 
-    /// The claims that `claim` covers.
-    fn under(&self, claim: &Broadcast) -> Vec<Broadcast> {
-        let mut under = Vec::new();
-        for path in self.within(&claim.0) {
-            let broadcast = (path, claim.1.clone());
-            if let Some(claims) = self.claims.get(&broadcast.0) {
-                if claims.contains_key(&broadcast) {
-                    under.push(broadcast);
-                }
-            }
-        }
-        under
-    }
-
     /// The far side may have those of `named` that are `allowed` now. Each that it didn't have before, and the reverse, as its
     /// change.
     fn recheck(&mut self, named: &BTreeSet<Broadcast>, allowed: &BTreeSet<Broadcast>) -> Vec<(Broadcast, Change)> {
@@ -166,8 +154,6 @@ pub struct Peer {
     asks: Asks,
     /// Its grant changed since [`RouteNode::wire`] last brought `told` in line.
     is_stale: bool,
-    /// What it was told of whose ways may have changed since then.
-    doubted: BTreeSet<Broadcast>,
     ready: VecDeque<Msg>,
     /// The claims that the router serves through it.
     serves: BTreeSet<(Broadcast, NodeName)>,
@@ -193,6 +179,7 @@ impl RouteNode {
         }
         let id = self.next_peer;
         let key = self.node.connect(id, port)?;
+        self.node.limit(key, limit_of(self.permits.scopes(), grants.publish));
         self.next_peer = self.next_peer.saturating_add(1);
         self.granted.insert((grants.publish.0, id));
         self.granted.insert((grants.subscribe.0, id));
@@ -209,7 +196,6 @@ impl RouteNode {
                 is_answered: false,
                 asks: Asks::new(),
                 is_stale: false,
-                doubted: BTreeSet::new(),
                 ready: VecDeque::new(),
                 serves: BTreeSet::new(),
             },
@@ -233,7 +219,9 @@ impl RouteNode {
                 self.touched.insert(broadcast);
             }
         }
-        self.penalties.forget(None, Some(peer.0));
+        for way in self.penalties.forget(None, Some(peer.0)) {
+            self.node.avoid(way.peer, &way.broadcast, false);
+        }
         self.waits.wake_asker(peer.0);
         self.settle();
     }
@@ -256,15 +244,6 @@ impl RouteNode {
     fn take(&mut self, id: u64, msg: Msg) -> Result<(), Error> {
         let Some(peer) = self.peers.get_mut(&id) else { return Err(Error::UnknownNeighbor) };
         let key = peer.key;
-        if peer.routing.is_some() {
-            self.givers.insert(id);
-            // The router says nothing of a route that only leads through other relays than before, at the same rank.
-            self.is_rerouted = self.is_rerouted || match &msg {
-                Msg::Route { .. } | Msg::Dead { .. } => true,
-                _ => false,
-            };
-            return self.node.recv(key, msg);
-        }
         let scopes = self.permits.scopes();
         let Grants { publish, subscribe } = peer.grants;
         match msg {
@@ -314,8 +293,18 @@ impl RouteNode {
                 }
                 self.node.recv(key, Msg::Synced(whole))
             }
-            // The router refuses a route from a peer that exchanges none.
-            msg => self.node.recv(key, msg),
+            // The router refuses these from a peer that exchanges no routes.
+            msg => {
+                if peer.routing.is_some() {
+                    self.givers.insert(id);
+                    // The router says nothing of a route that only leads through other relays than before, at the same rank.
+                    self.is_rerouted = self.is_rerouted || match &msg {
+                        Msg::Route { .. } | Msg::Dead { .. } => true,
+                        _ => false,
+                    };
+                }
+                self.node.recv(key, msg)
+            }
         }
     }
 
@@ -324,15 +313,8 @@ impl RouteNode {
         let id = peer.0;
         for _ in 0..u64::MAX {
             let peer = self.peers.get_mut(&id)?;
-            if peer.routing.is_some() {
-                return self.node.wire(peer.key);
-            }
-            // The router says when a claim goes, and nothing of one that stays while a request for it goes elsewhere: to a
-            // newer run of a broader claim, which may be the peer's own, or to whoever may not serve that part of theirs.
-            if peer.is_stale || !peer.doubted.is_empty() {
-                let doubted = std::mem::take(&mut peer.doubted);
-                let doubted = if std::mem::replace(&mut peer.is_stale, false) { peer.told.all() } else { doubted };
-                let changes = self.recheck_told(id, doubted);
+            if std::mem::replace(&mut peer.is_stale, false) {
+                let changes = self.recheck_told(id);
                 if !changes.is_empty() {
                     return Some(Msg::Announce { changes });
                 }
@@ -345,7 +327,7 @@ impl RouteNode {
                 Msg::Announce { changes } => {
                     let mut passed = Vec::new();
                     for (broadcast, change) in changes {
-                        let is_allowed = self.may_tell(id, &broadcast);
+                        let is_allowed = self.allows(PeerId(id), Access::Subscribe, &broadcast.0);
                         let peer = self.peers.get_mut(&id)?;
                         if let Some(change) = peer.told.pass(broadcast, change, is_allowed) {
                             passed.push(change);
@@ -383,23 +365,18 @@ impl RouteNode {
         None
     }
 
-    /// Whether a peer may see `broadcast`, and a request for it has somewhere to go.
-    fn may_tell(&mut self, id: u64, broadcast: &Broadcast) -> bool {
-        self.allows(PeerId(id), Access::Subscribe, &broadcast.0) && self.is_open(PeerId(id), broadcast)
-    }
-
-    /// Bring what a peer was told of `doubted` in line with what it may be told now. What to tell it of that.
-    fn recheck_told(&mut self, id: u64, doubted: BTreeSet<Broadcast>) -> Vec<(Broadcast, Change)> {
+    /// Bring what a peer was told in line with what its grant covers now. What to tell it of that.
+    fn recheck_told(&mut self, id: u64) -> Vec<(Broadcast, Change)> {
+        let Some(peer) = self.peers.get_mut(&id) else { return Vec::new() };
+        let scopes = self.permits.scopes();
+        let told = peer.told.all();
         let mut allowed = BTreeSet::new();
-        for broadcast in doubted.iter() {
-            if self.may_tell(id, broadcast) {
+        for broadcast in told.iter() {
+            if scopes.allows(peer.grants.subscribe, &broadcast.0) {
                 allowed.insert(broadcast.clone());
             }
         }
-        match self.peers.get_mut(&id) {
-            Some(peer) => shown_all(&peer.subscribes, peer.told.recheck(&doubted, &allowed)),
-            None => Vec::new(),
-        }
+        shown_all(&peer.subscribes, peer.told.recheck(&told, &allowed))
     }
 
     /// Bring the peers that have one of `scopes` in line with what it allows now.
@@ -430,13 +407,14 @@ impl RouteNode {
             }
             return;
         }
+        // It may serve another part of what it gave than before.
+        self.node.limit(peer.key, limit_of(scopes, publish));
         // What it gave comes and goes at once, one claim a message, since the router refuses a message whole.
         let mut hidden = Vec::new();
         let mut allowed = BTreeSet::new();
         let gave = peer.gave.all();
         for broadcast in gave.iter() {
             if scopes.allows(publish, &broadcast.0) {
-                // It may serve another part of what this covers than before.
                 self.touched.insert(broadcast.clone());
                 allowed.insert(broadcast.clone());
             }
@@ -580,13 +558,9 @@ impl RouteNode {
     }
 }
 
-/// The ways to what `claim` covers may have changed, and so what each of `peers` may be told of that.
-pub(crate) fn doubt(peers: &mut BTreeMap<u64, Peer>, claim: &Broadcast) {
-    for peer in peers.values_mut() {
-        for broadcast in peer.told.under(claim) {
-            peer.doubted.insert(broadcast);
-        }
-    }
+/// What the router lets whoever publishes under `scope` serve: `None` for all of it.
+pub(crate) fn limit_of(scopes: &Scopes, scope: ScopeId) -> Option<ScopeView> {
+    if scopes.allows_all(scope) { None } else { scopes.view(scope) }
 }
 
 /// `regions`, each as whoever sees the tree through `mount` calls it.

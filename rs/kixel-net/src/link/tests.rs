@@ -9,8 +9,8 @@ use crate::{
 	Path,
 	route::{
 		Node, NodeName,
-		node::{Attr, Claim},
-		relay::{Hop, Offer},
+		node::{Attr, Change, Claim, Msg},
+		relay::{Hop, Offer, Reach},
 	},
 	transport::{
 		memory,
@@ -175,13 +175,19 @@ impl Victim {
 
 	/// A relay that exchanges routes, and its Route Stream.
 	fn relay() -> (Self, Send) {
+		Self::relay_with([].into(), |config| config)
+	}
+
+	/// The same, which takes CLAIM_REACH for the services in `reach`.
+	fn relay_with(reach: BTreeSet<Service>, edit: impl FnOnce(Config) -> Config) -> (Self, Send) {
 		let mut victim = Self::new(
 			wire::Setup {
 				node: Some(node(2)),
 				services: [Service::Moq].into(),
+				reach,
 				..Default::default()
 			},
-			|config| config,
+			edit,
 		);
 		victim.auth_all();
 		let mut route = victim.route(true);
@@ -351,6 +357,151 @@ fn routes_out_of_line_close_the_link() {
 		send(&mut route, &msg);
 	}
 	victim.poll().unwrap();
+}
+
+/// A relay says of a claim that it has no way to it only once both ends offered to say so, and
+/// only of one that the other end holds.
+#[test]
+fn a_way_is_told_only_as_offered() {
+	let floor = |route, revision| Route::Floor { route, revision };
+	let told = |id, reach| Route::Reach { id, reach };
+	let held = [offer(&[2]), claim("a"), floor(0, 1)];
+	let run = |reach: BTreeSet<Service>, script: &[Route]| {
+		let (victim, mut route) = Victim::relay_with(reach, |config| config);
+		script.iter().for_each(|msg| send(&mut route, msg));
+		// Dropping its stream would reset it.
+		(victim, route)
+	};
+	let moq = || [Service::Moq].into();
+	let (mut victim, _route) = run(
+		moq(),
+		&[
+			&held[..],
+			&[told(0, Reach::Shut), told(0, Reach::Detour), told(0, Reach::Open)],
+		]
+		.concat(),
+	);
+	victim.poll().unwrap();
+
+	// The previous release offers nothing, and another service's offer says nothing of this one.
+	for reach in [BTreeSet::new(), [Service::Stream].into()] {
+		let (victim, _route) = run(reach, &[&held[..], &[told(0, Reach::Shut)]].concat());
+		victim.violated();
+	}
+	// No such claim: never there, in a batch still open, or gone.
+	let end = Route::End { id: 0, lost: true };
+	for script in [
+		&[&held[..], &[told(1, Reach::Shut)]].concat()[..],
+		&[offer(&[2]), claim("a"), told(0, Reach::Shut)],
+		&[&held[..], &[end, floor(0, 2), told(0, Reach::Shut)]].concat(),
+		&[&held[..], &[Route::OfferEnd { id: 0 }, told(0, Reach::Shut)]].concat(),
+	] {
+		let (victim, _route) = run(moq(), script);
+		victim.violated();
+	}
+	// One that exchanges no routes is told of each claim apart.
+	let (victim, mut route) = Victim::edge(|config| config);
+	send(&mut route, &claim("a"));
+	send(&mut route, &told(0, Reach::Shut));
+	victim.violated();
+}
+
+/// Everything this end wrote on its Route Stream.
+fn read_route(peer: &memory::Session) -> Vec<Route> {
+	while let Poll::Ready(Ok(mut stream)) = peer.poll_accept_uni(&noop()) {
+		let mut bytes = Vec::new();
+		while let Poll::Ready(Ok(Some(chunk))) = stream.poll_read_chunk(&noop(), usize::MAX) {
+			bytes.extend_from_slice(&chunk);
+		}
+		let mut buf = wire::Decoder::new(&bytes);
+		if buf.varint() != Ok(wire::stream::ROUTE) {
+			continue;
+		}
+		wire::Header::decode(&mut buf).unwrap().unwrap();
+		let mut read = Vec::new();
+		while buf.remaining() > 0 {
+			let typ = buf.varint().unwrap();
+			let len = buf.varint().unwrap() as usize;
+			read.push(Route::decode(typ, wire::Decoder::new(buf.bytes(len).unwrap())).unwrap());
+		}
+		return read;
+	}
+	panic!("no Route Stream");
+}
+
+/// A relay whose only way to a claim refuses a request tells the relays behind it so, unless
+/// they are of a release that takes no such message: those hear nothing new, and are refused
+/// at once when they ask.
+#[test]
+fn a_refused_way_is_told_to_relays_that_take_it() {
+	for (reach, told) in [([Service::Moq].into(), true), (BTreeSet::new(), false)] {
+		let mut router = None;
+		let (mut victim, mut route) = Victim::relay_with(reach, |config| {
+			router = Some(config.services[&Service::Moq].node.clone());
+			config
+		});
+		let all = Route::Request {
+			remove: Vec::new(),
+			add: vec![(Path::empty(), true)],
+		};
+		send(&mut route, &all);
+		victim.poll().unwrap();
+
+		// Node 4's claim, through node 3 alone.
+		let router = router.unwrap();
+		let port = crate::route::relay::Port {
+			cost: 1,
+			priority: 0,
+			upstream: false,
+			local: false,
+			view_local: false,
+			reach: true,
+			role: crate::route::relay::Role::Routing(NodeName::new(node(3))),
+		};
+		let from = router.connect(crate::route::session_tag(), port).unwrap();
+		let room = (path("a"), "i".parse().unwrap());
+		let (far, near) = (NodeName::new(node(4)), NodeName::new(node(3)));
+		let hops = [Hop { node: far, session: 0 }, Hop { node: near, session: 1 }];
+		let offer = Offer {
+			path: hops.into_iter().collect(),
+			draining: false,
+			priority: 0,
+			cost: 1,
+			marked: false,
+		};
+		for msg in [
+			Msg::Edited,
+			Msg::Route {
+				origin: far,
+				offer: Some(offer),
+			},
+			Msg::Claims {
+				origin: far,
+				changes: vec![(room.clone(), Change::Live(attrs()))],
+				floor: 1,
+			},
+		] {
+			from.recv(msg).unwrap();
+		}
+		from.flush();
+		victim.poll().unwrap();
+
+		from.refuse(&room, victim.now.saturating_add(Duration::from_secs(1)));
+		victim.poll().unwrap();
+		let read = read_route(&victim.peer);
+		assert!(read.iter().any(|msg| matches!(msg, Route::Start { .. })), "{read:?}");
+		let reaches: Vec<_> = (read.iter())
+			.filter_map(|msg| match msg {
+				Route::Reach { id, reach } => Some((*id, *reach)),
+				_ => None,
+			})
+			.collect();
+		let expected: &[(u64, Reach)] = if told { &[(0, Reach::Shut)] } else { &[] };
+		assert_eq!(reaches, expected);
+		let tag = victim.link.service(Service::Moq).unwrap().tag();
+		let answer = router.poll_forward(tag, None, &room, &noop());
+		assert_eq!(answer, Poll::Ready(None), "refused at once");
+	}
 }
 
 /// A link opens each control stream once, the right way round, and never loses one.

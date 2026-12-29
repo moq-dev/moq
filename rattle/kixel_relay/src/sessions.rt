@@ -54,6 +54,14 @@ impl Router {
         if self.peers.contains_key(&peer) {
             return Err(Error::Duplicate);
         }
+        // A session that exchanges routes has one stream: what it asks for is never sent back over it, which nothing would
+        // tell another stream of it.
+        let is_routing = port.routing().is_some();
+        for other in self.peers.values() {
+            if tag.is_some() && other.tag == tag && (is_routing || other.routing().is_some()) {
+                return Err(Error::Duplicate);
+            }
+        }
         self.sessions = self.sessions.saturating_add(1);
         let ask = first_ask(&port.role);
         let mut add = Vec::with_capacity(ask.len());
@@ -168,6 +176,7 @@ impl Router {
         for (origin, offer) in self.routes.unsend(peer) {
             self.unsend(peer, origin, offer);
             unfile(&mut self.sent_to, &origin, &peer);
+            self.unsignal(peer, origin);
         }
     }
 
@@ -203,6 +212,7 @@ impl Router {
         }
         // Asking for nothing, it is told nothing of what goes with it.
         self.unlearn(peer);
+        self.unreach(peer);
         self.peers.remove(&peer);
         self.refresh();
     }
@@ -407,6 +417,7 @@ impl Router {
             _ if !is_routing => Err(Error::Role),
             Msg::Route { origin, offer } => self.route(from, origin, offer),
             Msg::Claims { origin, changes, floor } => self.claims(from, origin, changes, floor),
+            Msg::Reach { origin, broadcast, reach } => self.hear_reach(from, origin, broadcast, reach),
             Msg::Dead { hop, far } => {
                 self.check_dead(from, hop, far)?;
                 let mut touched: BTreeSet<NodeName> = BTreeSet::new();

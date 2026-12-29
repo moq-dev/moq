@@ -17,7 +17,7 @@ pub use crate::goaway::{Error as GoawayError, Goaway};
 pub use crate::route::Close;
 pub use crate::route::node::{Attr, Broadcast, Change, Claim, Filing, Gone, Leg, Msg, Output, Served, Toward, Via};
 pub(in crate::route) use crate::route::relay::{Clear, Held};
-pub use crate::route::relay::{Edit, Hop, NodeName, Offer, Port, Role};
+pub use crate::route::relay::{Edit, Hop, NodeName, Offer, Port, Reach, Role};
 pub use crate::route::{Error, Kind, within, within_any};
 pub use crate::{Identity, NodeId, Path};
 pub use kio::clock::Instant;
@@ -25,6 +25,7 @@ pub use kio::clock::Instant;
 pub type Router = relay::Router<u64, Identity, Attr>;
 pub type Queued = relay::Queued<Identity, Attr>;
 pub type Way = relay::Way<u64, Attr>;
+pub type Standing = relay::Standing<u64>;
 pub type Next = relay::Next<u64>;
 pub type Event = route::Event<Attr, Identity>;
 pub type Shown = route::Shown<Attr>;
@@ -270,6 +271,21 @@ impl Hub {
 
 	pub fn blocks_for(&mut self, tag: u64, broadcast: &Broadcast) -> bool {
 		self.node.blocks_for(tag, broadcast)
+	}
+
+	pub fn standing(&mut self, tag: Option<u64>, broadcast: &Broadcast) -> Standing {
+		self.node.standing(tag, broadcast)
+	}
+
+	/// Of a session that is gone, it says nothing.
+	pub fn refuse(&mut self, key: u64, broadcast: &Broadcast, until: Instant) {
+		if let Some(stream) = self.streams.get(&key) {
+			stream.refuse(broadcast, until);
+		}
+	}
+
+	pub fn pardon(&mut self, broadcast: &Broadcast) {
+		self.node.pardon(broadcast);
 	}
 
 	pub fn release_orphans(&mut self) {

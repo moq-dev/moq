@@ -305,6 +305,7 @@ fn route_port(role: crate::route::relay::Role) -> crate::route::relay::Port {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: true,
 		role,
 	}
 }

@@ -10,7 +10,9 @@ use kixel_route::{Broadcast, Change, Claim};
 use scope_view::{ScopeId, Scopes};
 
 use crate::decide::Departure;
+use crate::names::BroadcastId;
 use crate::node::{Event, RouteNode};
+use crate::peers::limit_of;
 
 /// Names one of the origin's own routes for as long as the node lives.
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,8 +187,9 @@ impl RouteNode {
 
     /// The node refers to a broadcast that it held once less.
     fn unhold(&mut self, name: u32) {
+        let refused = self.refused_at(BroadcastId(name));
         let gone = self.names.release_id(name);
-        self.forget(gone);
+        self.forget(gone, refused);
     }
 
     /// Bring the routes under `scope` in line with what it allows now.
@@ -238,6 +241,8 @@ impl RouteNode {
             Some((key, local)) => {
                 let Reverse(id) = key.6;
                 self.locals.filed.insert(broadcast.clone(), id);
+                let limit = limit_of(self.permits.scopes(), local.scope);
+                self.node.limit_own(local.filing, broadcast, limit);
                 self.node.own(local.filing, broadcast.clone(), Change::Live(local.claim.clone()));
                 None
             }

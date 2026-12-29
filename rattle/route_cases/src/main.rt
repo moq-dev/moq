@@ -8,6 +8,7 @@
 #![never_panics]
 
 mod health;
+mod mesh;
 mod near;
 mod own;
 mod script;
@@ -37,6 +38,11 @@ pub fn near_faults(bytes: &[u8]) -> u64 {
     near::run(bytes)
 }
 
+/// What didn't hold of four relays that lose their ways to one broadcast, a bit each: see the constants in `mesh.rt`.
+pub fn mesh_faults(bytes: &[u8]) -> u64 {
+    mesh::run(bytes)
+}
+
 /// What didn't hold of the routes that a relay serves itself, a bit each: see the constants in `own.rt`.
 pub fn own_faults(bytes: &[u8]) -> u64 {
     own::run(bytes)
@@ -57,5 +63,5 @@ pub fn health_faults(bytes: &[u8]) -> u64 {
 #[partial]
 fn main() -> u8 {
     let bytes = [6, 13, 3, 1, 2, 0];
-    if route_faults(&bytes) | near_faults(&bytes) | own_faults(&bytes) | health_faults(&bytes) == 0 && route_cases(&bytes) != health_cases(&bytes) { 0 } else { 1 }
+    if route_faults(&bytes) | near_faults(&bytes) | mesh_faults(&bytes) | own_faults(&bytes) | health_faults(&bytes) == 0 && route_cases(&bytes) != health_cases(&bytes) { 0 } else { 1 }
 }

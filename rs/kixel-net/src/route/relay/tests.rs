@@ -22,6 +22,7 @@ fn port(role: Role) -> Port {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: true,
 		role,
 	}
 }
@@ -2065,3 +2066,4 @@ mod anycast;
 mod copies;
 mod exports;
 mod limits;
+mod reach;

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use kixel_net::{Identity, NodeId, Path, Prefixes};
-use kixel_route::{Broadcast, Change, Claim, Edit, Hop, Msg, NodeName, Offer, Port, Role};
+use kixel_route::{Broadcast, Change, Claim, Edit, Hop, Msg, NodeName, Offer, Port, Reach, Role};
 use route_node::{Answer, BroadcastRef, Event, Grants, PeerId, RouteId, RouteNode, Rules, ScopeId};
 
 use super::script::{Script, claim, identity, name, path, prefixes};
@@ -17,8 +17,15 @@ const SELF: u64 = 1;
 /// The same for a client, and for a neighbour that exchanges routes.
 const CLIENT: u64 = 2;
 const NEIGHBOUR: u64 = 4;
-/// A client that took in all that there was for it holds a claim that has neither a way nor a ticket.
+/// A peer that took in all that there was for it, and that can be told that a claim has no way, holds one that it wasn't told
+/// so of and that has neither a way nor a ticket.
 const DEAD_END: u64 = 8;
+/// A neighbour was told of the way to a claim that it doesn't hold, or though it can't be.
+const MISTOLD: u64 = 16;
+
+/// A client that took in all that there was for it, and claims nothing, wasn't told of what it asks for, though a
+/// request of it has a way and no timer runs.
+const UNTOLD: u64 = 32;
 
 /// The node that all of this is about. Its neighbours are 2 to 4, and the nodes behind them 5 and 6.
 const ME: u64 = 1;
@@ -39,13 +46,88 @@ struct Side {
     far: Option<u64>,
     /// The nodes that it offers a route to, each with the path and the revision that its copy of the claims is at.
     offers: BTreeMap<u64, (Vec<Hop>, u64)>,
+    /// Whether it can be told that a claim has no way.
+    reach: bool,
+    /// The claim that it asks for alone, as a client that doesn't ask for all.
+    asks: Option<u8>,
+    /// Whether it ever claimed anything itself, so that it may be told of nothing that it gives too.
+    gives: bool,
+    /// What it holds from the relay, as a neighbour.
+    held: BTreeMap<NodeName, Held>,
+}
+
+/// What a neighbour holds of one node from the relay.
+#[derive(Drop)]
+struct Held {
+    path: Vec<Hop>,
+    /// Whether a session on that path closed, so that the claims lead nowhere until there is another.
+    is_ended: bool,
+    /// Each claim, whether it is unavailable, and what the relay said of its way to it.
+    claims: BTreeMap<Broadcast, (bool, Reach)>,
+}
+
+impl Side {
+    /// Take in what the relay says to a neighbour. Whether it may say that.
+    fn hear(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Route { origin, offer: Some(offer) } => {
+                let claims = match self.held.remove(&origin) {
+                    Some(held) => held.claims,
+                    None => BTreeMap::new(),
+                };
+                self.held.insert(origin, Held { path: offer.path, is_ended: false, claims });
+            }
+            Msg::Route { origin, offer: None } => {
+                self.held.remove(&origin);
+            }
+            Msg::Claims { origin, changes, .. } => {
+                let Some(held) = self.held.get_mut(&origin) else { return false };
+                for (broadcast, change) in changes {
+                    let was = held.claims.remove(&broadcast);
+                    if let Change::Live(claim) = change {
+                        let reach = match was {
+                            Some((_, reach)) => reach,
+                            None => Reach::Open,
+                        };
+                        held.claims.insert(broadcast, (claim.unavailable, reach));
+                    }
+                }
+            }
+            Msg::Reach { origin, broadcast, reach } => {
+                let Some(held) = self.held.get_mut(&origin) else { return false };
+                let Some((_, was)) = held.claims.get_mut(&broadcast) else { return false };
+                let is_news = *was != reach;
+                *was = reach;
+                return self.reach && is_news;
+            }
+            Msg::Dead { hop, .. } => {
+                for held in self.held.values_mut() {
+                    held.is_ended = held.is_ended || held.path.contains(&hop);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether it holds a claim of `broadcast` that, as it was told, has a way.
+    fn holds(&self, broadcast: &Broadcast) -> bool {
+        for held in self.held.values() {
+            if let Some((false, reach)) = held.claims.get(broadcast) {
+                if *reach != Reach::Shut && !held.is_ended {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 struct Near {
     node: RouteNode,
     now: u64,
     whole: ScopeId,
-    /// Two that the script changes.
+    /// Two that the script changes. The second one covers no hidden path, so who gives a claim there may serve only a part.
     scopes: Vec<ScopeId>,
     identity: Identity,
     names: Vec<BroadcastRef>,
@@ -106,7 +188,7 @@ impl Near {
         }
     }
 
-    fn join(&mut self, arg: u8) {
+    fn join(&mut self, arg: u8, more: u8) {
         if self.sides.len() >= SIDES {
             return;
         }
@@ -126,20 +208,27 @@ impl Near {
         {
             grants = Grants { publish: *one, subscribe: *other };
         }
+        let reach = far.is_none() || arg / 10 % 3 != 0;
         let port = Port {
             cost: (arg / 5 % 2) as u64 + 1,
             priority: 0,
             upstream: false,
             local: far.is_none(),
             view_local: false,
+            reach,
             role,
         };
         let Ok(peer) = self.node.connect(port, grants) else { return };
-        self.sides.push(Side { peer, far, offers: BTreeMap::new() });
+        let asks = if far.is_none() && more % 4 < 2 { Some(more % 4 + 1) } else { None };
+        self.sides.push(Side { peer, far, offers: BTreeMap::new(), reach, asks, gives: false, held: BTreeMap::new() });
         self.say(peer, Msg::Edited);
         self.say(peer, Msg::Synced(Path::empty()));
         let mut add = Vec::new();
-        add.push(Path::empty());
+        // A client may ask for a part of what is claimed, which who gives the claim may not serve.
+        add.push(match asks {
+            Some(about) => path(about),
+            None => Path::empty(),
+        });
         self.say(peer, Msg::Ask(Edit { remove: Vec::new(), add }));
     }
 
@@ -215,6 +304,36 @@ impl Near {
         Some(())
     }
 
+    /// A neighbour says whether it has a way to a claim that it gave.
+    fn reach(&mut self, arg: u8, more: u8) -> Option<()> {
+        let of = (more % 5) as u64 + 2;
+        let about = more / 5 % 4;
+        let side = self.side(arg)?;
+        let peer = side.peer;
+        if !side.reach {
+            return None;
+        }
+        let (_, revision) = side.offers.get(&of)?;
+        let revision = *revision;
+        let mut is_held = false;
+        for ((at, claim, _), _) in self.said.get(&of)?.iter().zip(0..revision) {
+            if *at == about {
+                is_held = claim.is_some();
+            }
+        }
+        if !is_held {
+            return None;
+        }
+        let reach = match more / 20 % 4 {
+            0 => Reach::Open,
+            1 => Reach::Detour,
+            _ => Reach::Shut,
+        };
+        let broadcast = (path(about), self.identity.clone());
+        self.say(peer, Msg::Reach { origin: name(of)?, broadcast, reach });
+        Some(())
+    }
+
     /// A neighbour ends a route.
     fn end(&mut self, arg: u8, more: u8) -> Option<()> {
         let side = self.side(arg)?;
@@ -256,6 +375,7 @@ impl Near {
         if side.far.is_some() {
             return None;
         }
+        side.gives = true;
         let peer = side.peer;
         let change = match arg / 8 % 4 {
             0 => Change::Ended,
@@ -299,7 +419,7 @@ impl Near {
 
     fn step(&mut self, op: u8, arg: u8, more: u8) -> Option<()> {
         match op % 24 {
-            0 | 1 => self.join(arg),
+            0 | 1 => self.join(arg, more),
             2 => {
                 let peer = self.side(arg)?.peer;
                 self.part(peer);
@@ -317,6 +437,7 @@ impl Near {
                 return self.copy(peer, (more % 5) as u64 + 2);
             }
             15 => return self.cut(arg, more),
+            22 => return self.reach(arg, more),
             16 => {
                 let peer = self.side(arg)?.peer;
                 match more % 4 {
@@ -375,21 +496,34 @@ impl Near {
                 };
             }
         }
+        // A claim that was just lost is still shown as it was, though another one may have a way.
+        let is_settled = self.node.deadline().is_none();
         let mut askers = Vec::new();
         askers.push(None);
-        for side in self.sides.iter() {
+        for side in self.sides.iter_mut() {
             askers.push(Some(side.peer));
             for _ in 0..PATIENCE {
-                if self.node.wire(side.peer).is_none() {
-                    break;
+                let Some(msg) = self.node.wire(side.peer) else { break };
+                if side.far.is_some() && !side.hear(msg) {
+                    faults |= MISTOLD;
                 }
             }
-            if side.far.is_some() {
+            if !side.reach {
                 continue;
             }
             for (name, about) in self.names.iter().zip(0..4) {
                 let broadcast: Broadcast = (path(about), self.identity.clone());
-                if self.node.is_told(side.peer, &broadcast) {
+                let is_told = if side.far.is_some() {
+                    side.holds(&broadcast)
+                } else {
+                    self.node.is_told(side.peer, &broadcast)
+                };
+                if !is_told && is_settled && !side.gives && side.asks == Some(about) {
+                    if let Answer::Local(_) | Answer::Upstream(_, _) = self.node.answer(name.id(), Some(side.peer)) {
+                        faults |= UNTOLD;
+                    }
+                }
+                if is_told {
                     match self.node.answer(name.id(), Some(side.peer)) {
                         Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting => {}
                         _ => faults |= DEAD_END,
@@ -429,8 +563,10 @@ pub fn run(bytes: &[u8]) -> u64 {
     let mut node = RouteNode::new(me, true, Instant::from_nanos(0));
     let Some(whole) = node.derive(None, Rules::new(Path::empty(), Prefixes::all())) else { return u64::MAX };
     let mut scopes = Vec::new();
-    for _ in 0..2 {
-        if let Some(scope) = node.derive(Some(whole), Rules::new(Path::empty(), Prefixes::all())) {
+    for hidden in [true, false] {
+        let mut rules = Rules::new(Path::empty(), Prefixes::all());
+        rules.hidden = hidden;
+        if let Some(scope) = node.derive(Some(whole), rules) {
             scopes.push(scope);
         }
     }

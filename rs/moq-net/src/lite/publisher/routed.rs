@@ -760,6 +760,8 @@ impl Answer {
 			}
 			// Only older relays send DRAIN: a session's drain goes with its routes.
 			Msg::Drain { .. } => Ok(()),
+			// The node sends none on a link that can't carry it (`Port::reach`).
+			Msg::Reach { .. } => Ok(()),
 			Msg::Announce { changes } => {
 				for (broadcast, change) in changes {
 					self.announce(writer, source, broadcast, change)?;
@@ -1487,6 +1489,7 @@ impl Answer {
 			upstream: false,
 			local: false,
 			view_local: false,
+			reach: true,
 			role: relay::Role::Scoped(Vec::new()),
 		};
 		let main = origin.route_node().connect(crate::route::session_tag(), port).unwrap();

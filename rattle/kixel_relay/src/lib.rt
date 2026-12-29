@@ -14,6 +14,8 @@ mod claims;
 mod copies;
 mod index;
 mod peer;
+mod raised;
+mod reach;
 mod requests;
 mod router;
 mod routes;
@@ -22,4 +24,5 @@ mod shown;
 mod stands;
 mod table;
 
+pub use reach::{Lead, Standing};
 pub use router::{Changes, Router, Way, debounce};

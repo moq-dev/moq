@@ -16,6 +16,8 @@ impl Router {
     pub fn timeout(&mut self, now: Instant) {
         self.catch_up();
         self.clock(now);
+        self.relent_due();
+        self.refresh();
         let mut due: BTreeMap<Identity, BTreeMap<Path, Option<Shown>>> = BTreeMap::new();
         let mut gone: Vec<Broadcast> = Vec::new();
         for _ in 0..self.deadlines.len() {
@@ -38,8 +40,17 @@ impl Router {
         }
         // An endpoint or scoped neighbour hears it lost only now.
         for broadcast in gone.iter() {
-            self.exports(broadcast);
+            self.raise(broadcast);
+        }
+        for broadcast in gone.iter() {
+            self.exports(broadcast, false);
             self.part(broadcast);
+        }
+        for broadcast in gone.iter() {
+            for below in self.presented_below(broadcast) {
+                self.exports(&below, false);
+                self.unsure.insert(below);
+            }
         }
         if let Some(log) = &mut self.log {
             for broadcast in gone {
@@ -70,19 +81,34 @@ impl Router {
         for (identity, claims) in now {
             self.reader.apply(&identity, None, claims, &self.ended);
         }
+        for broadcast in dirty.iter() {
+            self.raise(broadcast);
+        }
         // Export live broadcasts before ended ones so a successor taking over a path in the same batch reaches scoped peers
         // before the predecessor ends.
         let mut gone: Vec<&Broadcast> = Vec::new();
+        // Whoever serves a claim may not serve every prefix that stands on it.
+        let every = !self.serves_alike() || self.has_relented;
+        self.has_relented = false;
         for broadcast in dirty.iter() {
             if self.shows(broadcast) {
-                self.exports(broadcast);
+                self.exports(broadcast, every);
             } else {
                 gone.push(broadcast);
             }
         }
         for broadcast in gone {
-            self.exports(broadcast);
+            self.exports(broadcast, every);
             self.part(broadcast);
+        }
+        for broadcast in dirty.iter() {
+            for below in self.presented_below(broadcast) {
+                if !dirty.contains(&below) {
+                    self.exports(&below, every);
+                }
+                self.unsure.insert(below);
+            }
+            self.unsure.insert(broadcast.clone());
         }
         for broadcast in dirty.iter() {
             self.ended.remove(broadcast);
@@ -112,7 +138,7 @@ impl Router {
             }
         }
         if let Some((_, unreachable)) = first {
-            let closest: Option<Attr> = match self.closest_of(broadcast, None, None) {
+            let closest: Option<Attr> = match self.closest_of(broadcast, None, None, Some(&broadcast.0)) {
                 Some((_, claim)) => Some(claim.item),
                 None => None,
             };

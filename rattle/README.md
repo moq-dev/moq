@@ -34,7 +34,9 @@ No Rust or JS uses them yet: the hand-written Rust is what ships, and Rattle pro
 pins the Git hash of each file it ports. When one of those changes, `just rattle` fails until you carry the change into
 the crate and update the hash. `moq_coding` leaves out the decode errors for auth tokens, the encoder into a borrowed or
 fixed slice, and the `Error` and `TimestampError` enums with the `Timestamp::tick` and
-`Usable` that only they use, though their files are pinned.
+`Usable` that only they use, though their files are pinned. `kixel_relay` adds what only `route_node` needs: publish grants
+that cover part of a claim, ways that a request avoids while there is another, and whether it waits for one that was lost,
+which the Rust refuses at once.
 
 `just rattle` checks them all: those hashes, that `https://mir.moq.dev` has the MIR each commits the hash of, and, on
 x86-64 and ARM64 Linux, that they prove. `just check` runs it when this folder, a ported file, `snek.toml`, or the
@@ -119,11 +121,14 @@ service: `Usage` in `rs/kixel-net/src/link/heard.rs` does so in the Rust that sh
 
 An owner can still ignore whom `event` tells it to wake or cut off. It is only tested that the pieces add up: that the
 router reports each change that a decision can see, so that a claim is touched whenever its answer changes, that what a
-client is told of has a way, that relays agree, and that the monitor's moves help.
+peer is told of has a way, that relays agree, and that the monitor's moves help.
 
-Currently a relay can still be told of a claim whose way is `Unroutable` (matching shipping `rs/kixel-net` when a newer
-dead run outranks it or a way was just refused). Follow-up [#14811](https://github.com/moq-dev/moq/issues/14811) tracks
-unifying client and relay advertisement symmetry alongside the router change-reporting proof.
+`Router::standing` in `kixel_relay` alone decides where a request goes, what a client is shown, and what a relay is told
+of the claims it holds, so a claim that stands as available has a way or a ticket for either. The exception is a relay that
+can't be told that a claim has no way (`Port::reach` is false): one that speaks `moq-lite-07`, or a `kixel-00-wip` whose
+`SETUP` didn't offer it, as the previous release's doesn't. That one may hold a claim that is `Unroutable`, and hears so at
+once when it asks, so that it fails over without a wait. [#14811](https://github.com/moq-dev/moq/issues/14811) tracks the
+proof of this and of what the router reports.
 
 | Not proven | Tested by |
 | --- | --- |
@@ -135,7 +140,8 @@ unifying client and relay advertisement symmetry alongside the router change-rep
 | That the cache hits when it could, evicts what was used longest ago, ages groups, and answers `LiveBack` | `rattle/cache_cases/tests/cache.rs` |
 | What the coalescer asks of upstream, step by step | `rattle/cache_cases/tests/fetch.rs` |
 | That each viewer gets all that it asked for, and upstream sends no group twice while viewers share it | `rattle/cache_cases/tests/model.rs`, in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
-| That whatever a client is told of has a way or a ticket, and no change of an answer leaves a waiter behind | `rattle/route_cases/tests/random.rs`: `near_holds` lets a script play all neighbours of one relay, and asks for each broadcast on behalf of each peer after every step |
+| That whatever a peer is told of has a way or a ticket, be it a client or a relay that can be told of a lost way, that any other relay is refused at once instead, and that no change of an answer leaves a waiter behind | `rattle/route_cases/tests/random.rs`: `near_holds` lets a script play all neighbours of one relay, and asks for each broadcast on behalf of each peer after every step |
+| That relays which lose their ways fail over without a wait, a dead end or a circle, whichever of them can say so | `mesh_holds` there, with four relays and their links, and the `_fails_over` tests of `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That a request goes only to who may serve its path, a narrowed scope takes back all that it allowed and a widened one nothing, a hostile client harms no other, what was lost isn't said to have ended, and relays reach all that any serves once they settle | `rattle/route_cases/tests/random.rs`, and `model.rs` in every order of a few events, by [klaw](https://github.com/kixel-ai/klaw) |
 | That a track leaves an encoder that hangs, also for one that joins late, and only for one that has more. That a peer which refuses probes isn't asked again at once, and that a stall counts once, however many tracks of a broadcast it holds up | The same |
 | That a request waits for one of the origin's own routes only if that would serve it once announced, and that such a route keeps the number of its broadcast | `own_holds` in `random.rs` and `own_routes_keep_to_their_scopes` in `model.rs` there, against a naive copy |

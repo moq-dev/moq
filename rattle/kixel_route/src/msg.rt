@@ -85,6 +85,18 @@ impl Edit {
     }
 }
 
+/// Whether the node that told a claim has a way for a request that follows it there, and which. It says nothing of the claim
+/// itself, which other nodes may still reach.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// By the route that it offers, as every claim starts out.
+    Open,
+    /// By another neighbour, whose own way is [`Reach::Open`], since the route that it offers has none.
+    Detour,
+    /// None that the receiver may use.
+    Shut,
+}
+
 /// A message on the announce stream, either way.
 #[derive(Clone, Drop, Debug, PartialEq, Eq)]
 pub enum Msg {
@@ -103,6 +115,17 @@ pub enum Msg {
         changes: Vec<(Broadcast, Change)>,
         /// Revision floor certified by this batch.
         floor: Rev,
+    },
+    /// Whether the sender has a way to `origin`'s claim of `broadcast` for the receiver, which holds it from the sender. That
+    /// stands until the sender says otherwise, and goes with its copy of the claim. Only for a receiver whose
+    /// [`Port::reach`](crate::Port::reach) says that it takes this.
+    Reach {
+        /// Forwarding node owning the claim.
+        origin: NodeName,
+        /// The claim.
+        broadcast: Broadcast,
+        /// How a request for it leaves the sender.
+        reach: Reach,
     },
     /// The session `hop` names closed, which ends every route its sender offered through it. `far` is the node at its
     /// other end.

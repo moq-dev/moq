@@ -11,11 +11,11 @@ pub use kio::clock::Instant;
 pub use kixel_net::{Identity, NodeId, Path};
 pub use kixel_node::goaway::{Error as GoawayError, Goaway};
 pub use kixel_node::{Filing, Forward, Gone, Leg, Output, Report, Served, Toward, Via};
-pub use kixel_relay::{Router, Way};
+pub use kixel_relay::{Router, Standing, Way};
 pub use kixel_route::prefix::{below, below_except, within, within_any, within_set};
 pub use kixel_route::{
     Attr, Broadcast, Change, Claim, Clear, Close, Edit, Error, Event, Held, Hop, Kind, Msg, Next, NodeName, Offer, Port, Queued,
-    Role, Shown,
+    Reach, Role, Shown,
 };
 
 use kixel_node::Node;
@@ -163,6 +163,18 @@ impl Hub {
 
     pub fn blocks_for(&mut self, tag: u64, broadcast: &Broadcast) -> bool {
         self.node.blocks_for(tag, broadcast)
+    }
+
+    pub fn standing(&mut self, tag: Option<u64>, broadcast: &Broadcast) -> Standing {
+        self.node.standing(tag, broadcast)
+    }
+
+    pub fn refuse(&mut self, key: u64, broadcast: &Broadcast, until: Instant) {
+        self.node.refuse(key, broadcast, until);
+    }
+
+    pub fn pardon(&mut self, broadcast: &Broadcast) {
+        self.node.pardon(broadcast);
     }
 
     pub fn release_orphans(&mut self) {

@@ -8,7 +8,7 @@ use crate::{
 	route::{
 		self,
 		node::{Attr, Claim},
-		relay::{Hop, NodeName, Offer},
+		relay::{Hop, NodeName, Offer, Reach},
 	},
 };
 
@@ -22,6 +22,7 @@ const CLAIM_OK: u64 = 0x6;
 const ROUTE: u64 = 0x7;
 const ROUTE_END: u64 = 0x8;
 const DEAD: u64 = 0x9;
+const CLAIM_REACH: u64 = 0xa;
 
 /// Route flag: a marked link is on the path.
 const ROUTE_MARKED: u8 = 0x1;
@@ -94,6 +95,8 @@ pub(crate) enum Route {
 	OfferEnd { id: u64 },
 	/// A session on routes the sender offered closed.
 	Dead { hop: Hop, far: NodeName },
+	/// Whether a request that the receiver sends for the claim has a way from the sender.
+	Reach { id: u64, reach: Reach },
 }
 
 fn encode_node(body: &mut Encoder, node: NodeName) {
@@ -136,6 +139,23 @@ fn decode_session_node(body: &mut Decoder<'_>) -> Result<NodeName, DecodeError> 
 		node if node.marked => Err(DecodeError::Invalid("a marked node holds no session")),
 		node => Ok(node),
 	}
+}
+
+fn encode_reach(reach: Reach) -> u8 {
+	match reach {
+		Reach::Open => 0,
+		Reach::Detour => 1,
+		Reach::Shut => 2,
+	}
+}
+
+fn decode_reach(body: &mut Decoder<'_>) -> Result<Reach, DecodeError> {
+	Ok(match body.u8()? {
+		0 => Reach::Open,
+		1 => Reach::Detour,
+		2 => Reach::Shut,
+		_ => return Err(DecodeError::Invalid("an unknown reach")),
+	})
 }
 
 fn encode_offer(body: &mut Encoder, offer: &Offer) -> Result<(), EncodeError> {
@@ -291,6 +311,10 @@ impl Message for Route {
 				},
 				far: decode_session_node(&mut body)?,
 			},
+			CLAIM_REACH => Self::Reach {
+				id: body.varint()?,
+				reach: decode_reach(&mut body)?,
+			},
 			_ => return Err(DecodeError::Invalid("an unknown message on a Route Stream")),
 		};
 		body.finish()?;
@@ -349,6 +373,11 @@ impl Message for Route {
 				body.varint(hop.session);
 				encode_node(body, *far);
 				DEAD
+			}
+			Self::Reach { id, reach } => {
+				body.varint(*id);
+				body.u8(encode_reach(*reach));
+				CLAIM_REACH
 			}
 		})
 	}

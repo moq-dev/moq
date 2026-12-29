@@ -11,7 +11,7 @@ use std::ops::Bound;
 use kixel_net::Path;
 use kixel_route::claim::precedence;
 use kixel_route::prefix::within_any;
-use kixel_route::{Broadcast, Change, Claim, Clear, Edit, Held, Hop, Msg, NodeName, Offer, Queued, Rev};
+use kixel_route::{Broadcast, Change, Claim, Clear, Edit, Held, Hop, Msg, NodeName, Offer, Queued, Reach, Rev};
 
 use crate::node::Output;
 use crate::schedule::{Step, order_origins};
@@ -55,6 +55,8 @@ pub struct Wired {
     /// A route reset implicitly withdraws all of these, including claims the router no longer knows about when the peer
     /// catches up.
     pub claims: BTreeSet<Broadcast>,
+    /// Those the peer was told have another way than the route, or none.
+    pub reach: BTreeMap<Broadcast, Reach>,
     pub path: Vec<Hop>,
     /// A closed session it names ended it at the peer, until the next offer.
     pub ended: bool,
@@ -116,6 +118,8 @@ pub struct Origin {
     /// The peer's copy of the claims starts empty before these: the route starts here.
     pub fresh: bool,
     pub claims: BTreeMap<Broadcast, Pending>,
+    /// What to tell of the ways to claims, once the peer holds these.
+    pub reach: BTreeMap<Broadcast, Reach>,
     /// The newest floor queued, even when the changes cancel out.
     pub floor: Option<Rev>,
     /// When its newest claims message was queued.
@@ -196,12 +200,13 @@ impl Route {
 
 impl Origin {
     fn new(route: Route, fresh: bool) -> Origin {
-        Origin { route, fresh, claims: BTreeMap::new(), floor: None, seq: 0 }
+        Origin { route, fresh, claims: BTreeMap::new(), reach: BTreeMap::new(), floor: None, seq: 0 }
     }
 
     /// The peer drops its copy of the claims.
     fn clear(&mut self) {
         self.claims.clear();
+        self.reach.clear();
         self.floor = None;
         self.fresh = true;
     }
@@ -209,9 +214,18 @@ impl Origin {
     fn change(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
         let live = change.is_live();
         let held = match self.claims.remove(&broadcast) {
-            Some(pending) => pending.held,
+            Some(pending) => {
+                // It comes back before the peer hears that it went, and starts out with a way, whatever the peer was told.
+                if live && !pending.change.is_live() {
+                    self.reach.insert(broadcast.clone(), Reach::Open);
+                }
+                pending.held
+            }
             None => existed && !self.fresh,
         };
+        if !live {
+            self.reach.remove(&broadcast);
+        }
         // A claim the peer never held that goes again is never sent.
         if live || held {
             self.claims.insert(broadcast, Pending { change, held });
@@ -220,7 +234,7 @@ impl Origin {
 
     /// Whether it has nothing left to send.
     fn is_idle(&self) -> bool {
-        self.route.is_same() && self.floor.is_none()
+        self.route.is_same() && self.floor.is_none() && self.reach.is_empty()
     }
 }
 
@@ -297,14 +311,13 @@ impl Epoch {
     /// as `wire` stands.
     fn next(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
         self.schedule(wire);
-        // Only a route still standing at the peer can witness a closed hop.
-        if let Phase::Ordered(order) = &mut self.phase {
-            for _ in 0..order.len() {
-                let Some(Step::Dead(hop, far)) = order.last().copied() else { break };
-                order.pop();
-                if is_live(wire, hop) {
-                    return Some(Msg::Dead { hop, far });
-                }
+        // Each turn takes an origin off that has nothing left to say, which may bring a closed session up next.
+        for _ in 0..self.origins.len().saturating_add(1) {
+            if let Some(msg) = self.next_dead(wire) {
+                return Some(msg);
+            }
+            if !self.settle(wire) {
+                break;
             }
         }
         if !self.origins.is_empty() {
@@ -389,20 +402,78 @@ impl Epoch {
         Some((key, Change::Live(claim)))
     }
 
-    /// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
-    fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
-        let mut scheduled: Option<NodeName> = None;
+    /// The closed session to name next. Only a route still standing at the peer can witness one.
+    fn next_dead(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+        let Phase::Ordered(order) = &mut self.phase else { return None };
+        for _ in 0..order.len() {
+            let Some(Step::Dead(hop, far)) = order.last().copied() else { break };
+            order.pop();
+            if is_live(wire, hop) {
+                return Some(Msg::Dead { hop, far });
+            }
+        }
+        None
+    }
+
+    /// The forwarding node whose route and claims go next, and whether the order says so.
+    fn upcoming(&self) -> Option<(NodeName, bool)> {
         if let Phase::Ordered(order) = &self.phase {
             if let Some(Step::Origin(id)) = order.last() {
                 if self.origins.contains_key(id) {
-                    scheduled = Some(*id);
+                    return Some((*id, true));
                 }
             }
         }
-        let id = match scheduled {
-            Some(id) => id,
-            None => *self.origins.first_key_value()?.0,
-        };
+        let (id, _) = self.origins.first_key_value()?;
+        Some((*id, false))
+    }
+
+    /// Once the claims of the origin that goes next were sent, forget what is left to tell of the ways to them that the peer
+    /// knows already, or that is of a claim it doesn't hold. Whether that was all there was of the origin.
+    fn settle(&mut self, wire: &BTreeMap<NodeName, Wired>) -> bool {
+        let Some((id, scheduled)) = self.upcoming() else { return false };
+        let Some(origin) = self.origins.get_mut(&id) else { return false };
+        if !origin.route.is_same() || origin.floor.is_some() {
+            return false;
+        }
+        let wired = wire.get(&id);
+        for _ in 0..origin.reach.len() {
+            let Some((broadcast, reach)) = origin.reach.pop_first() else { break };
+            let is_news = match wired {
+                Some(wired) => {
+                    let was = match wired.reach.get(&broadcast) {
+                        Some(was) => *was,
+                        None => Reach::Open,
+                    };
+                    was != reach && wired.claims.contains(&broadcast)
+                }
+                None => false,
+            };
+            if is_news {
+                origin.reach.insert(broadcast, reach);
+                break;
+            }
+        }
+        if !origin.is_idle() {
+            return false;
+        }
+        self.finish(id, scheduled);
+        true
+    }
+
+    /// Nothing is left to say of this origin.
+    fn finish(&mut self, id: NodeName, scheduled: bool) {
+        self.origins.remove(&id);
+        if scheduled {
+            if let Phase::Ordered(order) = &mut self.phase {
+                order.pop();
+            }
+        }
+    }
+
+    /// Keep a reset's withdrawal, new offer and snapshot together in dependency order.
+    fn next_origin(&mut self, wire: &BTreeMap<NodeName, Wired>) -> Option<Msg> {
+        let (id, scheduled) = self.upcoming()?;
         let origin = self.origins.get_mut(&id)?;
         let msg = match std::mem::replace(&mut origin.route, Route::Same) {
             Route::Reset(offer) => {
@@ -415,6 +486,10 @@ impl Epoch {
             }
             Route::Offer(offer) => Msg::Route { origin: id, offer: Some(offer) },
             Route::End => Msg::Route { origin: id, offer: None },
+            Route::Same if origin.floor.is_none() => {
+                let (broadcast, reach) = origin.reach.pop_first()?;
+                Msg::Reach { origin: id, broadcast, reach }
+            }
             Route::Same => {
                 // A receiver charges Starts immediately but applies the delta only at its floor. Release slots first, even
                 // for a lower-sorting Start.
@@ -435,12 +510,7 @@ impl Epoch {
             }
         };
         if origin.is_idle() {
-            self.origins.remove(&id);
-            if scheduled.is_some() {
-                if let Phase::Ordered(order) = &mut self.phase {
-                    order.pop();
-                }
-            }
+            self.finish(id, scheduled);
         }
         Some(msg)
     }
@@ -684,6 +754,18 @@ impl Outbox {
                 epoch.origins.insert(origin, pending);
                 self.epochs.push_back(epoch);
             }
+            Msg::Reach { origin, broadcast, reach } => {
+                let mut epoch = self.open();
+                let mut pending = match epoch.origins.remove(&origin) {
+                    Some(pending) => pending,
+                    None => Origin::new(Route::Same, false),
+                };
+                if !pending.route.is_end() {
+                    pending.reach.insert(broadcast, reach);
+                }
+                epoch.origins.insert(origin, pending);
+                self.epochs.push_back(epoch);
+            }
             Msg::Dead { hop, far } => {
                 // Only a route the peer holds by the time it is sent can be named: a route still queued in this epoch goes
                 // after it.
@@ -860,11 +942,11 @@ impl Outbox {
     fn sent(&mut self, msg: &Msg, cleared: bool) {
         match msg {
             Msg::Route { origin, offer: Some(offer) } => {
-                let claims = match self.wire.remove(origin) {
-                    Some(wired) => wired.claims,
-                    None => BTreeSet::new(),
+                let (claims, reach) = match self.wire.remove(origin) {
+                    Some(wired) => (wired.claims, wired.reach),
+                    None => (BTreeSet::new(), BTreeMap::new()),
                 };
-                self.wire.insert(*origin, Wired { claims, path: offer.path.clone(), ended: false });
+                self.wire.insert(*origin, Wired { claims, reach, path: offer.path.clone(), ended: false });
             }
             Msg::Claims { origin, changes, .. } => {
                 if let Some(wired) = self.wire.get_mut(origin) {
@@ -873,7 +955,17 @@ impl Outbox {
                             wired.claims.insert(key.clone());
                         } else {
                             wired.claims.remove(key);
+                            wired.reach.remove(key);
                         }
+                    }
+                }
+            }
+            Msg::Reach { origin, broadcast, reach } => {
+                if let Some(wired) = self.wire.get_mut(origin) {
+                    if *reach == Reach::Open {
+                        wired.reach.remove(broadcast);
+                    } else {
+                        wired.reach.insert(broadcast.clone(), *reach);
                     }
                 }
             }

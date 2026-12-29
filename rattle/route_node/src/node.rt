@@ -13,7 +13,7 @@ use crate::decide::Departure;
 use crate::listing::Listing;
 use crate::locals::{Locals, RouteId};
 use crate::names::{BroadcastId, BroadcastRef, Names, TrackId, TrackRef};
-use crate::peers::{Peer, PeerId, doubt};
+use crate::peers::{Peer, PeerId};
 use crate::penalties::Penalties;
 use crate::waits::Waits;
 
@@ -132,8 +132,9 @@ impl RouteNode {
     }
 
     pub fn release(&mut self, broadcast: BroadcastRef) {
+        let refused = self.refused_at(broadcast.id());
         let gone = self.names.release(broadcast);
-        self.forget(gone);
+        self.forget(gone, refused);
     }
 
     /// A number for the track `name` of `broadcast`.
@@ -142,16 +143,33 @@ impl RouteNode {
     }
 
     pub fn release_track(&mut self, track: TrackRef) {
+        let refused = self.refused_at(track.broadcast());
         let gone = self.names.release_track(track);
-        self.forget(gone);
+        self.forget(gone, refused);
     }
 
-    /// Nobody refers to the broadcast any more, so its number may be given to another: nothing kept by it may stay.
-    pub(crate) fn forget(&mut self, broadcast: Option<u32>) {
-        if let Some(broadcast) = broadcast {
-            self.penalties.forget(Some(broadcast), None);
-            self.routed.remove(&broadcast);
-            self.waits.wake(broadcast);
+    /// The broadcast, if a peer refused a request for it a while ago.
+    pub(crate) fn refused_at(&self, id: BroadcastId) -> Option<Broadcast> {
+        if self.node.router().refusals() == 0 {
+            return None;
+        }
+        let broadcast = self.names.broadcast(id.0)?;
+        if self.node.router().refuses(&broadcast) { Some(broadcast) } else { None }
+    }
+
+    /// Nobody refers to the broadcast any more, so its number may be given to another: nothing kept by it may stay. Nor
+    /// may what is kept of `refused`, the broadcast itself, if someone refused a request for it.
+    pub(crate) fn forget(&mut self, broadcast: Option<u32>, refused: Option<Broadcast>) {
+        let Some(broadcast) = broadcast else { return };
+        for way in self.penalties.forget(Some(broadcast), None) {
+            self.node.avoid(way.peer, &way.broadcast, false);
+        }
+        self.routed.remove(&broadcast);
+        self.waits.wake(broadcast);
+        if let Some(refused) = refused {
+            self.node.pardon(&refused);
+            self.settle();
+        } else {
             self.report();
         }
     }
@@ -238,7 +256,7 @@ impl RouteNode {
             tracks,
             tickets: self.waits.len(),
             permits: self.permits.len(),
-            penalties: self.penalties.len(),
+            penalties: self.penalties.len().saturating_add(self.node.router().refusals()),
             routes: self.locals.len(),
             peers: self.peers.len(),
         }
@@ -252,8 +270,9 @@ impl RouteNode {
             self.now = now;
         }
         self.node.timeout(self.now);
-        for broadcast in self.penalties.expire(self.now) {
-            self.waits.wake(broadcast);
+        for way in self.penalties.expire(self.now) {
+            self.node.avoid(way.peer, &way.broadcast, false);
+            self.waits.wake(way.id);
         }
         self.settle();
     }
@@ -353,7 +372,6 @@ impl RouteNode {
             }
         }
         'touched: for broadcast in std::mem::take(&mut self.touched) {
-            doubt(&mut self.peers, &broadcast);
             self.waits.wake_each(self.names.under(&broadcast));
         }
     }

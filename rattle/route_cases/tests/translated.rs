@@ -13,6 +13,11 @@ fn health_cases() {
 }
 
 #[test]
+fn mesh_faults() {
+	cases::agree("mesh_faults", route_cases::mesh_faults);
+}
+
+#[test]
 fn near_faults() {
 	cases::agree("near_faults", route_cases::near_faults);
 }

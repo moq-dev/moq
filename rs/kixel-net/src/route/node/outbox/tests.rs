@@ -447,6 +447,84 @@ fn update(
 	queued(Msg::Claims { origin, changes, floor }, existed)
 }
 
+/// What the outbox tells the peer of the way to [`ORIGIN`]'s claim at `path`.
+fn reach(outbox: &mut Outbox, path: &str, reach: Reach) {
+	let msg = Msg::Reach {
+		origin: ORIGIN,
+		broadcast: cast(path),
+		reach,
+	};
+	outbox.flushed([queued(msg, &[true])]);
+}
+
+/// The ways `outbox` still has to tell.
+fn reaches(outbox: &mut Outbox) -> Vec<(String, Reach)> {
+	(sent(outbox).into_iter())
+		.filter_map(|msg| match msg {
+			Msg::Reach { broadcast, reach, .. } => Some((broadcast.0.to_string(), reach)),
+			_ => None,
+		})
+		.collect()
+}
+
+/// A slow peer is told only the way each claim it holds has now, if that is news to it.
+#[test]
+fn unread_ways_coalesce_to_the_latest() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a", "b", "c"]);
+	for _ in 0..2 * RAW {
+		reach(&mut outbox, "a", Reach::Shut);
+		reach(&mut outbox, "b", Reach::Detour);
+		reach(&mut outbox, "a", Reach::Open);
+		// The peer never held it.
+		reach(&mut outbox, "d", Reach::Shut);
+	}
+	assert!(outbox.pending() < 8, "{} pending", outbox.pending());
+	assert_eq!(reaches(&mut outbox), [("b".to_owned(), Reach::Detour)]);
+	assert!(outbox.is_empty());
+	// It knows already.
+	reach(&mut outbox, "b", Reach::Detour);
+	assert_eq!(reaches(&mut outbox), []);
+	reach(&mut outbox, "b", Reach::Open);
+	assert_eq!(reaches(&mut outbox), [("b".to_owned(), Reach::Open)]);
+}
+
+/// A claim that comes back has a way, whatever the peer was told of it, and is told so even if
+/// the peer never hears that it went.
+#[test]
+fn a_claim_that_comes_back_starts_with_a_way() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a", "b"]);
+	reach(&mut outbox, "a", Reach::Shut);
+	reach(&mut outbox, "b", Reach::Shut);
+	assert_eq!(reaches(&mut outbox).len(), 2);
+	claims(&mut outbox, vec![(cast("a"), Change::Lost)], &[true], 2);
+	claims(&mut outbox, vec![(cast("a"), live(1, false))], &[false], 3);
+	assert_eq!(reaches(&mut outbox), [("a".to_owned(), Reach::Open)]);
+	// Hearing that it went, the peer forgets it by itself.
+	claims(&mut outbox, vec![(cast("b"), Change::Lost)], &[true], 4);
+	assert_eq!(reaches(&mut outbox), []);
+	claims(&mut outbox, vec![(cast("b"), live(1, false))], &[false], 5);
+	assert_eq!(reaches(&mut outbox), []);
+}
+
+/// Claims that come and go before a slow peer reads leave nothing behind.
+#[test]
+fn unread_claims_leave_no_ways() {
+	let mut outbox = holding(&[hop(9, 0), hop(1, 1)], &["a"]);
+	for floor in 0..2 * RAW as u64 {
+		let path = format!("fleeting/{floor}");
+		claims(
+			&mut outbox,
+			vec![(cast(&path), live(1, false))],
+			&[false],
+			2 * floor + 2,
+		);
+		reach(&mut outbox, &path, Reach::Shut);
+		claims(&mut outbox, vec![(cast(&path), Change::Ended)], &[true], 2 * floor + 3);
+	}
+	assert_eq!(outbox.pending(), 1);
+	assert_eq!(sent(&mut outbox).len(), 1, "the latest floor");
+}
+
 /// Even if the writer can only send one message per flush, a busy origin
 /// cannot keep another origin's withdrawn route alive.
 #[test]
@@ -975,6 +1053,7 @@ fn scoped_grant_sequences_preserve_markers_and_only_current_snapshots() {
 						upstream: false,
 						local: false,
 						view_local: false,
+						reach: true,
 						role: Role::Endpoint,
 					},
 				)

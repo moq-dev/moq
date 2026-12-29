@@ -160,6 +160,44 @@ table-impl-Routes-learn-invariant_of-self-2 known =
       sent_once = known.ranges.self-invariant.sent_once;
     }
 
+pub table-impl-Routes-reach-invariant_of-self-else-get_mut {𝓁} : needs.table-impl-Routes-reach-invariant_of-self-else-get_mut-goal {𝓁}
+table-impl-Routes-reach-invariant_of-self-else-get_mut known =
+    let me = known.args.self.old.me.relay.id in
+    let all = lent (AllGood me) _ _ _ _ known.get_mut-offers.result known.get_mut-offers.ensures.value known.in-Some.field-0 known.in-Some.is
+      known.ranges.self-invariant.heard_apart in
+    record {
+      heard_apart = all.1 (unlent (Good me) _ _ _ _ known.get_mut-heard.result known.get_mut-heard.ensures.value known.in-None-get_mut.is all.0);
+      best_held = known.ranges.self-invariant.best_held;
+      sent_once = known.ranges.self-invariant.sent_once;
+    }
+
+pub table-impl-Routes-reach-invariant_of-self-then-not-contains_key {𝓁} : needs.table-impl-Routes-reach-invariant_of-self-then-not-contains_key-goal {𝓁}
+table-impl-Routes-reach-invariant_of-self-then-not-contains_key known =
+    let me = known.args.self.old.me.relay.id in
+    let all = lent (AllGood me) _ _ _ _ known.get_mut-offers.result known.get_mut-offers.ensures.value known.in-Some.field-0 known.in-Some.is
+      known.ranges.self-invariant.heard_apart in
+    let one = lent (Good me) _ _ _ _ known.get_mut-heard.result known.get_mut-heard.ensures.value known.in-Some-get_mut.field-0 known.in-Some-get_mut.is all.0 in
+    record {
+      heard_apart = all.1 (one.1 (subst⁻¹ (Good me) known.end-heard one.0));
+      best_held = known.ranges.self-invariant.best_held;
+      sent_once = known.ranges.self-invariant.sent_once;
+    }
+
+pub table-impl-Routes-reach-invariant_of-self-2 {𝓁} : needs.table-impl-Routes-reach-invariant_of-self-2-goal {𝓁}
+table-impl-Routes-reach-invariant_of-self-2 known =
+    let me = known.args.self.old.me.relay.id in
+    let all = lent (AllGood me) _ _ _ _ known.get_mut-offers.result known.get_mut-offers.ensures.value known.in-Some.field-0 known.in-Some.is
+      known.ranges.self-invariant.heard_apart in
+    let one = lent (Good me) _ _ _ _ known.get_mut-heard.result known.get_mut-heard.ensures.value known.in-Some-get_mut.field-0 known.in-Some-get_mut.is all.0 in
+    record {
+      heard_apart = all.1 (one.1 (elim known.if-eq.branch [
+        | inl way ↦ subst⁻¹ (Good me) way.end-heard one.0
+        | inr way ↦ subst⁻¹ (Good me) way.end-heard one.0
+      ]));
+      best_held = known.ranges.self-invariant.best_held;
+      sent_once = known.ranges.self-invariant.sent_once;
+    }
+
 -- ---- The route in use
 
 pub table-impl-Routes-select-invariant_of-self {𝓁} : needs.table-impl-Routes-select-invariant_of-self-goal {𝓁}

@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kixel_net::{Identity, Path};
 use kixel_route::claim::{ClaimOrder, claim_order, precedence, precedence_at};
-use kixel_route::offer::order;
-use kixel_route::{Broadcast, Claim, Key, Next, NodeName, Offer, Order, Precedence};
+use kixel_route::{Broadcast, Claim, Key, Next, NodeName, Offer, Precedence};
 
 use crate::copies::Holder;
 use crate::index::{copied, covering};
+use crate::reach::{Lead, Standing};
 use crate::router::{Router, Way};
 
 /// The filings a request resolves against, each with the precedence a claim there needs to serve it.
@@ -26,6 +26,15 @@ pub struct Taken<'a> {
     pub key: ClaimOrder,
     pub from: &'a Path,
     pub claim: &'a Claim,
+}
+
+/// The requests that a claim is chosen for, where only one that has a way for them will do: those at `path` that `asker`
+/// sent, along the claims filed at `claim`.
+#[derive(Clone, Copy, Drop)]
+pub struct Open<'a> {
+    pub claim: &'a Broadcast,
+    pub path: &'a Path,
+    pub asker: Option<Key>,
 }
 
 /// How many segments deeper `path` is than `from`, which covers it.
@@ -53,10 +62,14 @@ impl Router {
     }
 
     /// As [`Router::pick`], for a request `asker` sent: the closest claim of the tier among those `asker` may be told, so a
-    /// request follows the claim its sender was shown rather than a closer one it may never follow.
+    /// request follows the claim its sender was shown rather than a closer one it may never follow. One that has a way comes
+    /// before a closer one that has none.
     pub fn pick_for(&self, broadcast: &Broadcast, asker: Option<Key>) -> Option<NodeName> {
+        if let Standing::Open { origin, .. } = self.standing(broadcast, asker) {
+            return Some(origin);
+        }
         let tier = self.covering_tier(broadcast);
-        let taken = self.resolve(&broadcast.1, &tier, asker)?;
+        let taken = self.resolve(&broadcast.1, &tier, asker, None)?;
         Some(taken.key.3)
     }
 
@@ -96,7 +109,8 @@ impl Router {
                     filed.push((*origin, *claim));
                 }
             }
-            let Some((key, _)) = self.closest_among(filed, Some(at)) else { continue };
+            let open = Open { claim: &broadcast, path, asker };
+            let Some((key, _)) = self.closest_among(filed, Some(at), Some(open)) else { continue };
             let is_better = match &pick {
                 Some(best) => key < *best,
                 None => true,
@@ -174,7 +188,7 @@ impl Router {
     /// newer epoch no route reaches outranks the rest, rather than because it knows no claim of the tier.
     pub fn blocks(&self, broadcast: &Broadcast) -> bool {
         let tier = self.covering_tier(broadcast);
-        !tier.is_empty() && self.resolve(&broadcast.1, &tier, None).is_none()
+        !tier.is_empty() && self.resolve(&broadcast.1, &tier, None, Some(&broadcast.0)).is_none()
     }
 
     /// Rank before excluding the asker's ways, just as for a claim that is unavailable. The origin can serve any other way
@@ -201,7 +215,7 @@ impl Router {
         !tier.is_empty()
     }
 
-    fn is_local(&self, peer: Key) -> bool {
+    pub(crate) fn is_local(&self, peer: Key) -> bool {
         match self.peers.get(&peer) {
             Some(peer) => peer.port.local,
             None => false,
@@ -266,12 +280,18 @@ impl Router {
 
     /// The claim of `identity` a request resolving against `tier` takes from here, with its claimant and the filing it
     /// stands at: the closest of each filing's, the best of those, among the claims `asker` may be told, or all without
-    /// one.
-    pub(crate) fn resolve<'a>(&'a self, identity: &Identity, tier: &'a Tier, asker: Option<Key>) -> Option<Taken<'a>> {
+    /// one. With `open`, only one that has a way for a request there.
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        identity: &Identity,
+        tier: &'a Tier,
+        asker: Option<Key>,
+        open: Option<&Path>,
+    ) -> Option<Taken<'a>> {
         let mut pick: Option<Taken<'a>> = None;
         for (from, at) in tier.iter() {
             let broadcast = (from.clone(), identity.clone());
-            let Some((key, claim)) = self.closest_of(&broadcast, Some(*at), asker) else { continue };
+            let Some((key, claim)) = self.closest_of(&broadcast, Some(*at), asker, open) else { continue };
             let is_better = match &pick {
                 Some(best) => key < best.key,
                 None => true,
@@ -328,7 +348,11 @@ impl Router {
             let claim = (from, broadcast.1.clone());
             let Some(held) = self.known_claim(origin, &claim) else { continue };
             // As `ways` gives a lane: known available, and held by a next hop.
-            let stranded = held.unavailable || self.lead(origin, &claim, asker).is_none();
+            let has_way = match self.leads(origin, &claim, &broadcast.0, asker) {
+                Lead::To(_, _) => true,
+                Lead::Soon | Lead::Shut | Lead::Barred => false,
+            };
+            let stranded = held.unavailable || !has_way;
             let outranked = match self.reader.get(&claim.1, &claim.0) {
                 Some(shown) => precedence(shown.item) != precedence(held.item),
                 None => true,
@@ -358,7 +382,10 @@ impl Router {
             return Some(Next::Local(source.peer));
         }
         // The best route whose neighbour holds the claim: one that has yet to hear it would refuse the request.
-        Some(Next::Via(self.lead(origin, &claim, asker)?))
+        match self.leads(origin, &claim, &broadcast.0, asker) {
+            Lead::To(next, _) => Some(next),
+            Lead::Soon | Lead::Shut | Lead::Barred => None,
+        }
     }
 
     /// Whether a request for `broadcast` naming `origin` from `asker`, which [`Router::step`] has nowhere to send, waits for
@@ -367,56 +394,13 @@ impl Router {
     /// claims behind it, and a copy that held the claim can leave with its session while this node's own copy stays, so
     /// nothing it shows changes when a way appears: a request it refused now would never be asked again.
     pub fn awaits(&self, origin: NodeName, broadcast: &Broadcast, asker: Option<Key>) -> bool {
-        if self.is_self(origin) || !self.routes.best().contains_key(&origin) {
+        if self.is_self(origin) {
             return false;
         }
-        // The asker's own copy is no way, so a route only through it leads nowhere.
-        let mut is_routed = false;
-        for route in self.usable(origin) {
-            if Some(route.via) != asker {
-                is_routed = true;
-            }
-        }
         // Only a claim of its tier's precedence is shown available, as in `closest_of`.
-        is_routed && self.eligible(origin, broadcast).is_some()
-    }
-
-    /// Whether `via`'s copy of `origin`'s claims holds `broadcast` as this node knows it: available, and of the same
-    /// precedence. A neighbour routes to `origin` before its claims reach it, and refuses a request for a claim it has not
-    /// heard, or heard only unavailable or in an older revision.
-    fn holds(&self, origin: NodeName, via: Key, broadcast: &Broadcast) -> bool {
-        let Some(known) = self.known_claim(origin, broadcast) else { return false };
-        let Some(offers) = self.routes.heard().get(&origin) else { return false };
-        let Some(heard) = offers.get(&via) else { return false };
-        match heard.items.get(broadcast) {
-            Some(claim) => !claim.unavailable && precedence(claim.item) == precedence(known.item),
-            None => false,
-        }
-    }
-
-    /// The neighbour a request for `origin`'s claim of `broadcast` from `asker` leaves by: the route to `origin` when its
-    /// neighbour holds the claim, else the best usable route whose does, never `asker`'s.
-    fn lead(&self, origin: NodeName, broadcast: &Broadcast, asker: Option<Key>) -> Option<Key> {
-        let best = self.routes.best().get(&origin)?;
-        if Some(best.via) != asker && self.holds(origin, best.via, broadcast) {
-            return Some(best.via);
-        }
-        let mut pick: Option<(Order, Key)> = None;
-        for route in self.usable(origin) {
-            if Some(route.via) == asker || !self.holds(origin, route.via, broadcast) {
-                continue;
-            }
-            let key = order(&route, Some(best.via));
-            let is_better = match &pick {
-                Some((best, _)) => key < *best,
-                None => true,
-            };
-            if is_better {
-                pick = Some((key, route.via));
-            }
-        }
-        let (_, via) = pick?;
-        Some(via)
+        let Some(claim) = self.eligible(origin, broadcast) else { return false };
+        // The asker's own copy is no way, so a route only through it leads nowhere.
+        self.leads(origin, &claim, &broadcast.0, asker) == Lead::Soon
     }
 
     /// Every claim of `broadcast` this node knows, with its claimant, reachable or not.
@@ -436,7 +420,7 @@ impl Router {
     /// precedence, available, and reached by a route.
     pub fn ways(&self, broadcast: &Broadcast) -> Vec<Way> {
         let mut ways = Vec::new();
-        let closest: Option<NodeName> = match self.closest_of(broadcast, None, None) {
+        let closest: Option<NodeName> = match self.closest_of(broadcast, None, None, Some(&broadcast.0)) {
             Some((key, _)) => Some(key.3),
             None => None,
         };
@@ -460,20 +444,21 @@ impl Router {
                 self.own_ways(origin, broadcast, claim, closest == Some(origin), &mut ways);
                 continue;
             }
-            // Every usable route to its claimant whose neighbour holds the claim serves it, for the same reason.
-            let lead = self.lead(origin, broadcast, None);
+            // Every usable route to its claimant whose neighbour has a way to the claim serves it, for the same reason.
+            let lead = self.leads(origin, broadcast, &broadcast.0, None);
             // Only the best route is sent on to neighbours, as in `offer_for`.
             let best: Option<Key> = match self.routes.best().get(&origin) {
                 Some(best) => Some(best.via),
                 None => None,
             };
             for route in self.usable(origin) {
-                if self.holds(origin, route.via, broadcast) {
+                let next = Next::Via(route.via);
+                if let Lead::To(_, _) = self.lead_by(origin, &route, broadcast, &broadcast.0, None) {
                     ways.push(Way {
                         origin,
-                        next: Next::Via(route.via),
+                        next,
                         claim: claim.over(&route.offer),
-                        closest: closest == Some(origin) && lead == Some(route.via),
+                        closest: closest == Some(origin) && is_lead(lead, next),
                         exported: best == Some(route.via),
                     });
                 }
@@ -496,6 +481,7 @@ impl Router {
             if precedence(given.item) != precedence(claim.item)
                 || given.unavailable
                 || self.stale_copy(broadcast, given, Holder::Peer(*peer))
+                || self.lead_to(*peer, broadcast, &broadcast.0, None) == Lead::Shut
             {
                 continue;
             }
@@ -517,12 +503,13 @@ impl Router {
 
     /// The claim of `broadcast` a request takes from here, with its order: among the claims of precedence `at`, or of the
     /// best precedence there without one, reachable or not, that `asker` may be told, the best rank of the route and the
-    /// claim together that a route reaches.
+    /// claim together that a route reaches. With `open`, only one that has a way for a request there.
     pub(crate) fn closest_of(
         &self,
         broadcast: &Broadcast,
         at: Option<Precedence>,
         asker: Option<Key>,
+        open: Option<&Path>,
     ) -> Option<(ClaimOrder, &Claim)> {
         let mut claims = Vec::new();
         for (origin, claim) in self.claims_of(broadcast) {
@@ -530,7 +517,11 @@ impl Router {
                 claims.push((origin, claim));
             }
         }
-        self.closest_among(claims, at)
+        let open = match open {
+            Some(path) => Some(Open { claim: broadcast, path, asker }),
+            None => None,
+        };
+        self.closest_among(claims, at, open)
     }
 
     /// As [`Router::closest_of`], among `claims`.
@@ -538,6 +529,7 @@ impl Router {
         &'a self,
         claims: Vec<(NodeName, &'a Claim)>,
         at: Option<Precedence>,
+        open: Option<Open<'_>>,
     ) -> Option<(ClaimOrder, &'a Claim)> {
         let mut top = at;
         let mut pick: Option<(ClaimOrder, &'a Claim)> = None;
@@ -569,10 +561,24 @@ impl Router {
                 Some((best, _)) => key < *best,
                 None => true,
             };
-            if is_better {
-                pick = Some((key, claim));
+            if !is_better {
+                continue;
             }
+            if let Some(open) = open {
+                if !self.is_open(origin, open.claim, open.path, open.asker) {
+                    continue;
+                }
+            }
+            pick = Some((key, claim));
         }
         pick
+    }
+}
+
+/// Whether `lead` is by `next`.
+fn is_lead(lead: Lead, next: Next) -> bool {
+    match lead {
+        Lead::To(to, _) => to == next,
+        Lead::Soon | Lead::Shut | Lead::Barred => false,
     }
 }

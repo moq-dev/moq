@@ -50,6 +50,7 @@ fn route_stream(node: &crate::route::Node) -> crate::route::node::Stream {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: true,
 		role: relay::Role::Scoped(Vec::new()),
 	};
 	let stream = node.connect(1, port).unwrap();
@@ -11023,6 +11024,7 @@ async fn own_claims_preserves_explicit_end_when_minted_publisher_has_backup() {
 				upstream: false,
 				local: false,
 				view_local: false,
+				reach: false,
 				role: Role::Routing(crate::route::NodeName {
 					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,

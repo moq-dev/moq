@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::outbox::RAW;
 use super::*;
@@ -27,6 +28,7 @@ fn port(role: Role) -> Port {
 		upstream: false,
 		local: false,
 		view_local: false,
+		reach: true,
 		role,
 	}
 }
@@ -212,6 +214,7 @@ fn a_local_view_is_told_only_what_entered_here() {
 	let (node, _clock) = node();
 	let reader = Port {
 		view_local: true,
+		reach: true,
 		..port(Role::Scoped(Vec::new()))
 	};
 	let viewer = node.connect(1, reader).unwrap();
@@ -1131,6 +1134,131 @@ fn pump((near, away): &(Stream, Stream)) {
 		if !moved {
 			break;
 		}
+	}
+}
+
+/// Relays 1 to 4, where 1 and 4 each link to 2 and 3, and 4 holds the claim of `room`. Each link
+/// tells of a way that is gone where `capable` says so of its nearer end.
+struct Diamond {
+	nodes: Vec<Node>,
+	links: Vec<(Stream, Stream)>,
+	clock: Deadlines,
+}
+
+impl Diamond {
+	/// The links' ends, and what each costs.
+	const LINKS: [(u64, u64, Metric); 4] = [(1, 2, 1), (1, 3, 5), (2, 4, 1), (3, 4, 1)];
+
+	fn new(capable: [bool; 4]) -> Self {
+		let clock = Deadlines::new(Instant::now());
+		let nodes: Vec<Node> = (1..=4).map(|relay| Node::new(id(relay), true, clock.clone())).collect();
+		let links = Self::LINKS.iter().zip(capable).enumerate();
+		let links = links.map(|(at, (&(near, far, cost), reach))| {
+			let end = |here: u64, there: u64| {
+				let port = Port {
+					cost,
+					reach,
+					..port(Role::Routing(id(there)))
+				};
+				nodes[here as usize - 1].connect(at as u64 + 1, port).unwrap()
+			};
+			(end(near, far), end(far, near))
+		});
+		let links = links.collect();
+		let diamond = Self { nodes, links, clock };
+		diamond.nodes[3].own(Filing::default(), cast("room"), live(0));
+		diamond.settle();
+		diamond
+	}
+
+	/// Deliver and serve until nothing is left to say.
+	fn settle(&self) {
+		loop {
+			self.links.iter().for_each(pump);
+			let served = (self.links.iter()).map(|(near, far)| confirm(near) + confirm(far));
+			if served.sum::<usize>() == 0 {
+				break;
+			}
+		}
+	}
+
+	/// The relays that a request from node 1 itself crosses, as each forwards it, and whether
+	/// it reaches the claim's own.
+	fn follow(&self) -> (Vec<u64>, bool) {
+		let mut path = vec![1];
+		let mut tag = None;
+		loop {
+			let at = *path.last().unwrap();
+			let node = &self.nodes[at as usize - 1];
+			let asked = node.poll_route(tag, &cast("room").0, None, Some(&cast("room").1), &kio::Waiter::noop());
+			let Poll::Ready(ways) = asked else {
+				panic!("{path:?} waits");
+			};
+			let link = match ways.first().map(|way| way.leg) {
+				None => return (path, false),
+				Some(Leg::Here) => return (path, true),
+				Some(Leg::End { tag } | Leg::Onward { tag, .. }) => tag,
+			};
+			assert!(path.len() < 5, "{path:?} goes in a circle");
+			let (near, far, _) = Self::LINKS[link as usize - 1];
+			path.push(if near == at { far } else { near });
+			tag = Some(link);
+		}
+	}
+}
+
+/// What a session that exchanges routes asks for is never sent back over it, which nothing
+/// would tell another stream of it, so it has one stream.
+#[test]
+fn a_session_that_exchanges_routes_has_one_stream() {
+	let (node, _) = node();
+	let routing = || port(Role::Routing(id(2)));
+	let scoped = || port(Role::Scoped(vec![Path::empty()]));
+
+	let _relay = node.connect(1, routing()).unwrap();
+	assert_eq!(node.connect(1, routing()).err(), Some(Error::Duplicate));
+	assert_eq!(node.connect(1, scoped()).err(), Some(Error::Duplicate));
+
+	let _edge = node.connect(2, scoped()).unwrap();
+	assert_eq!(node.connect(2, routing()).err(), Some(Error::Duplicate));
+	let _mount = node.connect(2, scoped()).unwrap();
+}
+
+/// While relay 2 has no way to the claim, whoever asks it is told so before it asks, or is
+/// refused at once if its link can't tell. No request waits for a debounce, and none circles.
+#[test]
+fn a_relay_without_a_way_loses_the_requests_it_would_refuse() {
+	for mask in 0..16 {
+		let capable = [0, 1, 2, 3].map(|at| mask >> at & 1 == 1);
+		let diamond = Diamond::new(capable);
+		assert_eq!(diamond.follow(), (vec![1, 2, 4], true), "{capable:?}");
+
+		// Node 4 refuses node 2 for a while.
+		let until = diamond.clock.now().saturating_add(Duration::from_secs(1));
+		diamond.links[2].0.refuse(&cast("room"), until);
+		diamond.settle();
+		match capable[0] {
+			true => assert_eq!(diamond.follow(), (vec![1, 3, 4], true), "{capable:?}"),
+			// Node 2 can only refuse, at once, and node 1 heeds that.
+			false => {
+				assert_eq!(diamond.follow(), (vec![1, 2], false), "{capable:?}");
+				diamond.links[0].0.refuse(&cast("room"), until);
+				diamond.settle();
+				assert_eq!(diamond.follow(), (vec![1, 3, 4], true), "{capable:?}");
+			}
+		}
+
+		// Both ways are gone, whoever may say so, and nobody waits for the other.
+		diamond.links[3].0.refuse(&cast("room"), until);
+		diamond.settle();
+		let (path, reached) = diamond.follow();
+		assert!(!reached && path.len() < 4, "{capable:?}: {path:?}");
+
+		// Once the refusals end, the closest way is back.
+		diamond.clock.advance(until);
+		diamond.nodes.iter().for_each(Node::timeout);
+		diamond.settle();
+		assert_eq!(diamond.follow(), (vec![1, 2, 4], true), "{capable:?}");
 	}
 }
 

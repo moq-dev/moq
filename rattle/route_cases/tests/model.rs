@@ -159,6 +159,31 @@ fn a_claim_covers_what_its_publisher_may_serve() {
 	});
 }
 
+/// Two clients that both serve `a/b`. The first is closer, and may not serve what is hidden below. A third asks for that.
+const SHARED: &[&[u8]] = &[&[0, 23, 3], &[0, 8, 3], &[0, 13, 1], &[17, 18, 1], &[17, 16, 1]];
+
+/// Whether someone may serve the part of a claim that a client asks for doesn't hang on who serves the claim itself.
+#[test]
+fn a_claim_covers_what_either_publisher_may_serve() {
+	let steps = &[
+		Step("the first ends its claim", &[17, 0, 1]),
+		Step("the first claims it", &[17, 18, 1]),
+		Step("the second ends its claim", &[17, 1, 1]),
+		Step("the second claims it", &[17, 16, 1]),
+		Step("the first serves nothing but `a/b`", &[20, 1, 3]),
+		Step("the second refuses what is below", &[23, 1, 6]),
+		Step("the second refuses the claim", &[23, 1, 5]),
+		Step("the first refuses the claim", &[23, 0, 5]),
+		Step("the second leaves", &[2, 1, 0]),
+		Step("a fifth of a second passes", &[21, 0, 19]),
+	];
+	check(Model {
+		setup: SHARED,
+		steps,
+		faults: route_cases::near_faults,
+	});
+}
+
 /// A publisher that joins while its scope doesn't cover what it claims.
 const EARLY: &[&[u8]] = &[&[10, 68], &[8, 10], &[8, 8], &[17, 7]];
 
@@ -255,6 +280,68 @@ fn own_routes_keep_to_their_scopes() {
 		steps,
 		faults: route_cases::own_faults,
 	});
+}
+
+// A step below is an operation of `Mesh::step` in `mesh.rt` and its argument. A link is one of 6 pairs of relays, and 18 more
+// if both ends can be told that a claim has no way.
+
+/// What can happen to four relays of which the first serves a broadcast, beside what is special about how they are linked.
+const LOSSES: &[Step] = &[
+	Step("the second relay's way refuses", &[6, 1]),
+	Step("the third relay's way refuses", &[6, 2]),
+	Step("the fourth relay's way refuses", &[6, 3]),
+	Step("the second relay avoids its way", &[8, 1]),
+	Step("the third relay avoids its way", &[8, 2]),
+	Step("the fourth relay avoids its way", &[8, 3]),
+	Step("the second relay avoids its way to what is below", &[8, 5]),
+	Step("the third relay's way refuses what is below", &[6, 6]),
+	Step("the fourth relay avoids its way to what is below", &[8, 7]),
+	Step("the first relay ends its route", &[1, 0]),
+	Step("the fourth has a later run, without a way", &[0, 15]),
+	Step("that run gets a way", &[0, 7]),
+	Step("the first two lose their link", &[5, 0]),
+	Step("the first drains its link to the second", &[9, 0]),
+	Step("carry a message each", &[10, 0]),
+	Step("carry all, and follow every request", &[14, 0]),
+	Step("the refusals run out", &[13, 99]),
+];
+
+fn loses(setup: &'static [&'static [u8]]) {
+	check(Model {
+		setup,
+		steps: LOSSES,
+		faults: route_cases::mesh_faults,
+	});
+}
+
+/// Three relays in a ring, and one behind the third.
+#[test]
+fn a_ring_fails_over() {
+	loses(&[&[2, 18], &[2, 19], &[2, 22], &[2, 20], &[0, 0], &[14, 0]]);
+}
+
+/// Two ways to one relay.
+#[test]
+fn a_diamond_fails_over() {
+	loses(&[&[2, 18], &[2, 22], &[2, 20], &[2, 23], &[0, 0], &[14, 0]]);
+}
+
+/// Four relays that each have a link to every other. Three that lose their way never count on each other's in a circle.
+#[test]
+fn a_full_mesh_fails_over() {
+	loses(&[&[2, 18], &[2, 19], &[2, 20], &[2, 21], &[2, 22], &[2, 23], &[0, 0], &[14, 0]]);
+}
+
+/// A diamond with one side of the release before, or a version that never says that a claim has no way.
+#[test]
+fn a_mixed_diamond_fails_over() {
+	loses(&[&[2, 0], &[2, 22], &[2, 20], &[2, 5], &[0, 0], &[14, 0]]);
+}
+
+/// Four relays that all have links, none of which says that a claim has no way.
+#[test]
+fn an_older_mesh_fails_over() {
+	loses(&[&[2, 0], &[2, 1], &[2, 2], &[2, 3], &[2, 4], &[2, 5], &[0, 0], &[14, 0]]);
 }
 
 /// Encoders that hang and start late, of 30 and 60 frames a second, and a standby time of a second.

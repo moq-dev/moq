@@ -7,11 +7,13 @@ use kio::clock::Instant;
 use kixel_net::{Identity, Path};
 use kixel_route::claim::Of;
 use kixel_route::{
-    Broadcast, Claim, Event, Hop, Id, Key, MAX_HOPS, Msg, Next, NodeName, Queued, Reader, Rev, Shown,
+    Broadcast, Claim, Event, Hop, Id, Key, MAX_HOPS, Msg, Next, NodeName, Queued, Reach, Reader, Rev, Shown,
 };
+use scope_view::ScopeView;
 
 use crate::copies::{Copies, Ended};
 use crate::peer::{Gone, Known, Loose, Peer, Source, Ways};
+use crate::raised::Raised;
 use crate::stands::Stands;
 use crate::table::Routes;
 
@@ -132,6 +134,31 @@ pub struct Router {
     /// The claims lost in this input, with their claimants, until `refresh` keeps what a waiting claim showed.
     pub(crate) dropped: BTreeMap<Broadcast, BTreeMap<NodeName, Gone>>,
     pub(crate) deadlines: BTreeSet<(Instant, Broadcast)>,
+    /// What an endpoint or scoped neighbour may serve of what it gives, where that isn't all of it.
+    pub(crate) limits: BTreeMap<Key, ScopeView>,
+    /// The same for single claims.
+    pub(crate) partial: BTreeMap<(Key, Broadcast), ScopeView>,
+    /// The neighbours that lately refused a request for each broadcast, and until when none goes there, which `refusals` has
+    /// by that time.
+    pub(crate) refused: BTreeMap<Broadcast, BTreeMap<Key, Instant>>,
+    pub(crate) refusals: BTreeSet<(Instant, Broadcast, Key)>,
+    /// The neighbours that a request for each broadcast takes only if there is no other way, until the caller takes that back.
+    pub(crate) avoided: BTreeMap<Broadcast, BTreeSet<Key>>,
+    /// For each broadcast that is in `refused` or `avoided`, and each path above one, for how many of them each neighbour is.
+    /// Who holds a claim is told of the claim alone, so this says whether a request may leave its way anywhere under it.
+    pub(crate) strays: BTreeMap<Broadcast, BTreeMap<Key, usize>>,
+    /// A refusal or a limit ended since the last refresh, so what it hid may show again.
+    pub(crate) has_relented: bool,
+    /// What each routing neighbour was told of the ways to the claims it holds of each forwarding node, but for those that
+    /// follow the route it was offered.
+    pub(crate) reaches: BTreeMap<(Key, NodeName), BTreeMap<Broadcast, Reach>>,
+    /// The broadcasts, and the forwarding nodes all of whose claims, that a request may have another way to than the routing
+    /// neighbours were last told.
+    pub(crate) unsure: BTreeSet<Broadcast>,
+    pub(crate) rerouted: BTreeSet<NodeName>,
+    /// The broadcasts that the reader shows a claim of that stands for a broader one, the only ones that a request may follow
+    /// a claim filed above for instead.
+    pub(crate) raised: Raised,
     pub(crate) reader: Reader,
     pub(crate) out: Vec<(Key, Queued)>,
     /// What changed since [`Router::changes`] last took it, once a caller follows it.
@@ -184,6 +211,17 @@ impl Router {
             gone: BTreeMap::new(),
             dropped: BTreeMap::new(),
             deadlines: BTreeSet::new(),
+            limits: BTreeMap::new(),
+            partial: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            refusals: BTreeSet::new(),
+            avoided: BTreeMap::new(),
+            strays: BTreeMap::new(),
+            has_relented: false,
+            reaches: BTreeMap::new(),
+            unsure: BTreeSet::new(),
+            rerouted: BTreeSet::new(),
+            raised: Raised::default(),
             reader: Reader::new(),
             out: Vec::new(),
             log: None,
@@ -236,6 +274,7 @@ impl Router {
     pub fn queued(&mut self) -> Vec<(Key, Queued)> {
         self.catch_up();
         self.advertise();
+        self.signal();
         std::mem::take(&mut self.out)
     }
 
@@ -265,11 +304,15 @@ impl Router {
         }
     }
 
-    /// When the reader next shows a waiting claim offline.
+    /// When the reader next shows a waiting claim offline, or a refusal ends.
     pub fn deadline(&self) -> Option<Instant> {
-        match self.deadlines.first() {
+        let at: Option<Instant> = match self.deadlines.first() {
             Some((at, _)) => Some(*at),
             None => None,
+        };
+        match self.refusals.first() {
+            Some((until, _, _)) if at.is_none() || Some(*until) < at => Some(*until),
+            _ => at,
         }
     }
 

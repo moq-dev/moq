@@ -2,7 +2,7 @@
 
 use super::api::{
     Attr, Broadcast, Change, Claim, Clear, Close, Edit, Error, Event, Held, Hop, Kind, Msg, Next, NodeId, NodeName, Offer, Port,
-    Queued, Role, Shown, Way, offer,
+    Queued, Reach, Role, Shown, Standing, Way, offer,
 };
 use super::script::{Script, put, put_bool, put_path, put_text};
 
@@ -153,6 +153,35 @@ pub fn put_msg(out: &mut Vec<u8>, msg: &Msg) {
             out.push(8);
             put_path(out, prefix);
         }
+        Msg::Reach { origin, broadcast, reach } => {
+            out.push(9);
+            put_node(out, *origin);
+            put_broadcast(out, broadcast);
+            put_reach(out, *reach);
+        }
+    }
+}
+
+pub fn put_reach(out: &mut Vec<u8>, reach: Reach) {
+    out.push(match reach {
+        Reach::Open => 1,
+        Reach::Detour => 2,
+        Reach::Shut => 3,
+    });
+}
+
+pub fn put_standing(out: &mut Vec<u8>, standing: Standing) {
+    match standing {
+        Standing::Open { origin, filing, next, reach } => {
+            out.push(1);
+            put_node(out, origin);
+            put_path(out, &filing);
+            put_next(out, Some(next));
+            put_reach(out, reach);
+        }
+        Standing::Soon => out.push(2),
+        Standing::Shut => out.push(3),
+        Standing::Barred => out.push(4),
     }
 }
 
@@ -306,7 +335,7 @@ pub fn any_edit(script: &mut Script<'_>) -> Edit {
 
 /// Whatever a peer could write.
 pub fn any_msg(script: &mut Script<'_>) -> Option<Msg> {
-    Some(match script.below(9) {
+    Some(match script.below(10) {
         0 => Msg::Route { origin: any_node(script)?, offer: Some(any_offer(script)?) },
         1 => Msg::Route { origin: any_node(script)?, offer: None },
         2 => Msg::Claims {
@@ -319,8 +348,17 @@ pub fn any_msg(script: &mut Script<'_>) -> Option<Msg> {
         5 => Msg::Announce { changes: any_changes(script)? },
         6 => Msg::Ask(any_edit(script)),
         7 => Msg::Edited,
+        8 => Msg::Reach { origin: any_node(script)?, broadcast: any_broadcast(script)?, reach: any_reach(script) },
         _ => Msg::Synced(script.path()),
     })
+}
+
+fn any_reach(script: &mut Script<'_>) -> Reach {
+    match script.below(3) {
+        0 => Reach::Open,
+        1 => Reach::Detour,
+        _ => Reach::Shut,
+    }
 }
 
 /// How a link is, but for its role.
@@ -340,6 +378,7 @@ pub fn any_port(script: &mut Script<'_>, role: Role) -> Port {
         upstream: bits / 64 == 3,
         local: script.one_in(2),
         view_local: script.one_in(8),
+        reach: bits / 64 != 1,
         role,
     }
 }

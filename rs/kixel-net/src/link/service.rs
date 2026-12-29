@@ -80,6 +80,15 @@ impl Service {
 		}
 	}
 
+	/// Whether its requests name no node, so where one goes is each relay's to choose: two that
+	/// exchange routes then tell each other of the claims that have no such way.
+	pub(super) fn signals_reach(self) -> bool {
+		match self {
+			Self::Moq => true,
+			Self::Stream | Self::Datagram | Self::MoqPush => false,
+		}
+	}
+
 	/// The paths `grant` lets its holder request of this service.
 	pub fn requests(self, grant: &Grant) -> &Prefixes {
 		match self {
