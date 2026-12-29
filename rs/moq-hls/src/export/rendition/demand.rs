@@ -20,6 +20,7 @@ use super::watch::WatchMedia;
 #[derive(Default)]
 pub(super) struct Watcher {
 	pub(super) media: Option<Owner>,
+	pub(super) text: Option<Owner>,
 	pub(super) idle: Option<Owner>,
 	#[cfg(feature = "server")]
 	requests: usize,
@@ -97,6 +98,7 @@ impl kio::Task for Idle {
 		}
 		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
 		watcher.media.take();
+		watcher.text.take();
 		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
 		// it had open when the last player left.
 		claim.start = claim.next;
@@ -123,10 +125,16 @@ impl Rendition {
 	/// Start following this rendition's media track onto the grid.
 	pub(crate) fn watch(self: &Arc<Self>) {
 		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
-		if watcher.stopped || watcher.media.is_some() {
+		if watcher.stopped || watcher.media.is_some() || watcher.text.is_some() {
 			return;
 		}
-		watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+		watcher.media = match self.kind {
+			super::Kind::Text => None,
+			_ => Some(self.fanout.spawn(WatchMedia::new(self))),
+		};
+		if self.kind == super::Kind::Text {
+			watcher.text = Some(self.fanout.spawn(super::text::Watch::new(self)));
+		}
 	}
 
 	/// How far behind the live edge the media watcher joins, so a track already holding the
@@ -146,7 +154,8 @@ impl Rendition {
 
 	#[cfg(test)]
 	pub(crate) fn is_watching(&self) -> bool {
-		self.watcher.lock().expect("watcher lock poisoned").media.is_some()
+		let watcher = self.watcher.lock().expect("watcher lock poisoned");
+		watcher.media.is_some() || watcher.text.is_some()
 	}
 
 	#[cfg(feature = "server")]
@@ -163,8 +172,14 @@ impl Rendition {
 		let mut watcher = self.watcher.lock().expect("watcher lock poisoned");
 		watcher.idle.take();
 		watcher.requests += 1;
-		if !watcher.stopped && watcher.media.is_none() {
-			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
+		if !watcher.stopped && watcher.media.is_none() && watcher.text.is_none() {
+			watcher.media = match self.kind {
+				super::Kind::Text => None,
+				_ => Some(self.fanout.spawn(WatchMedia::new(self))),
+			};
+			if self.kind == super::Kind::Text {
+				watcher.text = Some(self.fanout.spawn(super::text::Watch::new(self)));
+			}
 		}
 		Demand(Some(self.clone()))
 	}

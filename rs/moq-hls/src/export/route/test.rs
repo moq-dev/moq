@@ -77,6 +77,19 @@ fn parses_all_resource_routes() {
 		resource("/project/live/@run/video/main/seg/run-1.ab12cd34.42.m4s"),
 		Some(segment(Some("run-1"), At::Sequence(42)))
 	);
+	assert_eq!(
+		resource("/project/live/@run/text/captions/seg/run-1.ab12cd34.42.vtt"),
+		Some(Resource::Segment {
+			token: "run".to_string(),
+			kind: Kind::Text,
+			rendition: "captions".to_string(),
+			segment: Id {
+				generation: Some("run-1".to_string()),
+				tag: "ab12cd34".to_string(),
+				at: At::Sequence(42),
+			},
+		})
+	);
 	assert!(Route::parse("/master.m3u8").is_none());
 	assert!(Route::parse("/project/live/manifest.mpd").is_none());
 	assert!(

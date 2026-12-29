@@ -428,6 +428,20 @@ impl State {
 		self.open = None;
 	}
 
+	/// Clear a window after an index jumps forward, without making the watch resubscribe. Existing
+	/// cursors are told they lost their rows, while the watcher keeps its decoded index and marks the
+	/// next row as a discontinuity.
+	fn reset_window(&mut self) {
+		self.rows.clear();
+		self.listed.clear();
+		self.grace.clear();
+		self.retained.clear();
+		self.media_count = 0;
+		self.media_duration = Duration::ZERO;
+		self.lost_before = self.produced;
+		self.open = None;
+	}
+
 	/// The rows served at `now`: those listed, then the media that left the playlist too recently
 	/// for its players to be done with it.
 	fn served(&self, now: Instant) -> impl Iterator<Item = &Row> {
@@ -635,6 +649,15 @@ impl Producer {
 			&& !matches!(state.phase, Phase::Cut)
 		{
 			state.reset();
+		}
+	}
+
+	/// Clear rows after a forward text-index jump while preserving the watch's subscription.
+	pub(crate) fn clear_window(&self) {
+		if let Ok(mut state) = self.state.write()
+			&& state.live()
+		{
+			state.reset_window();
 		}
 	}
 
@@ -995,6 +1018,7 @@ impl Producer {
 			skip_budget: kio::coop::Budget::new(3),
 			feed: None,
 			fetch: None,
+			text_read: None,
 			progress: Progress::default(),
 		}
 	}
@@ -1132,6 +1156,8 @@ pub struct Consumer {
 	feed: Option<Feed>,
 	/// The next row's media being fetched or sized, kept across polls.
 	fetch: Option<Fetch>,
+	/// The next text row's WebVTT body being decoded, kept across polls.
+	text_read: Option<super::rendition::text::Read>,
 	progress: Progress,
 }
 
@@ -1220,6 +1246,9 @@ impl Consumer {
 	/// The rendition's CMAF init segment, built once and cached; `None` until it can be built
 	/// (an inline-parameter-set codec needs the first segment first).
 	pub async fn init(&self) -> Result<Option<Bytes>> {
+		if self.rendition.kind == super::Kind::Text {
+			return Ok(None);
+		}
 		let mut load = LoadInit::default();
 		kio::wait(|waiter| self.rendition.poll_latest_init(waiter, &mut load)).await
 	}
@@ -1233,6 +1262,43 @@ impl Consumer {
 	/// never advances the cursor.
 	#[kio::wrapper]
 	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Info>>> {
+		if self.rendition.kind == super::Kind::Text {
+			loop {
+				let row = ready!(self.poll_row(waiter))?;
+				let Some(row) = row else {
+					return Poll::Ready(Ok(None));
+				};
+				if row.stop {
+					self.text_read = None;
+					self.cursor.read();
+					return Poll::Ready(Ok(Some(Info {
+						segment: row.segment,
+						bytes: 0,
+						duration: row.duration,
+						program_date_time: self.rendition.wall_clock(row.media),
+						discontinuity: row.discontinuity,
+					})));
+				}
+				let result = {
+					let read = self.text_read.get_or_insert_default();
+					ready!(read.poll(&self.rendition, &row, waiter))
+				};
+				self.text_read = None;
+				let body = result?;
+				let Some(body) = body else {
+					ready!(self.poll_skip(waiter, row.segment))?;
+					continue;
+				};
+				self.cursor.read();
+				return Poll::Ready(Ok(Some(Info {
+					segment: row.segment,
+					bytes: body.len(),
+					duration: row.duration,
+					program_date_time: self.rendition.wall_clock(row.media),
+					discontinuity: row.discontinuity,
+				})));
+			}
+		}
 		if self.fetch.as_ref().is_some_and(|fetch| !fetch.sizes()) {
 			self.fetch = None;
 			*self.progress.waiting.lock().expect("recording status poisoned") = None;
@@ -1289,6 +1355,9 @@ impl Consumer {
 	/// media drains after End or Restart. A replacement's media is never read under the old rows.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
+		if self.rendition.kind == super::Kind::Text {
+			return self.poll_next_text(waiter);
+		}
 		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
 			self.fetch = None;
 			*self.progress.waiting.lock().expect("recording status poisoned") = None;
@@ -1322,6 +1391,47 @@ impl Consumer {
 			program_date_time: self.rendition.wall_clock(row.media),
 			discontinuity: row.discontinuity,
 		})))
+	}
+
+	fn poll_next_text(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
+		loop {
+			let row = ready!(self.poll_row(waiter))?;
+			let Some(row) = row else {
+				return Poll::Ready(Ok(None));
+			};
+			if row.stop {
+				self.cursor.emit();
+				return Poll::Ready(Ok(Some(Segment {
+					segment: row.segment,
+					media: None,
+					duration: row.duration,
+					program_date_time: self.rendition.wall_clock(row.media),
+					discontinuity: row.discontinuity,
+				})));
+			}
+			let read = self.text_read.get_or_insert_default();
+			let body = match ready!(read.poll(&self.rendition, &row, waiter)) {
+				Ok(body) => body,
+				Err(err) => {
+					self.text_read = None;
+					return Poll::Ready(Err(err));
+				}
+			};
+			let Some(media) = body else {
+				self.text_read = None;
+				ready!(self.poll_skip(waiter, row.segment))?;
+				continue;
+			};
+			self.text_read = None;
+			self.cursor.emit();
+			return Poll::Ready(Ok(Some(Segment {
+				segment: row.segment,
+				media: Some(media),
+				duration: row.duration,
+				program_date_time: self.rendition.wall_clock(row.media),
+				discontinuity: row.discontinuity,
+			})));
+		}
 	}
 
 	fn poll_skip(&mut self, waiter: &kio::Waiter, segment: u64) -> Poll<Result<()>> {

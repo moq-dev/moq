@@ -188,7 +188,7 @@ impl Route {
 					token: parse_token(identity)?,
 					kind: Kind::parse(kind)?,
 					rendition: rendition.clone(),
-					segment: segments::Id::parse(file.strip_suffix(".m4s")?)?,
+					segment: segments::Id::parse(file.strip_suffix(".m4s").or_else(|| file.strip_suffix(".vtt"))?)?,
 				},
 			),
 			[broadcast @ .., identity, kind, rendition, directory, file] if directory == "part" => {

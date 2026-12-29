@@ -39,6 +39,9 @@ impl Rendition {
 
 	/// [`segment`](Self::segment) and the source of the groups muxed into it.
 	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
+		if self.kind == super::Kind::Text {
+			return self.text_segment(id).await;
+		}
 		let parts = match self.share(id, true, false)? {
 			Some(parts) => Some(parts),
 			None => self.recorded(id).await?,
@@ -49,6 +52,25 @@ impl Rendition {
 		// The cut ends unavailable if a generation change while fetching swapped the rows.
 		let body = kio::wait(|waiter| parts.poll_whole(waiter)).await?;
 		Ok(body.map(|body| (body, parts.owner().sources())))
+	}
+
+	pub(crate) async fn text_segment(&self, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
+		let owner = self
+			.lineage()
+			.into_iter()
+			.find(|rendition| rendition.live.serves(&id.tag, id.at));
+		let owner = owner.as_deref().unwrap_or(self);
+		owner.authorize()?;
+		if owner.media.is_minted() || owner.generation().as_deref() != id.generation.as_deref() {
+			return Ok(None);
+		}
+		let segments::At::Sequence(segment) = id.at;
+		let Some(row) = owner.live.row(&id.tag, segment) else {
+			return Ok(None);
+		};
+		let mut read = super::text::Read::default();
+		let body = kio::wait(|waiter| read.poll(owner, &row, waiter)).await?;
+		Ok(body.map(|body| (body, owner.sources())))
 	}
 
 	/// Cut one fixed-time LL-HLS part from the segment named by `id`.
@@ -92,6 +114,9 @@ impl Rendition {
 	/// be served: a group is gone, or the segment was cut short or never listed. A segment cut short
 	/// by a reconfigure still serves the parts cut before its cut under its original URL.
 	pub fn parts(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
+		if self.kind == super::Kind::Text {
+			return Ok(None);
+		}
 		self.share(id, false, false)
 	}
 

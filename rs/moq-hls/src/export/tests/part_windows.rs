@@ -214,6 +214,7 @@ async fn listed_windows_are_cut_parts(seed: u64, codec: Codec) -> usize {
 	match kind {
 		Kind::Audio => drop(test.catalog.audio.renditions.insert("media".into(), opus())),
 		Kind::Video => drop(test.catalog.video.renditions.insert("media".into(), video)),
+		Kind::Text => unreachable!("text is not part of the media part-window test"),
 	}
 	test.sync();
 	let track = test.broadcast.create_track("media", timed()).unwrap();
@@ -263,6 +264,7 @@ async fn listed_windows_are_cut_parts(seed: u64, codec: Codec) -> usize {
 						payload_frame(*at, key, if key { &[0, 0, 0, 2, 0x65, 0x88] } else { &[1] })
 					}
 					Kind::Video => vp8_frame(*at, index + offset == 0),
+					Kind::Text => unreachable!("text is not part of the media part-window test"),
 				})
 				.collect();
 			let frame = match codec {

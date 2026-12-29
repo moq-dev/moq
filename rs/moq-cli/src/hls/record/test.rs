@@ -410,7 +410,7 @@ fn a_replacement_on_another_track_continues_the_grid() {
 	assert_eq!(replacement.admit(8, 1).unwrap(), Admit::Record { transition: false });
 
 	// The recording numbers its segments on from the predecessor's.
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	for source in 3..=5 {
 		let number = playlist.next(source);
 		playlist.push(entry(number, 0));
@@ -442,12 +442,23 @@ fn entry(segment: u64, discontinuity: u64) -> Entry {
 	}
 }
 
+#[test]
+fn a_text_recording_playlist_writes_webvtt_segments_without_a_map() {
+	let mut playlist = Playlist::new(2, true);
+	playlist.push(Entry {
+		map: None,
+		..entry(3, 0)
+	});
+	assert!(!playlist.pending.contains("EXT-X-MAP"), "{}", playlist.pending);
+	assert!(playlist.pending.ends_with("3.vtt\n"), "{}", playlist.pending);
+}
+
 /// The wall clock is written on the first entry and after each discontinuity, where the
 /// running sum of durations no longer gives it.
 #[test]
 fn a_discontinuity_restates_the_program_date_time() {
 	let at = |secs| Some(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(secs));
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	for (segment, discontinuity, secs) in [(0, 0, 0), (1, 0, 2), (2, 1, 10), (3, 1, 12)] {
 		playlist.push(Entry {
 			program_date_time: at(secs),
@@ -473,7 +484,7 @@ fn a_discontinuity_restates_the_program_date_time() {
 #[test]
 fn a_wall_clock_at_its_limit_never_panics() {
 	let last = kio::clock::Wall::UNIX_EPOCH + Duration::from_nanos(u64::MAX - 1_000_000_000);
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	for segment in 0..2 {
 		playlist.push(Entry {
 			program_date_time: Some(last),
@@ -489,7 +500,7 @@ fn a_wall_clock_at_its_limit_never_panics() {
 #[test]
 fn a_moved_media_offset_restates_the_program_date_time() {
 	let at = |millis| Some(kio::clock::Wall::UNIX_EPOCH + Duration::from_millis(millis));
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	for (segment, millis) in [(0, 0), (1, 2_050), (2, 4_000), (3, 6_000)] {
 		playlist.push(Entry {
 			program_date_time: at(millis),
@@ -521,7 +532,7 @@ fn a_moved_media_offset_restates_the_program_date_time() {
 /// sequence starts below the recording's.
 #[test]
 fn a_switch_to_a_lower_sequence_is_a_discontinuity() {
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	playlist.push(entry(0, 0));
 	playlist.push(entry(1, 2));
 	playlist.transition();
@@ -541,7 +552,7 @@ fn a_switch_to_a_lower_sequence_is_a_discontinuity() {
 async fn a_transition_appends_a_discontinuity() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("media.m3u8");
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	for segment in 0..3 {
 		playlist.push(entry(segment, 0));
 		playlist.flush(dir.path()).await.unwrap();
@@ -687,7 +698,7 @@ async fn queued_codecs_appear_only_when_recorded() {
 async fn late_gap_preserves_the_flushed_prefix() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("media.m3u8");
-	let mut playlist = Playlist::new(2);
+	let mut playlist = Playlist::new(2, false);
 	let mut capacity = None;
 	for n in 1000..1400 {
 		playlist.push(entry(n, 3));

@@ -58,7 +58,7 @@ impl Cost {
 	pub fn new(catalog: &Catalog) -> Self {
 		let mut json = Count(0);
 		Self {
-			renditions: catalog.video.renditions.len() + catalog.audio.renditions.len(),
+			renditions: catalog.video.renditions.len() + catalog.audio.renditions.len() + catalog.text.renditions.len(),
 			// One that can't be written has no size to admit it by.
 			bytes: serde_json::to_writer(&mut json, catalog).map_or(usize::MAX, |()| json.0),
 		}

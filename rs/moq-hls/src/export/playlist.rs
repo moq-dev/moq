@@ -296,6 +296,58 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 	Ok(out)
 }
 
+/// Render a standalone WebVTT media playlist. Text segments carry their cues directly and have
+/// no CMAF init map or low-latency parts.
+pub(crate) fn render_text_media(snapshot: &Snapshot, query: Option<&str>) -> crate::Result<String> {
+	let suffix = query
+		.map(|q| format!("?{}", super::master::quoted_string(q)))
+		.unwrap_or_default();
+	let generation = snapshot
+		.generation
+		.as_deref()
+		.map(|g| format!("{g}."))
+		.unwrap_or_default();
+	let version = if snapshot.segments.iter().any(|segment| segment.gap) {
+		8
+	} else {
+		3
+	};
+	let mut out = String::new();
+	let _ = writeln!(out, "#EXTM3U");
+	let _ = writeln!(out, "#EXT-X-VERSION:{version}");
+	let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", snapshot.target_duration);
+	let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", snapshot.media_sequence);
+	if snapshot.vod {
+		let _ = writeln!(out, "#EXT-X-PLAYLIST-TYPE:VOD");
+	}
+	if snapshot.discontinuity_sequence > 0 {
+		let _ = writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{}", snapshot.discontinuity_sequence);
+	}
+	for segment in &snapshot.segments {
+		check_len(&out)?;
+		if segment.discontinuity {
+			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
+		}
+		if let Some(pdt) = segment.program_date_time {
+			let _ = writeln!(
+				out,
+				"#EXT-X-PROGRAM-DATE-TIME:{}",
+				humantime::format_rfc3339_millis(pdt.into())
+			);
+		}
+		if segment.gap {
+			let _ = writeln!(out, "#EXT-X-GAP");
+		}
+		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
+		let _ = writeln!(out, "seg/{generation}{}.{}.vtt{suffix}", segment.tag, segment.segment);
+	}
+	if snapshot.finished {
+		let _ = writeln!(out, "#EXT-X-ENDLIST");
+	}
+	check_len(&out)?;
+	Ok(out)
+}
+
 #[cfg(test)]
 mod test;
 

@@ -427,6 +427,7 @@ impl Rendition {
 		let rendition = match config {
 			Config::Video(config) => Self::video(name, config, &self.source, interval, clock, fanout)?,
 			Config::Audio(config) => Self::audio(name, config, &self.source, interval, clock, fanout)?,
+			Config::Text(config) => Self::text(name, config, &self.source, interval, clock, fanout)?,
 		};
 		rendition.label_run(self.generation());
 		Ok(Arc::new(rendition))
@@ -438,6 +439,7 @@ impl Rendition {
 		match self.kind {
 			Kind::Video => catalog.video.renditions.get(&self.name).cloned().map(Config::Video),
 			Kind::Audio => catalog.audio.renditions.get(&self.name).cloned().map(Config::Audio),
+			Kind::Text => None,
 		}
 	}
 
@@ -445,6 +447,7 @@ impl Rendition {
 		match config {
 			Config::Video(config) => self.matches_video(config),
 			Config::Audio(config) => self.matches_audio(config),
+			Config::Text(config) => self.matches_text(config),
 		}
 	}
 
@@ -457,7 +460,7 @@ impl Rendition {
 	fn declared_size(&self) -> Option<(u32, u32)> {
 		match &self.config {
 			Config::Video(config) => config.coded_width.zip(config.coded_height),
-			Config::Audio(_) => None,
+			Config::Audio(_) | Config::Text(_) => None,
 		}
 	}
 }

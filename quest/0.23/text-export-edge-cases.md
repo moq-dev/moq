@@ -40,7 +40,6 @@ verification evidence and closes #10965 only after all checks pass.
 ## Required
 
 - [Restore fMP4 and MP4 text export](/quest/0.23/text-export/fmp4.md)
-- [Restore HLS WebVTT text export](/quest/0.23/text-export/hls.md)
 
 ## Closes
 

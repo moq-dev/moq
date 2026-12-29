@@ -490,7 +490,7 @@ impl Follow {
 		// instead (see `Rendition::handover`).
 		let size = match &rendition.config {
 			Config::Video(config) => config.coded_width.zip(config.coded_height),
-			Config::Audio(_) => None,
+			Config::Audio(_) | Config::Text(_) => None,
 		};
 		if let Some(resized) = claim.resized.as_ref().filter(|resized| Some(resized.size) != size) {
 			let first = groups.first()?;

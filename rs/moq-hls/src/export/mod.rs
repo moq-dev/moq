@@ -57,6 +57,8 @@ mod playlist;
 mod rendition;
 mod route;
 mod source;
+#[cfg(test)]
+mod text_tests;
 mod watch;
 
 pub mod renditions;
@@ -103,6 +105,7 @@ pub(crate) use grid::RULES;
 #[cfg(feature = "server")]
 pub(crate) use playlist::LowLatency;
 pub(crate) use playlist::render_media;
+pub(crate) use playlist::render_text_media;
 #[cfg(feature = "server")]
 pub(crate) use rendition::Cutting;
 #[cfg(feature = "server")]

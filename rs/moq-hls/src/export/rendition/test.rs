@@ -39,6 +39,14 @@ impl Rendition {
 	/// Fetch and transmux the segment numbered `segment` on the track tagged `tag`, whatever the
 	/// run.
 	pub(crate) async fn numbered(&self, tag: &str, segment: u64) -> Result<Option<Bytes>> {
+		if self.kind == super::Kind::Text {
+			let id = segments::Id {
+				generation: self.generation().map(|generation| generation.to_string()),
+				tag: tag.to_string(),
+				at: segments::At::Sequence(segment),
+			};
+			return self.text_segment(&id).await.map(|result| result.map(|(body, _)| body));
+		}
 		self.authorize()?;
 		if self.media.is_minted() {
 			return Ok(None);

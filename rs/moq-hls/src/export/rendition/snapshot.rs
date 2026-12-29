@@ -91,6 +91,12 @@ impl Rendition {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
 		let (mut snapshot, sources) = self.snapshot_as(run.generation.clone(), low_latency.is_some())?;
+		if self.kind == super::Kind::Text {
+			if snapshot.segments.is_empty() && (!snapshot.finished || self.live.unserved()) {
+				return Ok(None);
+			}
+			return Ok(Some((super::super::render_text_media(&snapshot, query)?, sources)));
+		}
 		snapshot.hold_back = low_latency.map(|ll| ll.hold_back);
 		snapshot.skip &= low_latency.is_some_and(|ll| ll.skip);
 		if low_latency.is_none() {
@@ -346,6 +352,12 @@ impl Rendition {
 
 	/// Poll until [`is_advertised`](Self::is_advertised), for the master route's long-poll.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
+		if self.kind == super::Kind::Text {
+			return match self.poll_resolved(waiter) {
+				Poll::Ready(true) => Poll::Ready(()),
+				Poll::Ready(false) | Poll::Pending => Poll::Pending,
+			};
+		}
 		// A rendition whose media failed alone cannot make a usable master entry, whether it is
 		// automatic or explicitly selectable.
 		if self.failed_alone() {
@@ -429,6 +441,9 @@ impl Playlist {
 					rendition.check()?;
 					if rendition.media.is_minted() {
 						return Poll::Ready(Ok(None));
+					}
+					if rendition.kind == super::Kind::Text {
+						return Poll::Ready(rendition.render_playlist(query, low_latency));
 					}
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the

@@ -14,10 +14,11 @@ mod parts;
 mod read;
 mod since;
 mod snapshot;
+pub(crate) mod text;
 pub mod vod;
 mod watch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -39,6 +40,8 @@ use init::{Building, Run};
 use lineage::{Claim, Lineage};
 use media::Media;
 
+type TextFrameLimits = BTreeMap<(Arc<str>, u64), Vec<usize>>;
+
 #[cfg(feature = "server")]
 pub(super) fn sources_for(rendition: &Rendition) -> super::Sources {
 	rendition.sources()
@@ -59,6 +62,8 @@ pub enum Kind {
 	Video,
 	/// An audio rendition.
 	Audio,
+	/// A timed text rendition.
+	Text,
 }
 
 impl Kind {
@@ -67,6 +72,7 @@ impl Kind {
 		match value {
 			"video" => Some(Self::Video),
 			"audio" => Some(Self::Audio),
+			"text" => Some(Self::Text),
 			_ => None,
 		}
 	}
@@ -76,6 +82,7 @@ impl Kind {
 		match self {
 			Kind::Video => "video",
 			Kind::Audio => "audio",
+			Kind::Text => "text",
 		}
 	}
 }
@@ -102,6 +109,8 @@ pub struct Rendition {
 	source: moq_mux::Source,
 	/// The container its media track carries, to decode a group's first frame.
 	container: Arc<moq_mux::catalog::hang::Wire>,
+	/// How far text cues may trail the media edge, refreshed when the catalog republishes them.
+	text_lag: RwLock<Duration>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
 	interval: Duration,
 	/// The segment length the grid numbers this rendition's segments on (see
@@ -155,6 +164,9 @@ pub struct Rendition {
 	/// Each segment being cut, by its run and first group, so concurrent requests for one segment
 	/// share one group fetch and one cut. Weak, so the cut ends once nobody reads it.
 	cuts: Mutex<HashMap<FetchKey, Weak<SharedCut>>>,
+	/// Number of text frames read when each text row was indexed, so an open group is not read past
+	/// the immutable snapshot that caused the row to be listed.
+	text_frames: Mutex<TextFrameLimits>,
 }
 
 #[cfg(test)]

@@ -703,6 +703,7 @@ async fn renditions_named_outside_one_path_segment_are_refused() {
 						Kind::Audio => {
 							catalog.audio.renditions.insert(name.into(), opus());
 						}
+						Kind::Text => unreachable!("text is not part of the path admission test"),
 					}
 				}
 			},

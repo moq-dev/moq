@@ -18,6 +18,8 @@ use super::{Kind, limit};
 /// needs more, and every rendition's fMP4 segments need 6.
 const VERSION: u32 = 6;
 const AUDIO_GROUP: &str = "aud";
+const CAPTION_CHARACTERISTICS: &str =
+	"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound";
 
 /// RFC 3986 unreserved characters, which are safe in one URL path segment.
 ///
@@ -166,8 +168,58 @@ impl AudioVariant {
 	}
 
 	/// Set the BCP-47 language tag advertised for this rendition.
+	/// Set the language tag.
+	/// Set the language tag.
+	/// Set the language tag.
 	pub fn with_lang(mut self, lang: Option<String>) -> Self {
 		self.lang = lang;
+		self
+	}
+}
+
+/// A WebVTT subtitle rendition entry for the master playlist.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TextVariant {
+	/// Rendition name shown to the viewer.
+	pub name: String,
+	/// Media-playlist URI.
+	pub uri: String,
+	/// BCP-47 language tag.
+	pub lang: Option<String>,
+	/// Whether this rendition may be selected automatically.
+	pub autoselect: bool,
+	/// Whether this rendition carries captions for spoken dialogue and other sounds.
+	pub caption: bool,
+}
+
+impl TextVariant {
+	/// Construct a subtitle variant with automatic selection enabled.
+	pub fn new(name: impl Into<String>, uri: impl Into<String>) -> Self {
+		Self {
+			name: name.into(),
+			uri: uri.into(),
+			lang: None,
+			autoselect: true,
+			caption: false,
+		}
+	}
+
+	/// Set the language tag.
+	pub fn with_lang(mut self, lang: Option<String>) -> Self {
+		self.lang = lang;
+		self
+	}
+
+	/// Set automatic selection.
+	pub fn with_autoselect(mut self, autoselect: bool) -> Self {
+		self.autoselect = autoselect;
+		self
+	}
+
+	/// Set whether this rendition carries captions for all sound.
+	pub fn with_caption(mut self, caption: bool) -> Self {
+		self.caption = caption;
 		self
 	}
 }
@@ -180,12 +232,24 @@ pub struct Playlist<'a> {
 	pub video: &'a [VideoVariant],
 	/// Audio rendition entries.
 	pub audio: &'a [AudioVariant],
+	/// WebVTT subtitle rendition entries.
+	pub subtitles: &'a [TextVariant],
 }
 
 impl<'a> Playlist<'a> {
 	/// Create a playlist from its video and audio rendition entries.
 	pub fn new(video: &'a [VideoVariant], audio: &'a [AudioVariant]) -> Self {
-		Self { video, audio }
+		Self {
+			video,
+			audio,
+			subtitles: &[],
+		}
+	}
+
+	/// Add subtitle rendition entries.
+	pub fn with_subtitles(mut self, subtitles: &'a [TextVariant]) -> Self {
+		self.subtitles = subtitles;
+		self
 	}
 }
 
@@ -311,6 +375,36 @@ pub fn render(playlist: Playlist<'_>) -> String {
 	let _ = writeln!(out, "#EXT-X-INDEPENDENT-SEGMENTS");
 
 	let mut room = limit::Room::new(limit::MASTER / 2);
+	let mut subtitle_labels = Labels::default();
+	let mut subtitle_lines = Vec::new();
+	for variant in playlist.subtitles {
+		let (label, count) = subtitle_labels.next(quoted_string(&variant.name));
+		let uri = quoted_string(&variant.uri);
+		let autoselect = if variant.autoselect { "YES" } else { "NO" };
+		let language = variant
+			.lang
+			.as_deref()
+			.filter(|lang| !lang.trim().is_empty())
+			.map(|lang| format!(",LANGUAGE=\"{}\"", quoted_string(lang)))
+			.unwrap_or_default();
+		let characteristics = if variant.caption {
+			format!(",CHARACTERISTICS=\"{CAPTION_CHARACTERISTICS}\"")
+		} else {
+			String::new()
+		};
+		let line =
+			format!("NAME=\"{label}\",DEFAULT=NO,AUTOSELECT={autoselect}{language}{characteristics},URI=\"{uri}\"");
+		if room.take(TAG + line.len()) {
+			subtitle_labels.reserve(&label, count);
+			subtitle_lines.push(line);
+		}
+	}
+	room.warn("master subtitles");
+	let has_subtitles = !subtitle_lines.is_empty();
+	for line in subtitle_lines {
+		let _ = writeln!(out, "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"text\",{line}");
+	}
+
 	let mut groups = BTreeMap::<&str, AudioGroup>::new();
 	let mut listed = Vec::new();
 	for variant in playlist.audio {
@@ -356,7 +450,8 @@ pub fn render(playlist: Playlist<'_>) -> String {
 			if let (Some(width), Some(height)) = (variant.width, variant.height) {
 				let _ = write!(out, ",RESOLUTION={width}x{height}");
 			}
-			let _ = writeln!(out, ",CODECS=\"{codec}{codecs}\"{group}\n{uri}");
+			let subtitles = if has_subtitles { ",SUBTITLES=\"text\"" } else { "" };
+			let _ = writeln!(out, ",CODECS=\"{codec}{codecs}\"{group}{subtitles}\n{uri}");
 		};
 		if groups.is_empty() {
 			entry(0, "", "");
@@ -381,9 +476,10 @@ pub fn render(playlist: Playlist<'_>) -> String {
 					.filter(|_| variant.autoselect)
 					.map(|(id, _, _, _)| format!(",AUDIO=\"{id}\""))
 					.unwrap_or_default();
+				let subtitles = if has_subtitles { ",SUBTITLES=\"text\"" } else { "" };
 				let _ = writeln!(
 					out,
-					"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codec}\"{group}\n{uri}",
+					"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codec}\"{group}{subtitles}\n{uri}",
 					variant.bandwidth,
 				);
 			}
@@ -420,6 +516,16 @@ mod tests {
 		let out = render(Playlist::new(&[], &[blank]));
 		assert!(!out.contains("LANGUAGE="));
 		assert!(out.contains(r#"NAME="Audio""#));
+	}
+
+	#[test]
+	fn subtitles_are_declared_in_the_master() {
+		let subtitles = [TextVariant::new("English", "text/en/media.m3u8").with_lang(Some("en".into()))];
+		let video = [video("video", None, None)];
+		let out = render(Playlist::new(&video, &[]).with_subtitles(&subtitles));
+		assert!(out.contains("TYPE=SUBTITLES"));
+		assert!(out.contains("SUBTITLES=\"text\""));
+		assert!(out.contains("text/en/media.m3u8"));
 	}
 
 	#[test]

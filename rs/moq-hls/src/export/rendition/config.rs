@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
+use hang::catalog::{AudioConfig, Clock, Reference, TextConfig, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
 use super::super::playlist::Part;
@@ -23,6 +23,7 @@ fn default_bandwidth(kind: Kind) -> u64 {
 	match kind {
 		Kind::Video => DEFAULT_VIDEO_BITRATE,
 		Kind::Audio => DEFAULT_AUDIO_BITRATE,
+		Kind::Text => 1,
 	}
 }
 
@@ -36,6 +37,7 @@ pub(super) const MIN_SEGMENT_GROUPS: u64 = 1024;
 pub(super) enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
+	Text(TextConfig),
 }
 
 impl Config {
@@ -43,6 +45,7 @@ impl Config {
 		match self {
 			Self::Video(config) => &config.container,
 			Self::Audio(config) => &config.container,
+			Self::Text(config) => &config.container,
 		}
 	}
 
@@ -72,6 +75,24 @@ fn normalize_video(config: &VideoConfig) -> VideoConfig {
 }
 
 /// The audio counterpart of [`normalize_video`].
+fn normalize_text(config: &TextConfig) -> TextConfig {
+	let mut config = config.clone();
+	config.jitter = None;
+	config.delay = None;
+	config.label = None;
+	config.lang = None;
+	config.role = Default::default();
+	config.channel = None;
+	config
+}
+
+fn text_lag(config: &TextConfig) -> Duration {
+	config
+		.delay
+		.unwrap_or_default()
+		.saturating_add(config.jitter.unwrap_or_default())
+}
+
 fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	let mut config = config.clone();
 	config.bitrate = None;
@@ -139,6 +160,7 @@ pub(in crate::export) struct Metadata {
 	lang: Option<String>,
 	label: Option<String>,
 	autoselect: bool,
+	caption: bool,
 }
 
 impl From<&AudioConfig> for Metadata {
@@ -149,6 +171,7 @@ impl From<&AudioConfig> for Metadata {
 			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
 			autoselect: config.autoselect,
+			caption: false,
 		}
 	}
 }
@@ -167,6 +190,20 @@ impl From<&VideoConfig> for Metadata {
 			lang: None,
 			label: config.label.clone().filter(|label| !label.trim().is_empty()),
 			autoselect: true,
+			caption: false,
+		}
+	}
+}
+
+impl From<&TextConfig> for Metadata {
+	fn from(config: &TextConfig) -> Self {
+		Self {
+			price: Price::Estimated(None),
+			enabled: true,
+			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
+			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+			autoselect: true,
+			caption: config.role == hang::catalog::TextRole::Caption,
 		}
 	}
 }
@@ -181,6 +218,14 @@ impl Rendition {
 			return false;
 		};
 		normalize_video(current) == normalize_video(config)
+	}
+
+	/// Whether `config` describes the same text track and format.
+	pub(crate) fn matches_text(&self, config: &TextConfig) -> bool {
+		let Config::Text(current) = &self.config else {
+			return false;
+		};
+		normalize_text(current) == normalize_text(config)
 	}
 
 	/// The audio counterpart of [`matches_video`](Self::matches_video).
@@ -202,6 +247,7 @@ impl Rendition {
 		let media = |config: &Config| match config {
 			Config::Video(config) => (config.track(&self.name).to_string(), config.broadcast().cloned()),
 			Config::Audio(config) => (config.track(&self.name).to_string(), config.broadcast().cloned()),
+			Config::Text(config) => (config.track(&self.name).to_string(), config.broadcast().cloned()),
 		};
 		media(&self.config) == media(config)
 	}
@@ -330,6 +376,57 @@ impl Rendition {
 		*self.metadata.write().expect("metadata lock poisoned") = metadata;
 	}
 
+	pub(super) fn text_config(&self) -> Option<&TextConfig> {
+		match &self.config {
+			Config::Text(config) => Some(config),
+			_ => None,
+		}
+	}
+
+	/// The bound source track key used to share one decoded text index across aliases.
+	pub(crate) fn text_index_key(&self) -> renditions::TextKey {
+		let config = self.text_config().expect("a text rendition");
+		(
+			self.media.source_path().as_str().to_string(),
+			config
+				.broadcast
+				.as_ref()
+				.map_or_else(String::new, |broadcast| broadcast.as_str().to_string()),
+			self.track().to_string(),
+		)
+	}
+
+	pub(super) fn text_lag(&self) -> Duration {
+		*self.text_lag.read().expect("text lag lock poisoned")
+	}
+
+	pub(crate) fn refresh_text(&self, config: &TextConfig) {
+		*self.text_lag.write().expect("text lag lock poisoned") = text_lag(config);
+	}
+
+	pub(super) fn set_text_frame_limits(&self, tag: Arc<str>, segment: u64, limits: Vec<usize>) {
+		if let Ok(mut frames) = self.text_frames.lock() {
+			frames.insert((tag, segment), limits);
+			frames.retain(|(tag, at), _| self.live.serves(tag, segments::At::Sequence(*at)));
+		}
+	}
+
+	/// Drop a text window after its index jumps to a distant horizon. The next poll rebuilds the
+	/// shared track index from the bounded live subscription and starts the new window cleanly.
+	pub(super) fn reset_text_horizon(&self) {
+		self.live.clear_window();
+		if let Ok(mut frames) = self.text_frames.lock() {
+			frames.clear();
+		}
+	}
+
+	pub(super) fn text_frame_limits(&self, tag: &str, segment: u64) -> Option<Vec<usize>> {
+		self.text_frames
+			.lock()
+			.ok()
+			.and_then(|frames| frames.get(&(Arc::from(tag), segment)).cloned())
+	}
+
 	pub(super) fn metadata(&self) -> std::sync::RwLockReadGuard<'_, Metadata> {
 		self.metadata.read().expect("metadata lock poisoned")
 	}
@@ -352,6 +449,11 @@ impl Rendition {
 	/// Whether automatic selection may choose this rendition. Explicit selection may still use it.
 	pub fn autoselect(&self) -> bool {
 		self.metadata().autoselect
+	}
+
+	/// Whether a text rendition transcribes all sound, including non-speech audio.
+	pub fn caption(&self) -> bool {
+		self.metadata().caption
 	}
 
 	/// Take the language and label from the same catalog update.
@@ -395,6 +497,7 @@ impl Rendition {
 		Ok(Self {
 			tag: tag(track, interval, &normalized),
 			container,
+			text_lag: RwLock::new(Duration::ZERO),
 			name,
 			kind: Kind::Video,
 			metadata: RwLock::new(config.into()),
@@ -421,6 +524,7 @@ impl Rendition {
 			run: RwLock::default(),
 			building: Building::default(),
 			cuts: Mutex::default(),
+			text_frames: Mutex::default(),
 		})
 	}
 
@@ -442,6 +546,7 @@ impl Rendition {
 		Ok(Self {
 			tag: tag(track, interval, &normalized),
 			container,
+			text_lag: RwLock::new(Duration::ZERO),
 			name,
 			kind: Kind::Audio,
 			metadata: RwLock::new(config.into()),
@@ -468,6 +573,59 @@ impl Rendition {
 			run: RwLock::default(),
 			building: Building::default(),
 			cuts: Mutex::default(),
+			text_frames: Mutex::default(),
+		})
+	}
+
+	/// Build a text rendition serving WebVTT cues on the grid.
+	pub(crate) fn text(
+		name: String,
+		config: &TextConfig,
+		source: &moq_mux::Source,
+		interval: Duration,
+		clock: Option<Clock>,
+		fanout: Arc<renditions::Fanout>,
+	) -> moq_mux::Result<Self> {
+		let track = config.track(&name);
+		moq_mux::container::text::Decoder::new(&config.format)?;
+		gridded(&config.container)?;
+		let container = Arc::new(moq_mux::catalog::hang::Wire::new(
+			&config.container,
+			moq_mux::container::Kind::Data,
+		)?);
+		let media = Media::bind(source, config, track, fanout.lazy, fanout.named)?;
+		let normalized = normalize_text(config);
+		Ok(Self {
+			tag: tag(track, interval, &normalized),
+			container,
+			text_lag: RwLock::new(text_lag(config)),
+			name,
+			kind: Kind::Text,
+			metadata: RwLock::new(config.into()),
+			width: None,
+			height: None,
+			codec: "wvtt".to_string(),
+			config: Config::Text(normalized),
+			source: source.clone(),
+			target_duration: target_duration(grid::segment_length(interval)),
+			overruns: AtomicU64::new(0),
+			served: AtomicU64::new(0),
+			probes: AtomicU64::new(0),
+			sizes: Default::default(),
+			interval,
+			segment: grid::segment_length(interval),
+			clock,
+			live: Arc::new(segments::Producer::new(0)),
+			max_age: Mutex::default(),
+			fanout,
+			watcher: Mutex::default(),
+			claim: kio::Producer::default(),
+			lineage: Mutex::default(),
+			media: Arc::new(media),
+			run: RwLock::default(),
+			building: Building::default(),
+			cuts: Mutex::default(),
+			text_frames: Mutex::default(),
 		})
 	}
 

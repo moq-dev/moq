@@ -292,11 +292,11 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 		// unavailable.
 		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
 	}
-	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded.is_some());
+	let (video, audio, subtitles, sources) = broadcaster.variants(child.as_deref(), recorded.is_some());
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	let mut playlist = master::render(master::Playlist::new(&video, &audio));
+	let mut playlist = master::render(master::Playlist::new(&video, &audio).with_subtitles(&subtitles));
 	if let Some(offset) = start_info.and_then(|info| info.offset) {
 		const INDEPENDENT: &str = "#EXT-X-INDEPENDENT-SEGMENTS\n";
 		let at = playlist.find(INDEPENDENT).expect("master independence tag") + INDEPENDENT.len();
@@ -515,7 +515,13 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
-	let recorded = if !visit.broadcaster.is_watching() {
+	let demand = rendition.demand();
+	let recorded = if rendition.kind == Kind::Text {
+		// Text rows are indexed by the live WebVTT watcher. A recorded cache entry alone does
+		// not populate this rendition's live window on a cold edge.
+		visit.broadcaster.start_watching();
+		None
+	} else if !visit.broadcaster.is_watching() {
 		match rendition.recorded(id).await {
 			Ok(Some(parts)) => {
 				let sources = parts.sources();
@@ -530,7 +536,28 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 	} else {
 		None
 	};
-	let demand = rendition.demand();
+	// A cold server may have yet to index a segment another server listed. Text segments are
+	// immutable too, so wait briefly before answering a spurious 404.
+	if recorded.is_none() && rendition.kind == Kind::Text {
+		let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	}
+	if rendition.kind == Kind::Text {
+		let response = match rendition.segment_with_sources(id).await {
+			Ok(Some((bytes, sources))) => {
+				let mut response = text_bytes(bytes, server);
+				response.extensions_mut().insert(sources);
+				response
+			}
+			Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+			Ok(None) => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+			Err(err) => server_error(err),
+		};
+		return if rendition.is_lazy() {
+			demanded(visit.answer(response), demand)
+		} else {
+			visit.answer(response)
+		};
+	}
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
 	if recorded.is_none() {
@@ -951,6 +978,18 @@ fn media_bytes(body: Bytes, server: &Server) -> Response {
 	(
 		[
 			(header::CONTENT_TYPE, MP4.to_string()),
+			(header::CACHE_CONTROL, format!("public, max-age={max_age}")),
+		],
+		body,
+	)
+		.into_response()
+}
+
+fn text_bytes(body: Bytes, server: &Server) -> Response {
+	let max_age = server.inner.config.export.window.as_secs().max(1);
+	(
+		[
+			(header::CONTENT_TYPE, "text/vtt".to_string()),
 			(header::CACHE_CONTROL, format!("public, max-age={max_age}")),
 		],
 		body,

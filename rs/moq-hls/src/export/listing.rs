@@ -59,6 +59,7 @@ impl Broadcaster {
 	pub(crate) async fn vod_start_info(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<vod::StartInfo> {
 		let listed: Vec<_> = self
 			.listed_with_includes(true)
+			.filter(|(rendition, _)| rendition.kind != Kind::Text)
 			.map(|(rendition, _)| rendition)
 			.collect();
 		let mut start = vod::Start::new(&listed, range);
@@ -104,8 +105,11 @@ impl Broadcaster {
 
 	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
 	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
-		let (video, audio, sources) = self.variants(query, false);
-		(master::render(master::Playlist::new(&video, &audio)), sources)
+		let (video, audio, subtitles, sources) = self.variants(query, false);
+		(
+			master::render(master::Playlist::new(&video, &audio).with_subtitles(&subtitles)),
+			sources,
+		)
 	}
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources, or those a
@@ -114,24 +118,44 @@ impl Broadcaster {
 		&self,
 		query: Option<&str>,
 		recorded: bool,
-	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>, Sources) {
+	) -> (
+		Vec<master::VideoVariant>,
+		Vec<master::AudioVariant>,
+		Vec<master::TextVariant>,
+		Sources,
+	) {
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		let mut subtitles = Vec::new();
 		// Rendering applies the exact limit. This one keeps the entries that can't fit from being built.
-		let mut room = [limit::Room::new(limit::MASTER), limit::Room::new(limit::MASTER / 2)];
+		let mut room = [
+			limit::Room::new(limit::MASTER),
+			limit::Room::new(limit::MASTER / 2),
+			limit::Room::new(limit::MASTER / 2),
+		];
 		for (rendition, at) in self.listed_with_includes(recorded) {
+			// Included text tracks have no stable relationship to the root media grid and are not
+			// admitted into the root master. Root text renditions remain available below.
+			if at.is_some() && rendition.kind == Kind::Text {
+				continue;
+			}
+			if recorded && rendition.kind == Kind::Text {
+				continue;
+			}
 			let (id, at) = at.as_deref().map(|include| (&*include.id, &include.at)).unzip();
 			// Only an audio rendition without a label is named after its include.
 			let named = match rendition.kind {
 				Kind::Audio if !rendition.is_labelled() => id.map_or(0, str::len),
+				Kind::Text if !rendition.is_labelled() => id.map_or(0, str::len),
 				_ => 0,
 			};
 			let least = rendition.name.len() + at.map_or(0, |at| at.hash.len()) + named + query.map_or(0, str::len);
-			let [videos, audios] = &mut room;
+			let [videos, audios, texts] = &mut room;
 			let room = match rendition.kind {
 				Kind::Video => videos,
 				Kind::Audio => audios,
+				Kind::Text => texts,
 			};
 			if !room.take(least) {
 				continue;
@@ -144,11 +168,23 @@ impl Broadcaster {
 						.with_resolution(rendition.width, rendition.height),
 				),
 				Kind::Audio => audio.push(rendition.audio_variant(uri, id)),
+				Kind::Text => {
+					let name = rendition.label().unwrap_or_else(|| match id {
+						Some(id) => format!("{id}/{}", rendition.name),
+						None => rendition.name.clone(),
+					});
+					subtitles.push(
+						master::TextVariant::new(name, uri)
+							.with_lang(rendition.lang())
+							.with_autoselect(rendition.autoselect())
+							.with_caption(rendition.caption()),
+					);
+				}
 			}
 		}
 		for room in room {
 			room.warn("master");
 		}
-		(video, audio, sources)
+		(video, audio, subtitles, sources)
 	}
 }

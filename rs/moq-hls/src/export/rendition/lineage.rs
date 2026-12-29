@@ -162,6 +162,7 @@ impl Rendition {
 	/// It keeps the groups it read before the catalog update, except a [`handover`](Self::handover):
 	/// the media and the catalog are separate tracks, so the successor's first group can arrive first.
 	pub(crate) fn retire(self: &Arc<Self>, successor: Option<&VideoConfig>) -> Handoff {
+		self.fanout.update_media_edge(self.key(), None);
 		let (next, pending) = {
 			let mut claim = self.claim();
 			claim.retired = true;
@@ -340,6 +341,7 @@ impl Rendition {
 	/// Drop the window after its timeline went back, and with it every predecessor: the new
 	/// timeline may reuse their segment numbers, under the same tag once a config returns.
 	pub(crate) fn rewind(&self) {
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.clear();
 		*self.lineage_mut() = Lineage::default();
 	}
@@ -358,6 +360,16 @@ impl Rendition {
 		if !rows.is_empty() && self.media.admits(&self.live) {
 			let shortened = self.live.shortened();
 			self.live.push_all(rows, self.fanout.window, self.expiry());
+			if self.kind != super::Kind::Text {
+				let edge = self
+					.live
+					.window()
+					.segments
+					.first()
+					.zip(self.live.window().segments.last())
+					.map(|(first, last)| (first.segment, last.segment));
+				self.fanout.update_media_edge(self.key(), edge);
+			}
 			if !shortened && self.live.shortened() {
 				tracing::warn!(
 					rendition = %self.name,
@@ -379,7 +391,11 @@ impl Rendition {
 	/// The rows go first: renders read the run before the rows, so one that sees the new label
 	/// never lists the old run's segments under it.
 	pub(crate) fn restart(&self, generation: Option<Arc<str>>) {
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.clear();
+		if let Ok(mut frames) = self.text_frames.lock() {
+			frames.clear();
+		}
 		// Its predecessors' rows are the previous run's too.
 		*self.lineage_mut() = Lineage::default();
 		let mut run = self.run_mut();
@@ -402,6 +418,8 @@ impl Rendition {
 		watcher.stopped = true;
 		watcher.idle.take();
 		watcher.media.take();
+		watcher.text.take();
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.cut();
 	}
 
@@ -422,6 +440,7 @@ impl Rendition {
 	/// Close the window after recording its end or failure, so segment cursors drain it.
 	/// An unmarked close fails the recording instead of reporting completion.
 	pub(crate) fn close(&self) {
+		self.fanout.update_media_edge(self.key(), None);
 		self.live.close();
 	}
 }

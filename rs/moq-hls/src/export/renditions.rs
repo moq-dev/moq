@@ -9,7 +9,9 @@
 //! set as [`Added`](Event::Added) when first consumed, and returning `None` once the catalog
 //! finishes cleanly or another publisher takes over. An incomplete recording returns an error.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -18,11 +20,14 @@ use moq_mux::catalog::hang::Catalog;
 
 use super::driver::{Owner, Spawner};
 use super::master;
+use super::rendition::text::Shared as TextShared;
 use super::rendition::{Kind, Rendition};
 
 /// The `(kind, name)` identity of a rendition. Video and audio are separate axes, so a video
 /// and an audio rendition may share a name without colliding.
 pub(crate) type Key = (Kind, String);
+/// The bound track identity shared by text renditions that are aliases of one source track.
+pub(crate) type TextKey = (String, String, String);
 
 /// Numbers each rendition's content breaks: its segments after its media timestamps went back, or
 /// after a reconfigure's hand-over, start a new discontinuity, as does every rendition's next
@@ -95,6 +100,10 @@ struct Feed {
 	/// Every rendition created and still alive, the dropped ones pruned as the next registers. The
 	/// key sits beside each so pruning never holds a rendition.
 	targets: Vec<(Key, Weak<Rendition>)>,
+	/// The latest listed media edge for each non-text rendition, updated when rows are appended.
+	media_edges: BTreeMap<Key, (u64, u64)>,
+	/// The aggregate edge, maintained as media rows move rather than scanned by every text cue.
+	media_edge: Option<(u64, u64)>,
 	/// Each rendition's discontinuity count.
 	discontinuities: Discontinuities,
 	/// The longest duration the first catalog batch declared, in whole seconds rounded up: the
@@ -257,6 +266,11 @@ pub(crate) struct Fanout {
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
+	/// One decoded timing index per bound text track. Values are weak so retired tracks do not
+	/// remain alive after every rendition using them has gone away.
+	text: Mutex<HashMap<TextKey, Weak<TextShared>>>,
+	/// Reset epoch shared by every text rendition alias on a publisher run or horizon reset.
+	text_epoch: AtomicU64,
 }
 
 impl Producer {
@@ -283,6 +297,8 @@ impl Producer {
 				feed: kio::Producer::new(Feed {
 					watching,
 					targets: Vec::new(),
+					media_edges: BTreeMap::new(),
+					media_edge: None,
 					discontinuities: Discontinuities::default(),
 					baseline: None,
 					failed: None,
@@ -291,6 +307,8 @@ impl Producer {
 					generation: None,
 				}),
 				spawner,
+				text: Mutex::default(),
+				text_epoch: AtomicU64::new(0),
 			}),
 		}
 	}
@@ -430,7 +448,7 @@ impl Producer {
 		let (renditions, audio) = current.listed();
 		let mut snapshot: Vec<_> = renditions
 			.values()
-			.filter(|rendition| rendition.kind == Kind::Video)
+			.filter(|rendition| matches!(rendition.kind, Kind::Video | Kind::Text))
 			.cloned()
 			.collect();
 		snapshot.extend(
@@ -460,7 +478,10 @@ impl Producer {
 		let current = self.state.read();
 		!current.waiting.is_empty()
 			|| current.listed().0.values().any(|rendition| {
-				rendition.is_enabled() && !rendition.failed_alone() && !rendition.is_unannounced(waiter)
+				rendition.kind != Kind::Text
+					&& rendition.is_enabled()
+					&& !rendition.failed_alone()
+					&& !rendition.is_unannounced(waiter)
 			})
 	}
 
@@ -540,6 +561,67 @@ impl Producer {
 }
 
 impl Fanout {
+	/// Return the shared decoder/index for a text track, creating it on first use.
+	pub(super) fn text_index(&self, rendition: &Rendition) -> Arc<TextShared> {
+		let key = rendition.text_index_key();
+		let mut text = self.text.lock().expect("text index lock poisoned");
+		text.retain(|_, index| index.strong_count() > 0);
+		if let Some(index) = text.get(&key).and_then(Weak::upgrade) {
+			return index;
+		}
+		let index = Arc::new(TextShared::new(rendition));
+		text.insert(key, Arc::downgrade(&index));
+		index
+	}
+
+	pub(super) fn text_epoch(&self) -> u64 {
+		self.text_epoch.load(Ordering::Acquire)
+	}
+
+	pub(super) fn update_media_edge(&self, key: Key, edge: Option<(u64, u64)>) {
+		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
+		let previous = match edge {
+			Some(edge) => feed.media_edges.insert(key, edge),
+			None => feed.media_edges.remove(&key),
+		};
+		let aggregate = feed.media_edge;
+		let stale = match (aggregate, previous, edge) {
+			(Some((oldest, newest)), Some((previous_oldest, previous_newest)), Some((first, last))) => {
+				(previous_oldest == oldest && first > previous_oldest)
+					|| (previous_newest == newest && last < previous_newest)
+			}
+			(Some((oldest, newest)), Some((previous_oldest, previous_newest)), None) => {
+				previous_oldest == oldest || previous_newest == newest
+			}
+			(None, _, _) => false,
+			(Some(_), None, _) => false,
+		};
+		feed.media_edge = if stale {
+			feed.media_edges
+				.values()
+				.copied()
+				.reduce(|(oldest, newest), (first, last)| (oldest.min(first), newest.max(last)))
+		} else {
+			match (aggregate, edge) {
+				(None, edge) => edge,
+				(Some((oldest, newest)), Some((first, last))) => Some((oldest.min(first), newest.max(last))),
+				(Some(_), None) => aggregate,
+			}
+		}
+	}
+
+	/// The oldest and newest segment number listed by video and audio renditions.
+	pub(super) fn poll_media_edge(&self, waiter: &kio::Waiter, known: Option<(u64, u64)>) -> Poll<Option<(u64, u64)>> {
+		match self.feed.poll_ref(waiter, |feed| match feed.media_edge == known {
+			true => Poll::Pending,
+			false => Poll::Ready(feed.media_edge),
+		}) {
+			Poll::Ready(Ok(edge)) => Poll::Ready(edge),
+			Poll::Ready(Err(feed)) => Poll::Ready(feed.media_edge),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
 	fn watching(&self) -> bool {
 		self.feed.read().watching
 	}
@@ -591,9 +673,13 @@ impl Fanout {
 		let restart = feed.generation.is_some();
 		feed.generation = generation.clone();
 		if restart {
+			self.text_epoch.fetch_add(1, Ordering::AcqRel);
 			feed.discontinuities.restart();
+			feed.media_edges.clear();
+			feed.media_edge = None;
 		}
 		let live = feed.live();
+		drop(feed);
 		for rendition in &live {
 			if restart {
 				rendition.restart(generation.clone());
@@ -601,7 +687,6 @@ impl Fanout {
 				rendition.label_run(generation.clone());
 			}
 		}
-		drop(feed);
 	}
 
 	/// End every window, including those only a cursor still holds (see [`Producer::cut`]).
@@ -609,10 +694,10 @@ impl Fanout {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
 		feed.cut = true;
 		let live = feed.live();
+		drop(feed);
 		for rendition in &live {
 			rendition.cut();
 		}
-		drop(feed);
 	}
 
 	/// Fail every window with `err`, so no playlist reads as finished.
@@ -623,11 +708,11 @@ impl Fanout {
 		}
 		feed.failed = Some(err.clone());
 		let live = feed.live();
+		drop(feed);
 		for rendition in &live {
 			rendition.fail(err.clone());
 			rendition.close();
 		}
-		drop(feed);
 	}
 }
 
@@ -639,6 +724,7 @@ impl Producer {
 				if current
 					.renditions
 					.values()
+					.filter(|rendition| rendition.kind != Kind::Text)
 					.any(|rendition| rendition.poll_playable(waiter).is_ready())
 				{
 					Poll::Ready(())
@@ -659,13 +745,18 @@ impl Producer {
 				|rendition: &Arc<Rendition>| rendition.is_enabled() && rendition.poll_advertised(waiter).is_ready();
 			let mut listable = renditions
 				.values()
-				.filter(|rendition| rendition.is_enabled() && rendition.poll_servable(waiter))
+				.filter(|rendition| {
+					rendition.kind != Kind::Text && rendition.is_enabled() && rendition.poll_servable(waiter)
+				})
 				.peekable();
 			// A closed catalog can't add a rendition, so an empty or refused final set is settled.
 			let ready = if current.is_closed() || listable.peek().is_some() {
 				listable.all(advertised)
 			} else {
-				renditions.values().any(advertised)
+				renditions
+					.values()
+					.filter(|rendition| rendition.kind != Kind::Text)
+					.any(advertised)
 			};
 			if ready { Poll::Ready(()) } else { Poll::Pending }
 		});
@@ -689,7 +780,7 @@ impl Producer {
 			}
 			let mut listable = false;
 			for rendition in current.listed().0.values() {
-				if rendition.is_enabled() && rendition.poll_servable(waiter) {
+				if rendition.kind != Kind::Text && rendition.is_enabled() && rendition.poll_servable(waiter) {
 					listable |= ready!(rendition.poll_resolved(waiter));
 				}
 			}
@@ -811,7 +902,11 @@ impl Producer {
 				let reference = (config.broadcast.clone(), config.track(name).to_string());
 				((Kind::Audio, name.clone()), reference)
 			});
-		let listed: BTreeMap<Key, Held> = video.chain(audio).collect();
+		let text = catalog.text.renditions.iter().map(|(name, config)| {
+			let reference = (config.broadcast.clone(), config.track(name).to_string());
+			((Kind::Text, name.clone()), reference)
+		});
+		let listed: BTreeMap<Key, Held> = video.chain(audio).chain(text).collect();
 		// A rendition that now names another track drops the old hold for a new one.
 		waiting.retain(|key, (held, _)| listed.get(key) == Some(held));
 		for (key, held) in listed {
@@ -900,6 +995,11 @@ impl Producer {
 					.renditions
 					.get(name)
 					.is_some_and(|config| rendition.matches_audio(config)),
+				Kind::Text => !catalog
+					.text
+					.renditions
+					.get(name)
+					.is_some_and(|config| rendition.matches_text(config)),
 			})
 			.map(|(key, _)| key.clone())
 			.collect();
@@ -912,6 +1012,7 @@ impl Producer {
 				let successor = match &key {
 					(Kind::Video, name) => catalog.video.renditions.get(name),
 					(Kind::Audio, _) => None,
+					(Kind::Text, _) => None,
 				};
 				handoffs.insert(key.clone(), rendition.retire(successor));
 				removed.insert(key, rendition);
@@ -982,6 +1083,27 @@ impl Producer {
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
+		let text = catalog.text.renditions.iter().filter(|_| interval.is_some());
+		for (name, text) in text {
+			if !master::is_path_segment(name) {
+				tracing::warn!(
+					rendition = name,
+					"ignoring text rendition not named as a URL path segment"
+				);
+				continue;
+			}
+			let key = (Kind::Text, name.clone());
+			if let Some(rendition) = current.renditions.get(&key) {
+				rendition.refresh(text.into());
+				rendition.refresh_text(text);
+				continue;
+			}
+			let interval = interval.expect("filtered above");
+			match Rendition::text(name.clone(), text, source, interval, clock, self.fanout()) {
+				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
+				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable text rendition"),
+			}
+		}
 		let added = self.register(added);
 		let numbered = !added.is_empty();
 		for rendition in added {
@@ -1009,10 +1131,18 @@ impl Producer {
 		let audio = std::mem::replace(&mut current.audio, audio);
 		// Only an update that empties the set keeps what it removed: while any rendition is
 		// listed, a removed one is gone for good.
-		if !current.renditions.is_empty() {
+		let has_media = current
+			.renditions
+			.values()
+			.any(|rendition| rendition.kind != Kind::Text);
+		if has_media {
 			current.emptied = None;
 		} else if !removed.is_empty() {
-			current.emptied = Some((removed, audio));
+			if let Some((kept, _)) = current.emptied.as_mut() {
+				kept.extend(removed);
+			} else {
+				current.emptied = Some((removed, audio));
+			}
 		}
 		numbered
 	}

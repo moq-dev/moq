@@ -95,6 +95,7 @@ impl Rendition {
 		Ok(match &self.config {
 			Config::Video(config) => Muxer::video(config)?,
 			Config::Audio(config) => Muxer::audio(config)?,
+			Config::Text(_) => return Err(moq_mux::Error::UnsupportedMode("text has no CMAF init".into()).into()),
 		})
 	}
 
