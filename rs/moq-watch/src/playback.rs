@@ -149,6 +149,8 @@ enum Phase<D, O> {
 pub(super) struct Half<D, O> {
 	phase: Phase<D, O>,
 	read: Read,
+	/// Whether this half ever played on this identity, even before a pause or mute.
+	pub(super) played: bool,
 	/// Cleared while the player is paused, or muted for audio: the half picks nothing.
 	enabled: bool,
 	join: Join,
@@ -159,6 +161,7 @@ impl<D, O> Default for Half<D, O> {
 		Self {
 			phase: Phase::Idle { opening: None },
 			read: Read::Unread,
+			played: false,
 			enabled: true,
 			join: Join::default(),
 		}
@@ -206,15 +209,6 @@ impl<D, O> Half<D, O> {
 	/// The rendition playing, unless it was stopped.
 	pub(super) fn running(&self) -> Option<&Running<D>> {
 		match &self.phase {
-			Phase::Playing { running } | Phase::Switching { running, .. } | Phase::Retiring { running, .. } => {
-				Some(running)
-			}
-			Phase::Idle { .. } | Phase::Stopping { .. } => None,
-		}
-	}
-
-	pub(super) fn running_mut(&mut self) -> Option<&mut Running<D>> {
-		match &mut self.phase {
 			Phase::Playing { running } | Phase::Switching { running, .. } | Phase::Retiring { running, .. } => {
 				Some(running)
 			}
@@ -505,6 +499,8 @@ pub(super) struct Playback {
 	/// one that finished has nothing more to play: selecting it again from a
 	/// newer snapshot would only replay its newest group.
 	finished: HashSet<Track>,
+	/// Tracks whose task failed before its natural end. Their identity cannot heal.
+	failed: HashSet<Track>,
 	/// The tracks of tasks a replacement or a disabled rendition stopped, by task, whose own
 	/// finish still counts if they got there first. A track the catalog moved off is not among
 	/// them.
@@ -529,12 +525,21 @@ impl Playback {
 		self.finished.contains(track)
 	}
 
+	pub(super) fn available(&self, track: &Track) -> bool {
+		!self.finished(track) && !self.failed.contains(track)
+	}
+
 	/// Whether `half` needs a rendition, or a replacement for the one it plays, and hasn't
 	/// already looked for one in the snapshot on hand.
 	pub(super) fn wants<D, O>(&self, half: &Half<D, O>) -> bool {
 		half.enabled
 			&& matches!(half.phase, Phase::Idle { .. } | Phase::Switching { .. })
 			&& !half.read.covers(self.snapshots)
+	}
+
+	/// Claim bandwidth while downloading or about to pick, never while waiting for a new snapshot.
+	pub(super) fn claiming<D, O>(&self, half: &Half<D, O>) -> bool {
+		half.enabled && (half.busy() || self.wants(half))
 	}
 
 	/// Record that `half` read the snapshot on hand, whether or not it found anything playable
@@ -549,6 +554,7 @@ impl Playback {
 	/// `running` started playing for `half`, stopping the rendition it replaces.
 	pub(super) fn started<D, O>(&mut self, half: &mut Half<D, O>, running: Running<D>) {
 		self.played = true;
+		half.played = true;
 		let replaced = match half.take() {
 			Phase::Playing { running } => Some(running),
 			Phase::Switching { running, switch, .. } if switch.keeps_track() => Some(running),
@@ -611,6 +617,17 @@ impl Playback {
 		// A rendition still opening plays once ready, with nothing left to replace.
 		half.phase = Phase::Idle { opening };
 		half.read = half.read.ended();
+	}
+
+	pub(super) fn failed_task<D, O>(&mut self, half: &mut Half<D, O>, task: u64, track: Track) {
+		self.failed.insert(track);
+		// Do not fall back on the snapshot we read, even after a narrowed pick.
+		// A newer snapshot may already have named the replacement. Do this before
+		// ended so an upgrade already handed over keeps its own narrowed read.
+		if let Read::Narrowed(read) = half.read {
+			half.read = Read::Full(read);
+		}
+		self.ended(half, task, false);
 	}
 
 	/// The snapshot to pick renditions from, if either half still needs one.

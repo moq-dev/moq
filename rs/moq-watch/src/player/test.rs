@@ -14,6 +14,7 @@ use super::*;
 use crate::fake::Passthrough;
 
 const SAMPLE_RATE: u32 = 48_000;
+const PCM_BITRATE: u64 = SAMPLE_RATE as u64 * 32;
 /// Samples per audio packet: 20 ms.
 const PACKET: u64 = 960;
 const PACKET_DURATION: Duration = Duration::from_millis(20);
@@ -1106,7 +1107,49 @@ fn missing(catalog: &mut catalog::Producer, name: &str, height: u32) {
 		.unwrap();
 }
 
-/// A track failing takes the player offline with the reason, which another publisher clears
+/// Keep the tracks independent of the catalog so dropping one publishes no new snapshot.
+fn independent_audio(
+	route: &moq_net::origin::Route,
+	catalog: &mut catalog::Producer,
+	name: &str,
+	preference: i32,
+) -> moq_mux::container::Producer<Wire> {
+	let info = hang::container::track_info(hang::catalog::PRIORITY.audio);
+	let track = route.broadcast().create_track(name, info).unwrap();
+	let mut config = AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1);
+	config.container = hang::catalog::Container::Legacy;
+	config.preference = preference;
+	config.bitrate = Some(PCM_BITRATE);
+	catalog.mutate(|c| c.audio.insert(name, config).unwrap(), None).unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(Kind::Audio));
+	producer.write(packet(0)).unwrap();
+	producer
+}
+
+fn independent_video(
+	route: &moq_net::origin::Route,
+	catalog: &mut catalog::Producer,
+	name: &str,
+) -> moq_mux::container::Producer<Wire> {
+	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+	let track = route.broadcast().create_track(name, info).unwrap();
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.container = hang::catalog::Container::Legacy;
+	config.bitrate = Some(500_000);
+	catalog.mutate(|c| c.video.insert(name, config).unwrap(), None).unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(Kind::Video));
+	producer.write(picture(0)).unwrap();
+	producer
+}
+
+fn offline(player: &Player) -> String {
+	assert_eq!(player.status(), Status::Offline);
+	assert!(!player.broadcast_finished());
+	assert!(player.catalog().is_none());
+	player.failure().expect("why playback stopped")
+}
+
+/// The only track failing takes the player offline. Another publisher clears the failure
 /// once it plays, not as soon as it comes online.
 #[tokio::test(start_paused = true)]
 async fn a_failure_lasts_until_another_publisher_plays() {
@@ -1120,11 +1163,16 @@ async fn a_failure_lasts_until_another_publisher_plays() {
 
 	drop(rendition);
 	until(&mut player, |player| player.status() == Status::Offline).await;
-	assert!(player.failure().is_some());
-	assert!(!player.broadcast_finished());
+	let failure = offline(&player);
+	assert!(failure.contains("video `video`"), "{failure}");
 	catalog.finish().unwrap();
 	until(&mut player, Player::broadcast_finished).await;
-	assert!(player.failure().is_some(), "finishing cannot repair a cut-short track");
+	assert_eq!(player.status(), Status::Offline);
+	assert_eq!(
+		player.failure(),
+		Some(failure),
+		"finishing cannot repair a cut-short track"
+	);
 	drop((route, catalog));
 
 	let (route, catalog) = publish(&origin);
@@ -1136,6 +1184,436 @@ async fn a_failure_lasts_until_another_publisher_plays() {
 	until(&mut player, |player| player.failure().is_none()).await;
 	assert!(player.stats().video.is_some());
 	drop((route, catalog));
+}
+
+/// A translation fails while the original is available. Only the next snapshot can switch
+/// listeners back to the original, even when that snapshot arrives before the failure.
+#[tokio::test(start_paused = true)]
+async fn cut_short_audio_keeps_video_playing_and_reads_the_replacement_once() {
+	for snapshot_first in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, mut catalog) = publish(&origin);
+		let mut pictures = independent_video(&route, &mut catalog, "video");
+		let primary = independent_audio(&route, &mut catalog, "primary", 0);
+		let secondary = independent_audio(&route, &mut catalog, "secondary", 1);
+		let estimate = moq_net::bandwidth::Producer::new();
+		estimate.set(Some(Rate::from_mbps(10))).unwrap();
+		let mut settings = config(Duration::from_millis(100));
+		settings.viewers = Some(Viewers::new(estimate.weak()));
+		let mut player = play(&origin, settings);
+		let mut frames = player.frames();
+		until(&mut player, halves(true, true)).await;
+		let online = player.status();
+		assert!(matches!(online, Status::Online(_)));
+		assert_eq!(player.stats().audio.unwrap().rendition, "secondary");
+		let grant = player.stats().grant;
+		assert_eq!(grant, Some(Rate::from_bps(625_000 + PCM_BITRATE)));
+		if snapshot_first {
+			catalog
+				.mutate(
+					|c| {
+						c.audio.remove("secondary");
+					},
+					None,
+				)
+				.unwrap();
+			until(&mut player, |p| {
+				p.catalog()
+					.is_some_and(|c| !c.audio.renditions.contains_key("secondary"))
+			})
+			.await;
+			assert_eq!(player.stats().audio.unwrap().rendition, "secondary");
+		}
+		drop(secondary);
+		if !snapshot_first {
+			until(&mut player, |p| p.failure().is_some()).await;
+			assert!(player.failure().unwrap().contains("audio `secondary`"));
+			assert_eq!(player.status(), online);
+			assert!(halves(true, false)(&player));
+			assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
+			pictures.write(picture(1)).unwrap();
+			while frames.next().await.unwrap().timestamp < picture(1).timestamp {}
+			assert!(primary.subscription().is_none(), "no immediate fallback");
+			assert!(halves(true, false)(&player));
+			catalog
+				.mutate(
+					|c| {
+						c.audio.renditions.get_mut("secondary").unwrap().enabled = false;
+						c.audio.renditions.get_mut("primary").unwrap().enabled = true;
+					},
+					None,
+				)
+				.unwrap();
+		}
+		until(&mut player, |p| {
+			p.stats().audio.is_some_and(|a| a.rendition == "primary")
+		})
+		.await;
+		assert_eq!(player.status(), online);
+		assert_eq!(player.failure(), None);
+		assert!(playing("video")(&player));
+		assert_eq!(player.stats().grant, grant);
+		pictures.write(picture(2)).unwrap();
+		while frames.next().await.unwrap().timestamp < picture(2).timestamp {}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn pausing_after_an_audio_failure_keeps_the_video_online() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let mut pictures = independent_video(&route, &mut catalog, "video");
+	let speech = independent_audio(&route, &mut catalog, "audio", 0);
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	until(&mut player, halves(true, true)).await;
+	let online = player.status();
+	drop(speech);
+	until(&mut player, halves(true, false)).await;
+	let failure = player.failure().unwrap();
+	player.set_paused(true);
+	until(&mut player, halves(false, false)).await;
+	assert!(matches!(player.status(), Status::Online(_)));
+	assert!(player.catalog().is_some());
+	player.set_paused(false);
+	pictures.write(picture(GOP)).unwrap();
+	until(&mut player, halves(true, false)).await;
+	assert_eq!(player.status(), online);
+	assert_eq!(player.failure(), Some(failure));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_muted_viewer_still_sees_the_broadcast_finish() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let pictures = independent_video(&route, &mut catalog, "video");
+	let speech = independent_audio(&route, &mut catalog, "audio", 0);
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	player.set_muted(true);
+	until(&mut player, halves(true, false)).await;
+	let _finished = (pictures.finish().unwrap(), speech.finish().unwrap());
+	catalog.finish().unwrap();
+	until(&mut player, Player::broadcast_finished).await;
+	assert_eq!(player.status(), Status::Offline);
+	assert_eq!(player.failure(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catalog_disconnect_cannot_mask_the_track_that_failed() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let pictures = independent_video(&route, &mut catalog, "video");
+	let (mut player, mut driver) = start(&origin, config(Duration::from_millis(100)));
+	tokio::select! {
+		() = kio::wait(|waiter| driver.poll_run(waiter)) => panic!("the driver stopped"),
+		() = async {
+			until(&mut player, playing("video")).await;
+			drop(pictures);
+			until(&mut player, |p| p.status() == Status::Offline).await;
+		} => {}
+	}
+	let failure = offline(&player);
+	assert!(failure.contains("video `video`"));
+	// Drive the disconnect in place. Neither another failure nor another offline event is due.
+	let revision = player.shared.state.read().revision;
+	drop((route, catalog));
+	assert!(driver.poll_run(&kio::Waiter::noop()).is_pending());
+	assert_eq!(offline(&player), failure);
+	assert_eq!(player.shared.state.read().revision, revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_video_reopen_still_follows_a_new_publisher() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let pictures = independent_video(&route, &mut catalog, "video");
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	until(&mut player, playing("video")).await;
+	let online = player.status();
+	drop(pictures);
+	until(&mut player, |p| p.status() == Status::Offline).await;
+	missing(&mut catalog, "video-2", 360);
+	until(&mut player, |p| {
+		p.failure().is_some_and(|f| f.contains("video `video-2`"))
+	})
+	.await;
+	let failure = offline(&player);
+	drop((route, catalog));
+	let (next, mut catalog) = publish(&origin);
+	until(&mut player, |p| matches!(p.status(), Status::Online(_))).await;
+	assert_ne!(player.status(), online);
+	assert_eq!(
+		player.failure(),
+		Some(failure),
+		"a catalog disconnect hid the last failure"
+	);
+	let _pictures = independent_video(&next, &mut catalog, "video");
+	until(&mut player, playing("video")).await;
+	assert_eq!(player.failure(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unmuting_recovers_an_offline_broadcast_without_clearing_the_other_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let pictures = independent_video(&route, &mut catalog, "video");
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	player.set_muted(true);
+	until(&mut player, playing("video")).await;
+	let online = player.status();
+	drop(pictures);
+	until(&mut player, |p| p.status() == Status::Offline).await;
+	let _speech = independent_audio(&route, &mut catalog, "audio", 0);
+	missing(&mut catalog, "video-2", 360);
+	until(&mut player, |p| p.failure().is_some_and(|f| f.contains("video-2"))).await;
+	let failure = offline(&player);
+	player.set_muted(false);
+	until(&mut player, halves(false, true)).await;
+	assert_eq!(player.status(), online);
+	assert!(player.catalog().unwrap().audio.renditions.contains_key("audio"));
+	assert_eq!(player.failure(), Some(failure));
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_halves_cut_short_recover_independently_or_finish_with_both_failures() {
+	for recover in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, mut catalog) = publish(&origin);
+		let pictures = independent_video(&route, &mut catalog, "video");
+		let speech = independent_audio(&route, &mut catalog, "audio", 0);
+		let mut player = play(&origin, config(Duration::from_millis(100)));
+		until(&mut player, halves(true, true)).await;
+		let online = player.status();
+		drop(speech);
+		until(&mut player, halves(true, false)).await;
+		let audio_failure = player.failure().unwrap();
+		drop(pictures);
+		until(&mut player, |p| p.status() == Status::Offline).await;
+		let both = offline(&player);
+		assert!(
+			both.contains("video `video`") && both.contains("audio `audio`"),
+			"{both}"
+		);
+		if recover {
+			let _pictures = independent_video(&route, &mut catalog, "new-video");
+			until(&mut player, playing("new-video")).await;
+			assert_eq!(player.status(), online);
+			assert!(player.catalog().unwrap().video.renditions.contains_key("new-video"));
+			assert_eq!(player.failure(), Some(audio_failure));
+			let _speech = independent_audio(&route, &mut catalog, "new-audio", 0);
+			until(&mut player, halves(true, true)).await;
+			assert_eq!(player.failure(), None);
+		} else {
+			catalog.finish().unwrap();
+			until(&mut player, Player::broadcast_finished).await;
+			assert_eq!(player.status(), Status::Offline);
+			assert_eq!(player.failure(), Some(both));
+		}
+	}
+}
+
+/// Record attempts as well as successes: retrying a broken track can leave stats unchanged.
+#[derive(Clone, Default)]
+struct VideoAttempts(Arc<Mutex<Vec<VideoCodec>>>);
+
+impl Decoders for VideoAttempts {
+	type Decoder = Passthrough;
+
+	async fn open(&self, config: &VideoConfig, decode: &moq_video::decode::Config) -> anyhow::Result<Passthrough> {
+		self.0.lock().unwrap().push(config.codec.clone());
+		if let VideoCodec::Unknown(codec) = &config.codec {
+			anyhow::bail!("unsupported codec {codec}");
+		}
+		Fakes.open(config, decode).await
+	}
+}
+
+impl VideoAttempts {
+	fn play(&self, origin: &moq_net::origin::Producer) -> Player {
+		let (player, driver) = Player::start(
+			origin.consume(),
+			moq_net::Path::new("room").unwrap(),
+			config(Duration::from_millis(100)),
+			self.clone(),
+		)
+		.unwrap();
+		tokio::spawn(driver.run());
+		player
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cut_short_video_leaves_audio_playing_and_skips_the_failed_track_until_replaced() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let pictures = independent_video(&route, &mut catalog, "video");
+	let mut speech = independent_audio(&route, &mut catalog, "audio", 0);
+	let attempts = VideoAttempts::default();
+	let mut player = attempts.play(&origin);
+	let mut pcm = player.pcm().unwrap();
+	until(&mut player, halves(true, true)).await;
+	let online = player.status();
+	drop(pictures);
+	until(&mut player, halves(false, true)).await;
+	let failure = player.failure().unwrap();
+	assert!(failure.contains("video `video`"), "{failure}");
+	for index in 1..=3 {
+		let label = format!("update {index}");
+		catalog
+			.mutate(
+				|c| c.video.renditions.get_mut("video").unwrap().label = Some(label.clone()),
+				None,
+			)
+			.unwrap();
+		until(&mut player, |p| {
+			p.catalog()
+				.is_some_and(|c| c.video.renditions["video"].label.as_ref() == Some(&label))
+		})
+		.await;
+		assert_eq!(player.status(), online);
+		assert_eq!(player.failure().as_ref(), Some(&failure));
+		assert!(halves(false, true)(&player));
+		// Pace live PCM by its sample clock so the mix has room for each packet.
+		kio::clock::sleep_until(pcm.start().saturating_add(PACKET_DURATION * index as u32)).await;
+		speech.write(packet(index)).unwrap();
+	}
+	assert_eq!(*attempts.0.lock().unwrap(), [VideoCodec::VP8]);
+	let end = pcm.start().saturating_add(player.clock().delay() + PACKET_DURATION * 4);
+	assert_eq!(listen(&mut pcm, end).await, [0, 1, 2, 3]);
+
+	let _replacement = independent_video(&route, &mut catalog, "video-2");
+	until(&mut player, playing("video-2")).await;
+	assert!(halves(true, true)(&player));
+	assert_eq!(player.failure(), None);
+	assert_eq!(player.status(), online);
+}
+
+/// An unsupported replacement is silent while audio plays, whether audio ends before
+/// or after the refusal. The player must still follow the same catalog while offline.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_replacement_is_reported_when_both_halves_are_idle() {
+	for with_audio in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, mut catalog) = publish(&origin);
+		let pictures = independent_video(&route, &mut catalog, "video");
+		let speech = with_audio.then(|| independent_audio(&route, &mut catalog, "audio", 0));
+		let attempts = VideoAttempts::default();
+		let mut player = attempts.play(&origin);
+		until(&mut player, halves(true, with_audio)).await;
+		let online = player.status();
+		let _finished = pictures.finish().unwrap();
+		until(&mut player, halves(false, with_audio)).await;
+		assert_eq!(player.failure(), None);
+		catalog
+			.mutate(
+				|c| {
+					c.video.remove("video");
+					let config = VideoConfig::new(VideoCodec::Unknown("nothing".into()));
+					c.video.insert("unsupported", config).unwrap();
+				},
+				None,
+			)
+			.unwrap();
+		let _finished_audio = if let Some(speech) = speech {
+			until(&mut player, |_| attempts.0.lock().unwrap().len() == 2).await;
+			assert_eq!(player.status(), online);
+			assert_eq!(player.failure(), None);
+			Some(speech.finish().unwrap())
+		} else {
+			None
+		};
+		until(&mut player, |p| p.status() == Status::Offline).await;
+		let reason = offline(&player);
+		assert!(
+			reason.contains("video `unsupported`: unsupported codec nothing"),
+			"{reason}"
+		);
+		let _replacement = independent_video(&route, &mut catalog, "replacement");
+		until(&mut player, playing("replacement")).await;
+		assert_eq!(player.status(), online);
+		assert_eq!(player.failure(), None);
+		assert!(player.catalog().unwrap().video.renditions.contains_key("replacement"));
+	}
+}
+
+/// A better sibling was pending in the original snapshot. It can still win, but a
+/// lower rung cannot take over just because the current track failed.
+#[tokio::test(start_paused = true)]
+async fn a_pending_broadcast_recovers_the_same_identity_catalog_and_grant() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let low = independent_video(&route, &mut catalog, "low");
+	let lower = independent_video(&route, &mut catalog, "lower");
+	let _ignored = independent_audio(&route, &mut catalog, "ignored", 0);
+	let sibling = origin.route("other", moq_net::origin::RouteOptions::hidden()).unwrap();
+	let mut other = catalog::Producer::new(&mut sibling.broadcast().clone(), Default::default()).unwrap();
+	let _high = independent_video(&sibling, &mut other, "high");
+	let mut high = other.snapshot().video.renditions["high"].clone();
+	high.broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	high.preference = 1;
+	catalog
+		.mutate(
+			|c| {
+				c.video.renditions.get_mut("lower").unwrap().preference = -1;
+				c.video.insert("high", high).unwrap();
+			},
+			None,
+		)
+		.unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	until(&mut player, playing("low")).await;
+	let online = player.status();
+	let generation = player.shared.state.read().identity_generation;
+	let published = player.catalog().unwrap();
+	assert!(published.audio.renditions.contains_key("ignored"));
+	assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
+	drop(low);
+	until(&mut player, |p| p.status() == Status::Offline).await;
+	assert!(offline(&player).contains("video `low`"));
+	assert!(!estimate.demand().wanted(), "idle siblings reserved bandwidth");
+	assert!(lower.subscription().is_none());
+
+	sibling.announce().unwrap();
+	until(&mut player, playing("high")).await;
+	assert_eq!(player.status(), online);
+	assert_eq!(player.shared.state.read().identity_generation, generation);
+	assert_eq!(player.catalog().as_ref(), Some(&published));
+	assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
+	assert_eq!(player.failure(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_an_already_replaced_rendition_cannot_fail_its_successor() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, mut catalog) = publish(&origin);
+	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
+	let mut sd = video(&route, &catalog, "sd", 360, Some(500_000));
+	hd.write(picture(0)).unwrap();
+	sd.write(picture(0)).unwrap();
+	let estimate = moq_net::bandwidth::Producer::new();
+	estimate.set(Some(Rate::from_mbps(10))).unwrap();
+	let mut player = play(&origin, granted(&estimate));
+	until(&mut player, playing("hd")).await;
+	let online = player.status();
+	estimate.set(Some(Rate::from_kbps(400))).unwrap();
+	until(&mut player, playing("sd")).await;
+	drop(hd);
+	catalog
+		.mutate(
+			|c| {
+				c.video.remove("hd");
+			},
+			None,
+		)
+		.unwrap();
+	until(&mut player, |p| {
+		p.catalog().is_some_and(|c| !c.video.renditions.contains_key("hd"))
+	})
+	.await;
+	assert!(playing("sd")(&player));
+	assert_eq!(player.status(), online);
+	assert_eq!(player.failure(), None);
 }
 
 /// A half whose only rendition failed before its first frame is a failure while the other
@@ -1183,12 +1661,23 @@ async fn a_fallback_or_an_unplayable_rendition_is_no_failure() {
 		.unwrap();
 	low.write(picture(0)).unwrap();
 	until(&mut player, |player| player.stats().video.is_some()).await;
-	kio::clock::sleep(Duration::from_secs(1)).await;
+	// Reconsidering audio on a metadata update still isn't a lost audio track.
+	catalog
+		.mutate(
+			|c| c.audio.renditions.get_mut("codec").unwrap().label = Some("updated".into()),
+			None,
+		)
+		.unwrap();
+	until(&mut player, |p| {
+		p.catalog().is_some_and(|c| c.audio.renditions["codec"].label.is_some())
+	})
+	.await;
 	assert_eq!(player.failure(), None);
 
 	let _finished = low.finish().unwrap();
 	catalog.finish().unwrap();
-	until(&mut player, |player| player.status() == Status::Offline).await;
+	until(&mut player, Player::broadcast_finished).await;
+	assert_eq!(player.status(), Status::Offline);
 	assert_eq!(player.failure(), None);
 }
 

@@ -24,15 +24,14 @@ pub(crate) enum Event {
 	Wake,
 	/// A publisher identity serves the path, read through this source.
 	Online(Arc<moq_mux::Source>),
-	/// The player waits for the next identity. A cut-short track can take it offline
-	/// before the publisher finishes the catalog.
+	/// Playback stopped. Until the catalog finishes a new rendition can bring it back.
 	Offline {
 		finished: bool,
 	},
-	/// Why the identity that last played was cut short, or `None` while it wasn't.
+	/// Unrecovered failures on either half of the last identity to play.
 	Failure(Option<String>),
 	/// The newest catalog snapshot of the identity playing.
-	Catalog(Box<moq_mux::catalog::hang::Catalog>),
+	Catalog(Arc<moq_mux::catalog::hang::Catalog>),
 	/// What a half plays, or `None` once it plays none.
 	Rendition {
 		kind: crate::playback::Kind,

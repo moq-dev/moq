@@ -313,7 +313,7 @@ async fn a_delayed_rendition_ending_mid_switch_leaves_the_primary_playable() {
 	}
 }
 
-/// A cut-short track fails the whole broadcast while it plays, but not once the player leaves it.
+/// A track cut short after the player leaves it cannot fail its replacement.
 #[tokio::test(start_paused = true)]
 async fn a_delayed_rendition_failing_as_the_player_leaves_it_changes_nothing() {
 	for after in [Duration::from_millis(40), secs(2), LAG + secs(1)] {

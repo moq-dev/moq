@@ -179,7 +179,7 @@ impl Config {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Status {
-	/// Waiting for a publisher to serve the path.
+	/// Waiting for a publisher or for a playable replacement after a failure.
 	#[default]
 	Offline,
 	/// A publisher serves the path, and its renditions play as they open.
@@ -204,7 +204,7 @@ impl Status {
 /// returns, or another taking over, is a new one.
 #[derive(Clone)]
 pub struct Online {
-	/// Reported once per identity, so it is that identity.
+	/// Shared across rendition recoveries on this identity.
 	source: Arc<moq_mux::Source>,
 }
 
@@ -346,7 +346,7 @@ impl Shared {
 				state.forget();
 			}),
 			Event::Failure(failure) => self.update(|state| state.failure = failure),
-			Event::Catalog(catalog) => self.update(|state| state.catalog = Some(Arc::new(*catalog))),
+			Event::Catalog(catalog) => self.update(|state| state.catalog = Some(catalog)),
 			Event::Rendition { kind, playing } => self.update(|state| match kind {
 				Kind::Video => state.stats.video = playing,
 				Kind::Audio => state.stats.audio = playing,
@@ -555,10 +555,11 @@ impl Player {
 		self.shared.state.read().finished
 	}
 
-	/// Why the publisher that last played was cut short, or `None` if it wasn't: a track failed
-	/// before its end, or one half's renditions all failed before their first frame. Another
-	/// publisher playing clears it. The [`status`](Self::status) stays [`Status::Offline`] after
-	/// one, as the player waits for the next publisher.
+	/// Unrecovered failures of the last publisher to play. A rendition can be cut short
+	/// or fail to open while the other half keeps playing [`Online`](Status::Online).
+	/// If nothing can play, the player waits [`Offline`](Status::Offline) for a replacement.
+	/// Each half clears its failure when it resumes, even on the same publisher.
+	/// Another publisher starting playback clears the previous publisher's failures.
 	pub fn failure(&self) -> Option<String> {
 		self.shared.state.read().failure.clone()
 	}
