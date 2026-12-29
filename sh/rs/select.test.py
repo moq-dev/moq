@@ -105,7 +105,10 @@ class SelectTest(unittest.TestCase):
                 "import os, sys\n"
                 "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
                 "args = sys.argv[1:]\n"
-                "if 'cache_oracle::found_bugs_stay_fixed' in ' '.join(args) and not os.getenv('SELECT_REPLAY'):\n"
+                "if (\n"
+                "    'cache_oracle::found_bugs_stay_fixed' in ' '.join(args)\n"
+                "    or 'route_change::outage_tail_seed_36' in ' '.join(args)\n"
+                ") and not os.getenv('SELECT_REPLAY'):\n"
                 "    raise SystemExit\n"
                 "if os.getenv('SELECT_SWEEP'):\n"
                 "    args += [os.environ['KIO_SIM_SCHEDULE'], os.environ['KIO_SIM_PROBE']]\n"
@@ -547,8 +550,9 @@ class SelectTest(unittest.TestCase):
 
     def test_moq_net_tests_replay_cache_oracle_under_random_schedule(self):
         calls = self.selected("rs/moq-net/src/lib.rs", action="test", capture_replay=True)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertTrue(calls[1].endswith("test(/^cache_oracle::found_bugs_stay_fixed::/)"))
+        self.assertTrue(calls[2].endswith("test(=route_change::outage_tail_seed_36)"))
 
     def test_non_moq_net_tests_skip_cache_oracle_replay(self):
         calls = self.selected("rs/moq-relay/src/lib.rs", action="test", capture_replay=True)

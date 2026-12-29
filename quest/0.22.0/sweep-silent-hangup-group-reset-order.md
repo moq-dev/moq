@@ -48,4 +48,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Fix moq-lite-06 live join partial group before jump](/quest/0.22.0/sweep-lite06-live-join-partial-group.md) - sibling failure split from `#14903`
-- [Fix route_change outage tail delivering group past 4 s budget](/quest/0.22.0/sweep-route-change-outage-tail-budget.md) - sibling failure split from `#14903`

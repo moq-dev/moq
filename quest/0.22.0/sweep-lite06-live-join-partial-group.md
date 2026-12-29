@@ -49,4 +49,3 @@ Public API: none. Wire: none.
 
 - [#14903](https://github.com/moq-dev/moq/issues/14903) - parent issue (`sweep-silent-hangup-group-reset-order.md` owns `## Closes`)
 - [Fix silent_hangup group reset vs track finish task-order race](/quest/0.22.0/sweep-silent-hangup-group-reset-order.md) - sibling failure split from `#14903`
-- [Fix route_change outage tail delivering group past 4 s budget](/quest/0.22.0/sweep-route-change-outage-tail-budget.md) - sibling failure split from `#14903`

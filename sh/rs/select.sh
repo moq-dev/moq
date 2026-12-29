@@ -436,6 +436,8 @@ case "$action" in
         if wants moq-net; then
             KIO_SIM_SEED=1759502628 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
                 just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(/^cache_oracle::found_bugs_stay_fixed::/)'
+            KIO_SIM_SEED=36 KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=random \
+                just rs test "${build[@]}" --no-fail-fast -E 'package(=moq-net) & test(=route_change::outage_tail_seed_36)'
         fi
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then
