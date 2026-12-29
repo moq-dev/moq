@@ -34,6 +34,28 @@ from pathlib import Path
 CPUS_PER_LANE = 4
 
 
+def worker_budget(cpus):
+    value = os.environ.get("QUEST_WORKERS")
+    if value:
+        budget = int(value)
+        if budget < 1:
+            raise ValueError("QUEST_WORKERS must be a positive integer")
+        return budget
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CHECK_DEDICATED_HOST") == "1":
+        return cpus
+    return min(cpus, 8)
+
+
+def cargo_jobs(default):
+    value = os.environ.get("CARGO_BUILD_JOBS")
+    if value:
+        jobs = int(value)
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be a positive integer")
+        return jobs
+    return default
+
+
 def longest_first(jobs, packages):
     """`jobs` by how many workspace crates each one's libraries build on, most first."""
     crates = {package["name"]: package for package in packages}
@@ -58,10 +80,19 @@ def main():
     packages = json.loads(Path(sys.argv[2]).read_text())["packages"]
     jobs = longest_first([line.split("\t") for line in sys.stdin.read().splitlines()], packages)
     cpus = os.cpu_count() or 1
-    limit = int(os.environ.get("API_DIFF_LANES") or cpus // CPUS_PER_LANE)
+    budget = worker_budget(cpus)
+    requested = os.environ.get("API_DIFF_LANES")
+    if requested:
+        limit = int(requested)
+        if limit < 1:
+            raise ValueError("API_DIFF_LANES must be a positive integer")
+    else:
+        limit = max(1, budget // CPUS_PER_LANE)
+    cargo_budget = cargo_jobs(budget)
+    limit = min(limit, budget, cargo_budget)
     count = max(1, min(limit, len(jobs)))
     # The lanes together start no more compilers than one Cargo would.
-    parallel = f"-j{max(1, cpus // count)}"
+    parallel = f"-j{max(1, cargo_budget // count)}"
     lanes = queue.SimpleQueue()
     for lane in range(count):
         lanes.put(root / str(lane))

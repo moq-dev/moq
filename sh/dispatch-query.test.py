@@ -66,7 +66,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "workers.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
@@ -340,7 +340,7 @@ class QueryTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=self.env,
+            env=dict(self.env, CHECK_JOBS="3"),
             text=True,
             capture_output=True,
         )
@@ -369,7 +369,7 @@ class QueryTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=self.env,
+            env=dict(self.env, CHECK_JOBS="3"),
             text=True,
             capture_output=True,
             timeout=60,
@@ -405,7 +405,7 @@ class QueryTests(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "origin/main"],
             cwd=self.repo,
-            env=dict(self.env, CHECK_FAIL_FAST="1"),
+            env=dict(self.env, CHECK_JOBS="3", CHECK_FAIL_FAST="1"),
             text=True,
             capture_output=True,
             timeout=60,
@@ -804,7 +804,7 @@ esac""",
 
     def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
         self.cpus(64)
-        self.assert_parallel_rust()
+        self.assert_parallel_rust(CHECK_DEDICATED_HOST="1")
 
     def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here

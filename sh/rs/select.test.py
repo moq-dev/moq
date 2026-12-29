@@ -311,7 +311,7 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("usage: sh/rs/send-depth.sh", result.stderr)
 
-    def send_depth(self, tmp, *crates, fail="", cpus=64):
+    def send_depth(self, tmp, *crates, fail="", cpus=64, cargo_jobs=""):
         """Run sh/rs/send-depth.sh on stub tools: the result, and the `cargo check` and `nix` calls."""
         tmp = Path(tmp)
         calls = tmp / "calls"
@@ -321,6 +321,7 @@ class SelectTest(unittest.TestCase):
             ("path/nix", f'echo nix >>"{calls}"; ln -sfn "{tmp}/sysroot" "$3"; echo "{tmp}/sysroot"'),
             ("path/mbx", "exit 0"),
             ("path/nproc", f"echo {cpus}"),
+            ("path/getconf", f"echo {cpus}"),
             ("sysroot/bin/rustc", "exit 0"),
             (
                 "sysroot/bin/cargo",
@@ -335,7 +336,15 @@ class SelectTest(unittest.TestCase):
         result = subprocess.run(
             ["bash", "sh/rs/send-depth.sh", *crates],
             cwd=ROOT,
-            env={**os.environ, "PATH": f"{tmp}/path:{os.environ['PATH']}", "CARGO_TARGET_DIR": f"{tmp}/target"},
+            env={
+                **os.environ,
+                "PATH": f"{tmp}/path:{os.environ['PATH']}",
+                "CARGO_TARGET_DIR": f"{tmp}/target",
+                "QUEST_WORKERS": "",
+                "GITHUB_ACTIONS": "",
+                "CHECK_DEDICATED_HOST": "",
+                "CARGO_BUILD_JOBS": cargo_jobs,
+            },
             capture_output=True,
             text=True,
         )
@@ -343,8 +352,8 @@ class SelectTest(unittest.TestCase):
         return result, [line for line in lines if line != "nix"], lines.count("nix")
 
     def test_send_depth_proves_each_feature_set_apart(self):
-        # Cargo locks a target directory, so each lane has its own, and a small host just one.
-        for cpus, lanes in ((64, 8), (16, 4), (4, 1), (1, 1)):
+        # Cargo locks a target directory, so each lane has its own. Local runs use the shared eight-worker budget.
+        for cpus, lanes, jobs in ((64, 2, 4), (16, 2, 4), (4, 1, 4), (1, 1, 1)):
             with self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as tmp:
                 result, checks, _ = self.send_depth(tmp, cpus=cpus)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -362,10 +371,17 @@ class SelectTest(unittest.TestCase):
                         "-p moq-watch --lib --tests",
                     ],
                 )
-                self.assertEqual({jobs for jobs, _, _ in calls}, {str(cpus // lanes)})
+                self.assertEqual({jobs for jobs, _, _ in calls}, {str(jobs)})
                 self.assertLessEqual(len({directory for _, directory, _ in calls}), lanes)
                 if lanes == len(calls):
                     self.assertEqual(len({directory for _, directory, _ in calls}), lanes)
+
+    def test_send_depth_divides_an_explicit_cargo_budget_across_lanes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, checks, _ = self.send_depth(tmp, cpus=64, cargo_jobs="2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({re.search(r"-j (\d+)", check).group(1) for check in checks}, {"1"})
+            self.assertEqual(len({re.search(r"--target-dir (\S+)", check).group(1) for check in checks}), 2)
 
     def test_send_depth_fails_when_one_proof_does(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -585,6 +601,8 @@ class SelectTest(unittest.TestCase):
                     PATH=f"{scratch}:{os.environ['PATH']}",
                     BASH_ENV=os.devnull,
                     CARGO_TARGET_DIR=str(scratch / "target"),
+                    CARGO_BUILD_JOBS="",
+                    QUEST_WORKERS="",
                     GITHUB_ACTIONS="false",
                     CI_STRICT="1" if strict else "",
                 )
@@ -604,7 +622,7 @@ class SelectTest(unittest.TestCase):
                 self.assertIn("moq-mux", kept)
                 self.assertNotIn("hang", kept)
 
-    def cross_lint(self, *args, runs=1, stamp_edit=None, fail=""):
+    def cross_lint(self, *args, runs=1, stamp_edit=None, fail="", cargo_jobs=""):
         """Runs cross-lint.sh with stub tools; returns its last result, the Cargo calls, and the Nix build count."""
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
@@ -625,6 +643,10 @@ class SelectTest(unittest.TestCase):
                 PATH=f"{scratch}:{os.environ['PATH']}",
                 BASH_ENV=os.devnull,
                 CARGO_TARGET_DIR=str(scratch / "target"),
+                CARGO_BUILD_JOBS=cargo_jobs,
+                QUEST_WORKERS="",
+                GITHUB_ACTIONS="",
+                CHECK_DEDICATED_HOST="",
             )
             for run in range(runs):
                 if run and stamp_edit:
@@ -653,6 +675,11 @@ class SelectTest(unittest.TestCase):
                 result, calls, _ = self.cross_lint(*video, fail=target)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(len(calls), 2, calls)
+
+    def test_the_cross_lint_divides_an_explicit_cargo_budget(self):
+        result, calls, _ = self.cross_lint("--package", "path+file:///x/rs/moq-video#0.1.0", "--lib", cargo_jobs="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(all("-j 1" in call for call in calls))
 
     def test_platform_crates_finds_each_platform_guard(self):
         script = (ROOT / "sh/rs/select.sh").read_text()

@@ -70,14 +70,15 @@ def main():
         run_started(sys.argv[2], sys.argv[3], sys.argv[4:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", action="append", type=Path, required=True)
-    parser.add_argument("--workers", nargs="+", type=int, required=True)
+    parser.add_argument("--workers", nargs="+", type=int, help="NEXTEST_TEST_THREADS values to sweep")
     parser.add_argument("--jobs", nargs="+", type=int, help="CHECK_JOBS lane counts to sweep")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--cache", required=True, help="Describe the prepared cache state")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command or args.samples < 1 or any(n < 1 for n in args.workers + (args.jobs or [])):
+    worker_values = args.workers or [None]
+    if not command or args.samples < 1 or any(n is not None and n < 1 for n in worker_values + (args.jobs or [])):
         parser.error("a command, positive samples and positive worker and job counts are required")
     if os.name != "posix":
         parser.error("CPU accounting requires a POSIX host")
@@ -99,7 +100,7 @@ def main():
     # Alternating the order spreads drift in host load or thermals over solo and concurrent runs.
     for sample in range(args.samples):
         for group in groups if sample % 2 == 0 else reversed(groups):
-            for workers, jobs in ((w, j) for w in args.workers for j in args.jobs or [None]):
+            for nextest_workers, jobs in ((w, j) for w in worker_values for j in args.jobs or [None]):
                 processes = []
                 load = os.getloadavg()
                 try:
@@ -109,7 +110,11 @@ def main():
                         stem = directory / str(uuid.uuid4())
                         stamp = stem.with_suffix(".started")
                         with stem.with_suffix(".log").open("w") as log:
-                            env = dict(os.environ, NEXTEST_TEST_THREADS=str(workers))
+                            env = dict(os.environ)
+                            if nextest_workers is None:
+                                env.pop("NEXTEST_TEST_THREADS", None)
+                            else:
+                                env["NEXTEST_TEST_THREADS"] = str(nextest_workers)
                             # Without --jobs, the record's null means sh/dispatch.sh's default.
                             env.pop("CHECK_JOBS", None)
                             if jobs:
@@ -167,7 +172,7 @@ def main():
                         {
                             "copies": len(group),
                             "checkouts": [str(checkout) for checkout in group],
-                            "nextest_workers": workers,
+                            "nextest_workers": nextest_workers,
                             "check_jobs": jobs,
                             "sample": sample,
                             "cache": args.cache,

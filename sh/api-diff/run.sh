@@ -27,6 +27,8 @@
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
+# shellcheck source-path=SCRIPTDIR source=../workers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../workers.sh"
 
 usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi|floors]..."
 minor=
@@ -398,7 +400,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
 
     # Every check at once, up to the CPUs; the rows below keep the crates' order.
     local cpus
-    cpus=$(getconf _NPROCESSORS_ONLN)
+    cpus=$(moq_workers)
     for i in "${!crates[@]}"; do
         [[ -n "${versions[$i]}" ]] || continue
         name=${crates[$i]}

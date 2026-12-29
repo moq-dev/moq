@@ -78,7 +78,7 @@ check_rs_doc() { check_rs_target doc; }
 check_rs_lint_targets() { check_rs_target lint-targets; }
 test_rs() { run just rs test-changed "$rs_list"; }
 fix_rs() { run just rs fix-changed "$rs_list"; }
-check_rs_snippets() { run python3 doc/lib/snippets/check.py rust; }
+check_rs_snippets() { run bash sh/local.sh python3 doc/lib/snippets/check.py rust; }
 check_rs_cross() { run just rs cross-lint-changed "$rs_list"; }
 check_rs_send_depth() { run just rs send-depth-changed "$rs_list"; }
 check_api_diff() {

@@ -202,13 +202,27 @@ def test_capacity():
     below makes the same budget apply to every workspace.py process in this checkout.
     """
     cpus = max(1, os.cpu_count() or 1)
-    base = max(1, min(8, cpus // 2))
+    base = max(1, min(8, worker_budget(), cpus // 2))
     try:
         load = max(0.0, os.getloadavg()[0])
     except (AttributeError, OSError):
         load = 0.0
     pressure = max(0.0, 1.0 - max(0.0, load - 1.0) / cpus)
     return max(1, min(base, math.floor(base * pressure)))
+
+
+def worker_budget():
+    """The shared per-checkout worker budget used by non-test Bun work."""
+    cpus = max(1, os.cpu_count() or 1)
+    value = os.environ.get("QUEST_WORKERS")
+    if value:
+        budget = int(value)
+        if budget < 1:
+            raise ValueError("QUEST_WORKERS must be a positive integer")
+        return budget
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CHECK_DEDICATED_HOST") == "1":
+        return cpus
+    return min(cpus, 8)
 
 
 def closure(manifests, names, fields=("dependencies", "peerDependencies")):
@@ -434,7 +448,7 @@ def run(action, plan):
     # dependency resolves to its sources, so no build in this run reads a dist/ another one writes
     # (dist_lock covers concurrent runs), and more at once would only queue on the CPUs and
     # stretch the tests' wall-clock deadlines.
-    slots = threading.BoundedSemaphore(os.cpu_count() or 1)
+    slots = threading.BoundedSemaphore(worker_budget())
     printing = threading.Lock()
 
     def script(verb, name, args=()):

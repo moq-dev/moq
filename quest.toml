@@ -11,7 +11,7 @@
 [repo]
 # What every task runs through: the recipe menu, the supervisor that admits local suites, and the
 # quest wrapper it gates with.
-invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
+invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh", "sh/workers.sh"]
 # The flake imports Nix files and reads the Biome version and integrity hash; flake.nix and flake.lock count already.
 shell = ["nix/", "package.json", "bun.lock"]
 # After a disk miss, look the digest up on the host's configured cache server, else Kixel Quest,

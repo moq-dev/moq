@@ -41,7 +41,3 @@ Identified in the 2026-12-28 resource and concurrency audit:
 - Run `just ci`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Bound local per-worktree parallelism and unify quest gate admission](/quest/0.22.0/local-concurrency-budgets.md) - coordinates lane counts and local worker budgets

@@ -23,6 +23,8 @@
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../workers.sh
+source "$(dirname "$0")/../workers.sh"
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -73,7 +75,9 @@ export RUSTUP_HOME="$sysroot"
 export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_DEV_BUILD_OVERRIDE_TRIM_PATHS=all
 # Only Cargo needs unstable options. Keep rustc and build scripts on stable.
 export RUSTC_BOOTSTRAP=1
-clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked)
+clippy_budget=$(moq_cargo_jobs)
+clippy_jobs=$clippy_budget
+clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked -j "$clippy_jobs")
 
 if [[ "${1:-}" == --wasm ]]; then
     shift
@@ -106,11 +110,30 @@ done
 
 # The iOS lint runs beside the others, in its own target dir since Cargo locks
 # one for a whole build. Its output waits in a file so the two never interleave.
+run_ios() {
+    "${clippy[@]}" --target-dir "$target_dir-ios" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+}
+
 if [[ "$ios" == true ]]; then
+    if [[ "${GITHUB_ACTIONS:-}" != true && "${CHECK_DEDICATED_HOST:-}" != 1 ]]; then
+        clippy_jobs=$((clippy_jobs / 2))
+    fi
+    ((clippy_jobs >= 1)) || clippy_jobs=1
+    clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked -j "$clippy_jobs")
+fi
+
+# Split the checkout budget between the two builds so their combined Cargo
+# jobs stay within the caller's limit.
+ios_pid=
+ios_log=
+ios_status=0
+if [[ "$ios" == true && "$clippy_budget" -gt 1 ]]; then
     ios_log=$(mktemp)
-    "${clippy[@]}" --target-dir "$target_dir-ios" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings >"$ios_log" 2>&1 &
+    run_ios >"$ios_log" 2>&1 &
     ios_pid=$!
     trap 'kill "$ios_pid" 2>/dev/null || true; rm -f "$ios_log"' EXIT
+elif [[ "$ios" == true ]]; then
+    run_ios || ios_status=$?
 fi
 
 # Both targets in one build share its host build scripts and proc macros.
@@ -118,10 +141,10 @@ status=0
 "${clippy[@]}" --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings || status=$?
 
 if [[ "$ios" == true ]]; then
-    ios_status=0
-    wait "$ios_pid" || ios_status=$?
-    trap 'rm -f "$ios_log"' EXIT
-    cat "$ios_log" >&2
+    if [[ -n "$ios_pid" ]]; then wait "$ios_pid" || ios_status=$?; fi
+    if [[ -n "$ios_log" ]]; then cat "$ios_log" >&2; fi
+    trap - EXIT
+    rm -f "$ios_log"
     if ((ios_status)); then
         echo "cross-lint: the aarch64-apple-ios lint failed" >&2
         status=$ios_status

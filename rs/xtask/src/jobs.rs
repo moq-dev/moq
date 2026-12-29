@@ -39,7 +39,12 @@ fn tooling_tests<'a>(args: impl Iterator<Item = &'a str>) -> Result<String> {
 
 impl Pool {
 	pub(crate) fn run(self) -> Result<()> {
-		let mut limit = usize::MAX;
+		let budget = worker_budget()?;
+		let default = match &self {
+			Self::Test { .. } => budget.min(16),
+			_ => budget,
+		};
+		let limit = caller_limit(default)?;
 		let mut jobs = Vec::new();
 		match self {
 			Self::Check | Self::Test { .. } => {
@@ -55,15 +60,6 @@ impl Pool {
 				};
 				let mut lines: Vec<_> = list.lines().collect();
 				if let Self::Test { args } = &self {
-					limit = if let Some(value) = env::var("CHECK_TOOLING_JOBS").ok().filter(|s| !s.is_empty()) {
-						value.parse().context("CHECK_TOOLING_JOBS must be a positive integer")?
-					} else {
-						thread::available_parallelism()
-							.context("could not determine available parallelism")?
-							.get()
-							.min(16)
-					};
-					ensure!(limit > 0, "CHECK_TOOLING_JOBS must be a positive integer");
 					let files = lines
 						.iter()
 						.flat_map(|line| line.split_whitespace())
@@ -192,4 +188,33 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 			Ok(())
 		})
 	}
+}
+
+fn worker_budget() -> Result<usize> {
+	if let Some(value) = env::var("QUEST_WORKERS").ok().filter(|s| !s.is_empty()) {
+		let workers = value.parse().context("QUEST_WORKERS must be a positive integer")?;
+		ensure!(workers > 0, "QUEST_WORKERS must be a positive integer");
+		return Ok(workers);
+	}
+	let cpus = thread::available_parallelism()
+		.context("could not determine available parallelism")?
+		.get();
+	if env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
+		|| env::var("CHECK_DEDICATED_HOST").as_deref() == Ok("1")
+	{
+		Ok(cpus)
+	} else {
+		Ok(cpus.min(8))
+	}
+}
+
+fn caller_limit(default: usize) -> Result<usize> {
+	let limit = env::var("CHECK_TOOLING_JOBS")
+		.ok()
+		.filter(|s| !s.is_empty())
+		.map(|value| value.parse().context("CHECK_TOOLING_JOBS must be a positive integer"))
+		.transpose()?
+		.unwrap_or(default);
+	ensure!(limit > 0, "CHECK_TOOLING_JOBS must be a positive integer");
+	Ok(limit)
 }

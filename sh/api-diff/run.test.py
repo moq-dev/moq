@@ -99,7 +99,7 @@ class Rust(unittest.TestCase):
         self.repo = Path(temp.name) / "repo"
         # Tests running beside this one import from here, so Python's cache files come and go.
         shutil.copytree(ROOT / "sh/api-diff", self.repo / "sh/api-diff", ignore=shutil.ignore_patterns("__pycache__"))
-        for script in ("sh/jq.sh", "sh/rs/lock-seeds.py"):
+        for script in ("sh/jq.sh", "sh/rs/lock-seeds.py", "sh/workers.sh"):
             write(self.repo / script, (ROOT / script).read_text())
 
         for version, source in DEP.items():
@@ -400,6 +400,7 @@ class Backends(unittest.TestCase):
         self.repo = Path(temp.name)
         shutil.copytree(ROOT / "sh/api-diff", self.repo / "sh/api-diff", ignore=shutil.ignore_patterns("__pycache__"))
         write(self.repo / "sh/jq.sh", (ROOT / "sh/jq.sh").read_text())
+        write(self.repo / "sh/workers.sh", (ROOT / "sh/workers.sh").read_text())
         self.fake("floors.py", "print('floor\\tbase\\tunchanged')\n")
         git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com"]
         subprocess.run([*git, "init", "-q"], cwd=self.repo, check=True)

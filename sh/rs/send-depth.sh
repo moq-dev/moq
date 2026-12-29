@@ -7,6 +7,8 @@
 # Usage: sh/rs/send-depth.sh [CRATE...]
 #   Names pick the crates to prove, all of them by default.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../workers.sh
+source "$(dirname "$0")/../workers.sh"
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -95,10 +97,20 @@ done
 # Nightly shares no artifacts with stable target/, so none thrash its fingerprints.
 # The proofs together start about as many compilers as one Cargo would.
 cpus=$(nproc)
-lanes=$((cpus / 4))
+workers=$(moq_workers)
+cargo_budget=$(moq_cargo_jobs)
+if [[ "${GITHUB_ACTIONS:-}" == true || "${CHECK_DEDICATED_HOST:-}" == 1 ]]; then
+    lanes=$((cpus / 4))
+else
+    lanes=$((workers / 4))
+    ((lanes >= 1)) || lanes=1
+    ((lanes <= 2)) || lanes=2
+fi
 ((lanes >= 1)) || lanes=1
 ((lanes <= ${#proofs[@]})) || lanes=${#proofs[@]}
-jobs=$((cpus / lanes))
+((lanes <= cargo_budget)) || lanes=$cargo_budget
+jobs=$((cargo_budget / lanes))
+((jobs >= 1)) || jobs=1
 
 logs=$(mktemp -d)
 declare -A running=() lane_of=()

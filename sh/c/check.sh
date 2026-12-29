@@ -5,6 +5,10 @@
 # CMAKE_INSTALL_LIBDIR; archives use lib/. CC picks the compiler on Unix; Windows uses MSVC.
 set -euo pipefail
 
+if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
+    exec bash "$(dirname "$0")/../local.sh" bash "$0" "$@"
+fi
+
 # Both configure and build need the cache session for CMake's compiler launchers.
 # Keep Visual Studio builds on plain CMake, as on the Windows platform job.
 cmake_command=(cmake)
