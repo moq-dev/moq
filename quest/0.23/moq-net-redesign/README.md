@@ -56,13 +56,15 @@ Execution waves:
   4. Done: [`rattle/`](/rattle/README.md) has `group_cache` and `fetch_coalesce`, tested through `cache_cases`
   5. Done: [`rattle/`](/rattle/README.md) has `route_node`, `scope_view`, and `health_monitor`, tested through `route_cases`. One rule in `kixel_relay` now decides what both clients and relays are told and where their requests go; cross-crate MIR proofs of that are deferred to `0.24` ([route-node-proofs.md](/quest/0.24/route-node-proofs.md), closing [#14811](https://github.com/moq-dev/moq/issues/14811))
   6. Done: [`rattle/`](/rattle/README.md) has `track_bridge` and `track_reader`, tested through `bridge_cases`, which joins all of these into relays. The docs of both say what a wire adapter has to do for them
-- **Wave 3 (Isolated wire protocol adapters, parallel):**
+- **Wave 3 (Isolated wire protocol adapters & pre-cutover fixes, parallel):**
   7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in that harness (`hub.rt`, `node.rt`), for the cutover to take over
   8. Done: [`rattle/`](/rattle/README.md) has `moq_wire_lite07`, `moq_wire_lite06`, and what they share in `moq_wire_lite`, tested through `lite07_cases` against the `rs/moq-net` that ships
   9. Done: [`rattle/`](/rattle/README.md) has the `moq-transport` adapter in the `moq_wire_ietf*` crates, tested through `ietf_cases`. The docs of `Link` say what a host has to do for it
+  10. [Fix rattle/moq_wire_ietf subgroup FIN to honor header.has_end without masking resets](/quest/0.23/moq-net-redesign/wire-ietf-has-end.md) (`[S]`)
+  11. [Add exclude_nested, exclude_nested_exact, and prefix-scoped exclude_hidden to rattle/scope_view and route_node](/quest/0.23/moq-net-redesign/scope-view-nested-exclusions.md) (`[S]`)
 - **Wave 4 (Host cutovers & legacy deletion):**
-  10. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
-  11. [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) (`[L]`)
+  12. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)
+  13. [Cut @moq/net (js/net) over to Rattle WasmGC or thin edge client and delete legacy TS mirror](/quest/0.23/moq-net-redesign/cutover-js.md) (`[L]`)
 
 ### Closing task (this epic `README.md`, after all children merge)
 

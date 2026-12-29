@@ -29,6 +29,17 @@ This is the permanent first milestone in `comparePaths` sort order (`0 < 0.22.0
 - **Pre-queue check:** before queueing any cut, backport, or `release-plz` patch
   into `release`, confirm that `main`'s `quest/0/` holds no quest (recorded in
   [Releases](/RELEASE.md#releases)).
+- **Temporary `0.23` legacy `rs/moq-net` waiver (decided 2026-12-29, maintainer):**
+  non-security failures in legacy `rs/moq-net/src/{model,lite,ietf}` inside
+  Nightly `Tests (seeds)` (`cache_oracle` `Rule::Cached`, `Rule::Ended`, and
+  `Rule::Owed` breaches in [#14947](https://github.com/moq-dev/moq/issues/14947))
+  and `rs sweep` route tests ([#14919](https://github.com/moq-dev/moq/issues/14919))
+  are explicitly waived from `quest/0/` on `main` while `version.json` is in
+  `phase = "breaking"` for `0.23` and are retired by
+  [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md) deleting legacy
+  `rs/moq-net/src/{model,lite,ietf}` (remove this waiver note once `cutover-rs.md`
+  lands). Any `0.22.x` patch cut on `release` still checks `release`'s own suites
+  independently.
 
 Porting a fix onto `release` is release work, not a blocker: the fix lands on
 `main` and deletes its `0` quest, and the port quest goes in the active fixes

@@ -18,7 +18,7 @@ Runs in Wave 4 after [cutover-rs.md](/quest/0.23/moq-net-redesign/cutover-rs.md)
   - Group `key` + `prev` (`First | Group(key) | Unknown`), single-frame ceiling `32 MiB` + live sliding window (keeping `js/json` `Stream` working past 32 MiB), `Complete` / `abort()` (`bare FIN` retained in `GroupCache` as `Incomplete`) / `skip()`, and `FetchHandler`.
   - Preserve per-track `Compression::Deflate` in `@moq/net` (do NOT compress `catalog.json` payloads in `js/json` / `js/hang`).
   - Expose the clean Kixel `Service::Moq` (`0x20..0x2F`) attachment seam so [js-kixel-net.md](/quest/0.23/kixel-net/js-kixel-net.md) plugs `@moq/net` onto `@kixel/net` without re-touching deleted legacy files.
-  - Preserve the DOM-free `.d.ts` that `js/common/smoke.ts` checks and multi-runtime compatibility (browsers, Node, Bun, Cloudflare Workers/`workerd`).
+  - Preserve the DOM-free `.d.ts` that `js/common/smoke.ts` checks, multi-runtime compatibility (browsers, Node, Bun, Cloudflare Workers/`workerd`), [#14930](https://github.com/moq-dev/moq/pull/14930)'s fail-closed discriminated-union `Connection.ConnectProps` / `Connection.Props` validation, and [#14819](https://github.com/moq-dev/moq/pull/14819)'s reconnect mode API.
 - **Update JS workspace consumers & delete legacy `js/net`:**
   - Update `js/hang`, `js/json`, `js/watch`, `js/publish`, `js/room`, `js/stats`, `js/msf`, `js/net/api/index.api.md`, and `sh/dispatch.d/js.sh` / `quest.toml` (`rattle/**` inputs if using `snek js`).
   - Delete legacy hand-ported `js/net/src/{resume,cache,misses,...}.ts` (~90k non-test LOC + ~113k legacy TS test LOC, including pre-`0.22.4` `Stall` and relative-Unix-path shims) and update `sh/size/bundles.ts` baselines (targeting a steep reduction from 210 KB Brotli).
