@@ -51,7 +51,7 @@ Transport tuning applied to accepted and dialed connections:
 ```toml
 [quic]
 congestion_control = "kbr"           # "kbr" (default, BBR v3 tuned for live media), "bbr", "cubic", or "unlimited" (tests).
-max_streams = 10000                  # Concurrent streams per direction.
+max_streams = 10000                  # Concurrent streams each side may open, per direction.
 # idle_timeout = "10s"               # Drop silent connections (default: 10s QUIC, 30s QMux/WebSocket; "none" disables).
 # ping_interval = "3s"               # Keep-alive interval (unset derives 3/10 of idle_timeout).
 gso = true                           # UDP segmentation offload.
@@ -62,6 +62,8 @@ send_window = 4194304                # Outgoing data held until acknowledged (4 
 # qlog = "/var/log/moq/qlog"         # Write qlog traces to an existing directory.
 # keylog = "/private/keys.log"       # TLS keylog for packet captures (mode 0600; debugging only).
 ```
+
+`max_streams` limits both ends of a connection: the streams a client may open and the streams the relay opens to it. MoQ opens a stream per group, so a value low enough to restrict clients can also hold back the groups the relay sends them.
 
 <a id="session-and-peer"></a>
 
