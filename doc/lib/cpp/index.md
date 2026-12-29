@@ -27,6 +27,17 @@ Do not link both `moq-cpp` and `libmoq` into the same binary.
 
 ## Example
 
+The C++ convenience helpers provide complete client defaults and require the
+server TLS source explicitly. Use `ServerTls::kGenerate` for a local relay or
+`ServerTls::kFiles` with paired certificate records for a deployed identity.
+
+```cpp
+auto client_config = moq::client_defaults();
+client_config.tls = moq::default_client_tls();
+client_config.websocket = moq::default_websocket();
+auto server_config = moq::server_defaults(moq::ServerTls::kGenerate{{"localhost"}});
+```
+
 The samples below use a tiny `ok()` helper; production code should inspect `moq::expected` errors ([Errors and defaults](#errors-and-defaults)).
 
 ```cpp ignore
@@ -130,7 +141,7 @@ screen.reset();              // stopped watching: its share returns to camera
 
 ## Errors and defaults
 
-- Start configs from their default helpers: `moq::client_defaults()`, `moq::server_defaults()`, `moq::quic_defaults()`, `moq::subscription_defaults()`, `moq::default_origins()`, and `moq::default_bound()` (bare records leave durations unset). Configure redialing via `moq::ReconnectMode`.
+- Start configs from their default helpers: `moq::client_defaults()`, `moq::server_defaults(tls)`, `moq::quic_defaults()`, `moq::subscription_defaults()`, `moq::default_origins()`, `moq::default_bound()`, `moq::default_client_tls()`, and `moq::default_websocket()` (bare records leave durations unset). Configure redialing via `moq::ReconnectMode`.
 - **Every message**: by default a raw track serves only its newest group, so a chat or event log silently loses most messages. To deliver them all, set both sides: a `moq::TrackInfo` with `max_age` unset on the publisher and `moq::subscription_defaults()` with `ranges` holding one `moq::Range` whose `start` is `moq::Timestamp{0, std::nullopt}` on the subscriber, a range starting at time 0 on any track. Read every frame of each group from `next_group()` for publish order: the track's `read_frame()` returns only a group's first frame, and `recv_group()` returns held groups newest first. Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
 - **Stats**: `session->stats()` reports `version`, `rtt`, `estimated_send_rate_bps`, `bytes_sent`, `bytes_received`, `bytes_lost`, `packets_sent`, `packets_received`, `packets_lost`, and `datagrams_unrouted` (`std::nullopt` when unavailable); `session->transport()` reports the active transport. Use `session->recv_bandwidth()` or `session->viewers()` for receive-rate estimates.
 - `moq::Error` wraps a `std::variant` (`kCancelled`, `kUnauthorized`, `kProtocol`, `kBusy`, `kExpired`, `kUnsupportedCatalog`, etc.); branch on the variant rather than `error.to_string()`. Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind::kTooManyRequests`.

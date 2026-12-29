@@ -144,12 +144,12 @@ struct Dial {
 // the relay's grant and prints it in the Rust client's `auth granted` shape.
 std::shared_ptr<moq::Session> connect(const std::string &url, const Dial &dial, Clock::time_point deadline) {
 	auto config = moq::client_defaults();
-    config.tls.insecure = true;
+    config.tls.trust = moq::ClientTrust::kInsecure{};
     if (!dial.version.empty()) {
         config.versions = {dial.version};
     }
     if (dial.quic_only) {
-        config.websocket.enabled = false;
+        config.websocket = moq::WebSocketConfig::kDisabled{};
     }
     auto client = ok(moq::Client::init(config), "client init");
     open_session = until(client->connect(url), deadline, "connect");

@@ -9,7 +9,7 @@ characters.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib import metadata
 from typing import cast
@@ -18,6 +18,7 @@ from moq_ffi import (
     MoqBackoff,
     MoqBound,
     MoqClientTls,
+    MoqClientTrust,
     MoqCompression,
     MoqCongestionControl,
     MoqConnectionStats,
@@ -29,8 +30,10 @@ from moq_ffi import (
     MoqOrder,
     MoqQuicConfig,
     MoqRange,
+    MoqServerTls,
     MoqSubscription,
     MoqTimestamp,
+    MoqTlsKeyPair,
     MoqTokenStatus,
     MoqTokenVerdict,
     MoqTrackInfo,
@@ -394,37 +397,56 @@ class Backoff:
         )
 
 
+TlsKeyPair = MoqTlsKeyPair
+
+
+class ClientTrust:
+    """Choose one server verification policy. Only use INSECURE for local development."""
+
+    @staticmethod
+    def SYSTEM() -> MoqClientTrust:
+        return cast(MoqClientTrust, MoqClientTrust.SYSTEM())
+
+    @staticmethod
+    def ROOTS(roots: Sequence[str], *, system: bool = False) -> MoqClientTrust:
+        """Trust PEM root files and optionally the platform roots."""
+        return cast(MoqClientTrust, MoqClientTrust.ROOTS(roots=_strs(roots, "roots"), system=system))
+
+    @staticmethod
+    def FINGERPRINTS(hashes: Sequence[str]) -> MoqClientTrust:
+        """Pin the server to one of the hex SHA-256 certificate fingerprints."""
+        return cast(MoqClientTrust, MoqClientTrust.FINGERPRINTS(hashes=_strs(hashes, "hashes")))
+
+    @staticmethod
+    def INSECURE() -> MoqClientTrust:
+        return cast(MoqClientTrust, MoqClientTrust.INSECURE())
+
+
 @dataclass(frozen=True)
 class ClientTls:
-    """Certificate trust and the mTLS identity for a :class:`Client`.
+    """Verify the server with ``trust`` and optionally present an mTLS identity.
 
-    ``insecure`` skips certificate verification, for local development only. ``roots``
-    are PEM root certificate files to trust instead of the platform roots, and
-    ``system_roots`` whether to also trust the platform roots (``None`` trusts them only
-    when ``roots`` is empty). ``fingerprints`` pin the peer to hex SHA-256 certificate
-    fingerprints, accepting what :meth:`Server.cert_fingerprints` reports. ``cert`` and
-    ``key`` are the paired PEM chain and private key to present for mTLS. ``host_name``
-    verifies the certificate against another name (SNI) than the URL's host.
+    ``host_name`` overrides the URL host for verification and SNI.
     """
 
-    insecure: bool = False
-    roots: Sequence[str] = ()
-    system_roots: bool | None = None
-    fingerprints: Sequence[str] = ()
-    cert: str | None = None
-    key: str | None = None
+    trust: MoqClientTrust = field(default_factory=ClientTrust.SYSTEM)
+    identity: TlsKeyPair | None = None
     host_name: str | None = None
 
     def _ffi(self) -> MoqClientTls:
-        return MoqClientTls(
-            insecure=self.insecure,
-            roots=_strs(self.roots, "roots"),
-            system_roots=self.system_roots,
-            fingerprints=_strs(self.fingerprints, "fingerprints"),
-            cert=self.cert,
-            key=self.key,
-            host_name=self.host_name,
-        )
+        return MoqClientTls(trust=self.trust, identity=self.identity, host_name=self.host_name)
+
+
+class ServerTls:
+    """Choose paired PEM files or generate a self-signed certificate."""
+
+    @staticmethod
+    def FILES(certs: Sequence[TlsKeyPair]) -> MoqServerTls:
+        return cast(MoqServerTls, MoqServerTls.FILES(certs=list(certs)))
+
+    @staticmethod
+    def GENERATE(hostnames: Sequence[str]) -> MoqServerTls:
+        return cast(MoqServerTls, MoqServerTls.GENERATE(hostnames=_strs(hostnames, "hostnames")))
 
 
 @dataclass(frozen=True)
@@ -470,20 +492,17 @@ class QuicConfig:
         )
 
 
-@dataclass(frozen=True)
 class WebSocketConfig:
-    """The WebSocket fallback, raced against QUIC for ``http(s)`` URLs.
+    """WebSocket fallback for HTTP(S) URLs. DISABLED dials only QUIC."""
 
-    ``enabled=False`` stops the fallback, for a relay that only serves QUIC, so a failed
-    QUIC dial reports its own error. ``delay`` is the head start QUIC gets before the
-    fallback joins the race; ``None`` uses 200 ms, and zero races both at once.
-    """
+    @staticmethod
+    def ENABLED(delay: timedelta | None = None) -> MoqWebSocketConfig:
+        """Give QUIC a head start. Zero races both transports immediately."""
+        return cast(MoqWebSocketConfig, MoqWebSocketConfig.ENABLED(delay=delay))
 
-    enabled: bool | None = None
-    delay: timedelta | None = None
-
-    def _ffi(self) -> MoqWebSocketConfig:
-        return MoqWebSocketConfig(enabled=self.enabled, delay=self.delay)
+    @staticmethod
+    def DISABLED() -> MoqWebSocketConfig:
+        return cast(MoqWebSocketConfig, MoqWebSocketConfig.DISABLED())
 
 
 @dataclass(frozen=True)

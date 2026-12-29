@@ -22,8 +22,8 @@ public final class Client: Sendable {
     ///     unlimited wins for compatibility with the frozen wrapper API.
     ///   - race: Happy Eyeballs: how long before the next resolved address is also dialed.
     ///   - resolutionDelay: Happy Eyeballs: how long IPv4 waits for the full DNS answer.
-    ///   - tls: Certificate trust (`insecure`, `roots`, `fingerprints`, ...), the SNI override,
-    ///     and the mTLS identity.
+    ///   - tls: Certificate trust (`.system`, `.roots`, `.fingerprints`, or `.insecure`),
+    ///     the SNI override, and an optional paired mTLS `identity`.
     ///   - quic: QUIC tuning, such as the peer's inbound stream cap and the idle timeout.
     ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
     ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
@@ -42,9 +42,9 @@ public final class Client: Sendable {
         timeoutUnlimited: Bool = false,
         race: TimeInterval? = nil,
         resolutionDelay: TimeInterval? = nil,
-        tls: ClientTls = ClientTls(),
+        tls: ClientTls = ClientTls(trust: .system),
         quic: QuicConfig = QuicConfig(),
-        websocket: WebSocketConfig = WebSocketConfig(),
+        websocket: WebSocketConfig = .enabled(delay: nil),
         once: Bool = false,
         backoff: Backoff = Backoff(),
         implementation: String? = nil,
@@ -55,7 +55,9 @@ public final class Client: Sendable {
         try checkDuration(race, "race")
         try checkDuration(resolutionDelay, "resolutionDelay")
         try checkQuic(quic)
-        try checkDuration(websocket.delay, "websocket.delay")
+        if case .enabled(let delay) = websocket {
+            try checkDuration(delay, "websocket.delay")
+        }
         try checkBackoff(backoff)
         ffi = try MoqClient(
             config: MoqClientConfig(

@@ -94,7 +94,7 @@ async def main():
     origin = moq.OriginProducer()
     async with await moq.Server.listen(
         "127.0.0.1:4443",
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         route = origin.route("hello", hidden=True)
@@ -137,19 +137,17 @@ client = moq.Client(
 - **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it, unless the relay is out of capacity (`TOO_MANY_REQUESTS`).
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
   - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout=moq.Bound.UNLIMITED()` waits forever) and pace Happy Eyeballs.
-  - `tls=ClientTls(...)`. Certificate trust and the mTLS identity:
-    - `insecure`. Skip certificate verification (local development only).
-    - `roots`. PEM root certificate file path(s) to trust instead of the system roots.
-    - `system_roots`. Whether to trust platform roots in addition to custom roots.
-    - `fingerprints`. Hex SHA-256 fingerprint(s) to pin the peer's certificate to, the native equivalent of `serverCertificateHashes`. Accepts the values a server reports via `cert_fingerprints()`, so you can trust a self-signed certificate without `insecure=True`.
-    - `cert`, `key`. Paired PEM certificate chain and private key paths for mTLS.
+  - `tls=ClientTls(...)`. Certificate trust and the optional mTLS identity:
+    - `trust=ClientTrust.SYSTEM()`. Verify against platform roots. Use `ClientTrust.ROOTS(paths, system=False)` for PEM roots, `ClientTrust.FINGERPRINTS(hashes)` to pin a certificate, or `ClientTrust.INSECURE()` for local development.
+    - `identity=TlsKeyPair(cert="client.pem", key="client.key")`. The certificate and key are paired in one value.
     - `host_name`. Verify the certificate against this name (SNI) instead of the URL's host.
   - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`moq.Bound.UNLIMITED()` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.kbr()`, `.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
-  - `websocket=WebSocketConfig(...)`. The fallback raced against QUIC: `enabled=False` turns it off, and `delay` is QUIC's head start.
+  - `websocket=WebSocketConfig.ENABLED(delay=...)` races WebSocket against QUIC. Use `WebSocketConfig.DISABLED()` to turn the fallback off.
   - `mode`, `healthy`. Use `moq.ReconnectMode.ONCE()` for a one-shot dial, or `moq.ReconnectMode.REDIAL(backoff=moq.Backoff(...), goaway=moq.Handover(...), restart=moq.Restart.REDIAL)` to redial. `healthy` controls how long a session must stay up before retry pacing resets on protocols without credential answers.
   - `implementation`. The application's product tokens, such as `"my-app/1.2"`, advertised to the peer ahead of this package's own.
   - `.session`. The established `Session` (or `None` before entering / after exit).
-- **`await Server.listen(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, origins=None)`**. Returns a bound server that is an async context manager and async iterator of incoming `Request`s.
+- **`await Server.listen(bind="[::]:443", *, tls, versions=(), quic=None, implementation=None, origins=None)`**. Returns a bound server that is an async context manager and async iterator of incoming `Request`s.
+  - `tls=ServerTls.GENERATE(["localhost"])` creates a self-signed identity. Use `ServerTls.FILES([TlsKeyPair(cert="cert.pem", key="key.pem"), ...])` to load paired PEM files.
   - `quic=QuicConfig(...)`, `implementation`. QUIC tuning and product tokens, as for `Client`.
   - `origins`. The origins every session serves from and publishes into. With none, each session gets its own isolated origins. Use `SessionOrigins.SEPARATE(publish=origin)` to serve routes from one origin, or `SessionOrigins.SHARED(OriginProducer(proxy=True))` to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).

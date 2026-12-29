@@ -4,6 +4,8 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+The Go wrapper keeps `ClientTLS`, `ServerTLS`, and `WebSocketConfig` for source compatibility. It now rejects contradictory trust settings, unpaired client certificate/key fields, mismatched server certificate/key lists, generated TLS combined with file identities, and a disabled WebSocket fallback with a delay. These return `ErrConfig`.
+
 ### Server binds in `Listen`
 
 `Listen` now calls the async native constructor. `LocalAddr` and `CertFingerprints` are available

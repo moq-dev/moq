@@ -21,8 +21,7 @@ async fn shaped_uplink_disables_and_resumes() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -51,10 +50,7 @@ async fn shaped_uplink_disables_and_resumes() {
 			congestion_control: Some(MoqCongestionControl::bbr()),
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			..Default::default()
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();

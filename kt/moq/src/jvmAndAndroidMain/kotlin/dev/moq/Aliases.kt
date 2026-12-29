@@ -41,9 +41,9 @@ data class ClientConfig(
     var timeoutUnlimited: Boolean = false,
     var race: java.time.Duration? = null,
     var resolutionDelay: java.time.Duration? = null,
-    var tls: ClientTls = ClientTls(),
+    var tls: ClientTls = ClientTls(uniffi.moq.MoqClientTrust.System),
     var quic: QuicConfig = QuicConfig(),
-    var websocket: WebSocketConfig = WebSocketConfig(),
+    var websocket: WebSocketConfig = uniffi.moq.MoqWebSocketConfig.Enabled(),
     var once: Boolean = false,
     var backoff: Backoff = Backoff(),
     var implementation: String? = null,
@@ -131,6 +131,20 @@ typealias TokenVerdictUnknown = uniffi.moq.MoqTokenVerdict.Unknown
  */
 typealias Credential = uniffi.moq.MoqCredential
 
+/** Certificate trust policy. */
+typealias ClientTrust = uniffi.moq.MoqClientTrust
+
+typealias ClientTrustSystem = uniffi.moq.MoqClientTrust.System
+
+typealias ClientTrustRoots = uniffi.moq.MoqClientTrust.Roots
+
+typealias ClientTrustFingerprints = uniffi.moq.MoqClientTrust.Fingerprints
+
+typealias ClientTrustInsecure = uniffi.moq.MoqClientTrust.Insecure
+
+/** A paired PEM certificate and private key. */
+typealias TlsKeyPair = uniffi.moq.MoqTlsKeyPair
+
 /** Certificate trust and the mTLS identity for a [ClientConfig]. */
 typealias ClientTls = uniffi.moq.MoqClientTls
 
@@ -138,7 +152,7 @@ typealias ClientTls = uniffi.moq.MoqClientTls
 data class ServerConfig(
     var bind: String? = null,
     var versions: List<String> = emptyList(),
-    var tls: ServerTls = ServerTls(),
+    var tls: ServerTls,
     var quic: QuicConfig = QuicConfig(),
     var implementation: String? = null,
     var publish: OriginProducer? = null,
@@ -157,6 +171,10 @@ data class ServerConfig(
 
 /** The served TLS identity for a [ServerConfig]: PEM files or generated hostnames. */
 typealias ServerTls = uniffi.moq.MoqServerTls
+
+typealias ServerTlsFiles = uniffi.moq.MoqServerTls.Files
+
+typealias ServerTlsGenerate = uniffi.moq.MoqServerTls.Generate
 
 /** QUIC transport tuning, such as the peer's inbound stream cap. */
 data class QuicConfig(
@@ -194,6 +212,10 @@ typealias CongestionControl = uniffi.moq.MoqCongestionControl
 
 /** The WebSocket fallback raced against QUIC: whether it runs and QUIC's head start. */
 typealias WebSocketConfig = uniffi.moq.MoqWebSocketConfig
+
+typealias WebSocketConfigEnabled = uniffi.moq.MoqWebSocketConfig.Enabled
+
+typealias WebSocketConfigDisabled = uniffi.moq.MoqWebSocketConfig.Disabled
 
 /**
  * A pub/sub session with publish and consume origins. Its `transport()` reports the negotiated

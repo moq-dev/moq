@@ -91,7 +91,7 @@ impl MoqBound {
 
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
 ///
-/// The generated binding constructor requires `timeout`, `quic`, `mode`, and `origins`.
+/// The generated binding constructor requires `timeout`, `tls`, `quic`, `websocket`, `mode`, and `origins`.
 /// Use [`moq_client_defaults`] for a complete native configuration, then change only what you
 /// need.
 #[derive(Clone, Default, uniffi::Record)]
@@ -120,12 +120,10 @@ pub struct MoqClientConfig {
 	#[uniffi(default = None)]
 	pub resolution_delay: Option<Duration>,
 	/// Certificate trust and the mTLS identity.
-	#[uniffi(default)]
 	pub tls: MoqClientTls,
 	/// QUIC transport tuning.
 	pub quic: MoqQuicConfig,
 	/// The WebSocket fallback, raced against QUIC for networks that block UDP.
-	#[uniffi(default)]
 	pub websocket: MoqWebSocketConfig,
 	/// Whether to connect once or redial with the nested reconnect policy.
 	pub mode: MoqReconnectMode,
@@ -200,34 +198,46 @@ pub enum MoqRestart {
 	Handoff,
 }
 
-/// Certificate trust and the mTLS identity for a [`MoqClientConfig`].
+/// A PEM certificate chain and private key used for mTLS or server identity.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqTlsKeyPair {
+	/// Path to the PEM certificate chain.
+	pub cert: String,
+	/// Path to the matching PEM private key.
+	pub key: String,
+}
+
+/// The peer certificate trust policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqClientTrust {
+	/// Verify against the platform roots.
+	#[default]
+	System,
+	/// Verify against custom root certificates.
+	Roots {
+		/// One or more PEM root certificate paths, read when the client is built.
+		roots: Vec<String>,
+		/// Also trust the platform roots.
+		system: bool,
+	},
+	/// Pin the peer certificate, including self-signed certificates.
+	Fingerprints {
+		/// One or more hex SHA-256 fingerprints as returned by `MoqServer.cert_fingerprints`.
+		hashes: Vec<String>,
+	},
+	/// Skip verification. For local development only.
+	Insecure,
+}
+
+/// Certificate trust and the optional mTLS identity for a [`MoqClientConfig`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqClientTls {
-	/// Skip certificate verification. Local development only.
-	#[uniffi(default = false)]
-	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
-	#[uniffi(default = [])]
-	pub roots: Vec<String>,
-	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
+	/// How to verify the server certificate.
+	pub trust: MoqClientTrust,
+	/// Client credentials to present for mutual TLS.
 	#[uniffi(default = None)]
-	pub system_roots: Option<bool>,
-	/// SHA-256 certificate fingerprints, hex-encoded, to pin the peer to.
-	///
-	/// The native equivalent of WebTransport's `serverCertificateHashes`, accepting what
-	/// `MoqServer.cert_fingerprints` reports, so a self-signed certificate is trusted without
-	/// disabling verification.
-	#[uniffi(default = [])]
-	pub fingerprints: Vec<String>,
-	/// PEM certificate chain file to present when the relay requires mTLS, read once by
-	/// `MoqClient::new`. Pair with `key`.
-	#[uniffi(default = None)]
-	pub cert: Option<String>,
-	/// PEM private key file to present when the relay requires mTLS, read once by
-	/// `MoqClient::new`. Pair with `cert`.
-	#[uniffi(default = None)]
-	pub key: Option<String>,
-	/// Server name to verify the certificate against (SNI), instead of the URL's host.
+	pub identity: Option<MoqTlsKeyPair>,
+	/// Override the URL host for certificate verification and SNI.
 	#[uniffi(default = None)]
 	pub host_name: Option<String>,
 }
@@ -331,16 +341,22 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 }
 
 /// The WebSocket fallback for a [`MoqClientConfig`], raced against QUIC for `http(s)` URLs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct MoqWebSocketConfig {
-	/// Whether the fallback runs. Null enables it; disable it for a relay that only serves
-	/// QUIC, so a failed QUIC dial reports its own error.
-	#[uniffi(default = None)]
-	pub enabled: Option<bool>,
-	/// Head start QUIC gets before the fallback joins the race. Null uses 200ms, and 0 races
-	/// both at once.
-	#[uniffi(default = None)]
-	pub delay: Option<Duration>,
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqWebSocketConfig {
+	/// Race WebSocket against QUIC.
+	Enabled {
+		/// QUIC head start. Null uses the native default and zero starts both together.
+		#[uniffi(default = None)]
+		delay: Option<Duration>,
+	},
+	/// Dial only QUIC for HTTP(S) URLs.
+	Disabled,
+}
+
+impl Default for MoqWebSocketConfig {
+	fn default() -> Self {
+		Self::Enabled { delay: None }
+	}
 }
 
 /// Retry pacing for the automatic reconnect.
@@ -417,7 +433,7 @@ pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
 /// The settings a default [`MoqClientConfig`] dials with, for a settings UI to show.
 ///
 /// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
-/// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
+/// (`quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
 /// as do the ones that are off by default. `quic.idle_timeout` stays null too, since its default
 /// differs per transport and a set value governs both: [`moq_idle_timeout_defaults`] reports each.
 #[uniffi::export]
@@ -443,9 +459,12 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(websocket.enabled),
-			delay: Some(websocket.delay),
+		websocket: if websocket.enabled {
+			MoqWebSocketConfig::Enabled {
+				delay: Some(websocket.delay),
+			}
+		} else {
+			MoqWebSocketConfig::Disabled
 		},
 		mode: MoqReconnectMode::Redial {
 			backoff: MoqBackoff {
@@ -543,19 +562,39 @@ impl Client {
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 
 		let tls = config.tls;
-		connect.tls.insecure = Some(tls.insecure);
-		connect.tls.root = tls.roots.into_iter().map(Into::into).collect();
-		connect.tls.system_roots = tls.system_roots;
-		connect.tls.fingerprint = tls.fingerprints;
-		connect.tls.cert = tls.cert.map(Into::into);
-		connect.tls.key = tls.key.map(Into::into);
+		match tls.trust {
+			MoqClientTrust::System => connect.tls.system_roots = Some(true),
+			MoqClientTrust::Roots { roots, system } => {
+				if roots.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls roots cannot be empty".into(),
+					});
+				}
+				connect.tls.root = roots.into_iter().map(Into::into).collect();
+				connect.tls.system_roots = Some(system);
+			}
+			MoqClientTrust::Fingerprints { hashes } => {
+				if hashes.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls fingerprints cannot be empty".into(),
+					});
+				}
+				connect.tls.fingerprint = hashes;
+			}
+			MoqClientTrust::Insecure => connect.tls.insecure = Some(true),
+		}
+		if let Some(identity) = tls.identity {
+			connect.tls.cert = Some(identity.cert.into());
+			connect.tls.key = Some(identity.key.into());
+		}
 		connect.tls.host_name = tls.host_name;
 
-		connect.websocket.enabled = config.websocket.enabled;
-		if config.websocket.enabled != Some(false)
-			&& let Some(delay) = config.websocket.delay
-		{
-			connect.websocket.delay = Some(delay.into());
+		match config.websocket {
+			MoqWebSocketConfig::Enabled { delay } => {
+				connect.websocket.enabled = Some(true);
+				connect.websocket.delay = delay.map(Into::into);
+			}
+			MoqWebSocketConfig::Disabled => connect.websocket.enabled = Some(false),
 		}
 
 		let mode = config.mode.clone();
@@ -573,7 +612,7 @@ impl Client {
 		client.quic = config.quic.try_into()?;
 
 		// Building the endpoint here, not at connect, is what surfaces an unreadable
-		// certificate or a half-configured mTLS identity from `new`.
+		// certificate or an unreadable mTLS identity from `new`.
 		let client = client
 			.init()
 			.map_err(|err| MoqError::Config {
@@ -823,7 +862,10 @@ mod tests {
 
 		let missing = MoqClientConfig {
 			tls: MoqClientTls {
-				roots: vec!["/nonexistent/root.pem".into()],
+				trust: MoqClientTrust::Roots {
+					roots: vec!["/nonexistent/root.pem".into()],
+					system: false,
+				},
 				..Default::default()
 			},
 			..Default::default()

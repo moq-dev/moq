@@ -110,9 +110,7 @@ class Server:
         cls,
         bind: str = "[::]:443",
         *,
-        tls_cert: Sequence[str] = (),
-        tls_key: Sequence[str] = (),
-        tls_generate: Sequence[str] = (),
+        tls: MoqServerTls,
         versions: Sequence[str] = (),
         quic: QuicConfig | None = None,
         implementation: str | None = None,
@@ -121,11 +119,7 @@ class Server:
         config = MoqServerConfig(
             bind=bind,
             versions=_strs(versions, "versions"),
-            tls=MoqServerTls(
-                cert=_strs(tls_cert, "tls_cert"),
-                key=_strs(tls_key, "tls_key"),
-                generate=_strs(tls_generate, "tls_generate"),
-            ),
+            tls=tls,
             quic=(quic or QuicConfig())._ffi(),
             implementation=_implementation(implementation),
             origins=origins or SessionOrigins.SEPARATE(),

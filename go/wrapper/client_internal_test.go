@@ -1,6 +1,7 @@
 package moq
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 	if !reflect.DeepEqual(got, ffi.MoqClientConfig{
 		Implementation: &implementation,
 		Timeout:        ffi.MoqBoundDefault{},
+		Tls:            ffi.MoqClientTls{Trust: ffi.MoqClientTrustSystem{}},
+		Websocket:      ffi.MoqWebSocketConfigEnabled{},
 		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
 		Mode: ffi.MoqReconnectModeRedial{
 			Backoff: ffi.MoqBackoff{Max: ffi.MoqBoundDefault{}},
@@ -50,6 +53,7 @@ func TestServerConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 		t.Fatalf("ServerConfig{}.ffi() failed: %v", err)
 	}
 	if !reflect.DeepEqual(got, ffi.MoqServerConfig{
+		Tls:            ffi.MoqServerTlsFiles{},
 		Implementation: &implementation,
 		Quic:           ffi.MoqQuicConfig{IdleTimeout: ffi.MoqBoundDefault{}},
 		Origins:        ffi.MoqSessionOriginsSeparate{},
@@ -68,5 +72,28 @@ func TestImplementationPrefixesCallerTokens(t *testing.T) {
 	server, err := ServerConfig{Implementation: "myapp/1.2"}.ffi()
 	if err != nil || server.Implementation == nil || *server.Implementation != want {
 		t.Errorf("server implementation = %v, %v; want %q", server.Implementation, err, want)
+	}
+}
+
+func TestConflictingTLSAndWebSocketOptions(t *testing.T) {
+	for _, c := range []ClientConfig{
+		{TLS: ClientTLS{Insecure: true, Roots: []string{"ca.pem"}}},
+		{TLS: ClientTLS{Fingerprints: []string{"pin"}, SystemRoots: ptr(true)}},
+		{TLS: ClientTLS{SystemRoots: ptr(false)}},
+		{TLS: ClientTLS{Cert: "client.pem"}},
+		{WebSocket: WebSocketConfig{Enabled: ptr(false), Delay: ptr(time.Duration(0))}},
+	} {
+		if _, err := c.ffi(); err == nil || !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted conflicting config %+v", c)
+		}
+	}
+	for _, tls := range []ServerTLS{
+		{Cert: []string{"leaf.pem"}},
+		{Key: []string{"leaf.key"}},
+		{Generate: []string{"localhost"}, Cert: []string{"leaf.pem"}, Key: []string{"leaf.key"}},
+	} {
+		if _, err := (ServerConfig{TLS: tls}).ffi(); err == nil || !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted conflicting TLS %+v", tls)
+		}
 	}
 }

@@ -23,7 +23,7 @@ async def run(bind: str, broadcast_name: str, track_name: str, host: str) -> Non
     origin = moq.OriginProducer()
     async with await moq.Server.listen(
         bind,
-        tls_generate=[host],
+        tls=moq.ServerTls.GENERATE([host]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         route = origin.route(broadcast_name, hidden=True)

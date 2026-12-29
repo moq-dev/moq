@@ -139,11 +139,8 @@ func ExampleNewStableIdentity() {
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
-	systemRoots := true
 	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{
-			Roots:        []string{"/etc/ssl/custom-ca.pem"},
-			SystemRoots:  &systemRoots,
 			Fingerprints: []string{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		},
 	})

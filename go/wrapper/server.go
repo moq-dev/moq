@@ -97,8 +97,8 @@ func (r *Request) Cancel() {
 }
 
 // ServerConfig configures a server created with Listen, mirroring moq-ffi's
-// MoqServerConfig as ClientConfig does MoqClientConfig. Empty and nil fields keep
-// the native defaults.
+// MoqServerConfig as ClientConfig does MoqClientConfig. TLS must select a
+// non-empty certificate source. Other empty and nil fields keep native defaults.
 type ServerConfig struct {
 	// Bind is the address to bind, e.g. "127.0.0.1:4443", "[::]:443", or
 	// "localhost:0". Empty binds "[::]:443".
@@ -140,13 +140,25 @@ func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
 	if err != nil {
 		return ffi.MoqServerConfig{}, err
 	}
+	var tls ffi.MoqServerTls
+	if len(c.TLS.Generate) > 0 {
+		if len(c.TLS.Cert) > 0 || len(c.TLS.Key) > 0 {
+			return ffi.MoqServerConfig{}, ffi.NewMoqErrorConfig("choose TLS files or generated certificates")
+		}
+		tls = ffi.MoqServerTlsGenerate{Hostnames: c.TLS.Generate}
+	} else {
+		if len(c.TLS.Cert) != len(c.TLS.Key) {
+			return ffi.MoqServerConfig{}, ffi.NewMoqErrorConfig("each TLS certificate requires a matching key")
+		}
+		var pairs []ffi.MoqTlsKeyPair
+		for i, cert := range c.TLS.Cert {
+			pairs = append(pairs, ffi.MoqTlsKeyPair{Cert: cert, Key: c.TLS.Key[i]})
+		}
+		tls = ffi.MoqServerTlsFiles{Certs: pairs}
+	}
 	cfg := ffi.MoqServerConfig{
-		Versions: c.Versions,
-		Tls: ffi.MoqServerTls{
-			Cert:     c.TLS.Cert,
-			Key:      c.TLS.Key,
-			Generate: c.TLS.Generate,
-		},
+		Versions:       c.Versions,
+		Tls:            tls,
 		Quic:           quic,
 		Implementation: productTokens(c.Implementation),
 		Origins:        sessionOrigins(c.Publish, c.Consume),

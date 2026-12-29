@@ -1,17 +1,15 @@
 //! Accept incoming MoQ sessions.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::MoqError;
 use crate::ffi::{OneShot, Poisonable, Task};
-use crate::session::{MoqQuicConfig, MoqSession, MoqSessionOrigins};
+use crate::session::{MoqQuicConfig, MoqSession, MoqSessionOrigins, MoqTlsKeyPair};
 
 /// Configuration for [`MoqServer::listen`], mirroring moq-tokio's server config.
 ///
-/// The generated binding constructor requires `quic` and `origins`, while the other fields have
-/// defaults. The TLS identity needs one of `tls.generate` or a `tls.cert`/`tls.key` pair.
-#[derive(Clone, Default, uniffi::Record)]
+/// The generated binding constructor requires `tls`, `quic` and `origins`.
+#[derive(Clone, uniffi::Record)]
 pub struct MoqServerConfig {
 	/// Address to bind, e.g. `127.0.0.1:4443`, `[::]:443`, or `localhost:0`. Null binds `[::]:443`.
 	///
@@ -22,7 +20,6 @@ pub struct MoqServerConfig {
 	#[uniffi(default = [])]
 	pub versions: Vec<String>,
 	/// The served TLS identity.
-	#[uniffi(default)]
 	pub tls: MoqServerTls,
 	/// QUIC transport tuning.
 	pub quic: MoqQuicConfig,
@@ -35,19 +32,18 @@ pub struct MoqServerConfig {
 }
 
 /// The served TLS identity for a [`MoqServerConfig`].
-#[derive(Clone, Debug, Default, uniffi::Record)]
-pub struct MoqServerTls {
-	/// PEM certificate chain files, one per identity, read once when the server starts.
-	#[uniffi(default = [])]
-	pub cert: Vec<String>,
-	/// PEM private key files, paired with `cert` in order, read once when the server starts.
-	#[uniffi(default = [])]
-	pub key: Vec<String>,
-	/// Hostnames to generate a self-signed certificate for.
-	///
-	/// Clients must either pin the certificate fingerprint or disable verification.
-	#[uniffi(default = [])]
-	pub generate: Vec<String>,
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum MoqServerTls {
+	/// Load identities from disk when the server starts.
+	Files {
+		/// One or more paired PEM certificate chains and private keys.
+		certs: Vec<MoqTlsKeyPair>,
+	},
+	/// Generate a self-signed certificate. Clients can pin its fingerprint.
+	Generate {
+		/// One or more names to include in the certificate.
+		hostnames: Vec<String>,
+	},
 }
 
 /// What a server's configuration resolves to, fixed at construction.
@@ -261,9 +257,27 @@ impl Settings {
 			listen.bind = Some(parsed);
 		}
 		listen.version = crate::session::parse_versions(&config.versions)?;
-		listen.tls.cert = config.tls.cert.into_iter().map(PathBuf::from).collect();
-		listen.tls.key = config.tls.key.into_iter().map(PathBuf::from).collect();
-		listen.tls.generate = config.tls.generate;
+		match config.tls {
+			MoqServerTls::Files { certs } => {
+				if certs.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls certs cannot be empty".into(),
+					});
+				}
+				for pair in certs {
+					listen.tls.cert.push(pair.cert.into());
+					listen.tls.key.push(pair.key.into());
+				}
+			}
+			MoqServerTls::Generate { hostnames } => {
+				if hostnames.is_empty() {
+					return Err(MoqError::Config {
+						reason: "tls hostnames cannot be empty".into(),
+					});
+				}
+				listen.tls.generate = hostnames;
+			}
+		}
 
 		// moq-tokio only checks these when `listen` binds, which would report them as `Bind`.
 		let quic: moq_tokio::quic::Config = config.quic.try_into()?;

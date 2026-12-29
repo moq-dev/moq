@@ -4,6 +4,8 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+TLS and WebSocket configuration now use typed enum cases. Use `ClientTrust.system`, `.roots`, `.fingerprints`, or `.insecure`, pair client credentials in `TlsKeyPair`, choose `ServerTls.files(certs:)` or `.generate(hostnames:)`, and choose `WebSocketConfig.enabled(delay:)` or `.disabled`. Empty selections fail during configuration.
+
 ### Server binds in `Server.listen`
 
 Replace `try Server(...)` plus `await server.listen()` with

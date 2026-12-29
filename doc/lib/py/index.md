@@ -110,6 +110,29 @@ async def main():
 asyncio.run(main())
 ```
 
+## TLS and WebSocket fallback
+
+Clients trust system roots by default. To use a local server with a self-signed certificate,
+pin its SHA-256 fingerprints. The optional `host_name` sets the TLS SNI name.
+
+```python
+import moq
+
+async def local_server():
+    server = await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]))
+    trust = moq.ClientTrust.FINGERPRINTS(server.cert_fingerprints())
+    client = moq.Client(
+        f"https://{server.local_addr}",
+        tls=moq.ClientTls(trust=trust, host_name="localhost"),
+        websocket=moq.WebSocketConfig.DISABLED(),
+    )
+    return server, client
+```
+
+Run `server.serve()` concurrently with the client and close the server when finished.
+To load PEM files, pass `moq.ServerTls.FILES([moq.TlsKeyPair(cert="cert.pem", key="key.pem")])`.
+Omit `websocket` for the default fallback or set `moq.WebSocketConfig.ENABLED(delay=...)` to adjust QUIC's head start.
+
 ## Python specifics
 
 See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/lib/layers) for the shared API (`moq`, `moq.media`, `moq.json`, `moq.audio`, `moq.video`).

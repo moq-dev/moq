@@ -2,6 +2,8 @@
 
 ## 0.22 -> 0.23
 
+TLS and WebSocket configuration now use typed variants. Use `ClientTrustSystem`, `ClientTrustRoots`, `ClientTrustFingerprints`, or `ClientTrustInsecure`, pair client credentials in `TlsKeyPair`, choose `ServerTlsFiles` or `ServerTlsGenerate`, and choose `WebSocketConfigEnabled` or `WebSocketConfigDisabled`. Empty selections fail during configuration.
+
 `Server.listen(config)` now returns an already-bound server. Use `localAddr` immediately and
 `certFingerprints()` without handling an error.
 

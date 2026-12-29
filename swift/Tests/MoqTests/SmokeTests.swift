@@ -129,7 +129,7 @@ final class SmokeTests: XCTestCase {
     /// generated API. No network needed: we just instantiate a few types and
     /// exercise the cancel path.
     func testClientConstructsAndCancels() async throws {
-        let client = try Client(tls: ClientTls(roots: [], systemRoots: true, fingerprints: []))
+        let client = try Client(tls: ClientTls(trust: .system))
         client.cancel()
         do {
             _ = try await client.connect(to: "https://localhost:0/test")
@@ -150,12 +150,12 @@ final class SmokeTests: XCTestCase {
 
     /// Viewers are wired through the session; the moq-ffi tests cover how the estimate divides.
     func testViewersWatchUpdateAndTarget() async throws {
-        let server = try await Server.listen(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(bind: "127.0.0.1:0", tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
         let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
-        let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(insecure: true), once: true)
+        let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(trust: .insecure), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -197,7 +197,7 @@ final class SmokeTests: XCTestCase {
             }
         }
         do {
-            _ = try await Server.listen(bind: "not-an-address")
+            _ = try await Server.listen(bind: "not-an-address", tls: .generate(hostnames: ["localhost"]))
             XCTFail("expected Config")
         } catch MoqError.Config {}
     }
@@ -216,7 +216,8 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
             do {
-                _ = try await Server.listen(quic: QuicConfig(pingInterval: bad))
+                _ = try await Server.listen(
+                    tls: .generate(hostnames: ["localhost"]), quic: QuicConfig(pingInterval: bad))
                 XCTFail("expected Config for server ping interval \(bad)")
             } catch MoqError.Config {}
 
@@ -261,13 +262,13 @@ final class SmokeTests: XCTestCase {
     func testSessionAuthReadsTheGrant() async throws {
         let version = ["moq-lite-07"]
         let server = try await Server.listen(
-            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
         let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(insecure: true), once: true,
+            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(trust: .insecure), once: true,
             implementation: "app/1.0")
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
@@ -352,12 +353,12 @@ final class SmokeTests: XCTestCase {
     func testSessionCredentialLifecycle() async throws {
         let version = ["moq-lite-07"]
         let server = try await Server.listen(
-            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]))
         defer { server.cancel() }
         let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
-        let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
+        let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(trust: .insecure), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -409,14 +410,14 @@ final class SmokeTests: XCTestCase {
         let route = try published.route(path: "live")
         defer { route.cancel() }
         let server = try await Server.listen(
-            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]), publish: published)
+            bind: "127.0.0.1:0", versions: version, tls: .generate(hostnames: ["localhost"]), publish: published)
         defer { server.cancel() }
         let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let viewer = OriginProducer()
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true, consume: viewer)
+            bind: "127.0.0.1:0", versions: version, tls: ClientTls(trust: .insecure), once: true, consume: viewer)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
         guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
@@ -458,12 +459,12 @@ final class SmokeTests: XCTestCase {
     /// `cancel()` releases the listening socket before it returns, so the same
     /// address binds again with no retry.
     func testServerCloseReleasesPort() async throws {
-        let first = try await Server.listen(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        let first = try await Server.listen(bind: "127.0.0.1:0", tls: .generate(hostnames: ["localhost"]))
         let addr = first.localAddr
         first.cancel()
 
         // No retry: cancel() closed the socket, so this binds on the first try.
-        let second = try await Server.listen(bind: addr, tls: ServerTls(generate: ["localhost"]))
+        let second = try await Server.listen(bind: addr, tls: .generate(hostnames: ["localhost"]))
         let rebound = second.localAddr
         XCTAssertEqual(rebound, addr)
         second.cancel()

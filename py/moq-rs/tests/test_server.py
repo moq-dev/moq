@@ -41,7 +41,7 @@ async def test_server_client_roundtrip():
     async with await moq.Server.listen(
         "127.0.0.1:0",
         versions=["moq-lite-07"],
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         # Publish a broadcast on the server side.
@@ -69,7 +69,7 @@ async def test_server_client_roundtrip():
             # Connect a client and consume the broadcast.
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
                 versions=["moq-lite-07"],
                 implementation="test-app/1.0",
@@ -115,7 +115,7 @@ async def test_client_reconnects_and_resumes_announcements():
     origin = moq.OriginProducer()
     async with await moq.Server.listen(
         "127.0.0.1:0",
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         sessions: list = []
@@ -137,7 +137,7 @@ async def test_client_reconnects_and_resumes_announcements():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
                 # Fast retries so the test doesn't wait out the default backoff.
                 mode=moq.ReconnectMode.REDIAL(
@@ -203,10 +203,10 @@ async def test_failing_first_dial_fails_enter():
         host, port = silent.getsockname()
         client = moq.Client(
             f"https://{host}:{port}",
-            tls=moq.ClientTls(insecure=True),
+            tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
             bind="127.0.0.1:0",
             timeout=timedelta(milliseconds=100),
-            websocket=moq.WebSocketConfig(enabled=False),
+            websocket=moq.WebSocketConfig.DISABLED(),
         )
         with pytest.raises(moq.Error.Connect):
             async with client:
@@ -222,14 +222,14 @@ async def test_failing_first_dial_fails_enter():
 
 async def test_viewers_watch_update_and_target():
     """Viewers are wired through the session; the moq-ffi tests cover how the estimate divides."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         serve_task = asyncio.create_task(server.serve())
         try:
             # The body closes with code 0, so the clean exit's drain reports that clean close.
             with pytest.raises(moq.Error.Closed):
                 async with moq.Client(
                     f"https://{server.local_addr}",
-                    tls=moq.ClientTls(insecure=True),
+                    tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                     bind="127.0.0.1:0",
                     mode=moq.ReconnectMode.ONCE(),
                 ) as client:
@@ -264,11 +264,11 @@ async def test_viewers_watch_update_and_target():
 async def test_server_close_releases_port():
     """Exiting the context manager releases the listening socket before it
     returns, so the same address binds again with no retry."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         addr = server.local_addr
 
     # No retry: __aexit__ closed the socket, so this binds on the first try.
-    async with await moq.Server.listen(addr, tls_generate=["localhost"]) as rebound:
+    async with await moq.Server.listen(addr, tls=moq.ServerTls.GENERATE(["localhost"])) as rebound:
         assert rebound.local_addr == addr
 
 
@@ -305,7 +305,7 @@ async def test_serve_reaps_session_tasks(monkeypatch, fail_during_handshake):
     monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", errors.append)
     monkeypatch.setattr(moq.Server, "__aiter__", requests)
 
-    server = await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"])
+    server = await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]))
     try:
         await server.serve()
     finally:
@@ -317,7 +317,7 @@ async def test_serve_reaps_session_tasks(monkeypatch, fail_during_handshake):
 
 async def test_nested_enter_is_refused():
     """Entering a server or client that is already entered raises, leaving the outer context live."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         with pytest.raises(RuntimeError, match="already entered"):
             async with server:
                 pass
@@ -331,7 +331,7 @@ async def test_nested_enter_is_refused():
         accept = asyncio.create_task(accept_one())
         async with moq.Client(
             f"https://{server.local_addr}",
-            tls=moq.ClientTls(insecure=True),
+            tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
             bind="127.0.0.1:0",
             mode=moq.ReconnectMode.ONCE(),
         ) as client:
@@ -347,7 +347,7 @@ async def test_nested_enter_is_refused():
 
 async def test_server_request_close():
     """Connect raises an auth error when the server rejects its request as unauthorized."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
 
         async def reject_loop() -> None:
             async for request in server:
@@ -358,7 +358,8 @@ async def test_server_request_close():
             client = moq_ffi.MoqClient(
                 moq_ffi.MoqClientConfig(
                     bind="127.0.0.1:0",
-                    tls=moq_ffi.MoqClientTls(insecure=True),
+                    tls=moq_ffi.MoqClientTls(trust=moq.ClientTrust.INSECURE()),
+                    websocket=moq.WebSocketConfig.ENABLED(),
                     timeout=cast(Any, moq_ffi.MoqBound.DEFAULT()),
                     quic=moq_ffi.MoqQuicConfig(idle_timeout=cast(Any, moq_ffi.MoqBound.DEFAULT())),
                     origins=cast(Any, moq_ffi.MoqSessionOrigins.SEPARATE()),
@@ -379,7 +380,7 @@ async def test_server_request_close():
 
 async def test_client_websocket_fallback_options():
     """The fallback knobs reach the native client, and QUIC alone still connects."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         sessions: list = []
 
         async def accept_loop() -> None:
@@ -390,9 +391,9 @@ async def test_client_websocket_fallback_options():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
-                websocket=moq.WebSocketConfig(enabled=False, delay=timedelta(0)),
+                websocket=moq.WebSocketConfig.DISABLED(),
             ) as client:
                 assert client.session is not None
         finally:
@@ -404,14 +405,16 @@ async def test_client_websocket_fallback_options():
 
     # A negative duration fails on enter, where the native client is built.
     with pytest.raises(ValueError):
-        async with moq.Client("https://localhost", websocket=moq.WebSocketConfig(delay=timedelta(milliseconds=-1))):
+        async with moq.Client(
+            "https://localhost", websocket=moq.WebSocketConfig.ENABLED(delay=timedelta(milliseconds=-1))
+        ):
             pass
 
 
 async def test_client_connection_knobs():
     """Every connection knob reaches the native client, and the dial still connects."""
     assert moq.versions()
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         sessions: list = []
 
         async def accept_loop() -> None:
@@ -422,7 +425,9 @@ async def test_client_connection_knobs():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(fingerprints=server.cert_fingerprints(), host_name="localhost"),
+                tls=moq.ClientTls(
+                    trust=moq.ClientTrust.FINGERPRINTS(server.cert_fingerprints()), host_name="localhost"
+                ),
                 bind="127.0.0.1:0",
                 versions=moq.versions(),
                 timeout=timedelta(seconds=5),
@@ -435,7 +440,7 @@ async def test_client_connection_knobs():
                     congestion_control=moq.CongestionControl.cubic(),
                     keylog=False,
                 ),
-                websocket=moq.WebSocketConfig(enabled=False),
+                websocket=moq.WebSocketConfig.DISABLED(),
             ) as client:
                 assert client.session is not None
         finally:
@@ -457,23 +462,27 @@ async def test_invalid_config_fails_on_enter():
         async with moq.Client("https://localhost", versions=["moq-lite-99"]):
             pass
     with pytest.raises(moq.Error.Config):
-        async with await moq.Server.listen("not-an-address", tls_generate=["localhost"]):
+        async with await moq.Server.listen("not-an-address", tls=moq.ServerTls.GENERATE(["localhost"])):
             pass
 
 
 async def test_server_keylog_requires_sslkeylogfile(monkeypatch):
     """The QUIC config reaches the native server, which refuses keylog without SSLKEYLOGFILE."""
     monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=False)):
+    async with await moq.Server.listen(
+        "127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]), quic=moq.QuicConfig(keylog=False)
+    ):
         pass
     with pytest.raises(moq.Error.Config, match="SSLKEYLOGFILE"):
-        async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=True)):
+        async with await moq.Server.listen(
+            "127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]), quic=moq.QuicConfig(keylog=True)
+        ):
             pass
 
 
 async def test_cert_fingerprints_after_listen():
     """cert_fingerprints() returns hex SHA-256 once the server has bound."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         fps = server.cert_fingerprints()
         assert len(fps) == 1
         assert len(fps[0]) == 64
@@ -482,7 +491,7 @@ async def test_cert_fingerprints_after_listen():
 
 async def test_request_double_accept_returns_already_responded():
     """Calling accept() twice on the same request raises AlreadyResponded."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         sessions: list = []
 
         async def accept_once() -> None:
@@ -500,7 +509,7 @@ async def test_request_double_accept_returns_already_responded():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
             ):
                 await asyncio.wait_for(accept_task, timeout=5.0)
@@ -518,7 +527,7 @@ async def test_serve_helper_accepts_clients():
     origin = moq.OriginProducer()
     async with await moq.Server.listen(
         "127.0.0.1:0",
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         published = origin.route("via-serve")
@@ -528,7 +537,7 @@ async def test_serve_helper_accepts_clients():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
             ) as client:
                 async for announcement in routes(client.announced()):
@@ -548,7 +557,7 @@ async def test_broadcast_route_over_wire():
     origin = moq.OriginProducer()
     async with await moq.Server.listen(
         "127.0.0.1:0",
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         published = origin.route("with-route")
@@ -558,7 +567,7 @@ async def test_broadcast_route_over_wire():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
             ) as client:
                 async for announcement in routes(client.announced()):
@@ -584,7 +593,7 @@ async def test_a_minted_identity_pins_request_and_follow():
     async with await moq.Server.listen(
         "127.0.0.1:0",
         versions=versions,
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
     ) as server:
         published = origin.route("live")
@@ -593,7 +602,7 @@ async def test_a_minted_identity_pins_request_and_follow():
             async with moq.Client(
                 f"https://{server.local_addr}",
                 versions=versions,
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
             ) as client:
                 announced = client.announced()
@@ -625,7 +634,7 @@ async def test_client_context_keeps_the_body_error():
     """An error in the body survives the context manager, and the session is still
     cancelled. A live subscribed track never drains, so draining on the way out would
     wait out the deadline and replace the body's error with a delivery timeout."""
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    async with await moq.Server.listen("127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"])) as server:
         sessions: list = []
         reading: list = []
         accepted = asyncio.Event()
@@ -646,7 +655,7 @@ async def test_client_context_keeps_the_body_error():
             with pytest.raises(ZeroDivisionError):
                 async with moq.Client(
                     f"https://{server.local_addr}",
-                    tls=moq.ClientTls(insecure=True),
+                    tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                     bind="127.0.0.1:0",
                 ) as client:
                     # Held past the context manager, so the exit has to cancel it
@@ -702,7 +711,9 @@ async def _await_grant(session: moq.Session, want: moq.Grant) -> None:
 async def test_session_auth_reads_the_grant():
     """Both sides read the grant their peer gave them; a peer that verifies no tokens refuses one."""
     version = ["moq-lite-07"]
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
+    async with await moq.Server.listen(
+        "127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]), versions=version
+    ) as server:
         sessions: list = []
         accepted = asyncio.Event()
 
@@ -715,7 +726,7 @@ async def test_session_auth_reads_the_grant():
         try:
             async with moq.Client(
                 f"https://{server.local_addr}",
-                tls=moq.ClientTls(insecure=True),
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
                 bind="127.0.0.1:0",
                 versions=version,
                 tokens=["setup"],
@@ -773,7 +784,9 @@ async def test_session_auth_reads_the_grant():
 async def test_session_credential_lifecycle():
     """A credential is answered by the peer, names a route and a claim, and cancels."""
     version = ["moq-lite-07"]
-    async with await moq.Server.listen("127.0.0.1:0", tls_generate=["localhost"], versions=version) as server:
+    async with await moq.Server.listen(
+        "127.0.0.1:0", tls=moq.ServerTls.GENERATE(["localhost"]), versions=version
+    ) as server:
         sessions: list = []
 
         async def accept_loop() -> None:
@@ -783,7 +796,10 @@ async def test_session_credential_lifecycle():
         accept_task = asyncio.create_task(accept_loop())
         try:
             async with moq.Client(
-                f"https://{server.local_addr}", tls=moq.ClientTls(insecure=True), bind="127.0.0.1:0", versions=version
+                f"https://{server.local_addr}",
+                tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
+                bind="127.0.0.1:0",
+                versions=version,
             ) as client:
                 session = client.session
                 assert session is not None
@@ -829,12 +845,12 @@ async def test_proxy_origin_relays_between_sessions():
     async with await moq.Server.listen(
         "127.0.0.1:0",
         versions=versions,
-        tls_generate=["localhost"],
+        tls=moq.ServerTls.GENERATE(["localhost"]),
         origins=moq.SessionOrigins.SHARED(relay),
     ) as server:
         serve_task = asyncio.create_task(server.serve())
         url = f"https://{server.local_addr}"
-        tls = moq.ClientTls(insecure=True)
+        tls = moq.ClientTls(trust=moq.ClientTrust.INSECURE())
         try:
             async with (
                 moq.Client(url, versions=versions, tls=tls, bind="127.0.0.1:0") as publisher,

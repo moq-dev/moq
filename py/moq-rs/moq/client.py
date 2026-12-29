@@ -17,6 +17,7 @@ from moq_ffi import (
     MoqRedirect,
     MoqRestart,
     MoqSessionOrigins,
+    MoqWebSocketConfig,
     moq_idle_timeout_defaults,
     moq_versions,
 )
@@ -116,14 +117,16 @@ class Client:
         client = Client("https://relay.example.com", origins=SessionOrigins.SHARED(origin))
 
     The WebSocket fallback races QUIC for ``http(s)`` URLs after a 200 ms head start.
-    Pass ``websocket=WebSocketConfig(enabled=False)`` against a QUIC-only relay, or a
+    Pass ``websocket=WebSocketConfig.DISABLED()`` against a QUIC-only relay, or a
     ``delay`` to change the head start:
 
-        client = Client("https://relay.example.com", websocket=WebSocketConfig(delay=timedelta(milliseconds=50)))
+        fallback = WebSocketConfig.ENABLED(delay=timedelta(milliseconds=50))
+        client = Client("https://relay.example.com", websocket=fallback)
 
     For a relay that requires mTLS, pass a paired client certificate and key:
 
-        client = Client("https://relay.example.com", tls=ClientTls(cert="client.pem", key="client.key"))
+        identity = TlsKeyPair(cert="client.pem", key="client.key")
+        client = Client("https://relay.example.com", tls=ClientTls(identity=identity))
 
     Entering returns once the first session is established. It raises the first dial's
     error instead, such as ``moq.Error.Connect``, ``moq.Error.Refused``
@@ -167,7 +170,7 @@ class Client:
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
         quic: QuicConfig | None = None,
-        websocket: WebSocketConfig | None = None,
+        websocket: MoqWebSocketConfig | None = None,
         mode: MoqReconnectMode | None = None,
         healthy: timedelta | None = None,
         implementation: str | None = None,
@@ -183,7 +186,7 @@ class Client:
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
             quic=(quic or QuicConfig())._ffi(),
-            websocket=(websocket or WebSocketConfig())._ffi(),
+            websocket=WebSocketConfig.ENABLED() if websocket is None else websocket,
             mode=mode or ReconnectMode.REDIAL(),
             healthy=healthy,
             implementation=_implementation(implementation),
@@ -279,7 +282,7 @@ def connect(
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
     quic: QuicConfig | None = None,
-    websocket: WebSocketConfig | None = None,
+    websocket: MoqWebSocketConfig | None = None,
     mode: MoqReconnectMode | None = None,
     healthy: timedelta | None = None,
     implementation: str | None = None,

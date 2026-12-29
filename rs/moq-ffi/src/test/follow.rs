@@ -35,12 +35,11 @@ async fn follow_follows_a_minted_replacement() {
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -318,13 +317,12 @@ async fn a_minted_identity_pins_request_and_follow() {
 	let versions = vec!["moq-lite-06".to_string()];
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		versions: versions.clone(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();

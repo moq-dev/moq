@@ -11,11 +11,12 @@ fn accept_on_a_foreign_thread() {
 			let server = pollster::block_on(MoqServer::listen(MoqServerConfig {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],
-				tls: MoqServerTls {
-					generate: vec!["localhost".into()],
-					..Default::default()
+				tls: MoqServerTls::Generate {
+					hostnames: vec!["localhost".into()],
 				},
-				..Default::default()
+				quic: Default::default(),
+				origins: Default::default(),
+				implementation: None,
 			}))
 			.unwrap();
 			let addr = server.local_addr();
@@ -23,7 +24,7 @@ fn accept_on_a_foreign_thread() {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],
 				tls: crate::session::MoqClientTls {
-					insecure: true,
+					trust: crate::session::MoqClientTrust::Insecure,
 					..Default::default()
 				},
 				..Default::default()

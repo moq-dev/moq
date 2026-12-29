@@ -4,6 +4,8 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+The generated C records now use tagged TLS and WebSocket variants. Set `moq_client_config.tls.trust.tag` to a `MOQ_CLIENT_TRUST_*` value, pair identities in `moq_tls_key_pair`, choose `MOQ_SERVER_TLS_FILES` or `MOQ_SERVER_TLS_GENERATE`, and choose `MOQ_WEB_SOCKET_CONFIG_ENABLED` or `MOQ_WEB_SOCKET_CONFIG_DISABLED`. Empty selections fail during configuration.
+
 ### Server binds in its async constructor
 
 `moq_server_new` followed by `moq_server_listen` is now one asynchronous

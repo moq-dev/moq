@@ -5,6 +5,8 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+TLS and WebSocket configuration now use typed UniFFI variants. Construct `MoqClientTrust::System`, `Roots { roots, system }`, `Fingerprints { hashes }`, or `Insecure`, pair client credentials in `MoqTlsKeyPair`, choose `MoqServerTls::Files { certs }` or `Generate { hostnames }`, and choose `MoqWebSocketConfig::Enabled { delay }` or `Disabled`. Empty selections fail during configuration.
+
 ### Servers bind in the async constructor
 
 `MoqServer::new(config)` and `server.listen()` are replaced by

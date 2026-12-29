@@ -73,13 +73,12 @@ async fn datagram_connection(
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		versions: versions.clone(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();

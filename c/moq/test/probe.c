@@ -380,8 +380,9 @@ static void minted_identity(void)
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
 	server_config.versions.len = 1;
-	server_config.tls.generate.data = generate;
-	server_config.tls.generate.len = 1;
+	server_config.tls.tag = MOQ_SERVER_TLS_GENERATE;
+	server_config.tls.generate.hostnames.data = generate;
+	server_config.tls.generate.hostnames.len = 1;
 	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
 	server_config.origins.separate.publish = origin;
 	result listening = {0};
@@ -392,8 +393,10 @@ static void minted_identity(void)
 
 	moq_client_config client_config = moq_client_config_default();
 	CHECK(client_config.mode.tag == MOQ_RECONNECT_MODE_REDIAL);
+	CHECK(client_config.tls.trust.tag == MOQ_CLIENT_TRUST_SYSTEM);
+	CHECK(client_config.websocket.tag == MOQ_WEB_SOCKET_CONFIG_ENABLED);
 	CHECK(client_config.mode.redial.goaway.redirect == MOQ_REDIRECT_SAME_HOST);
-	client_config.tls.insecure = true;
+	client_config.tls.trust.tag = MOQ_CLIENT_TRUST_INSECURE;
 	client_config.versions = server_config.versions;
 	client_config.implementation = MOQ_IMPLEMENTATION;
 	moq_client *client = NULL;
@@ -625,8 +628,9 @@ int main(int argc, char **argv)
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions.data = versions;
 	server_config.versions.len = 1;
-	server_config.tls.generate.data = generate;
-	server_config.tls.generate.len = 1;
+	server_config.tls.tag = MOQ_SERVER_TLS_GENERATE;
+	server_config.tls.generate.hostnames.data = generate;
+	server_config.tls.generate.hostnames.len = 1;
 	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
 	server_config.origins.separate.publish = origin;
 	result listening = {0};
@@ -637,7 +641,7 @@ int main(int argc, char **argv)
 
 	/* Both halves of the handshake are pending at once, and complete on this thread. */
 	moq_client_config client_config = moq_client_config_default();
-	client_config.tls.insecure = true;
+	client_config.tls.trust.tag = MOQ_CLIENT_TRUST_INSECURE;
 	client_config.versions = server_config.versions;
 	const char *credentials[] = {"setup"};
 	client_config.tokens.data = credentials;
@@ -780,8 +784,7 @@ int main(int argc, char **argv)
 	moq_client_config retry_config = moq_client_config_default();
 	retry_config.timeout.tag = MOQ_BOUND_DURATION;
 	retry_config.timeout.duration.value = 100000000; /* 100ms */
-	retry_config.websocket.enabled.has_value = true;
-	retry_config.websocket.enabled.value = false;
+	retry_config.websocket.tag = MOQ_WEB_SOCKET_CONFIG_DISABLED;
 	moq_client *retrying = NULL;
 	ok(moq_client_new(&retry_config, &retrying), "client new");
 	result dialing = {0};

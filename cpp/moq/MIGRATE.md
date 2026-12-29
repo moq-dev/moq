@@ -2,6 +2,8 @@
 
 ## 0.22 -> 0.23
 
+TLS and WebSocket configuration now use generated tagged variants. Use `ClientTrust::kSystem`, `kRoots`, `kFingerprints`, or `kInsecure`, pair client credentials in `TlsKeyPair`, choose `ServerTls::kFiles` or `kGenerate`, and choose `WebSocketConfig::kEnabled` or `kDisabled`. Empty selections fail during configuration.
+
 ### Server binds in its async constructor
 
 `Server::init(config)` followed by `server->listen()` is now

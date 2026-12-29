@@ -17,7 +17,7 @@ use crate::json::{
 };
 use crate::media::*;
 use crate::session::{
-	MoqBackoff, MoqBound, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqSessionOrigins,
+	MoqBackoff, MoqBound, MoqClientTrust, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqSessionOrigins,
 	MoqWebSocketConfig, moq_client_defaults, moq_versions,
 };
 use crate::session::{MoqClient, MoqClientConfig, MoqClientTls, MoqSession};
@@ -144,16 +144,26 @@ where
 /// Trust any certificate, for dialing a server with a generated one.
 fn insecure_tls() -> MoqClientTls {
 	MoqClientTls {
-		insecure: true,
+		trust: MoqClientTrust::Insecure,
 		..Default::default()
 	}
 }
 
 /// A self-signed identity for `localhost`.
 fn localhost_tls() -> MoqServerTls {
-	MoqServerTls {
-		generate: vec!["localhost".into()],
-		..Default::default()
+	MoqServerTls::Generate {
+		hostnames: vec!["localhost".into()],
+	}
+}
+
+fn localhost_server() -> MoqServerConfig {
+	MoqServerConfig {
+		bind: None,
+		versions: Vec::new(),
+		tls: localhost_tls(),
+		quic: MoqQuicConfig::default(),
+		implementation: None,
+		origins: MoqSessionOrigins::default(),
 	}
 }
 
@@ -596,9 +606,8 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		versions: vec![version.into()],
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();

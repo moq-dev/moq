@@ -39,7 +39,7 @@ moq::SessionOrigins default_origins()
 
 moq::ServerConfig default_server_config()
 {
-	return moq::server_defaults();
+	return moq::server_defaults(moq::ServerTls::kGenerate{{"localhost"}});
 }
 
 [[noreturn]] void fail(const char *what, const moq::Error &error)
@@ -404,6 +404,8 @@ void audio_roundtrip()
 // Passed back as is, it pins request and follow; its text, parsed, names another identity.
 void minted_identity()
 {
+	CHECK(std::holds_alternative<moq::ClientTrust::kSystem>(moq::default_client_tls().trust.get_variant()));
+	CHECK(!std::get<moq::WebSocketConfig::kEnabled>(moq::default_websocket().get_variant()).delay);
 	CHECK(std::holds_alternative<moq::Error::kInvalidIdentity>(moq::Identity::parse("").error().get_variant()));
 
 	auto origin = moq::OriginProducer::init({});
@@ -412,13 +414,12 @@ void minted_identity()
 	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-06"};
-	server_config.tls.generate = {"localhost"};
 	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
 	auto server = ok(moq::Server::listen(server_config).get(), "lite-06 listen");
 	auto addr = server->local_addr();
 
 	auto client_config = moq::client_defaults();
-	client_config.tls.insecure = true;
+	client_config.tls.trust = moq::ClientTrust::kInsecure{};
 	client_config.versions = server_config.versions;
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "lite-06 client init");
@@ -554,7 +555,6 @@ int main(int argc, char **argv)
 	moq::ServerConfig server_config = default_server_config();
 	server_config.bind = "127.0.0.1:0";
 	server_config.versions = {"moq-lite-07"};
-	server_config.tls.generate = {"localhost"};
 	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
 	auto server = ok(moq::Server::listen(server_config).get(), "listen");
 	auto addr = server->local_addr();
@@ -562,7 +562,7 @@ int main(int argc, char **argv)
 	// Both halves of the handshake are futures, so they run concurrently while this
 	// thread blocks on one at a time.
 	auto client_config = moq::client_defaults();
-	client_config.tls.insecure = true;
+	client_config.tls.trust = moq::ClientTrust::kInsecure{};
 	client_config.versions = server_config.versions;
 	client_config.tokens = {"setup"};
 	client_config.implementation = moq::IMPLEMENTATION;

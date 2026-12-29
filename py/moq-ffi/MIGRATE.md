@@ -1,5 +1,9 @@
 # Migrating the Python moq-ffi package
 
+## 0.22 -> 0.23
+
+Generated Python bindings now use typed TLS and WebSocket variants. Regenerate bindings and use `MoqClientTrust.SYSTEM`, `ROOTS`, `FINGERPRINTS`, or `INSECURE`, paired `MoqTlsKeyPair(cert=..., key=...)`, `MoqServerTls.FILES` or `GENERATE`, and `MoqWebSocketConfig.ENABLED` or `DISABLED`. Empty selections fail during configuration.
+
 ## 0.4 -> 0.22
 
 ### Follow the core API migration guide

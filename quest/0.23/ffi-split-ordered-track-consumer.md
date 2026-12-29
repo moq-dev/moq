@@ -34,4 +34,3 @@ Public API: breaking in `moq-ffi` and all language wrappers (removes `next_group
 ## Related
 
 - [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) - keeps single-range `Subscription` and updates `moq-ffi` alongside the Rattle core cutover
-- [Replace flat TLS and WebSocket config records with typed enums in moq-ffi](/quest/0.23/ffi-typed-tls-and-websocket-config.md) - sibling `moq-ffi` anti-misuse cleanup

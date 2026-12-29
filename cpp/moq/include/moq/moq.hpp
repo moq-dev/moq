@@ -45,9 +45,17 @@ inline QuicConfig quic_defaults()
 			  std::nullopt, nullptr,         std::nullopt, std::nullopt};
 }
 
-inline ServerConfig server_defaults()
+inline ClientTls default_client_tls()
 {
-	return ServerConfig{std::nullopt, {}, {}, quic_defaults(), std::nullopt, default_origins()};
+	return ClientTls{ClientTrust(ClientTrust::kSystem{}), std::nullopt, std::nullopt};
+}
+inline WebSocketConfig default_websocket()
+{
+	return WebSocketConfig(WebSocketConfig::kEnabled{std::nullopt});
+}
+inline ServerConfig server_defaults(ServerTls tls)
+{
+	return ServerConfig{std::nullopt, {}, std::move(tls), quic_defaults(), std::nullopt, default_origins()};
 }
 
 // The value of a fallible call, or the Error that stopped it. tl::expected at every standard.

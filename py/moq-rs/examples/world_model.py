@@ -127,7 +127,9 @@ async def render(catalog: moq.media.CatalogProducer, video, timing, viewers: dic
 
 
 async def run(args: argparse.Namespace) -> None:
-    async with moq.Client(args.url, tls=moq.ClientTls(insecure=args.no_tls_verify)) as client:
+    async with moq.Client(
+        args.url, tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()) if args.no_tls_verify else None
+    ) as client:
         route = client.route(args.broadcast, hidden=True)
         catalog = moq.media.CatalogProducer(route.broadcast)
         rate = moq.video.FrameRate(numerator=FPS, denominator=1)

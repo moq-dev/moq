@@ -37,6 +37,9 @@ asyncio.run(main())
    Client
    connect
    ClientTls
+   ClientTrust
+   TlsKeyPair
+   ServerTls
    QuicConfig
    CongestionControl
    IdleTimeouts

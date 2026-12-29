@@ -18,8 +18,7 @@ async fn server_cert_fingerprints_available_after_listen() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -34,8 +33,7 @@ async fn server_cert_fingerprints_remain_available_after_cancel() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -50,8 +48,7 @@ async fn server_cancel_releases_the_bound_port() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -63,8 +60,7 @@ async fn server_cancel_releases_the_bound_port() {
 	std::net::UdpSocket::bind(&addr).expect("cancel should release the socket before it returns");
 	let rebound = MoqServer::listen(MoqServerConfig {
 		bind: Some(addr.clone()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.expect("the port should rebind immediately");
@@ -81,8 +77,7 @@ async fn server_drop_releases_the_bound_port() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -92,8 +87,7 @@ async fn server_drop_releases_the_bound_port() {
 		TIMEOUT,
 		MoqServer::listen(MoqServerConfig {
 			bind: Some(addr.clone()),
-			tls: localhost_tls(),
-			..Default::default()
+			..localhost_server()
 		}),
 	)
 	.await
@@ -111,8 +105,7 @@ async fn server_listen_dropped_mid_start_rebinds_immediately() {
 	let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 	let config = MoqServerConfig {
 		bind: Some(addr.to_string()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	};
 	let mut listen = Box::pin(MoqServer::listen(config.clone()));
 	let _ = listen
@@ -141,9 +134,8 @@ async fn server_cancel_releases_its_origins() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Shared { origin: origin.clone() },
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -175,8 +167,7 @@ async fn server_listen_retries_after_a_failed_bind() {
 	crate::ffi::start_host_clock();
 	let config = |bind: String| MoqServerConfig {
 		bind: Some(bind),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	};
 	let holder = MoqServer::listen(config("127.0.0.1:0".into())).await.unwrap();
 	let addr = holder.local_addr();
@@ -208,8 +199,7 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -268,8 +258,7 @@ async fn server_cancel_wakes_an_accept_queued_behind_an_unfreed_one() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -299,8 +288,7 @@ async fn request_double_respond_returns_already_responded() {
 
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -359,8 +347,7 @@ async fn request_per_session_publish_override() {
 	// The server's publish origin is empty; a per-request override is used instead.
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -428,8 +415,7 @@ async fn server_cert_fingerprints_during_accept_and_cancelled_after() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -468,12 +454,11 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		let captured = Arc::downgrade(&fresh);
 		let server = MoqServer::listen(MoqServerConfig {
 			bind: Some("127.0.0.1:0".into()),
-			tls: localhost_tls(),
 			origins: MoqSessionOrigins::Separate {
 				publish: Some(default_publish),
 				consume: Some(default_consume),
 			},
-			..Default::default()
+			..localhost_server()
 		})
 		.await
 		.unwrap();
@@ -551,8 +536,7 @@ async fn request_accept_cancelled_after_cancel() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();

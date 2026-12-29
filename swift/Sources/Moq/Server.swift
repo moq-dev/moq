@@ -11,8 +11,8 @@ public final class Server: Sendable {
     ///     `[::]:443`. DNS hostnames resolve at `listen()`.
     ///   - versions: Protocol versions to accept (`"moq-lite-03"`); empty accepts every
     ///     supported version.
-    ///   - tls: The served identity: PEM `cert`/`key` files, or hostnames to `generate`
-    ///     a self-signed certificate for (clients then pin `certFingerprints` or skip verification).
+    ///   - tls: The served identity, either `.files(certs:)` with paired PEM files or
+    ///     `.generate(hostnames:)` for a self-signed certificate.
     ///   - quic: QUIC tuning, such as each peer's inbound stream cap.
     ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
     ///     advertised in SETUP ahead of this package's.
@@ -22,7 +22,7 @@ public final class Server: Sendable {
     public static func listen(
         bind: String? = nil,
         versions: [String] = [],
-        tls: ServerTls = ServerTls(),
+        tls: ServerTls,
         quic: QuicConfig = QuicConfig(),
         implementation: String? = nil,
         publish: OriginProducer? = nil,

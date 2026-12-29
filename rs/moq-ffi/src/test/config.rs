@@ -25,8 +25,7 @@ async fn server_new_validates_the_config() {
 	let server = |bind: &str| {
 		MoqServer::listen(MoqServerConfig {
 			bind: Some(bind.into()),
-			tls: localhost_tls(),
-			..Default::default()
+			..localhost_server()
 		})
 	};
 	assert!(server("127.0.0.1:0").await.is_ok());
@@ -40,7 +39,7 @@ async fn server_new_validates_the_config() {
 
 	let version = MoqServer::listen(MoqServerConfig {
 		versions: vec!["moq-lite-99".into()],
-		..Default::default()
+		..localhost_server()
 	})
 	.await;
 	assert!(matches!(version, Err(MoqError::Config { .. })));
@@ -87,7 +86,12 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(quic.idle_timeout, Some(idle.quic));
 	assert_eq!(idle.qmux, Duration::from_secs(30));
 	assert_eq!(quic.ping_interval, unset.ping_interval);
-	assert_eq!(defaults.websocket.enabled, Some(true));
+	assert_eq!(
+		defaults.websocket,
+		MoqWebSocketConfig::Enabled {
+			delay: Some(moq_tokio::websocket::Config::default().resolve().delay)
+		}
+	);
 	let backoff = moq_tokio::connection::Backoff::default();
 	let crate::session::MoqReconnectMode::Redial {
 		backoff: configured, ..
@@ -112,7 +116,7 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	);
 
 	// The backend picks these, so there is no single value to report.
-	assert_eq!(defaults.tls.system_roots, None);
+	assert!(matches!(defaults.tls.trust, MoqClientTrust::System));
 	assert_eq!(defaults.quic.gso, None);
 	assert_eq!(defaults.quic.mtu_discovery, None);
 	assert_eq!(defaults.quic.congestion_control, None);
@@ -262,18 +266,15 @@ async fn client_new_validates_the_connection_knobs() {
 fn keylog_client(fingerprints: Vec<String>) -> Result<Arc<MoqClient>, MoqError> {
 	MoqClient::new(MoqClientConfig {
 		tls: MoqClientTls {
+			trust: MoqClientTrust::Fingerprints { hashes: fingerprints },
 			host_name: Some("localhost".into()),
-			fingerprints,
 			..Default::default()
 		},
 		quic: MoqQuicConfig {
 			keylog: Some(true),
 			..Default::default()
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			delay: None,
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 }
@@ -284,7 +285,10 @@ fn client_keylog_requires_sslkeylogfile() {
 	if !test_env::Env::without(&["SSLKEYLOGFILE"]).isolate() {
 		return;
 	}
-	assert!(matches!(keylog_client(Vec::new()), Err(MoqError::Config { .. })));
+	assert!(matches!(
+		keylog_client(vec!["00".repeat(32)]),
+		Err(MoqError::Config { .. })
+	));
 }
 
 /// `quic.keylog` writes the client's session secrets to the file `SSLKEYLOGFILE` names.
@@ -301,8 +305,7 @@ async fn client_keylog_writes_session_keys() {
 
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -341,4 +344,40 @@ async fn client_keylog_writes_session_keys() {
 	server_session.cancel(0);
 	client.cancel();
 	server.cancel();
+}
+
+#[tokio::test]
+async fn empty_tls_selections_never_fall_back_to_defaults() {
+	for trust in [
+		MoqClientTrust::Roots {
+			roots: vec![],
+			system: true,
+		},
+		MoqClientTrust::Roots {
+			roots: vec![],
+			system: false,
+		},
+		MoqClientTrust::Fingerprints { hashes: vec![] },
+	] {
+		let result = MoqClient::new(MoqClientConfig {
+			tls: MoqClientTls {
+				trust,
+				..Default::default()
+			},
+			..Default::default()
+		});
+		assert!(matches!(result, Err(MoqError::Config { .. })));
+	}
+	for tls in [
+		MoqServerTls::Files { certs: vec![] },
+		MoqServerTls::Generate { hostnames: vec![] },
+	] {
+		let result = MoqServer::listen(MoqServerConfig {
+			tls,
+			bind: Some("127.0.0.1:0".into()),
+			..localhost_server()
+		})
+		.await;
+		assert!(matches!(result, Err(MoqError::Config { .. })));
+	}
 }

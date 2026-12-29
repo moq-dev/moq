@@ -43,12 +43,11 @@ async fn server_client_run_end(version: &str) {
 	let server = MoqServer::listen(MoqServerConfig {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -255,9 +254,8 @@ async fn a_proxy_origin_relays_between_sessions() {
 	let server = MoqServer::listen(MoqServerConfig {
 		versions: vec![LITE_07.into()],
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Shared { origin: relay.clone() },
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -346,8 +344,7 @@ async fn server_client_roundtrip_auto_origin() {
 	// `MoqClientSession` are what drive publishing and subscribing.
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -439,8 +436,7 @@ async fn client_connects_with_every_knob_set() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -469,8 +465,10 @@ async fn client_connects_with_every_knob_set() {
 		race: Some(Duration::ZERO),
 		resolution_delay: Some(Duration::ZERO),
 		tls: MoqClientTls {
+			trust: MoqClientTrust::Fingerprints {
+				hashes: server.cert_fingerprints(),
+			},
 			host_name: Some("localhost".into()),
-			fingerprints: server.cert_fingerprints(),
 			..Default::default()
 		},
 		quic: MoqQuicConfig {
@@ -485,10 +483,7 @@ async fn client_connects_with_every_knob_set() {
 			qlog: None,
 			keylog: Some(false),
 		},
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			delay: None,
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();
@@ -537,10 +532,7 @@ async fn connect_names_a_failing_first_dial() {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
 		timeout: MoqBound::Duration { value: DIAL },
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			..Default::default()
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();
@@ -564,8 +556,7 @@ async fn a_pending_connect_blocks_no_other_on_its_client() {
 	let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -573,10 +564,7 @@ async fn a_pending_connect_blocks_no_other_on_its_client() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			..Default::default()
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();
@@ -629,9 +617,8 @@ async fn session_transport_reports_websocket_fallback() {
 	let mut listener = config.init_streams().unwrap().listen().await.unwrap();
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
-		websocket: MoqWebSocketConfig {
+		websocket: MoqWebSocketConfig::Enabled {
 			delay: Some(Duration::ZERO),
-			..Default::default()
 		},
 		mode: crate::session::MoqReconnectMode::Once,
 		..Default::default()
@@ -659,8 +646,7 @@ async fn session_state_reports_an_accepted_session() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -668,10 +654,7 @@ async fn session_state_reports_an_accepted_session() {
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			..Default::default()
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		mode: crate::session::redial_mode(fast_backoff()),
 		..Default::default()
 	})
@@ -754,12 +737,11 @@ async fn client_reconnects_and_resumes_announcements() {
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -896,8 +878,7 @@ async fn one_shot_client_close_surfaces_through_closed() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -953,8 +934,7 @@ async fn rejected_session_fails_the_connect() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -1024,8 +1004,7 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -1116,8 +1095,7 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 async fn one_shot_peers() -> (Arc<MoqSession>, Arc<MoqSession>, Arc<MoqServer>) {
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -1200,10 +1178,7 @@ async fn cancelling_the_client_aborts_its_first_dial() {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
 		mode: crate::session::MoqReconnectMode::Once,
-		websocket: MoqWebSocketConfig {
-			enabled: Some(false),
-			delay: None,
-		},
+		websocket: MoqWebSocketConfig::Disabled,
 		..Default::default()
 	})
 	.unwrap();

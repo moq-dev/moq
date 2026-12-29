@@ -41,6 +41,8 @@ held = asyncio.run(use())
 if (pid := os.fork()) == 0:
     refused(lambda: moq_ffi.MoqClient(moq_ffi.MoqClientConfig(
         timeout=moq_ffi.MoqBound.DEFAULT(),
+        tls=moq_ffi.MoqClientTls(trust=moq_ffi.MoqClientTrust.SYSTEM()),
+        websocket=moq_ffi.MoqWebSocketConfig.ENABLED(delay=None),
         quic=moq_ffi.MoqQuicConfig(idle_timeout=moq_ffi.MoqBound.DEFAULT()),
         origins=moq_ffi.MoqSessionOrigins.SEPARATE(),
         mode=moq_ffi.MoqReconnectMode.ONCE(),

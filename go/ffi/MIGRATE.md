@@ -2,6 +2,8 @@
 
 ## 0.22 -> 0.23
 
+Generated Go bindings now use typed TLS and WebSocket variants. Regenerate bindings and use `MoqClientTrustSystem`, `MoqClientTrustRoots`, `MoqClientTrustFingerprints`, or `MoqClientTrustInsecure`, paired `MoqTlsKeyPair`, `MoqServerTlsFiles` or `MoqServerTlsGenerate`, and `MoqWebSocketConfigEnabled` or `MoqWebSocketConfigDisabled`. Empty selections fail during configuration.
+
 `MoqServer` is created with `MoqServerListen(ctx, config)`. The returned server is already
 bound, so use `LocalAddr()` and `CertFingerprints()` synchronously.
 

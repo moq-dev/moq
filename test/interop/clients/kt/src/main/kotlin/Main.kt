@@ -250,11 +250,11 @@ fun main(argv: Array<String>) = runBlocking {
     require(ack == null || argv.first() == "publish")
     val config =
         ClientConfig(
-            tls = ClientTls(insecure = true),
+            tls = ClientTls(uniffi.moq.MoqClientTrust.Insecure),
             versions = listOfNotNull(args["--version"]),
             websocket =
-                if (frames != null || ack != null) WebSocketConfig(enabled = false)
-                else WebSocketConfig(),
+                if (frames != null || ack != null) uniffi.moq.MoqWebSocketConfig.Disabled
+                else uniffi.moq.MoqWebSocketConfig.Enabled(),
         )
     logLevel("warn")
     withTimeout(timeout) { Moq.connect(args.getValue("--url"), config) }

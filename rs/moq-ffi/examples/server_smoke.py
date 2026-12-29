@@ -29,7 +29,7 @@ async def main() -> int:
     server = await moq.MoqServer.listen(
         moq.MoqServerConfig(
             bind="127.0.0.1:0",
-            tls=moq.MoqServerTls(generate=["localhost"]),
+            tls=moq.MoqServerTls.GENERATE(hostnames=["localhost"]),
             quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
             origins=moq.MoqSessionOrigins.SEPARATE(),
         )
@@ -48,7 +48,8 @@ async def main() -> int:
     client = moq.MoqClient(
         moq.MoqClientConfig(
             bind="127.0.0.1:0",
-            tls=moq.MoqClientTls(insecure=True),
+            tls=moq.MoqClientTls(trust=moq.MoqClientTrust.FINGERPRINTS(hashes=server.cert_fingerprints())),
+            websocket=moq.MoqWebSocketConfig.ENABLED(delay=None),
             timeout=moq.MoqBound.DEFAULT(),
             quic=moq.MoqQuicConfig(idle_timeout=moq.MoqBound.DEFAULT()),
             mode=moq.MoqReconnectMode.ONCE(),

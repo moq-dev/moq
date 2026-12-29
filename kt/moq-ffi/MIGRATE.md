@@ -1,5 +1,9 @@
 # Migrating the Kotlin moq-ffi package
 
+## 0.22 -> 0.23
+
+Generated Kotlin bindings now use typed TLS and WebSocket variants. Regenerate bindings and use `MoqClientTrust.System`, `Roots`, `Fingerprints`, or `Insecure`, paired `MoqTlsKeyPair`, `MoqServerTls.Files` or `Generate`, and `MoqWebSocketConfig.Enabled` or `Disabled`. Empty selections fail during configuration.
+
 ## 0.4 -> 0.22
 
 ### Published on maven.moq.dev ([#9905](https://github.com/moq-dev/moq/pull/9905))

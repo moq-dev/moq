@@ -305,7 +305,7 @@ func TestDialWebSocketOptions(t *testing.T) {
 	url := "https://" + r.addr
 	client, err := moq.Dial(ctx, url, moq.ClientConfig{
 		TLS:       moq.ClientTLS{Insecure: true},
-		WebSocket: moq.WebSocketConfig{Enabled: ptr(false), Delay: ptr(time.Duration(0))},
+		WebSocket: moq.WebSocketConfig{Enabled: ptr(false)},
 	})
 	if err != nil {
 		t.Fatal(err)

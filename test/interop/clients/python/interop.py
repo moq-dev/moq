@@ -81,9 +81,9 @@ def _client(url: str, version: str | None, finish: bool) -> moq.Client:
     # WebSocket fallback that won a slow race would open a second session.
     return moq.Client(
         url,
-        tls=moq.ClientTls(insecure=True),
+        tls=moq.ClientTls(trust=moq.ClientTrust.INSECURE()),
         versions=[] if version is None else [version],
-        websocket=moq.WebSocketConfig(enabled=False) if finish else None,
+        websocket=moq.WebSocketConfig.DISABLED() if finish else None,
     )
 
 

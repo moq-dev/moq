@@ -50,12 +50,11 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
 			publish: Some(server_origin.clone()),
 			consume: None,
 		},
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();
@@ -541,8 +540,7 @@ async fn shutdown_after_cancel_reports_the_cancel() {
 	crate::ffi::start_host_clock();
 	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
-		tls: localhost_tls(),
-		..Default::default()
+		..localhost_server()
 	})
 	.await
 	.unwrap();

@@ -4,6 +4,8 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+TLS and WebSocket configuration now use typed constructors. Use `ClientTrust.SYSTEM()`, `ROOTS(...)`, `FINGERPRINTS(...)`, or `INSECURE()`, pair client credentials in `TlsKeyPair(cert=..., key=...)`, choose `ServerTls.FILES(...)` or `GENERATE(...)`, and choose `WebSocketConfig.ENABLED(...)` or `DISABLED()`. Empty selections fail during configuration.
+
 ### Servers bind in `Server.listen`
 
 Replace `Server(...)` plus an async context entry with `await Server.listen(...)`. The returned

@@ -104,6 +104,8 @@ extension MoqFFI.MoqBackoff {
 
 /// Certificate trust and the mTLS identity for a `Client`.
 public typealias ClientTls = MoqFFI.MoqClientTls
+public typealias ClientTrust = MoqFFI.MoqClientTrust
+public typealias TlsKeyPair = MoqFFI.MoqTlsKeyPair
 
 /// The served TLS identity for a `Server`: PEM files or generated hostnames.
 public typealias ServerTls = MoqFFI.MoqServerTls

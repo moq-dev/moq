@@ -215,6 +215,41 @@ type WebSocketConfig struct {
 	Delay *time.Duration
 }
 
+// The Go wrapper keeps its existing fields. Reject combinations that would
+// discard trust material or change the set of trusted roots.
+func (t ClientTLS) ffi() (ffi.MoqClientTls, error) {
+	var tls ffi.MoqClientTls
+	system := t.SystemRoots != nil && *t.SystemRoots
+	switch {
+	case t.Insecure:
+		if len(t.Roots) > 0 || len(t.Fingerprints) > 0 || system {
+			return tls, ffi.NewMoqErrorConfig("insecure TLS conflicts with certificate trust settings")
+		}
+		tls.Trust = ffi.MoqClientTrustInsecure{}
+	case len(t.Fingerprints) > 0:
+		if len(t.Roots) > 0 || system {
+			return tls, ffi.NewMoqErrorConfig("TLS fingerprints conflict with trusted roots")
+		}
+		tls.Trust = ffi.MoqClientTrustFingerprints{Hashes: t.Fingerprints}
+	case len(t.Roots) > 0:
+		tls.Trust = ffi.MoqClientTrustRoots{Roots: t.Roots, System: system}
+	case t.SystemRoots != nil && !system:
+		return tls, ffi.NewMoqErrorConfig("TLS has no trusted roots")
+	default:
+		tls.Trust = ffi.MoqClientTrustSystem{}
+	}
+	if (t.Cert == "") != (t.Key == "") {
+		return tls, ffi.NewMoqErrorConfig("TLS requires both cert and key")
+	}
+	if t.Cert != "" {
+		tls.Identity = &ffi.MoqTlsKeyPair{Cert: t.Cert, Key: t.Key}
+	}
+	if t.HostName != "" {
+		tls.HostName = &t.HostName
+	}
+	return tls, nil
+}
+
 func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 	backoff, err := c.Backoff.ffi()
 	if err != nil {
@@ -256,6 +291,17 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 	if c.Once {
 		mode = ffi.MoqReconnectModeOnce{}
 	}
+	tls, err := c.TLS.ffi()
+	if err != nil {
+		return ffi.MoqClientConfig{}, err
+	}
+	var websocket ffi.MoqWebSocketConfig = ffi.MoqWebSocketConfigEnabled{Delay: c.WebSocket.Delay}
+	if c.WebSocket.Enabled != nil && !*c.WebSocket.Enabled {
+		if c.WebSocket.Delay != nil {
+			return ffi.MoqClientConfig{}, ffi.NewMoqErrorConfig("disabled WebSocket cannot have a delay")
+		}
+		websocket = ffi.MoqWebSocketConfigDisabled{}
+	}
 	cfg := ffi.MoqClientConfig{
 		Bind:            str(c.Bind),
 		Versions:        c.Versions,
@@ -263,20 +309,12 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Timeout:         timeout,
 		Race:            c.Race,
 		ResolutionDelay: c.ResolutionDelay,
-		Tls: ffi.MoqClientTls{
-			Insecure:     c.TLS.Insecure,
-			Roots:        c.TLS.Roots,
-			SystemRoots:  c.TLS.SystemRoots,
-			Fingerprints: c.TLS.Fingerprints,
-			Cert:         str(c.TLS.Cert),
-			Key:          str(c.TLS.Key),
-			HostName:     str(c.TLS.HostName),
-		},
-		Quic:           quic,
-		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
-		Mode:           mode,
-		Implementation: productTokens(c.Implementation),
-		Origins:        sessionOrigins(c.Publish, c.Consume),
+		Tls:             tls,
+		Quic:            quic,
+		Websocket:       websocket,
+		Mode:            mode,
+		Implementation:  productTokens(c.Implementation),
+		Origins:         sessionOrigins(c.Publish, c.Consume),
 	}
 	return cfg, nil
 }

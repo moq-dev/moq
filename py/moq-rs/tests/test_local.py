@@ -833,9 +833,9 @@ def test_backoff_keeps_its_positional_timeout():
 async def test_string_sequences_refuse_a_bare_string():
     """A bare str would split into characters, so the config refuses it up front."""
     with pytest.raises(TypeError, match="roots"):
-        moq.Client("https://localhost:4443", tls=moq.ClientTls(roots="ca.pem"))
+        moq.Client("https://localhost:4443", tls=moq.ClientTls(trust=moq.ClientTrust.ROOTS("ca.pem")))
     with pytest.raises(TypeError, match="versions"):
-        await moq.Server.listen(versions="moq-lite-03")
+        await moq.Server.listen(tls=moq.ServerTls.GENERATE(["localhost"]), versions="moq-lite-03")
 
 
 async def test_fetch_group_and_serve_dynamic_miss():
@@ -1364,10 +1364,9 @@ def test_public_api_exports():
     assert isinstance(moq.connect("https://example.com"), moq.Client)
     client = moq.connect(
         "https://example.com",
-        tls=moq.ClientTls(roots=["root.pem"], fingerprints=["abc123"]),
+        tls=moq.ClientTls(trust=moq.ClientTrust.ROOTS(["root.pem"])),
     )
-    assert client._config.tls.roots == ["root.pem"]
-    assert client._config.tls.fingerprints == ["abc123"]
+    assert client._config.tls.trust == moq.ClientTrust.ROOTS(["root.pem"], system=False)
 
 
 def test_client_tokens_reach_the_config():

@@ -34,7 +34,7 @@ import dev.moq.*
 import dev.moq.media.*
 
 // Subscribe. The Flow is live, so run it in its own coroutine.
-Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(roots = listOf("ca.pem")))) { moq ->
+Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(ClientTrustRoots(listOf("ca.pem"), system = false)))) { moq ->
     moq.announced(AnnounceConfig(prefix = "live")).updates().collect { event ->
         // A path stays present across publisher restarts: hold moq.follow(path) to be handed
         // each new run, or null once it goes offline.

@@ -127,7 +127,7 @@ internal object ExitDuringContinuation {
                 MoqServer.listen(
                     MoqServerConfig(
                         bind = "127.0.0.1:0",
-                        tls = MoqServerTls(generate = listOf("localhost")),
+                        tls = MoqServerTls.Generate(listOf("localhost")),
                         quic = MoqQuicConfig(idleTimeout = MoqBound.Default),
                         origins = MoqSessionOrigins.Separate(),
                     )
@@ -157,10 +157,11 @@ internal object ExitDuringContinuation {
                 MoqClient(
                     MoqClientConfig(
                         bind = "127.0.0.1:0",
-                        tls = MoqClientTls(insecure = true),
+                        tls = MoqClientTls(MoqClientTrust.Insecure),
                         mode = MoqReconnectMode.Once,
                         timeout = MoqBound.Default,
                         quic = MoqQuicConfig(idleTimeout = MoqBound.Default),
+                        websocket = MoqWebSocketConfig.Enabled(),
                         origins = MoqSessionOrigins.Separate(),
                     )
                 )
