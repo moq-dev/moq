@@ -20,7 +20,7 @@ case "$mode" in
         ;;
 esac
 
-crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases)
+crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite08_cases)
 snek fetch "${crates[@]}"
 # Runs Cargo in each crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
 translated() {

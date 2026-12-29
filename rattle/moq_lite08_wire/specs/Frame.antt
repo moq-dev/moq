@@ -1,0 +1,67 @@
+-- The bytes of GROUP, and of the frames that follow it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.moq_coding.specs use Fits, Form, OptionFits, flag, is_some, optional, varint
+from Rattle.moq_lite08_wire.specs.Fields use IsExt, IsPrev, ext, prev
+from Rattle.moq_lite08_wire.types use frame-End as End, frame-Group as Group, frame-Head as Head, frame-Shape as Shape
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub group : Group → Form → List ℕ
+group it form =
+    varint form it.id ++ (varint form it.key ++ (prev form it.prev ++ (varint form it.first ++ (flag it.has_ext ∷ []))))
+
+abbrev pub IsGroup : Group → Form → Type 0
+IsGroup it form = Fits form it.id × Fits form it.key × IsPrev form it.key it.prev × Fits form it.first
+
+-- ---- Frames
+
+abbrev pub IsSize : Option ℕ → Type 0
+IsSize none = Unit {0}
+IsSize (some size) = size ≤ 0x2000000
+
+abbrev pub unless : Bool → Bool → Bool
+unless this that = cond that false this
+
+abbrev pub HasShape : Shape → Bool → Head → Type 0
+HasShape shape is_first it =
+    (is_some it.delta ≡ unless shape.timed is_first) × (is_some it.inflated ≡ unless shape.deflate shape.timing)
+    × (is_some it.ext ≡ shape.has_ext) × (it.len ≤ 0x2000000) × IsSize it.inflated × (shape.timing ≡ true → it.len ≡ 0)
+
+abbrev pub head : Form → Head → List ℕ
+head form it = varint form (it.len + 2) ++ (optional form it.delta ++ (optional form it.inflated ++ ext form it.ext))
+
+abbrev pub IsHead : Form → Shape → Bool → Head → Type 0
+IsHead form shape is_first it =
+    HasShape shape is_first it × Fits form (it.len + 2) × OptionFits form it.delta × OptionFits form it.inflated
+    × IsExt form 65536 it.ext
+
+-- ---- Ends
+
+abbrev pub ending_kind : End → ℕ
+ending_kind End.Incomplete = 0
+ending_kind End.Implicit = 1
+ending_kind (End.At _) = 2
+
+abbrev pub ending_delta : End → Option ℕ
+ending_delta End.Incomplete = none
+ending_delta End.Implicit = none
+ending_delta (End.At delta) = some delta
+
+abbrev pub fetched_end : Form → End → List ℕ
+fetched_end form it = varint form 0 ++ (ending_kind it ∷ optional form (ending_delta it))
+
+abbrev pub IsFetchedEnd : Form → End → Type 0
+IsFetchedEnd form it = Fits form 0 × OptionFits form (ending_delta it)
+
+abbrev pub group_end : Form → End → List ℕ
+group_end form End.Implicit = varint form 0
+group_end form (End.At delta) = varint form 1 ++ varint form delta
+group_end form End.Incomplete = []
+
+abbrev pub IsGroupEnd : Form → End → Type 0
+IsGroupEnd form End.Implicit = Fits form 0
+IsGroupEnd form (End.At delta) = Fits form 1 × Fits form delta
+IsGroupEnd form End.Incomplete = ⊥

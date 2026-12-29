@@ -1,0 +1,757 @@
+//! What a peer gets of a live track: the groups of its subscription.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use kio::clock::Instant;
+use live_track::frame::Frame;
+use live_track::id::{self, Id};
+use live_track::reader::{Cursor, Next, Reader};
+use live_track::ring::{End, TrackEnd};
+use live_track::timing::{self, Timing};
+use live_track::track::{self, LiveTrack};
+use moq_coding::StreamError;
+use moq_coding::coding::Encoder;
+use moq_lite08_wire::frame::{self, Head};
+use moq_lite08_wire::subscribe::{Start, Subscribe, SubscribeAnswer, SubscribeOk, SubscribeUpdate};
+use moq_lite08_wire::{FORM, Message, Order, Prev, encode, stream};
+use route_node::{Permit, RouteNode};
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Dropped, Drops, Line, Status};
+
+use crate::facts::{Facts, millis};
+use crate::gate::Pass;
+use crate::session::varint;
+use crate::transport::{Half, Open, Rank, Streams, Transport};
+
+/// The most groups that are on their way to one subscriber at a time. One that is slower than that misses some.
+const MAX_SENDING: usize = 256;
+
+/// What became of a step.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Served {
+    /// It got on, and there may be more to do.
+    Again,
+    /// There is nothing to send, or the transport is full.
+    Pending,
+    /// All is said. [Close](Serve::close) it.
+    Over,
+}
+
+/// Where the groups come from.
+#[derive(Clone, Copy, Drop)]
+pub enum Source<'a> {
+    Line(&'a Line),
+    /// Only when the frames are. `live_key` is as [`Line::live_key`] says it.
+    Timing { track: &'a Timing, live_key: Option<Option<u64>>, drops: &'a Drops, is_failed: bool },
+}
+
+/// What there is of a track.
+#[derive(Clone, Copy, Drop)]
+pub struct View<'a> {
+    /// `None` until someone said it.
+    pub facts: Option<&'a Facts>,
+    pub source: Source<'a>,
+    /// One more than the last group's key, or 0, once the track ended.
+    pub track_end: Option<u64>,
+}
+
+/// What a group has next.
+#[derive(Drop)]
+enum Got<'a> {
+    Frame { ts: u64, frame: Option<&'a Frame> },
+    End(End),
+    Skipped,
+    Gone(StreamError),
+    Pending,
+}
+
+impl<'a> View<'a> {
+    fn live_key(&self) -> Option<Option<u64>> {
+        match self.source {
+            Source::Line(line) => line.live_key(),
+            Source::Timing { live_key, .. } => live_key,
+        }
+    }
+
+    fn track(&self) -> Option<&'a LiveTrack> {
+        match self.source {
+            Source::Line(line) => line.track(),
+            Source::Timing { .. } => None,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        match self.source {
+            Source::Line(line) => line.status() == Status::Failed,
+            Source::Timing { is_failed, .. } => is_failed,
+        }
+    }
+
+    /// Where its drops begin for a new subscriber.
+    fn drops(&self) -> u64 {
+        match self.source {
+            Source::Line(line) => line.drops(),
+            Source::Timing { drops, .. } => drops.start(),
+        }
+    }
+
+    fn next_drop(&self, at: &mut u64) -> Option<Dropped> {
+        match self.source {
+            Source::Line(line) => line.next_drop(at),
+            Source::Timing { drops, .. } => drops.next(at),
+        }
+    }
+
+    fn next_group(&self, reader: &mut Reader, now: Instant) -> Next {
+        match self.source {
+            Source::Line(line) => match line.track() {
+                Some(track) => track.next_group(reader, now),
+                None => Next::Pending,
+            },
+            Source::Timing { track, .. } => track.next_group(reader, now),
+        }
+    }
+
+    fn next_frame(&self, key: u64, index: u64, now: Instant, max_delay: Option<u64>) -> Got<'a> {
+        let mut cursor = Cursor::new(key, index);
+        let max_delay = millis(max_delay);
+        match self.source {
+            Source::Line(line) => {
+                let Some(track) = line.track() else { return Got::Pending };
+                match track.next_frame(&mut cursor, now, max_delay) {
+                    track::Step::Frame { frame, .. } => Got::Frame { ts: frame.ts, frame: Some(frame) },
+                    track::Step::End(end) => Got::End(end),
+                    track::Step::Skipped => Got::Skipped,
+                    track::Step::Evicted { .. } => Got::Gone(StreamError::Evicted),
+                    track::Step::Stale => Got::Gone(StreamError::Old),
+                    track::Step::Pending => Got::Pending,
+                }
+            }
+            Source::Timing { track, .. } => match track.next_frame(&mut cursor, now, max_delay) {
+                timing::Step::Frame { delta, .. } => Got::Frame { ts: key.saturating_add(delta), frame: None },
+                timing::Step::End(end) => Got::End(end),
+                timing::Step::Skipped => Got::Skipped,
+                timing::Step::Evicted { .. } => Got::Gone(StreamError::Evicted),
+                timing::Step::Stale => Got::Gone(StreamError::Old),
+                timing::Step::Pending => Got::Pending,
+            },
+        }
+    }
+}
+
+pub(crate) fn wire_prev(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+/// The rank of a group for a subscriber that wants the groups in this order.
+pub(crate) fn rank(subscriber: i8, publisher: u8, order: Order, key: u64) -> Rank {
+    let group = match order {
+        Order::Ascending => u64::MAX - key,
+        Order::Descending => key,
+    };
+    Rank { subscriber, publisher, group }
+}
+
+/// Writes a message, or nothing if a peer would refuse it.
+pub(crate) fn say<'a, M: Message<'a>, T: Transport>(half: &Half, msg: &M, out: &mut T) -> bool {
+    let mut w = Encoder::new(Vec::new(), FORM);
+    if encode(msg, &mut w).is_err() {
+        return false;
+    }
+    half.write(&w.finish(), out);
+    true
+}
+
+/// How far the frame is that is being written.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct At {
+    /// The index of the next frame.
+    pub(crate) next: u64,
+    /// How many pieces of it went already, once what comes before them did.
+    pub(crate) piece: Option<usize>,
+    /// The timestamp of the last frame, or the group's key before there is one.
+    pub(crate) ts: u64,
+}
+
+impl At {
+    pub(crate) fn new(key: u64, next: u64) -> At {
+        At { next, piece: None, ts: key }
+    }
+
+    /// Writes what comes before a payload. False if a peer would refuse the frame.
+    pub(crate) fn head<T: Transport>(
+        &mut self,
+        _pass: &Pass<'_>,
+        shape: frame::Shape,
+        ts: u64,
+        len: u64,
+        inflated: Option<u32>,
+        ext: Option<&[u8]>,
+        half: &Half,
+        out: &mut T,
+    ) -> bool {
+        let is_first = self.next == 0;
+        let Some(delta) = ts.checked_sub(self.ts) else { return false };
+        if ext.is_some() && !shape.has_ext && !shape.timing {
+            // It was said that none has one.
+            return false;
+        }
+        let head = Head {
+            len: if shape.timing { 0 } else { len },
+            delta: if shape.timed && !is_first { Some(delta) } else { None },
+            inflated: match inflated {
+                Some(size) if shape.deflate && !shape.timing => Some(size as u64),
+                _ => None,
+            },
+            // Each frame of a group has one or none does.
+            ext: if shape.has_ext { Some(ext.unwrap_or(&[])) } else { None },
+        };
+        let mut w = Encoder::new(Vec::new(), FORM);
+        if head.write(shape, is_first, &mut w).is_err() {
+            return false;
+        }
+        half.write(&w.finish(), out);
+        self.ts = ts;
+        self.piece = Some(0);
+        true
+    }
+
+    /// Writes one piece of a payload just as it came. `piece` is the one that is next, and without one the frame is over.
+    pub(crate) fn piece<T: Transport>(
+        &mut self,
+        _pass: &Pass<'_>,
+        piece: Option<&SliceRef>,
+        half: &Half,
+        slab: &StreamSlab,
+        out: &mut T,
+    ) {
+        let Some(piece) = piece else {
+            self.piece = None;
+            self.next = self.next.saturating_add(1);
+            return;
+        };
+        if let Some(bytes) = slab.get(piece) {
+            half.write(bytes, out);
+        }
+        self.piece = Some(self.piece.unwrap_or(0).saturating_add(1));
+    }
+
+    /// Writes the end of a group, unless a FIN says it. False if a peer would refuse it.
+    pub(crate) fn end<T: Transport>(
+        &self,
+        _pass: &Pass<'_>,
+        end: Option<Option<u64>>,
+        is_fetched: bool,
+        half: &Half,
+        out: &mut T,
+    ) -> bool {
+        let end = match end {
+            None => frame::End::Incomplete,
+            Some(None) => frame::End::Implicit,
+            Some(Some(ts)) => match ts.checked_sub(self.ts) {
+                Some(delta) => frame::End::At(delta),
+                None => return false,
+            },
+        };
+        let mut w = Encoder::new(Vec::new(), FORM);
+        let is_written = match (is_fetched, end) {
+            (true, _) => end.write_fetched(&mut w).is_ok(),
+            (false, frame::End::Incomplete) => return true,
+            (false, _) => end.write(&mut w).is_ok(),
+        };
+        if is_written {
+            half.write(&w.finish(), out);
+        }
+        is_written
+    }
+}
+
+/// Whether a group's stream says that its frames have an `ext`, given that of the first one. Those of a track with an `ext` may
+/// have one later on, and an empty one stands for none.
+pub(crate) fn has_ext(first: Option<&SliceRef>, facts: Option<&Facts>) -> bool {
+    first.is_some() || facts.is_some_and(|it| it.ext.is_some())
+}
+
+/// The `ext` of a frame.
+pub(crate) fn ext_of<'a>(ext: Option<&SliceRef>, slab: &'a StreamSlab) -> Option<&'a [u8]> {
+    match ext {
+        Some(ext) => slab.get(ext),
+        None => None,
+    }
+}
+
+/// A group on its way.
+struct Sending {
+    half: Half,
+    key: u64,
+    at: At,
+    /// What comes before the frames, which waits for the first one: that says for all whether they have an `ext`.
+    group: frame::Group,
+    is_said: bool,
+}
+
+/// What a stream does next.
+enum Going {
+    On,
+    Wait,
+    Over,
+    /// It ends so, and the peer may never read whose it was.
+    Lost(StreamError),
+}
+
+/// A subscription of the peer. Its owner reads the line for it, and [steps](Serve::next) it once the line woke it or the transport
+/// has room again.
+///
+/// It is linear, for it has the streams and the permit. Only [`Serve::close`] uses it up, which ends each stream that is left.
+pub struct Serve {
+    permit: Permit,
+    live: Live,
+}
+
+struct Live {
+    /// `None` once it ended.
+    half: Option<Half>,
+    id: u64,
+    base: u8,
+    start: Option<(u64, u64)>,
+    priority: i8,
+    order: Order,
+    max_delay: Option<u64>,
+    timing: bool,
+    /// A message that goes ahead of the next one, and whether it has to be there for the answer.
+    ahead: Option<Vec<u8>>,
+    waits: bool,
+    reader: Option<Reader>,
+    /// The first key that it is sent.
+    from: u64,
+    drops: u64,
+    /// The group that it was asked to go on with, until this node has all that is before that frame. Only then its stream opens:
+    /// whoever asked lets go of its other source at that.
+    parked: Option<(Id, u64)>,
+    /// What it passed over at its start.
+    passed: Option<(u64, u64)>,
+    sending: VecDeque<Sending>,
+    /// Streams that were finished, and that the peer may not have yet.
+    unread: BTreeSet<u64>,
+    ghost few: { length sending ≤ types.serve-MAX_SENDING },
+}
+
+/// What a peer is told first, and what was passed over. `None` until that is known.
+fn begin(view: &View<'_>, start: Option<(u64, u64)>) -> Option<(Option<u64>, Option<(u64, u64)>)> {
+    let latest = view.live_key()?;
+    let Some((group, frame)) = start else { return Some((latest, None)) };
+    if let Some((first, _)) = view.track().and_then(|track| track.frames(group)) {
+        if first <= frame {
+            return Some((Some(group), None));
+        }
+    }
+    let Some(latest) = latest else { return Some((None, None)) };
+    if group >= latest {
+        // It is still on its way here, or this node is behind the one that asks.
+        return Some((Some(group), None));
+    }
+    let next = view.track().and_then(|track| track.key_from(group.saturating_add(1))).unwrap_or(latest);
+    Some((Some(next), Some((group, next))))
+}
+
+impl Serve {
+    /// Answers a SUBSCRIBE that came on `half`. The `permit` is for its path. With `waits`, it says nothing before
+    /// [`Serve::ahead`] is called.
+    pub fn new(half: Half, ask: &Subscribe<'_>, permit: Permit, base: u8, waits: bool) -> Serve {
+        let live = Live {
+            half: Some(half),
+            id: ask.id,
+            base,
+            start: match ask.start {
+                Start::Latest => None,
+                Start::Position { group, frame } => Some((group, frame)),
+            },
+            priority: ask.priority,
+            order: ask.order,
+            max_delay: ask.max_delay,
+            timing: ask.mode.is_timing(),
+            ahead: None,
+            waits,
+            reader: None,
+            from: 0,
+            drops: 0,
+            parked: None,
+            passed: None,
+            sending: VecDeque::new(),
+            unread: BTreeSet::new(),
+        };
+        Serve { permit, live }
+    }
+
+    /// A message of another protocol goes ahead of whatever comes next.
+    pub fn ahead(&mut self, message: Vec<u8>) {
+        self.live.ahead = Some(message);
+        self.live.waits = false;
+    }
+
+    pub fn update<T: Transport>(&mut self, update: &SubscribeUpdate, facts: Option<&Facts>, out: &mut T) {
+        let live = &mut self.live;
+        live.priority = update.priority;
+        live.order = update.order;
+        live.max_delay = update.max_delay;
+        if let Some(reader) = &mut live.reader {
+            reader.max_delay = millis(update.max_delay);
+        }
+        let Some(facts) = facts else { return };
+        for sending in live.sending.iter() {
+            out.rank(sending.half.stream(), rank(update.priority, facts.priority, update.order, sending.key));
+        }
+    }
+
+    /// The peer has no use for one of its streams. False if it has none of this number.
+    pub fn stopped<T: Transport>(&mut self, stream: u64, out: &mut T) -> bool {
+        if self.live.unread.remove(&stream) {
+            return true;
+        }
+        'sending: for _ in 0..self.live.sending.len() {
+            let Some(sending) = self.live.sending.pop_front() else { break };
+            if sending.half.stream() == stream {
+                sending.half.reset(&StreamError::Cancel, out);
+                return true;
+            }
+            self.live.sending.push_back(sending);
+        }
+        false
+    }
+
+    /// The peer has all of a stream that was finished. Until it does, it isn't told that the track ended, for then it knows which
+    /// groups are missing.
+    pub fn acked(&mut self, stream: u64) {
+        self.live.unread.remove(&stream);
+    }
+
+    /// The next thing that the peer gets.
+    ///
+    /// Each step first makes sure that the permit is active. Once it isn't, all streams end at once with `Unauthorized`.
+    pub fn next<T: Transport>(
+        &mut self,
+        routes: &RouteNode,
+        view: &View<'_>,
+        slab: &StreamSlab,
+        now: Instant,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        let Some(pass) = Pass::check(routes, &self.permit) else {
+            self.live.cut(&StreamError::Unauthorized, out);
+            return Served::Over;
+        };
+        self.live.next(&pass, view, slab, now, streams, out)
+    }
+
+    /// Ends what is left of it, so.
+    pub fn close<T: Transport>(self, error: &StreamError, routes: &mut RouteNode, out: &mut T) {
+        let Serve { permit, mut live } = self;
+        live.cut(error, out);
+        let Live {
+            half,
+            id: _,
+            base: _,
+            start: _,
+            priority: _,
+            order: _,
+            max_delay: _,
+            timing: _,
+            ahead: _,
+            waits: _,
+            reader: _,
+            from: _,
+            drops: _,
+            parked: _,
+            passed: _,
+            sending,
+            unread: _,
+        } = live;
+        if let Some(half) = half {
+            half.reset(error, out);
+        }
+        sending.destroy_empty();
+        routes.end_permit(permit);
+    }
+}
+
+impl Live {
+    fn cut<T: Transport>(&mut self, error: &StreamError, out: &mut T)
+        ensures { (self.new.half ≡ None) × (self.new.sending ≡ []) }
+    {
+        'sending: while let Some(sending) = self.sending.pop_front() {
+            sending.half.reset(error, out);
+        }
+        if let Some(half) = self.half.take() {
+            half.reset(error, out);
+        }
+    }
+
+    fn next<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &View<'_>,
+        slab: &StreamSlab,
+        now: Instant,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        let Some(half) = &self.half else { return Served::Over };
+        if half.is_full(out) || self.waits {
+            return Served::Pending;
+        }
+        if let Some(message) = self.ahead.take() {
+            half.write(&message, out);
+            return Served::Again;
+        }
+        let Some(facts) = view.facts else {
+            if view.is_failed() {
+                self.cut(&StreamError::Unroutable, out);
+                return Served::Over;
+            }
+            return Served::Pending;
+        };
+        if self.reader.is_none() {
+            return self.answer(pass, view, facts, out);
+        }
+        if let Some((start, end)) = self.passed.take() {
+            return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
+        }
+        let mut is_busy = false;
+        'sending: for _ in 0..self.sending.len() {
+            let Some(mut sending) = self.sending.pop_front() else { break };
+            match sending.next(pass, view, facts, self.max_delay, self.timing, slab, now, out) {
+                Going::On => {
+                    is_busy = true;
+                    self.sending.push_back(sending);
+                }
+                Going::Wait => self.sending.push_back(sending),
+                Going::Over => {
+                    let Sending { half, key: _, at: _, group: _, is_said: _ } = sending;
+                    self.unread.insert(half.stream());
+                    half.finish(out);
+                    return Served::Again;
+                }
+                Going::Lost(error) => {
+                    let Sending { half, key, at: _, group: _, is_said: _ } = sending;
+                    let is_skip = error == StreamError::Skip;
+                    half.reset(&error, out);
+                    // That may lose the GROUP too. A skip follows by itself.
+                    if is_skip {
+                        return Served::Again;
+                    }
+                    return self.tell(pass, &SubscribeAnswer::Drop { start: key, end: key.saturating_add(1) }, out);
+                }
+            }
+        }
+        if let Some(Dropped { start, end }) = view.next_drop(&mut self.drops) {
+            // Those before it began may be old ones, which aren't its.
+            let start = start.max(self.from);
+            if start < end {
+                return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
+            }
+            return Served::Again;
+        }
+        if let Some((id, first)) = self.parked {
+            let track = view.track();
+            match track.and_then(|track| track.frames(id.key())) {
+                Some((_, next)) if next >= first => {
+                    self.parked = None;
+                    return self.open(id, first, facts, streams, out);
+                }
+                Some(_) if track.is_some_and(|track| track.end_of(id.key()).is_none()) => {}
+                _ => {
+                    self.parked = None;
+                    let (start, end) = (id.key(), id.key().saturating_add(1));
+                    return self.tell(pass, &SubscribeAnswer::Drop { start, end }, out);
+                }
+            }
+        }
+        let next = self.next_group(pass, view, facts, now, streams, out);
+        if next == Served::Pending && is_busy { Served::Again } else { next }
+    }
+
+    fn next_group<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &View<'_>,
+        facts: &Facts,
+        now: Instant,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        if self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
+            return Served::Pending;
+        }
+        let Some(reader) = &mut self.reader else { return Served::Pending };
+        match view.next_group(reader, now) {
+            Next::Group(id) => {
+                let from = match self.start {
+                    Some((group, frame)) if group == id.key() => frame,
+                    _ => 0,
+                };
+                let (first, next) = match view.track().and_then(|track| track.frames(id.key())) {
+                    Some((first, next)) => (first.max(from), next),
+                    None => (from, from),
+                };
+                if next < first {
+                    self.parked = Some((id, first));
+                    return Served::Again;
+                }
+                self.open(id, first, facts, streams, out)
+            }
+            Next::Skipped(id) => {
+                self.tell(pass, &SubscribeAnswer::Skip { key: id.key(), prev: wire_prev(id.prev()) }, out)
+            }
+            Next::Dropped { start, end } => self.tell(pass, &SubscribeAnswer::Drop { start, end }, out),
+            Next::End(TrackEnd { last_key, end_ts }) => {
+                if !self.sending.is_empty() || !self.unread.is_empty() || self.parked.is_some() {
+                    return Served::Pending;
+                }
+                let end_ts = if last_key.is_some() { end_ts } else { None };
+                self.tell(pass, &SubscribeAnswer::End { last_key, end_ts }, out);
+                if let Some(half) = self.half.take() {
+                    half.finish(out);
+                }
+                Served::Over
+            }
+            Next::Closed => {
+                self.cut(&StreamError::Unroutable, out);
+                Served::Over
+            }
+            Next::Pending => {
+                if view.is_failed() && self.sending.is_empty() {
+                    self.cut(&StreamError::Unroutable, out);
+                    return Served::Over;
+                }
+                Served::Pending
+            }
+        }
+    }
+
+    /// Writes a message on the stream of the request.
+    fn tell<T: Transport>(&mut self, _pass: &Pass<'_>, msg: &SubscribeAnswer<'_>, out: &mut T) -> Served
+        ensures { (self.new.half ≡ self.old.half) ⊎ (self.new.half ≡ None) }
+    {
+        let is_said = match &self.half {
+            Some(half) => say(half, msg, out),
+            None => false,
+        };
+        if !is_said {
+            self.cut(&StreamError::Internal, out);
+            return Served::Over;
+        }
+        Served::Again
+    }
+
+    fn answer<T: Transport>(&mut self, pass: &Pass<'_>, view: &View<'_>, facts: &Facts, out: &mut T) -> Served {
+        let Some((live_key, passed)) = begin(view, self.start) else {
+            if view.is_failed() {
+                self.cut(&StreamError::Unroutable, out);
+                return Served::Over;
+            }
+            return Served::Pending;
+        };
+        self.from = live_key.unwrap_or(0);
+        self.reader = Some(Reader::new(self.from, millis(self.max_delay)));
+        self.passed = passed;
+        self.drops = view.drops();
+        let ok = SubscribeOk { info: facts.info(), live_key, track_end: view.track_end };
+        self.tell(pass, &SubscribeAnswer::Ok(ok), out)
+    }
+
+    /// Opens the stream of a group.
+    fn open<T: Transport>(
+        &mut self,
+        id: Id,
+        first: u64,
+        facts: &Facts,
+        streams: &mut Streams,
+        out: &mut T,
+    ) -> Served {
+        if self.sending.len().saturating_add(self.unread.len()) >= MAX_SENDING {
+            self.parked = Some((id, first));
+            return Served::Pending;
+        }
+        let key = id.key();
+        let half = streams.open(Open::Data(rank(self.priority, facts.priority, self.order, key)), out);
+        half.write(&varint(stream::GROUP.saturating_add(self.base as u64)), out);
+        let group = frame::Group { id: self.id, key, prev: wire_prev(id.prev()), first, has_ext: false };
+        self.sending.push_back(Sending { half, key, at: At::new(key, first), group, is_said: false });
+        Served::Again
+    }
+}
+
+impl Sending {
+    /// Goes on with the group.
+    fn next<T: Transport>(
+        &mut self,
+        pass: &Pass<'_>,
+        view: &View<'_>,
+        facts: &Facts,
+        max_delay: Option<u64>,
+        timing: bool,
+        slab: &StreamSlab,
+        now: Instant,
+        out: &mut T,
+    ) -> Going {
+        if self.half.is_full(out) {
+            return Going::Wait;
+        }
+        if !self.is_said {
+            self.group.has_ext = match view.next_frame(self.key, self.at.next, now, max_delay) {
+                Got::Frame { ts: _, frame: Some(frame) } => !timing && has_ext(frame.ext.as_ref(), Some(facts)),
+                Got::Frame { ts: _, frame: None } | Got::End(_) => false,
+                Got::Skipped => return Going::Lost(StreamError::Skip),
+                Got::Gone(error) => return Going::Lost(error),
+                Got::Pending => return Going::Wait,
+            };
+            self.is_said = true;
+            if !say(&self.half, &self.group, out) {
+                return Going::Lost(StreamError::Internal);
+            }
+            return Going::On;
+        }
+        match view.next_frame(self.key, self.at.next, now, max_delay) {
+            Got::Frame { ts, frame } => {
+                let Some(piece) = self.at.piece else {
+                    let shape = facts.shape(timing, self.group.has_ext);
+                    let (len, inflated, ext) = match frame {
+                        Some(frame) => (frame.payload.len() as u64, frame.inflated_size, ext_of(frame.ext.as_ref(), slab)),
+                        None => (0, None, None),
+                    };
+                    if !self.at.head(pass, shape, ts, len, inflated, ext, &self.half, out) {
+                        return Going::Lost(StreamError::MalformedTrack);
+                    }
+                    return Going::On;
+                };
+                let piece = match frame {
+                    Some(frame) if !timing => frame.payload.piece(piece),
+                    _ => None,
+                };
+                self.at.piece(pass, piece, &self.half, slab, out);
+                Going::On
+            }
+            Got::End(end) => {
+                let end = match end {
+                    End::Complete { end_ts } => Some(end_ts),
+                    // A stream has at least a first frame before a FIN.
+                    End::Incomplete(_) if self.at.next == 0 => return Going::Lost(StreamError::Cancel),
+                    End::Incomplete(_) => None,
+                };
+                if self.at.end(pass, end, false, &self.half, out) {
+                    Going::Over
+                } else {
+                    Going::Lost(StreamError::TimestampMismatch)
+                }
+            }
+            Got::Skipped => Going::Lost(StreamError::Skip),
+            Got::Gone(error) => Going::Lost(error),
+            Got::Pending => Going::Wait,
+        }
+    }
+}

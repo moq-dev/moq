@@ -1,0 +1,711 @@
+//! A relay or a publisher, with any number of sessions. It has one track.
+
+use std::collections::BTreeMap;
+use std::slot::{self as room, Slot};
+
+use fetch_coalesce::coalesce::Action as Told;
+use fetch_coalesce::handler::Answer;
+use group_cache::group::State;
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use kixel_moq::Mesh;
+use kixel_net::{NodeId, Path, Prefixes};
+use kixel_route::{Attr, Change, Claim, Msg, NodeName, Port, Role};
+use live_track::timing::{Limits, Timing};
+use moq_coding::SessionError;
+use moq_lite08::{Dialect, Engine};
+use moq_lite08_wire::setup::Setup;
+use route_node::{Answer as Way, Grants, PeerId, RouteNode, Rules, ScopeId};
+use slab_store::store::StreamSlab;
+use track_bridge::{Action, Ask, Desk, Drops, Start, TrackBridge, Via, Which};
+
+use crate::hub::{At, DATAGRAMS, Hub, Pace, Shop, Speaker, TIMING, TRACK, bridge};
+use crate::origin::Origin;
+use crate::tap::{IDENTITY, PATH, Piece, Verdict};
+use crate::wire::{Any, In, Out, Side, Wire, mesh, on};
+use crate::work::source_of;
+
+/// More than anything here does before it waits.
+const ROUNDS: usize = 4096;
+
+/// What the publisher says of its track.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub max_age: Option<u64>,
+    pub deflate: bool,
+    pub ext: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// So many milliseconds pass.
+    Advance(u64),
+    /// A session with this number starts. Its peer may do nothing yet.
+    Connect { link: u64, side: Side },
+    /// What the peer of this session may do from now on, and what it is told of that.
+    Allow { link: u64, is_allowed: bool },
+    Hear { link: u64, what: In },
+    /// What a Kixel link says of its routes.
+    Route { link: u64, msg: Msg },
+    /// The peer has the broadcast, which came through this node.
+    Claim { link: u64, node: u64, cost: u64 },
+    /// The peer has all of a stream.
+    Acked { link: u64, stream: u64 },
+    /// The connection is gone.
+    Cut { link: u64 },
+    /// This side asks the peer to go elsewhere.
+    Leave { link: u64 },
+    /// The peer said that it leaves, which a mesh does on the link.
+    Left { link: u64 },
+
+    /// This process has the broadcast from now on.
+    Publish(Track),
+    Unpublish,
+    Group { key: u64 },
+    Frame { key: u64, piece: Piece },
+    End { key: u64, state: State },
+    Skip { key: u64 },
+    Finish,
+    Datagram(Piece),
+
+    Usage,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Refused,
+    /// So many bytes of what came.
+    Took(u64),
+    /// How much it holds, for how many. `asked` is the highest key that the publisher here was asked a new group for.
+    Usage { slabs: u64, cached: u64, servers: u64, fetches: u64, paths: u64, asked: Option<u64> },
+}
+
+pub(crate) struct Link {
+    pub(crate) number: u64,
+    pub(crate) session: Any,
+    pub(crate) wire: Wire,
+    pub(crate) peer: PeerId,
+    scope: ScopeId,
+    pub(crate) mesh: Option<Mesh>,
+    is_routed: bool,
+}
+
+struct Parts {
+    links: Vec<Link>,
+    hub: Hub,
+    me: NodeId,
+    routed: Vec<(u64, Msg)>,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct Node {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+pub(crate) fn find(links: &[Link], number: u64) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length links.now }
+{
+    'at: for it in 0..links.len() {
+        if links[it].number == number {
+            return Some(it);
+        }
+    }
+    None
+}
+
+fn by_peer(links: &[Link], peer: PeerId) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length links.now }
+{
+    'at: for it in 0..links.len() {
+        if links[it].peer == peer {
+            return Some(it);
+        }
+    }
+    None
+}
+
+fn claim(cost: u64) -> Claim {
+    Claim {
+        item: Attr { epoch: 0, above: 0 },
+        cost,
+        priority: 0,
+        draining: false,
+        unavailable: false,
+        chain: Vec::new(),
+        marked: false,
+    }
+}
+
+impl Parts {
+    fn new(node: u64, capacity: u64, is_relay: bool) -> Option<Parts> {
+        let now = Instant::from_nanos(1_000_000_000_000);
+        let me = NodeId::new(node)?;
+        let mut routes = RouteNode::new(NodeName::new(me), is_relay, now);
+        let path = Path::new(PATH).ok()?;
+        let broadcast = (path.clone(), IDENTITY.parse().ok()?);
+        let name = routes.open(path, IDENTITY.parse().ok()?)?;
+        let Some(track) = routes.open_track(&name, TRACK) else {
+            routes.release(name);
+            return None;
+        };
+        let mut shard = Shard::new(capacity);
+        shard.open(0, None);
+        shard.open(1, None);
+        let hub = Hub {
+            slab: StreamSlab::new(1024, 1 << 16),
+            shard,
+            bridge: TrackBridge::new(name.id(), track.id()),
+            routes,
+            name,
+            track,
+            broadcast,
+            route: None,
+            origin: Origin::new(),
+            feeds: BTreeMap::new(),
+            content: Shop::new(0),
+            times: Shop::new(1),
+            pace: None,
+            air: None,
+            heard: None,
+            is_deaf: false,
+            facts: None,
+            track_end: None,
+            servers: Vec::new(),
+            listeners: Vec::new(),
+            lists: Vec::new(),
+            updates: Vec::new(),
+            wanted: None,
+            asked: None,
+            refused: Vec::new(),
+            stopped: Vec::new(),
+            broken: Vec::new(),
+            sources: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            woken: Vec::new(),
+            now,
+            waiters: 0,
+            at: Speaker { link: 0, peer: PeerId(0), base: 0, says_paths: false },
+        };
+        Some(Parts { links: Vec::new(), hub, me, routed: Vec::new() })
+    }
+
+    /// Whom the next calls of the engine are of.
+    fn speak(&mut self, at: usize)
+        ensures { self.new.links ≡ self.old.links }
+    {
+        let Some(link) = self.links.get(at) else { return };
+        self.hub.at = Speaker {
+            link: link.number,
+            peer: link.peer,
+            base: if link.mesh.is_some() { Mesh::BASE } else { 0 },
+            says_paths: link.mesh.is_some_and(|mesh| mesh.says_paths()),
+        };
+    }
+
+    fn connect(&mut self, number: u64, side: Side) -> Reply {
+        if find(&self.links, number).is_some() {
+            return Reply::Refused;
+        }
+        let mesh = mesh(side);
+        // Nobody may do anything until it is decided.
+        let Some(scope) = self.hub.routes.derive(None, Rules::new(Path::empty(), Prefixes::new())) else {
+            return Reply::Refused;
+        };
+        let port = Port {
+            cost: 1,
+            priority: 0,
+            upstream: false,
+            local: side == Side::Server,
+            view_local: false,
+            reach: true,
+            role: if side == Side::Server { Role::Endpoint } else { Role::Scoped(Vec::new()) },
+        };
+        let Ok(peer) = self.hub.routes.connect(port, Grants { publish: scope, subscribe: scope }) else {
+            return Reply::Refused;
+        };
+        let mut link =
+            Link { number, session: Any::new(side), wire: Wire::new(), peer, scope, mesh, is_routed: mesh.is_some() };
+        if !link.is_routed {
+            on!(&mut link.session, it => it.start(&Setup::empty(), &mut link.wire));
+        }
+        self.links.push(link);
+        Reply::Done
+    }
+
+    fn allow(&mut self, number: u64, is_allowed: bool) -> Reply {
+        let Some(at) = find(&self.links, number) else { return Reply::Refused };
+        let link = &mut self.links[at];
+        self.hub.routes.set_scope(link.scope, if is_allowed { Prefixes::all() } else { Prefixes::new() });
+        if !link.is_routed {
+            let verdict = if is_allowed {
+                Verdict::all()
+            } else {
+                Verdict::Grant { publish: Vec::new(), subscribe: Vec::new() }
+            };
+            verdict.say(&mut link.session, None, true, &mut link.wire);
+            link.session.resume(&mut link.wire);
+        }
+        Reply::Done
+    }
+
+    /// Ends a session. All that its peer read of the track goes before the route table forgets it.
+    fn cut(&mut self, number: u64) -> Reply {
+        let Some(at) = find(&self.links, number) else { return Reply::Refused };
+        self.speak(at);
+        let link = self.links.remove(at);
+        let Link { number: _, session, mut wire, peer, scope, mesh: _, is_routed: _ } = link;
+        self.hub.leave(None, number, &mut wire);
+        session.end(&mut self.hub, &mut wire);
+        self.hub.leave(None, number, &mut wire);
+        self.hub.routes.disconnect(peer);
+        self.hub.routes.revoke_scope(scope);
+        let mut paths = Vec::new();
+        for at in self.hub.paths.keys() {
+            if at.0 == number {
+                paths.push(*at);
+            }
+        }
+        for at in paths {
+            self.hub.paths.remove(&at);
+        }
+        Reply::Done
+    }
+
+    fn take(&mut self, op: Op) -> Reply {
+        let reply = self.act(op);
+        for _ in 0..ROUNDS {
+            if !self.step() {
+                break;
+            }
+        }
+        reply
+    }
+
+    fn act(&mut self, op: Op) -> Reply {
+        match op {
+            Op::Advance(count) => {
+                self.hub.now = self.hub.now.saturating_add(std::time::Duration::from_millis(count));
+                self.hub.routes.clock(self.hub.now);
+                self.hub.routes.timeout(self.hub.now);
+            }
+            Op::Connect { link, side } => return self.connect(link, side),
+            Op::Allow { link, is_allowed } => return self.allow(link, is_allowed),
+            Op::Hear { link, what } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                self.speak(at);
+                let link = &mut self.links[at];
+                return Reply::Took(link.session.hear(what, &mut self.hub, &mut link.wire) as u64);
+            }
+            Op::Route { link, msg } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                self.speak(at);
+                self.hub.heard(msg);
+            }
+            Op::Claim { link, node, cost } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                self.speak(at);
+                let mut claim = claim(cost);
+                if let Some(node) = NodeId::new(node) {
+                    claim.chain.push(node);
+                }
+                if let Some(peer) = self.links[at].mesh.and(NodeId::new(link)) {
+                    claim.chain.push(peer);
+                }
+                let mut changes = Vec::new();
+                changes.push((self.hub.broadcast.clone(), Change::Live(claim)));
+                self.hub.heard(Msg::Announce { changes });
+            }
+            Op::Acked { link, stream } => {
+                for server in self.hub.servers.iter_mut() {
+                    if server.at.0 == link {
+                        server.serve.acked(stream);
+                    }
+                }
+            }
+            Op::Cut { link } => return self.cut(link),
+            Op::Leave { link } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                let link = &mut self.links[at];
+                on!(&mut link.session, it => it.leave("", None, &mut link.wire));
+                self.hub.routes.leave(link.peer);
+            }
+            Op::Left { link } => {
+                let Some(at) = find(&self.links, link) else { return Reply::Refused };
+                self.hub.routes.goaway(self.links[at].peer);
+            }
+            Op::Publish(kind) => return self.hub.offer(kind),
+            Op::Unpublish => {
+                if let Some(route) = self.hub.route.take() {
+                    self.hub.routes.end(route);
+                }
+            }
+            Op::Group { key } => self.hub.group(key),
+            Op::Frame { key, piece } => self.hub.add(key, piece),
+            Op::End { key, state } => self.hub.end_group(key, state),
+            Op::Skip { key } => self.hub.skip_group(key),
+            Op::Finish => self.hub.finish_track(),
+            Op::Datagram(piece) => {
+                let ext = piece.ext.as_ref().and_then(|ext| self.hub.slab.append_whole(ext));
+                let payload = if piece.bytes.is_empty() { None } else { self.hub.slab.append_whole(&piece.bytes) };
+                self.hub.publish(live_datagrams::Datagram { ts: piece.ts, payload, ext });
+            }
+            Op::Usage => {
+                return Reply::Usage {
+                    slabs: self.hub.slab.in_use() as u64,
+                    cached: self.hub.shard.used(),
+                    servers: self.hub.servers.len() as u64,
+                    fetches: self.hub.content.readers.all.len().saturating_add(self.hub.times.readers.all.len()) as u64,
+                    paths: self.hub.paths.len() as u64,
+                    asked: self.hub.asked,
+                };
+            }
+        }
+        Reply::Done
+    }
+
+    /// Does some of what there is to do. False if that was nothing.
+    fn step(&mut self) -> bool {
+        let mut is_busy = self.hub.events();
+        'broken: while let Some(number) = self.hub.broken.pop() {
+            if let Some(at) = find(&self.links, number) {
+                let link = &mut self.links[at];
+                on!(&mut link.session, it => it.close(&SessionError::ProtocolViolation, &mut link.wire));
+            }
+            is_busy = true;
+        }
+        for at in 0..self.links.len() {
+            let Some(link) = self.links.get_mut(at) else { break };
+            if on!(&link.session, it => it.is_closed()) {
+                continue;
+            }
+            if let Some(msg) = self.hub.routes.wire(link.peer) {
+                is_busy = true;
+                if link.is_routed {
+                    self.routed.push((link.number, msg));
+                } else {
+                    on!(&mut link.session, it => it.announce(msg, &mut link.wire));
+                }
+            }
+        }
+        is_busy |= self.refuse();
+        is_busy |= self.source();
+        is_busy |= self.fetch(false);
+        is_busy |= self.fetch(true);
+        is_busy |= self.pace();
+        is_busy |= self.listen();
+        is_busy |= self.renew();
+        let Parts { links, hub, me, .. } = self;
+        is_busy | hub.serve(links, *me) | hub.reply(links, *me, false) | hub.reply(links, *me, true) | hub.cast(links, *me)
+            | hub.list(links) | hub.pump(false) | hub.pump(true) | hub.is_asking()
+    }
+
+    fn refuse(&mut self) -> bool {
+        let mut is_busy = false;
+        'refused: while let Some((number, half, error)) = self.hub.refused.pop() {
+            is_busy = true;
+            match find(&self.links, number) {
+                Some(at) => half.reset(&error, &mut self.links[at].wire),
+                None => half.reset(&error, &mut Wire::new()),
+            }
+        }
+        'stopped: for (number, stream) in std::mem::take(&mut self.hub.stopped) {
+            is_busy = true;
+            let Some(at) = find(&self.links, number) else { continue };
+            let wire = &mut self.links[at].wire;
+            for server in self.hub.servers.iter_mut() {
+                if server.at.0 == number {
+                    server.serve.stopped(stream, wire);
+                }
+            }
+            self.hub.leave(Some(stream), number, wire);
+        }
+        is_busy
+    }
+
+    /// Tells the track's sources what the bridge wants of them.
+    fn source(&mut self) -> bool {
+        let Some(action) = self.hub.bridge.action() else { return false };
+        match action {
+            Action::Subscribe { source, via: Via::Local(_), start, ask: _ } => self.hub.feed(source, start),
+            Action::Subscribe { source, via: Via::Peer(peer, _), start, ask } => {
+                let mut stream = None;
+                if let Some(at) = by_peer(&self.links, peer) {
+                    let link = &mut self.links[at];
+                    let broadcast = &self.hub.broadcast;
+                    stream = on!(&mut link.session, it => it.subscribe(source, broadcast, TRACK, start, ask, false, &mut link.wire));
+                    if let Some(stream) = stream {
+                        self.hub.sources.insert(source, (link.number, stream));
+                        self.hub.asks.insert(source, ask);
+                    }
+                }
+                if stream.is_none() {
+                    bridge!(self.hub, failed(source, &mut self.hub.routes, None));
+                }
+            }
+            Action::Update { source, ask } => {
+                self.hub.asks.insert(source, ask);
+                if let Some((number, stream)) = self.hub.sources.get(&source).copied() {
+                    if let Some(at) = find(&self.links, number) {
+                        let link = &mut self.links[at];
+                        on!(&mut link.session, it => it.update(stream, ask, None, &mut link.wire));
+                    }
+                }
+            }
+            Action::Unsubscribe { source } => {
+                self.hub.feeds.remove(&source);
+                self.hub.asks.remove(&source);
+                if let Some(at) = self.hub.sources.remove(&source) {
+                    self.cancel(at);
+                }
+            }
+            Action::Detach { peer } => {
+                if let Some(at) = by_peer(&self.links, peer) {
+                    let link = &mut self.links[at];
+                    self.hub.evict(link.number, &mut link.wire);
+                }
+            }
+        }
+        true
+    }
+
+    fn cancel(&mut self, (number, stream): At) {
+        let Some(at) = find(&self.links, number) else { return };
+        self.speak(at);
+        let link = &mut self.links[at];
+        on!(&mut link.session, it => it.cancel(stream, &mut self.hub, &mut link.wire));
+        self.hub.paths.remove(&(number, stream));
+    }
+
+    /// Asks for what the cache doesn't have.
+    fn fetch(&mut self, timing: bool) -> bool {
+        self.hub.pump(timing);
+        let Some(told) = self.hub.shop(timing).upstream.told.pop_front() else { return false };
+        match told {
+            Told::Open { fetch, span, is_probe, priority } => {
+                let to = match self.hub.routes.answer(self.hub.name.id(), None) {
+                    Way::Local(_) => {
+                        let Hub { origin, slab, content, times, .. } = &mut self.hub;
+                        let shop = if timing { times } else { content };
+                        origin.fetch(fetch, span, is_probe, timing, slab, &mut shop.upstream.answers);
+                        return true;
+                    }
+                    Way::Upstream(peer, _) => by_peer(&self.links, peer),
+                    _ => None,
+                };
+                let mut stream = None;
+                if let Some(at) = to {
+                    let link = &mut self.links[at];
+                    let number = fetch.wrapping_mul(2).wrapping_add(timing as u64);
+                    let broadcast = &self.hub.broadcast;
+                    stream = on!(&mut link.session, it => it.fetch(
+                        number, broadcast, TRACK, span, is_probe, priority, timing, &mut link.wire
+                    ));
+                    if let Some(stream) = stream {
+                        let at = (link.number, stream);
+                        self.hub.shop(timing).fetches.insert(fetch, at);
+                    }
+                }
+                if stream.is_none() {
+                    self.hub.shop(timing).upstream.answers.push_back((fetch, Answer::Failed));
+                }
+            }
+            Told::Update { fetch, priority } => {
+                if let Some((number, stream)) = self.hub.shop(timing).fetches.get(&fetch).copied() {
+                    if let Some(at) = find(&self.links, number) {
+                        let link = &mut self.links[at];
+                        on!(&mut link.session, it => it.update_fetch(stream, priority, &mut link.wire));
+                    }
+                }
+            }
+            Told::Cancel { fetch } => {
+                if let Some(at) = self.hub.shop(timing).fetches.remove(&fetch) {
+                    self.cancel(at);
+                }
+            }
+        }
+        true
+    }
+
+    /// Asks for the track's timing once someone wants that, from whoever has the track.
+    fn pace(&mut self) -> bool {
+        let mut is_wanted = false;
+        for server in self.hub.servers.iter() {
+            is_wanted |= server.which.is_none();
+        }
+        if !is_wanted || self.hub.pace.is_some() {
+            return false;
+        }
+        let track = Timing::new(Limits::DEFAULT);
+        let mut pace = Pace { track, live_key: None, drops: Drops::new(), is_failed: false, is_local: false };
+        match self.hub.routes.answer(self.hub.name.id(), None) {
+            Way::Local(_) => {
+                pace.is_local = true;
+                pace.live_key = Some(self.hub.origin.latest());
+                self.hub.pace = Some(pace);
+                self.hub.feed(TIMING, Start::Latest);
+                return true;
+            }
+            Way::Upstream(peer, _) => {
+                pace.is_failed = true;
+                if let Some(at) = by_peer(&self.links, peer) {
+                    let link = &mut self.links[at];
+                    let ask = Ask { priority: 0, max_delay: None };
+                    let broadcast = &self.hub.broadcast;
+                    let stream = on!(&mut link.session, it => it.subscribe(
+                        TIMING, broadcast, TRACK, Start::Latest, ask, true, &mut link.wire
+                    ));
+                    if let Some(stream) = stream {
+                        pace.is_failed = false;
+                        self.hub.sources.insert(TIMING, (link.number, stream));
+                    }
+                }
+            }
+            _ => pace.is_failed = true,
+        }
+        self.hub.pace = Some(pace);
+        true
+    }
+
+    /// The peers changed what they want of their subscriptions, which goes for what is on its way to them, and upstream if they want
+    /// a new group.
+    fn renew(&mut self) -> bool {
+        let updates = std::mem::take(&mut self.hub.updates);
+        let is_busy = !updates.is_empty();
+        for (at, update) in updates {
+            let Some(it) = find(&self.links, at.0) else { continue };
+            let wire = &mut self.links[it].wire;
+            for server in self.hub.servers.iter_mut() {
+                if server.at == at {
+                    server.serve.update(&update, self.hub.facts.as_ref(), wire);
+                }
+            }
+        }
+        let Some(key) = self.hub.wanted.take() else { return is_busy };
+        if let Way::Local(_) = self.hub.routes.answer(self.hub.name.id(), None) {
+            self.hub.asked = self.hub.asked.max(Some(key));
+            return true;
+        }
+        let latest = match self.hub.bridge.line(Which::Primary) {
+            Some(line) => line.live_key().unwrap_or(None),
+            None => None,
+        };
+        // One that isn't above the latest group is there already.
+        if let (Some((source, (number, stream))), true) =
+            (source_of(&self.hub.sources, Some(Which::Primary)), latest < Some(key))
+        {
+            if let (Some(at), Some(ask)) = (find(&self.links, number), self.hub.asks.get(&source)) {
+                let link = &mut self.links[at];
+                on!(&mut link.session, it => it.update(stream, *ask, Some(key), &mut link.wire));
+            }
+        }
+        true
+    }
+
+    /// The same for its datagrams.
+    fn listen(&mut self) -> bool {
+        if self.hub.listeners.is_empty() || self.hub.is_deaf {
+            return false;
+        }
+        let wants = self.hub.hears();
+        let (priority, max_delay) = wants;
+        if let Some(heard) = self.hub.heard {
+            let Some((number, stream)) = self.hub.sources.get(&DATAGRAMS).copied() else { return false };
+            let Some(at) = find(&self.links, number) else { return false };
+            if heard == wants {
+                return false;
+            }
+            self.hub.heard = Some(wants);
+            let link = &mut self.links[at];
+            on!(&mut link.session, it => it.update_datagrams(stream, priority, max_delay, &mut link.wire));
+            return true;
+        }
+        if self.hub.air.is_some() {
+            return false;
+        }
+        let peer = match self.hub.routes.answer(self.hub.name.id(), None) {
+            Way::Upstream(peer, _) => peer,
+            Way::Waiting | Way::Local(_) => return false,
+            _ => {
+                self.hub.is_deaf = true;
+                return true;
+            }
+        };
+        let Some(at) = by_peer(&self.links, peer) else { return false };
+        let link = &mut self.links[at];
+        let broadcast = &self.hub.broadcast;
+        let stream =
+            on!(&mut link.session, it => it.listen(DATAGRAMS, broadcast, TRACK, priority, max_delay, &mut link.wire));
+        let Some(stream) = stream else { return false };
+        self.hub.heard = Some(wants);
+        self.hub.sources.insert(DATAGRAMS, (link.number, stream));
+        true
+    }
+
+    fn close(self) -> bool {
+        let mut this = self;
+        for _ in 0..ROUNDS {
+            let Some(link) = this.links.first() else { break };
+            let number = link.number;
+            this.cut(number);
+        }
+        this.refuse();
+        let Parts { mut links, mut hub, me: _, routed: _ } = this;
+        'links: while let Some(link) = links.pop() {
+            let Link { number: _, session, mut wire, .. } = link;
+            session.end(&mut hub, &mut wire);
+        }
+        links.destroy_empty();
+        hub.close()
+    }
+}
+
+impl Node {
+    /// A node of this name, whose cache holds up to `capacity` bytes. A relay carries claims between its peers.
+    pub fn new(node: u64, capacity: u64, is_relay: bool) -> Node {
+        let [mut parts] = room::empty_array();
+        let Some(made) = Parts::new(node, capacity, is_relay) else { return Node { parts, is_open: false } };
+        parts.put(made);
+        Node { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Op) -> Reply {
+        if self.is_open { self.parts.get_mut().take(op) } else { Reply::Refused }
+    }
+
+    /// What this session has to send since the last call, and what a Kixel link has to say of routes.
+    pub fn out(&mut self, link: u64) -> (Vec<Out>, Vec<Msg>) {
+        if !self.is_open {
+            return (Vec::new(), Vec::new());
+        }
+        let parts = self.parts.get_mut();
+        let outs = match find(&parts.links, link) {
+            Some(at) => parts.links[at].wire.take(),
+            None => Vec::new(),
+        };
+        let mut msgs = Vec::new();
+        let mut others = Vec::new();
+        for (number, msg) in std::mem::take(&mut parts.routed) {
+            if number == link {
+                msgs.push(msg);
+            } else {
+                others.push((number, msg));
+            }
+        }
+        parts.routed = others;
+        (outs, msgs)
+    }
+
+    /// Gives everything back, and says whether that was all.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}

@@ -1,0 +1,20 @@
+-- The bytes of a list of values, one after the other.
+
+from Prim.Native.Nat use ℕ
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+unfoldable pub each : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+each _ [] = []
+each wire (value ∷ rest) = wire value ++ each wire rest
+
+unfoldable pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every _ [] = Unit {0}
+Every P (value ∷ rest) = P value × Every P rest
+
+-- A loop that reads `all` has so far read `done`, and has `count` to go. `rest` is what follows.
+abbrev pub Reading : {A : Type 0} (wire : A → List ℕ) (P : A → Type 0) (all : List A) (rest : List ℕ)
+    (done : List A) (buf : List ℕ) (count : ℕ) → Type 0
+Reading {A} wire P all rest done buf count =
+    (left : List A) × (all ≡ done ++ left) × (buf ≡ each wire left ++ rest) × Every P left × (length left ≡ count)

@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Announce
+pub mod Auth
+pub mod Datagram
+pub mod Tracks
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.moq_coding.specs use Form, varint
+from Rattle.moq_lite08_wire.specs.Fields use ext
+from RattleOwnership.References use RefValue
+from native.List use length
+from std.List use List, [], append-nil, append_assoc, ◌++◌
+from std.Option use Option
+from std.Path use ap, sym, ◌≡◌
+
+-- A last field is followed by nothing, which is how a reader takes it.
+pub last_number : (form : Form) (value : ℕ) → varint form value ≡ varint form value ++ []
+last_number form value = sym (append-nil (varint form value))
+
+pub last_bytes : (form : Form) (bytes : List ℕ)
+    → varint form (length bytes) ++ bytes ≡ varint form (length bytes) ++ (bytes ++ [])
+last_bytes form bytes = ap (λ it. varint form (length bytes) ++ it) (sym (append-nil bytes))
+
+pub last_ext : (form : Form) (it : Option (RefValue (List ℕ))) → ext form it ≡ ext form it ++ []
+last_ext form it = sym (append-nil (ext form it))
+
+pub ruleset default_tactic = (auto, append_assoc, append-nil, last_number, last_bytes, last_ext)

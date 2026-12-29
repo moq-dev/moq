@@ -72,6 +72,23 @@ impl Coalescer {
         true
     }
 
+    /// Asks only where `span` is, for a waiter that wants none of its groups. No upstream sends any for that.
+    ///
+    /// The waiter is one of the [`Self::readers`] of the fetch, for the answer that says so.
+    pub fn probe(&mut self, waiter: u64, span: Span, priority: i8)
+        ensures heard { 1 ≤ specs.hears waiter self.new }
+    {
+        let limit = span.end.limit();
+        let id = match self.table.first(Seek::Probing(span.from, span.end)) {
+            Some(lane) => Some(lane.id),
+            None => self.open(span, limit, limit, true),
+        };
+        match id {
+            Some(id) => self.wait(waiter, id, Until::End, priority),
+            None => self.park(waiter, priority),
+        }
+    }
+
     /// The waiter has all it wants, or gave up.
     pub fn leave(&mut self, waiter: u64)
         ensures gone { specs.waits waiter self.new.waits ≡ 0 }

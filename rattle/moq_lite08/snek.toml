@@ -1,0 +1,18 @@
+# It ports nothing, so it has no ported.txt.
+deps = [
+    "fetch_coalesce",
+    "group_cache",
+    "kio",
+    "kixel_net",
+    "kixel_route",
+    "live_datagrams",
+    "live_track",
+    "moq_coding",
+    "moq_lite08_wire",
+    "rangemap",
+    "route_node",
+    "slab_store",
+    "track_bridge",
+    "track_reader",
+    "waiters",
+]

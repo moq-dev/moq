@@ -1,0 +1,77 @@
+-- What each loop keeps true.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.moq_coding.specs use Fits, IsText, varint
+from Rattle.moq_lite08_wire.crate.given use
+    announce-read_adds-given, announce-read_ids-given, announce-write_adds-given, announce-write_ids-given,
+    auth-read_prefixes-given, auth-write_prefixes-given
+from Rattle.moq_lite08_wire.specs use
+    Every, IsAdds, IsIds, IsTexts, Reading, add, adds, each, ids, text, texts
+from Rattle.moq_lite08_wire.types use announce-Add as Add
+from RattleOwnership.References use RefValue
+from native.List use length
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub announce-write_ids {𝓁} : announce-write_ids-given {𝓁, _}
+announce-write_ids = record {
+  loop-id = λ now. let form = now.args.w.old.form in
+      (now.w.old.form ≡ form) × (length now.args.w.old.buf ≤ length now.w.old.buf)
+      × (now.w.old.buf ++ each (varint form) now.id-iterator ≡ now.args.w.old.buf ++ ids form now.args.ids.now)
+      × Fits form (length now.args.ids.now)
+      × (Every (Fits form) now.id-iterator → Every (Fits form) now.args.ids.now);
+}
+
+abbrev pub announce-read_ids {𝓁} : announce-read_ids-given {𝓁, _}
+announce-read_ids = record {
+  loop-r = λ now. let form = now.args.r.old.form in
+      (now.r.old.form ≡ form) × (length now.r.old.buf.now ≤ length now.args.r.old.buf.now)
+      × (now.for-counter ≤ now.for-end)
+      × ((all : List ℕ) (rest : List ℕ) → now.args.r.old.buf.now ≡ ids form all ++ rest
+         → IsIds form all
+         → Reading (varint form) (Fits form) all rest now.ids now.r.old.buf.now
+             (now.for-end - now.for-counter));
+}
+
+abbrev pub announce-write_adds {𝓁} : announce-write_adds-given {𝓁, _}
+announce-write_adds = record {
+  loop-add = λ now. let form = now.args.w.old.form in
+      (now.w.old.form ≡ form) × (length now.args.w.old.buf ≤ length now.w.old.buf)
+      × (now.w.old.buf ++ each (add form) now.add-iterator ≡ now.args.w.old.buf ++ adds form now.args.adds.now)
+      × Fits form (length now.args.adds.now)
+      × (Every (λ it. IsText form it.prefix.now) now.add-iterator → Every (λ it. IsText form it.prefix.now) now.args.adds.now);
+}
+
+abbrev pub announce-read_adds {𝓁} : announce-read_adds-given {𝓁, _}
+announce-read_adds = record {
+  loop-r = λ now. let form = now.args.r.old.form in
+      (now.r.old.form ≡ form) × (length now.r.old.buf.now ≤ length now.args.r.old.buf.now)
+      × (now.for-counter ≤ now.for-end)
+      × ((all : List Add) (rest : List ℕ) → now.args.r.old.buf.now ≡ adds form all ++ rest
+         → IsAdds form all
+         → Reading (add form) (λ it. IsText form it.prefix.now) all rest now.adds now.r.old.buf.now
+             (now.for-end - now.for-counter));
+}
+
+abbrev pub auth-write_prefixes {𝓁} : auth-write_prefixes-given {𝓁, _}
+auth-write_prefixes = record {
+  loop-prefix = λ now. let form = now.args.w.old.form in
+      (now.w.old.form ≡ form) × (length now.args.w.old.buf ≤ length now.w.old.buf)
+      × (now.w.old.buf ++ each (text form) now.prefix-iterator ≡ now.args.w.old.buf ++ texts form now.args.prefixes.now)
+      × Fits form (length now.args.prefixes.now)
+      × (Every (λ it. IsText form it.now) now.prefix-iterator → Every (λ it. IsText form it.now) now.args.prefixes.now);
+}
+
+abbrev pub auth-read_prefixes {𝓁} : auth-read_prefixes-given {𝓁, _}
+auth-read_prefixes = record {
+  loop-r = λ now. let form = now.args.r.old.form in
+      (now.r.old.form ≡ form) × (length now.r.old.buf.now ≤ length now.args.r.old.buf.now)
+      × (now.for-counter ≤ now.for-end)
+      × ((all : List (RefValue (List ℕ))) (rest : List ℕ) → now.args.r.old.buf.now ≡ texts form all ++ rest
+         → IsTexts form all
+         → Reading (text form) (λ it. IsText form it.now) all rest now.prefixes now.r.old.buf.now
+             (now.for-end - now.for-counter));
+}

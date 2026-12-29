@@ -104,7 +104,7 @@ impl Lane {
                 _ => false,
             },
             Seek::Unresolved(key) => !self.is_resolved && !self.is_probe && key < self.end,
-            Seek::Probing(from, end) => self.is_probe && !self.is_resolved && self.from == from && self.reaches(end),
+            Seek::Probing(from, end) => self.is_probe && self.said.is_none() && self.from == from && self.reaches(end),
             Seek::Near(_) if self.is_probe => false,
             // It may start below `at`.
             Seek::Near(_) if !self.is_resolved => true,

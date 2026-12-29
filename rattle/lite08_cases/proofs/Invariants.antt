@@ -1,0 +1,128 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.lite08_cases.crate.given use
+    hub-impl-Hub-drop_answers-given,
+    node-impl-Parts-act-given,
+    node-impl-Parts-close-given,
+    node-impl-Parts-cut-given,
+    node-impl-Parts-refuse-given,
+    node-impl-Parts-step-given,
+    tap-impl-Ear-say-given,
+    tap-impl-Parts-close-given,
+    work-close_shop-given,
+    work-impl-Hub-2-close-given,
+    work-impl-Hub-2-events-given,
+    work-impl-Hub-2-evict-given,
+    work-impl-Hub-2-hush-given,
+    work-impl-Hub-2-leave-given
+from RattleGenerated.Prelude use
+    length,
+    ⊤
+
+abbrev pub work-impl-Hub-2-evict {𝓁} : work-impl-Hub-2-evict-given {𝓁, _}
+work-impl-Hub-2-evict = record {
+  servers = λ now. ⊤;
+  servers-measure = λ now. length now.servers;
+}
+
+abbrev pub tap-impl-Ear-say {𝓁} : tap-impl-Ear-say-given {𝓁, _}
+tap-impl-Ear-say = record {
+  halves = λ now. ⊤;
+  halves-measure = λ now. length now.halves;
+}
+
+abbrev pub tap-impl-Parts-close {𝓁} : tap-impl-Parts-close-given {𝓁, _}
+tap-impl-Parts-close = record {
+  halves = λ now. ⊤;
+  halves-measure = λ now. length now.halves;
+}
+
+abbrev pub work-impl-Hub-2-hush {𝓁} : work-impl-Hub-2-hush-given {𝓁, _}
+work-impl-Hub-2-hush = record {
+  listeners = λ now. ⊤;
+  listeners-measure = λ now. length now.listeners;
+}
+
+abbrev pub work-impl-Hub-2-close {𝓁} : work-impl-Hub-2-close-given {𝓁, _}
+work-impl-Hub-2-close = record {
+  servers = λ now. ⊤;
+  servers-measure = λ now. length now.servers;
+  listeners = λ now. ⊤;
+  listeners-measure = λ now. length now.listeners;
+  lists = λ now. ⊤;
+  lists-measure = λ now. length now.lists;
+  refused = λ now. ⊤;
+  refused-measure = λ now. length now.refused;
+  woken = λ now. ⊤;
+  woken-measure = λ now. length now.woken;
+}
+
+abbrev pub node-impl-Parts-refuse {𝓁} : node-impl-Parts-refuse-given {𝓁, _}
+node-impl-Parts-refuse = record {
+  refused = λ now. ⊤;
+  refused-measure = λ now. length now.self.hub.refused;
+  stopped = λ now. ⊤;
+  loop-server = λ now. ⊤;
+}
+
+abbrev pub work-impl-Hub-2-leave {𝓁} : work-impl-Hub-2-leave-given {𝓁, _}
+work-impl-Hub-2-leave = record {
+  servers = λ now. ⊤;
+  servers-measure = λ now. length now.servers;
+  loop-timing = λ now. ⊤;
+  readers = λ now. ⊤;
+  readers-measure = λ now. length now.readers;
+  listeners = λ now. ⊤;
+  listeners-measure = λ now. length now.listeners;
+  lists = λ now. ⊤;
+  lists-measure = λ now. length now.lists;
+}
+
+abbrev pub work-close_shop {𝓁} : work-close_shop-given {𝓁, _}
+work-close_shop = record {
+  readers = λ now. ⊤;
+  readers-measure = λ now. length now.readers;
+  answers = λ now. ⊤;
+  answers-measure = λ now. length now.answers;
+  settled = λ now. ⊤;
+  settled-measure = λ now. length now.settled;
+}
+
+abbrev pub node-impl-Parts-close {𝓁} : node-impl-Parts-close-given {𝓁, _}
+node-impl-Parts-close = record {
+  loop-this = λ now. ⊤;
+  links = λ now. ⊤;
+  links-measure = λ now. length now.links;
+}
+
+abbrev pub work-impl-Hub-2-events {𝓁} : work-impl-Hub-2-events-given {𝓁, _}
+work-impl-Hub-2-events = record {
+  woken = λ now. ⊤;
+  woken-measure = λ now. length now.self.woken;
+  loop-self = λ now. ⊤;
+}
+
+abbrev pub hub-impl-Hub-drop_answers {𝓁} : hub-impl-Hub-drop_answers-given {𝓁, _}
+hub-impl-Hub-drop_answers = record {
+  answers = λ now. ⊤;
+  answers-measure = λ now. length now.shop.upstream.answers;
+}
+
+abbrev pub node-impl-Parts-step {𝓁} : node-impl-Parts-step-given {𝓁, _}
+node-impl-Parts-step = record {
+  broken = λ now. ⊤;
+  broken-measure = λ now. length now.self.hub.broken;
+  loop-at = λ now. ⊤;
+}
+
+abbrev pub node-impl-Parts-cut {𝓁} : node-impl-Parts-cut-given {𝓁, _}
+node-impl-Parts-cut = record {
+  loop-at = λ now. ⊤;
+  loop-at-2 = λ now. ⊤;
+}
+
+abbrev pub node-impl-Parts-act {𝓁} : node-impl-Parts-act-given {𝓁, _}
+node-impl-Parts-act = record {
+  loop-server = λ now. ⊤;
+}

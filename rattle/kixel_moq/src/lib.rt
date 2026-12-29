@@ -1,0 +1,72 @@
+//! The MoQ service of a Kixel link: moq-lite-08's requests and groups among the link's other streams, and which relays content came
+//! through.
+//!
+//! The link has its own setup, credentials and routes. Whoever has the link hands on the streams and datagrams of this service alone.
+#![total]
+#![never_panics]
+
+mod path;
+
+use kixel_net::NodeId;
+use moq_coding::coding::{Decoder, Encoder};
+use moq_lite08::Dialect;
+use moq_lite08_wire::{FORM, Message, encode, stream};
+use route_node::{BadPath, RelayPath};
+
+pub use path::{Crossed, MAX_RELAYS, On};
+
+/// One link of a mesh, whose two ends may each be a relay.
+#[derive(Clone, Copy, Drop, Debug)]
+pub struct Mesh {
+    me: NodeId,
+    /// What the peer said that it is, if both said so.
+    peer: Option<NodeId>,
+}
+
+impl Mesh {
+    pub fn new(me: NodeId, peer: Option<NodeId>) -> Mesh {
+        Mesh { me, peer }
+    }
+
+    /// Whether each answer to a request for content starts with a path, for which `waits` stands wherever one is answered.
+    pub fn says_paths(&self) -> bool {
+        self.peer.is_some()
+    }
+
+    /// The path of what this relay has itself.
+    pub fn here(&self) -> RelayPath {
+        RelayPath::here(self.me)
+    }
+
+    /// The message that says a path, which goes [ahead](moq_lite08::Serve::ahead) of the next answer. `None` if this link says none.
+    pub fn message(&self, on: On, path: &RelayPath) -> Option<Vec<u8>> {
+        if !self.says_paths() {
+            return None;
+        }
+        let mut w = Encoder::new(Vec::new(), FORM);
+        match encode(&Crossed { on, relays: path.relays().to_vec() }, &mut w) {
+            Ok(()) => Some(w.finish()),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Dialect for Mesh {
+    const BASE: u8 = 0x20;
+
+    fn path_kind(&self, kind: u64) -> Option<u64> {
+        match kind {
+            stream::SUBSCRIBE | stream::FETCH => Some(path::RELAYS),
+            stream::DATAGRAMS => Some(path::DATAGRAM_RELAYS),
+            _ => None,
+        }
+    }
+
+    fn path(&self, kind: u64, body: &mut Decoder<'_>) -> Result<RelayPath, BadPath> {
+        let Some(peer) = self.peer else { return Err(BadPath::Malformed) };
+        match Crossed::read(Some(kind), body) {
+            Ok(Crossed { on: _, relays }) if body.is_empty() => RelayPath::through(relays, peer, self.me),
+            _ => Err(BadPath::Malformed),
+        }
+    }
+}

@@ -1,0 +1,23 @@
+//! Leave to send something, which only a permit that is active gives.
+
+ghost { use Rattle.scope_view.specs as scopes };
+
+use route_node::{Permit, RouteNode};
+
+/// Says that a permit is active now.
+///
+/// All that writes content asks for one. It borrows the route table, so the table can't change while there is one: what is sent
+/// under it is sent under a scope that allows the path at that moment.
+#[derive(Clone, Copy, Drop)]
+pub struct Pass<'a> {
+    routes: &'a RouteNode,
+    permit: &'a Permit,
+    ghost active: { scopes.Active routes.now.permits permit.now.id },
+}
+
+impl<'a> Pass<'a> {
+    /// `None` if the permit was revoked, or its scope doesn't allow the path any more.
+    pub fn check(routes: &'a RouteNode, permit: &'a Permit) -> Option<Pass<'a>> {
+        if routes.is_active(permit) { Some(Pass { routes, permit }) } else { None }
+    }
+}

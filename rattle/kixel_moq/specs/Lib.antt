@@ -1,0 +1,43 @@
+-- The bytes of a path.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.kixel_net.types use node-NodeId as NodeId
+from Rattle.kixel_moq.types use path-Crossed as Crossed, path-On as On
+pub from Rattle.kixel_route.specs.Rule use on_chain
+from Rattle.moq_coding.specs use Fits, Form, varint
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub relay : Form → NodeId → List ℕ
+relay form it = varint form it.id
+
+abbrev pub relays : Form → List NodeId → List ℕ
+relays form all = varint form (length all) ++ each (relay form) all
+
+abbrev pub IsRelay : Form → NodeId → Type 0
+IsRelay form it = Fits form it.id × (1 ≤ it.id)
+
+abbrev pub IsNamed : Form → List NodeId → Type 0
+IsNamed form all = Fits form (length all) × Every (IsRelay form) all
+
+-- Whether each relay is there once.
+abbrev pub once : List NodeId → Bool
+once [] = true
+once (first ∷ rest) = not (on_chain first.id rest) && once rest
+
+abbrev pub kind_of : On → ℕ
+kind_of On.Groups = 6
+kind_of On.Datagrams = 1
+
+abbrev pub kind : Crossed → ℕ
+kind it = kind_of it.on
+
+abbrev pub crossed : Crossed → Form → List ℕ
+crossed it form = relays form it.relays
+
+abbrev pub IsCrossed : Crossed → Form → Type 0
+IsCrossed it form =
+    IsNamed form it.relays × (1 ≤ length it.relays) × (length it.relays ≤ 32) × (once it.relays ≡ true)

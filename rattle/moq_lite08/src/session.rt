@@ -1,0 +1,1370 @@
+//! One session: what each stream is for, and what may come on it when.
+//!
+//! No bytes wait here for more of a message or for an answer. They stay with the transport, so its credit bounds them.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::span::{End as Till, Order as Way, Span, Start as From};
+use kixel_net::Prefix;
+use kixel_route::{Broadcast, Msg};
+use live_track::id::{self, Id};
+use live_track::ring::{self, TrackEnd};
+use moq_coding::coding::{DecodeError, Decoder, Encoder};
+use moq_coding::{SessionError, StreamError};
+use moq_lite08_wire::announce::Announce;
+use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::control::{Goaway, Probe};
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsAnswer, DatagramsUpdate, MAX_DATAGRAM};
+use moq_lite08_wire::fetch::{Fetch, FetchEnd, FetchStart, FetchUpdate};
+use moq_lite08_wire::frame::Group;
+use moq_lite08_wire::setup::{Sender, Setup};
+use moq_lite08_wire::subscribe::{Start, Subscribe, SubscribeAnswer, SubscribeUpdate};
+use moq_lite08_wire::tracks::{Tracks, TracksAnswer};
+use moq_lite08_wire::{FORM, Message, Mode, Order, Prev, Target, decode, encode, fields, message, stream};
+use route_node::{BadPath, RelayPath};
+use track_bridge::{Ask, Dropped, Finish, Start as At, Took};
+
+use crate::claims::{Claims, Wanted, wanted};
+use crate::engine::Engine;
+use crate::facts::{Facts, count};
+use crate::intake::{Got, Intake};
+use crate::listing::Names;
+use crate::pull::Pull;
+use crate::serve::say;
+use crate::table::Table;
+use crate::transport::{self, Half, Open, Streams, Transport};
+
+/// What a session holds for its peer at most. Each is well above what any use of it takes.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Claims that the peer announces.
+    pub claims: usize,
+    /// Credentials beside the connection's.
+    pub tokens: usize,
+    /// What the frames of one fetched group weigh, for it has to be whole before anyone gets it.
+    pub group: u64,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { claims: 262_144, tokens: 64, group: 256 * 1024 * 1024 };
+}
+
+/// The least credit that each stream of the peer has to have, or a message may never come whole.
+pub const MIN_WINDOW: usize = 128 * 1024;
+
+/// What a protocol that shares these streams adds to them.
+pub trait Dialect {
+    /// What its stream types and datagram types are above ours.
+    const BASE: u8;
+
+    /// The type of the message that says a [`RelayPath`] on a stream of this kind. `None` if it has none.
+    fn path_kind(&self, kind: u64) -> Option<u64>;
+
+    /// Reads the body of one, all of it, as the path that this side passes on.
+    fn path(&self, kind: u64, body: &mut Decoder<'_>) -> Result<RelayPath, BadPath>;
+}
+
+/// moq-lite-08 itself, which has sessions of its own and says no path.
+#[derive(Clone, Copy, Drop, Debug)]
+pub struct Lite;
+
+impl Dialect for Lite {
+    const BASE: u8 = 0;
+
+    fn path_kind(&self, _kind: u64) -> Option<u64> {
+        None
+    }
+
+    fn path(&self, _kind: u64, _body: &mut Decoder<'_>) -> Result<RelayPath, BadPath> {
+        Err(BadPath::Malformed)
+    }
+}
+
+/// One group that comes of a subscription.
+#[derive(Drop)]
+pub(crate) struct Lane {
+    /// The Subscribe ID.
+    id: u64,
+    source: u64,
+    key: u64,
+    intake: Intake,
+}
+
+/// What a stream is for.
+#[derive(Drop)]
+enum Role {
+    /// Its type has yet to come.
+    New,
+    /// The first message of a stream of the peer, of this type, has yet to come or has to wait.
+    First(u64),
+    /// The peer asked for something, and may say more of that.
+    Asked { kind: u64, id: Option<u64> },
+    /// A group of this Subscribe ID, whose answer has yet to come.
+    Early(u64),
+    Lane(Lane),
+    Announce,
+    /// Ours, by its Subscribe ID.
+    Sub(u64),
+    Cast(u64),
+    Pull(Pull),
+    List { list: u64, names: Names },
+    /// What the peer lets this side do.
+    Verdict,
+    /// What this side lets the peer do. `is_token` says that the peer opened it for a credential of its own.
+    Grant { is_token: bool },
+    Probe,
+    /// Nothing more may come. `is_strict` says that the session closes if something does.
+    Done { is_strict: bool },
+}
+
+struct Stream {
+    stream: u64,
+    /// This side's half, unless it ended, or is the engine's, or there is none.
+    half: Option<Half>,
+    role: Role,
+}
+
+/// A subscription of ours.
+#[derive(Drop)]
+struct Sub {
+    source: u64,
+    stream: u64,
+    timing: bool,
+    /// `None` until it is answered.
+    facts: Option<Facts>,
+    /// The streams of its groups that are on their way.
+    lanes: BTreeSet<u64>,
+    ending: Option<TrackEnd>,
+}
+
+/// A request of ours for datagrams.
+#[derive(Drop)]
+struct Ears {
+    source: u64,
+    is_answered: bool,
+}
+
+/// What comes next on a stream.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Turn {
+    Again,
+    /// The rest of something has yet to come.
+    More,
+    /// It has to wait for something else.
+    Stuck,
+    /// Nothing more is read.
+    Over,
+}
+
+/// Why reading a stream stopped.
+#[derive(Drop)]
+pub(crate) enum Fault {
+    /// The peer broke the protocol, or did too much.
+    Session(SessionError),
+    /// Only this stream is of no use.
+    Stream(StreamError),
+    /// What it asked for comes through this very node. That ends here, as if the peer had no way.
+    Loop,
+}
+
+type Step = Result<Turn, Fault>;
+
+fn violation() -> Fault {
+    Fault::Session(SessionError::ProtocolViolation)
+}
+
+/// Reads a message off the front. `None` if it has yet to come whole.
+pub(crate) fn read<'a, M: Message<'a> + Drop>(rest: &mut &'a [u8]) -> Result<Option<M>, Fault> {
+    let mut r = Decoder::new(*rest, FORM);
+    match decode(&mut r) {
+        Ok(msg) => {
+            *rest = r.rest();
+            Ok(Some(msg))
+        }
+        Err(DecodeError::Short) => Ok(None),
+        Err(_) => Err(violation()),
+    }
+}
+
+/// Whether what a GROUP says of the group before is what makes it no message. That closes the session, unlike the rest.
+fn breaks_prev(bytes: &[u8]) -> bool {
+    let mut r = Decoder::new(bytes, FORM);
+    let Ok(mut body) = message::body(&mut r) else { return false };
+    let Ok(_) = body.varint() else { return false };
+    let Ok(key) = body.varint() else { return false };
+    fields::read_prev(&mut body, key).is_err()
+}
+
+pub(crate) fn live_prev(prev: Prev) -> id::Prev {
+    match prev {
+        Prev::First => id::Prev::First,
+        Prev::Group(key) => id::Prev::Group(key),
+        Prev::Unknown => id::Prev::Unknown,
+    }
+}
+
+/// A session, from the side that `peer` says the other one is.
+///
+/// It is linear, for it has the streams. Only [`Session::end`] uses it up. All that a session holds for its peer is bounded by its
+/// [`Limits`], and by how many streams the transport lets the peer have at a time.
+///
+/// Its owner hands it what the transport has, in the order that it came, and after each call takes what [`Session::resumed`] has.
+/// Each request of ours goes by the number of its stream from then on, and `None` says that the session is closed or the request
+/// can't be written.
+pub struct Session<D> {
+    dialect: D,
+    peer: Sender,
+    limits: Limits,
+    /// Numbers for the streams of whoever writes groups.
+    pub streams: Streams,
+    all: Table<Stream>,
+    /// Subscribe IDs, ours and the peer's.
+    ids: u64,
+    subs: BTreeMap<u64, Sub>,
+    ears: BTreeMap<u64, Ears>,
+    theirs: BTreeSet<u64>,
+    /// The streams that only come once, by type.
+    seen: BTreeSet<u64>,
+    claims: Claims,
+    /// This side's Announce Stream.
+    announces: Option<Half>,
+    /// Whether the connection's credential was decided. Requests wait for that.
+    is_decided: bool,
+    waiting: BTreeSet<u64>,
+    /// The Auth Streams for the credentials of the two connections.
+    ours: Option<u64>,
+    unasked: Option<u64>,
+    tokens: usize,
+    resumed: VecDeque<u64>,
+    is_closed: bool,
+}
+
+impl<D: Dialect + Drop> Session<D> {
+    pub fn new(dialect: D, peer: Sender, limits: Limits) -> Session<D> {
+        Session {
+            dialect,
+            peer,
+            limits,
+            streams: Streams::new(),
+            all: Table::new(),
+            ids: 0,
+            subs: BTreeMap::new(),
+            ears: BTreeMap::new(),
+            theirs: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            claims: Claims::new(limits.claims),
+            announces: None,
+            // Another protocol decides that before any of its streams get here.
+            is_decided: D::BASE > 0,
+            waiting: BTreeSet::new(),
+            ours: None,
+            unasked: None,
+            tokens: 0,
+            resumed: VecDeque::new(),
+            is_closed: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
+    /// Closes the session. It takes in nothing more, and [`Session::end`] is left to do.
+    pub fn close<T: Transport>(&mut self, error: &SessionError, out: &mut T) {
+        if !self.is_closed {
+            self.is_closed = true;
+            transport::close(error, out);
+        }
+    }
+
+    /// A stream whose bytes may be taken now, though they weren't before. Offer them again, even if there are none.
+    pub fn resumed(&mut self) -> Option<u64> {
+        self.resumed.pop_front()
+    }
+
+    // ---- What the transport has
+
+    /// The peer opened a stream. The number has to be one that no other has.
+    pub fn accept<T: Transport>(&mut self, stream: u64, is_bidi: bool, out: &mut T) {
+        let half = if is_bidi { Some(Half::new(stream)) } else { None };
+        self.keep(Stream { stream, half, role: Role::New }, out);
+    }
+
+    fn keep<T: Transport>(&mut self, it: Stream, out: &mut T) {
+        if let Some(before) = self.all.put(it.stream, it) {
+            // Two of one number, which the transport saw to that there aren't.
+            before.lose(out);
+        }
+    }
+
+    /// All the bytes of a stream that weren't taken yet, and whether the peer finished it with these. Returns how many it took. The
+    /// others have to come again once there are more, or once [`Session::resumed`] says so.
+    pub fn recv<E: Engine, T: Transport>(
+        &mut self,
+        stream: u64,
+        bytes: &[u8],
+        is_last: bool,
+        engine: &mut E,
+        out: &mut T,
+    ) -> usize {
+        if self.is_closed {
+            return bytes.len();
+        }
+        let Some(mut it) = self.all.take(stream) else { return bytes.len() };
+        let mut rest = bytes;
+        match self.work(&mut it, &mut rest, engine, out) {
+            Turn::Over if !self.is_closed => {
+                it.lose(out);
+                bytes.len()
+            }
+            Turn::More if is_last => {
+                self.over(it, !rest.is_empty(), engine, out);
+                bytes.len()
+            }
+            _ => {
+                self.keep(it, out);
+                bytes.len().saturating_sub(rest.len())
+            }
+        }
+    }
+
+    /// Reads what there is.
+    fn work<E: Engine, T: Transport>(
+        &mut self,
+        it: &mut Stream,
+        rest: &mut &[u8],
+        engine: &mut E,
+        out: &mut T,
+    ) -> Turn {
+        // Each step but a few takes a byte at least.
+        for _ in 0..rest.len().saturating_add(4) {
+            match self.step(it, rest, engine, out) {
+                Ok(Turn::Again) => {}
+                Ok(turn) => return turn,
+                Err(Fault::Session(error)) => {
+                    self.close(&error, out);
+                    return Turn::Over;
+                }
+                Err(Fault::Stream(error)) => {
+                    self.refuse(it, &error, &error, engine, out);
+                    return Turn::Over;
+                }
+                Err(Fault::Loop) => {
+                    self.refuse(it, &StreamError::Cancel, &StreamError::Unroutable, engine, out);
+                    return Turn::Over;
+                }
+            }
+        }
+        Turn::More
+    }
+
+    /// Nothing more is read of a stream, nor written on it if this side has its half. The peer gets to know the `error`, and whoever
+    /// had a use for the stream the `cause`.
+    fn refuse<E: Engine, T: Transport>(
+        &mut self,
+        it: &mut Stream,
+        error: &StreamError,
+        cause: &StreamError,
+        engine: &mut E,
+        out: &mut T,
+    ) {
+        transport::stop(it.stream, error, out);
+        if let Some(half) = it.half.take() {
+            half.reset(error, out);
+        }
+        self.part(it, Some(cause), engine, out);
+    }
+
+    /// What a stream was for is over. Without an error, the peer finished it.
+    fn part<E: Engine, T: Transport>(
+        &mut self,
+        it: &mut Stream,
+        error: Option<&StreamError>,
+        engine: &mut E,
+        out: &mut T,
+    ) {
+        let cause = match error {
+            Some(error) => error.clone(),
+            None => StreamError::Unroutable,
+        };
+        match std::mem::replace(&mut it.role, Role::Done { is_strict: false }) {
+            Role::Early(id) => self.landed(id, it.stream, engine),
+            Role::Lane(Lane { id, source, key, intake }) => {
+                intake.release(engine.slab());
+                // Without its subscription, nobody waits for it.
+                if self.subs.contains_key(&id) {
+                    engine.end(source, key, Finish::Cut);
+                }
+                self.landed(id, it.stream, engine);
+            }
+            Role::Asked { kind: _, id } => {
+                if let Some(id) = id {
+                    self.theirs.remove(&id);
+                }
+                if error.is_some() {
+                    engine.stopped(it.stream);
+                }
+            }
+            Role::Sub(id) => {
+                let is_told = match self.subs.get(&id) {
+                    Some(sub) => sub.ending.is_some(),
+                    None => true,
+                };
+                // The rest of its groups may be on their way still.
+                if !(is_told && error.is_none()) {
+                    if let Some(sub) = self.subs.remove(&id) {
+                        self.drop_lanes(sub.lanes, engine, out);
+                        engine.failed(sub.source, cause);
+                    }
+                }
+            }
+            Role::Cast(id) => {
+                if let Some(ears) = self.ears.remove(&id) {
+                    let is_over = error.is_none() && ears.is_answered;
+                    engine.datagrams_over(ears.source, if is_over { None } else { Some(cause) });
+                }
+            }
+            Role::Pull(pull) => pull.close(error.is_none(), engine),
+            Role::List { list, names: _ } => {
+                engine.list_over(list, if error.is_some() { Some(cause) } else { None });
+            }
+            Role::Verdict => {
+                if self.unasked == Some(it.stream) {
+                    self.unasked = None;
+                }
+                engine.granted(it.stream, None);
+            }
+            Role::Grant { is_token } => {
+                if is_token {
+                    self.tokens = self.tokens.saturating_sub(1);
+                } else {
+                    self.ours = None;
+                }
+                engine.forgotten(it.stream);
+            }
+            Role::Announce => {
+                if let Some(msg) = self.claims.withdrawn() {
+                    engine.heard(msg);
+                }
+            }
+            Role::New | Role::First(_) | Role::Probe | Role::Done { .. } => {}
+        }
+        self.waiting.remove(&it.stream);
+    }
+
+    /// Nobody wants these groups any more.
+    fn drop_lanes<E: Engine, T: Transport>(&mut self, lanes: BTreeSet<u64>, engine: &mut E, out: &mut T) {
+        for stream in lanes {
+            if let Some(mut it) = self.all.take(stream) {
+                if let Role::Lane(lane) = std::mem::replace(&mut it.role, Role::Done { is_strict: false }) {
+                    lane.intake.release(engine.slab());
+                }
+                transport::stop(stream, &StreamError::Cancel, out);
+                it.lose(out);
+            }
+        }
+    }
+
+    /// The peer's half ended. `is_cut` says that the last message on it lacks its end.
+    fn over<E: Engine, T: Transport>(&mut self, mut it: Stream, is_cut: bool, engine: &mut E, out: &mut T) {
+        let (is_bad, is_new) = match &it.role {
+            Role::New => (false, true),
+            // These have to come whole.
+            Role::First(kind) => (if it.half.is_some() { *kind == stream::AUTH } else { *kind != stream::GROUP }, true),
+            Role::Announce | Role::Verdict | Role::Grant { .. } => (is_cut, false),
+            _ => (false, false),
+        };
+        if is_bad {
+            self.close(&SessionError::ProtocolViolation, out);
+        }
+        // An answer says all that there is only if its last message is whole. A group says itself what it lacks.
+        let is_lost = is_cut && matches!(&it.role, Role::Sub(_) | Role::Cast(_) | Role::Pull(_) | Role::List { .. });
+        self.part(&mut it, if is_lost { Some(&StreamError::MalformedTrack) } else { None }, engine, out);
+        if is_new {
+            it.lose(out);
+            return;
+        }
+        // Both sides finish a stream.
+        let Stream { stream: _, half, role: _ } = it;
+        if let Some(half) = half {
+            half.finish(out);
+        }
+    }
+
+    /// The peer gave up what it sends on a stream.
+    pub fn reset<E: Engine, T: Transport>(&mut self, stream: u64, code: u32, engine: &mut E, out: &mut T) {
+        let Some(mut it) = self.all.take(stream) else { return };
+        let is_control = match &it.role {
+            Role::First(kind) => it.half.is_none() && *kind != stream::GROUP,
+            // Browsers can't say why.
+            Role::Announce => code != 0,
+            _ => false,
+        };
+        if is_control {
+            self.close(&SessionError::ProtocolViolation, out);
+        }
+        let error = StreamError::from_code(code);
+        self.part(&mut it, Some(&error), engine, out);
+        it.lose(out);
+    }
+
+    /// The peer has no use for what this side sends on a stream.
+    pub fn stopped<E: Engine, T: Transport>(&mut self, stream: u64, code: u32, engine: &mut E, out: &mut T) {
+        let is_announce = match &self.announces {
+            Some(half) => half.stream() == stream,
+            None => false,
+        };
+        if is_announce {
+            self.close(&SessionError::from_code(code), out);
+            return;
+        }
+        let Some(mut it) = self.all.take(stream) else {
+            engine.stopped(stream);
+            return;
+        };
+        if matches!(it.role, Role::New | Role::First(_)) {
+            // It never gets an answer, so it is no request any more.
+            self.refuse(&mut it, &StreamError::Cancel, &StreamError::Cancel, engine, out);
+            it.lose(out);
+            return;
+        }
+        match it.half.take() {
+            Some(half) => half.reset(&StreamError::Cancel, out),
+            None => engine.stopped(stream),
+        }
+        self.keep(it, out);
+    }
+
+    /// Ends every stream. What came of each subscription and fetch so far is all, and may go on over another session.
+    pub fn end<E: Engine, T: Transport>(self, engine: &mut E, out: &mut T) {
+        let mut this = self;
+        this.is_closed = true;
+        // This comes first, for its open groups aren't over: another session may bring the rest of them. Even a subscription that
+        // has nothing more to come may have lost some of a group here.
+        for sub in std::mem::take(&mut this.subs).values() {
+            engine.closed(sub.source);
+        }
+        let error = StreamError::Session(SessionError::Internal);
+        for key in this.all.keys() {
+            let Some(mut it) = this.all.take(key) else { continue };
+            this.part(&mut it, Some(&error), engine, out);
+            it.lose(out);
+        }
+        let Session {
+            dialect: _,
+            peer: _,
+            limits: _,
+            streams: _,
+            all,
+            ids: _,
+            subs: _,
+            ears: _,
+            theirs: _,
+            seen: _,
+            claims: _,
+            announces,
+            is_decided: _,
+            waiting: _,
+            ours: _,
+            unasked: _,
+            tokens: _,
+            resumed: _,
+            is_closed: _,
+        } = this;
+        let mut left = all.into_all();
+        'left: while let Some(it) = left.pop() {
+            it.lose(out);
+        }
+        left.destroy_empty();
+        if let Some(half) = announces {
+            half.reset(&error, out);
+        }
+    }
+
+    // ---- The next message of a stream
+
+    fn step<E: Engine, T: Transport>(
+        &mut self,
+        it: &mut Stream,
+        rest: &mut &[u8],
+        engine: &mut E,
+        out: &mut T,
+    ) -> Step {
+        match &mut it.role {
+            Role::New => {
+                let mut r = Decoder::new(*rest, FORM);
+                let kind = match r.varint() {
+                    Ok(kind) => kind,
+                    Err(_) => return Ok(Turn::More),
+                };
+                *rest = r.rest();
+                self.typed(it, kind)
+            }
+            Role::First(kind) => {
+                let kind = *kind;
+                if it.half.is_some() {
+                    self.requested(it, kind, rest, engine)
+                } else {
+                    self.came(it, kind, rest, engine)
+                }
+            }
+            Role::Early(_) => self.group(it, rest, engine),
+            Role::Asked { kind, id: _ } => {
+                let stream = it.stream;
+                match *kind {
+                    stream::SUBSCRIBE => {
+                        let Some(update) = read::<SubscribeUpdate>(rest)? else { return Ok(Turn::More) };
+                        engine.subscribe_update(stream, update);
+                    }
+                    stream::FETCH => {
+                        let Some(update) = read::<FetchUpdate>(rest)? else { return Ok(Turn::More) };
+                        engine.fetch_update(stream, update.priority);
+                    }
+                    stream::DATAGRAMS => {
+                        let Some(update) = read::<DatagramsUpdate>(rest)? else { return Ok(Turn::More) };
+                        engine.datagrams_update(stream, update);
+                    }
+                    _ => return if rest.is_empty() { Ok(Turn::More) } else { Err(violation()) },
+                }
+                Ok(Turn::Again)
+            }
+            Role::Lane(lane) => {
+                let got = match lane.intake.next(rest, engine.slab()) {
+                    Ok(Some(got)) => got,
+                    Ok(None) => return Ok(Turn::More),
+                    Err(error) => return Err(Fault::Stream(error)),
+                };
+                let (id, source, key) = (lane.id, lane.source, lane.key);
+                let took = match got {
+                    Got::Frame(frame) => match frame.live(engine.slab()) {
+                        Some(frame) => engine.frame(source, key, frame),
+                        None => return Err(Fault::Stream(StreamError::TooFarBehind)),
+                    },
+                    Got::Time(delta) => engine.time(source, key, delta),
+                    Got::Last(end) => {
+                        engine.end(source, key, match end {
+                            ring::End::Complete { end_ts } => Finish::Whole { end_ts },
+                            ring::End::Incomplete(_) => Finish::Cut,
+                        });
+                        it.role = Role::Done { is_strict: false };
+                        self.landed(id, it.stream, engine);
+                        return Ok(Turn::Again);
+                    }
+                };
+                if took == Took::Stop {
+                    transport::stop(it.stream, &StreamError::Cancel, out);
+                    it.role = Role::Done { is_strict: false };
+                    self.landed(id, it.stream, engine);
+                }
+                Ok(Turn::Again)
+            }
+            Role::Announce => {
+                let Some(msg) = read::<Announce<'_>>(rest)? else { return Ok(Turn::More) };
+                match self.claims.hear(msg, self.announces.as_ref(), out) {
+                    Ok(Some(msg)) => engine.heard(msg),
+                    Ok(None) => {}
+                    Err(error) => return Err(Fault::Session(error)),
+                }
+                Ok(Turn::Again)
+            }
+            Role::Sub(id) => {
+                let id = *id;
+                let is_over = match self.subs.get(&id) {
+                    Some(sub) => sub.ending.is_some(),
+                    None => true,
+                };
+                if is_over {
+                    // Nothing follows the end of the track, though some of its groups may.
+                    return if rest.is_empty() { Ok(Turn::More) } else { Err(violation()) };
+                }
+                if let Some(turn) = self.path(it.stream, stream::SUBSCRIBE, rest, engine)? {
+                    return Ok(turn);
+                }
+                let Some(answer) = read::<SubscribeAnswer<'_>>(rest)? else { return Ok(Turn::More) };
+                self.answered(id, answer, engine)
+            }
+            Role::Cast(id) => {
+                let id = *id;
+                if let Some(turn) = self.path(it.stream, stream::DATAGRAMS, rest, engine)? {
+                    return Ok(turn);
+                }
+                let Some(answer) = read::<DatagramsAnswer<'_>>(rest)? else { return Ok(Turn::More) };
+                let Some(ears) = self.ears.get_mut(&id) else { return Ok(Turn::Over) };
+                if std::mem::replace(&mut ears.is_answered, true) {
+                    return Err(violation());
+                }
+                engine.datagrams_opened(ears.source, answer.info);
+                Ok(Turn::Again)
+            }
+            Role::Pull(pull) => {
+                if pull.is_between() {
+                    if let Some(turn) = self.path(it.stream, stream::FETCH, rest, engine)? {
+                        return Ok(turn);
+                    }
+                }
+                Ok(if pull.step(rest, self.limits.group, engine)? { Turn::Again } else { Turn::More })
+            }
+            Role::List { list, names } => {
+                let Some(change) = read::<TracksAnswer<'_>>(rest)? else { return Ok(Turn::More) };
+                if names.is_full() {
+                    return Err(Fault::Session(SessionError::TooManyRequests));
+                }
+                if !names.take(&change) {
+                    return Err(violation());
+                }
+                engine.listed(*list, change);
+                Ok(Turn::Again)
+            }
+            Role::Verdict => {
+                let Some(auth) = read::<Auth<'_>>(rest)? else { return Ok(Turn::More) };
+                self.verdict(it, auth, engine)
+            }
+            Role::Probe => {
+                let Some(probe) = read::<Probe>(rest)? else { return Ok(Turn::More) };
+                engine.probe(it.stream, probe);
+                Ok(Turn::Again)
+            }
+            // The peer has nothing to say on these.
+            Role::Grant { .. } => if rest.is_empty() { Ok(Turn::More) } else { Err(violation()) },
+            Role::Done { is_strict } => {
+                if *is_strict && !rest.is_empty() {
+                    return Err(violation());
+                }
+                *rest = &[];
+                Ok(Turn::More)
+            }
+        }
+    }
+
+    /// The type of a stream came.
+    fn typed(&mut self, it: &mut Stream, kind: u64) -> Step {
+        let is_known = match kind.checked_sub(D::BASE as u64) {
+            Some(kind) => {
+                it.role = Role::First(kind);
+                let is_own = D::BASE == 0;
+                if it.half.is_some() {
+                    match kind {
+                        stream::SUBSCRIBE | stream::FETCH | stream::TRACKS | stream::DATAGRAMS => true,
+                        stream::AUTH | stream::PROBE => is_own,
+                        _ => false,
+                    }
+                } else {
+                    match kind {
+                        stream::GROUP => true,
+                        stream::SETUP | stream::ANNOUNCE | stream::GOAWAY => {
+                            if is_own && !self.seen.insert(kind) {
+                                return Err(violation());
+                            }
+                            is_own
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            None => false,
+        };
+        if is_known {
+            return Ok(Turn::Again);
+        }
+        it.role = Role::Done { is_strict: false };
+        Err(Fault::Stream(StreamError::NotSupported))
+    }
+
+    /// Whether it has to wait until the connection's credential was decided.
+    fn waits(&mut self, stream: u64) -> bool {
+        if self.is_decided {
+            return false;
+        }
+        self.waiting.insert(stream);
+        true
+    }
+
+    /// The first message of a request.
+    fn requested<E: Engine>(&mut self, it: &mut Stream, kind: u64, rest: &mut &[u8], engine: &mut E) -> Step {
+        if kind != stream::AUTH && self.waits(it.stream) {
+            return Ok(Turn::Stuck);
+        }
+        let mut id = None;
+        match kind {
+            stream::SUBSCRIBE => {
+                let Some(ask) = read::<Subscribe<'_>>(rest)? else { return Ok(Turn::More) };
+                let broadcast = self.named(&ask.target)?;
+                id = Some(self.numbered(ask.id)?);
+                if let Some(half) = it.half.take() {
+                    engine.subscribe(half, broadcast, ask);
+                }
+            }
+            stream::FETCH => {
+                let Some(ask) = read::<Fetch<'_>>(rest)? else { return Ok(Turn::More) };
+                let broadcast = self.named(&ask.target)?;
+                if let Some(half) = it.half.take() {
+                    engine.fetch(half, broadcast, ask);
+                }
+            }
+            stream::DATAGRAMS => {
+                let Some(ask) = read::<Datagrams<'_>>(rest)? else { return Ok(Turn::More) };
+                let broadcast = self.named(&ask.target)?;
+                id = Some(self.numbered(ask.id)?);
+                if let Some(half) = it.half.take() {
+                    engine.datagrams(half, broadcast, ask);
+                }
+            }
+            stream::TRACKS => {
+                let Some(ask) = read::<Tracks<'_>>(rest)? else { return Ok(Turn::More) };
+                let broadcast = self.named(&ask.target)?;
+                if let Some(half) = it.half.take() {
+                    engine.tracks(half, broadcast);
+                }
+            }
+            stream::PROBE => {
+                it.role = Role::Probe;
+                return Ok(Turn::Again);
+            }
+            _ => {
+                let Some(auth) = read::<Auth<'_>>(rest)? else { return Ok(Turn::More) };
+                let Auth::Token(token) = auth else {
+                    // This is what the connection's own credential earned here.
+                    if self.unasked.is_some() {
+                        return Err(violation());
+                    }
+                    self.unasked = Some(it.stream);
+                    it.role = Role::Verdict;
+                    return self.verdict(it, auth, engine);
+                };
+                if self.tokens >= self.limits.tokens {
+                    return Err(Fault::Session(SessionError::TooManyRequests));
+                }
+                self.tokens = self.tokens.saturating_add(1);
+                it.role = Role::Grant { is_token: true };
+                engine.token(it.stream, token);
+                return Ok(Turn::Again);
+            }
+        }
+        it.role = Role::Asked { kind, id };
+        Ok(Turn::Again)
+    }
+
+    fn named(&self, target: &Target<'_>) -> Result<Wanted, Fault> {
+        wanted(target).ok_or(violation())
+    }
+
+    /// A Subscribe ID, which no other request of the peer may have.
+    fn numbered(&mut self, id: u64) -> Result<u64, Fault> {
+        if self.theirs.insert(id) { Ok(id) } else { Err(violation()) }
+    }
+
+    /// The first message of a stream that only the peer writes.
+    fn came<E: Engine>(
+        &mut self,
+        it: &mut Stream,
+        kind: u64,
+        rest: &mut &[u8],
+        engine: &mut E,
+    ) -> Step {
+        match kind {
+            stream::GROUP => self.group(it, rest, engine),
+            stream::SETUP => {
+                let mut r = Decoder::new(*rest, FORM);
+                let setup = match Setup::decode(&mut r) {
+                    Ok(setup) => setup,
+                    Err(DecodeError::Short) => return Ok(Turn::More),
+                    Err(_) => return Err(violation()),
+                };
+                if !setup.is_from(self.peer) {
+                    return Err(violation());
+                }
+                engine.setup(setup);
+                *rest = r.rest();
+                it.role = Role::Done { is_strict: true };
+                Ok(Turn::Again)
+            }
+            stream::GOAWAY => {
+                let Some(goaway) = read::<Goaway<'_>>(rest)? else { return Ok(Turn::More) };
+                if self.peer != Sender::Server && !goaway.uri.is_empty() {
+                    return Err(violation());
+                }
+                engine.goaway(goaway.uri, goaway.timeout);
+                it.role = Role::Done { is_strict: true };
+                Ok(Turn::Again)
+            }
+            _ => {
+                if self.waits(it.stream) {
+                    return Ok(Turn::Stuck);
+                }
+                it.role = Role::Announce;
+                Ok(Turn::Again)
+            }
+        }
+    }
+
+    /// A message of another protocol, if that is what comes next.
+    fn path<E: Engine>(&self, stream: u64, kind: u64, rest: &mut &[u8], engine: &mut E) -> Result<Option<Turn>, Fault> {
+        let Some(wanted) = self.dialect.path_kind(kind) else { return Ok(None) };
+        let mut r = Decoder::new(*rest, FORM);
+        match r.varint() {
+            Ok(kind) if kind == wanted => {}
+            _ => return Ok(None),
+        }
+        let mut body = match message::body(&mut r) {
+            Ok(body) => body,
+            Err(DecodeError::Short) => return Ok(Some(Turn::More)),
+            Err(_) => return Err(violation()),
+        };
+        match self.dialect.path(wanted, &mut body) {
+            Ok(path) => engine.path(stream, path),
+            Err(BadPath::Malformed) => return Err(violation()),
+            Err(BadPath::Looped) => return Err(Fault::Loop),
+        }
+        *rest = r.rest();
+        Ok(Some(Turn::Again))
+    }
+
+    // ---- Subscriptions
+
+    fn id(&mut self) -> u64 {
+        let id = self.ids;
+        self.ids = id.saturating_add(1);
+        id
+    }
+
+    /// Opens a stream with a request.
+    fn request<'a, M: Message<'a>, T: Transport>(&mut self, kind: u64, msg: &M, role: Role, out: &mut T) -> Option<u64> {
+        let mut w = Encoder::new(Vec::new(), FORM);
+        let is_written = w.varint(kind.saturating_add(D::BASE as u64)).is_ok() && encode(msg, &mut w).is_ok();
+        if !is_written || self.is_closed {
+            return None;
+        }
+        let half = self.streams.open(Open::Request, out);
+        half.write(&w.finish(), out);
+        let stream = half.stream();
+        self.keep(Stream { stream, half: Some(half), role }, out);
+        Some(stream)
+    }
+
+    /// Says more on a stream of ours.
+    fn more<'a, M: Message<'a>, T: Transport>(&mut self, stream: u64, msg: &M, out: &mut T) -> bool {
+        let Some(it) = self.all.get_mut(stream) else { return false };
+        match &it.half {
+            Some(half) => say(half, msg, out),
+            None => false,
+        }
+    }
+
+    /// Nobody wants what comes on this stream of ours, and nothing more does.
+    pub fn cancel<E: Engine, T: Transport>(&mut self, stream: u64, engine: &mut E, out: &mut T) {
+        let Some(mut it) = self.all.take(stream) else { return };
+        match std::mem::replace(&mut it.role, Role::Done { is_strict: false }) {
+            Role::Sub(id) => {
+                if let Some(sub) = self.subs.remove(&id) {
+                    self.drop_lanes(sub.lanes, engine, out);
+                }
+            }
+            Role::Cast(id) => {
+                self.ears.remove(&id);
+            }
+            Role::Pull(pull) => pull.release(engine.slab()),
+            _ => {}
+        }
+        transport::stop(stream, &StreamError::Cancel, out);
+        it.lose(out);
+    }
+
+    /// Asks for a track. All that comes of it goes to the engine by the `source`.
+    pub fn subscribe<T: Transport>(
+        &mut self,
+        source: u64,
+        broadcast: &Broadcast,
+        track: &str,
+        start: At,
+        ask: Ask,
+        timing: bool,
+        out: &mut T,
+    ) -> Option<u64> {
+        let id = self.id();
+        let ask = Subscribe {
+            id,
+            target: target(broadcast),
+            track,
+            priority: ask.priority,
+            order: Order::Descending,
+            start: match start {
+                At::Latest => Start::Latest,
+                At::Position { group, frame } => Start::Position { group, frame },
+            },
+            max_delay: count(ask.max_delay),
+            mode: if timing { Mode::Timing } else { Mode::Payload },
+        };
+        let stream = self.request(stream::SUBSCRIBE, &ask, Role::Sub(id), out)?;
+        self.subs.insert(id, Sub { source, stream, timing, facts: None, lanes: BTreeSet::new(), ending: None });
+        Some(stream)
+    }
+
+    /// Whoever asked wants the track another way now.
+    pub fn update<T: Transport>(&mut self, stream: u64, ask: Ask, refresh: Option<u64>, out: &mut T) {
+        let max_delay = count(ask.max_delay);
+        let update = SubscribeUpdate { priority: ask.priority, order: Order::Descending, max_delay, refresh };
+        self.more(stream, &update, out);
+    }
+
+    /// The next answer to a subscription.
+    fn answered<E: Engine>(&mut self, id: u64, answer: SubscribeAnswer<'_>, engine: &mut E) -> Step {
+        let Some(sub) = self.subs.get_mut(&id) else { return Ok(Turn::Over) };
+        if sub.facts.is_some() == matches!(answer, SubscribeAnswer::Ok(_)) {
+            return Err(violation());
+        }
+        let source = sub.source;
+        match answer {
+            SubscribeAnswer::Ok(ok) => {
+                let facts = Facts::of(&ok.info);
+                sub.facts = Some(facts.clone());
+                for stream in sub.lanes.iter() {
+                    self.resumed.push_back(*stream);
+                }
+                engine.opened(source, facts, ok.live_key, ok.track_end);
+            }
+            // The rest of its groups come first.
+            SubscribeAnswer::End { last_key, end_ts } => {
+                sub.ending = Some(TrackEnd { last_key, end_ts });
+                self.settle(id, engine);
+            }
+            SubscribeAnswer::Drop { start, end } => engine.drop_groups(source, Dropped { start, end }),
+            SubscribeAnswer::Skip { key, prev } => match Id::new(key, live_prev(prev)) {
+                Some(id) => engine.skip(source, id),
+                None => return Err(Fault::Stream(StreamError::MalformedTrack)),
+            },
+        }
+        Ok(Turn::Again)
+    }
+
+    /// A group came.
+    fn group<E: Engine>(&mut self, it: &mut Stream, rest: &mut &[u8], engine: &mut E) -> Step {
+        let mut r = Decoder::new(*rest, FORM);
+        let group = match decode::<Group>(&mut r) {
+            Ok(group) => group,
+            Err(DecodeError::Short) => return Ok(Turn::More),
+            Err(_) if breaks_prev(*rest) => return Err(violation()),
+            Err(_) => return Err(Fault::Stream(StreamError::MalformedTrack)),
+        };
+        // Whoever asked for it may have let go of it since.
+        let Some(sub) = self.subs.get_mut(&group.id) else { return Err(Fault::Stream(StreamError::Cancel)) };
+        let Some(facts) = &sub.facts else {
+            sub.lanes.insert(it.stream);
+            it.role = Role::Early(group.id);
+            return Ok(Turn::Stuck);
+        };
+        let is_late = match sub.ending {
+            Some(TrackEnd { last_key: Some(last), .. }) => group.key > last,
+            Some(_) => true,
+            None => false,
+        };
+        let named = Id::new(group.key, live_prev(group.prev));
+        let (Some(id), false, false) = (named, is_late, group.has_ext && sub.timing) else {
+            return Err(Fault::Stream(StreamError::MalformedTrack));
+        };
+        *rest = r.rest();
+        let source = sub.source;
+        if engine.open(source, id, group.first) == Took::Stop {
+            return Err(Fault::Stream(StreamError::Cancel));
+        }
+        sub.lanes.insert(it.stream);
+        let shape = facts.shape(sub.timing, group.has_ext);
+        let intake = Intake::new(group.key, shape, group.first, false);
+        it.role = Role::Lane(Lane { id: group.id, source, key: group.key, intake });
+        Ok(Turn::Again)
+    }
+
+    /// One of the groups of a subscription is over.
+    fn landed<E: Engine>(&mut self, id: u64, stream: u64, engine: &mut E) {
+        if let Some(sub) = self.subs.get_mut(&id) {
+            sub.lanes.remove(&stream);
+            self.settle(id, engine);
+        }
+    }
+
+    /// The track ends once all of its groups are over.
+    fn settle<E: Engine>(&mut self, id: u64, engine: &mut E) {
+        let Some(sub) = self.subs.get(&id) else { return };
+        let (Some(end), true, source) = (sub.ending, sub.lanes.is_empty(), sub.source) else { return };
+        self.subs.remove(&id);
+        engine.finish(source, end);
+    }
+
+    // ---- Datagrams
+
+    /// Asks for the datagrams of a track.
+    pub fn listen<T: Transport>(
+        &mut self,
+        source: u64,
+        broadcast: &Broadcast,
+        track: &str,
+        priority: i8,
+        max_delay: Option<u64>,
+        out: &mut T,
+    ) -> Option<u64> {
+        let id = self.id();
+        let ask = Datagrams { id, target: target(broadcast), track, priority, max_delay };
+        let stream = self.request(stream::DATAGRAMS, &ask, Role::Cast(id), out)?;
+        self.ears.insert(id, Ears { source, is_answered: false });
+        Some(stream)
+    }
+
+    pub fn update_datagrams<T: Transport>(&mut self, stream: u64, priority: i8, max_delay: Option<u64>, out: &mut T) {
+        self.more(stream, &DatagramsUpdate { priority, max_delay }, out);
+    }
+
+    /// A datagram came. One that nobody asked for, or that is no datagram, is dropped without a word.
+    pub fn datagram<E: Engine>(&mut self, bytes: &[u8], engine: &mut E) {
+        if bytes.len() > MAX_DATAGRAM || self.is_closed {
+            return;
+        }
+        let mut r = Decoder::new(bytes, FORM);
+        let Ok(datagram) = Datagram::read(D::BASE as u64, &mut r) else { return };
+        let Some(ears) = self.ears.get(&datagram.id) else { return };
+        if ears.is_answered {
+            engine.datagram(ears.source, datagram);
+        }
+    }
+
+    // ---- Fetches
+
+    /// Asks for the groups of a span, or if it is a probe only for where that is. The engine gets what comes of it by the number
+    /// `fetch`. With `timing`, each frame has only its timestamp, so the groups are for whoever asked so too, and never for a cache.
+    pub fn fetch<T: Transport>(
+        &mut self,
+        fetch: u64,
+        broadcast: &Broadcast,
+        track: &str,
+        span: Span,
+        is_probe: bool,
+        priority: i8,
+        timing: bool,
+        out: &mut T,
+    ) -> Option<u64> {
+        let ask = Fetch {
+            target: target(broadcast),
+            track,
+            priority,
+            order: match span.order {
+                Way::Ascending => Order::Ascending,
+                Way::Descending => Order::Descending,
+            },
+            mode: if timing { Mode::Timing } else { Mode::Payload },
+            start: match span.from {
+                From::Key(key) => FetchStart::Key(key),
+                From::Time(t) => FetchStart::Time(t),
+                From::LiveBack(back) => FetchStart::LiveBack(back),
+            },
+            end: match span.end {
+                Till::Before(key) => FetchEnd::BeforeKey(key),
+                Till::Latest => FetchEnd::Latest,
+                Till::BeforeLatest => FetchEnd::BeforeLatest,
+            },
+            max_groups: if is_probe { Some(0) } else { None },
+        };
+        self.request(stream::FETCH, &ask, Role::Pull(Pull::new(fetch, timing)), out)
+    }
+
+    pub fn update_fetch<T: Transport>(&mut self, stream: u64, priority: i8, out: &mut T) {
+        self.more(stream, &FetchUpdate { priority }, out);
+    }
+
+    // ---- Listings
+
+    /// Asks for the tracks of a broadcast. The engine gets what comes of it by the number `list`.
+    pub fn tracks<T: Transport>(&mut self, list: u64, broadcast: &Broadcast, out: &mut T) -> Option<u64> {
+        let role = Role::List { list, names: Names::new() };
+        self.request(stream::TRACKS, &Tracks { target: target(broadcast) }, role, out)
+    }
+
+    // ---- The session itself
+
+    /// Opens a stream for this one message. False if a peer would refuse it.
+    fn once<T: Transport>(&mut self, kind: u64, body: Vec<u8>, out: &mut T) {
+        let half = self.streams.open(Open::Control, out);
+        half.write(&varint(kind), out);
+        half.write(&body, out);
+        half.finish(out);
+    }
+
+    /// Says what this side is, which has to come before all else and once.
+    pub fn start<T: Transport>(&mut self, setup: &Setup<'_>, out: &mut T) -> bool {
+        let mut w = Encoder::new(Vec::new(), FORM);
+        if setup.encode(&mut w).is_err() {
+            return false;
+        }
+        self.once(stream::SETUP, w.finish(), out);
+        true
+    }
+
+    /// Asks the peer to go elsewhere.
+    pub fn leave<T: Transport>(&mut self, uri: &str, timeout: Option<u64>, out: &mut T) -> bool {
+        let mut w = Encoder::new(Vec::new(), FORM);
+        if encode(&Goaway { uri, timeout }, &mut w).is_err() {
+            return false;
+        }
+        self.once(stream::GOAWAY, w.finish(), out);
+        true
+    }
+
+    /// Says what [`RouteNode::wire`](route_node::RouteNode::wire) has for the peer. That gives what the peer's grant allows alone.
+    pub fn announce<T: Transport>(&mut self, msg: Msg, out: &mut T) {
+        if self.is_closed {
+            return;
+        }
+        if self.announces.is_none() {
+            let half = self.streams.open(Open::Control, out);
+            half.write(&varint(stream::ANNOUNCE), out);
+            if let Some(before) = self.announces.replace(half) {
+                before.finish(out);
+            }
+        }
+        let is_said = match &self.announces {
+            Some(half) => self.claims.tell(msg, half, out),
+            None => false,
+        };
+        if !is_said {
+            self.close(&SessionError::Internal, out);
+        }
+    }
+
+    /// Whether the peer reads the Announce Stream too slowly to be told more for now.
+    pub fn is_announce_full<T: Transport>(&self, out: &T) -> bool {
+        match &self.announces {
+            Some(half) => half.is_full(out),
+            None => false,
+        }
+    }
+
+    /// Says what the credential of the peer's connection earned, unasked, or that this changed. The requests of the peer wait for the
+    /// first one that `is_decided`, as all are but an error that the peer may try again after.
+    pub fn decide<T: Transport>(&mut self, auth: &Auth<'_>, is_decided: bool, out: &mut T) -> bool {
+        if self.is_closed {
+            return false;
+        }
+        let stream = match self.ours {
+            Some(stream) => stream,
+            None => {
+                let half = self.streams.open(Open::Request, out);
+                half.write(&varint(stream::AUTH), out);
+                let stream = half.stream();
+                let role = Role::Grant { is_token: false };
+                self.keep(Stream { stream, half: Some(half), role }, out);
+                self.ours = Some(stream);
+                stream
+            }
+        };
+        if !self.grant(stream, auth, out) {
+            return false;
+        }
+        if is_decided && !std::mem::replace(&mut self.is_decided, true) {
+            for stream in std::mem::take(&mut self.waiting) {
+                self.resumed.push_back(stream);
+            }
+        }
+        true
+    }
+
+    /// Answers a credential of the peer, or says that what it earned changed. An error is the last answer.
+    pub fn grant<T: Transport>(&mut self, stream: u64, auth: &Auth<'_>, out: &mut T) -> bool {
+        let Some(it) = self.all.get_mut(stream) else { return false };
+        let (Role::Grant { .. }, Some(half)) = (&it.role, &it.half) else { return false };
+        if matches!(auth, Auth::Token(_)) || !say(half, auth, out) {
+            return false;
+        }
+        if let Auth::Error { .. } = auth {
+            if let Some(half) = it.half.take() {
+                half.finish(out);
+            }
+            it.role = Role::Done { is_strict: false };
+            if self.ours == Some(stream) {
+                // Another one may follow.
+                self.ours = None;
+            } else {
+                self.tokens = self.tokens.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Shows the peer another credential. What it earns comes by the number of this stream, until that is
+    /// [let go of](Session::cancel).
+    pub fn present<T: Transport>(&mut self, token: &[u8], out: &mut T) -> Option<u64> {
+        self.request(stream::AUTH, &Auth::Token(token), Role::Verdict, out)
+    }
+
+    /// The peer said what a credential earns.
+    fn verdict<E: Engine>(&mut self, it: &mut Stream, auth: Auth<'_>, engine: &mut E) -> Step {
+        match &auth {
+            Auth::Token(_) => return Err(violation()),
+            Auth::Grant { publish, subscribe, expires: _ } => {
+                if !is_paths(publish) || !is_paths(subscribe) {
+                    return Err(violation());
+                }
+            }
+            Auth::Error { .. } => {
+                if self.unasked == Some(it.stream) {
+                    self.unasked = None;
+                }
+                engine.granted(it.stream, Some(auth));
+                it.role = Role::Done { is_strict: true };
+                return Ok(Turn::Again);
+            }
+        }
+        engine.granted(it.stream, Some(auth));
+        Ok(Turn::Again)
+    }
+
+    /// Asks how fast the way from the peer is, or for that much of it.
+    pub fn measure<T: Transport>(&mut self, probe: Probe, out: &mut T) -> Option<u64> {
+        self.request(stream::PROBE, &probe, Role::Probe, out)
+    }
+
+    /// Says more on a Probe Stream, ours or the peer's.
+    pub fn report<T: Transport>(&mut self, stream: u64, probe: &Probe, out: &mut T) -> bool {
+        match self.all.get_mut(stream) {
+            Some(Stream { role: Role::Probe, half: Some(half), .. }) => say(half, probe, out),
+            _ => false,
+        }
+    }
+
+    /// This side measures nothing for the peer.
+    pub fn refuse_probe<T: Transport>(&mut self, stream: u64, out: &mut T) {
+        let Some(it) = self.all.take(stream) else { return };
+        transport::stop(stream, &StreamError::NotSupported, out);
+        let Stream { stream: _, half, role: _ } = it;
+        if let Some(half) = half {
+            half.reset(&StreamError::NotSupported, out);
+        }
+    }
+}
+
+fn is_paths(prefixes: &[&str]) -> bool {
+    for prefix in prefixes {
+        if Prefix::parse(prefix).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn varint(value: u64) -> Vec<u8> {
+    let mut w = Encoder::new(Vec::new(), FORM);
+    // Every stream type fits.
+    let _ = w.varint(value);
+    w.finish()
+}
+
+fn target(broadcast: &Broadcast) -> Target<'_> {
+    Target { path: broadcast.0.as_str(), identity: broadcast.1.as_str(), minted: broadcast.1.is_minted() }
+}
+
+impl Stream {
+    /// Gives up this side's half, once what the stream was for is over.
+    fn lose<T: Transport>(self, out: &mut T) {
+        let Stream { stream: _, half, role: _ } = self;
+        if let Some(half) = half {
+            half.reset(&StreamError::Cancel, out);
+        }
+    }
+}

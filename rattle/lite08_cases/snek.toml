@@ -1,0 +1,41 @@
+# Runs moq_lite08 and kixel_moq on everything below them, for the tests beside it. No crate uses this one.
+deps = [
+    "fetch_coalesce",
+    "group_cache",
+    "health_monitor",
+    "kio",
+    "kixel_moq",
+    "kixel_net",
+    "kixel_node",
+    "kixel_route",
+    "live_datagrams",
+    "live_track",
+    "moq_coding",
+    "moq_lite08",
+    "moq_lite08_wire",
+    "route_node",
+    "slab_store",
+    "track_bridge",
+    "track_reader",
+    "waiters",
+]
+
+# The Rust that `snek rs` makes of its MIR.
+[rs]
+# What safe Rust can call.
+exports = [
+    "lite08_cases::node::impl-Node::close",
+    "lite08_cases::node::impl-Node::new",
+    "lite08_cases::node::impl-Node::out",
+    "lite08_cases::node::impl-Node::take",
+    "lite08_cases::session_cases",
+    "lite08_cases::tap::impl-Tap::close",
+    "lite08_cases::tap::impl-Tap::new",
+    "lite08_cases::tap::impl-Tap::notes",
+    "lite08_cases::tap::impl-Tap::out",
+    "lite08_cases::tap::impl-Tap::take",
+    "lite08_cases::wire_cases",
+]
+
+# What Rattle's interpreter runs, for the tests to compare.
+interpreted = ["lite08_cases::session_cases", "lite08_cases::wire_cases"]

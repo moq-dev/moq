@@ -1,0 +1,237 @@
+//! What a script's bytes do.
+
+use moq_coding::coding::{Decoder, Encoder};
+use moq_lite08_wire::announce::Announce;
+use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::control::{Goaway, Probe};
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsAnswer, DatagramsUpdate};
+use moq_lite08_wire::fetch::{Fetch, FetchAnswer, FetchUpdate};
+use moq_lite08_wire::frame::Group;
+use moq_lite08_wire::setup::Setup;
+use moq_lite08_wire::subscribe::{Subscribe, SubscribeAnswer, SubscribeUpdate};
+use moq_lite08_wire::tracks::{Tracks, TracksAnswer};
+use moq_lite08_wire::{FORM, Message, decode, encode};
+
+use crate::node::{Track, Node, Op, Reply};
+use crate::tap::Piece;
+use crate::wire::{In, Out, Side};
+
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100_0000_01b3)
+}
+
+fn mix_all(hash: u64, bytes: &[u8]) -> u64 {
+    let mut hash = mix(hash, bytes.len() as u64);
+    for byte in bytes {
+        hash = mix(hash, *byte as u64);
+    }
+    hash
+}
+
+/// 1 for no message, 2 for the start of one, 3 for one that comes out as it went in, and 4 for one that came out another way.
+fn again<'a, M: Message<'a> + Drop>(bytes: &'a [u8]) -> u64 {
+    let mut r = Decoder::new(bytes, FORM);
+    let msg: M = match decode(&mut r) {
+        Ok(msg) => msg,
+        Err(moq_coding::coding::DecodeError::Short) => return 2,
+        Err(_) => return 1,
+    };
+    let taken = bytes.len().saturating_sub(r.rest().len());
+    let mut w = Encoder::new(Vec::new(), FORM);
+    if encode(&msg, &mut w).is_err() {
+        return 5;
+    }
+    // A varint may be longer than it has to be, so what is written is read once more.
+    let written = w.finish();
+    if Some(written.as_slice()) == bytes.get(..taken) { 3 } else { mix_all(4, &written) }
+}
+
+pub(crate) fn wire(bytes: &[u8]) -> u64 {
+    let mut hash = SEED;
+    hash = mix(hash, again::<Subscribe<'_>>(bytes));
+    hash = mix(hash, again::<SubscribeUpdate>(bytes));
+    hash = mix(hash, again::<SubscribeAnswer<'_>>(bytes));
+    hash = mix(hash, again::<Fetch<'_>>(bytes));
+    hash = mix(hash, again::<FetchUpdate>(bytes));
+    hash = mix(hash, again::<FetchAnswer<'_>>(bytes));
+    hash = mix(hash, again::<Datagrams<'_>>(bytes));
+    hash = mix(hash, again::<DatagramsUpdate>(bytes));
+    hash = mix(hash, again::<DatagramsAnswer<'_>>(bytes));
+    hash = mix(hash, again::<Tracks<'_>>(bytes));
+    hash = mix(hash, again::<TracksAnswer<'_>>(bytes));
+    hash = mix(hash, again::<Announce<'_>>(bytes));
+    hash = mix(hash, again::<Auth<'_>>(bytes));
+    hash = mix(hash, again::<Goaway<'_>>(bytes));
+    hash = mix(hash, again::<Probe>(bytes));
+    hash = mix(hash, again::<Group>(bytes));
+    hash = mix(hash, setup(bytes));
+    mix(hash, datagram(bytes))
+}
+
+fn setup(bytes: &[u8]) -> u64 {
+    let mut r = Decoder::new(bytes, FORM);
+    let Ok(setup) = Setup::decode(&mut r) else { return 1 };
+    let mut w = Encoder::new(Vec::new(), FORM);
+    if setup.encode(&mut w).is_err() {
+        return 5;
+    }
+    let written = w.finish();
+    let mut r = Decoder::new(&written, FORM);
+    match Setup::decode(&mut r) {
+        Ok(again) if again == setup => mix_all(3, &written),
+        // Whoever compares the answers looks for this one.
+        _ => 0,
+    }
+}
+
+fn datagram(bytes: &[u8]) -> u64 {
+    let mut r = Decoder::new(bytes, FORM);
+    let Ok(datagram) = Datagram::read(0, &mut r) else { return 1 };
+    let mut w = Encoder::new(Vec::new(), FORM);
+    if datagram.write(0, &mut w).is_err() {
+        return 5;
+    }
+    mix_all(3, &w.finish())
+}
+
+#[derive(Drop)]
+struct Script<'a> {
+    rest: &'a [u8],
+}
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        let Some((first, rest)) = self.rest.split_first() else { return 0 };
+        self.rest = rest;
+        *first
+    }
+
+    fn below(&mut self, count: u8) -> u8 {
+        let byte = self.byte();
+        if count == 0 { 0 } else { byte % count }
+    }
+
+    fn some(&mut self, count: usize) -> Vec<u8> {
+        let (front, back) = self.rest.split_at(count.min(self.rest.len()));
+        self.rest = back;
+        front.to_vec()
+    }
+}
+
+/// A message that a peer may well send: the type of its stream, its length, and what the script says.
+fn message(script: &mut Script<'_>) -> (bool, Vec<u8>) {
+    let kind = script.below(10);
+    let mut bytes = Vec::new();
+    bytes.push(kind);
+    let is_bidi = matches!(kind, 2 | 3 | 4 | 7 | 8 | 9) && script.below(8) > 0;
+    if matches!(kind, 3 | 7) && script.below(2) == 0 {
+        bytes.push(script.below(7));
+    }
+    let mut body = Vec::new();
+    if matches!(kind, 2 | 9) {
+        body.push(script.below(4));
+    }
+    if is_bidi && kind != 7 && kind != 4 {
+        // Mostly the broadcast and the track that there are.
+        body.extend_from_slice(b"\x03cam\x03one\x00");
+        if kind != 8 {
+            body.extend_from_slice(b"\x05video");
+        }
+    }
+    let count = script.below(9) as usize;
+    body.extend_from_slice(&script.some(count));
+    bytes.push(u8::try_from(body.len()).unwrap_or(0));
+    bytes.extend_from_slice(&body);
+    (is_bidi, bytes)
+}
+
+fn mix_outs(hash: u64, outs: Vec<Out>) -> u64 {
+    let mut hash = hash;
+    for out in outs {
+        hash = match out {
+            Out::Open { stream, is_bidi, rank } => {
+                mix(mix(mix(hash, 1), stream), (is_bidi as u64).wrapping_mul(2).wrapping_add(rank.is_some() as u64))
+            }
+            Out::Rank { stream, rank } => mix(mix(mix(hash, 2), stream), rank.group),
+            Out::Write { stream, bytes } => mix_all(mix(mix(hash, 3), stream), &bytes),
+            Out::End { stream, code } => mix(mix(mix(hash, 4), stream), code.unwrap_or(u32::MAX) as u64),
+            Out::Stop { stream, code } => mix(mix(mix(hash, 5), stream), code as u64),
+            Out::Datagram(bytes) => mix_all(mix(hash, 6), &bytes),
+            Out::Close { code } => mix(mix(hash, 7), code as u64),
+            Out::Resume { stream } => mix(mix(hash, 8), stream),
+        };
+    }
+    hash
+}
+
+/// A publisher whose peer sends whatever the script says, which is made to look like the protocol.
+pub(crate) fn session(bytes: &[u8]) -> u64 {
+    let mut script = Script { rest: bytes };
+    let mut hash = SEED;
+    let mut node = Node::new(1, 65_536, script.below(2) == 1);
+    let is_mesh = script.below(4) == 0;
+    let side = if is_mesh { Side::Mesh { me: 1, peer: Some(2) } } else { Side::Server };
+    let ext = if script.below(2) == 0 { None } else { Some(b"ext".to_vec()) };
+    node.take(Op::Publish(Track { max_age: None, deflate: false, ext: ext.clone() }));
+    node.take(Op::Connect { link: 2, side });
+    let mut streams: u64 = 1;
+    let mut key: u64 = 0;
+    for _ in 0..bytes.len() {
+        if script.rest.is_empty() {
+            break;
+        }
+        let op = match script.below(16) {
+            0 => Op::Allow { link: 2, is_allowed: script.below(4) > 0 },
+            1 => {
+                key = key.saturating_add(1).saturating_add(script.below(3) as u64);
+                Op::Group { key }
+            }
+            2 | 3 => {
+                let count = script.below(9) as usize;
+                let piece = Piece { ts: key, bytes: script.some(count), inflated: None, ext: ext.clone() };
+                if script.below(4) == 0 { Op::Datagram(piece) } else { Op::Frame { key, piece } }
+            }
+            4 => Op::End { key, state: group_cache::group::State::Complete { end_ts: None } },
+            5 => Op::Finish,
+            6 => {
+                let stream = script.below(8) as u64;
+                Op::Acked { link: 2, stream }
+            }
+            7 => {
+                let stream = script.byte() as u64 % streams.saturating_add(4);
+                let code = script.below(64) as u32;
+                let what =
+                    if script.below(2) == 0 { In::Reset { stream, code } } else { In::Stopped { stream, code } };
+                Op::Hear { link: 2, what }
+            }
+            8 => {
+                let stream = script.byte() as u64 % streams.saturating_add(4);
+                let count = script.below(16) as usize;
+                let bytes = script.some(count);
+                Op::Hear { link: 2, what: In::Bytes { stream, bytes, is_last: script.below(2) == 0 } }
+            }
+            _ => {
+                let (is_bidi, mut bytes) = message(&mut script);
+                if let (true, Some(kind)) = (is_mesh, bytes.first_mut()) {
+                    *kind = kind.saturating_add(0x20);
+                }
+                let stream = streams;
+                streams = streams.saturating_add(2);
+                node.take(Op::Hear { link: 2, what: In::Open { stream, is_bidi } });
+                Op::Hear { link: 2, what: In::Bytes { stream, bytes, is_last: script.below(3) == 0 } }
+            }
+        };
+        hash = match node.take(op) {
+            Reply::Done => mix(hash, 1),
+            Reply::Refused => mix(hash, 2),
+            Reply::Took(count) => mix(mix(hash, 3), count),
+            Reply::Usage { .. } => hash,
+        };
+        let (outs, msgs) = node.out(2);
+        hash = mix_outs(mix(hash, msgs.len() as u64), outs);
+    }
+    // 0 says that something leaked.
+    if node.close() { hash.max(1) } else { 0 }
+}

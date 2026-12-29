@@ -1,0 +1,246 @@
+//! What an Announce Stream has: which broadcasts there are below the prefixes that its reader asked for.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::Message;
+use crate::fields::{MAX_IDENTITY, read_flags, write_flags};
+
+/// The highest cost. A higher one is read as this.
+pub const MAX_COST: u64 = 0x3fff_ffff_ffff_ffff;
+
+/// What an announcement says of a broadcast, besides its name.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Claim {
+    pub epoch: u64,
+    pub cost: u64,
+    /// How many segments above the path the claim itself is.
+    pub above: u64,
+    /// Nobody serves it now, but someone may again.
+    pub unavailable: bool,
+    /// The way to it is about to close.
+    pub draining: bool,
+    /// Higher is better, 128 is neutral, and 255 is the publisher's own.
+    pub priority: u8,
+}
+
+fn capped(cost: u64) -> u64
+    ensures small { result ≤ types.announce-MAX_COST }
+    ensures same { cost ≤ types.announce-MAX_COST → result ≡ cost }
+{
+    if cost > MAX_COST { MAX_COST } else { cost }
+}
+
+impl Claim {
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.claim w.old.form self.now) }
+        ensures carries { result ≡ Ok tt → specs.IsClaim w.old.form self.now }
+    {
+        if self.cost > MAX_COST {
+            return Err(EncodeError::BoundsExceeded);
+        }
+        w.varint(self.epoch)?;
+        w.varint(self.cost)?;
+        w.varint(self.above)?;
+        write_flags(w, self.unavailable, self.draining);
+        w.u8(self.priority);
+        Ok(())
+    }
+
+    fn read(r: &mut Decoder<'_>) -> Result<Claim, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) → r.old.buf.now ≡ specs.claim r.old.form it → specs.IsClaim r.old.form it
+            → coding.Gives r result it []
+        }
+    {
+        let epoch = r.varint()?;
+        let cost = capped(r.varint()?);
+        let above = r.varint()?;
+        let (unavailable, draining) = read_flags(r)?;
+        let priority = r.u8()?;
+        Ok(Claim { epoch, cost, above, unavailable, draining, priority })
+    }
+}
+
+/// A prefix that a peer wants to hear of from now on.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Add<'a> {
+    pub prefix: &'a str,
+    /// Whether it also wants what lies hidden below the prefix.
+    pub hidden: bool,
+}
+
+/// A message on an Announce Stream.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum Announce<'a> {
+    /// There is a broadcast. The ID that later messages name it by is how many came before it on this stream.
+    Start { path: &'a str, identity: &'a str, minted: bool, claim: Claim },
+    /// It ended, or its sender only `lost` it.
+    End { id: u64, lost: bool },
+    /// Something else is said of it.
+    Update { id: u64, claim: Claim },
+    /// All that there was below this prefix came.
+    Synced(u64),
+    /// Changes what the peer is to announce. An added prefix has an ID as a broadcast does.
+    Request { remove: Vec<u64>, add: Vec<Add<'a>> },
+    /// The oldest request that had no answer takes effect here.
+    Ok,
+}
+
+const START: u64 = 0x0;
+const END: u64 = 0x1;
+const UPDATE: u64 = 0x2;
+const SYNCED: u64 = 0x4;
+const REQUEST: u64 = 0x5;
+const OK: u64 = 0x6;
+
+fn is_identity(identity: &str) -> bool
+    ensures { result ≡ true ↔ specs.IsIdentity identity.now }
+{
+    !identity.is_empty() && identity.len() <= MAX_IDENTITY
+}
+
+fn write_ids(w: &mut Encoder, ids: &[u64]) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.ids w.old.form ids.now) }
+    ensures carries { result ≡ Ok tt → specs.IsIds w.old.form ids.now }
+{
+    w.varint(ids.len() as u64)?;
+    for id in ids {
+        w.varint(*id)?;
+    }
+    Ok(())
+}
+
+fn read_ids(r: &mut Decoder<'_>) -> Result<Vec<u64>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (all : _) (rest : List ℕ) → r.old.buf.now ≡ specs.ids r.old.form all ++ rest → specs.IsIds r.old.form all
+        → coding.Gives r result all rest
+    }
+{
+    let count = r.varint()?;
+    // It only grows as they come, and the message ends sometime.
+    let mut ids = Vec::new();
+    for _ in 0..count {
+        ids.push(r.varint()?);
+    }
+    Ok(ids)
+}
+
+fn write_adds(w: &mut Encoder, adds: &[Add<'_>]) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.adds w.old.form adds.now) }
+    ensures carries { result ≡ Ok tt → specs.IsAdds w.old.form adds.now }
+{
+    w.varint(adds.len() as u64)?;
+    for add in adds {
+        w.string(add.prefix)?;
+        w.bool(add.hidden);
+    }
+    Ok(())
+}
+
+fn read_adds<'a>(r: &mut Decoder<'a>) -> Result<Vec<Add<'a>>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (all : _) (rest : List ℕ) → r.old.buf.now ≡ specs.adds r.old.form all ++ rest → specs.IsAdds r.old.form all
+        → coding.Gives r result all rest
+    }
+{
+    let count = r.varint()?;
+    let mut adds = Vec::new();
+    for _ in 0..count {
+        let prefix = r.str()?;
+        let hidden = r.bool()?;
+        adds.push(Add { prefix, hidden });
+    }
+    Ok(adds)
+}
+
+fn read_request<'a>(r: &mut Decoder<'a>) -> Result<(Vec<u64>, Vec<Add<'a>>), DecodeError>
+    ensures inverse {
+        (remove adds : _) → r.old.buf.now ≡ specs.ids r.old.form remove ++ specs.adds r.old.form adds
+        → specs.IsIds r.old.form remove → specs.IsAdds r.old.form adds → coding.Gives r result (remove, adds) []
+    }
+{
+    let remove = read_ids(r)?;
+    let adds = read_adds(r)?;
+    Ok((remove, adds))
+}
+
+impl<'a> Message<'a> for Announce<'a> {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ it. Some (specs.announce_kind it) };
+    ghost wire = { specs.announce };
+    ghost Is = { specs.IsAnnounce };
+
+    fn kind(&self) -> Option<u64> {
+        Some(match self {
+            Announce::Start { .. } => START,
+            Announce::End { .. } => END,
+            Announce::Update { .. } => UPDATE,
+            Announce::Synced(_) => SYNCED,
+            Announce::Request { .. } => REQUEST,
+            Announce::Ok => OK,
+        })
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            Announce::Start { path, identity, minted, claim } => {
+                if !is_identity(identity) {
+                    return Err(EncodeError::InvalidState);
+                }
+                w.string(path)?;
+                w.string(identity)?;
+                w.bool(*minted);
+                claim.write(w)
+            }
+            Announce::End { id, lost } => {
+                w.varint(*id)?;
+                w.bool(*lost);
+                Ok(())
+            }
+            Announce::Update { id, claim } => {
+                w.varint(*id)?;
+                claim.write(w)
+            }
+            Announce::Synced(id) => w.varint(*id),
+            Announce::Request { remove, add } => {
+                write_ids(w, remove)?;
+                write_adds(w, add)
+            }
+            Announce::Ok => Ok(()),
+        }
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Announce<'a>, DecodeError> {
+        match kind {
+            Some(START) => {
+                let path = r.str()?;
+                let identity = r.str()?;
+                let minted = r.bool()?;
+                if !is_identity(identity) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Announce::Start { path, identity, minted, claim: Claim::read(r)? })
+            }
+            Some(END) => {
+                let id = r.varint()?;
+                Ok(Announce::End { id, lost: r.bool()? })
+            }
+            Some(UPDATE) => {
+                let id = r.varint()?;
+                Ok(Announce::Update { id, claim: Claim::read(r)? })
+            }
+            Some(SYNCED) => Ok(Announce::Synced(r.varint()?)),
+            Some(REQUEST) => {
+                let (remove, add) = read_request(r)?;
+                Ok(Announce::Request { remove, add })
+            }
+            Some(OK) => Ok(Announce::Ok),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}

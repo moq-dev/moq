@@ -1,0 +1,163 @@
+//! DATAGRAMS, and the datagrams themselves.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::fields::{read_signed, read_target, write_signed, write_target};
+use crate::frame::MAX_FRAME_EXT;
+use crate::fields::{read_ext, write_ext};
+use crate::{DatagramsInfo, Message, Target};
+
+/// The most bytes of a datagram, with all that comes before its payload.
+pub const MAX_DATAGRAM: usize = 1200;
+
+/// DATAGRAMS, the first message of a Datagrams Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Datagrams<'a> {
+    /// What each datagram names it by, which no other request of the session has.
+    pub id: u64,
+    pub target: Target<'a>,
+    pub track: &'a str,
+    pub priority: i8,
+    /// As it was sent: see [`limit`].
+    pub max_delay: Option<u64>,
+}
+
+/// How long a datagram may wait. On the wire 0 ms says the same as nothing, since it would drop them all.
+pub fn limit(max_delay: Option<u64>) -> Option<u64>
+    ensures never_zero { result ≢ Some 0 }
+    ensures kept { max_delay ≢ Some 0 → result ≡ max_delay }
+{
+    match max_delay {
+        Some(0) => None,
+        other => other,
+    }
+}
+
+impl<'a> Message<'a> for Datagrams<'a> {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.datagrams };
+    ghost Is = { specs.IsDatagrams };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.varint(self.id)?;
+        write_target(w, &self.target)?;
+        w.string(self.track)?;
+        write_signed(w, self.priority);
+        w.varint_opt(self.max_delay)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Datagrams<'a>, DecodeError> {
+        let id = r.varint()?;
+        let target = read_target(r)?;
+        let track = r.str()?;
+        let priority = read_signed(r)?;
+        let max_delay = r.varint_opt()?;
+        Ok(Datagrams { id, target, track, priority, max_delay })
+    }
+}
+
+/// DATAGRAMS_UPDATE, every later one. It says everything again.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct DatagramsUpdate {
+    pub priority: i8,
+    /// As it was sent: see [`limit`].
+    pub max_delay: Option<u64>,
+}
+
+impl<'a> Message<'a> for DatagramsUpdate {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { specs.datagrams_update };
+    ghost Is = { specs.IsDatagramsUpdate };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        write_signed(w, self.priority);
+        w.varint_opt(self.max_delay)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<DatagramsUpdate, DecodeError> {
+        let priority = read_signed(r)?;
+        Ok(DatagramsUpdate { priority, max_delay: r.varint_opt()? })
+    }
+}
+
+/// DATAGRAMS_INFO, what the publisher answers on a Datagrams Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct DatagramsAnswer<'a> {
+    pub info: DatagramsInfo<'a>,
+}
+
+const INFO: u64 = 0x0;
+
+impl<'a> Message<'a> for DatagramsAnswer<'a> {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ _. Some 0 };
+    ghost wire = { λ it form. specs.datagrams_info form it.info };
+    ghost Is = { λ it form. specs.IsDatagramsInfo form it.info };
+    ghost Keeps = { λ it. specs.IsScale it.info.scale };
+
+    fn kind(&self) -> Option<u64> { Some(INFO) }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        self.info.write(w)
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<DatagramsAnswer<'a>, DecodeError> {
+        if kind != Some(INFO) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(DatagramsAnswer { info: DatagramsInfo::read(r)? })
+    }
+}
+
+/// One datagram. It has no length, as it ends where the packet says.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    /// The ID that its DATAGRAMS has.
+    pub id: u64,
+    pub timestamp: u64,
+    /// Only a track that has one says so of its datagrams.
+    pub ext: Option<&'a [u8]>,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    /// Writes it. `base` is where the types start: 0, or [`crate::stream::KIXEL`] on a Kixel link.
+    pub fn write(&self, base: u64, w: &mut Encoder) -> Result<(), EncodeError>
+        requires { base ≤ 0xff }
+        ensures wrote { coding.Encoded w result (specs.datagram w.old.form base self.now) }
+        ensures carries { result ≡ Ok tt → specs.IsDatagram w.old.form base self.now }
+    {
+        w.varint(base + if self.ext.is_some() { 1 } else { 0 })?;
+        w.varint(self.id)?;
+        w.varint(self.timestamp)?;
+        write_ext(w, self.ext, MAX_FRAME_EXT)?;
+        w.slice(self.payload);
+        Ok(())
+    }
+
+    /// Reads all that there is. An error only says to drop it: nobody closes a session over a datagram.
+    pub fn read(base: u64, r: &mut Decoder<'a>) -> Result<Datagram<'a>, DecodeError>
+        requires { base ≤ 0xff }
+        ensures inverse {
+            (it : _) → r.old.buf.now ≡ specs.datagram r.old.form base it → specs.IsDatagram r.old.form base it
+            → coding.Gives r result it []
+        }
+    {
+        let kind = r.varint()?;
+        if kind != base && kind != base + 1 {
+            return Err(DecodeError::InvalidMessage(kind));
+        }
+        let id = r.varint()?;
+        let timestamp = r.varint()?;
+        let ext = read_ext(r, kind != base, MAX_FRAME_EXT)?;
+        Ok(Datagram { id, timestamp, ext, payload: r.rest() })
+    }
+}

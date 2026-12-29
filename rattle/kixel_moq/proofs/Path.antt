@@ -1,0 +1,101 @@
+-- The goals of a list of relays.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Path ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.kixel_moq.crate.needs as needs
+from Rattle.kixel_moq.specs use IsRelay, relay, relays
+from Rattle.moq_coding.specs use varint
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from Rattle.moq_lite08_wire.specs.Reads use ended, next
+from native.List use length
+from std.List use [], append-nil, append_assoc, ◌++◌
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub path-write_relays-loop-relay-init {𝓁} : needs.path-write_relays-loop-relay-init-goal {𝓁}
+path-write_relays-loop-relay-init known = grind (auto, append_assoc)
+
+pub path-write_relays-loop-relay-preserved {𝓁} : needs.path-write_relays-loop-relay-preserved-goal {𝓁}
+unfolding each Every
+path-write_relays-loop-relay-preserved known = grind (auto, append_assoc)
+
+pub path-write_relays-returns-clause-wrote {𝓁} : needs.path-write_relays-returns-clause-wrote-goal {𝓁}
+unfolding each
+path-write_relays-returns-clause-wrote known = grind (auto, append-nil)
+
+pub path-write_relays-returns-clause-carries {𝓁} : needs.path-write_relays-returns-clause-carries-goal {𝓁}
+unfolding Every
+path-write_relays-returns-clause-carries known = grind auto
+
+pub path-read_relays-returns-in_err-count-clause-inverse {𝓁} : needs.path-read_relays-returns-in_err-count-clause-inverse-goal {𝓁}
+path-read_relays-returns-in_err-count-clause-inverse known all rest is fits few =
+    let form = known.args.r.old.form in
+    let reads = known.varint-count.ensures.inverse (length all) (each (relay form) all ++ rest)
+        (is ∙ append_assoc (varint form (length all)) (each (relay form) all) rest) (fits.0) in
+    grind_qf
+
+pub path-read_relays-returns-then-count-clause-inverse {𝓁} : needs.path-read_relays-returns-then-count-clause-inverse-goal {𝓁}
+path-read_relays-returns-then-count-clause-inverse known all rest is fits few =
+    let form = known.args.r.old.form in
+    let reads = known.varint-count.ensures.inverse (length all) (each (relay form) all ++ rest)
+        (is ∙ append_assoc (varint form (length all)) (each (relay form) all) rest) (fits.0) in
+    grind auto
+
+pub path-read_relays-loop-r-init {𝓁} : needs.path-read_relays-loop-r-init-goal {𝓁}
+path-read_relays-loop-r-init known =
+    (grind auto, grind auto, omega, λ all rest is fits few.
+      let form = known.args.r.old.form in
+      let reads = known.varint-count.ensures.inverse (length all) (each (relay form) all ++ rest)
+          (is ∙ append_assoc (varint form (length all)) (each (relay form) all) rest) (fits.0) in
+      (all, grind_qf, reads.1, fits.1, grind_qf (reads.0, known.in_ok-count.is)))
+
+pub path-read_relays-returns-in_err-varint-clause-inverse {𝓁} : needs.path-read_relays-returns-in_err-varint-clause-inverse-goal {𝓁}
+path-read_relays-returns-in_err-varint-clause-inverse known all rest is fits few =
+    let form = known.args.r.old.form in
+    let step = next (relay form) (IsRelay form) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits few) omega in
+    let one = known.varint.ensures.inverse step.0.id (each (relay form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+    grind_qf
+
+pub path-read_relays-returns-else-new-clause-inverse {𝓁} : needs.path-read_relays-returns-else-new-clause-inverse-goal {𝓁}
+path-read_relays-returns-else-new-clause-inverse known all rest is fits few =
+    let form = known.args.r.old.form in
+    let step = next (relay form) (IsRelay form) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits few) omega in
+    let one = known.varint.ensures.inverse step.0.id (each (relay form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+    let some = step.3.1 in
+    grind auto
+
+pub path-read_relays-loop-r-preserved {𝓁} : needs.path-read_relays-loop-r-preserved-goal {𝓁}
+path-read_relays-loop-r-preserved known =
+    (grind auto, grind auto, omega, λ all rest is fits few.
+      let form = known.args.r.old.form in
+      let step = next (relay form) (IsRelay form) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits few) omega in
+      let one = known.varint.ensures.inverse step.0.id (each (relay form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+      let got = step.4 _ (one.1) in
+      (got.0, grind (auto, got.1, one, known.push.ensures.value), got.2, got.3, omega (got.4)))
+
+pub path-read_relays-returns-clause-inverse {𝓁} : needs.path-read_relays-returns-clause-inverse-goal {𝓁}
+path-read_relays-returns-clause-inverse known all rest is fits few =
+    let form = known.args.r.old.form in
+    let none_left : known.in_ok-count.field-0 - known.loop-r.for-counter ≡ 0 = omega in
+    let last = ended (relay form) (IsRelay form) all rest _ _ (rw none_left at known.loop-r.invariant.3 all rest is fits few) in
+    grind_qf
+
+pub path-impl-Message-a-for-Crossed-read-returns-in_err-relays {𝓁} : needs.path-impl-Message-a-for-Crossed-read-returns-in_err-relays-goal {𝓁}
+path-impl-Message-a-for-Crossed-read-returns-in_err-relays known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read_relays-relays.ensures.inverse msg.relays [] (is ∙ sym (append-nil (relays form msg.relays))) (fits.0) (fits.2) in
+    grind auto; }
+
+pub path-impl-Message-a-for-Crossed-read-returns-then-not-is_once {𝓁} : needs.path-impl-Message-a-for-Crossed-read-returns-then-not-is_once-goal {𝓁}
+path-impl-Message-a-for-Crossed-read-returns-then-not-is_once known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read_relays-relays.ensures.inverse msg.relays [] (is ∙ sym (append-nil (relays form msg.relays))) (fits.0) (fits.2) in
+    grind auto; }
+
+pub path-impl-Message-a-for-Crossed-read-returns-2 {𝓁} : needs.path-impl-Message-a-for-Crossed-read-returns-2-goal {𝓁}
+path-impl-Message-a-for-Crossed-read-returns-2 known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read_relays-relays.ensures.inverse msg.relays [] (is ∙ sym (append-nil (relays form msg.relays))) (fits.0) (fits.2) in
+    grind auto; }

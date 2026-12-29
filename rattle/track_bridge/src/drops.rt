@@ -13,8 +13,9 @@ pub struct Dropped {
     pub end: u64,
 }
 
+/// All of those, for any number of readers that each count for themselves.
 #[derive(Drop)]
-pub(crate) struct Drops {
+pub struct Drops {
     log: VecDeque<Dropped>,
     /// How many came before those.
     base: u64,
@@ -22,11 +23,11 @@ pub(crate) struct Drops {
 }
 
 impl Drops {
-    pub(crate) fn new() -> Drops {
+    pub fn new() -> Drops {
         Drops { log: VecDeque::new(), base: 0 }
     }
 
-    pub(crate) fn push(&mut self, dropped: Dropped) {
+    pub fn push(&mut self, dropped: Dropped) {
         if self.log.len() < MAX_DROPS {
             self.log.push_back(dropped);
             return;
@@ -40,16 +41,16 @@ impl Drops {
 
     /// Where a new reader begins, for the live group itself may have been dropped before it came. The oldest one may be many in one
     /// that is of no use to it.
-    pub(crate) fn start(&self) -> u64 {
+    pub fn start(&self) -> u64 {
         if self.base > 0 { self.base.saturating_add(1) } else { 0 }
     }
 
-    pub(crate) fn has(&self, key: u64) -> bool {
+    pub fn has(&self, key: u64) -> bool {
         self.log.iter().any(|it| it.start <= key && key < it.end)
     }
 
     /// The next one for a reader that had all before `at`.
-    pub(crate) fn next(&self, at: &mut u64) -> Option<Dropped> {
+    pub fn next(&self, at: &mut u64) -> Option<Dropped> {
         let from = if *at < self.base { self.base } else { *at };
         let at_log = usize::try_from(from - self.base).ok()?;
         let dropped = *self.log.get(at_log)?;

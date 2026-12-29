@@ -1,0 +1,103 @@
+-- The bytes of the fields that messages share.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.moq_coding.specs use Fits, Form, IsText, OptionFits, flag, optional, prefixed, varint
+from Rattle.moq_coding.types use time-Timescale as Timescale
+from Rattle.moq_lite08_wire.types use
+    Ascending, Descending, First, Group, Payload, Timing, Unknown, fields-Mode as Mode, fields-Order as Order,
+    fields-Prev as Prev, fields-Target as Target
+from RattleIntegers.Integer use ℤ, negsuc, pos
+from RattleOwnership.References use RefValue
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Messages
+
+-- A message: its type if it has one, its length, and its body.
+abbrev pub framed : Form → Option ℕ → List ℕ → List ℕ
+framed form kind body = optional form kind ++ prefixed form body
+
+abbrev pub IsFramed : Form → Option ℕ → List ℕ → Type 0
+IsFramed form kind body = OptionFits form kind × Fits form (length body) × (length body ≤ 0xffff)
+
+-- ---- Targets
+
+abbrev pub IsPin : List ℕ → Bool → Type 0
+IsPin identity minted = (length identity ≤ 256) × (minted ≡ true → 1 ≤ length identity)
+
+abbrev pub target : Form → Target → List ℕ
+target form it = prefixed form it.path.now ++ (prefixed form it.identity.now ++ (flag it.minted ∷ []))
+
+abbrev pub IsTarget : Form → Target → Type 0
+IsTarget form it = IsText form it.path.now × IsText form it.identity.now × IsPin it.identity.now it.minted
+
+-- ---- Bytes
+
+abbrev pub signed : ℤ → ℕ
+signed (pos n) = n
+signed (negsuc n) = 255 - n
+
+abbrev pub IsSigned : ℤ → Type 0
+IsSigned (pos n) = n < 128
+IsSigned (negsuc n) = n < 128
+
+abbrev pub flags : Bool → Bool → ℕ
+flags low high = cond high (cond low 3 2) (cond low 1 0)
+
+abbrev pub is_ascending : Order → Bool
+is_ascending Descending = false
+is_ascending Ascending = true
+
+abbrev pub is_timing : Mode → Bool
+is_timing Payload = false
+is_timing Timing = true
+
+-- ---- Keys
+
+abbrev pub prev_kind : Prev → ℕ
+prev_kind First = 0
+prev_kind Unknown = 1
+prev_kind (Group _) = 2
+
+abbrev pub prev_key : Prev → Option ℕ
+prev_key First = none
+prev_key Unknown = none
+prev_key (Group key) = some key
+
+abbrev pub IsBelow : Option ℕ → ℕ → Type 0
+IsBelow none key = Unit {0}
+IsBelow (some before) key = before < key
+
+abbrev pub prev : Form → Prev → List ℕ
+prev form it = varint form (prev_kind it) ++ optional form (prev_key it)
+
+abbrev pub IsPrev : Form → ℕ → Prev → Type 0
+IsPrev form key it = Fits form (prev_kind it) × OptionFits form (prev_key it) × IsBelow (prev_key it) key
+
+abbrev pub span : Form → ℕ → ℕ → List ℕ
+span form start end = varint form start ++ varint form end
+
+abbrev pub IsSpan : Form → ℕ → ℕ → Type 0
+IsSpan form start end = Fits form start × Fits form end × (start < end)
+
+-- ---- What a track says of itself
+
+abbrev pub scale : Option Timescale → ℕ
+scale none = 0
+scale (some it) = it.units
+
+-- What every `Timescale` that was made is.
+abbrev pub IsScale : Option Timescale → Type 0
+IsScale none = Unit {0}
+IsScale (some it) = (1 ≤ it.units) × (it.units < 0x4000000000000000)
+
+abbrev pub ext : Form → Option (RefValue (List ℕ)) → List ℕ
+ext form none = []
+ext form (some it) = prefixed form it.now
+
+abbrev pub IsExt : Form → ℕ → Option (RefValue (List ℕ)) → Type 0
+IsExt form max none = Unit {0}
+IsExt form max (some it) = Fits form (length it.now) × (length it.now ≤ max)

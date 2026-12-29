@@ -1,0 +1,253 @@
+//! SETUP: what each side says of itself, once.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use std::collections::BTreeSet;
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::FORM;
+use crate::message::{MAX_MESSAGE, body, whole};
+
+const PROBE: u64 = 0x1;
+const PATH: u64 = 0x2;
+const ROLE: u64 = 0x3;
+const IMPLEMENTATION: u64 = 0x6;
+const TOKEN: u64 = 0x7;
+
+/// How much a publisher does when it is asked for its bitrate.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProbeLevel {
+    None,
+    /// It says what it measures.
+    Report,
+    /// It also fills the connection up to what was asked for.
+    Increase,
+}
+
+/// Which way a client means to use the session. It is no permission.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Role {
+    Both,
+    Publisher,
+    Subscriber,
+}
+
+/// Who sent a SETUP, which says what may be in it.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Sender {
+    Server,
+    /// `takes_path` says that the transport has no URI, so the path comes here.
+    Client { takes_path: bool },
+}
+
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Setup<'a> {
+    pub probe: ProbeLevel,
+    /// A URI's path and query. An empty one is the same as `None`.
+    pub path: Option<&'a str>,
+    pub role: Option<Role>,
+    /// `name/version` tokens, which nobody acts on.
+    pub implementation: Option<&'a str>,
+    /// The connection's credential.
+    pub token: Option<&'a [u8]>,
+}
+
+fn is_hex(byte: Option<&u8>) -> bool {
+    match byte {
+        Some(byte) => byte.is_ascii_hexdigit(),
+        None => false,
+    }
+}
+
+/// Whether the byte at `at` may be in a path's segment: RFC 3986 calls that `pchar`.
+fn is_pchar(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        None => false,
+        Some(b'%') => is_hex(bytes.get(at.saturating_add(1))) && is_hex(bytes.get(at.saturating_add(2))),
+        Some(byte) => {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+                        | b':' | b'@'
+                )
+        }
+    }
+}
+
+/// Whether this is `path-abempty [ "?" query ]` of RFC 3986.
+pub fn is_target(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    for at in 0..bytes.len() {
+        let byte = bytes[at];
+        if at == 0 && byte != b'/' && byte != b'?' {
+            return false;
+        }
+        // The first `?` ends the path, and both may be in the query, so where that starts makes no difference.
+        if byte != b'/' && byte != b'?' && !is_pchar(bytes, at) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A parameter's value, which is one number.
+fn number(value: &[u8]) -> Result<u64, DecodeError> {
+    let mut r = Decoder::new(value, FORM);
+    let read = r.varint();
+    whole(&r, read)
+}
+
+fn text(value: &[u8]) -> Result<&str, DecodeError> {
+    match str::from_utf8(value) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(DecodeError::InvalidString),
+    }
+}
+
+impl<'a> Setup<'a> {
+    pub fn empty() -> Setup<'a> {
+        Setup { probe: ProbeLevel::None, path: None, role: None, implementation: None, token: None }
+    }
+
+    /// Whether `sender` may say this. If not, the session closes.
+    pub fn is_from(&self, sender: Sender) -> bool {
+        match sender {
+            Sender::Server => self.path.is_none() && self.role.is_none() && self.token.is_none(),
+            Sender::Client { takes_path } => takes_path || self.path.is_none(),
+        }
+    }
+
+    /// Takes in one parameter. One that nobody knows says nothing.
+    fn set(&mut self, id: u64, value: &'a [u8]) -> Result<(), DecodeError> {
+        match id {
+            PROBE => {
+                self.probe = match number(value)? {
+                    0 => ProbeLevel::None,
+                    1 => ProbeLevel::Report,
+                    _ => ProbeLevel::Increase,
+                };
+            }
+            PATH => {
+                let target = text(value)?;
+                if !is_target(target) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.path = Some(target);
+            }
+            ROLE => {
+                self.role = Some(match number(value)? {
+                    1 => Role::Publisher,
+                    2 => Role::Subscriber,
+                    _ => Role::Both,
+                });
+            }
+            IMPLEMENTATION => self.implementation = Some(text(value)?),
+            TOKEN => {
+                if value.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.token = Some(value);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Decoder<'a>) -> Result<Setup<'a>, DecodeError> {
+        let mut setup = Setup::empty();
+        let mut seen = BTreeSet::new();
+        for _ in 0..r.varint()? {
+            let id = r.varint()?;
+            let value = r.bytes()?;
+            if !seen.insert(id) {
+                return Err(DecodeError::Duplicate);
+            }
+            setup.set(id, value)?;
+        }
+        Ok(setup)
+    }
+
+    /// Reads the message, with its length.
+    pub fn decode(r: &mut Decoder<'a>) -> Result<Setup<'a>, DecodeError>
+        ensures kept { coding.Kept r }
+    {
+        let mut body = body(r)?;
+        let read = Setup::read(&mut body);
+        whole(&body, read)
+    }
+
+    /// Writes the message, with its length.
+    pub fn encode(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures grew { coding.Grew w }
+    {
+        let prefix = w.prefix();
+        if let Err(err) = self.write(w) {
+            w.discard(prefix);
+            return Err(err);
+        }
+        if w.since(&prefix) as u64 > MAX_MESSAGE {
+            w.discard(prefix);
+            return Err(EncodeError::TooLarge);
+        }
+        w.fill(prefix)
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures grew { coding.Grew w }
+    {
+        let probe = match self.probe {
+            ProbeLevel::None => None,
+            ProbeLevel::Report => Some(1),
+            ProbeLevel::Increase => Some(2),
+        };
+        let role = match self.role {
+            None => None,
+            Some(Role::Both) => Some(0),
+            Some(Role::Publisher) => Some(1),
+            Some(Role::Subscriber) => Some(2),
+        };
+        w.varint(
+            probe.is_some() as u64
+                + role.is_some() as u64
+                + self.path.is_some() as u64
+                + self.implementation.is_some() as u64
+                + self.token.is_some() as u64,
+        )?;
+        write_number(w, PROBE, probe)?;
+        if let Some(path) = self.path {
+            if !is_target(path) {
+                return Err(EncodeError::InvalidState);
+            }
+            w.varint(PATH)?;
+            w.string(path)?;
+        }
+        write_number(w, ROLE, role)?;
+        if let Some(implementation) = self.implementation {
+            w.varint(IMPLEMENTATION)?;
+            w.string(implementation)?;
+        }
+        if let Some(token) = self.token {
+            if token.is_empty() {
+                return Err(EncodeError::InvalidState);
+            }
+            w.varint(TOKEN)?;
+            w.bytes(token)?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes a parameter whose value is a number of one byte.
+fn write_number(w: &mut Encoder, id: u64, value: Option<u8>) -> Result<(), EncodeError>
+    requires { (it : ℕ) → value ≡ Some it → it < 0x80 }
+    ensures grew { coding.Grew w }
+{
+    if let Some(value) = value {
+        w.varint(id)?;
+        w.varint(1)?;
+        w.u8(value);
+    }
+    Ok(())
+}

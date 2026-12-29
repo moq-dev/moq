@@ -1,0 +1,129 @@
+//! What carries a session: QUIC, or WebTransport, or whatever has streams.
+
+use moq_coding::{SessionError, StreamError};
+
+/// Which stream goes first. The greatest one does.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank {
+    pub subscriber: i8,
+    pub publisher: u8,
+    /// Newer groups first or older ones, as the subscriber wants it.
+    pub group: u64,
+}
+
+/// What a stream is for.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// To the peer alone.
+    Control,
+    /// Both ways.
+    Request,
+    /// To the peer alone.
+    Data(Rank),
+}
+
+/// How a send half ends.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Ending {
+    Finish,
+    /// What wasn't delivered is given up.
+    Reset(u32),
+}
+
+/// Each call takes effect, or is lost with the whole connection. It has to hold what it can't send yet, so whoever has much to
+/// say asks before that whether it [is full](Transport::is_full).
+///
+/// The session numbers the streams. Those that it opens are even, and those of its peer are odd.
+pub trait Transport {
+    fn open(&mut self, stream: u64, what: Open);
+
+    /// The rank of a data stream is another one now.
+    fn rank(&mut self, stream: u64, rank: Rank);
+
+    fn write(&mut self, stream: u64, bytes: &[u8]);
+
+    /// Whether the stream has enough to send for now.
+    fn is_full(&self, stream: u64) -> bool;
+
+    /// Nothing more is written on the stream. This comes once for each.
+    fn end(&mut self, stream: u64, how: Ending);
+
+    /// Asks the peer to give up what it sends on the stream, of which nothing more is read.
+    fn stop(&mut self, stream: u64, code: u32);
+
+    fn datagram(&mut self, bytes: &[u8]);
+
+    fn close(&mut self, code: u32);
+}
+
+/// A send half that is open.
+///
+/// It is linear, so whoever has one has to finish or reset it, and can do so once. Losing one doesn't compile, and neither does
+/// writing after the end.
+pub struct Half {
+    stream: u64,
+}
+
+impl Half {
+    pub(crate) fn new(stream: u64) -> Half
+        ensures { result.stream ≡ stream }
+    {
+        Half { stream }
+    }
+
+    pub fn stream(&self) -> u64
+        ensures { result ≡ self.now.stream }
+    {
+        self.stream
+    }
+
+    pub fn is_full<T: Transport>(&self, out: &T) -> bool {
+        out.is_full(self.stream)
+    }
+
+    pub fn write<T: Transport>(&self, bytes: &[u8], out: &mut T) {
+        if !bytes.is_empty() {
+            out.write(self.stream, bytes);
+        }
+    }
+
+    /// Nothing more comes.
+    pub fn finish<T: Transport>(self, out: &mut T) {
+        let Half { stream } = self;
+        out.end(stream, Ending::Finish);
+    }
+
+    /// What wasn't delivered is given up.
+    pub fn reset<T: Transport>(self, error: &StreamError, out: &mut T) {
+        let Half { stream } = self;
+        out.end(stream, Ending::Reset(error.to_code()));
+    }
+}
+
+pub(crate) fn stop<T: Transport>(stream: u64, error: &StreamError, out: &mut T) {
+    out.stop(stream, error.to_code());
+}
+
+pub(crate) fn close<T: Transport>(error: &SessionError, out: &mut T) {
+    out.close(error.to_code());
+}
+
+/// Numbers the streams that this side opens.
+#[derive(Drop)]
+pub struct Streams {
+    next: u64,
+}
+
+impl Streams {
+    pub(crate) fn new() -> Streams {
+        Streams { next: 0 }
+    }
+
+    pub(crate) fn open<T: Transport>(&mut self, what: Open, out: &mut T) -> Half {
+        let stream = self.next;
+        // More than any connection has.
+        self.next = stream.wrapping_add(2);
+        out.open(stream, what);
+        Half::new(stream)
+    }
+}

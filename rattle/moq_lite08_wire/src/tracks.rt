@@ -1,0 +1,179 @@
+//! TRACKS: which tracks a broadcast has.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::fields::{read_target, write_target};
+use crate::{DatagramsInfo, Message, Target, TrackInfo};
+
+/// TRACKS, the only message of the subscriber on a Tracks Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Tracks<'a> {
+    pub target: Target<'a>,
+}
+
+impl<'a> Message<'a> for Tracks<'a> {
+    const TYPED: bool = false;
+    ghost wire_kind = { λ _. None };
+    ghost wire = { λ it form. specs.target form it.target };
+    ghost Is = { λ it form. specs.IsTarget form it.target };
+
+    fn kind(&self) -> Option<u64> { None }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        write_target(w, &self.target)
+    }
+
+    fn read(_kind: Option<u64>, r: &mut Decoder<'a>) -> Result<Tracks<'a>, DecodeError> {
+        Ok(Tracks { target: read_target(r)? })
+    }
+}
+
+/// Which of its two names of the same text a broadcast's track has.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Groups,
+    Datagrams,
+}
+
+/// A track that a broadcast has.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Listed<'a> {
+    Groups(TrackInfo<'a>),
+    Datagrams(DatagramsInfo<'a>),
+}
+
+/// What the publisher answers on a Tracks Stream.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum TracksAnswer<'a> {
+    /// The broadcast has this track now.
+    Add { name: &'a str, info: Listed<'a> },
+    /// It has it no more.
+    Remove { kind: Kind, name: &'a str },
+    /// It ended, and stays listed.
+    Finish { kind: Kind, name: &'a str },
+    /// Every track that there is was listed.
+    Synced,
+    /// The list lacks some again, until it is synced.
+    Incomplete,
+}
+
+const ADD: u64 = 0x0;
+const REMOVE: u64 = 0x1;
+const FINISH: u64 = 0x2;
+const SYNCED: u64 = 0x4;
+const INCOMPLETE: u64 = 0x5;
+
+impl Kind {
+    fn code(self) -> u64
+        ensures { result ≡ specs.kind_code self }
+        ensures small { result < 2 }
+    {
+        match self {
+            Kind::Groups => 0,
+            Kind::Datagrams => 1,
+        }
+    }
+
+    fn read(r: &mut Decoder<'_>) -> Result<Kind, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ coding.varint r.old.form (specs.kind_code it) ++ rest
+            → coding.Fits r.old.form (specs.kind_code it) → coding.Gives r result it rest
+        }
+    {
+        match r.varint()? {
+            0 => Ok(Kind::Groups),
+            1 => Ok(Kind::Datagrams),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+impl<'a> Listed<'a> {
+    pub fn kind(&self) -> Kind
+        ensures { result ≡ specs.listed_kind self.now }
+    {
+        match self {
+            Listed::Groups(_) => Kind::Groups,
+            Listed::Datagrams(_) => Kind::Datagrams,
+        }
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError>
+        ensures wrote { coding.Encoded w result (specs.listed w.old.form self.now) }
+        ensures carries { specs.KeepsListed self.now → result ≡ Ok tt → specs.IsListed w.old.form self.now }
+    {
+        match self {
+            Listed::Groups(info) => info.write(w),
+            Listed::Datagrams(info) => info.write(w),
+        }
+    }
+
+    fn read(kind: Kind, r: &mut Decoder<'a>) -> Result<Listed<'a>, DecodeError>
+        ensures inverse {
+            (it : _) → kind ≡ specs.listed_kind it → r.old.buf.now ≡ specs.listed r.old.form it
+            → specs.IsListed r.old.form it → coding.Gives r result it []
+        }
+    {
+        match kind {
+            Kind::Groups => return Ok(Listed::Groups(TrackInfo::read(r)?)),
+            Kind::Datagrams => return Ok(Listed::Datagrams(DatagramsInfo::read(r)?)),
+        }
+    }
+}
+
+impl<'a> Message<'a> for TracksAnswer<'a> {
+    const TYPED: bool = true;
+    ghost wire_kind = { λ it. Some (specs.tracks_kind it) };
+    ghost wire = { specs.tracks_answer };
+    ghost Is = { specs.IsTracksAnswer };
+    ghost Keeps = { specs.KeepsTracksAnswer };
+
+    fn kind(&self) -> Option<u64> {
+        Some(match self {
+            TracksAnswer::Add { .. } => ADD,
+            TracksAnswer::Remove { .. } => REMOVE,
+            TracksAnswer::Finish { .. } => FINISH,
+            TracksAnswer::Synced => SYNCED,
+            TracksAnswer::Incomplete => INCOMPLETE,
+        })
+    }
+
+    fn write(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        match self {
+            TracksAnswer::Add { name, info } => {
+                w.varint(info.kind().code())?;
+                w.string(name)?;
+                info.write(w)
+            }
+            TracksAnswer::Remove { kind, name } | TracksAnswer::Finish { kind, name } => {
+                w.varint(kind.code())?;
+                w.string(name)
+            }
+            TracksAnswer::Synced | TracksAnswer::Incomplete => Ok(()),
+        }
+    }
+
+    fn read(kind: Option<u64>, r: &mut Decoder<'a>) -> Result<TracksAnswer<'a>, DecodeError> {
+        match kind {
+            Some(ADD) => {
+                let kind = Kind::read(r)?;
+                let name = r.str()?;
+                Ok(TracksAnswer::Add { name, info: Listed::read(kind, r)? })
+            }
+            Some(REMOVE) => {
+                let kind = Kind::read(r)?;
+                Ok(TracksAnswer::Remove { kind, name: r.str()? })
+            }
+            Some(FINISH) => {
+                let kind = Kind::read(r)?;
+                Ok(TracksAnswer::Finish { kind, name: r.str()? })
+            }
+            Some(SYNCED) => Ok(TracksAnswer::Synced),
+            Some(INCOMPLETE) => Ok(TracksAnswer::Incomplete),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}

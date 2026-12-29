@@ -1,0 +1,88 @@
+//! What a track says of itself.
+
+use std::time::Duration;
+
+use live_track::track::{Compression, Info};
+use moq_coding::Timescale;
+use moq_lite08_wire::info::Refresh;
+use moq_lite08_wire::subscribe::SubscribeOk;
+use moq_lite08_wire::{TrackInfo, frame::Shape};
+use slab_store::store::StreamSlab;
+use track_bridge::Opening;
+
+/// The track's info, for as long as someone here has the track. It never changes.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub priority: u8,
+    /// In milliseconds.
+    pub max_age: Option<u64>,
+    pub scale: Option<Timescale>,
+    pub refresh: Refresh,
+    pub deflate: bool,
+    pub ext: Option<Vec<u8>>,
+}
+
+pub(crate) fn millis(count: Option<u64>) -> Option<Duration> {
+    match count {
+        Some(count) => Some(Duration::from_millis(count)),
+        None => None,
+    }
+}
+
+/// The other way round, as large as it fits.
+pub(crate) fn count(time: Option<Duration>) -> Option<u64> {
+    match time {
+        Some(time) => Some(u64::try_from(time.as_millis()).unwrap_or(u64::MAX - 1)),
+        None => None,
+    }
+}
+
+impl Facts {
+    pub fn of(info: &TrackInfo<'_>) -> Facts {
+        Facts {
+            priority: info.priority,
+            max_age: info.max_age,
+            scale: info.scale,
+            refresh: info.refresh,
+            deflate: info.deflate,
+            ext: info.ext.map(|ext| ext.to_vec()),
+        }
+    }
+
+    pub fn info(&self) -> TrackInfo<'_> {
+        TrackInfo {
+            priority: self.priority,
+            max_age: self.max_age,
+            scale: self.scale,
+            refresh: self.refresh,
+            deflate: self.deflate,
+            ext: match &self.ext {
+                Some(ext) => Some(ext.as_slice()),
+                None => None,
+            },
+        }
+    }
+
+    /// The fields that the frames of a request have.
+    pub(crate) fn shape(&self, timing: bool, has_ext: bool) -> Shape {
+        Shape { timed: self.scale.is_some(), deflate: self.deflate, has_ext: has_ext && !timing, timing }
+    }
+
+    /// What a bridge is told of a track that was answered so. `None` if there is no room for its `ext`.
+    pub fn opening(&self, live_key: Option<u64>, track_end: Option<u64>, slab: &mut StreamSlab) -> Option<Opening> {
+        let ext = match &self.ext {
+            Some(ext) => Some(slab.append_whole(ext)?),
+            None => None,
+        };
+        Some(Opening {
+            info: Info { compression: if self.deflate { Compression::Deflate } else { Compression::None }, ext },
+            live_key,
+            has_ended: track_end.is_some(),
+            timescale: match self.scale {
+                Some(scale) => scale.as_u64(),
+                None => 0,
+            },
+            max_age: millis(self.max_age),
+        })
+    }
+}

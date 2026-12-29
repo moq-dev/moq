@@ -1,0 +1,213 @@
+//! What the publisher in a node made of its track, and what it answers of that.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::span::{End, Order, Span, Start};
+use group_cache::group::{Frame as Held, Group, Prev, State};
+use live_track::frame::{Frame, Payload};
+use live_track::id;
+use slab_store::store::StreamSlab;
+use track_bridge::Finish;
+
+use crate::tap::Piece;
+
+/// One group.
+#[derive(Drop)]
+pub(crate) struct Made {
+    pub(crate) pieces: Vec<Piece>,
+    pub(crate) end: Option<State>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Origin {
+    pub(crate) groups: BTreeMap<u64, Made>,
+    skipped: BTreeSet<u64>,
+    /// The last group's key, once the track ended.
+    pub(crate) end: Option<Option<u64>>,
+}
+
+/// What a frame is in a live track.
+pub(crate) fn frame(piece: &Piece, slab: &mut StreamSlab) -> Option<Frame> {
+    let payload = Payload::copy(slab, &piece.bytes)?;
+    let ext = piece.ext.as_ref().and_then(|ext| slab.append_whole(ext));
+    Some(Frame { ts: piece.ts, payload, inflated_size: piece.inflated, ext })
+}
+
+/// The same in the cache. Without its content, only its time is.
+fn held(piece: &Piece, timing: bool, slab: &mut StreamSlab) -> Held {
+    let mut frame = Held { ts: piece.ts, payload: None, rest: Vec::new(), inflated_size: None, ext: None };
+    if timing {
+        return frame;
+    }
+    frame.inflated_size = piece.inflated;
+    frame.ext = piece.ext.as_ref().and_then(|ext| slab.append_whole(ext));
+    let mut rest = piece.bytes.as_slice();
+    'pieces: for _ in 0..piece.bytes.len() {
+        if rest.is_empty() {
+            break;
+        }
+        let Some(some) = slab.append(rest) else { break };
+        rest = rest.get(some.len() as usize..).unwrap_or(&[]);
+        if frame.payload.is_none() {
+            frame.payload = Some(some);
+        } else {
+            frame.rest.push(some);
+        }
+    }
+    frame
+}
+
+pub(crate) fn finish(state: State) -> Finish {
+    match state {
+        State::Complete { end_ts } => Finish::Whole { end_ts },
+        State::Incomplete(_) => Finish::Cut,
+    }
+}
+
+pub(crate) fn live(prev: Prev) -> id::Prev {
+    match prev {
+        Prev::First => id::Prev::First,
+        Prev::Group(key) => id::Prev::Group(key),
+        Prev::Unknown => id::Prev::Unknown,
+    }
+}
+
+impl Origin {
+    pub(crate) fn new() -> Origin {
+        Origin { groups: BTreeMap::new(), skipped: BTreeSet::new(), end: None }
+    }
+
+    pub(crate) fn latest(&self) -> Option<u64> {
+        let (key, _) = self.groups.last_key_value()?;
+        Some(*key)
+    }
+
+    pub(crate) fn skip(&mut self, key: u64) {
+        self.skipped.insert(key);
+    }
+
+    /// The key that was used before this one.
+    pub(crate) fn prev(&self, key: u64) -> Prev {
+        let mut before = None;
+        for it in self.groups.keys() {
+            if *it < key {
+                before = Some(*it);
+            }
+        }
+        for it in self.skipped.iter() {
+            if *it < key {
+                before = before.max(Some(*it));
+            }
+        }
+        match before {
+            Some(before) => Prev::Group(before),
+            None => Prev::First,
+        }
+    }
+
+    /// The group that is the latest one at `t`, or the first one.
+    fn at(&self, t: u64) -> Option<u64> {
+        let mut found = None;
+        for key in self.groups.keys() {
+            if found.is_none() || *key <= t {
+                found = Some(*key);
+            }
+        }
+        found
+    }
+
+    fn start(&self, from: Start) -> Option<u64> {
+        match from {
+            Start::Key(key) => Some(key),
+            Start::Time(t) => self.at(t),
+            Start::LiveBack(back) => {
+                let latest = self.latest()?;
+                let last = self.groups.get(&latest)?.pieces.last()?;
+                self.at(last.ts.saturating_sub(back))
+            }
+        }
+    }
+
+    /// Answers a fetch, all at once.
+    pub(crate) fn fetch(
+        &self,
+        fetch: u64,
+        span: Span,
+        is_probe: bool,
+        timing: bool,
+        slab: &mut StreamSlab,
+        answers: &mut VecDeque<(u64, Answer)>,
+    ) {
+        let (Some(latest), Some(start)) = (self.latest(), self.start(span.from)) else {
+            answers.push_back((fetch, Answer::Resolved { start: None, end: None }));
+            answers.push_back((fetch, Answer::End));
+            return;
+        };
+        let after = latest.saturating_add(1);
+        let end = match span.end {
+            End::Before(key) => key.min(after),
+            End::Latest => after,
+            End::BeforeLatest => latest,
+        };
+        let end = end.max(start);
+        answers.push_back((fetch, Answer::Resolved { start: Some(start), end: Some(end) }));
+        if !is_probe {
+            // Each group with the hole below it, in the order that they were asked for.
+            let mut keys = Vec::new();
+            for key in self.groups.keys() {
+                if start <= *key && *key < end {
+                    keys.push(*key);
+                }
+            }
+            if span.order == Order::Descending {
+                keys.reverse();
+                self.hole(fetch, keys.first().copied().map(|key| key.saturating_add(1)).unwrap_or(start), end, answers);
+            }
+            for key in keys.iter() {
+                // One that was skipped has a key, so the next group says nothing of that.
+                let below = match self.groups.range(..*key).next_back() {
+                    Some((before, _)) => before.saturating_add(1).max(start),
+                    None => start,
+                };
+                if span.order == Order::Ascending {
+                    self.hole(fetch, below, *key, answers);
+                }
+                self.group(fetch, *key, timing, slab, answers);
+                if span.order == Order::Descending {
+                    self.hole(fetch, below, *key, answers);
+                }
+            }
+            if span.order == Order::Ascending {
+                self.hole(fetch, keys.last().copied().map(|key| key.saturating_add(1)).unwrap_or(start), end, answers);
+            }
+        }
+        answers.push_back((fetch, Answer::End));
+    }
+
+    fn hole(&self, fetch: u64, from: u64, to: u64, answers: &mut VecDeque<(u64, Answer)>) {
+        if from < to {
+            answers.push_back((fetch, Answer::Skipped { from, to }));
+        }
+    }
+
+    fn group(
+        &self,
+        fetch: u64,
+        key: u64,
+        timing: bool,
+        slab: &mut StreamSlab,
+        answers: &mut VecDeque<(u64, Answer)>,
+    ) {
+        let Some(made) = self.groups.get(&key) else { return };
+        let mut frames = Vec::new();
+        for piece in made.pieces.iter() {
+            frames.push(held(piece, timing, slab));
+        }
+        let state = made.end.unwrap_or(State::Incomplete(group_cache::group::Cut::Truncated));
+        answers.push_back((fetch, match Group::new(key, self.prev(key), 0, state, frames, slab) {
+            Some(group) => Answer::Group(group),
+            None => Answer::Gone { from: key, to: key.saturating_add(1) },
+        }));
+    }
+}

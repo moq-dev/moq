@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Datagram ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.moq_lite08_wire.crate.needs as needs
+from Rattle.moq_lite08_wire.specs.Info use datagrams_info
+from std.List use [], append-nil
+from std.Path use sym, ◌∙◌
+
+pub datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns-in_err-read {𝓁} : needs.datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns-in_err-read-goal {𝓁}
+datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns-in_err-read known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read.ensures.inverse msg.info [] (is ∙ sym (append-nil (datagrams_info form msg.info))) fits in
+    grind (auto, one) }
+
+pub datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns {𝓁} : needs.datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns-goal {𝓁}
+datagram-impl-Message-a-for-DatagramsAnswer-a-read-returns known = record { inverse = λ msg kind is fits.
+    let form = known.args.r.old.form in
+    let one = known.read.ensures.inverse msg.info [] (is ∙ sym (append-nil (datagrams_info form msg.info))) fits in
+    grind (auto, one) }
+

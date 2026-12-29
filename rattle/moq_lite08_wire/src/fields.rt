@@ -1,0 +1,341 @@
+//! The fields that messages share.
+
+ghost { use Rattle.moq_coding.specs as coding };
+
+use moq_coding::Timescale;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+/// The most UTF-8 bytes of an identity.
+pub const MAX_IDENTITY: usize = 256;
+
+/// Which broadcast a request is for.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub struct Target<'a> {
+    pub path: &'a str,
+    /// Empty for whichever wins the path.
+    pub identity: &'a str,
+    /// Whether a session made the identity up, which only one that is there can say.
+    pub minted: bool,
+}
+
+/// Whether a target can have this identity.
+fn is_identity(identity: &str, minted: bool) -> bool
+    ensures { result ≡ true ↔ specs.IsPin identity.now minted }
+{
+    identity.len() <= MAX_IDENTITY && !(minted && identity.is_empty())
+}
+
+pub fn write_target(w: &mut Encoder, target: &Target<'_>) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.target w.old.form target.now) }
+    ensures carries { result ≡ Ok tt → specs.IsTarget w.old.form target.now }
+{
+    if !is_identity(target.identity, target.minted) {
+        return Err(EncodeError::InvalidState);
+    }
+    w.string(target.path)?;
+    w.string(target.identity)?;
+    w.bool(target.minted);
+    Ok(())
+}
+
+pub fn read_target<'a>(r: &mut Decoder<'a>) -> Result<Target<'a>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.target r.old.form it ++ rest → specs.IsTarget r.old.form it
+        → coding.Gives r result it rest
+    }
+{
+    let path = r.str()?;
+    let identity = r.str()?;
+    let minted = r.bool()?;
+    if is_identity(identity, minted) { Ok(Target { path, identity, minted }) } else { Err(DecodeError::InvalidValue) }
+}
+
+/// A signed byte, in two's complement.
+pub fn write_signed(w: &mut Encoder, value: i8)
+    ensures wrote { coding.Wrote w [ specs.signed value ] }
+    ensures fits { specs.IsSigned value }
+{
+    w.u8(if value >= 0 { value as u8 } else { (value as i16 + 256) as u8 });
+}
+
+pub fn read_signed(r: &mut Decoder<'_>) -> Result<i8, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.signed it ∷ rest → specs.IsSigned it → coding.Gives r result it rest
+    }
+{
+    let byte = r.u8()?;
+    Ok(if byte < 128 { byte as i8 } else { (byte as i16 - 256) as i8 })
+}
+
+/// Which of a track's groups to send first.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Order {
+    Descending,
+    Ascending,
+}
+
+impl Order {
+    pub fn is_ascending(self) -> bool
+        ensures { result ≡ specs.is_ascending self }
+    {
+        match self {
+            Order::Descending => false,
+            Order::Ascending => true,
+        }
+    }
+
+    pub fn read(r: &mut Decoder<'_>) -> Result<Order, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ coding.flag (specs.is_ascending it) ∷ rest → coding.Gives r result it rest
+        }
+    {
+        Ok(if r.bool()? { Order::Ascending } else { Order::Descending })
+    }
+}
+
+/// Whether a request is for the payload, or only for how far the track got.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Mode {
+    Payload,
+    Timing,
+}
+
+impl Mode {
+    pub fn is_timing(self) -> bool
+        ensures { result ≡ specs.is_timing self }
+    {
+        match self {
+            Mode::Payload => false,
+            Mode::Timing => true,
+        }
+    }
+
+    pub fn read(r: &mut Decoder<'_>) -> Result<Mode, DecodeError>
+        ensures kept { coding.Kept r }
+        ensures inverse {
+            (it : _) (rest : List ℕ) → r.old.buf.now ≡ coding.flag (specs.is_timing it) ∷ rest → coding.Gives r result it rest
+        }
+    {
+        Ok(if r.bool()? { Mode::Timing } else { Mode::Payload })
+    }
+}
+
+/// What the publisher says of the keys below a group's.
+#[derive(Clone, Copy, Debug, Drop, PartialEq, Eq)]
+pub enum Prev {
+    /// None is a group.
+    First,
+    /// It doesn't say.
+    Unknown,
+    /// None above this one is.
+    Group(u64),
+}
+
+impl Prev {
+    fn kind(self) -> u64
+        ensures { result ≡ specs.prev_kind self }
+    {
+        match self {
+            Prev::First => 0,
+            Prev::Unknown => 1,
+            Prev::Group(_) => 2,
+        }
+    }
+
+    fn key(self) -> Option<u64>
+        ensures { result ≡ specs.prev_key self }
+    {
+        match self {
+            Prev::First | Prev::Unknown => None,
+            Prev::Group(key) => Some(key),
+        }
+    }
+
+    fn of(kind: u64, key: Option<u64>) -> Option<Prev>
+        ensures sound { (it : _) → result ≡ Some it → (kind ≡ specs.prev_kind it) × (key ≡ specs.prev_key it) }
+        ensures inverse { (it : _) → kind ≡ specs.prev_kind it → key ≡ specs.prev_key it → result ≡ Some it }
+    {
+        match (kind, key) {
+            (0, None) => Some(Prev::First),
+            (1, None) => Some(Prev::Unknown),
+            (2, Some(key)) => Some(Prev::Group(key)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether what a group says of the keys below it can be so.
+fn is_below(prev: Option<u64>, key: u64) -> bool
+    ensures { result ≡ true ↔ specs.IsBelow prev key }
+{
+    match prev {
+        None => true,
+        Some(prev) => prev < key,
+    }
+}
+
+/// Writes what comes before the group `key`.
+pub fn write_prev(w: &mut Encoder, key: u64, prev: Prev) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.prev w.old.form prev) }
+    ensures carries { result ≡ Ok tt → specs.IsPrev w.old.form key prev }
+{
+    if !is_below(prev.key(), key) {
+        return Err(EncodeError::InvalidState);
+    }
+    w.varint(prev.kind())?;
+    w.varint_if(prev.key())
+}
+
+pub fn read_prev(r: &mut Decoder<'_>, key: u64) -> Result<Prev, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures below { (it : _) → result ≡ Ok it → specs.IsBelow (specs.prev_key it) key }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.prev r.old.form it ++ rest → specs.IsPrev r.old.form key it
+        → coding.Gives r result it rest
+    }
+{
+    let kind = r.varint()?;
+    let before = r.varint_if(kind == 2)?;
+    if !is_below(before, key) {
+        return Err(DecodeError::InvalidValue);
+    }
+    Prev::of(kind, before).ok_or(DecodeError::InvalidValue)
+}
+
+/// Writes keys that a message says something of, without the last.
+pub fn write_span(w: &mut Encoder, start: u64, end: u64) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.span w.old.form start end) }
+    ensures carries { result ≡ Ok tt → specs.IsSpan w.old.form start end }
+{
+    if end <= start {
+        return Err(EncodeError::InvalidState);
+    }
+    w.varint(start)?;
+    w.varint(end)
+}
+
+pub fn read_span(r: &mut Decoder<'_>) -> Result<(u64, u64), DecodeError>
+    ensures kept { coding.Kept r }
+    ensures some { (it : _) → result ≡ Ok it → it.0 < it.1 }
+    ensures inverse {
+        (start end : ℕ) (rest : List ℕ) → r.old.buf.now ≡ specs.span r.old.form start end ++ rest
+        → specs.IsSpan r.old.form start end → coding.Gives r result (start, end) rest
+    }
+{
+    let start = r.varint()?;
+    let end = r.varint()?;
+    if start < end { Ok((start, end)) } else { Err(DecodeError::InvalidValue) }
+}
+
+/// Units per second, where 0 is none.
+fn units(scale: Option<Timescale>) -> u64
+    ensures { result ≡ specs.scale scale }
+{
+    match scale {
+        Some(scale) => scale.as_u64(),
+        None => 0,
+    }
+}
+
+fn scale(units: u64) -> Option<Option<Timescale>>
+    ensures inverse { (it : _) → units ≡ specs.scale it → specs.IsScale it → result ≡ Some it }
+{
+    if units == 0 {
+        return Some(None);
+    }
+    match Timescale::new(units) {
+        Ok(scale) => Some(Some(scale)),
+        Err(_) => None,
+    }
+}
+
+pub fn write_scale(w: &mut Encoder, scale: Option<Timescale>) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (coding.varint w.old.form (specs.scale scale)) }
+    ensures carries { result ≡ Ok tt → coding.Fits w.old.form (specs.scale scale) }
+{
+    w.varint(units(scale))
+}
+
+pub fn read_scale(r: &mut Decoder<'_>) -> Result<Option<Timescale>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ coding.varint r.old.form (specs.scale it) ++ rest
+        → coding.Fits r.old.form (specs.scale it) → specs.IsScale it → coding.Gives r result it rest
+    }
+{
+    let units = r.varint()?;
+    scale(units).ok_or(DecodeError::InvalidValue)
+}
+
+/// Reads bytes after their length, of which there are at most `max`. More are refused by their length alone.
+pub fn read_bytes<'a>(r: &mut Decoder<'a>, max: u32) -> Result<&'a [u8], DecodeError>
+    ensures kept { coding.Kept r }
+    ensures small { (bytes : _) → result ≡ Ok bytes → length bytes.now ≤ max }
+    ensures inverse {
+        (bytes rest : List ℕ) → r.old.buf.now ≡ coding.prefixed r.old.form bytes ++ rest → length bytes ≤ max
+        → coding.Fits r.old.form (length bytes) → coding.Gives r result (record { now = bytes }) rest
+    }
+{
+    let size = r.varint()?;
+    if size > max as u64 {
+        return Err(DecodeError::TooMany);
+    }
+    r.slice(size as usize)
+}
+
+/// Writes `ext`, if there is one, after the flag that says so.
+pub fn write_ext(w: &mut Encoder, ext: Option<&[u8]>, max: u32) -> Result<(), EncodeError>
+    ensures wrote { coding.Encoded w result (specs.ext w.old.form ext) }
+    ensures carries { result ≡ Ok tt → specs.IsExt w.old.form max ext }
+{
+    match ext {
+        None => Ok(()),
+        Some(ext) => {
+            if ext.len() > max as usize {
+                return Err(EncodeError::TooLarge);
+            }
+            w.bytes(ext)
+        }
+    }
+}
+
+pub fn read_ext<'a>(r: &mut Decoder<'a>, is_there: bool, max: u32) -> Result<Option<&'a [u8]>, DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (it : _) (rest : List ℕ) → r.old.buf.now ≡ specs.ext r.old.form it ++ rest → is_there ≡ coding.is_some it
+        → specs.IsExt r.old.form max it → coding.Gives r result it rest
+    }
+{
+    if is_there { Ok(Some(read_bytes(r, max)?)) } else { Ok(None) }
+}
+
+/// Writes two flags in one byte, the lowest bit first. The others mean nothing yet.
+pub fn write_flags(w: &mut Encoder, low: bool, high: bool)
+    ensures wrote { coding.Wrote w [ specs.flags low high ] }
+{
+    w.u8(match (low, high) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (true, true) => 3,
+    });
+}
+
+pub fn read_flags(r: &mut Decoder<'_>) -> Result<(bool, bool), DecodeError>
+    ensures kept { coding.Kept r }
+    ensures inverse {
+        (low high : Bool) (rest : List ℕ) → r.old.buf.now ≡ specs.flags low high ∷ rest
+        → coding.Gives r result (low, high) rest
+    }
+{
+    match r.u8()? {
+        0 => Ok((false, false)),
+        1 => Ok((true, false)),
+        2 => Ok((false, true)),
+        3 => Ok((true, true)),
+        _ => Err(DecodeError::InvalidValue),
+    }
+}

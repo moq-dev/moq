@@ -1,0 +1,43 @@
+-- The bytes of what is about the session itself.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.moq_coding.specs use Fits, Form, IsText, from_option, prefixed, varint
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from Rattle.moq_lite08_wire.types use auth-Auth as Auth, control-Goaway as Goaway
+from RattleOwnership.References use RefValue
+from native.List use length
+from std.List use List, ◌++◌
+
+abbrev pub goaway : Goaway → Form → List ℕ
+goaway it form = prefixed form it.uri.now ++ varint form (from_option it.timeout)
+
+abbrev pub IsGoaway : Goaway → Form → Type 0
+IsGoaway it form = (length it.uri.now ≤ 8192) × IsText form it.uri.now × Fits form (from_option it.timeout)
+
+-- ---- AUTH
+
+abbrev pub text : Form → RefValue (List ℕ) → List ℕ
+text form it = prefixed form it.now
+
+abbrev pub texts : Form → List (RefValue (List ℕ)) → List ℕ
+texts form all = varint form (length all) ++ each (text form) all
+
+abbrev pub IsTexts : Form → List (RefValue (List ℕ)) → Type 0
+IsTexts form all = Fits form (length all) × Every (λ it. IsText form it.now) all
+
+abbrev pub auth_kind : Auth → ℕ
+auth_kind (Auth.Grant _ _ _) = 0
+auth_kind (Auth.Error _ _) = 1
+auth_kind (Auth.Token _) = 2
+
+abbrev pub auth : Auth → Form → List ℕ
+auth (Auth.Grant publish subscribe expires) form = texts form publish ++ (texts form subscribe ++ varint form expires)
+auth (Auth.Error code reason) form = varint form code ++ prefixed form reason.now
+auth (Auth.Token token) form = prefixed form token.now
+
+abbrev pub IsAuth : Auth → Form → Type 0
+IsAuth (Auth.Grant publish subscribe expires) form =
+    IsTexts form publish × IsTexts form subscribe × Fits form expires × (expires ≤ 0x1fffffffffffff)
+IsAuth (Auth.Error code reason) form =
+    Fits form code × (code < 0x100000000) × IsText form reason.now × (length reason.now ≤ 8192)
+IsAuth (Auth.Token token) form = Fits form (length token.now) × (1 ≤ length token.now)

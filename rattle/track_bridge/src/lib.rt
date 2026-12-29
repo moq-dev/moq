@@ -33,6 +33,6 @@ mod seam;
 
 pub use bridge::{Attached, TrackBridge, Which};
 pub use demand::Ask;
-pub use drops::Dropped;
+pub use drops::{Dropped, Drops};
 pub use line::{Action, Desk, Finish, Line, Opening, Start, Status, Took};
 pub use route::Via;

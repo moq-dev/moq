@@ -1,0 +1,75 @@
+//! Values by number that have to be used up, which a map can't hold.
+
+use std::collections::BTreeMap;
+
+/// It has to be [emptied](Table::into_all) if its values are linear.
+pub(crate) struct Table<V> {
+    at: BTreeMap<u64, usize>,
+    values: Vec<Option<V>>,
+    free: Vec<usize>,
+}
+
+impl<V> Table<V> {
+    pub(crate) fn new() -> Table<V> {
+        Table { at: BTreeMap::new(), values: Vec::new(), free: Vec::new() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    pub(crate) fn has(&self, key: u64) -> bool {
+        self.at.contains_key(&key)
+    }
+
+    /// Gives back the value that was there.
+    pub(crate) fn put(&mut self, key: u64, value: V) -> Option<V> {
+        if let Some(at) = self.at.get(&key) {
+            if let Some(place) = self.values.get_mut(*at) {
+                return place.replace(value);
+            }
+        }
+        if let Some(at) = self.free.pop() {
+            if let Some(place) = self.values.get_mut(at) {
+                self.at.insert(key, at);
+                return place.replace(value);
+            }
+        }
+        self.at.insert(key, self.values.len());
+        self.values.push(Some(value));
+        None
+    }
+
+    pub(crate) fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        let at = *self.at.get(&key)?;
+        self.values.get_mut(at)?.as_mut()
+    }
+
+    pub(crate) fn take(&mut self, key: u64) -> Option<V> {
+        let at = self.at.remove(&key)?;
+        self.free.push(at);
+        self.values.get_mut(at)?.take()
+    }
+
+    /// The keys, in order.
+    pub(crate) fn keys(&self) -> Vec<u64> {
+        let mut keys = Vec::new();
+        for key in self.at.keys() {
+            keys.push(*key);
+        }
+        keys
+    }
+
+    /// All that is left.
+    pub(crate) fn into_all(self) -> Vec<V> {
+        let Table { at: _, mut values, free: _ } = self;
+        let mut all = Vec::new();
+        'values: while let Some(value) = values.pop() {
+            if let Some(value) = value {
+                all.push(value);
+            }
+        }
+        values.destroy_empty();
+        all
+    }
+}

@@ -1,5 +1,7 @@
 //! The one owner of an origin's routes, and what it tells its caller.
 
+ghost { use Rattle.scope_view.specs as scopes };
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -228,7 +230,9 @@ impl RouteNode {
     }
 
     /// Whether what `permit` was given for may go on.
-    pub fn is_active(&self, permit: &Permit) -> bool {
+    pub fn is_active(&self, permit: &Permit) -> bool
+        ensures { result ≡ true → scopes.Active self.now.permits permit.now.id }
+    {
         self.permits.is_active(permit)
     }
 

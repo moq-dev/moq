@@ -104,6 +104,8 @@ pub struct Past {
     short: Option<u64>,
     /// It is a fetch of a peer, which ends where the groups do for now. A reader's past ends where its live groups begin.
     is_served: bool,
+    /// It only wants to know where its span is.
+    is_locating: bool,
     is_said: bool,
     /// The first group that upstream named.
     begun: Option<u64>,
@@ -158,6 +160,7 @@ impl Past {
             reached: None,
             short: None,
             is_served: false,
+            is_locating: false,
             is_said: false,
             begun: None,
             is_refused: false,
@@ -180,11 +183,34 @@ impl Past {
         Past { is_served: true, ..Past::new(waiter, span, priority) }
     }
 
+    /// The same for one that wants no groups, only its [`Step::Span`]. That starts with the group which the span's start leads to, or
+    /// is empty if there is none. It has nothing to say after that.
+    pub fn locate(waiter: u64, span: Span, priority: i8) -> Past {
+        Past { is_locating: true, ..Past::serve(waiter, span, priority) }
+    }
+
     /// The live edge is known now, so it stops before this key.
     pub fn join(&mut self, limit: u64)
         ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.limit ≡ Some limit) }
     {
         self.limit = Some(limit);
+    }
+
+    /// Asks upstream for no more, now that only the keys from `start` up to `end` are wanted. What it has of these still comes, and
+    /// the others are [refused](Step::Refused).
+    pub fn narrow(&mut self, start: u64, end: u64, coalescer: &mut Coalescer)
+        ensures { (self.new.ledger ≡ self.old.ledger) × (self.new.limit ≡ Some end) }
+    {
+        coalescer.leave(self.waiter);
+        self.asked.clear();
+        self.stale.clear();
+        self.is_refused = false;
+        self.spilled = None;
+        self.wider = None;
+        self.from = Some(start);
+        self.limit = Some(end);
+        // After all that upstream did say.
+        self.lost.insert(0, Lost { start, end, reason: Reason::Refused });
     }
 
     /// Starts further back. What it had already doesn't come again.
@@ -279,6 +305,9 @@ impl Past {
                     (before, None) => before,
                     (None, reached) => reached,
                 };
+                if self.is_locating && self.from.is_none() {
+                    self.start = Start::Key(start.unwrap_or(end.unwrap_or(0)));
+                }
                 if let Some(start) = *start {
                     self.begun = Some(match self.begun {
                         Some(begun) => begun.min(start),
@@ -498,6 +527,11 @@ impl Past {
         }
         if coalescer.is_waiting(self.waiter) {
             return Step::Waiting;
+        }
+        if self.is_locating && !self.asked.is_empty() {
+            // It knows by now what upstream said, or asks for the rest of that.
+            self.asked.clear();
+            return if std::mem::take(&mut self.is_refused) { Step::Refused { start: 0, end: u64::MAX } } else { Step::Again };
         }
         if self.limit.is_none() && !self.asked.is_empty() {
             let is_probe = self.is_refused || self.asked.iter().any(|it| !it.is_whole);
@@ -1097,7 +1131,13 @@ impl Past {
             tail @ (End::Latest | End::BeforeLatest) if to == u64::MAX => tail,
             _ => End::Before(to),
         };
-        let is_whole = coalescer.ask(self.waiter, Span { from, end, order: self.order }, self.priority);
+        let span = Span { from, end, order: self.order };
+        let is_whole = if self.is_locating {
+            coalescer.probe(self.waiter, span, self.priority);
+            false
+        } else {
+            coalescer.ask(self.waiter, span, self.priority)
+        };
         if self.limit.is_none() && is_whole {
             self.is_early = true;
         }
@@ -1127,6 +1167,7 @@ impl Past {
             reached: _,
             short: _,
             is_served: _,
+            is_locating: _,
             is_said: _,
             begun: _,
             is_refused: _,

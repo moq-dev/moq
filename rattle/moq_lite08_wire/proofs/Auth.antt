@@ -1,0 +1,58 @@
+-- The goals of a grant's prefixes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Auth ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.moq_coding.specs use IsText, varint
+use Rattle.moq_lite08_wire.crate.needs as needs
+from Rattle.moq_lite08_wire.specs.Control use text
+from Rattle.moq_lite08_wire.specs.Lists use Every, each
+from Rattle.moq_lite08_wire.specs.Reads use ended, next
+from native.List use length
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Path use ◌∙◌, ◌≡◌
+
+pub auth-write_prefixes-loop-prefix-preserved {𝓁} : needs.auth-write_prefixes-loop-prefix-preserved-goal {𝓁}
+unfolding each Every
+auth-write_prefixes-loop-prefix-preserved known = grind (auto, append_assoc)
+
+pub auth-write_prefixes-returns-clause-wrote {𝓁} : needs.auth-write_prefixes-returns-clause-wrote-goal {𝓁}
+unfolding each
+auth-write_prefixes-returns-clause-wrote known = grind (auto, append-nil)
+
+pub auth-write_prefixes-returns-clause-carries {𝓁} : needs.auth-write_prefixes-returns-clause-carries-goal {𝓁}
+unfolding Every
+auth-write_prefixes-returns-clause-carries known = grind auto
+
+pub auth-read_prefixes-loop-r-init {𝓁} : needs.auth-read_prefixes-loop-r-init-goal {𝓁}
+auth-read_prefixes-loop-r-init known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let reads = known.varint-count.ensures.inverse (length all) (each (text form) all ++ rest)
+          (is ∙ append_assoc (varint form (length all)) (each (text form) all) rest) (fits.0) in
+      (all, grind_qf, reads.1, fits.1, grind_qf (reads.0, known.in_ok-count.is)))
+
+pub auth-read_prefixes-returns-in_err-str-clause-inverse {𝓁} : needs.auth-read_prefixes-returns-in_err-str-clause-inverse-goal {𝓁}
+auth-read_prefixes-returns-in_err-str-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let step = next (text form) (λ it. IsText form it.now) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+    let one = known.str.ensures.inverse step.0 (each (text form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+    grind_qf
+
+pub auth-read_prefixes-loop-r-preserved {𝓁} : needs.auth-read_prefixes-loop-r-preserved-goal {𝓁}
+auth-read_prefixes-loop-r-preserved known =
+    (grind auto, grind auto, omega, λ all rest is fits.
+      let form = known.args.r.old.form in
+      let step = next (text form) (λ it. IsText form it.now) all rest _ _ _ (known.loop-r.invariant.3 all rest is fits) omega in
+      let one = known.str.ensures.inverse step.0 (each (text form) step.1 ++ rest) (grind_qf (step.2)) (grind_qf (step.3)) in
+      let got = step.4 _ (one.1) in
+      (got.0, grind_qf (got.1, one, known.push.ensures.value), got.2, got.3, omega (got.4)))
+
+pub auth-read_prefixes-returns-clause-inverse {𝓁} : needs.auth-read_prefixes-returns-clause-inverse-goal {𝓁}
+auth-read_prefixes-returns-clause-inverse known all rest is fits =
+    let form = known.args.r.old.form in
+    let none_left : known.in_ok-count.field-0 - known.loop-r.for-counter ≡ 0 = omega in
+    let last = ended (text form) (λ it. IsText form it.now) all rest _ _ (rw none_left at known.loop-r.invariant.3 all rest is fits) in
+    grind_qf

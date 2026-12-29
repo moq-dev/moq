@@ -1,0 +1,582 @@
+//! One end of a session with nothing behind it: it asks for what it is told to, and notes all that comes.
+
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use fetch_coalesce::handler::Answer;
+use fetch_coalesce::span::Span;
+use group_cache::group::{Frame as Held, Prev, State};
+use kixel_net::Path;
+use kixel_route::{Attr, Broadcast, Change, Claim, Edit, Msg};
+use live_track::frame::{Frame, Payload};
+use live_track::id::{self, Id};
+use live_track::ring::TrackEnd;
+use moq_coding::StreamError;
+use moq_lite08::{Engine, Facts, Half, Wanted};
+use moq_lite08_wire::auth::Auth;
+use moq_lite08_wire::control::Probe;
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsUpdate};
+use moq_lite08_wire::fetch::Fetch;
+use moq_lite08_wire::info::DatagramsInfo;
+use moq_lite08_wire::setup::{ProbeLevel, Setup};
+use moq_lite08_wire::subscribe::{Subscribe, SubscribeUpdate};
+use moq_lite08_wire::tracks::{Kind, TracksAnswer};
+use route_node::RelayPath;
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Dropped, Finish, Start, Took};
+
+use crate::wire::{Any, In, Out, Side, Wire, on};
+
+/// What a credential earns, as prefixes.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Grant { publish: Vec<String>, subscribe: Vec<String> },
+    Error { code: u32 },
+}
+
+impl Verdict {
+    /// Both may do anything.
+    pub(crate) fn all() -> Verdict {
+        let mut publish = Vec::new();
+        publish.push(String::from(""));
+        Verdict::Grant { subscribe: publish.clone(), publish }
+    }
+
+    pub(crate) fn say(&self, session: &mut Any, stream: Option<u64>, is_decided: bool, out: &mut Wire) -> bool {
+        let mut can_publish = Vec::new();
+        let mut can_subscribe = Vec::new();
+        let auth = match self {
+            Verdict::Grant { publish, subscribe } => {
+                for it in publish.iter() {
+                    can_publish.push(it.as_str());
+                }
+                for it in subscribe.iter() {
+                    can_subscribe.push(it.as_str());
+                }
+                Auth::Grant { publish: can_publish, subscribe: can_subscribe, expires: 0 }
+            }
+            Verdict::Error { code } => Auth::Error { code: *code, reason: "" },
+        };
+        match stream {
+            Some(stream) => on!(session, it => it.grant(stream, &auth, out)),
+            None => on!(session, it => it.decide(&auth, is_decided, out)),
+        }
+    }
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub ts: u64,
+    pub bytes: Vec<u8>,
+    pub inflated: Option<u32>,
+    pub ext: Option<Vec<u8>>,
+}
+
+/// What came, by the number that the tap gave its request.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Note {
+    Asked { stream: u64 },
+    Stopped { stream: u64 },
+    Opened { source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64> },
+    Open { source: u64, key: u64, prev: Prev, first: u64 },
+    Frame { source: u64, key: u64, piece: Piece },
+    Time { source: u64, key: u64, delta: u64 },
+    End { source: u64, key: u64, finish: Finish },
+    Skip { source: u64, key: u64, prev: Prev },
+    Drop { source: u64, start: u64, end: u64 },
+    Finish { source: u64, last_key: Option<u64>, end_ts: Option<u64> },
+    Closed { source: u64 },
+    Failed { source: u64, code: u32 },
+    DatagramsOpened { source: u64, ext: Option<Vec<u8>> },
+    Datagram { source: u64, piece: Piece },
+    DatagramsOver { source: u64, code: Option<u32> },
+    Learned { fetch: u64, facts: Facts, track_end: Option<u64> },
+    Resolved { fetch: u64, start: Option<u64>, end: Option<u64> },
+    Group { fetch: u64, key: u64, prev: Prev, state: State, pieces: Vec<Piece> },
+    Missing { fetch: u64, start: u64, end: u64, is_gone: bool },
+    Fetched { fetch: u64, is_failed: bool },
+    /// A track, or what became of one.
+    Listed { list: u64, name: String, is_datagrams: bool, is_there: bool },
+    Synced { list: u64, is_complete: bool },
+    ListOver { list: u64, code: Option<u32> },
+    Heard(Msg),
+    Path { stream: u64, relays: Vec<u64> },
+    Setup { has_path: bool, increases: bool },
+    Granted { stream: u64, verdict: Option<Verdict> },
+    Token { stream: u64, token: Vec<u8> },
+    Forgotten { stream: u64 },
+    Goaway { uri: String, timeout: Option<u64> },
+    Probe { stream: u64, bitrate: u64 },
+}
+
+/// What a tap does.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// The first thing that each side of moq-lite-08 says.
+    Start,
+    Hear(In),
+    Decide { verdict: Verdict, is_decided: bool },
+    /// Answers a request with these very bytes, whatever they are, and maybe with no more.
+    Say { stream: u64, bytes: Vec<u8>, is_last: bool },
+    /// Answers a credential of the peer.
+    Answer { stream: u64, verdict: Verdict },
+    Present { token: Vec<u8> },
+    /// Asks what there is below these prefixes, and no longer what there is below others.
+    Watch { remove: Vec<String>, add: Vec<String> },
+    Claim { path: String, identity: String, epoch: u64, cost: u64, priority: i8 },
+    Unclaim { path: String, identity: String, is_lost: bool },
+    Subscribe {
+        source: u64,
+        path: String,
+        track: String,
+        start: Option<(u64, u64)>,
+        priority: i8,
+        max_delay: Option<u64>,
+        timing: bool,
+    },
+    Update { stream: u64, priority: i8, max_delay: Option<u64>, refresh: Option<u64> },
+    Listen { source: u64, path: String, track: String, max_delay: Option<u64> },
+    Fetch { fetch: u64, path: String, track: String, span: Span, is_probe: bool, timing: bool },
+    Tracks { list: u64, path: String },
+    Cancel { stream: u64 },
+    Goaway { uri: String },
+    Measure { bitrate: u64 },
+    Report { stream: u64, bitrate: u64 },
+}
+
+/// The stream of a request, how many bytes were taken, or 1 for something that was done.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Did {
+    Done(u64),
+    Refused,
+}
+
+/// The broadcast that every test publishes.
+pub(crate) const PATH: &str = "cam";
+pub(crate) const IDENTITY: &str = "one";
+
+struct Ear {
+    slab: StreamSlab,
+    notes: Vec<Note>,
+    halves: Vec<Half>,
+    /// The regions that the peer asked for, which have to be answered.
+    asked: Vec<Edit>,
+}
+
+pub(crate) fn copy(slab: &StreamSlab, piece: Option<&SliceRef>) -> Option<Vec<u8>> {
+    Some(slab.get(piece?)?.to_vec())
+}
+
+fn gather(slab: &StreamSlab, payload: &Payload) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for at in 0..usize::MAX {
+        let Some(piece) = payload.piece(at) else { break };
+        bytes.extend_from_slice(slab.get(piece).unwrap_or(&[]));
+    }
+    bytes
+}
+
+fn piece_of(slab: &StreamSlab, frame: &Held) -> Piece {
+    let mut bytes = copy(slab, frame.payload.as_ref()).unwrap_or(Vec::new());
+    for piece in frame.rest.iter() {
+        bytes.extend_from_slice(slab.get(piece).unwrap_or(&[]));
+    }
+    Piece { ts: frame.ts, bytes, inflated: frame.inflated_size, ext: copy(slab, frame.ext.as_ref()) }
+}
+
+pub(crate) fn cached(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+fn code(error: Option<StreamError>) -> Option<u32> {
+    match error {
+        Some(error) => Some(error.to_code()),
+        None => None,
+    }
+}
+
+fn texts(them: &[&str]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for it in them {
+        texts.push(String::from(*it));
+    }
+    texts
+}
+
+impl Engine for Ear {
+    fn slab(&mut self) -> &mut StreamSlab {
+        &mut self.slab
+    }
+
+    fn subscribe(&mut self, half: Half, _broadcast: Wanted, _ask: Subscribe<'_>) {
+        self.notes.push(Note::Asked { stream: half.stream() });
+        self.halves.push(half);
+    }
+
+    fn subscribe_update(&mut self, _stream: u64, _update: SubscribeUpdate) {}
+
+    fn fetch(&mut self, half: Half, _broadcast: Wanted, _ask: Fetch<'_>) {
+        self.notes.push(Note::Asked { stream: half.stream() });
+        self.halves.push(half);
+    }
+
+    fn fetch_update(&mut self, _stream: u64, _priority: i8) {}
+
+    fn datagrams(&mut self, half: Half, _broadcast: Wanted, _ask: Datagrams<'_>) {
+        self.notes.push(Note::Asked { stream: half.stream() });
+        self.halves.push(half);
+    }
+
+    fn datagrams_update(&mut self, _stream: u64, _update: DatagramsUpdate) {}
+
+    fn tracks(&mut self, half: Half, _broadcast: Wanted) {
+        self.notes.push(Note::Asked { stream: half.stream() });
+        self.halves.push(half);
+    }
+
+    fn stopped(&mut self, stream: u64) {
+        self.notes.push(Note::Stopped { stream });
+    }
+
+    fn opened(&mut self, source: u64, facts: Facts, live_key: Option<u64>, track_end: Option<u64>) {
+        self.notes.push(Note::Opened { source, facts, live_key, track_end });
+    }
+
+    fn open(&mut self, source: u64, id: Id, first: u64) -> Took {
+        self.notes.push(Note::Open { source, key: id.key(), prev: cached(id.prev()), first });
+        Took::Kept
+    }
+
+    fn frame(&mut self, source: u64, key: u64, frame: Frame) -> Took {
+        let bytes = gather(&self.slab, &frame.payload);
+        let ext = copy(&self.slab, frame.ext.as_ref());
+        let piece = Piece { ts: frame.ts, bytes, inflated: frame.inflated_size, ext };
+        self.notes.push(Note::Frame { source, key, piece });
+        frame.release(&mut self.slab);
+        Took::Kept
+    }
+
+    fn time(&mut self, source: u64, key: u64, delta: u64) -> Took {
+        self.notes.push(Note::Time { source, key, delta });
+        Took::Kept
+    }
+
+    fn end(&mut self, source: u64, key: u64, finish: Finish) {
+        self.notes.push(Note::End { source, key, finish });
+    }
+
+    fn skip(&mut self, source: u64, id: Id) {
+        self.notes.push(Note::Skip { source, key: id.key(), prev: cached(id.prev()) });
+    }
+
+    fn drop_groups(&mut self, source: u64, dropped: Dropped) {
+        self.notes.push(Note::Drop { source, start: dropped.start, end: dropped.end });
+    }
+
+    fn finish(&mut self, source: u64, end: TrackEnd) {
+        self.notes.push(Note::Finish { source, last_key: end.last_key, end_ts: end.end_ts });
+    }
+
+    fn closed(&mut self, source: u64) {
+        self.notes.push(Note::Closed { source });
+    }
+
+    fn failed(&mut self, source: u64, error: StreamError) {
+        self.notes.push(Note::Failed { source, code: error.to_code() });
+    }
+
+    fn datagrams_opened(&mut self, source: u64, info: DatagramsInfo<'_>) {
+        self.notes.push(Note::DatagramsOpened { source, ext: info.ext.map(|ext| ext.to_vec()) });
+    }
+
+    fn datagram(&mut self, source: u64, datagram: Datagram<'_>) {
+        let ext = datagram.ext.map(|ext| ext.to_vec());
+        let piece = Piece { ts: datagram.timestamp, bytes: datagram.payload.to_vec(), inflated: None, ext };
+        self.notes.push(Note::Datagram { source, piece });
+    }
+
+    fn datagrams_over(&mut self, source: u64, error: Option<StreamError>) {
+        self.notes.push(Note::DatagramsOver { source, code: code(error) });
+    }
+
+    fn learned(&mut self, fetch: u64, facts: Facts, track_end: Option<u64>) {
+        self.notes.push(Note::Learned { fetch, facts, track_end });
+    }
+
+    fn answer(&mut self, fetch: u64, answer: Answer) {
+        let note = match answer {
+            Answer::Resolved { start, end } => Note::Resolved { fetch, start, end },
+            Answer::Group(group) => {
+                let mut pieces = Vec::new();
+                for frame in group.frames().iter() {
+                    pieces.push(piece_of(&self.slab, frame));
+                }
+                let note = Note::Group { fetch, key: group.key(), prev: group.prev(), state: group.state(), pieces };
+                group.release(&mut self.slab);
+                note
+            }
+            Answer::Skipped { from, to } => Note::Missing { fetch, start: from, end: to, is_gone: false },
+            Answer::Gone { from, to } => Note::Missing { fetch, start: from, end: to, is_gone: true },
+            Answer::End => Note::Fetched { fetch, is_failed: false },
+            Answer::Failed => Note::Fetched { fetch, is_failed: true },
+        };
+        self.notes.push(note);
+    }
+
+    fn listed(&mut self, list: u64, change: TracksAnswer<'_>) {
+        self.notes.push(match change {
+            TracksAnswer::Add { name, info } => {
+                let is_datagrams = info.kind() == Kind::Datagrams;
+                Note::Listed { list, name: String::from(name), is_datagrams, is_there: true }
+            }
+            TracksAnswer::Remove { kind, name } | TracksAnswer::Finish { kind, name } => {
+                Note::Listed { list, name: String::from(name), is_datagrams: kind == Kind::Datagrams, is_there: false }
+            }
+            TracksAnswer::Synced => Note::Synced { list, is_complete: true },
+            TracksAnswer::Incomplete => Note::Synced { list, is_complete: false },
+        });
+    }
+
+    fn list_over(&mut self, list: u64, error: Option<StreamError>) {
+        self.notes.push(Note::ListOver { list, code: code(error) });
+    }
+
+    fn heard(&mut self, msg: Msg) {
+        if let Msg::Ask(edit) = &msg {
+            self.asked.push(edit.clone());
+        }
+        self.notes.push(Note::Heard(msg));
+    }
+
+    fn path(&mut self, stream: u64, path: RelayPath) {
+        let mut relays = Vec::new();
+        for relay in path.relays() {
+            relays.push(relay.get());
+        }
+        self.notes.push(Note::Path { stream, relays });
+    }
+
+    fn setup(&mut self, setup: Setup<'_>) {
+        self.notes.push(Note::Setup { has_path: setup.path.is_some(), increases: setup.probe == ProbeLevel::Increase });
+    }
+
+    fn granted(&mut self, stream: u64, grant: Option<Auth<'_>>) {
+        let verdict = match grant {
+            Some(Auth::Grant { publish, subscribe, expires: _ }) => {
+                Some(Verdict::Grant { publish: texts(&publish), subscribe: texts(&subscribe) })
+            }
+            Some(Auth::Error { code, reason: _ }) => Some(Verdict::Error { code }),
+            _ => None,
+        };
+        self.notes.push(Note::Granted { stream, verdict });
+    }
+
+    fn token(&mut self, stream: u64, token: &[u8]) {
+        self.notes.push(Note::Token { stream, token: token.to_vec() });
+    }
+
+    fn forgotten(&mut self, stream: u64) {
+        self.notes.push(Note::Forgotten { stream });
+    }
+
+    fn goaway(&mut self, uri: &str, timeout: Option<u64>) {
+        self.notes.push(Note::Goaway { uri: String::from(uri), timeout });
+    }
+
+    fn probe(&mut self, stream: u64, probe: Probe) {
+        self.notes.push(Note::Probe { stream, bitrate: probe.bitrate });
+    }
+}
+
+impl Ear {
+    /// Writes on the stream of a request of the peer. False if there is none.
+    fn say(&mut self, stream: u64, bytes: &[u8], is_last: bool, wire: &mut Wire) -> bool {
+        let mut halves = std::mem::take(&mut self.halves);
+        let mut is_said = false;
+        'halves: while let Some(half) = halves.pop() {
+            if half.stream() == stream {
+                is_said = true;
+                half.write(bytes, wire);
+                if is_last {
+                    half.finish(wire);
+                    continue;
+                }
+            }
+            self.halves.push(half);
+        }
+        halves.destroy_empty();
+        is_said
+    }
+}
+
+struct Parts {
+    session: Any,
+    wire: Wire,
+    ear: Ear,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct Tap {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+fn named(path: &str, identity: &str) -> Option<Broadcast> {
+    Some((Path::new(path).ok()?, identity.parse().ok()?))
+}
+
+fn paths(texts: &[String]) -> Vec<Path> {
+    let mut paths = Vec::new();
+    for text in texts {
+        if let Ok(path) = Path::new(text) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn done(stream: Option<u64>) -> Did {
+    match stream {
+        Some(stream) => Did::Done(stream),
+        None => Did::Refused,
+    }
+}
+
+impl Parts {
+    fn change(&mut self, path: &str, identity: &str, change: Change) -> Did {
+        let Some(broadcast) = named(path, identity) else { return Did::Refused };
+        let mut changes = Vec::new();
+        changes.push((broadcast, change));
+        on!(&mut self.session, it => it.announce(Msg::Announce { changes }, &mut self.wire));
+        Did::Done(1)
+    }
+
+    fn act(&mut self, op: Do) -> Did {
+        let Parts { session, wire, ear } = self;
+        let is_done = match op {
+            Do::Start => on!(session, it => it.start(&Setup { probe: ProbeLevel::Report, ..Setup::empty() }, wire)),
+            Do::Hear(what) => {
+                let took = session.hear(what, ear, wire);
+                for Edit { remove: _, add } in std::mem::take(&mut ear.asked) {
+                    on!(session, it => it.announce(Msg::Edited, wire));
+                    for prefix in add {
+                        on!(session, it => it.announce(Msg::Synced(prefix), wire));
+                    }
+                }
+                return Did::Done(took as u64);
+            }
+            Do::Decide { verdict, is_decided } => {
+                let is_said = verdict.say(session, None, is_decided, wire);
+                session.resume(wire);
+                is_said
+            }
+            Do::Say { stream, bytes, is_last } => ear.say(stream, &bytes, is_last, wire),
+            Do::Answer { stream, verdict } => verdict.say(session, Some(stream), true, wire),
+            Do::Present { token } => return done(on!(session, it => it.present(&token, wire))),
+            Do::Watch { remove, add } => {
+                let edit = Edit { remove: paths(&remove), add: paths(&add) };
+                on!(session, it => it.announce(Msg::Ask(edit), wire));
+                true
+            }
+            Do::Claim { path, identity, epoch, cost, priority } => {
+                let claim = Claim {
+                    item: Attr { epoch, above: 0 },
+                    cost,
+                    priority,
+                    draining: false,
+                    unavailable: false,
+                    chain: Vec::new(),
+                    marked: false,
+                };
+                return self.change(&path, &identity, Change::Live(claim));
+            }
+            Do::Unclaim { path, identity, is_lost } => {
+                return self.change(&path, &identity, if is_lost { Change::Lost } else { Change::Ended });
+            }
+            Do::Subscribe { source, path, track, start, priority, max_delay, timing } => {
+                let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
+                let start = match start {
+                    Some((group, frame)) => Start::Position { group, frame },
+                    None => Start::Latest,
+                };
+                let ask = Ask { priority, max_delay: max_delay.map(Duration::from_millis) };
+                return done(on!(session, it => it.subscribe(source, &broadcast, &track, start, ask, timing, wire)));
+            }
+            Do::Update { stream, priority, max_delay, refresh } => {
+                let ask = Ask { priority, max_delay: max_delay.map(Duration::from_millis) };
+                on!(session, it => it.update(stream, ask, refresh, wire));
+                true
+            }
+            Do::Listen { source, path, track, max_delay } => {
+                let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
+                return done(on!(session, it => it.listen(source, &broadcast, &track, 0, max_delay, wire)));
+            }
+            Do::Fetch { fetch, path, track, span, is_probe, timing } => {
+                let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
+                return done(on!(session, it => it.fetch(fetch, &broadcast, &track, span, is_probe, 0, timing, wire)));
+            }
+            Do::Tracks { list, path } => {
+                let Some(broadcast) = named(&path, IDENTITY) else { return Did::Refused };
+                return done(on!(session, it => it.tracks(list, &broadcast, wire)));
+            }
+            Do::Cancel { stream } => {
+                on!(session, it => it.cancel(stream, ear, wire));
+                true
+            }
+            Do::Goaway { uri } => on!(session, it => it.leave(&uri, None, wire)),
+            Do::Measure { bitrate } => return done(on!(session, it => it.measure(Probe { bitrate, rtt: 0 }, wire))),
+            Do::Report { stream, bitrate } => on!(session, it => it.report(stream, &Probe { bitrate, rtt: 0 }, wire)),
+        };
+        if is_done { Did::Done(1) } else { Did::Refused }
+    }
+
+    fn close(self) -> bool {
+        let Parts { session, mut wire, mut ear } = self;
+        session.end(&mut ear, &mut wire);
+        let Ear { slab, notes: _, mut halves, asked: _ } = ear;
+        'halves: while let Some(half) = halves.pop() {
+            half.reset(&StreamError::Cancel, &mut wire);
+        }
+        halves.destroy_empty();
+        slab.in_use() == 0
+    }
+}
+
+impl Tap {
+    pub fn new(side: Side) -> Tap {
+        let [mut parts] = room::empty_array();
+        let slab = StreamSlab::new(256, 1 << 16);
+        let ear = Ear { slab, notes: Vec::new(), halves: Vec::new(), asked: Vec::new() };
+        parts.put(Parts { session: Any::new(side), wire: Wire::new(), ear });
+        Tap { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Do) -> Did {
+        if self.is_open { self.parts.get_mut().act(op) } else { Did::Refused }
+    }
+
+    /// What it has to send since the last call.
+    pub fn out(&mut self) -> Vec<Out> {
+        if self.is_open { self.parts.get_mut().wire.take() } else { Vec::new() }
+    }
+
+    /// What came since the last call.
+    pub fn notes(&mut self) -> Vec<Note> {
+        if self.is_open { std::mem::take(&mut self.parts.get_mut().ear.notes) } else { Vec::new() }
+    }
+
+    /// Gives everything back, and says whether that was all.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}

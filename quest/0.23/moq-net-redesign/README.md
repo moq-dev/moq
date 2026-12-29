@@ -57,7 +57,7 @@ Execution waves:
   5. Done: [`rattle/`](/rattle/README.md) has `route_node`, `scope_view`, and `health_monitor`, tested through `route_cases`. One rule in `kixel_relay` now decides what both clients and relays are told and where their requests go; cross-crate MIR proofs of that are deferred to `0.24` ([route-node-proofs.md](/quest/0.24/route-node-proofs.md), closing [#14811](https://github.com/moq-dev/moq/issues/14811))
   6. Done: [`rattle/`](/rattle/README.md) has `track_bridge` and `track_reader`, tested through `bridge_cases`, which joins all of these into relays. The docs of both say what a wire adapter has to do for them
 - **Wave 3 (Isolated wire protocol adapters, parallel):**
-  7. [Implement moq-lite-08 and kixel-00 MoQ wire adapter in Rattle](/quest/0.23/moq-net-redesign/wire-lite08.md) (`[M]`)
+  7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in that harness (`hub.rt`, `node.rt`), for the cutover to take over
   8. [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) (`[M]`)
   9. Done: [`rattle/`](/rattle/README.md) has the `moq-transport` adapter in the `moq_wire_ietf*` crates, tested through `ietf_cases`. The docs of `Link` say what a host has to do for it
 - **Wave 4 (Host cutovers & legacy deletion):**

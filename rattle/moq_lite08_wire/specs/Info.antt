@@ -1,0 +1,31 @@
+-- The bytes of what a track says of itself.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.moq_coding.specs use Fits, Form, flag, from_option, is_some, varint
+from Rattle.moq_lite08_wire.specs.Fields use IsExt, IsScale, ext, flags, scale
+from Rattle.moq_lite08_wire.types use info-DatagramsInfo as DatagramsInfo, info-TrackInfo as TrackInfo
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub IsRatio : Option ℕ → Type 0
+IsRatio none = Unit {0}
+IsRatio (some it) = it < 0x100000000
+
+abbrev pub track_info : Form → TrackInfo → List ℕ
+track_info form it =
+    it.priority ∷ (varint form (from_option it.max_age) ++ (varint form (scale it.scale)
+      ++ (varint form (from_option it.refresh.ratio) ++ (varint form (from_option it.refresh.interval)
+      ++ (flags (is_some it.ext) it.deflate ∷ ext form it.ext)))))
+
+abbrev pub IsTrackInfo : Form → TrackInfo → Type 0
+IsTrackInfo form it =
+    Fits form (from_option it.max_age) × Fits form (scale it.scale) × IsScale it.scale
+    × Fits form (from_option it.refresh.ratio) × IsRatio it.refresh.ratio
+    × Fits form (from_option it.refresh.interval) × IsExt form 4096 it.ext
+
+abbrev pub datagrams_info : Form → DatagramsInfo → List ℕ
+datagrams_info form it =
+    it.priority ∷ (varint form (scale it.scale) ++ (flag (is_some it.ext) ∷ ext form it.ext))
+
+abbrev pub IsDatagramsInfo : Form → DatagramsInfo → Type 0
+IsDatagramsInfo form it = Fits form (scale it.scale) × IsScale it.scale × IsExt form 4096 it.ext

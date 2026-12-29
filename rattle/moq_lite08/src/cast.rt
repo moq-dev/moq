@@ -1,0 +1,155 @@
+//! What a peer gets of a track of datagrams.
+
+use kio::clock::Instant;
+use live_datagrams::{LiveDatagrams, Next, Reader};
+use moq_coding::StreamError;
+use moq_coding::coding::Encoder;
+use moq_lite08_wire::FORM;
+use moq_lite08_wire::datagram::{Datagram, Datagrams, DatagramsAnswer, DatagramsUpdate, MAX_DATAGRAM, limit};
+use moq_lite08_wire::info::DatagramsInfo;
+use route_node::{Permit, RouteNode};
+use slab_store::store::StreamSlab;
+
+use crate::facts::{Facts, millis};
+use crate::gate::Pass;
+use crate::serve::{Served, ext_of, say};
+use crate::transport::{Half, Transport};
+
+/// A request of the peer for the datagrams of a track. It is linear, for it has the stream and the permit, and only
+/// [`Cast::close`] uses it up.
+pub struct Cast {
+    permit: Permit,
+    half: Option<Half>,
+    work: Work,
+}
+
+#[derive(Drop)]
+struct Work {
+    id: u64,
+    base: u8,
+    pub(crate) priority: i8,
+    /// `None` is forever, which is also what a peer means with no time at all.
+    max_delay: Option<u64>,
+    ahead: Option<Vec<u8>>,
+    waits: bool,
+    reader: Option<Reader>,
+}
+
+impl Cast {
+    /// Answers a DATAGRAMS that came on `half`. The `permit` is for its path. With `waits`, it says nothing before
+    /// [`Cast::ahead`] is called.
+    pub fn new(half: Half, ask: &Datagrams<'_>, permit: Permit, base: u8, waits: bool) -> Cast {
+        let max_delay = limit(ask.max_delay);
+        let work = Work { id: ask.id, base, priority: ask.priority, max_delay, ahead: None, waits, reader: None };
+        Cast { permit, half: Some(half), work }
+    }
+
+    /// A message of another protocol goes ahead of whatever comes next.
+    pub fn ahead(&mut self, message: Vec<u8>) {
+        self.work.ahead = Some(message);
+        self.work.waits = false;
+    }
+
+    pub fn update(&mut self, update: &DatagramsUpdate) {
+        self.work.priority = update.priority;
+        self.work.max_delay = limit(update.max_delay);
+        if let Some(reader) = &mut self.work.reader {
+            reader.max_delay = millis(self.work.max_delay);
+        }
+    }
+
+    /// How urgent it is, and how long its datagrams may wait in milliseconds, `None` for as long as they like.
+    pub fn wants(&self) -> (i8, Option<u64>) {
+        (self.work.priority, self.work.max_delay)
+    }
+
+    /// Sends the next one. `track` is `None` until upstream answered. Each step first makes sure that the permit is active.
+    pub fn next<T: Transport>(
+        &mut self,
+        routes: &RouteNode,
+        track: Option<(&LiveDatagrams, &Facts)>,
+        slab: &StreamSlab,
+        now: Instant,
+        out: &mut T,
+    ) -> Served {
+        let result = match (Pass::check(routes, &self.permit), &self.half) {
+            (_, None) => return Served::Over,
+            (None, _) => Err(StreamError::Unauthorized),
+            (Some(pass), Some(half)) => self.work.next(&pass, track, half, slab, now, out),
+        };
+        let error = match result {
+            Ok(Served::Over) => None,
+            Ok(served) => return served,
+            Err(error) => Some(error),
+        };
+        if let Some(half) = self.half.take() {
+            match error {
+                Some(error) => half.reset(&error, out),
+                None => half.finish(out),
+            }
+        }
+        Served::Over
+    }
+
+    /// Ends what is left of it, so.
+    pub fn close<T: Transport>(self, error: &StreamError, routes: &mut RouteNode, out: &mut T) {
+        let Cast { permit, half, work: _ } = self;
+        if let Some(half) = half {
+            half.reset(error, out);
+        }
+        routes.end_permit(permit);
+    }
+}
+
+impl Work {
+    fn next<T: Transport>(
+        &mut self,
+        _pass: &Pass<'_>,
+        track: Option<(&LiveDatagrams, &Facts)>,
+        half: &Half,
+        slab: &StreamSlab,
+        now: Instant,
+        out: &mut T,
+    ) -> Result<Served, StreamError> {
+        if self.waits || half.is_full(out) {
+            return Ok(Served::Pending);
+        }
+        if let Some(message) = self.ahead.take() {
+            half.write(&message, out);
+            return Ok(Served::Again);
+        }
+        let Some((track, facts)) = track else { return Ok(Served::Pending) };
+        let Some(reader) = &mut self.reader else {
+            let info = facts.info();
+            let info = DatagramsInfo { priority: info.priority, scale: info.scale, ext: info.ext };
+            if !say(half, &DatagramsAnswer { info }, out) {
+                return Err(StreamError::Internal);
+            }
+            self.reader = Some(track.reader(millis(self.max_delay)));
+            return Ok(Served::Again);
+        };
+        match track.poll(reader, now) {
+            Next::Got { datagram, .. } => {
+                let payload = match &datagram.payload {
+                    Some(payload) => slab.get(payload).unwrap_or(&[]),
+                    None => &[],
+                };
+                let ext = ext_of(datagram.ext.as_ref(), slab);
+                let datagram = Datagram { id: self.id, timestamp: datagram.ts, ext, payload };
+                let mut w = Encoder::new(Vec::new(), FORM);
+                if datagram.write(self.base as u64, &mut w).is_ok() {
+                    let bytes = w.finish();
+                    // One that is larger here than it was upstream, as its ID is, goes nowhere.
+                    if bytes.len() <= MAX_DATAGRAM {
+                        out.datagram(&bytes);
+                    }
+                }
+                Ok(Served::Again)
+            }
+            Next::Lost(_) => Ok(Served::Again),
+            Next::End => Ok(Served::Over),
+            Next::Closed => Err(StreamError::Unroutable),
+            Next::Pending => Ok(Served::Pending),
+        }
+    }
+}
