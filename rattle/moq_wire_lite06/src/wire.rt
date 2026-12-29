@@ -1,0 +1,110 @@
+//! What differs from version to version, and how a message of any of them is framed.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder, Form};
+use moq_wire_lite::wire as shared;
+
+/// Every varint is one of QUIC's.
+pub const FORM: Form = Form::Quic;
+
+/// One of moq-lite-01 to -06.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Version {
+    number: u64,
+}
+
+impl Version {
+    pub fn new(number: u64) -> Option<Version> {
+        if number == 0 || number > 6 { None } else { Some(Version { number }) }
+    }
+
+    pub fn number(self) -> u64 {
+        self.number
+    }
+
+    /// Its version is agreed on over a stream, which stays the session's own, rather than by the transport.
+    pub fn is_negotiated(self) -> bool {
+        self.number <= 2
+    }
+
+    /// Each side says who it is on a stream, there are streams for what a track is and for one group, and each announce stream
+    /// begins with who answers.
+    pub fn has_setup(self) -> bool {
+        self.number >= 5
+    }
+
+    /// A subscription can change, and says which of its groups don't come.
+    pub fn has_update(self) -> bool {
+        self.number >= 3
+    }
+
+    pub fn has_goaway(self) -> bool {
+        self.number >= 4
+    }
+
+    /// Whether an announcement names every relay on its way, or at least how many there were.
+    pub fn has_hops(self) -> bool {
+        self.number >= 4
+    }
+
+    pub fn has_hop_count(self) -> bool {
+        self.number == 3
+    }
+
+    /// Whether who asks for announcements names a relay whose own ones it doesn't want.
+    pub fn has_exclude(self) -> bool {
+        self.number == 4 || self.number == 5
+    }
+
+    /// An announcement can change while it lasts.
+    pub fn has_reannounce(self) -> bool {
+        self.number >= 5
+    }
+
+    /// Announcements are numbered and have a type and a cost, a subscription can start and end within a group, and no start at all
+    /// is one at group 0.
+    pub fn is_last(self) -> bool {
+        self.number == 6
+    }
+
+    /// Whether there is a byte for an order of groups, which nobody ever heeded.
+    pub fn has_order(self) -> bool {
+        self.number <= 5
+    }
+}
+
+pub fn begin() -> Encoder {
+    Encoder::new(Vec::new(), FORM)
+}
+
+/// The message whose turn it is, once it is all there.
+pub fn body<'a>(r: &mut Decoder<'a>) -> Result<Decoder<'a>, DecodeError> {
+    shared::body(r, shared::MAX_MESSAGE)
+}
+
+pub fn skip_order(r: &mut Decoder<'_>, version: Version) -> Result<(), DecodeError> {
+    if version.has_order() {
+        r.u8()?;
+    }
+    Ok(())
+}
+
+pub fn put_order(w: &mut Encoder, version: Version) {
+    if version.has_order() {
+        w.u8(0);
+    }
+}
+
+/// From this many milliseconds on, there is no limit.
+pub const NO_LIMIT: u64 = 0x1f_ffff_ffff_ffff;
+
+pub fn read_millis(r: &mut Decoder<'_>) -> Result<Option<std::time::Duration>, DecodeError> {
+    let millis = r.varint()?;
+    Ok(if millis < NO_LIMIT { Some(std::time::Duration::from_millis(millis)) } else { None })
+}
+
+pub fn put_millis(w: &mut Encoder, time: Option<std::time::Duration>) -> Result<(), EncodeError> {
+    w.varint(match time {
+        Some(time) => shared::millis(time).min(NO_LIMIT),
+        None => NO_LIMIT,
+    })
+}

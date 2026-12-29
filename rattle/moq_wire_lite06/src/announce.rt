@@ -1,0 +1,223 @@
+//! What goes over an Announce Stream, each of which is for one prefix.
+
+use kixel_net::{NodeId, Path};
+use kixel_route::MAX_COST;
+use kixel_route::MAX_HOPS;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::wire as shared;
+
+use crate::wire::{self, Version};
+
+/// The most bytes that the first message of moq-lite-01 and -02 has, which lists all that there is.
+const MAX_INIT: usize = (1 << 20) - 16;
+
+/// The most of that which this side writes. What doesn't fit follows by itself.
+pub const INIT_ROOM: usize = 1 << 15;
+
+/// The way that a broadcast took, and what it costs.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Way {
+    /// The relays on it that said who they are, the first one first.
+    pub hops: Vec<NodeId>,
+    pub cost: u64,
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// All that there is when a session of moq-lite-01 or -02 asks.
+    Init(Vec<Path>),
+    /// Who answers, and how many announcements follow at once.
+    Ok { node: Option<NodeId>, count: u64 },
+    Active { path: Path, way: Way },
+    Ended { path: Path },
+    /// In moq-lite-06 only the start names the path. Both sides count these.
+    EndedId { id: u64 },
+    Update { id: u64, way: Way },
+    /// One that this version doesn't know, but may meet.
+    Unknown,
+}
+
+/// A request for all below a prefix, but not what comes by way of the relay `exclude`.
+pub fn read_request(r: &mut Decoder<'_>, version: Version) -> Result<(Path, Option<NodeId>), DecodeError> {
+    let mut body = wire::body(r)?;
+    let read = request(&mut body, version);
+    shared::whole(&body, read)
+}
+
+fn request(r: &mut Decoder<'_>, version: Version) -> Result<(Path, Option<NodeId>), DecodeError> {
+    let prefix = shared::read_path(r)?;
+    let exclude = if version.has_exclude() { NodeId::new(r.varint()?) } else { None };
+    Ok((prefix, exclude))
+}
+
+pub fn put_request(w: &mut Encoder, prefix: &Path, me: NodeId, version: Version) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.string(prefix.as_str())?;
+    if version.has_exclude() {
+        body.varint(me.get())?;
+    }
+    shared::put(w, body)
+}
+
+fn hops(r: &mut Decoder<'_>, version: Version) -> Result<Vec<NodeId>, DecodeError> {
+    let mut hops: Vec<NodeId> = Vec::new();
+    if !version.has_hops() && !version.has_hop_count() {
+        return Ok(hops);
+    }
+    let count = r.varint()?;
+    if count > MAX_HOPS as u64 {
+        return Err(DecodeError::BoundsExceeded);
+    }
+    if version.has_hops() {
+        for _ in 0..count {
+            let Some(hop) = NodeId::new(r.varint()?) else { continue };
+            if hops.contains(&hop) {
+                return Err(DecodeError::InvalidValue);
+            }
+            hops.push(hop);
+        }
+    }
+    Ok(hops)
+}
+
+fn put_hops(w: &mut Encoder, hops: &Vec<NodeId>, version: Version) -> Result<(), EncodeError> {
+    if !version.has_hops() && !version.has_hop_count() {
+        return Ok(());
+    }
+    w.varint(hops.len() as u64)?;
+    if version.has_hops() {
+        for hop in hops {
+            w.varint(hop.get())?;
+        }
+    }
+    Ok(())
+}
+
+fn way(r: &mut Decoder<'_>, version: Version) -> Result<Way, DecodeError> {
+    let hops = hops(r, version)?;
+    let mut cost = 0;
+    if version.is_last() {
+        cost = r.varint()?.min(MAX_COST);
+        // What it costs if nobody watches yet, which nobody goes by.
+        r.varint()?;
+    }
+    Ok(Way { hops, cost })
+}
+
+fn put_way(w: &mut Encoder, way: &Way, version: Version) -> Result<(), EncodeError> {
+    put_hops(w, &way.hops, version)?;
+    if version.is_last() {
+        w.varint(way.cost.min(MAX_COST))?;
+        w.varint(MAX_COST)?;
+    }
+    Ok(())
+}
+
+impl Message {
+    /// Reads the first message, for a version that has one of its own.
+    pub fn read_first(r: &mut Decoder<'_>, version: Version) -> Result<Message, DecodeError> {
+        let mut body = shared::body(r, MAX_INIT)?;
+        let read = first(&mut body, version);
+        shared::whole(&body, read)
+    }
+
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Message, DecodeError> {
+        let kind = if version.is_last() { r.varint()? } else { 0 };
+        let mut body = wire::body(r)?;
+        let read = if version.is_last() { typed(&mut body, version, kind) } else { status(&mut body, version) };
+        shared::whole(&body, read)
+    }
+
+    pub fn put(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        let kind = match self {
+            Message::Init(paths) => {
+                body.varint(paths.len() as u64)?;
+                for path in paths {
+                    body.string(path.as_str())?;
+                }
+                None
+            }
+            Message::Ok { node, count } => {
+                body.varint(match node {
+                    Some(node) => node.get(),
+                    None => 0,
+                })?;
+                body.varint(*count)?;
+                None
+            }
+            Message::Active { path, way } => {
+                if !version.is_last() {
+                    body.u8(1);
+                }
+                body.string(path.as_str())?;
+                put_way(&mut body, way, version)?;
+                Some(0)
+            }
+            Message::Ended { path } => {
+                body.u8(0);
+                body.string(path.as_str())?;
+                put_hops(&mut body, &Vec::new(), version)?;
+                None
+            }
+            Message::EndedId { id } => {
+                body.varint(*id)?;
+                Some(1)
+            }
+            Message::Update { id, way } => {
+                body.varint(*id)?;
+                put_way(&mut body, way, version)?;
+                Some(2)
+            }
+            Message::Unknown => return Err(EncodeError::Unsupported),
+        };
+        if let (Some(kind), true) = (kind, version.is_last()) {
+            w.varint(kind)?;
+        }
+        shared::put(w, body)
+    }
+}
+
+fn first(r: &mut Decoder<'_>, version: Version) -> Result<Message, DecodeError> {
+    if version.has_setup() {
+        let node = NodeId::new(r.varint()?);
+        return Ok(Message::Ok { node, count: r.varint()? });
+    }
+    let count = r.varint()?;
+    let mut paths = Vec::new();
+    for _ in 0..count {
+        paths.push(shared::read_path(r)?);
+    }
+    Ok(Message::Init(paths))
+}
+
+fn typed(r: &mut Decoder<'_>, version: Version, kind: u64) -> Result<Message, DecodeError> {
+    match kind {
+        0 => {
+            let path = shared::read_path(r)?;
+            Ok(Message::Active { path, way: way(r, version)? })
+        }
+        1 => Ok(Message::EndedId { id: r.varint()? }),
+        2 => {
+            let id = r.varint()?;
+            Ok(Message::Update { id, way: way(r, version)? })
+        }
+        _ => {
+            r.rest();
+            Ok(Message::Unknown)
+        }
+    }
+}
+
+fn status(r: &mut Decoder<'_>, version: Version) -> Result<Message, DecodeError> {
+    let status = r.u8()?;
+    let path = shared::read_path(r)?;
+    let way = way(r, version)?;
+    match status {
+        0 => Ok(Message::Ended { path }),
+        1 => Ok(Message::Active { path, way }),
+        // It says what an active one says, which only these versions let change.
+        2 if version.has_reannounce() => Ok(Message::Active { path, way }),
+        _ => Err(DecodeError::InvalidValue),
+    }
+}

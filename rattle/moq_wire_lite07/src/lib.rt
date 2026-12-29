@@ -1,0 +1,13 @@
+//! moq-lite-07, as an adapter around the core that later versions share.
+
+#![total]
+#![never_panics]
+
+pub mod announce;
+pub mod discovery;
+pub mod group;
+pub mod peer;
+pub mod session;
+pub mod subscribe;
+pub mod track;
+pub mod wire;

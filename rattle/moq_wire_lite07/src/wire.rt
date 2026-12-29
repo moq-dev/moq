@@ -1,0 +1,132 @@
+//! The fields that more than one message has.
+
+use std::time::Duration;
+
+use kixel_net::identity::wire as identities;
+use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
+use kixel_route::NodeName;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder, Form};
+pub use moq_wire_lite::wire::{MAX_MESSAGE, body, millis, priority, priority_byte, put, read_path, whole};
+
+/// Every varint of moq-lite-07 says in its leading ones how long it is.
+pub const FORM: Form = Form::LeadingOnes;
+
+/// An encoder for the body of a message.
+pub fn begin() -> Encoder {
+    Encoder::new(Vec::new(), FORM)
+}
+
+pub fn read_millis(r: &mut Decoder<'_>) -> Result<Option<Duration>, DecodeError> {
+    Ok(r.varint_opt()?.map(Duration::from_millis))
+}
+
+pub fn put_millis(w: &mut Encoder, time: Option<Duration>) -> Result<(), EncodeError> {
+    w.varint(match time {
+        Some(time) => millis(time).saturating_add(1),
+        None => 0,
+    })
+}
+
+fn decoded(bytes: &[u8], is_minted: bool) -> Result<Identity, DecodeError> {
+    if bytes.len() > kixel_net::identity::MAX_LEN {
+        return Err(DecodeError::InvalidValue);
+    }
+    let Ok(text) = str::from_utf8(bytes) else { return Err(DecodeError::InvalidString) };
+    identities::decoded(text, is_minted).map_err(|_| DecodeError::InvalidValue)
+}
+
+/// The identity of a claim, which always has one.
+pub fn read_identity(r: &mut Decoder<'_>) -> Result<Identity, DecodeError> {
+    let bytes = r.bytes()?;
+    let is_minted = r.bool()?;
+    decoded(bytes, is_minted)
+}
+
+pub fn put_identity(w: &mut Encoder, identity: &Identity) -> Result<(), EncodeError> {
+    w.string(identity.as_str())?;
+    w.bool(identity.is_minted());
+    Ok(())
+}
+
+pub fn read_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
+    let Some(relay) = NodeId::new(r.varint()?) else { return Err(DecodeError::InvalidValue) };
+    let marked = r.bool()?;
+    Ok(NodeName { relay, marked })
+}
+
+/// A node that has sessions of its own, so it isn't a marked one.
+pub fn read_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
+    let node = read_node(r)?;
+    if node.marked { Err(DecodeError::InvalidValue) } else { Ok(node) }
+}
+
+pub fn put_node(w: &mut Encoder, node: NodeName) -> Result<(), EncodeError> {
+    w.varint(node.relay.get())?;
+    w.bool(node.marked);
+    Ok(())
+}
+
+/// The broadcast that a request is about: its path, the one stream of it that the request is pinned to, and the node whose
+/// claim it follows.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub path: Path,
+    pub identity: Option<Identity>,
+    pub node: Option<NodeName>,
+}
+
+impl Target {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Target, DecodeError> {
+        let path = read_path(r)?;
+        let bytes = r.bytes()?;
+        let is_minted = r.bool()?;
+        let identity = if bytes.is_empty() && !is_minted { None } else { Some(decoded(bytes, is_minted)?) };
+        let node = match NodeId::new(r.varint()?) {
+            Some(relay) => Some(NodeName { relay, marked: r.bool()? }),
+            None => None,
+        };
+        Ok(Target { path, identity, node })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        w.string(self.path.as_str())?;
+        match &self.identity {
+            Some(identity) => put_identity(w, identity)?,
+            None => {
+                w.bytes(&[])?;
+                w.bool(false);
+            }
+        }
+        match self.node {
+            Some(node) => put_node(w, node),
+            None => w.varint(0),
+        }
+    }
+
+    /// Whether it names a node without the identity whose claim that node has. No node can follow such a request, so it is
+    /// unroutable.
+    pub fn is_unroutable(&self) -> bool {
+        self.node.is_some() && self.identity.is_none()
+    }
+}
+
+/// The prefixes of a grant, reduced to those that aren't within another.
+pub fn read_prefixes(r: &mut Decoder<'_>) -> Result<Prefixes, DecodeError> {
+    let count = r.varint()?;
+    let mut prefixes = Vec::new();
+    for _ in 0..count {
+        match Prefix::parse(r.str()?) {
+            Ok(prefix) => prefixes.push(prefix),
+            Err(_) => return Err(DecodeError::InvalidValue),
+        }
+    }
+    Ok(Prefixes::from_vec(prefixes))
+}
+
+pub fn put_prefixes(w: &mut Encoder, prefixes: &Prefixes) -> Result<(), EncodeError> {
+    w.varint(prefixes.len() as u64)?;
+    for prefix in prefixes.as_slice() {
+        w.string(prefix.as_str())?;
+    }
+    Ok(())
+}

@@ -1,0 +1,39 @@
+//! Which groups their publisher closed without saying how far they reach.
+//!
+//! A group whose stream just ends may be whole, and nobody knows, so the core keeps it as one that was cut. Yet to end the stream
+//! is all that a publisher does with a group that has no successor yet, as each catalog, and one that is cut off resets it. What
+//! passes such a group on needs the difference: a reset may take the group back before it was read.
+
+use std::collections::VecDeque;
+
+/// The most groups of a track that are remembered. An older one is passed on as cut, just as after a restart.
+const MAX_CLOSED: usize = 256;
+
+/// The groups of one track, from whichever peer they came.
+#[derive(Drop)]
+pub struct Closes {
+    /// The key of each, and how many frames it had.
+    groups: VecDeque<(u64, u64)>,
+    ghost few: { length groups ≤ 256 },
+}
+
+impl Closes {
+    pub fn new() -> Closes {
+        Closes { groups: VecDeque::new() }
+    }
+
+    /// Its publisher closed it after so many frames.
+    pub fn mark(&mut self, key: u64, frames: u64) {
+        if self.has(key, frames) {
+            return;
+        }
+        if self.groups.len() >= MAX_CLOSED {
+            self.groups.pop_front();
+        }
+        self.groups.push_back((key, frames));
+    }
+
+    pub fn has(&self, key: u64, frames: u64) -> bool {
+        self.groups.iter().any(|closed| *closed == (key, frames))
+    }
+}

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut `rs/moq-net` over to the proven native Rattle engine (`rattle/{slab_store,rangemap,kixel_route,kixel_relay,kixel_node,moq_coding,live_track,live_datagrams,group_cache,fetch_coalesce,route_node,health_monitor,track_bridge,track_reader,moq_lite08*,kixel_moq,moq_wire_lite07*,moq_wire_ietf*}`) via std-only zero-`build-dep` `build.rs` (`snek rs emit` + `snek rs materialize` / `snek rs verify-package` for self-contained `crates.io` tarballs), split standalone wire crates (`rs/moq-wire-lite`, `rs/moq-wire-ietf`, and facade `rs/moq-wire`, absorbing deleted `moq-wire-crate.md`), preserve the public relative/absolute timestamp APIs with single-range `Subscription`, per-track `Compression::Deflate`, public `FetchHandler`, and the shipped `Service::MoqPush` (`rs/moq-net/src/link/push/*`), migrate all Rust workspace callers and active bindings, and **delete legacy pull `rs/moq-net/src/{model,lite,ietf}` (~200k+ non-test LOC)**.
+Cut `rs/moq-net` over to the proven native Rattle engine (`rattle/{slab_store,rangemap,kixel_route,kixel_relay,kixel_node,moq_coding,live_track,live_datagrams,group_cache,fetch_coalesce,route_node,health_monitor,track_bridge,track_reader,moq_lite08*,kixel_moq,moq_wire_lite{,06,07},moq_wire_ietf*}`) via std-only zero-`build-dep` `build.rs` (`snek rs emit` + `snek rs materialize` / `snek rs verify-package` for self-contained `crates.io` tarballs), split standalone wire crates (`rs/moq-wire-lite`, `rs/moq-wire-ietf`, and facade `rs/moq-wire`, absorbing deleted `moq-wire-crate.md`), preserve the public relative/absolute timestamp APIs with single-range `Subscription`, per-track `Compression::Deflate`, public `FetchHandler`, and the shipped `Service::MoqPush` (`rs/moq-net/src/link/push/*`), migrate all Rust workspace callers and active bindings, and **delete legacy pull `rs/moq-net/src/{model,lite,ietf}` (~200k+ non-test LOC)**.
 
 Non-goals: cutting `@moq/net` (`js/net`) over (handled next in [cutover-js.md](/quest/0.23/moq-net-redesign/cutover-js.md)), flipping `moq-relay`'s `[kixel]` default on (stays in [lite-08-and-defaults.md](/quest/0.23/kixel-net/lite-08-and-defaults.md)), or migrating `moq-relay` auth onto `origin::Scope` (stays in [origin-scope/session.md](/quest/0.23/origin-scope/session.md)).
 
@@ -13,6 +13,8 @@ This is the atomic Rust cutover in Wave 4. It requires the Wave 0 crate-graph cl
 - **Build integration & self-contained `crates.io` packaging (mirroring `moq-auth-rattle/rs-cutover.md`):**
   - Use std-only zero-`build-dep` `build.rs` invoking `snek rs emit` in Git checkouts (switching to `src/generated/` when `rattle_packaged` is set in published `.crate` tarballs or `docs.rs`, with `.gitignore` on `src/generated/`).
   - Split standalone published wire crates: `rs/moq-wire-lite` (`moq-lite-01..08` + `kixel-00` MoQ codecs), `rs/moq-wire-ietf` (`moq-transport` codecs), and `rs/moq-wire` facade (preserving `moq_net::version` without exposing `kixel-00-wip` in `moq_net::Version`, absorbing deleted `quest/0.23/moq-wire-crate.md`).
+  - `rattle/lite07_cases/src/world.rt` shows what `moq_wire_lite06` and `moq_wire_lite07` need of their host: `moq_wire_lite06`'s `Hello` in front where the transport names no version, a bridge of its own for frame sizes alone (`Meta = 1`), and `flate2` for `Out::Inflate`. Call `resume` again by `deadline`, for the last groups of an older peer may be late, and mark `Closes` for local groups that end without a span. Act on what `Event::Ready` declares (the path with its token, role, and cost) and on the address of `Event::Goaway`. Port `rattle/lite07_cases/tests` along, and keep a test build of the last `0.22` `moq-net` as their other end once the in-tree one runs on Rattle.
+  - **Required** before the legacy engine goes, as `moq_wire_lite06` and `moq_wire_lite07` don't have them: the Tracks Stream (`0x8`) of `moq-lite-07`, which `broadcast.tracks()` and `rs/moq-archive` use and which the adapter refuses with `NOT_SUPPORTED`, on the listing of `moq_lite08`; and the groups that `moq-lite-05` and `-06` send as datagrams (`rs/moq-net/src/lite/datagram.rs`).
   - Wire `snek rs materialize` into `rs/manual.just` / `.github/workflows/release-rs.yml` and verify every published crate passes `snek rs verify-package` (offline `cargo check` and `cargo test` with `snek` removed from `PATH` and an empty cache, well below `crates.io`'s 10 MiB limit).
   - Ensure Nix sandbox builds (`rs/Cargo.nix`, `nix/`) build cleanly offline, and update `sh/dispatch.sh` + `quest.toml` inputs so edits under `rattle/**` trigger `rs` tests and checks.
 - **Public `rs/moq-net` API surface (`0.23` `phase = "breaking"`):**
@@ -46,10 +48,6 @@ Public API: breaking across `rs/moq-net`, new `rs/moq-wire-{lite,ietf}` / `rs/mo
 ## Role
 
 - advice - maintainer requested Claude Opus (`claude-opus-5-6`), never Codex/Astra, for the `moq-net` redesign
-
-## Required
-
-- [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) - provides permanent `moq-lite-01..07` compatibility
 
 ## Closes
 

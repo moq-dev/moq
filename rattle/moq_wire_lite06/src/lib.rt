@@ -1,0 +1,15 @@
+//! moq-lite-01 to -06, as an adapter around the core that later versions share.
+//!
+//! None of them says when a group is, so its key only counts, and no frame that comes over them has a time.
+
+#![total]
+#![never_panics]
+
+pub mod announce;
+pub mod discovery;
+pub mod group;
+pub mod hello;
+pub mod peer;
+pub mod subscribe;
+pub mod track;
+pub mod wire;

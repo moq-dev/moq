@@ -1,0 +1,114 @@
+//! What a track is, and one group of it, as moq-lite-05 and -06 ask for each on a stream of its own.
+
+use kixel_net::Path;
+use live_track::track::Compression;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::session::TrackInfo;
+use moq_wire_lite::wire as shared;
+
+use crate::wire::{self, Version};
+
+/// What a track that has no times says, since each of its frames has to have one.
+const MILLI: u64 = 1000;
+
+/// What a track is that its publisher can't describe.
+pub fn unknown() -> TrackInfo {
+    TrackInfo {
+        priority: 0,
+        max_age: None,
+        timescale: 0,
+        refresh_ratio: None,
+        refresh_interval: None,
+        compression: Compression::None,
+    }
+}
+
+/// Reads TRACK_INFO. Its timescale has to be one, but says nothing: the keys of the track only count.
+pub fn read_info(r: &mut Decoder<'_>, version: Version) -> Result<TrackInfo, DecodeError> {
+    let mut body = wire::body(r)?;
+    let read = info(&mut body, version);
+    shared::whole(&body, read)
+}
+
+fn info(r: &mut Decoder<'_>, version: Version) -> Result<TrackInfo, DecodeError> {
+    let priority = shared::priority(r.u8()?);
+    wire::skip_order(r, version)?;
+    let max_age = wire::read_millis(r)?;
+    if r.varint()? == 0 {
+        return Err(DecodeError::InvalidValue);
+    }
+    Ok(TrackInfo { priority, max_age, ..unknown() })
+}
+
+pub fn put_info(it: &TrackInfo, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.u8(shared::priority_byte(it.priority));
+    wire::put_order(&mut body, version);
+    wire::put_millis(&mut body, it.max_age)?;
+    body.varint(if it.timescale == 0 { MILLI } else { it.timescale })?;
+    shared::put(w, body)
+}
+
+/// A request for what a track is.
+pub fn read_track(r: &mut Decoder<'_>) -> Result<(Path, String), DecodeError> {
+    let mut body = wire::body(r)?;
+    let read = name(&mut body);
+    shared::whole(&body, read)
+}
+
+fn name(r: &mut Decoder<'_>) -> Result<(Path, String), DecodeError> {
+    let path = shared::read_path(r)?;
+    Ok((path, String::from(r.str()?)))
+}
+
+pub fn put_track(w: &mut Encoder, path: &Path, track: &str) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.string(path.as_str())?;
+    body.string(track)?;
+    shared::put(w, body)
+}
+
+/// A request for one group.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub path: Path,
+    pub track: String,
+    pub priority: i8,
+    pub group: u64,
+    /// The first frame, and the last one, if not all are wanted. Only for moq-lite-06.
+    pub first: u64,
+    pub last: Option<u64>,
+}
+
+impl Fetch {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Fetch, DecodeError> {
+        let mut body = wire::body(r)?;
+        let read = Fetch::fields(&mut body, version);
+        shared::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>, version: Version) -> Result<Fetch, DecodeError> {
+        let path = shared::read_path(r)?;
+        let track = String::from(r.str()?);
+        let priority = shared::priority(r.u8()?);
+        let group = r.varint()?;
+        let (first, last) = if version.is_last() { (r.varint()?, r.varint_opt()?) } else { (0, None) };
+        if last.is_some_and(|last| last < first) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Fetch { path, track, priority, group, first, last })
+    }
+
+    pub fn put(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.string(self.path.as_str())?;
+        body.string(&self.track)?;
+        body.u8(shared::priority_byte(self.priority));
+        body.varint(self.group)?;
+        if version.is_last() {
+            body.varint(self.first)?;
+            body.varint_opt(self.last)?;
+        }
+        shared::put(w, body)
+    }
+}

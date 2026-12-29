@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.moq_wire_lite07.crate.given use subscribe-read_ranges-given
+from RattleGenerated.Prelude use length
+
+abbrev pub subscribe-read_ranges {𝓁} : subscribe-read_ranges-given {𝓁, _}
+subscribe-read_ranges = record { ranges = λ now. length now.ranges ≤ 16; }

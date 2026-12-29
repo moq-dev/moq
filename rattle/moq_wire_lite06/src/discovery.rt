@@ -1,0 +1,603 @@
+//! The Announce Streams of a session, between their messages and those of the core.
+//!
+//! These versions know a broadcast by its path alone. So this side mints an identity for each that the peer announces, and tells
+//! the peer of one at a time where the core has several, of which it keeps track to know which one a request is for.
+
+use std::collections::BTreeMap;
+
+use kixel_net::identity::wire as identities;
+use kixel_net::{Identity, NodeId, Path};
+use kixel_route::{Attr, Broadcast, Change, Claim, Edit, MAX_COST, MAX_HOPS, Msg};
+
+use crate::announce::{INIT_ROOM, Message, Way};
+use crate::wire::Version;
+
+/// The most broadcasts that a peer has live here, and the bytes of their paths. Both are well above what any relay of a real mesh
+/// has, and a peer that needs more is closed.
+const MAX_LIVE: usize = 100_000;
+const MAX_PATHS: usize = 16 * 1024 * 1024;
+
+/// The most prefixes that a peer asks for at once, as many as `moq-net` allows.
+const MAX_ASKS: usize = 1024;
+
+/// Why the session closes.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Broken {
+    Violation,
+    TooMany,
+}
+
+/// A prefix that this side asked for on a stream of its own.
+#[derive(Drop)]
+struct Asked {
+    prefix: Path,
+    /// Who answers, which every announcement comes by way of.
+    node: Option<NodeId>,
+    /// How many announcements are still part of the answer. `None` until that began.
+    left: Option<u64>,
+    is_synced: bool,
+    /// What each number stands for, in a version that has them.
+    paths: BTreeMap<u64, Path>,
+    next: u64,
+}
+
+/// What the peer was told of a path.
+#[derive(Clone, Drop)]
+struct Told {
+    id: u64,
+    identity: Identity,
+    way: Way,
+}
+
+/// A prefix that the peer asked for on a stream of its own.
+#[derive(Drop)]
+struct Asks {
+    prefix: Path,
+    exclude: Option<NodeId>,
+    /// It got all that there was when it asked.
+    is_live: bool,
+    told: BTreeMap<Path, Told>,
+    next: u64,
+}
+
+#[derive(Drop)]
+pub struct Discovery {
+    version: Version,
+    me: NodeId,
+    seed: u64,
+    asked: BTreeMap<u64, Asked>,
+    /// What the peer announces. `None` for what came this way before, so nobody here gets to know of it.
+    heard: BTreeMap<Path, Option<Identity>>,
+    bytes: usize,
+    asks: BTreeMap<u64, Asks>,
+    /// What the core has for the peer, by path.
+    known: BTreeMap<Path, Vec<(Identity, Claim)>>,
+    /// The prefixes that the core was asked for, and whether all that they have is known.
+    wanted: BTreeMap<Path, bool>,
+    editing: Option<Edit>,
+}
+
+fn change(msgs: &mut Vec<Msg>, broadcast: Broadcast, change: Change) {
+    let mut changes = Vec::new();
+    changes.push((broadcast, change));
+    msgs.push(Msg::Announce { changes });
+}
+
+/// Whether a claim takes the place of another one of the same path, however good the way to either is.
+fn is_newer(one: &Claim, other: &Claim) -> bool {
+    one.item.above < other.item.above || (one.item.above == other.item.above && one.item.epoch > other.item.epoch)
+}
+
+/// A number that is as random as `seed` is.
+fn scramble(seed: u64) -> u64 {
+    let it = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let it = (it ^ (it >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    it ^ (it >> 31)
+}
+
+impl Discovery {
+    pub fn new(version: Version, me: NodeId, seed: u64) -> Discovery {
+        Discovery {
+            version,
+            me,
+            // However alike the seeds of two sessions are, one of them never gets into the names of the other.
+            seed: scramble(seed),
+            asked: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            bytes: 0,
+            asks: BTreeMap::new(),
+            known: BTreeMap::new(),
+            wanted: BTreeMap::new(),
+            editing: None,
+        }
+    }
+
+    fn mint(&mut self) -> Identity {
+        self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let high = scramble(self.seed);
+        self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        identities::minted(((high as u128) << 64) | scramble(self.seed) as u128)
+    }
+
+    // ---- What this side asks for
+
+    /// Takes an edit of what the core wants, and returns the streams that are over with it.
+    pub fn drop_asked(&mut self, remove: &Vec<Path>) -> Vec<u64> {
+        let mut gone = Vec::new();
+        'asked: for (stream, asked) in self.asked.iter() {
+            if remove.contains(&asked.prefix) {
+                gone.push(*stream);
+            }
+        }
+        'gone: for stream in gone.iter() {
+            if let Some(asked) = self.asked.remove(stream) {
+                // The core forgets all of it by itself.
+                self.forget(&asked.prefix);
+            }
+        }
+        gone
+    }
+
+    fn forget(&mut self, prefix: &Path) -> Vec<Broadcast> {
+        let mut paths = Vec::new();
+        'heard: for path in self.heard.keys() {
+            if path.has_prefix(prefix) {
+                paths.push(path.clone());
+            }
+        }
+        let mut gone = Vec::new();
+        'paths: for path in paths {
+            if let Some(identity) = self.unhear(&path) {
+                gone.push((path, identity));
+            }
+        }
+        gone
+    }
+
+    fn unhear(&mut self, path: &Path) -> Option<Identity> {
+        let identity = self.heard.remove(path)?;
+        self.bytes = self.bytes.saturating_sub(path.len());
+        identity
+    }
+
+    /// This stream asks for that prefix.
+    pub fn opened(&mut self, stream: u64, prefix: Path, msgs: &mut Vec<Msg>) {
+        let is_told = self.version.is_negotiated() || self.version.has_setup();
+        if !is_told {
+            // Nothing says when all of it came.
+            msgs.push(Msg::Synced(prefix.clone()));
+        }
+        let left = if is_told { None } else { Some(0) };
+        self.asked.insert(stream, Asked { prefix, node: None, left, is_synced: !is_told, paths: BTreeMap::new(), next: 0 });
+    }
+
+    /// Whether the next message of the peer on this stream is the one that only comes first.
+    pub fn is_first(&self, stream: u64) -> bool {
+        self.asked.get(&stream).is_some_and(|asked| asked.left.is_none())
+    }
+
+    /// The peer has nothing more on this stream, or refused it.
+    pub fn ended(&mut self, stream: u64, msgs: &mut Vec<Msg>) {
+        let Some(asked) = self.asked.remove(&stream) else { return };
+        'gone: for broadcast in self.forget(&asked.prefix) {
+            change(msgs, broadcast, Change::Lost);
+        }
+        if !asked.is_synced {
+            msgs.push(Msg::Synced(asked.prefix));
+        }
+    }
+
+    /// Whether this is what the peer has at that path.
+    pub fn has(&self, path: &Path, identity: &Option<Identity>) -> bool {
+        match (self.heard.get(path), identity) {
+            (Some(Some(heard)), Some(identity)) => heard == identity,
+            (Some(Some(_)), None) => true,
+            _ => false,
+        }
+    }
+
+    pub fn hear(&mut self, stream: u64, message: Message, msgs: &mut Vec<Msg>) -> Result<(), Broken> {
+        let Some(asked) = self.asked.get_mut(&stream) else { return Ok(()) };
+        let prefix = asked.prefix.clone();
+        let node = asked.node;
+        match message {
+            Message::Init(paths) => {
+                asked.left = Some(0);
+                'paths: for path in paths {
+                    self.active(&prefix, node, path, Way { hops: Vec::new(), cost: 0 }, msgs)?;
+                }
+            }
+            Message::Ok { node, count } => {
+                asked.left = Some(count);
+                asked.node = node;
+            }
+            Message::Active { path, way } => {
+                if let Some(left) = &mut asked.left {
+                    *left = left.saturating_sub(1);
+                }
+                if self.version.is_last() {
+                    let Ok(path) = prefix.join(&path) else { return Err(Broken::Violation) };
+                    asked.paths.insert(asked.next, path);
+                    asked.next = asked.next.saturating_add(1);
+                }
+                self.active(&prefix, node, path, way, msgs)?;
+            }
+            Message::Unknown => return Ok(()),
+            _ if asked.left != Some(0) => return Err(Broken::Violation),
+            Message::Ended { path } => {
+                let Ok(path) = prefix.join(&path) else { return Err(Broken::Violation) };
+                if let Some(identity) = self.unhear(&path) {
+                    change(msgs, (path, identity), Change::Ended);
+                }
+            }
+            Message::EndedId { id } => {
+                let Some(path) = asked.paths.remove(&id) else { return Err(Broken::Violation) };
+                if let Some(identity) = self.unhear(&path) {
+                    change(msgs, (path, identity), Change::Ended);
+                }
+            }
+            Message::Update { id, way } => {
+                let Some(path) = asked.paths.get(&id).cloned() else { return Err(Broken::Violation) };
+                self.live(path, node, way, msgs);
+            }
+        }
+        self.settle(stream, msgs);
+        Ok(())
+    }
+
+    /// Says so once all that there was is known.
+    fn settle(&mut self, stream: u64, msgs: &mut Vec<Msg>) {
+        if let Some(asked) = self.asked.get_mut(&stream) {
+            if !asked.is_synced && asked.left == Some(0) {
+                asked.is_synced = true;
+                msgs.push(Msg::Synced(asked.prefix.clone()));
+            }
+        }
+    }
+
+    fn active(&mut self, prefix: &Path, node: Option<NodeId>, path: Path, way: Way, msgs: &mut Vec<Msg>) -> Result<(), Broken> {
+        let Ok(path) = prefix.join(&path) else { return Err(Broken::Violation) };
+        if self.heard.contains_key(&path) {
+            if !self.version.has_reannounce() || self.version.is_last() {
+                return Err(Broken::Violation);
+            }
+        } else {
+            if self.heard.len() >= MAX_LIVE || self.bytes > MAX_PATHS {
+                return Err(Broken::TooMany);
+            }
+            self.bytes = self.bytes.saturating_add(path.len());
+            self.heard.insert(path.clone(), None);
+        }
+        self.live(path, node, way, msgs);
+        Ok(())
+    }
+
+    /// A path that the peer has is reached that way from now on.
+    fn live(&mut self, path: Path, node: Option<NodeId>, way: Way, msgs: &mut Vec<Msg>) {
+        let before = self.heard.get(&path).cloned().flatten();
+        let Some(claim) = self.claim(node, way) else {
+            if let Some(identity) = before {
+                self.heard.insert(path.clone(), None);
+                change(msgs, (path, identity), Change::Lost);
+            }
+            return;
+        };
+        let identity = match before {
+            Some(identity) => identity,
+            None => self.mint(),
+        };
+        self.heard.insert(path.clone(), Some(identity.clone()));
+        change(msgs, (path, identity), Change::Live(claim));
+    }
+
+    /// `None` if it came by way of this side before, or by way of more relays than anybody takes.
+    fn claim(&self, node: Option<NodeId>, way: Way) -> Option<Claim> {
+        let Way { hops, cost } = way;
+        let mut chain = hops;
+        if let Some(node) = node {
+            if chain.contains(&node) {
+                return None;
+            }
+            chain.push(node);
+        }
+        if chain.contains(&self.me) || chain.len() >= MAX_HOPS {
+            return None;
+        }
+        Some(Claim {
+            item: Attr { epoch: 0, above: 0 },
+            cost,
+            priority: 0,
+            draining: false,
+            unavailable: false,
+            chain,
+            marked: false,
+        })
+    }
+
+    // ---- What the peer asks for
+
+    /// The peer asks for this prefix on a stream. False if it has too many of those.
+    pub fn asks(&mut self, stream: u64, prefix: Path, exclude: Option<NodeId>, msgs: &mut Vec<Msg>) -> bool {
+        if self.asks.len() >= MAX_ASKS {
+            return false;
+        }
+        self.asks.insert(stream, Asks { prefix, exclude, is_live: false, told: BTreeMap::new(), next: 0 });
+        self.want(msgs);
+        true
+    }
+
+    /// The streams that the peer asks on.
+    pub fn streams(&self) -> Vec<u64> {
+        let mut streams = Vec::new();
+        for stream in self.asks.keys() {
+            streams.push(*stream);
+        }
+        streams
+    }
+
+    /// The next stream that gets all there is, if that is known. The caller takes one at a time, as each may be a lot.
+    pub fn due(&self) -> Option<u64> {
+        'asks: for (stream, asks) in self.asks.iter() {
+            if !asks.is_live && self.covering(&asks.prefix) == Some(true) {
+                return Some(*stream);
+            }
+        }
+        None
+    }
+
+    /// The peer asks no more on that stream.
+    pub fn leaves(&mut self, stream: u64, msgs: &mut Vec<Msg>) {
+        self.asks.remove(&stream);
+        self.want(msgs);
+    }
+
+    fn covering(&self, prefix: &Path) -> Option<bool> {
+        'wanted: for (wanted, is_synced) in self.wanted.iter() {
+            if prefix.has_prefix(wanted) {
+                return Some(*is_synced);
+            }
+        }
+        None
+    }
+
+    /// Asks the core for the first prefix that the peer wants and the core wasn't asked for. No two of those lie in each other, so
+    /// a wider one takes the place of all that lie in it. What the peer wants no more, neither does this side.
+    fn want(&mut self, msgs: &mut Vec<Msg>) {
+        if self.editing.is_some() {
+            return;
+        }
+        let mut edit = Edit { remove: Vec::new(), add: Vec::new() };
+        'asks: for asks in self.asks.values() {
+            if self.covering(&asks.prefix).is_none() {
+                edit.add.push(asks.prefix.clone());
+                break;
+            }
+        }
+        'wanted: for wanted in self.wanted.keys() {
+            let is_wider = edit.add.first().is_some_and(|prefix| wanted.has_prefix(prefix));
+            if is_wider || !self.asks.values().any(|asks| asks.prefix.has_prefix(wanted)) {
+                edit.remove.push(wanted.clone());
+            }
+        }
+        if edit.remove.is_empty() && edit.add.is_empty() {
+            return;
+        }
+        self.editing = Some(edit.clone());
+        msgs.push(Msg::Ask(edit));
+    }
+
+    /// What the core has for the peer. What this side has for the core at once in answer is added to `msgs`.
+    pub fn say(&mut self, msg: Msg, msgs: &mut Vec<Msg>, out: &mut Vec<(u64, Message)>) {
+        match msg {
+            Msg::Announce { changes } => {
+                'changes: for ((path, identity), change) in changes {
+                    self.know(&path, identity, change);
+                    self.refresh_all(&path, out);
+                }
+            }
+            Msg::Edited => {
+                let Some(Edit { remove, add }) = self.editing.take() else { return };
+                'remove: for prefix in remove {
+                    self.wanted.remove(&prefix);
+                    let mut gone = Vec::new();
+                    'known: for path in self.known.keys() {
+                        if path.has_prefix(&prefix) {
+                            gone.push(path.clone());
+                        }
+                    }
+                    'gone: for path in gone {
+                        self.known.remove(&path);
+                    }
+                }
+                'add: for prefix in add {
+                    self.wanted.insert(prefix, false);
+                }
+                self.want(msgs);
+            }
+            Msg::Synced(prefix) => {
+                if self.wanted.contains_key(&prefix) {
+                    self.wanted.insert(prefix.clone(), true);
+                }
+                self.catch_up(&prefix, out);
+            }
+            // Only for a peer that exchanges routes.
+            _ => {}
+        }
+    }
+
+    fn know(&mut self, path: &Path, identity: Identity, change: Change) {
+        let mut known = self.known.remove(path).unwrap_or(Vec::new());
+        'known: for at in 0..known.len() {
+            if known[at].0 == identity {
+                known.remove(at);
+                break;
+            }
+        }
+        if let Change::Live(claim) = change {
+            known.push((identity, claim));
+        }
+        if !known.is_empty() {
+            self.known.insert(path.clone(), known);
+        }
+    }
+
+    /// Which broadcast this side serves to the peer at a path.
+    pub fn identity(&self, path: &Path) -> Option<Identity> {
+        'asks: for asks in self.asks.values() {
+            if let Some(told) = asks.told.get(path) {
+                return Some(told.identity.clone());
+            }
+        }
+        None
+    }
+
+    fn refresh_all(&mut self, path: &Path, out: &mut Vec<(u64, Message)>) {
+        let mut streams = Vec::new();
+        'asks: for (stream, asks) in self.asks.iter() {
+            if asks.is_live && path.has_prefix(&asks.prefix) {
+                streams.push(*stream);
+            }
+        }
+        'streams: for stream in streams {
+            self.refresh(stream, path, out);
+        }
+    }
+
+    /// The way to a claim as this version says it, unless the peer has no use for it.
+    fn way(&self, claim: &Claim, exclude: Option<NodeId>) -> Option<Way> {
+        if claim.unavailable || exclude.is_some_and(|exclude| claim.chain.contains(&exclude)) {
+            return None;
+        }
+        // These versions name the publisher first and this side last, while a claim has this side first if a client made it.
+        let mut hops = Vec::new();
+        'chain: for hop in claim.chain.iter() {
+            if *hop != self.me {
+                hops.push(*hop);
+            }
+        }
+        // From moq-lite-05 on, whoever answers names itself just once, ahead of all that it announces.
+        if !self.version.has_setup() {
+            hops.push(self.me);
+        }
+        if hops.len() > MAX_HOPS {
+            return None;
+        }
+        Some(Way { hops, cost: claim.cost.min(MAX_COST) })
+    }
+
+    /// What the peer hears of at a path: the broadcast that it knows of already, unless there is a newer one.
+    fn best(&self, asks: &Asks, path: &Path) -> Option<(Identity, Way)> {
+        if path.strip_prefix(&asks.prefix)?.is_hidden() {
+            return None;
+        }
+        let known = self.known.get(path)?;
+        let told = asks.told.get(path);
+        let mut best: Option<(&(Identity, Claim), Way)> = None;
+        'known: for it in known.iter() {
+            let Some(way) = self.way(&it.1, asks.exclude) else { continue };
+            let is_better = match &best {
+                None => true,
+                Some((before, _)) => {
+                    is_newer(&it.1, &before.1)
+                        || (!is_newer(&before.1, &it.1) && told.is_some_and(|told| told.identity == it.0))
+                }
+            };
+            if is_better {
+                best = Some((it, way));
+            }
+        }
+        let (it, way) = best?;
+        Some((it.0.clone(), way))
+    }
+
+    /// Tells the peer what changed at a path.
+    fn refresh(&mut self, stream: u64, path: &Path, out: &mut Vec<(u64, Message)>) {
+        let Some(mut asks) = self.asks.remove(&stream) else { return };
+        let best = self.best(&asks, path);
+        if let Some(rest) = path.strip_prefix(&asks.prefix) {
+            match (asks.told.remove(path), best) {
+                (Some(told), Some((identity, way))) if told.identity == identity => {
+                    if told.way != way && self.version.has_reannounce() {
+                        let way = way.clone();
+                        out.push((stream, if self.version.is_last() {
+                            Message::Update { id: told.id, way }
+                        } else {
+                            Message::Active { path: rest, way }
+                        }));
+                    }
+                    asks.told.insert(path.clone(), Told { id: told.id, identity, way });
+                }
+                (told, best) => {
+                    if let Some(told) = told {
+                        out.push((stream, if self.version.is_last() {
+                            Message::EndedId { id: told.id }
+                        } else {
+                            Message::Ended { path: rest.clone() }
+                        }));
+                    }
+                    if let Some((identity, way)) = best {
+                        asks.start(path.clone(), identity, way.clone());
+                        out.push((stream, Message::Active { path: rest, way }));
+                    }
+                }
+            }
+        }
+        self.asks.insert(stream, asks);
+    }
+
+    /// The core said anew what it has below this prefix. Whoever was told of something else hears so.
+    fn catch_up(&mut self, prefix: &Path, out: &mut Vec<(u64, Message)>) {
+        let mut stale = Vec::new();
+        'asks: for (stream, asks) in self.asks.iter() {
+            'told: for path in asks.told.keys() {
+                if path.has_prefix(prefix) && !self.known.contains_key(path) {
+                    stale.push((*stream, path.clone()));
+                }
+            }
+        }
+        'stale: for (stream, path) in stale {
+            self.refresh(stream, &path, out);
+        }
+    }
+
+    /// Tells the peer of all that there is on this stream, which is [due](Discovery::due).
+    pub fn begin(&mut self, stream: u64, out: &mut Vec<(u64, Message)>) {
+        let Some(asks) = self.asks.get(&stream) else { return };
+        let mut paths = Vec::new();
+        'known: for path in self.known.keys() {
+            if path.has_prefix(&asks.prefix) {
+                paths.push(path.clone());
+            }
+        }
+        let Some(mut asks) = self.asks.remove(&stream) else { return };
+        asks.is_live = true;
+        let (mut init, mut room, mut later) = (Vec::new(), INIT_ROOM, Vec::new());
+        'paths: for path in paths {
+            let (Some((identity, way)), Some(rest)) = (self.best(&asks, &path), path.strip_prefix(&asks.prefix)) else { continue };
+            asks.start(path, identity, way.clone());
+            let size = rest.len().saturating_add(4);
+            if self.version.is_negotiated() && size <= room {
+                room = room.saturating_sub(size);
+                init.push(rest);
+            } else {
+                later.push(Message::Active { path: rest, way });
+            }
+        }
+        if self.version.is_negotiated() {
+            out.push((stream, Message::Init(init)));
+        } else if self.version.has_setup() {
+            out.push((stream, Message::Ok { node: Some(self.me), count: later.len() as u64 }));
+        }
+        'later: for message in later {
+            out.push((stream, message));
+        }
+        self.asks.insert(stream, asks);
+    }
+}
+
+impl Asks {
+    fn start(&mut self, path: Path, identity: Identity, way: Way) {
+        self.told.insert(path, Told { id: self.next, identity, way });
+        self.next = self.next.saturating_add(1);
+    }
+}

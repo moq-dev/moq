@@ -35,6 +35,7 @@ paths = [
     "rattle/bridge_cases/Cargo.lock",
     "rattle/cache_cases/Cargo.lock",
     "rattle/ietf_cases/Cargo.lock",
+    "rattle/lite07_cases/Cargo.lock",
     "rattle/lite08_cases/Cargo.lock",
     "rattle/live_cases/Cargo.lock",
     "rattle/parity/Cargo.lock",

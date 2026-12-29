@@ -1,0 +1,194 @@
+//! A Group Stream: whose group it is, then its frames, then where it ends.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+
+use crate::wire;
+
+/// The most bytes that the header has, apart from its size: three varints.
+const MAX_HEADER: usize = 27;
+/// Every time of a track with a timescale is below this.
+const MAX_TS: u64 = 0x2000_0000_0000_0000;
+
+/// What a Group Stream begins with, after its type.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The subscription that it is for.
+    pub id: u64,
+    pub key: u64,
+    /// The first frame on it.
+    pub first: u64,
+}
+
+impl Header {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Header, DecodeError> {
+        let mut body = wire::body(r, MAX_HEADER)?;
+        let read = Header::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Header, DecodeError> {
+        let id = r.varint()?;
+        let key = r.varint()?;
+        let first = r.varint()?;
+        Ok(Header { id, key, first })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(self.id)?;
+        body.varint(self.key)?;
+        body.varint(self.first)?;
+        wire::put(w, body)
+    }
+}
+
+/// Which fields a frame has. It is the same for the whole track, and for `is_meta` the whole subscription.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Framing {
+    pub is_timed: bool,
+    pub is_compressed: bool,
+    /// Each frame is only its header.
+    pub is_meta: bool,
+}
+
+/// The time that the next frame counts from. The first frame of a group is at its key, and says so by saying nothing.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+struct Clock {
+    ts: u64,
+    is_first: bool,
+}
+
+/// What a Group Stream has next.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    /// A frame begins. So many bytes follow, and a metadata one has none.
+    Frame { ts: u64, len: u64, inflated_size: Option<u64> },
+    /// More of its bytes.
+    Bytes(&'a [u8]),
+    /// The group is whole, and spans the keys before this one. The stream has nothing more.
+    End { end_ts: u64 },
+}
+
+/// Reads the frames of one stream.
+#[derive(Clone, Drop, Debug)]
+pub struct Frames {
+    framing: Framing,
+    clock: Clock,
+    /// How much of the last frame is yet to come.
+    left: u64,
+    has_ended: bool,
+}
+
+impl Frames {
+    pub fn new(header: Header, framing: Framing) -> Frames {
+        Frames { framing, clock: Clock { ts: header.key, is_first: header.first == 0 }, left: 0, has_ended: false }
+    }
+
+    /// Whether the stream may stop here. If it does without [`Piece::End`], the group is cut, not whole.
+    pub fn is_between(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Takes the next piece off `r`, or nothing at all with `None`, if it isn't all there yet.
+    pub fn next<'a>(&mut self, r: &mut Decoder<'a>) -> Result<Option<Piece<'a>>, DecodeError> {
+        if self.left > 0 {
+            let here = (r.remaining() as u64).min(self.left);
+            if here == 0 {
+                return Ok(None);
+            }
+            let bytes = r.slice(here as usize)?;
+            self.left = self.left.saturating_sub(here);
+            return Ok(Some(Piece::Bytes(bytes)));
+        }
+        if r.is_empty() {
+            return Ok(None);
+        }
+        if self.has_ended {
+            return Err(DecodeError::TrailingBytes);
+        }
+        let mut ahead = r.clone();
+        match self.header(&mut ahead) {
+            Ok(piece) => {
+                *r = ahead;
+                Ok(Some(piece))
+            }
+            Err(DecodeError::Short) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Changes nothing unless it was all there.
+    fn header<'a>(&mut self, r: &mut Decoder<'_>) -> Result<Piece<'a>, DecodeError> {
+        let Some(size) = r.varint_opt()? else {
+            let delta = r.varint()?;
+            if self.clock.is_first {
+                // Every group has a first frame.
+                return Err(DecodeError::InvalidValue);
+            }
+            let Some(end_ts) = self.clock.ts.checked_add(delta) else { return Err(DecodeError::BoundsExceeded) };
+            self.has_ended = true;
+            return Ok(Piece::End { end_ts });
+        };
+        let delta = if self.framing.is_timed && !self.clock.is_first { r.varint()? } else { 0 };
+        let Some(ts) = self.clock.ts.checked_add(delta) else { return Err(DecodeError::BoundsExceeded) };
+        if self.framing.is_timed && ts >= MAX_TS {
+            return Err(DecodeError::BoundsExceeded);
+        }
+        let (len, inflated_size) = if self.framing.is_meta {
+            (0, Some(size))
+        } else if self.framing.is_compressed {
+            (size, Some(r.varint()?))
+        } else {
+            (size, None)
+        };
+        self.clock = Clock { ts, is_first: false };
+        self.left = len;
+        Ok(Piece::Frame { ts, len, inflated_size })
+    }
+}
+
+/// Writes the frames of one stream.
+#[derive(Clone, Drop, Debug)]
+pub struct Writer {
+    framing: Framing,
+    clock: Clock,
+}
+
+impl Writer {
+    pub fn new(header: Header, framing: Framing) -> Writer {
+        Writer { framing, clock: Clock { ts: header.key, is_first: header.first == 0 } }
+    }
+
+    /// Writes what is before the `len` bytes of a frame. A metadata frame has none, but says how many there are once inflated.
+    pub fn frame(&mut self, w: &mut Encoder, ts: u64, len: u64, inflated_size: Option<u64>) -> Result<(), EncodeError> {
+        let size = if self.framing.is_meta { inflated_size.unwrap_or(len) } else { len };
+        let Some(size) = size.checked_add(1) else { return Err(EncodeError::BoundsExceeded) };
+        w.varint(size)?;
+        if self.framing.is_timed {
+            // One that goes back can't be said, and is no frame of this group.
+            let Some(delta) = ts.checked_sub(self.clock.ts) else { return Err(EncodeError::InvalidState) };
+            if !self.clock.is_first {
+                w.varint(delta)?;
+            } else if delta != 0 {
+                return Err(EncodeError::InvalidState);
+            }
+            self.clock.ts = ts;
+        }
+        self.clock.is_first = false;
+        if self.framing.is_compressed && !self.framing.is_meta {
+            let Some(inflated_size) = inflated_size else { return Err(EncodeError::InvalidState) };
+            w.varint(inflated_size)?;
+        }
+        Ok(())
+    }
+
+    /// Writes that the group is whole. Nothing may follow but the end of the stream. A group without a frame has no way to say so.
+    pub fn end(&mut self, w: &mut Encoder, end_ts: u64) -> Result<(), EncodeError> {
+        if self.clock.is_first {
+            return Ok(());
+        }
+        let Some(delta) = end_ts.checked_sub(self.clock.ts) else { return Err(EncodeError::InvalidState) };
+        w.varint(0)?;
+        w.varint(delta)
+    }
+}

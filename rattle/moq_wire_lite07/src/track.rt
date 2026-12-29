@@ -1,0 +1,195 @@
+//! TRACK, and datagram tracks.
+
+use std::time::Duration;
+
+use live_track::track::Compression;
+use moq_coding::Timescale;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::session::{DatagramsInfo, TrackInfo};
+
+use crate::wire::{self, FORM, MAX_MESSAGE, Target};
+
+/// One track of a broadcast, as TRACK asks for it.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub target: Target,
+    pub name: String,
+}
+
+impl Track {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Track, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Track::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Track, DecodeError> {
+        let target = Target::read(r)?;
+        let name = String::from(r.str()?);
+        Ok(Track { target, name })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        self.target.put(&mut body)?;
+        body.string(&self.name)?;
+        wire::put(w, body)
+    }
+}
+
+/// Zero is a track whose keys only count.
+fn read_timescale(r: &mut Decoder<'_>) -> Result<u64, DecodeError> {
+    let units = r.varint()?;
+    if units != 0 && Timescale::new(units).is_err() {
+        return Err(DecodeError::InvalidValue);
+    }
+    Ok(units)
+}
+
+pub fn read_info(r: &mut Decoder<'_>) -> Result<TrackInfo, DecodeError> {
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = info_fields(&mut body);
+    wire::whole(&body, read)
+}
+
+fn info_fields(r: &mut Decoder<'_>) -> Result<TrackInfo, DecodeError> {
+    let priority = wire::priority(r.u8()?);
+    let max_age = wire::read_millis(r)?;
+    let timescale = read_timescale(r)?;
+    let refresh_ratio = match r.varint_opt()? {
+        Some(ratio) => match u32::try_from(ratio) {
+            Ok(ratio) => Some(ratio),
+            Err(_) => return Err(DecodeError::InvalidValue),
+        },
+        None => None,
+    };
+    let refresh_interval = wire::read_millis(r)?;
+    let compression = match r.varint()? {
+        0 => Compression::None,
+        1 => Compression::Deflate,
+        _ => return Err(DecodeError::InvalidValue),
+    };
+    Ok(TrackInfo { priority, max_age, timescale, refresh_ratio, refresh_interval, compression })
+}
+
+pub fn put_info(it: &TrackInfo, w: &mut Encoder) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.u8(wire::priority_byte(it.priority));
+    wire::put_millis(&mut body, it.max_age)?;
+    body.varint(it.timescale)?;
+    body.varint(match it.refresh_ratio {
+        Some(ratio) => ratio as u64 + 1,
+        None => 0,
+    })?;
+    wire::put_millis(&mut body, it.refresh_interval)?;
+    body.varint(match it.compression {
+        Compression::None => 0,
+        Compression::Deflate => 1,
+    })?;
+    wire::put(w, body)
+}
+
+/// The datagrams of a track, as a subscriber asks for them.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Datagrams {
+    /// Counted with those of the SUBSCRIBEs.
+    pub id: u64,
+    pub target: Target,
+    pub track: String,
+    pub priority: i8,
+}
+
+impl Datagrams {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Datagrams, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Datagrams::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Datagrams, DecodeError> {
+        let id = r.varint()?;
+        let target = Target::read(r)?;
+        let track = String::from(r.str()?);
+        let priority = wire::priority(r.u8()?);
+        Ok(Datagrams { id, target, track, priority })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(self.id)?;
+        self.target.put(&mut body)?;
+        body.string(&self.track)?;
+        body.u8(wire::priority_byte(self.priority));
+        wire::put(w, body)
+    }
+}
+
+/// DATAGRAMS_UPDATE, which is only the new priority.
+pub fn read_priority(r: &mut Decoder<'_>) -> Result<i8, DecodeError> {
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = body.u8().map(wire::priority);
+    wire::whole(&body, read)
+}
+
+pub fn put_priority(w: &mut Encoder, priority: i8) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.u8(wire::priority_byte(priority));
+    wire::put(w, body)
+}
+
+pub fn read_datagrams_info(r: &mut Decoder<'_>) -> Result<DatagramsInfo, DecodeError> {
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = datagrams_info(&mut body);
+    wire::whole(&body, read)
+}
+
+fn datagrams_info(r: &mut Decoder<'_>) -> Result<DatagramsInfo, DecodeError> {
+    let priority = wire::priority(r.u8()?);
+    let timescale = read_timescale(r)?;
+    Ok(DatagramsInfo { priority, timescale })
+}
+
+pub fn put_datagrams_info(info: &DatagramsInfo, w: &mut Encoder) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.u8(wire::priority_byte(info.priority));
+    body.varint(info.timescale)?;
+    wire::put(w, body)
+}
+
+/// The most bytes that a datagram has, with its header.
+pub const MAX_DATAGRAM: usize = 1200;
+
+/// One datagram of the subscription `id`. Its time is all that names it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    pub id: u64,
+    pub ts: u64,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    /// `None` for one that this version doesn't know, or that is too long: it is passed over.
+    pub fn read(bytes: &'a [u8]) -> Option<Datagram<'a>> {
+        if bytes.len() > MAX_DATAGRAM {
+            return None;
+        }
+        let mut r = Decoder::new(bytes, FORM);
+        if r.varint().ok()? != 0 {
+            return None;
+        }
+        let id = r.varint().ok()?;
+        let ts = r.varint().ok()?;
+        Some(Datagram { id, ts, payload: r.rest() })
+    }
+
+    /// `None` if it would be too long. It isn't sent then.
+    pub fn write(&self) -> Option<Vec<u8>> {
+        let mut w = wire::begin();
+        w.varint(0).ok()?;
+        w.varint(self.id).ok()?;
+        w.varint(self.ts).ok()?;
+        w.slice(self.payload);
+        let bytes = w.finish();
+        if bytes.len() > MAX_DATAGRAM { None } else { Some(bytes) }
+    }
+}

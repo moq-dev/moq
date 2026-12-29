@@ -1,0 +1,360 @@
+//! The messages about the session itself: the types of its streams, SETUP, AUTH and GOAWAY.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use kixel_net::Prefixes;
+use kixel_route::NodeName;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::session::Role;
+use moq_wire_lite::wire::{is_target, text};
+
+use crate::wire::{self, FORM, MAX_MESSAGE};
+
+/// What a stream that both sides write is about, which is the first varint on it.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Bidi {
+    Subscribe,
+    Goaway,
+    Track,
+    Auth,
+    Datagrams,
+}
+
+impl Bidi {
+    /// `None` for a type that this version lacks, such as FETCH, and for those that this side doesn't serve: it reports no rates by
+    /// PROBE, and lists no tracks by TRACKS. Only that stream is reset then, with NOT_SUPPORTED.
+    pub fn new(kind: u64) -> Option<Bidi> {
+        match kind {
+            2 => Some(Bidi::Subscribe),
+            5 => Some(Bidi::Goaway),
+            6 => Some(Bidi::Track),
+            7 => Some(Bidi::Auth),
+            9 => Some(Bidi::Datagrams),
+            _ => None,
+        }
+    }
+
+    pub fn kind(self) -> u64 {
+        match self {
+            Bidi::Subscribe => 2,
+            Bidi::Goaway => 5,
+            Bidi::Track => 6,
+            Bidi::Auth => 7,
+            Bidi::Datagrams => 9,
+        }
+    }
+}
+
+/// What a stream that only one side writes is about.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Uni {
+    Group,
+    Setup,
+    Announce,
+}
+
+impl Uni {
+    /// `None` for a type that this version lacks. Only that stream is stopped then, with NOT_SUPPORTED.
+    pub fn new(kind: u64) -> Option<Uni> {
+        match kind {
+            0 => Some(Uni::Group),
+            1 => Some(Uni::Setup),
+            3 => Some(Uni::Announce),
+            _ => None,
+        }
+    }
+
+    pub fn kind(self) -> u64 {
+        match self {
+            Uni::Group => 0,
+            Uni::Setup => 1,
+            Uni::Announce => 3,
+        }
+    }
+}
+
+const PROBE: u64 = 1;
+const PATH: u64 = 2;
+const ROLE: u64 = 3;
+const COST: u64 = 4;
+const NODE: u64 = 5;
+const IMPLEMENTATION: u64 = 6;
+const TOKEN: u64 = 7;
+const TRACK_RESYNC: u64 = 8;
+const HANDOVER: u64 = 9;
+
+/// What each side says once, on a stream of its own. This one offers neither Handover nor the `ietf` extension, so its peer
+/// never uses them. It ignores an offer of either.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// How it answers PROBE: not at all, with reports, or by sending more (2, or any higher number).
+    pub probe: u64,
+    /// The path and query that the client asks for, if the transport doesn't say.
+    pub path: Option<String>,
+    pub role: Option<Role>,
+    pub cost: Option<u64>,
+    /// The name of a node that forwards.
+    pub node: Option<NodeName>,
+    pub implementation: Option<String>,
+    pub token: Option<Vec<u8>>,
+    pub track_resync: bool,
+}
+
+impl Setup {
+    /// One that says nothing.
+    pub fn new() -> Setup {
+        Setup {
+            probe: 0,
+            path: None,
+            role: None,
+            cost: None,
+            node: None,
+            implementation: None,
+            token: None,
+            track_resync: false,
+        }
+    }
+
+    pub fn read(r: &mut Decoder<'_>) -> Result<Setup, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Setup::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Setup, DecodeError> {
+        let count = r.varint()?;
+        let mut setup = Setup::new();
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let id = r.varint()?;
+            if !seen.insert(id) {
+                return Err(DecodeError::Duplicate);
+            }
+            let bytes = r.bytes()?;
+            let mut value = Decoder::new(bytes, FORM);
+            let read = setup.parameter(id, bytes, &mut value);
+            if id == PROBE || id == ROLE || id == COST || id == NODE {
+                wire::whole(&value, read)?;
+            } else {
+                read?;
+            }
+        }
+        Ok(setup)
+    }
+
+    fn parameter(&mut self, id: u64, bytes: &[u8], value: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        match id {
+            PROBE => self.probe = value.varint()?,
+            PATH => {
+                if !is_target(bytes) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.path = Some(text(bytes)?);
+            }
+            ROLE => {
+                self.role = match value.varint()? {
+                    1 => Some(Role::Publisher),
+                    2 => Some(Role::Subscriber),
+                    _ => None,
+                };
+            }
+            COST => {
+                let cost = value.varint()?;
+                if cost == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.cost = Some(cost);
+            }
+            NODE => self.node = Some(wire::read_session_node(value)?),
+            IMPLEMENTATION => self.implementation = Some(text(bytes)?),
+            TOKEN => {
+                if bytes.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.token = Some(bytes.to_vec());
+            }
+            TRACK_RESYNC | HANDOVER => {
+                if !bytes.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                self.track_resync = self.track_resync || id == TRACK_RESYNC;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut fields = Parameters { count: 0, fields: wire::begin() };
+        if self.probe != 0 {
+            fields.number(PROBE, self.probe)?;
+        }
+        if let Some(path) = &self.path {
+            if !is_target(path.as_bytes()) {
+                return Err(EncodeError::InvalidState);
+            }
+            fields.bytes(PATH, path.as_bytes())?;
+        }
+        if let Some(role) = self.role {
+            fields.number(ROLE, if role == Role::Publisher { 1 } else { 2 })?;
+        }
+        if let Some(cost) = self.cost {
+            if cost == 0 {
+                return Err(EncodeError::InvalidState);
+            }
+            fields.number(COST, cost)?;
+        }
+        if let Some(node) = self.node {
+            if node.marked {
+                return Err(EncodeError::InvalidState);
+            }
+            let mut value = wire::begin();
+            wire::put_node(&mut value, node)?;
+            fields.bytes(NODE, &value.finish())?;
+        }
+        if let Some(implementation) = &self.implementation {
+            fields.bytes(IMPLEMENTATION, implementation.as_bytes())?;
+        }
+        if let Some(token) = &self.token {
+            if token.is_empty() {
+                return Err(EncodeError::InvalidState);
+            }
+            fields.bytes(TOKEN, token)?;
+        }
+        if self.track_resync {
+            fields.bytes(TRACK_RESYNC, &[])?;
+        }
+        let mut body = wire::begin();
+        body.varint(fields.count)?;
+        body.slice(&fields.fields.finish());
+        wire::put(w, body)
+    }
+}
+
+/// The parameters of a SETUP that is written, after how many there are.
+#[derive(Drop)]
+struct Parameters {
+    count: u64,
+    fields: Encoder,
+}
+
+impl Parameters {
+    fn bytes(&mut self, id: u64, value: &[u8]) -> Result<(), EncodeError> {
+        self.count = self.count.saturating_add(1);
+        self.fields.varint(id)?;
+        self.fields.bytes(value)
+    }
+
+    fn number(&mut self, id: u64, value: u64) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(value)?;
+        self.bytes(id, &body.finish())
+    }
+}
+
+/// The token that a side presents on an Auth Stream, which is empty for what its connection already showed.
+pub fn read_auth(r: &mut Decoder<'_>) -> Result<Vec<u8>, DecodeError> {
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = match body.bytes() {
+        Ok(token) => Ok(token.to_vec()),
+        Err(error) => Err(error),
+    };
+    wire::whole(&body, read)
+}
+
+pub fn put_auth(w: &mut Encoder, token: &[u8]) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    body.bytes(token)?;
+    wire::put(w, body)
+}
+
+const MAX_REASON: usize = 8192;
+/// JavaScript has whole numbers up to here.
+const MAX_SAFE: u64 = 0x1f_ffff_ffff_ffff;
+
+/// What a token allows, or why it allows nothing.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// What whoever presented it may publish, and what it may subscribe to.
+    Granted { publish: Prefixes, subscribe: Prefixes, expires: Option<Duration> },
+    Refused { code: u32, reason: String },
+}
+
+impl Verdict {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Verdict, DecodeError> {
+        let kind = r.varint()?;
+        if kind > 1 {
+            return Err(DecodeError::InvalidMessage(kind));
+        }
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = if kind == 0 { Verdict::granted(&mut body) } else { Verdict::refused(&mut body) };
+        wire::whole(&body, read)
+    }
+
+    fn granted(r: &mut Decoder<'_>) -> Result<Verdict, DecodeError> {
+        let publish = wire::read_prefixes(r)?;
+        let subscribe = wire::read_prefixes(r)?;
+        let expires = match r.varint()? {
+            0 => None,
+            millis if millis <= MAX_SAFE => Some(Duration::from_millis(millis)),
+            _ => return Err(DecodeError::InvalidValue),
+        };
+        Ok(Verdict::Granted { publish, subscribe, expires })
+    }
+
+    fn refused(r: &mut Decoder<'_>) -> Result<Verdict, DecodeError> {
+        let Ok(code) = u32::try_from(r.varint()?) else { return Err(DecodeError::InvalidValue) };
+        let reason = r.bytes()?;
+        if reason.len() > MAX_REASON {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Verdict::Refused { code, reason: text(reason)? })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        match self {
+            Verdict::Granted { publish, subscribe, expires } => {
+                w.varint(0)?;
+                wire::put_prefixes(&mut body, publish)?;
+                wire::put_prefixes(&mut body, subscribe)?;
+                body.varint(match expires {
+                    // 0 is never, so one that is over reads as 1.
+                    Some(expires) => wire::millis(*expires).clamp(1, MAX_SAFE),
+                    None => 0,
+                })?;
+            }
+            Verdict::Refused { code, reason } => {
+                if reason.len() > MAX_REASON {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.varint(1)?;
+                body.varint(*code as u64)?;
+                body.string(reason)?;
+            }
+        }
+        wire::put(w, body)
+    }
+}
+
+const MAX_URI: usize = 8192;
+
+/// Where a peer that leaves would have this side go, or nothing.
+pub fn read_goaway(r: &mut Decoder<'_>) -> Result<String, DecodeError> {
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = match body.bytes() {
+        Ok(uri) => if uri.len() > MAX_URI { Err(DecodeError::InvalidValue) } else { text(uri) },
+        Err(error) => Err(error),
+    };
+    wire::whole(&body, read)
+}
+
+pub fn put_goaway(w: &mut Encoder, uri: &str) -> Result<(), EncodeError> {
+    if uri.len() > MAX_URI {
+        return Err(EncodeError::TooLarge);
+    }
+    let mut body = wire::begin();
+    body.string(uri)?;
+    wire::put(w, body)
+}

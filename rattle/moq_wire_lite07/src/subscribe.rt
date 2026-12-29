@@ -1,0 +1,338 @@
+//! SUBSCRIBE, its edits, and what a publisher answers.
+
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::range::{Anchor, Edge, Edit, MAX_RANGES, Range, Response, Retune};
+
+use crate::wire::{self, MAX_MESSAGE, Target};
+
+fn read_order(r: &mut Decoder<'_>) -> Result<Order, DecodeError> {
+    match r.u8()? {
+        0 => Ok(Order::Descending),
+        1 => Ok(Order::Ascending),
+        _ => Err(DecodeError::InvalidValue),
+    }
+}
+
+fn order_byte(order: Order) -> u8 {
+    if order == Order::Descending { 0 } else { 1 }
+}
+
+fn read_anchor(r: &mut Decoder<'_>, is_end: bool) -> Result<Anchor, DecodeError> {
+    match r.varint()? {
+        0 => Ok(Anchor::None),
+        1 => Ok(Anchor::Time(r.varint()?)),
+        2 => {
+            let group = r.varint()?;
+            let frame = r.varint()?;
+            Ok(Anchor::Position { group, frame })
+        }
+        3 if !is_end => {
+            // `Min Age` is deprecated, but earlier builds say by it that they join at the latest group.
+            let is_latest = r.varint_opt()? == Some(0);
+            let max_age = wire::read_millis(r)?;
+            Ok(Anchor::Live { is_latest: is_latest || max_age == Some(Duration::ZERO), max_age })
+        }
+        4 if !is_end => {
+            let group = r.varint()?;
+            let frame = r.varint()?;
+            let max_age = wire::read_millis(r)?;
+            Ok(Anchor::Joined { group, frame, max_age })
+        }
+        _ => Err(DecodeError::InvalidValue),
+    }
+}
+
+fn put_anchor(it: Anchor, w: &mut Encoder) -> Result<(), EncodeError> {
+    match it {
+        Anchor::None => w.varint(0),
+        Anchor::Time(time) => {
+            w.varint(1)?;
+            w.varint(time)
+        }
+        Anchor::Position { group, frame } => {
+            w.varint(2)?;
+            w.varint(group)?;
+            w.varint(frame)
+        }
+        Anchor::Live { is_latest, max_age } => {
+            w.varint(3)?;
+            w.varint(if is_latest { 1 } else { 0 })?;
+            wire::put_millis(w, max_age)
+        }
+        Anchor::Joined { group, frame, max_age } => {
+            w.varint(4)?;
+            w.varint(group)?;
+            w.varint(frame)?;
+            wire::put_millis(w, max_age)
+        }
+    }
+}
+
+fn read_range(r: &mut Decoder<'_>) -> Result<Range, DecodeError> {
+    let priority = wire::priority(r.u8()?);
+    let order = read_order(r)?;
+    let start = read_anchor(r, false)?;
+    let end = read_anchor(r, true)?;
+    Ok(Range { priority, order, start, end })
+}
+
+fn put_range(it: &Range, w: &mut Encoder) -> Result<(), EncodeError> {
+    if !it.end.can_end() {
+        return Err(EncodeError::InvalidState);
+    }
+    w.u8(wire::priority_byte(it.priority));
+    w.u8(order_byte(it.order));
+    put_anchor(it.start, w)?;
+    put_anchor(it.end, w)
+}
+
+/// The ranges that a message lists. Those past [`MAX_RANGES`] are read, so that the message is known to be a right one, but not
+/// kept: the `bool` says whether there were any.
+fn read_ranges(r: &mut Decoder<'_>) -> Result<(Vec<Range>, bool), DecodeError>
+    ensures few { (ranges : _) (more : _) → result ≡ Ok (ranges, more) → length ranges ≤ 16 }
+{
+    let count = r.varint()?;
+    let mut ranges = Vec::new();
+    let mut is_more = false;
+    'ranges: for _ in 0..count {
+        let range = read_range(r)?;
+        if ranges.len() < MAX_RANGES {
+            ranges.push(range);
+        } else {
+            is_more = true;
+        }
+    }
+    Ok((ranges, is_more))
+}
+
+fn put_ranges(w: &mut Encoder, ranges: &[Range]) -> Result<(), EncodeError> {
+    w.varint(ranges.len() as u64)?;
+    for range in ranges {
+        put_range(range, w)?;
+    }
+    Ok(())
+}
+
+/// What a subscriber asks for first.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Subscribe {
+    pub id: u64,
+    pub target: Target,
+    pub track: String,
+    pub ranges: Vec<Range>,
+    /// It has more ranges than [`MAX_RANGES`], so it is refused.
+    pub is_wide: bool,
+    /// Only the header of each frame is wanted.
+    pub is_meta: bool,
+}
+
+impl Subscribe {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Subscribe, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Subscribe::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Subscribe, DecodeError> {
+        let id = r.varint()?;
+        let target = Target::read(r)?;
+        let track = String::from(r.str()?);
+        let (ranges, is_wide) = read_ranges(r)?;
+        if ranges.is_empty() {
+            return Err(DecodeError::InvalidSubscribeLocation);
+        }
+        let is_meta = r.bool()?;
+        if !r.is_empty() {
+            // `Continues ID` and `From Group` come only after an offer of Handover, which this side never makes. The draft has
+            // a publisher ignore what it can't link, so that is what a peer that sends them anyway gets.
+            let _continues = r.varint()?;
+            let _from = r.varint()?;
+        }
+        Ok(Subscribe { id, target, track, ranges, is_wide, is_meta })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        if self.ranges.is_empty() {
+            return Err(EncodeError::InvalidState);
+        }
+        let mut body = wire::begin();
+        body.varint(self.id)?;
+        self.target.put(&mut body)?;
+        body.string(&self.track)?;
+        put_ranges(&mut body, &self.ranges)?;
+        body.bool(self.is_meta);
+        wire::put(w, body)
+    }
+}
+
+/// An edit of the ranges, in this order.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub remove: Vec<u64>,
+    pub add: Vec<Range>,
+    pub is_wide: bool,
+    pub retune: Vec<Retune>,
+    /// The subscriber wants a group from here on, which the publisher may have to begin.
+    pub wanted: Option<u64>,
+}
+
+impl Update {
+    /// What it does to the ranges.
+    pub fn edit(&self) -> Edit<'_> {
+        Edit {
+            remove: self.remove.as_slice(),
+            retune: self.retune.as_slice(),
+            add: self.add.as_slice(),
+            is_wide: self.is_wide,
+        }
+    }
+
+    pub fn read(r: &mut Decoder<'_>) -> Result<Update, DecodeError> {
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Update::fields(&mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>) -> Result<Update, DecodeError> {
+        let count = r.varint()?;
+        let mut remove = Vec::new();
+        for _ in 0..count {
+            remove.push(r.varint()?);
+        }
+        let (add, is_wide) = read_ranges(r)?;
+        let count = r.varint()?;
+        let mut retune = Vec::new();
+        for _ in 0..count {
+            let id = r.varint()?;
+            let priority = wire::priority(r.u8()?);
+            let order = read_order(r)?;
+            let max_age = wire::read_millis(r)?;
+            retune.push(Retune { id, priority, order, max_age });
+        }
+        let wanted = r.varint_opt()?;
+        Ok(Update { remove, add, is_wide, retune, wanted })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(self.remove.len() as u64)?;
+        for id in self.remove.iter() {
+            body.varint(*id)?;
+        }
+        put_ranges(&mut body, &self.add)?;
+        body.varint(self.retune.len() as u64)?;
+        for it in self.retune.iter() {
+            body.varint(it.id)?;
+            body.u8(wire::priority_byte(it.priority));
+            body.u8(order_byte(it.order));
+            wire::put_millis(&mut body, it.max_age)?;
+        }
+        body.varint_opt(self.wanted)?;
+        wire::put(w, body)
+    }
+}
+
+fn read_span(r: &mut Decoder<'_>) -> Result<(u64, u64), DecodeError>
+    ensures some { (start : _) (end : _) → result ≡ Ok (start, end) → start < end }
+{
+    let start = r.varint()?;
+    let end = r.varint()?;
+    if start < end { Ok((start, end)) } else { Err(DecodeError::InvalidValue) }
+}
+
+fn put_span(w: &mut Encoder, start: u64, end: u64) -> Result<(), EncodeError> {
+    if start >= end {
+        return Err(EncodeError::InvalidState);
+    }
+    w.varint(start)?;
+    w.varint(end)
+}
+
+pub fn read_response(r: &mut Decoder<'_>) -> Result<Response, DecodeError> {
+    let kind = r.varint()?;
+    if kind == 0 || kind > 5 {
+        return Err(DecodeError::InvalidMessage(kind));
+    }
+    let mut body = wire::body(r, MAX_MESSAGE)?;
+    let read = response_fields(kind, &mut body);
+    wire::whole(&body, read)
+}
+
+fn response_fields(kind: u64, r: &mut Decoder<'_>) -> Result<Response, DecodeError> {
+    match kind {
+        1 => Ok(Response::End { group: r.varint()? }),
+        2 => {
+            let (start, end) = read_span(r)?;
+            Ok(Response::Drop { start, end })
+        }
+        3 => {
+            let (start, end) = read_span(r)?;
+            Ok(Response::Skip { start, end })
+        }
+        4 => {
+            let id = r.varint()?;
+            let start = r.varint_opt()?;
+            let edge = match r.u8()? {
+                0 => Edge::Unknown,
+                1 => Edge::Empty,
+                2 => {
+                    let group = r.varint()?;
+                    let frame = r.varint()?;
+                    let has_ended = r.bool()?;
+                    Edge::Largest { group, frame, has_ended }
+                }
+                _ => return Err(DecodeError::InvalidValue),
+            };
+            Ok(Response::Start { id, start, edge })
+        }
+        _ => {
+            let (start, end) = read_span(r)?;
+            let max_age = Duration::from_millis(r.varint()?);
+            Ok(Response::Old { start, end, max_age })
+        }
+    }
+}
+
+pub fn put_response(it: &Response, w: &mut Encoder) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    let kind = match *it {
+        Response::End { group } => {
+            body.varint(group)?;
+            1
+        }
+        Response::Drop { start, end } => {
+            put_span(&mut body, start, end)?;
+            2
+        }
+        Response::Skip { start, end } => {
+            put_span(&mut body, start, end)?;
+            3
+        }
+        Response::Start { id, start, edge } => {
+            body.varint(id)?;
+            body.varint_opt(start)?;
+            match edge {
+                Edge::Unknown => body.u8(0),
+                Edge::Empty => body.u8(1),
+                Edge::Largest { group, frame, has_ended } => {
+                    body.u8(2);
+                    body.varint(group)?;
+                    body.varint(frame)?;
+                    body.bool(has_ended);
+                }
+            }
+            4
+        }
+        Response::Old { start, end, max_age } => {
+            put_span(&mut body, start, end)?;
+            // A reader settles on it only if its own limit is no wider, so this is never more than was meant.
+            body.varint(max_age.as_secs().saturating_mul(1000).saturating_add(max_age.subsec_millis() as u64))?;
+            5
+        }
+    };
+    w.varint(kind)?;
+    wire::put(w, body)
+}

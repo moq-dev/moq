@@ -1,0 +1,4 @@
+-- What the clauses of this crate say.
+
+from native.List use length
+from RattleGenerated.Prelude use List, ℕ, ◌<◌, ◌≡◌, ◌≤◌

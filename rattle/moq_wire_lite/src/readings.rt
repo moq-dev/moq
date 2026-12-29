@@ -1,0 +1,122 @@
+//! The streams that a session reads, and how many of those the peer may have open.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The most streams of the peer that are open at once, each of which can hold a message that isn't whole. A transport allows for
+/// fewer: `moq-relay` grants another relay 100,000 each way, and everybody else less.
+pub const MAX_STREAMS: usize = 262_144;
+
+/// Whether the peer opened it.
+pub fn is_theirs(stream: u64) -> bool {
+    stream % 2 == 1
+}
+
+/// What a stream waits for, with all of it that came kept. All that wait for the same go on together, or none does.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Hold {
+    /// Who the peer is, and what it allows.
+    Session,
+    /// The host yet takes nothing that is said about this subscription.
+    Answers(u64),
+    /// Nor any of its groups.
+    Groups(u64),
+}
+
+pub trait Reads {
+    fn hold(&self) -> Option<Hold>;
+}
+
+/// What each stream is about. Those that this side opened are as many as it asks for, so only the peer's count.
+#[derive(Drop)]
+pub struct Readings<T: Drop + Reads> {
+    streams: BTreeMap<u64, T>,
+    /// Those that wait. As many as the peer likes can wait for the same, so whether it is there is only asked for one of them.
+    held: BTreeMap<Hold, BTreeSet<u64>>,
+    theirs: usize,
+    ghost few: { theirs ≤ 262144 },
+}
+
+impl<T: Drop + Reads> Readings<T> {
+    pub fn new() -> Readings<T> {
+        Readings { streams: BTreeMap::new(), held: BTreeMap::new(), theirs: 0 }
+    }
+
+    pub fn has(&self, stream: u64) -> bool {
+        self.streams.contains_key(&stream)
+    }
+
+    pub fn get(&self, stream: u64) -> Option<&T> {
+        self.streams.get(&stream)
+    }
+
+    /// What it waits for has to stay.
+    pub fn get_mut(&mut self, stream: u64) -> Option<&mut T> {
+        self.streams.get_mut(&stream)
+    }
+
+    /// False if the peer has too many open for one more.
+    pub fn insert(&mut self, stream: u64, it: T) -> bool {
+        self.remove(stream);
+        if is_theirs(stream) {
+            if self.theirs >= MAX_STREAMS {
+                return false;
+            }
+            self.theirs += 1;
+        }
+        if let Some(hold) = it.hold() {
+            let mut all = self.held.remove(&hold).unwrap_or(BTreeSet::new());
+            all.insert(stream);
+            self.held.insert(hold, all);
+        }
+        self.streams.insert(stream, it);
+        true
+    }
+
+    pub fn remove(&mut self, stream: u64) -> Option<T> {
+        let it = self.streams.remove(&stream)?;
+        if is_theirs(stream) {
+            self.theirs = self.theirs.saturating_sub(1);
+        }
+        if let Some(hold) = it.hold() {
+            if let Some(all) = self.held.get_mut(&hold) {
+                all.remove(&stream);
+                if all.is_empty() {
+                    self.held.remove(&hold);
+                }
+            }
+        }
+        Some(it)
+    }
+
+    /// All that anything waits for.
+    pub fn holds(&self) -> Vec<Hold> {
+        let mut holds = Vec::new();
+        'holds: for hold in self.held.keys() {
+            holds.push(*hold);
+        }
+        holds
+    }
+
+    /// Those that wait for this.
+    pub fn held(&self, hold: Hold) -> Vec<u64> {
+        let mut streams = Vec::new();
+        if let Some(all) = self.held.get(&hold) {
+            'all: for stream in all.iter() {
+                streams.push(*stream);
+            }
+        }
+        streams
+    }
+
+    pub fn count(&self, hold: Hold) -> usize {
+        match self.held.get(&hold) {
+            Some(all) => all.len(),
+            None => 0,
+        }
+    }
+
+    /// The first of them.
+    pub fn first(&self, hold: Hold) -> Option<u64> {
+        self.held.get(&hold)?.first().copied()
+    }
+}

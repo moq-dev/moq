@@ -1,0 +1,84 @@
+//! A relay with two peers, whose every byte the script has.
+//!
+//! Its first two bytes are the versions of the peers. Then each step takes a byte for what happens and on which stream, one for how
+//! many bytes follow, and those.
+
+use moq_wire_lite::stream::Out;
+
+use crate::world::{Op, Reply, World};
+
+/// The most steps of a script.
+const MAX_STEPS: usize = 64;
+
+/// The most that a relay says in one step.
+const MAX_OUT: usize = 256;
+
+fn write(seen: &mut Vec<u64>, kind: u64, stream: u64, code: u64) {
+    seen.push(kind);
+    seen.push(stream);
+    seen.push(code);
+}
+
+fn hear(seen: &mut Vec<u64>, world: &mut World, conn: u64) {
+    'out: for _ in 0..MAX_OUT {
+        let Reply::Out(Some(out)) = world.take(Op::Next { conn }) else { return };
+        match out {
+            Out::Open { stream } => write(seen, 1, stream, conn),
+            Out::Write { stream, bytes } => {
+                write(seen, 2, stream, bytes.len() as u64);
+                for byte in bytes.iter() {
+                    seen.push(*byte as u64);
+                }
+                world.take(Op::Wrote { conn, stream, len: bytes.len() as u64 });
+            }
+            Out::Inflate { stream, bytes, size, is_last } => {
+                write(seen, if is_last { 3 } else { 4 }, stream, size as u64);
+                world.take(Op::Wrote { conn, stream, len: bytes.len() as u64 });
+            }
+            Out::Fin { stream } => write(seen, 5, stream, conn),
+            Out::Reset { stream, code } => write(seen, 6, stream, code),
+            Out::Stop { stream, code } => write(seen, 7, stream, code),
+            Out::Tune { stream, priority } => write(seen, 8, stream, (priority as i16 + 128) as u64),
+            Out::Datagram { bytes, priority } => {
+                write(seen, 10, bytes.len() as u64, (priority as i16 + 128) as u64);
+                for byte in bytes.iter() {
+                    seen.push(*byte as u64);
+                }
+            }
+            Out::Close { code } => write(seen, 9, conn, code),
+        }
+    }
+}
+
+/// Everything that both peers hear.
+pub fn run(bytes: &[u8]) -> Vec<u64> {
+    let mut seen = Vec::new();
+    let [near, far, rest @ ..] = bytes else { return seen };
+    let mut world = World::new(1, 1 << 16, 1);
+    for version in [*near, *far] {
+        let mut versions = Vec::new();
+        versions.push(version as u64);
+        world.take(Op::Connect { versions, is_relay: false, is_client: false, cost: 1 });
+    }
+    let mut rest = rest;
+    'steps: for _ in 0..MAX_STEPS {
+        hear(&mut seen, &mut world, 0);
+        hear(&mut seen, &mut world, 1);
+        let [what, len, more @ ..] = rest else { break };
+        let (now, more) = more.split_at((*len as usize).min(more.len()));
+        rest = more;
+        let conn = (*what >> 7) as u64;
+        let stream = (*what & 15) as u64;
+        world.take(match (*what >> 4) & 7 {
+            0 => Op::Recv { conn, stream, bytes: now.to_vec(), is_end: false },
+            1 => Op::Recv { conn, stream, bytes: now.to_vec(), is_end: true },
+            2 => Op::Reset { conn, stream },
+            3 => Op::Stopped { conn, stream },
+            4 => Op::Goaway { conn, uri: String::new() },
+            5 => Op::Datagram { conn, bytes: now.to_vec() },
+            _ => Op::Advance(*len as u64 * 16),
+        });
+    }
+    seen.push(if world.close() { 1 } else { 0 });
+    seen
+}

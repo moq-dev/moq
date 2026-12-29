@@ -1,0 +1,578 @@
+//! Fetches groups with subscriptions that ask by range.
+//!
+//! A fetch has one subscription of its own, which stays open until all of its groups came, and is reset then. The groups may come
+//! in any order, but whoever waits for them goes on after the last one that it had. So one that is early is held until all below
+//! it came, or were said not to.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use fetch_coalesce::handler::{Answer, FetchHandler};
+use fetch_coalesce::span::{self, Order, Span};
+use group_cache::group::{Cut, Frame, Group, Prev, State, release_all};
+use live_track::id;
+use slab_store::store::StreamSlab;
+use track_reader::ledger::Ledger;
+
+use crate::assemble::Assembly;
+use crate::closes::Closes;
+use crate::feed::{Heard, Over};
+use crate::proven::Proven;
+use crate::range::{Anchor, Edge, Range, Response};
+
+/// The most groups of one fetch that are here, whole or not, before those below them. A publisher sends the lowest ones first since
+/// moq-lite-07, and the highest ones before that. So past this many the highest one is let go, and asked for again later.
+pub const MAX_GROUPS: usize = 256;
+
+/// The most ranges of keys that a fetch was told of, for which it waits for those between.
+const MAX_TOLD: usize = 1024;
+
+/// The most frames of a group that is fetched, which is hours of video.
+const MAX_FRAMES: usize = 1 << 20;
+
+/// What to send upstream.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// `SUBSCRIBE`.
+    Open { fetch: u64, range: Range },
+    /// `SUBSCRIBE_UPDATE`: this range instead of the first one.
+    Bound { fetch: u64, range: Range },
+    /// `SUBSCRIBE_UPDATE`: it is as urgent as that now.
+    Update { fetch: u64, id: u64, priority: i8 },
+    /// It is over, one way or the other. Nothing that still comes of it counts.
+    Reset { fetch: u64 },
+}
+
+struct Fetch {
+    number: u64,
+    range: Range,
+    end: span::End,
+    is_probe: bool,
+    /// Where it starts and stops, once the publisher said.
+    span: Option<(u64, u64)>,
+    is_bound: bool,
+    /// It asks for its keys from here on now, and for those before that and past this subscription's end earlier or later.
+    from: u64,
+    /// Where all of it stops, once the publisher said.
+    whole: Option<u64>,
+    /// There was no room for the groups from here on.
+    cut: Option<u64>,
+    told: Ledger,
+    proven: Proven,
+    coming: Vec<(Assembly, Vec<Frame>)>,
+    /// Those that are over, but not all below them.
+    held: Vec<(u64, State, Vec<Frame>)>,
+}
+
+fn range(span: Span, priority: i8) -> Range {
+    let start = match span.from {
+        span::Start::Key(0) => Anchor::None,
+        span::Start::Key(group) => Anchor::Position { group, frame: 0 },
+        span::Start::Time(t) => Anchor::Time(t),
+        span::Start::LiveBack(millis) => Anchor::Live { is_latest: millis == 0, max_age: Some(Duration::from_millis(millis)) },
+    };
+    let end = match span.end {
+        span::End::Before(group) => Anchor::Position { group, frame: 0 },
+        span::End::Latest | span::End::BeforeLatest => Anchor::None,
+    };
+    Range { priority, order: Order::Ascending, start, end }
+}
+
+fn cached(prev: id::Prev) -> Prev {
+    match prev {
+        id::Prev::First => Prev::First,
+        id::Prev::Group(key) => Prev::Group(key),
+        id::Prev::Unknown => Prev::Unknown,
+    }
+}
+
+impl Fetch {
+    fn release(self, slab: &mut StreamSlab) {
+        let Fetch { number: _, range: _, end: _, is_probe: _, span: _, is_bound: _, from: _, whole: _, cut: _, told: _, proven: _, coming, held } = self;
+        let (mut coming, mut held) = (coming, held);
+        'coming: while let Some((group, frames)) = coming.pop() {
+            group.close(slab);
+            release_all(frames, slab);
+        }
+        coming.destroy_empty();
+        'held: while let Some((_, _, frames)) = held.pop() {
+            release_all(frames, slab);
+        }
+        held.destroy_empty();
+    }
+
+    fn at(&self, key: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.coming }
+    {
+        'coming: for at in 0..self.coming.len() {
+            if self.coming[at].0.key() == key {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Where the groups end for now, as the publisher has them. `None` if it should have said, but didn't.
+    fn limit(&self, edge: Edge) -> Option<u64> {
+        let (last, after) = match edge {
+            Edge::Unknown => (None, None),
+            Edge::Empty => (Some(0), Some(0)),
+            Edge::Largest { group, .. } => (Some(group), Some(group.saturating_add(1))),
+        };
+        match self.end {
+            span::End::Before(key) => Some(match after {
+                Some(after) => key.min(after),
+                None => key,
+            }),
+            span::End::Latest => after,
+            span::End::BeforeLatest => last,
+        }
+    }
+
+    /// Lets go of what came before it was known that it lies outside of the span. Its stream may go on for as long as the track.
+    fn trim(&mut self, slab: &mut StreamSlab) {
+        let Some((from, to)) = self.span else { return };
+        let mut at = 0;
+        'coming: for _ in 0..self.coming.len() {
+            let Some((group, _)) = self.coming.get(at) else { break };
+            if from <= group.key() && group.key() < to {
+                at += 1;
+                continue;
+            }
+            let (group, frames) = self.coming.remove(at);
+            group.close(slab);
+            release_all(frames, slab);
+        }
+        let mut at = 0;
+        'held: for _ in 0..self.held.len() {
+            let Some((key, _, _)) = self.held.get(at) else { break };
+            if from <= *key && *key < to {
+                at += 1;
+                continue;
+            }
+            let (_, _, frames) = self.held.remove(at);
+            release_all(frames, slab);
+        }
+    }
+
+    /// Makes room for this group by letting go of the highest one, which may be this one.
+    fn spill(&mut self, key: u64, slab: &mut StreamSlab) {
+        let mut most = key;
+        'coming: for (group, _) in self.coming.iter() {
+            most = most.max(group.key());
+        }
+        'held: for (key, _, _) in self.held.iter() {
+            most = most.max(*key);
+        }
+        self.cut = Some(most);
+        if let Some(at) = self.at(most) {
+            let (group, frames) = self.coming.remove(at);
+            group.close(slab);
+            release_all(frames, slab);
+            return;
+        }
+        'held: for at in 0..self.held.len() {
+            if self.held[at].0 == most {
+                let (_, _, frames) = self.held.remove(at);
+                release_all(frames, slab);
+                return;
+            }
+        }
+    }
+
+    /// What it has yet to ask for, once all came that it asked for. As many keys as brought all that there was room for, or
+    /// twice as many as those that didn't.
+    fn rest(&self) -> Option<(u64, u64)> {
+        let ((from, to), whole) = (self.span?, self.whole?);
+        let start = self.cut.unwrap_or(to);
+        if self.is_probe || start >= whole {
+            return None;
+        }
+        let width = start.saturating_sub(from).max(1);
+        let width = if self.cut.is_some() { width } else { width.saturating_mul(2) };
+        Some((start, start.saturating_add(width).min(whole)))
+    }
+
+    /// The next group whose turn it is.
+    fn next(&mut self) -> Option<(u64, State, Vec<Frame>)> {
+        let (from, _) = self.span?;
+        'held: for at in 0..self.held.len() {
+            let Some((key, _, _)) = self.held.get(at) else { break };
+            if self.told.is_done(from, *key) {
+                return Some(self.held.remove(at));
+            }
+        }
+        None
+    }
+
+    fn is_over(&self) -> bool {
+        match self.span {
+            Some((from, to)) => {
+                let to = self.cut.unwrap_or(to);
+                self.is_probe || (self.held.is_empty() && self.coming.is_empty() && self.told.is_done(from, to))
+            }
+            None => false,
+        }
+    }
+}
+
+/// All fetches of one track that go to one publisher.
+pub struct Fetches {
+    /// Every group's key is one more than that of the one before it, as before moq-lite-07.
+    is_counted: bool,
+    fetches: Vec<Fetch>,
+    answers: VecDeque<(u64, Answer)>,
+    calls: VecDeque<Call>,
+    /// Those that nobody waits for any more, but which still hold something, and those whose answers may yet be in line.
+    gone: Vec<Fetch>,
+    cancelled: Vec<u64>,
+}
+
+impl Fetches {
+    pub fn new(is_counted: bool) -> Fetches {
+        Fetches { is_counted, fetches: Vec::new(), answers: VecDeque::new(), calls: VecDeque::new(), gone: Vec::new(), cancelled: Vec::new() }
+    }
+
+    /// Whether the publisher that it goes to counts its groups. That is the same for all who have the broadcast.
+    pub fn count(&mut self, is_counted: bool) {
+        self.is_counted = is_counted;
+    }
+
+    /// What to send upstream next. Take each after every call.
+    pub fn call(&mut self) -> Option<Call> {
+        self.calls.pop_front()
+    }
+
+    fn find(&self, fetch: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.fetches }
+    {
+        'fetches: for at in 0..self.fetches.len() {
+            if self.fetches[at].number == fetch {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// The publisher said this of the fetch's subscription.
+    pub fn said(&mut self, fetch: u64, said: Response, slab: &mut StreamSlab) -> Heard {
+        let Some(at) = self.find(fetch) else { return Heard::Fine };
+        let it = &mut self.fetches[at];
+        match said {
+            Response::Start { id, start, edge } => {
+                if id > 0 {
+                    // The second range is the rest of the first.
+                    return if it.is_bound { Heard::Fine } else { Heard::Violation };
+                }
+                if it.span.is_some() {
+                    return Heard::Violation;
+                }
+                let Some(limit) = it.limit(edge) else { return Heard::Violation };
+                if it.whole.is_some() {
+                    self.go_further(at, start, limit, slab);
+                    return Heard::Fine;
+                }
+                it.whole = Some(limit);
+                let from = start.unwrap_or(limit).min(limit);
+                it.span = Some((from, limit));
+                let is_known = match it.end {
+                    span::End::Before(key) => key <= limit,
+                    span::End::Latest | span::End::BeforeLatest => false,
+                };
+                if !is_known && from < limit && !it.is_probe {
+                    it.is_bound = true;
+                    it.range.start = Anchor::Position { group: from, frame: 0 };
+                    it.range.end = Anchor::Position { group: limit, frame: 0 };
+                    self.calls.push_back(Call::Bound { fetch, range: it.range });
+                }
+                let start = if from < limit { Some(from) } else { None };
+                self.answers.push_back((fetch, Answer::Resolved { start, end: Some(limit) }));
+            }
+            Response::End { group } => match it.span {
+                Some((from, to)) => {
+                    it.span = Some((from.min(group), to.min(group)));
+                    // All of the rest is past the end.
+                    if let (Some(whole), true) = (it.whole, group < to) {
+                        it.whole = Some(whole.min(group));
+                    }
+                }
+                None if it.whole.is_some() => {
+                    self.go_further(at, None, group, slab);
+                    return Heard::Fine;
+                }
+                None => {
+                    // It ended before this began.
+                    it.span = Some((group, group));
+                    self.answers.push_back((fetch, Answer::Resolved { start: None, end: Some(group) }));
+                }
+            },
+            Response::Drop { start, end } | Response::Old { start, end, .. } => {
+                it.told.mark(start, end);
+                self.answers.push_back((fetch, Answer::Gone { from: start, to: end }));
+            }
+            Response::Skip { start, end } => {
+                it.told.mark(start, end);
+                it.proven.skip(start, end);
+                self.answers.push_back((fetch, Answer::Skipped { from: start, to: end }));
+            }
+        }
+        if self.fetches[at].told.len() > MAX_TOLD {
+            self.fail(at, slab);
+            return Heard::Stop;
+        }
+        self.fetches[at].trim(slab);
+        self.go_on(at, slab);
+        Heard::Fine
+    }
+
+    pub fn open(&mut self, fetch: u64, key: u64, first: u64, slab: &mut StreamSlab) -> Heard {
+        let Some(at) = self.find(fetch) else { return Heard::Stop };
+        let it = &mut self.fetches[at];
+        if first > 0 || it.told.has(key) {
+            return Heard::Stop;
+        }
+        if let Some((from, to)) = it.span {
+            if key < from || key >= to {
+                return Heard::Stop;
+            }
+        }
+        if it.cut.is_some_and(|cut| key >= cut) {
+            return Heard::Stop;
+        }
+        if it.coming.len().saturating_add(it.held.len()) >= MAX_GROUPS {
+            it.spill(key, slab);
+            if it.cut == Some(key) {
+                return Heard::Stop;
+            }
+        }
+        it.coming.push((Assembly::new(key, 0), Vec::new()));
+        Heard::Fine
+    }
+
+    pub fn begin(&mut self, fetch: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
+        let Some(at) = self.find(fetch) else { return Heard::Stop };
+        let it = &mut self.fetches[at];
+        let Some(at) = it.at(key) else { return Heard::Stop };
+        let (group, frames) = &mut it.coming[at];
+        if frames.len() >= MAX_FRAMES || !group.begin(ts, len, inflated_size) {
+            return Heard::Violation;
+        }
+        if let Some(frame) = group.take_held() {
+            frames.push(frame);
+        }
+        Heard::Fine
+    }
+
+    pub fn bytes(&mut self, fetch: u64, key: u64, bytes: &[u8], slab: &mut StreamSlab) -> Heard {
+        let Some(at) = self.find(fetch) else { return Heard::Stop };
+        let it = &mut self.fetches[at];
+        let Some(group_at) = it.at(key) else { return Heard::Stop };
+        let (group, frames) = &mut it.coming[group_at];
+        if !group.push(bytes, slab) {
+            self.fail(at, slab);
+            return Heard::Stop;
+        }
+        if let Some(frame) = group.take_held() {
+            frames.push(frame);
+        }
+        Heard::Fine
+    }
+
+    /// A Group Stream is over.
+    pub fn done(&mut self, fetch: u64, key: u64, over: Over, closes: &mut Closes, slab: &mut StreamSlab) {
+        let Some(at) = self.find(fetch) else { return };
+        let is_counted = self.is_counted;
+        let it = &mut self.fetches[at];
+        let Some(group_at) = it.at(key) else { return };
+        let (group, frames) = it.coming.remove(group_at);
+        let is_partial = group.is_partial();
+        if over == Over::Closed && !is_partial {
+            closes.mark(key, group.frames());
+        }
+        group.close(slab);
+        let state = match over {
+            Over::Whole { end_ts } if !is_partial => {
+                let end = end_ts.max(key.saturating_add(1));
+                it.proven.group(key, end);
+                it.told.mark(key, end);
+                State::Complete { end_ts: if is_counted { None } else { Some(end_ts) } }
+            }
+            _ => {
+                it.told.mark(key, key.saturating_add(1));
+                State::Incomplete(Cut::Truncated)
+            }
+        };
+        if frames.is_empty() {
+            frames.destroy_empty();
+            self.answers.push_back((fetch, Answer::Gone { from: key, to: key.saturating_add(1) }));
+        } else {
+            it.held.push((key, state, frames));
+        }
+        self.go_on(at, slab);
+    }
+
+    /// The subscription is gone before all came.
+    pub fn failed(&mut self, fetch: u64, slab: &mut StreamSlab) {
+        let Some(at) = self.find(fetch) else { return };
+        let it = self.fetches.remove(at);
+        it.release(slab);
+        self.answers.push_back((fetch, Answer::Failed));
+    }
+
+    fn fail(&mut self, at: usize, slab: &mut StreamSlab)
+        requires { at < length self.old.fetches }
+    {
+        let it = self.fetches.remove(at);
+        self.calls.push_back(Call::Reset { fetch: it.number });
+        self.answers.push_back((it.number, Answer::Failed));
+        it.release(slab);
+    }
+
+    /// The publisher said where the part of the rest is that it was asked for.
+    fn go_further(&mut self, at: usize, start: Option<u64>, limit: u64, slab: &mut StreamSlab)
+        requires { at < length self.old.fetches }
+    {
+        let it = &mut self.fetches[at];
+        let fetch = it.number;
+        let asked = match it.end {
+            span::End::Before(key) => key,
+            span::End::Latest | span::End::BeforeLatest => limit,
+        };
+        let limit = limit.max(it.from).min(asked);
+        let from = start.unwrap_or(limit).max(it.from).min(limit);
+        // It had them, but not any more.
+        if it.from < from {
+            it.told.mark(it.from, from);
+            self.answers.push_back((fetch, Answer::Gone { from: it.from, to: from }));
+        }
+        if let (Some(whole), true) = (it.whole, limit < asked) {
+            it.whole = Some(limit);
+            self.answers.push_back((fetch, Answer::Gone { from: limit, to: whole }));
+        }
+        it.span = Some((it.from, limit));
+        self.fetches[at].trim(slab);
+        self.go_on(at, slab);
+    }
+
+    /// Hands on what is there up to the first group that isn't.
+    fn go_on(&mut self, at: usize, slab: &mut StreamSlab)
+        requires { at < length self.old.fetches }
+    {
+        let is_counted = self.is_counted;
+        let it = &mut self.fetches[at];
+        let fetch = it.number;
+        'next: for _ in 0..MAX_GROUPS {
+            let Some((key, state, frames)) = it.next() else { break };
+            let prev = if !is_counted {
+                cached(it.proven.prev(key))
+            } else {
+                match key.checked_sub(1) {
+                    Some(before) => Prev::Group(before),
+                    None => Prev::First,
+                }
+            };
+            self.answers.push_back(match Group::new(key, prev, 0, state, frames, slab) {
+                Some(group) => (fetch, Answer::Group(group)),
+                None => (fetch, Answer::Gone { from: key, to: key.saturating_add(1) }),
+            });
+        }
+        if it.is_over() {
+            if let Some((from, to)) = it.rest() {
+                (it.from, it.span, it.cut, it.is_bound) = (from, None, None, false);
+                it.end = span::End::Before(to);
+                // Some past that came already, and were let go.
+                it.told = Ledger::new();
+                it.told.mark(0, from);
+                it.range.start = Anchor::Position { group: from, frame: 0 };
+                it.range.end = Anchor::Position { group: to, frame: 0 };
+                let range = it.range;
+                self.calls.push_back(Call::Reset { fetch });
+                self.calls.push_back(Call::Open { fetch, range });
+                return;
+            }
+            let it = self.fetches.remove(at);
+            it.release(slab);
+            self.calls.push_back(Call::Reset { fetch });
+            self.answers.push_back((fetch, Answer::End));
+        }
+    }
+
+    /// Lets go of all.
+    pub fn close(self, slab: &mut StreamSlab) {
+        let Fetches { is_counted: _, fetches, answers, calls: _, gone, cancelled: _ } = self;
+        let (mut fetches, mut answers, mut gone) = (fetches, answers, gone);
+        'fetches: while let Some(it) = fetches.pop() {
+            it.release(slab);
+        }
+        fetches.destroy_empty();
+        'answers: while let Some((_, answer)) = answers.pop_front() {
+            release(answer, slab);
+        }
+        answers.destroy_empty();
+        'gone: while let Some(it) = gone.pop() {
+            it.release(slab);
+        }
+        gone.destroy_empty();
+    }
+}
+
+fn release(answer: Answer, slab: &mut StreamSlab) {
+    match answer {
+        Answer::Group(group) => group.release(slab),
+        Answer::Resolved { .. } | Answer::Skipped { .. } | Answer::Gone { .. } | Answer::End | Answer::Failed => {}
+    }
+}
+
+impl FetchHandler for Fetches {
+    fn open(&mut self, fetch: u64, span: Span, is_probe: bool, priority: i8) {
+        let range = range(span, priority);
+        self.fetches.push(Fetch {
+            number: fetch,
+            range,
+            end: span.end,
+            is_probe,
+            span: None,
+            is_bound: false,
+            from: 0,
+            whole: None,
+            cut: None,
+            told: Ledger::new(),
+            proven: Proven::new(),
+            coming: Vec::new(),
+            held: Vec::new(),
+        });
+        self.calls.push_back(Call::Open { fetch, range });
+    }
+
+    fn update(&mut self, fetch: u64, priority: i8) {
+        let Some(at) = self.find(fetch) else { return };
+        let it = &mut self.fetches[at];
+        it.range.priority = priority;
+        self.calls.push_back(Call::Update { fetch, id: if it.is_bound { 1 } else { 0 }, priority });
+    }
+
+    fn cancel(&mut self, fetch: u64) {
+        if !self.answers.is_empty() {
+            self.cancelled.push(fetch);
+        }
+        let Some(at) = self.find(fetch) else { return };
+        let it = self.fetches.remove(at);
+        self.gone.push(it);
+        self.calls.push_back(Call::Reset { fetch });
+    }
+
+    fn next(&mut self, slab: &mut StreamSlab) -> Option<(u64, Answer)> {
+        if let Some(it) = self.gone.pop() {
+            it.release(slab);
+        }
+        'answers: for _ in 0..self.answers.len() {
+            let Some((fetch, answer)) = self.answers.pop_front() else { break };
+            if !self.cancelled.contains(&fetch) {
+                return Some((fetch, answer));
+            }
+            release(answer, slab);
+        }
+        self.cancelled.clear();
+        None
+    }
+}

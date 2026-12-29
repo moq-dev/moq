@@ -1,0 +1,161 @@
+//! A Group Stream: whose group it is, then its frames. Where the stream ends, the group does.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::wire as shared;
+
+use crate::wire::{self, Version};
+
+/// The most bytes that the header has, apart from its size: three varints.
+const MAX_HEADER: usize = 27;
+
+/// What a Group Stream begins with, after its type.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The subscription that it is for.
+    pub id: u64,
+    pub group: u64,
+    /// The first frame on it. Only for moq-lite-06.
+    pub first: u64,
+}
+
+impl Header {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Header, DecodeError> {
+        let mut body = shared::body(r, MAX_HEADER)?;
+        let read = Header::fields(&mut body, version);
+        shared::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>, version: Version) -> Result<Header, DecodeError> {
+        let id = r.varint()?;
+        let group = r.varint()?;
+        let first = if version.is_last() { r.varint()? } else { 0 };
+        Ok(Header { id, group, first })
+    }
+
+    pub fn put(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(self.id)?;
+        body.varint(self.group)?;
+        if version.is_last() {
+            body.varint(self.first)?;
+        } else if self.first > 0 {
+            return Err(EncodeError::Version);
+        }
+        shared::put(w, body)
+    }
+}
+
+/// What a stream of frames has next.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Piece<'a> {
+    /// A frame of so many bytes begins, which follow.
+    Frame { len: u64 },
+    Bytes(&'a [u8]),
+}
+
+fn zigzag(delta: u64, is_back: bool) -> Option<u64> {
+    let twice = delta.checked_mul(2)?;
+    if is_back { twice.checked_sub(1) } else { Some(twice) }
+}
+
+/// The time so many ticks before or after that one.
+fn advance(ts: u64, zigzag: u64) -> Option<u64> {
+    if zigzag % 2 == 0 { ts.checked_add(zigzag / 2) } else { ts.checked_sub(zigzag / 2 + 1) }
+}
+
+/// Reads the frames of one stream. Those of moq-lite-05 and -06 have times, which have to be right but are not kept.
+#[derive(Clone, Copy, Drop, Debug)]
+pub struct Frames {
+    is_timed: bool,
+    ts: u64,
+    /// How much of the last frame is yet to come.
+    left: u64,
+}
+
+impl Frames {
+    pub fn new(version: Version) -> Frames {
+        Frames { is_timed: version.has_setup(), ts: 0, left: 0 }
+    }
+
+    /// Whether the stream may end here.
+    pub fn is_between(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Takes the next piece off `r`, or nothing at all with `None`, if it isn't all there yet.
+    pub fn next<'a>(&mut self, r: &mut Decoder<'a>) -> Result<Option<Piece<'a>>, DecodeError> {
+        if self.left > 0 {
+            let here = (r.remaining() as u64).min(self.left);
+            if here == 0 {
+                return Ok(None);
+            }
+            let bytes = r.slice(here as usize)?;
+            self.left = self.left.saturating_sub(here);
+            return Ok(Some(Piece::Bytes(bytes)));
+        }
+        let mut ahead = r.clone();
+        match self.header(&mut ahead) {
+            Ok((ts, len)) => {
+                *r = ahead;
+                self.ts = ts;
+                self.left = len;
+                Ok(Some(Piece::Frame { len }))
+            }
+            Err(DecodeError::Short) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn header(&self, r: &mut Decoder<'_>) -> Result<(u64, u64), DecodeError> {
+        let ts = if self.is_timed {
+            match advance(self.ts, r.varint()?) {
+                Some(ts) => ts,
+                None => return Err(DecodeError::BoundsExceeded),
+            }
+        } else {
+            0
+        };
+        Ok((ts, r.varint()?))
+    }
+}
+
+/// How the frames of a track go out.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Framing {
+    /// The keys and times of the track are times.
+    pub is_timed: bool,
+    /// Its frames are compressed, which no peer of these versions reads.
+    pub is_compressed: bool,
+}
+
+/// Writes the frames of one stream.
+#[derive(Clone, Copy, Drop, Debug)]
+pub struct Writer {
+    framing: Framing,
+    has_times: bool,
+    ts: u64,
+}
+
+impl Writer {
+    pub fn new(version: Version, framing: Framing) -> Writer {
+        Writer { framing, has_times: version.has_setup(), ts: 0 }
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.framing.is_compressed
+    }
+
+    /// Writes what is before the bytes of a frame, of which there are `len` once nothing is compressed. The frames of a track
+    /// without times are all at 0.
+    pub fn frame(&mut self, w: &mut Encoder, ts: u64, len: u64) -> Result<(), EncodeError> {
+        if self.has_times {
+            let ts = if self.framing.is_timed { ts } else { 0 };
+            let is_back = ts < self.ts;
+            let delta = if is_back { self.ts - ts } else { ts - self.ts };
+            let Some(zigzag) = zigzag(delta, is_back) else { return Err(EncodeError::BoundsExceeded) };
+            w.varint(zigzag)?;
+            self.ts = ts;
+        }
+        w.varint(len)
+    }
+}

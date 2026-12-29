@@ -1,0 +1,666 @@
+//! Both Announce Streams of a session, between their messages and those of the core.
+//!
+//! The core names claims, prefixes and relays. The wire numbers each: a claim by its Announce ID, a prefix by its Prefix ID, and a
+//! relay by the Route ID of the route that leads to it. Both sides count them alike, so none of the numbers is ever sent when it
+//! is assigned. Between relays, a batch of claims belongs to the relay that the ANNOUNCE_FLOOR after it names.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use kixel_net::Path;
+use kixel_route::{Broadcast, Change, Edit, Msg, NodeName};
+
+use crate::announce::{Message, Short, prefix_size};
+use crate::wire::MAX_MESSAGE;
+
+/// The most claims and routes that a peer has live here, and the bytes of their paths. Both are well above what any relay of a
+/// real mesh has, and a peer that needs more is closed.
+const MAX_LIVE: usize = 100_000;
+const MAX_PATHS: usize = 16 * 1024 * 1024;
+
+/// What the prefixes take that a peer asks for, all together: one request has to have room for them, as for `moq-net`. So it does
+/// for what one edit adds or removes.
+const MAX_ASKED: usize = MAX_MESSAGE;
+
+/// What a prefix takes in a request, at least.
+fn size(path: &Path) -> usize {
+    path.as_str().len().saturating_add(2)
+}
+
+/// Why the session closes.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Broken {
+    Violation,
+    TooMany,
+}
+
+/// Which claims are alike: between relays each is the one of a relay, and otherwise there is one for each broadcast.
+type Named = (Option<NodeName>, Broadcast);
+
+/// A prefix that one side asked the other for.
+#[derive(Clone, Drop)]
+struct Prefix {
+    path: Path,
+    is_hidden: bool,
+    /// The edit that asks for it was answered.
+    is_live: bool,
+    is_synced: bool,
+}
+
+/// What this side sends.
+#[derive(Drop)]
+struct Speaking {
+    claims: BTreeMap<Named, u64>,
+    next_claim: u64,
+    /// The claim that was announced last, for the next one to share the head of its path.
+    last: Option<(u64, Path)>,
+    routes: BTreeMap<NodeName, u64>,
+    next_route: u64,
+}
+
+/// A claim of the peer.
+#[derive(Clone, Drop)]
+struct Heard {
+    /// `None` if this side can't hold a path that long, so nobody here gets to know of the claim.
+    path: Option<Path>,
+    broadcast: Option<Broadcast>,
+    /// Whose it is, once a floor said so.
+    origin: Option<NodeName>,
+}
+
+/// What this side takes in.
+#[derive(Drop)]
+struct Listening {
+    claims: BTreeMap<u64, Heard>,
+    /// The same by name, for no two that are live have the same. Only for a session without routes.
+    names: BTreeMap<Broadcast, u64>,
+    bytes: usize,
+    next_claim: u64,
+    routes: BTreeMap<u64, NodeName>,
+    origins: BTreeMap<NodeName, u64>,
+    next_route: u64,
+    /// The claims since the last floor, each once.
+    batch: BTreeMap<u64, Change>,
+    was_answered: bool,
+}
+
+/// A session's discovery. `is_routing` is for two relays that both named themselves.
+#[derive(Drop)]
+pub struct Discovery {
+    is_routing: bool,
+    speaking: Speaking,
+    listening: Listening,
+    /// What this side asks for, and the edits that the peer has yet to answer, the first of which it knows of.
+    asked: BTreeMap<u64, Prefix>,
+    next_asked: u64,
+    edits: VecDeque<Edit>,
+    is_asking: bool,
+    /// What the peer asks for, and its edit that has yet to be answered.
+    asks: BTreeMap<u64, Prefix>,
+    next_asks: u64,
+    /// What those take that are live.
+    asks_size: usize,
+    editing: Option<Vec<u64>>,
+    /// An edit of the peer goes on in its next message.
+    is_partial: bool,
+    is_answering: bool,
+    part: (Vec<u64>, Vec<(Path, bool)>),
+    /// What the added ones of these take.
+    part_size: usize,
+}
+
+fn shared(one: &Path, other: &Path) -> u64 {
+    let mut count: u64 = 0;
+    let mut others = other.parts();
+    'parts: for part in one.parts() {
+        if others.next() != Some(part) {
+            break;
+        }
+        count = count.saturating_add(1);
+    }
+    count
+}
+
+fn wire_message(messages: &mut Vec<Message>, remove: &mut Vec<u64>, add: &mut Vec<(Path, bool)>, more: bool) {
+    messages.push(Message::Request { more, remove: std::mem::take(remove), add: std::mem::take(add) });
+}
+
+impl Discovery {
+    pub fn new(is_routing: bool) -> Discovery {
+        Discovery {
+            is_routing,
+            speaking: Speaking {
+                claims: BTreeMap::new(),
+                next_claim: 0,
+                last: None,
+                routes: BTreeMap::new(),
+                next_route: 0,
+            },
+            listening: Listening {
+                claims: BTreeMap::new(),
+                names: BTreeMap::new(),
+                bytes: 0,
+                next_claim: 0,
+                routes: BTreeMap::new(),
+                origins: BTreeMap::new(),
+                next_route: 0,
+                batch: BTreeMap::new(),
+                was_answered: false,
+            },
+            asked: BTreeMap::new(),
+            next_asked: 0,
+            edits: VecDeque::new(),
+            is_asking: false,
+            asks: BTreeMap::new(),
+            next_asks: 0,
+            asks_size: 0,
+            editing: None,
+            is_partial: false,
+            is_answering: false,
+            part: (Vec::new(), Vec::new()),
+            part_size: 0,
+        }
+    }
+
+    // ---- What this side says
+
+    /// What the core has for the peer, as it goes on this side's stream.
+    pub fn say(&mut self, msg: Msg, messages: &mut Vec<Message>) {
+        match msg {
+            Msg::Announce { changes } => {
+                for (broadcast, change) in changes {
+                    self.claim(None, broadcast, change, messages);
+                }
+            }
+            Msg::Claims { origin, changes, floor } => {
+                let Some(route) = self.speaking.routes.get(&origin).copied() else { return };
+                for (broadcast, change) in changes {
+                    self.claim(Some(origin), broadcast, change, messages);
+                }
+                messages.push(Message::Floor { route, revision: floor });
+            }
+            Msg::Route { origin, offer: Some(offer) } => {
+                if !self.speaking.routes.contains_key(&origin) {
+                    self.speaking.routes.insert(origin, self.speaking.next_route);
+                    self.speaking.next_route = self.speaking.next_route.saturating_add(1);
+                }
+                messages.push(Message::Route(offer));
+            }
+            Msg::Route { origin, offer: None } => {
+                let Some(route) = self.speaking.routes.remove(&origin) else { return };
+                // All that it leads to goes with it.
+                self.speaking.drop_all(Gone::Of(origin));
+                self.speaking.last = None;
+                messages.push(Message::RouteEnd { route });
+            }
+            Msg::Dead { hop, far } => messages.push(Message::Dead { hop, far }),
+            Msg::Ask(edit) => {
+                self.edits.push_back(edit);
+                self.ask(messages);
+            }
+            Msg::Edited => {
+                let Some(removed) = self.editing.take() else { return };
+                self.forget(removed);
+                messages.push(Message::Edited);
+            }
+            Msg::Synced(path) => {
+                'asks: for (id, prefix) in self.asks.iter_mut() {
+                    if prefix.path == path && !prefix.is_synced {
+                        prefix.is_synced = true;
+                        messages.push(Message::Synced { prefix: *id });
+                        return;
+                    }
+                }
+            }
+            // Only for a peer of a later version, or never sent at all.
+            Msg::Reach { .. } | Msg::Drain { .. } => {}
+        }
+    }
+
+    /// The peer's edit takes effect: both sides forget the claims in the prefixes that it removes.
+    fn forget(&mut self, removed: Vec<u64>) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
+        for id in removed {
+            if let Some(prefix) = self.asks.remove(&id) {
+                paths.push(prefix.path);
+            }
+        }
+        self.speaking.last = None;
+        if self.is_routing {
+            self.speaking.routes.clear();
+            self.speaking.claims.clear();
+            return;
+        }
+        self.speaking.drop_all(Gone::Within(paths.as_slice()));
+    }
+
+    /// Whether the peer asked not to hear of what is hidden, and this is.
+    fn is_hidden(&self, path: &Path) -> bool {
+        'asks: for prefix in self.asks.values() {
+            if let Some(rest) = path.strip_prefix(&prefix.path) {
+                return !prefix.is_hidden && rest.is_hidden();
+            }
+        }
+        false
+    }
+
+    fn claim(&mut self, origin: Option<NodeName>, broadcast: Broadcast, change: Change, messages: &mut Vec<Message>) {
+        let is_hidden = !self.is_routing && self.is_hidden(&broadcast.0);
+        let name = (origin, broadcast);
+        let had = self.speaking.claims.get(&name).copied();
+        let is_lost = change.is_lost();
+        match (had, change) {
+            (Some(id), Change::Live(claim)) => messages.push(Message::Update { id, claim }),
+            (None, Change::Live(claim)) => {
+                if is_hidden {
+                    return;
+                }
+                let id = self.speaking.next_claim;
+                self.speaking.next_claim = id.saturating_add(1);
+                let path = (name.1).0.clone();
+                let mut short = Short { base: 0, keep: 0, rest: path.clone() };
+                if let Some((last, base)) = &self.speaking.last {
+                    let keep = shared(base, &path);
+                    if keep > 0 {
+                        if let Some(rest) = path.skip(usize::try_from(keep).unwrap_or(usize::MAX)) {
+                            short = Short { base: id.saturating_sub(*last), keep, rest };
+                        }
+                    }
+                }
+                self.speaking.last = Some((id, path));
+                messages.push(Message::Start { path: short, identity: (name.1).1.clone(), claim });
+                self.speaking.claims.insert(name, id);
+            }
+            (Some(id), _) => {
+                self.speaking.claims.remove(&name);
+                if self.speaking.last.as_ref().is_some_and(|last| last.0 == id) {
+                    self.speaking.last = None;
+                }
+                messages.push(Message::End { id, is_lost });
+            }
+            // The peer never knew of it.
+            (None, _) => {}
+        }
+    }
+
+    /// Sends the next edit, once the one before it was answered.
+    fn ask(&mut self, messages: &mut Vec<Message>) {
+        if self.is_asking {
+            return;
+        }
+        let Some(edit) = self.edits.front() else { return };
+        self.is_asking = true;
+        let (mut remove, mut add) = (Vec::new(), Vec::new());
+        // More than a request has beside its prefixes, and than an ID takes.
+        let mut left = MAX_MESSAGE - 32;
+        for path in edit.remove.iter() {
+            let id = self.asked.iter().filter(|(_, prefix)| prefix.path == *path).map(|(id, _)| *id).max();
+            let Some(id) = id else { continue };
+            if left < 9 {
+                wire_message(messages, &mut remove, &mut add, true);
+                left = MAX_MESSAGE - 32;
+            }
+            left -= 9;
+            remove.push(id);
+        }
+        for path in edit.add.iter() {
+            let size = prefix_size(path);
+            if left < size {
+                wire_message(messages, &mut remove, &mut add, true);
+                left = MAX_MESSAGE - 32;
+            }
+            left = left.saturating_sub(size);
+            // Each reader here says for itself whether it wants what is hidden.
+            add.push((path.clone(), true));
+            let prefix = Prefix { path: path.clone(), is_hidden: true, is_live: false, is_synced: false };
+            self.asked.insert(self.next_asked, prefix);
+            self.next_asked = self.next_asked.saturating_add(1);
+        }
+        wire_message(messages, &mut remove, &mut add, false);
+    }
+
+    // ---- What the peer says
+
+    /// Takes a message off the peer's stream. What it means for the core is added to `msgs`, and what this side says at once to that
+    /// to `messages`.
+    pub fn hear(&mut self, message: Message, msgs: &mut Vec<Msg>, messages: &mut Vec<Message>) -> Result<(), Broken> {
+        let is_claim = matches!(
+            message,
+            Message::Start { .. } | Message::Update { .. } | Message::End { .. } | Message::Floor { .. }
+        );
+        let is_request = matches!(message, Message::Request { .. });
+        if (!is_claim && !self.listening.batch.is_empty()) || (!is_request && self.is_partial) {
+            return Err(Broken::Violation);
+        }
+        if !self.listening.was_answered && !is_request && message != Message::Edited {
+            return Err(Broken::Violation);
+        }
+        let is_route = matches!(
+            message,
+            Message::Route(_) | Message::RouteEnd { .. } | Message::Floor { .. } | Message::Dead { .. } | Message::Drain { .. }
+        );
+        if is_route && !self.is_routing {
+            return Err(Broken::Violation);
+        }
+        match message {
+            Message::Request { more, remove, add } => self.request(more, remove, add, msgs),
+            Message::Edited => self.answered(msgs, messages),
+            Message::Synced { prefix } => {
+                let Some(prefix) = self.asked.get_mut(&prefix) else { return Err(Broken::Violation) };
+                if !prefix.is_live || prefix.is_synced {
+                    return Err(Broken::Violation);
+                }
+                prefix.is_synced = true;
+                msgs.push(Msg::Synced(prefix.path.clone()));
+                Ok(())
+            }
+            Message::Start { path, identity, claim } => {
+                let above = claim.item.above;
+                let id = self.listening.next_claim;
+                self.listening.next_claim = id.saturating_add(1);
+                let path = self.listening.resolve(id, path)?;
+                if path.is_none() && self.is_routing {
+                    return Err(Broken::Violation);
+                }
+                let broadcast = path.clone().map(|path| (path, identity));
+                self.listening.bytes = self.listening.bytes.saturating_add(path.as_ref().map_or(0, Path::len));
+                if self.listening.claims.len() >= MAX_LIVE || self.listening.bytes > MAX_PATHS {
+                    return Err(Broken::TooMany);
+                }
+                self.listening.claims.insert(id, Heard { path, broadcast: broadcast.clone(), origin: None });
+                let Some(broadcast) = broadcast else { return Ok(()) };
+                check(&broadcast, above)?;
+                if self.is_routing {
+                    self.listening.batch.insert(id, Change::Live(claim));
+                    return Ok(());
+                }
+                if self.listening.names.insert(broadcast.clone(), id).is_some() {
+                    return Err(Broken::Violation);
+                }
+                announce(msgs, broadcast, Change::Live(claim));
+                Ok(())
+            }
+            Message::Update { id, claim } => {
+                let Some(heard) = self.listening.claims.get(&id) else { return Err(Broken::Violation) };
+                let Some(broadcast) = &heard.broadcast else { return Ok(()) };
+                check(broadcast, claim.item.above)?;
+                if self.is_routing {
+                    self.listening.batch.insert(id, Change::Live(claim));
+                } else {
+                    announce(msgs, broadcast.clone(), Change::Live(claim));
+                }
+                Ok(())
+            }
+            Message::End { id, is_lost } => {
+                let change = if is_lost { Change::Lost } else { Change::Ended };
+                if self.is_routing {
+                    if !self.listening.claims.contains_key(&id) || self.listening.batch.get(&id).is_some_and(|it| !it.is_live()) {
+                        return Err(Broken::Violation);
+                    }
+                    self.listening.batch.insert(id, change);
+                    return Ok(());
+                }
+                let Some(heard) = self.listening.forget(id) else { return Err(Broken::Violation) };
+                if let Some(broadcast) = heard.broadcast {
+                    announce(msgs, broadcast, change);
+                }
+                Ok(())
+            }
+            Message::Floor { route, revision } => {
+                let Some(origin) = self.listening.routes.get(&route).copied() else { return Err(Broken::Violation) };
+                let changes = self.listening.floor(origin)?;
+                msgs.push(Msg::Claims { origin, changes, floor: revision });
+                Ok(())
+            }
+            Message::Route(offer) => {
+                let Some(first) = offer.path.first() else { return Err(Broken::Violation) };
+                let origin = first.node;
+                if !self.listening.origins.contains_key(&origin) {
+                    if self.listening.routes.len() >= MAX_LIVE {
+                        return Err(Broken::TooMany);
+                    }
+                    let id = self.listening.next_route;
+                    self.listening.next_route = id.saturating_add(1);
+                    self.listening.routes.insert(id, origin);
+                    self.listening.origins.insert(origin, id);
+                }
+                msgs.push(Msg::Route { origin, offer: Some(offer) });
+                Ok(())
+            }
+            Message::RouteEnd { route } => {
+                let Some(origin) = self.listening.routes.remove(&route) else { return Err(Broken::Violation) };
+                self.listening.origins.remove(&origin);
+                self.listening.drop_all(Gone::Of(origin), false);
+                msgs.push(Msg::Route { origin, offer: None });
+                Ok(())
+            }
+            Message::Dead { hop, far } => {
+                msgs.push(Msg::Dead { hop, far });
+                Ok(())
+            }
+            Message::Drain { node } => {
+                msgs.push(Msg::Drain { node });
+                Ok(())
+            }
+        }
+    }
+
+    /// The peer says nothing more, so all that it announced is lost.
+    pub fn finished(&mut self) -> Vec<Msg> {
+        let mut msgs = Vec::new();
+        self.listening.batch.clear();
+        if self.is_routing {
+            'routes: for origin in self.listening.routes.values() {
+                msgs.push(Msg::Route { origin: *origin, offer: None });
+            }
+            self.listening.routes.clear();
+            self.listening.origins.clear();
+        } else {
+            'claims: for heard in self.listening.claims.values() {
+                if let Some(broadcast) = &heard.broadcast {
+                    announce(&mut msgs, broadcast.clone(), Change::Lost);
+                }
+            }
+        }
+        self.listening.drop_all(Gone::All, true);
+        msgs
+    }
+
+    fn request(&mut self, more: bool, remove: Vec<u64>, add: Vec<(Path, bool)>, msgs: &mut Vec<Msg>) -> Result<(), Broken> {
+        if self.editing.is_some() {
+            return Err(Broken::Violation);
+        }
+        let (mut remove, mut add) = (remove, add);
+        'added: for (path, _) in add.iter() {
+            self.part_size = self.part_size.saturating_add(size(path));
+        }
+        self.part.0.append(&mut remove);
+        self.part.1.append(&mut add);
+        if self.part.0.len() > MAX_ASKED || self.part_size > MAX_ASKED {
+            return Err(Broken::TooMany);
+        }
+        self.is_partial = more;
+        if more {
+            return Ok(());
+        }
+        let (remove, add) = std::mem::take(&mut self.part);
+        self.asks_size = self.asks_size.saturating_add(std::mem::replace(&mut self.part_size, 0));
+        let mut edit = Edit { remove: Vec::new(), add: Vec::new() };
+        for id in remove.iter() {
+            let Some(prefix) = self.asks.get_mut(id) else { return Err(Broken::Violation) };
+            if !prefix.is_live {
+                return Err(Broken::Violation);
+            }
+            prefix.is_live = false;
+            // Nobody waits for it any more.
+            prefix.is_synced = true;
+            self.asks_size = self.asks_size.saturating_sub(size(&prefix.path));
+            edit.remove.push(prefix.path.clone());
+        }
+        if self.asks_size > MAX_ASKED {
+            return Err(Broken::TooMany);
+        }
+        for (path, is_hidden) in add {
+            let prefix = Prefix { path: path.clone(), is_hidden, is_live: true, is_synced: false };
+            self.asks.insert(self.next_asks, prefix);
+            self.next_asks = self.next_asks.saturating_add(1);
+            edit.add.push(path);
+        }
+        // Whether any is within another is for the core to say.
+        self.editing = Some(remove);
+        msgs.push(Msg::Ask(edit));
+        Ok(())
+    }
+
+    /// The peer took this side's oldest edit.
+    fn answered(&mut self, msgs: &mut Vec<Msg>, messages: &mut Vec<Message>) -> Result<(), Broken> {
+        if !self.is_asking {
+            return Err(Broken::Violation);
+        }
+        let Some(edit) = self.edits.pop_front() else { return Err(Broken::Violation) };
+        self.is_asking = false;
+        self.listening.was_answered = true;
+        for path in edit.remove.iter() {
+            let gone = self.asked.iter().filter(|(_, prefix)| prefix.is_live && prefix.path == *path).map(|(id, _)| *id).next();
+            if let Some(gone) = gone {
+                self.asked.remove(&gone);
+            }
+        }
+        if !edit.remove.is_empty() {
+            if self.is_routing {
+                self.listening.routes.clear();
+                self.listening.origins.clear();
+                self.listening.drop_all(Gone::All, true);
+            } else {
+                // One whose path is too long lies in none that this side can name, so it stays until the peer ends it, or until
+                // there is nothing left that it could lie in.
+                let is_empty = self.asked.values().all(|prefix| !prefix.is_live);
+                self.listening.drop_all(Gone::Within(edit.remove.as_slice()), is_empty);
+            }
+        }
+        'asked: for prefix in self.asked.values_mut() {
+            prefix.is_live = true;
+        }
+        msgs.push(Msg::Edited);
+        self.ask(messages);
+        Ok(())
+    }
+}
+
+/// A claim's own prefix is no shorter than nothing.
+fn check(broadcast: &Broadcast, above: u64) -> Result<(), Broken> {
+    let depth = u64::try_from(broadcast.0.depth()).unwrap_or(u64::MAX);
+    if above > depth { Err(Broken::Violation) } else { Ok(()) }
+}
+
+fn announce(msgs: &mut Vec<Msg>, broadcast: Broadcast, change: Change) {
+    let mut changes = Vec::new();
+    changes.push((broadcast, change));
+    msgs.push(Msg::Announce { changes });
+}
+
+/// Which claims go at once.
+#[derive(Clone, Copy)]
+enum Gone<'a> {
+    /// Those of this relay.
+    Of(NodeName),
+    Within(&'a [Path]),
+    All,
+}
+
+impl Gone<'_> {
+    fn has(self, origin: Option<NodeName>, path: &Path) -> bool {
+        match self {
+            Gone::Of(node) => origin == Some(node),
+            Gone::Within(prefixes) => prefixes.iter().any(|prefix| path.has_prefix(prefix)),
+            Gone::All => true,
+        }
+    }
+}
+
+impl Speaking {
+    fn drop_all(&mut self, which: Gone<'_>) {
+        let mut gone = Vec::new();
+        'claims: for name in self.claims.keys() {
+            if which.has(name.0, &(name.1).0) {
+                gone.push(name.clone());
+            }
+        }
+        for name in gone {
+            self.claims.remove(&name);
+        }
+    }
+}
+
+impl Listening {
+    /// The whole path of a claim that is about to take the number `id`, or `None` if it is longer than any that this side holds.
+    fn resolve(&self, id: u64, path: Short) -> Result<Option<Path>, Broken> {
+        if path.base == 0 {
+            return Ok(Some(path.rest));
+        }
+        let Some(base) = id.checked_sub(path.base).and_then(|base| self.claims.get(&base)) else {
+            return Err(Broken::Violation);
+        };
+        let Some(base) = &base.path else { return Ok(None) };
+        let Ok(keep) = usize::try_from(path.keep) else { return Err(Broken::Violation) };
+        match base.head_join(keep, &path.rest) {
+            Some(path) => Ok(path.ok()),
+            None => Err(Broken::Violation),
+        }
+    }
+
+    fn forget(&mut self, id: u64) -> Option<Heard> {
+        let heard = self.claims.remove(&id)?;
+        if let Some(broadcast) = &heard.broadcast {
+            self.bytes = self.bytes.saturating_sub(broadcast.0.len());
+            self.names.remove(broadcast);
+        }
+        Some(heard)
+    }
+
+    /// `is_nameless` is for those whose path this side doesn't have.
+    fn drop_all(&mut self, which: Gone<'_>, is_nameless: bool) {
+        let mut gone = Vec::new();
+        'claims: for (id, heard) in self.claims.iter() {
+            let is_gone = match &heard.path {
+                Some(path) => which.has(heard.origin, path),
+                None => is_nameless,
+            };
+            if is_gone {
+                gone.push(*id);
+            }
+        }
+        for id in gone {
+            self.forget(id);
+        }
+    }
+
+    /// The claims of a batch, which are all `origin`'s.
+    fn floor(&mut self, origin: NodeName) -> Result<Vec<(Broadcast, Change)>, Broken> {
+        let mut changes = Vec::new();
+        let mut seen: BTreeMap<Broadcast, u64> = BTreeMap::new();
+        for (id, change) in std::mem::take(&mut self.batch) {
+            let Some(heard) = self.claims.get_mut(&id) else { return Err(Broken::Violation) };
+            let was = heard.origin;
+            if was.is_some_and(|was| was != origin) {
+                return Err(Broken::Violation);
+            }
+            heard.origin = Some(origin);
+            let Some(broadcast) = heard.broadcast.clone() else { return Err(Broken::Violation) };
+            if seen.insert(broadcast.clone(), id).is_some() {
+                return Err(Broken::Violation);
+            }
+            if !change.is_live() {
+                self.forget(id);
+                if was.is_none() {
+                    // It came and went within the batch.
+                    continue;
+                }
+            }
+            changes.push((broadcast, change));
+        }
+        Ok(changes)
+    }
+}

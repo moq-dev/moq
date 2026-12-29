@@ -1,0 +1,1226 @@
+//! Serves a subscription that asks by range, out of a track's live groups and of fetches.
+//!
+//! Each range has a [`Past`] for what is over, if it asks for any of that, and a [`TrackReader`] that begins at the live edge.
+//! Whatever they give goes out once, however many ranges want it, and a [`Ledger`] knows each key that the subscriber was told of.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use fetch_coalesce::coalesce::Coalescer;
+use fetch_coalesce::span::{self, Order, Span};
+use group_cache::group::{Cut, Frame, Group, State};
+use kio::clock::Instant;
+use live_track::id;
+use live_track::reader::Cursor;
+use live_track::ring::{self, Cause};
+use live_track::track::{self, LiveTrack};
+use slab_store::store::{SliceRef, StreamSlab};
+use track_bridge::{Ask, Desk, Line};
+use track_reader::ledger::Ledger;
+use track_reader::past::{self, Past};
+use track_reader::{End, Item, Start, Subscription, TrackReader, edge};
+
+use crate::closes::Closes;
+use crate::range::{Anchor, Edge, Edit, MAX_RANGES, Range, Ranges, Refused, Response};
+
+/// The most groups that are on their way at once. A subscriber that is slower gets those that come next as it had these.
+pub const MAX_FLOWS: usize = 32;
+
+/// The most ranges of keys that a ledger has. A track whose groups are cut leaves a gap for each that may have been before the
+/// next, and once there are so many, nobody waits for the oldest.
+const MAX_TOLD: usize = 1024;
+
+/// The most runs of keys that a range remembers to have given up. Past that it gives up what is below its lowest ones too.
+const MAX_GIVEN: usize = 256;
+
+/// The most gaps that one step names.
+const MAX_GAPS: usize = 64;
+
+/// Why a group's stream is reset.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Reset {
+    /// There may be more of it elsewhere.
+    Cut,
+    /// It took too long for a live range.
+    Old,
+    /// The publisher took it back.
+    Skipped,
+}
+
+/// The streams of one subscription, in whichever version its subscriber speaks.
+pub trait Sink {
+    /// On the stream that the subscription came on.
+    fn say(&mut self, said: Response);
+
+    /// A stream for a group, from this frame on. `None` if the subscriber allows for no more of them yet.
+    fn open(&mut self, key: u64, first: u64, priority: i8) -> Option<u64>;
+
+    /// How many bytes that stream takes for now.
+    fn room(&self, stream: u64) -> usize;
+
+    /// A frame of so many bytes begins, which follow.
+    fn frame(&mut self, stream: u64, ts: u64, len: u64, inflated_size: Option<u32>);
+
+    fn bytes(&mut self, stream: u64, bytes: &[u8]);
+
+    /// The stream is over. With `end_ts` the group is whole, and spans the time until then. Without, this is all that was asked
+    /// for, or all that the publisher gave.
+    fn finish(&mut self, stream: u64, end_ts: Option<u64>);
+
+    fn reset(&mut self, stream: u64, why: Reset);
+
+    fn tune(&mut self, stream: u64, priority: i8);
+}
+
+/// What one step did.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Did {
+    /// It got on, and there may be more to do.
+    Again,
+    /// Nothing for now.
+    Pending,
+    /// The subscriber has all, and wants no more.
+    Done,
+    /// The track can't be had. The subscriber is refused, or cut off.
+    Failed,
+}
+
+/// Where the frames of a group come from.
+enum From {
+    Held(Group),
+    Live(Cursor),
+}
+
+impl From {
+    fn release(self, slab: &mut StreamSlab) {
+        if let From::Held(group) = self {
+            group.release(slab);
+        }
+    }
+}
+
+/// One group on its way.
+struct Flow {
+    key: u64,
+    first: u64,
+    priority: i8,
+    from: From,
+    /// The next frame to write.
+    at: u64,
+    /// What is left to write of the frame before that.
+    left: VecDeque<SliceRef>,
+    last_ts: u64,
+    stream: Option<u64>,
+    /// The range that may yet say that this goes on live, where what is held was cut.
+    more: Option<u64>,
+    /// It does.
+    is_continued: bool,
+    /// The group that is known to be the next one.
+    after: Option<u64>,
+}
+
+/// What a flow did.
+#[derive(Clone, Copy, Drop)]
+enum Flowed {
+    Again,
+    Blocked,
+    /// It has all of the group.
+    Whole { end_ts: u64 },
+    /// It has all that this subscription wants of it.
+    Closed,
+    /// It has all that there is, and nobody said that this is the whole group.
+    Short,
+    Lost(Reset),
+}
+
+/// All that a frame is, wherever it is from.
+fn share(pieces: &mut VecDeque<SliceRef>, piece: &SliceRef, slab: &mut StreamSlab) -> bool {
+    match slab.slice(piece, 0, piece.len()) {
+        Some(piece) => {
+            pieces.push_back(piece);
+            true
+        }
+        None => false,
+    }
+}
+
+fn held_len(frame: &Frame) -> u64 {
+    let mut len = match &frame.payload {
+        Some(piece) => piece.len() as u64,
+        None => 0,
+    };
+    'pieces: for piece in frame.rest.iter() {
+        len = len.saturating_add(piece.len() as u64);
+    }
+    len
+}
+
+impl Flow {
+    fn release(self, slab: &mut StreamSlab) {
+        let Flow { key: _, first: _, priority: _, from, at: _, left, last_ts: _, stream: _, more: _, is_continued: _, after: _ } = self;
+        from.release(slab);
+        let mut left = left;
+        'left: while let Some(piece) = left.pop_front() {
+            slab.release(piece);
+        }
+        left.destroy_empty();
+    }
+
+    /// `stop` is the frame that it ends before, and `max_delay` how long it is still wanted once a later group came.
+    fn step<S: Sink>(
+        &mut self,
+        track: Option<&LiveTrack>,
+        stop: Option<u64>,
+        max_delay: Option<Duration>,
+        is_meta: bool,
+        desk: &mut Desk<'_>,
+        sink: &mut S,
+    ) -> Flowed {
+        let stream = match self.stream {
+            Some(stream) => stream,
+            None => {
+                let Some(stream) = sink.open(self.key, self.first, self.priority) else { return Flowed::Blocked };
+                self.stream = Some(stream);
+                stream
+            }
+        };
+        let room = sink.room(stream);
+        if room == 0 {
+            return Flowed::Blocked;
+        }
+        if let Some(mut piece) = self.left.pop_front() {
+            let bytes = desk.slab.get(&piece).unwrap_or(&[]);
+            let (now, rest) = bytes.split_at(bytes.len().min(room));
+            sink.bytes(stream, now);
+            if rest.is_empty() {
+                desk.slab.release(piece);
+            } else {
+                desk.slab.advance(&mut piece, u32::try_from(now.len()).unwrap_or(u32::MAX));
+                self.left.push_front(piece);
+            }
+            return Flowed::Again;
+        }
+        let is_through = stop.is_some_and(|stop| self.at >= stop);
+        match &mut self.from {
+            From::Held(group) => {
+                if let Some(frame) = group.frames().get(usize::try_from(self.at).unwrap_or(usize::MAX)) {
+                    if is_through {
+                        return Flowed::Closed;
+                    }
+                    sink.frame(stream, frame.ts, held_len(frame), frame.inflated_size);
+                    self.last_ts = frame.ts;
+                    self.at = self.at.saturating_add(1);
+                    if is_meta {
+                        return Flowed::Again;
+                    }
+                    let mut is_shared = true;
+                    if let Some(piece) = &frame.payload {
+                        is_shared = share(&mut self.left, piece, desk.slab);
+                    }
+                    'pieces: for piece in frame.rest.iter() {
+                        is_shared = is_shared && share(&mut self.left, piece, desk.slab);
+                    }
+                    return if is_shared { Flowed::Again } else { Flowed::Lost(Reset::Cut) };
+                }
+                if let Some(last) = group.frames().last() {
+                    self.last_ts = self.last_ts.max(last.ts);
+                }
+                match group.state() {
+                    State::Complete { end_ts } => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
+                    State::Incomplete(Cut::Declared) => if is_through { Flowed::Closed } else { Flowed::Short },
+                    State::Incomplete(Cut::Truncated) => {
+                        if self.more.is_some() {
+                            return Flowed::Blocked;
+                        }
+                        if self.is_continued {
+                            self.is_continued = false;
+                            let held = std::mem::replace(&mut self.from, From::Live(Cursor::new(self.key, self.at)));
+                            held.release(desk.slab);
+                            return Flowed::Again;
+                        }
+                        if is_through { Flowed::Closed } else { Flowed::Short }
+                    }
+                }
+            }
+            From::Live(cursor) => {
+                let Some(track) = track else { return Flowed::Lost(Reset::Cut) };
+                if is_through {
+                    // Whatever comes next is past what is wanted, unless that is the end.
+                    return match track.end_of(self.key) {
+                        Some(ring::End::Complete { end_ts }) if track.frames(self.key).is_some_and(|(_, next)| next <= self.at) => {
+                            Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) }
+                        }
+                        _ => Flowed::Closed,
+                    };
+                }
+                match track.next_frame(cursor, desk.now, max_delay) {
+                    track::Step::Frame { index, frame } => {
+                        sink.frame(stream, frame.ts, frame.payload.len() as u64, frame.inflated_size);
+                        self.last_ts = frame.ts;
+                        self.at = index.saturating_add(1);
+                        if is_meta {
+                            return Flowed::Again;
+                        }
+                        'pieces: for number in 0..usize::MAX {
+                            let Some(piece) = frame.payload.piece(number) else { break };
+                            if !share(&mut self.left, piece, desk.slab) {
+                                return Flowed::Lost(Reset::Cut);
+                            }
+                        }
+                        Flowed::Again
+                    }
+                    track::Step::End(ring::End::Complete { end_ts }) => Flowed::Whole { end_ts: end_after(self.last_ts, end_ts) },
+                    track::Step::End(ring::End::Incomplete(_)) => Flowed::Short,
+                    track::Step::Evicted { .. } => Flowed::Lost(Reset::Cut),
+                    track::Step::Skipped => Flowed::Lost(Reset::Skipped),
+                    track::Step::Stale => Flowed::Lost(Reset::Old),
+                    track::Step::Pending => Flowed::Blocked,
+                }
+            }
+        }
+    }
+}
+
+/// When a group is over whose newest frame is at `last`. If its publisher didn't say, it spans no more than it surely does.
+fn end_after(last: u64, end_ts: Option<u64>) -> u64 {
+    match end_ts {
+        Some(end_ts) => end_ts.max(last),
+        None => last.saturating_add(1),
+    }
+}
+
+/// What a range has next.
+enum Got {
+    Again,
+    Idle,
+    /// It is known where its past begins.
+    Begun { start: u64 },
+    Group(Group),
+    Live { id: id::Id, frame: u64 },
+    /// The publisher used none of these keys.
+    Skipped { prev: Option<id::Prev>, start: u64, end: u64 },
+    Dropped { start: u64, end: u64 },
+    Failed,
+}
+
+/// One range, and who reads it.
+struct Part {
+    id: u64,
+    range: Range,
+    /// The two numbers from this one on are its readers' at the coalescer.
+    waiter: u64,
+    /// The first key that it wants, the first frame of that group, and the first key that it doesn't want.
+    low: u64,
+    first: u64,
+    high: u64,
+    /// Where its past begins, if it has any, and where it goes on once that much was read.
+    back: Option<span::Start>,
+    past: Option<Past>,
+    live: Option<TrackReader>,
+    has_joined: bool,
+    /// The live edge as it was last known, which it may lose again with whoever feeds the track.
+    edge: Edge,
+    /// Where it starts, once that is known. All before that is accounted for with that alone.
+    from: Option<u64>,
+    /// What it doesn't bring, though another range may. Whoever is the last to give a key up names it.
+    given: Ledger,
+    is_said: bool,
+    is_settled: bool,
+}
+
+fn first_of(anchor: Anchor) -> (u64, u64) {
+    match anchor {
+        Anchor::Position { group, frame } | Anchor::Joined { group, frame, .. } => (group, frame),
+        Anchor::None | Anchor::Time(_) | Anchor::Live { .. } => (0, 0),
+    }
+}
+
+/// The first key after the range, and the frame that it stops before in the group ahead of that.
+fn last_of(anchor: Anchor) -> (u64, Option<u64>) {
+    match anchor {
+        Anchor::Time(t) => (t.saturating_add(1), None),
+        Anchor::Position { group, frame: 0 } => (group, None),
+        Anchor::Position { group, frame } => (group.saturating_add(1), Some(frame)),
+        Anchor::None | Anchor::Live { .. } | Anchor::Joined { .. } => (u64::MAX, None),
+    }
+}
+
+fn max_age_of(range: &Range) -> Option<Duration> {
+    match range.start {
+        Anchor::Live { max_age, .. } | Anchor::Joined { max_age, .. } => max_age,
+        Anchor::None | Anchor::Time(_) | Anchor::Position { .. } => None,
+    }
+}
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn cached(prev: group_cache::group::Prev) -> id::Prev {
+    match prev {
+        group_cache::group::Prev::First => id::Prev::First,
+        group_cache::group::Prev::Group(key) => id::Prev::Group(key),
+        group_cache::group::Prev::Unknown => id::Prev::Unknown,
+    }
+}
+
+/// Reads those of its groups that are over, from here on and up to a key.
+fn look_back(range: &Range, waiter: u64, start: span::Start, end: u64) -> Past {
+    Past::serve(waiter, Span { from: start, end: span::End::Before(end), order: range.order }, range.priority)
+}
+
+/// Reads those that are live, before this key.
+fn follow(range: &Range, waiter: u64, high: u64) -> TrackReader {
+    let want = Subscription {
+        start: Start::Latest,
+        end: if high == u64::MAX { End::None } else { End::BeforeKey(high) },
+        priority: range.priority,
+        order: range.order,
+        max_delay: max_age_of(range),
+    };
+    TrackReader::new(waiter.saturating_add(1), want)
+}
+
+impl Part {
+    /// It doesn't bring these.
+    fn give(&mut self, start: u64, end: u64) {
+        self.given.mark(start, end);
+        // Filling the first gap may only move where the first run begins.
+        'full: for _ in 0..2 {
+            if self.given.len() <= MAX_GIVEN {
+                return;
+            }
+            if let Some((start, end)) = self.given.gap(0, u64::MAX) {
+                self.given.mark(start, end);
+            }
+        }
+    }
+
+    fn new(id: u64, range: Range, waiter: u64) -> Part {
+        let (low, first) = first_of(range.start);
+        let (high, _) = last_of(range.end);
+        let back = match range.start {
+            Anchor::None => Some(span::Start::Key(0)),
+            Anchor::Time(t) => Some(span::Start::Time(t)),
+            Anchor::Position { group, .. } => Some(span::Start::Key(group)),
+            Anchor::Live { is_latest: true, .. } => None,
+            Anchor::Live { is_latest: false, max_age } | Anchor::Joined { max_age, .. } => match max_age {
+                Some(age) => Some(span::Start::LiveBack(millis(age))),
+                None => Some(span::Start::Key(low)),
+            },
+        };
+        let past = match range.start {
+            Anchor::Live { .. } | Anchor::Joined { .. } => None,
+            // All of it may be over already, and then it needs nothing live.
+            _ if high < u64::MAX => match back {
+                Some(start) => Some(look_back(&range, waiter, start, high)),
+                None => None,
+            },
+            _ => None,
+        };
+        let live = if past.is_none() { Some(follow(&range, waiter, high)) } else { None };
+        Part {
+            id,
+            range,
+            waiter,
+            low,
+            first,
+            high,
+            back,
+            past,
+            live,
+            has_joined: false,
+            edge: Edge::Unknown,
+            from: None,
+            given: Ledger::new(),
+            is_said: false,
+            is_settled: false,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.past.is_none() && self.live.is_none()
+    }
+
+    fn covers(&self, key: u64) -> bool {
+        self.low <= key && key < self.high
+    }
+
+    fn retune(&mut self, range: Range, coalescer: &mut Coalescer) {
+        self.range = range;
+        if let Some(past) = &mut self.past {
+            past.update(range.priority, range.order, coalescer);
+        }
+        if let Some(live) = &mut self.live {
+            live.update(range.priority, range.order, max_age_of(&range), coalescer);
+        }
+    }
+
+    /// The live edge is known, so all below it is the past's.
+    fn join(&mut self, latest: Option<u64>, line: &Line, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        self.has_joined = true;
+        let end = latest.unwrap_or(0).min(self.high);
+        if let Anchor::None = self.range.start {
+            if latest.is_none() {
+                self.from = Some(0);
+            }
+        }
+        let Some(start) = self.back.take() else {
+            self.from = latest;
+            return;
+        };
+        let start = match (start, edge(line)) {
+            // All from there on is young enough, so what is before needn't be looked at.
+            (span::Start::LiveBack(age), Some(live)) if self.low > 0 && live.timescale > 0 && live.ts.saturating_sub(span::ticks(age, live.timescale)) <= self.low => {
+                span::Start::Key(self.low)
+            }
+            (start, _) => start,
+        };
+        if self.low < end {
+            if let Some(before) = self.past.replace(look_back(&self.range, self.waiter, start, end)) {
+                before.close(coalescer, desk);
+            }
+        }
+    }
+
+    /// The live edge, or what it was before it was lost. A subscriber that follows it can't take a start without that.
+    fn edge_of(&self, line: Option<&Line>) -> Edge {
+        match line.map_or(Edge::Unknown, largest) {
+            Edge::Unknown => self.edge,
+            known => known,
+        }
+    }
+
+    /// Whether where it starts is up to its past, so nothing live says so.
+    fn is_open(&self) -> bool {
+        self.from.is_none() && self.past.is_some()
+    }
+
+    /// What it has next, and whether that is from its past.
+    fn step(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> (Got, bool) {
+        let is_past_first = self.range.order == Order::Ascending && self.past.is_some();
+        if !is_past_first {
+            match self.step_live(line, coalescer, desk) {
+                Got::Idle => {}
+                got => return (got, false),
+            }
+        }
+        (self.step_past(line, coalescer, desk), true)
+    }
+
+    fn step_live(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+        let (Some(line), Some(live)) = (line, &mut self.live) else { return Got::Idle };
+        match largest(line) {
+            Edge::Unknown => {}
+            known => self.edge = known,
+        }
+        // The reader joins in this same step, so both begin at one key.
+        let latest = line.live_key();
+        let item = live.poll(line, coalescer, desk);
+        if let (Some(latest), false) = (latest, self.has_joined) {
+            self.join(latest, line, coalescer, desk);
+        }
+        match item {
+            Item::Group(group) => Got::Group(group),
+            Item::Live { id, frame } => Got::Live { id, frame },
+            Item::Skipped(id) => {
+                let key = id.key();
+                Got::Skipped { prev: Some(id.prev()), start: key, end: key.saturating_add(1) }
+            }
+            Item::Dropped { start, end } => Got::Dropped { start, end },
+            Item::End => {
+                if let Some(live) = self.live.take() {
+                    live.close(coalescer, desk);
+                }
+                Got::Again
+            }
+            Item::Failed => Got::Failed,
+            Item::Pending => Got::Idle,
+            Item::Again => Got::Again,
+        }
+    }
+
+    fn step_past(&mut self, line: Option<&Line>, coalescer: &mut Coalescer, desk: &mut Desk<'_>) -> Got {
+        let Some(past) = &mut self.past else { return Got::Idle };
+        match past.poll(line.and_then(edge), coalescer, desk) {
+            past::Step::Span { start, end } => {
+                // What comes after that isn't over yet.
+                self.back = Some(span::Start::Key(end));
+                // Nothing is there, so it begins live.
+                if start < end || self.has_joined { Got::Begun { start } } else { Got::Again }
+            }
+            past::Step::Group(group) => Got::Group(group),
+            past::Step::Skipped { start, end } => Got::Skipped { prev: None, start, end },
+            past::Step::Dropped { start, end } => Got::Dropped { start, end },
+            past::Step::Refused { start, end } => Got::Dropped { start, end },
+            past::Step::Waiting => Got::Idle,
+            past::Step::Again => Got::Again,
+            past::Step::Done => {
+                if let Some(past) = self.past.take() {
+                    past.close(coalescer, desk);
+                }
+                if !self.has_joined {
+                    match self.back {
+                        Some(span::Start::Key(end)) if end >= self.high => {}
+                        _ => {
+                            if let Some(before) = self.live.replace(follow(&self.range, self.waiter, self.high)) {
+                                before.close(coalescer, desk);
+                            }
+                        }
+                    }
+                }
+                Got::Again
+            }
+        }
+    }
+
+    fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        let Part {
+            id: _,
+            range: _,
+            waiter: _,
+            low: _,
+            first: _,
+            high: _,
+            back: _,
+            past,
+            live,
+            has_joined: _,
+            edge: _,
+            from: _,
+            given: _,
+            is_said: _,
+            is_settled: _,
+        } = self;
+        if let Some(past) = past {
+            past.close(coalescer, desk);
+        }
+        if let Some(live) = live {
+            live.close(coalescer, desk);
+        }
+    }
+}
+
+/// The first frame that the ranges want of a group, and the one that they stop before, if all of them do.
+fn window(parts: &Vec<Part>, key: u64) -> (u64, Option<u64>) {
+    let mut first = None;
+    let mut stop = Some(0);
+    'parts: for part in parts.iter() {
+        if !part.covers(key) {
+            continue;
+        }
+        let from = if key == part.low { part.first } else { 0 };
+        first = Some(match first {
+            Some(first) => from.min(first),
+            None => from,
+        });
+        let to = match last_of(part.range.end) {
+            (high, frame) if key.saturating_add(1) == high => frame,
+            _ => None,
+        };
+        stop = match (stop, to) {
+            (Some(stop), Some(to)) => Some(to.max(stop)),
+            _ => None,
+        };
+    }
+    match first {
+        Some(first) => (first, stop),
+        None => (0, None),
+    }
+}
+
+/// Which keys from one up to the other no range but the one at `but` may still bring.
+fn alone(parts: &Vec<Part>, but: usize, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    let mut from = start;
+    // Each step gets past where a range, or something that it gave up, begins or ends.
+    let mut steps = 1usize;
+    'count: for part in parts.iter() {
+        steps = steps.saturating_add(part.given.len().saturating_mul(2).saturating_add(2));
+    }
+    'steps: for _ in 0..steps {
+        if from >= end {
+            break;
+        }
+        let mut to = end;
+        let mut past = None;
+        'parts: for at in 0..parts.len() {
+            let Some(part) = parts.get(at) else { break };
+            if at == but || part.is_settled || part.is_over() {
+                continue;
+            }
+            let low = part.from.unwrap_or(part.low).max(part.low);
+            if let Some((wanted, stop)) = part.given.gap(from.max(low), end.min(part.high)) {
+                if wanted > from {
+                    to = to.min(wanted);
+                } else {
+                    past = Some(stop);
+                }
+            }
+        }
+        match past {
+            Some(past) => from = past,
+            None => {
+                found.push((from, to));
+                from = to;
+            }
+        }
+    }
+    found
+}
+
+/// How long a group is still wanted once a later one came: as long as the most patient of its ranges does.
+fn patience(parts: &Vec<Part>, key: u64) -> Option<Duration> {
+    let mut most = None;
+    'parts: for part in parts.iter() {
+        if !part.covers(key) {
+            continue;
+        }
+        let age = max_age_of(&part.range)?;
+        most = Some(match most {
+            Some(most) if most > age => most,
+            _ => age,
+        });
+    }
+    most
+}
+
+/// The highest priority of those that want a group.
+fn priority(parts: &Vec<Part>, key: u64) -> Option<i8> {
+    parts.iter().filter(|part| part.covers(key)).map(|part| part.range.priority).max()
+}
+
+/// The live edge, as upstream has it.
+fn largest(line: &Line) -> Edge {
+    let Some(latest) = line.live_key() else { return Edge::Unknown };
+    let Some(group) = latest else { return Edge::Empty };
+    let frames = line.track().and_then(|track| track.frames(group)).map_or(0, |(_, next)| next);
+    let has_ended = line.track().and_then(|track| track.end_of(group)).is_some();
+    Edge::Largest { group, frame: frames.saturating_sub(1), has_ended }
+}
+
+/// Whether every live group before `end` came so long before a later one's time ran out that this is why it doesn't come.
+fn is_old(track: &LiveTrack, end: u64, max_age: Duration, now: Instant) -> bool {
+    track.key_from(end).and_then(|key| track.arrived_at(key)).is_some_and(|came| came.saturating_add(max_age) <= now)
+}
+
+/// A subscription that is served. It has to be [closed](Serving::close).
+pub struct Serving {
+    ranges: Ranges,
+    parts: Vec<Part>,
+    flows: Vec<Flow>,
+    is_meta: bool,
+    told: Ledger,
+    /// It was told where the track ends, and there it ends.
+    end: Option<u64>,
+    /// The subscriber edits no more.
+    is_final: bool,
+    is_revoked: bool,
+}
+
+impl Serving {
+    /// `is_meta` is for a subscriber that wants no payload.
+    pub fn new(is_meta: bool) -> Serving {
+        Serving {
+            ranges: Ranges::new(),
+            parts: Vec::new(),
+            flows: Vec::new(),
+            is_meta,
+            told: Ledger::new(),
+            end: None,
+            is_final: false,
+            is_revoked: false,
+        }
+    }
+
+    /// Takes what the subscriber asks for first, or an edit of that. Its readers take their numbers at the coalescer from `waiter` on.
+    pub fn edit<S: Sink>(
+        &mut self,
+        edit: Edit<'_>,
+        waiter: &mut u64,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        sink: &mut S,
+    ) -> Result<(), Refused> {
+        self.ranges.edit(&edit)?;
+        let mut at = 0;
+        'parts: for _ in 0..self.parts.len() {
+            let Some(part) = self.parts.get_mut(at) else { break };
+            match self.ranges.get(part.id) {
+                Some(range) => {
+                    if range != part.range {
+                        part.retune(range, coalescer);
+                    }
+                    at += 1;
+                }
+                None => self.parts.remove(at).close(coalescer, desk),
+            }
+        }
+        let first = self.ranges.next().saturating_sub(u64::try_from(edit.add.len()).unwrap_or(u64::MAX));
+        'added: for (id, range) in self.ranges.live() {
+            if *id >= first {
+                self.parts.push(Part::new(*id, *range, *waiter));
+                *waiter = waiter.saturating_add(2);
+            }
+        }
+        self.retire(desk, sink);
+        let parts = &self.parts;
+        'flows: for flow in self.flows.iter_mut() {
+            let priority = priority(parts, flow.key).unwrap_or(flow.priority);
+            if priority != flow.priority {
+                flow.priority = priority;
+                if let Some(stream) = flow.stream {
+                    sink.tune(stream, priority);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the groups on their way that no range wants any more, and lets none wait for a range that is gone.
+    fn retire<S: Sink>(&mut self, desk: &mut Desk<'_>, sink: &mut S) {
+        let mut at = 0;
+        'flows: for _ in 0..self.flows.len() {
+            let Some(flow) = self.flows.get_mut(at) else { break };
+            if flow.more.is_some_and(|part| self.ranges.get(part).is_none()) {
+                flow.more = None;
+            }
+            let key = flow.key;
+            if self.parts.iter().any(|part| part.covers(key)) {
+                at += 1;
+                continue;
+            }
+            let flow = self.flows.remove(at);
+            if let Some(stream) = flow.stream {
+                sink.reset(stream, Reset::Cut);
+            }
+            flow.release(desk.slab);
+            sink.say(Response::Drop { start: key, end: key.saturating_add(1) });
+        }
+        self.free(sink);
+    }
+
+    /// Names what ranges gave up, or left to others, that none wants any more.
+    fn free<S: Sink>(&mut self, sink: &mut S) {
+        'free: for (start, end) in alone(&self.parts, usize::MAX, 0, u64::MAX) {
+            'parts: for at in 0..self.parts.len() {
+                self.forgo(at, start, end, sink);
+            }
+        }
+    }
+
+    /// Says that what this range gave up of these doesn't come.
+    fn forgo<S: Sink>(&mut self, at: usize, start: u64, end: u64, sink: &mut S) {
+        let mut from = start;
+        'runs: for _ in 0..=MAX_GIVEN {
+            let Some(part) = self.parts.get(at) else { return };
+            let (to, next) = part.given.gap(from, end).unwrap_or((end, end));
+            if from < to {
+                self.name(from, to, Reset::Cut, None, sink);
+            }
+            from = next;
+            if from >= end {
+                return;
+            }
+        }
+    }
+
+    /// The subscriber may not have the track any more, so the next step fails.
+    pub fn revoke(&mut self) {
+        self.is_revoked = true;
+    }
+
+    /// The subscriber edits no more, so once it has all that it asked for, that is it.
+    pub fn finish(&mut self) {
+        self.is_final = true;
+    }
+
+    /// What it needs of the live track, if anything.
+    pub fn ask(&self) -> Option<Ask> {
+        let mut most: Option<Ask> = None;
+        'parts: for part in self.parts.iter() {
+            let Some(live) = &part.live else { continue };
+            let ask = live.ask();
+            most = Some(match most {
+                Some(most) => Ask {
+                    priority: most.priority.max(ask.priority),
+                    max_delay: match (most.max_delay, ask.max_delay) {
+                        (Some(one), Some(other)) => Some(if one > other { one } else { other }),
+                        _ => None,
+                    },
+                },
+                None => ask,
+            });
+        }
+        most
+    }
+
+    /// Its reader of this number.
+    pub fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        'parts: for part in self.parts.iter_mut() {
+            if part.waiter.saturating_add(1) == waiter {
+                return part.live.as_mut();
+            }
+        }
+        None
+    }
+
+    /// Its fetch of this number.
+    pub fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        'parts: for part in self.parts.iter_mut() {
+            if part.waiter == waiter {
+                return part.past.as_mut();
+            }
+        }
+        None
+    }
+
+    /// The subscriber wants no more of this stream.
+    pub fn stopped(&mut self, stream: u64, slab: &mut StreamSlab) {
+        'flows: for at in 0..self.flows.len() {
+            if self.flows[at].stream == Some(stream) {
+                let flow = self.flows.remove(at);
+                flow.release(slab);
+                return;
+            }
+        }
+    }
+
+    /// Takes a step with each group that is on its way, and with each range.
+    pub fn poll<S: Sink>(
+        &mut self,
+        line: Option<&Line>,
+        closes: &Closes,
+        coalescer: &mut Coalescer,
+        desk: &mut Desk<'_>,
+        sink: &mut S,
+    ) -> Did {
+        if self.is_revoked {
+            return Did::Failed;
+        }
+        let track = line.and_then(Line::track);
+        let mut is_busy = false;
+        let mut at = 0;
+        'flows: for _ in 0..self.flows.len() {
+            let Some(flow) = self.flows.get_mut(at) else { break };
+            let (_, stop) = window(&self.parts, flow.key);
+            let max_delay = patience(&self.parts, flow.key);
+            match flow.step(track, stop, max_delay, self.is_meta, desk, sink) {
+                Flowed::Blocked => at += 1,
+                Flowed::Again => {
+                    is_busy = true;
+                    at += 1;
+                }
+                over => {
+                    is_busy = true;
+                    let flow = self.flows.remove(at);
+                    self.over(flow, over, max_delay, closes, desk, sink);
+                }
+            }
+        }
+        'parts: for at in 0..MAX_RANGES {
+            if self.flows.len() >= MAX_FLOWS {
+                break;
+            }
+            let Some(part) = self.parts.get_mut(at) else { break };
+            let (got, is_past) = part.step(line, coalescer, desk);
+            match got {
+                Got::Idle => {}
+                Got::Failed => return Did::Failed,
+                got => {
+                    is_busy = true;
+                    self.take(at, got, is_past, line, desk, sink);
+                }
+            }
+        }
+        if self.settle(line, sink) {
+            is_busy = true;
+        }
+        if is_busy {
+            return Did::Again;
+        }
+        if self.is_final && self.flows.is_empty() && self.parts.iter().all(|part| part.is_settled) { Did::Done } else { Did::Pending }
+    }
+
+    // ---- What it says
+
+    fn name<S: Sink>(&mut self, start: u64, end: u64, why: Reset, max_age: Option<Duration>, sink: &mut S) {
+        'gaps: for _ in 0..MAX_GAPS {
+            let Some((start, end)) = self.told.gap(start, end) else { return };
+            self.told.mark(start, end);
+            sink.say(match (why, max_age) {
+                (Reset::Skipped, _) => Response::Skip { start, end },
+                (Reset::Old, Some(max_age)) => Response::Old { start, end, max_age },
+                _ => Response::Drop { start, end },
+            });
+        }
+    }
+
+    /// Nothing is between this group and the one before it.
+    fn pass<S: Sink>(&mut self, from: u64, prev: id::Prev, key: u64, sink: &mut S) {
+        let start = match prev {
+            id::Prev::First => 0,
+            id::Prev::Group(prev) => {
+                'flows: for flow in self.flows.iter_mut() {
+                    if flow.key == prev {
+                        // How far that one reaches is known once it is over.
+                        flow.after = Some(key);
+                        return;
+                    }
+                }
+                prev.saturating_add(1)
+            }
+            id::Prev::Unknown => return,
+        };
+        self.name(start.max(from), key, Reset::Skipped, None, sink);
+    }
+
+    fn over<S: Sink>(&mut self, flow: Flow, how: Flowed, max_age: Option<Duration>, closes: &Closes, desk: &mut Desk<'_>, sink: &mut S) {
+        let (key, after) = (flow.key, flow.after);
+        let mut end = key.saturating_add(1);
+        let how = match how {
+            // Its publisher just ended the stream there too.
+            Flowed::Short => if closes.has(key, flow.at) { Flowed::Closed } else { Flowed::Lost(Reset::Cut) },
+            how => how,
+        };
+        if let Some(stream) = flow.stream {
+            match how {
+                Flowed::Whole { end_ts } => {
+                    sink.finish(stream, Some(end_ts));
+                    self.told.mark(key, end_ts);
+                    end = end.max(end_ts);
+                }
+                Flowed::Lost(why) => {
+                    sink.reset(stream, why);
+                    // The reset may overtake the group's header, so this is where the subscriber gets to know of it for sure.
+                    let why = if why == Reset::Old && max_age.is_none() { Reset::Cut } else { why };
+                    sink.say(match (why, max_age) {
+                        (Reset::Skipped, _) => Response::Skip { start: key, end },
+                        (Reset::Old, Some(max_age)) => Response::Old { start: key, end, max_age },
+                        _ => Response::Drop { start: key, end },
+                    });
+                }
+                Flowed::Closed | Flowed::Short | Flowed::Again | Flowed::Blocked => sink.finish(stream, None),
+            }
+        }
+        flow.release(desk.slab);
+        if let Some(after) = after {
+            self.name(end, after, Reset::Skipped, None, sink);
+        }
+    }
+
+    /// Says where the range starts, before anything of it.
+    fn begin<S: Sink>(&mut self, at: usize, found: Option<u64>, line: Option<&Line>, sink: &mut S) {
+        let Some(part) = self.parts.get_mut(at) else { return };
+        if part.is_said {
+            return;
+        }
+        let Some(start) = part.from.or(found.map(|found| found.max(part.low))) else { return };
+        part.from = Some(start);
+        part.is_said = true;
+        sink.say(Response::Start { id: part.id, start: Some(start), edge: part.edge_of(line) });
+        if start > part.low {
+            // Another range may have left what is before that to this one.
+            self.free(sink);
+        }
+    }
+
+    // ---- What it gets
+
+    fn take<S: Sink>(&mut self, at: usize, got: Got, is_past: bool, line: Option<&Line>, desk: &mut Desk<'_>, sink: &mut S) {
+        let found = match &got {
+            Got::Begun { start } => Some(*start),
+            Got::Group(group) => Some(group.key()),
+            Got::Live { id, .. } => Some(id.key()),
+            Got::Skipped { start, .. } | Got::Dropped { start, .. } => Some(*start),
+            Got::Again | Got::Idle | Got::Failed => None,
+        };
+        let found = if !is_past && self.parts.get(at).is_some_and(Part::is_open) { None } else { found };
+        // A live range began with the first group there was, and what was before those that it gets was too old for it.
+        let mut old = None;
+        if let (Got::Begun { start }, Some(part)) = (&got, self.parts.get_mut(at)) {
+            let max_age = max_age_of(&part.range);
+            if part.from.is_none() && max_age.is_some() && *start > part.low {
+                let low = part.low;
+                part.from = Some(low);
+                part.give(low, *start);
+                old = Some((low, *start, max_age));
+            }
+        }
+        self.begin(at, found, line, sink);
+        if let Some((start, end, max_age)) = old {
+            'alone: for (start, end) in alone(&self.parts, at, start, end) {
+                self.name(start, end, Reset::Old, max_age, sink);
+            }
+        }
+        let Some(part) = self.parts.get(at) else {
+            if let Got::Group(group) = got {
+                group.release(desk.slab);
+            }
+            return;
+        };
+        let (number, from, high, max_age) = (part.id, part.from.unwrap_or(part.low).max(part.low), part.high, max_age_of(&part.range));
+        let mut goes_on = None;
+        match got {
+            Got::Group(group) => {
+                let (key, prev) = (group.key(), cached(group.prev()));
+                let is_cut = group.state() == State::Incomplete(Cut::Truncated);
+                if key < from || key >= high || !self.told.take(key) {
+                    group.release(desk.slab);
+                } else {
+                    self.pass(from, prev, key, sink);
+                    if is_cut {
+                        goes_on = Some(key);
+                    }
+                    self.flow(key, From::Held(group), if is_cut { Some(number) } else { None });
+                }
+            }
+            Got::Live { id, frame } => {
+                let key = id.key();
+                if self.goes_on(number, key) {
+                    return;
+                }
+                if frame == 0 && key >= from && key < high && self.told.take(key) {
+                    self.pass(from, id.prev(), key, sink);
+                    self.flow(key, From::Live(Cursor::new(key, 0)), None);
+                }
+            }
+            Got::Skipped { prev, start, end } => {
+                if let Some(prev) = prev {
+                    self.pass(from, prev, start, sink);
+                }
+                self.name(start.max(from), end.min(high), Reset::Skipped, None, sink);
+            }
+            Got::Dropped { start, end } => {
+                let is_old = match (line.and_then(Line::track), max_age) {
+                    (Some(track), Some(max_age)) => is_old(track, end, max_age, desk.now),
+                    _ => false,
+                };
+                let (start, end) = (start.max(from), end.min(high));
+                if let Some(part) = self.parts.get_mut(at) {
+                    part.give(start, end);
+                }
+                'alone: for (start, end) in alone(&self.parts, at, start, end) {
+                    self.name(start, end, if is_old { Reset::Old } else { Reset::Cut }, max_age, sink);
+                }
+            }
+            Got::Begun { .. } | Got::Again | Got::Idle | Got::Failed => {}
+        }
+        // Had there been more of a group that was cut, that would have been next.
+        'flows: for flow in self.flows.iter_mut() {
+            if flow.more == Some(number) && goes_on != Some(flow.key) {
+                flow.more = None;
+            }
+        }
+    }
+
+    fn flow(&mut self, key: u64, from: From, more: Option<u64>) {
+        let (first, _) = window(&self.parts, key);
+        let priority = priority(&self.parts, key).unwrap_or(0);
+        let from = match from {
+            From::Live(_) => From::Live(Cursor::new(key, first)),
+            held => held,
+        };
+        self.flows.push(Flow {
+            key,
+            first,
+            priority,
+            from,
+            at: first,
+            left: VecDeque::new(),
+            last_ts: key,
+            stream: None,
+            more,
+            is_continued: false,
+            after: None,
+        });
+    }
+
+    /// Whether a group that is on its way goes on with live frames.
+    fn goes_on(&mut self, number: u64, key: u64) -> bool {
+        'flows: for flow in self.flows.iter_mut() {
+            if flow.key == key && flow.more == Some(number) {
+                flow.more = None;
+                flow.is_continued = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- How it ends
+
+    /// Says where the track ends, and which groups of a range that is over never came. False if there was nothing to say.
+    fn settle<S: Sink>(&mut self, line: Option<&Line>, sink: &mut S) -> bool {
+        let track = line.and_then(Line::track);
+        let mut is_busy = false;
+        'parts: for at in 0..self.parts.len() {
+            let Some(part) = self.parts.get(at) else { break };
+            if part.is_settled || !part.is_over() {
+                continue;
+            }
+            let end = match track.and_then(LiveTrack::ended) {
+                Some(end) => end.last_key.map_or(0, |key| key.saturating_add(1)),
+                None => u64::MAX,
+            };
+            let edge = part.edge_of(line);
+            let (id, is_said, from, high) = (part.id, part.is_said, part.from.unwrap_or(part.low), part.high.min(end));
+            // One of those may yet turn out to span the next key.
+            if self.flows.iter().any(|flow| from <= flow.key && flow.key < high) {
+                continue;
+            }
+            is_busy = true;
+            if !is_said && end > 0 {
+                sink.say(Response::Start { id, start: None, edge });
+            }
+            if is_said && high < u64::MAX {
+                let mut is_left = false;
+                'alone: for (start, end) in alone(&self.parts, at, from, high) {
+                    self.name(start, end, Reset::Cut, None, sink);
+                    is_left = is_left || self.told.gap(start, end).is_some();
+                }
+                if is_left {
+                    continue;
+                }
+            }
+            if let Some(part) = self.parts.get_mut(at) {
+                if is_said && high < u64::MAX {
+                    // If the others that want these turn out not to bring them, nobody else says so.
+                    part.give(from, high);
+                }
+                part.is_said = true;
+                part.is_settled = true;
+            }
+            self.free(sink);
+        }
+        if let (None, Some(end)) = (self.end, track.and_then(LiveTrack::ended)) {
+            if self.parts.iter().any(|part| part.is_said) {
+                let group = end.last_key.map_or(0, |key| key.saturating_add(1));
+                self.end = Some(group);
+                sink.say(Response::End { group });
+                is_busy = true;
+            }
+        }
+        if self.told.len() > MAX_TOLD {
+            let from = self.parts.iter().filter_map(|part| part.from).min().unwrap_or(0);
+            if let Some((start, end)) = self.told.gap(from, u64::MAX) {
+                self.name(start, end, Reset::Cut, None, sink);
+            }
+        }
+        is_busy
+    }
+
+    /// Lets go of all.
+    pub fn close(self, coalescer: &mut Coalescer, desk: &mut Desk<'_>) {
+        let Serving { ranges: _, parts, flows, is_meta: _, told: _, end: _, is_final: _, is_revoked: _ } = self;
+        let (mut parts, mut flows) = (parts, flows);
+        'parts: while let Some(part) = parts.pop() {
+            part.close(coalescer, desk);
+        }
+        parts.destroy_empty();
+        'flows: while let Some(flow) = flows.pop() {
+            flow.release(desk.slab);
+        }
+        flows.destroy_empty();
+    }
+}

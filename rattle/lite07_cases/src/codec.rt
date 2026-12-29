@@ -1,0 +1,184 @@
+//! Every message of each version, read and written again, for the tests to compare with what `moq-net` makes of the same bytes.
+
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder, Form};
+use moq_wire_lite::range::{Edge, Response};
+use moq_wire_lite06::wire::Version;
+use moq_wire_lite06::{announce as old_announce, group as old_group, hello, subscribe as old_subscribe, track as old_track};
+use moq_wire_lite07::{announce, group, session, subscribe, track, wire};
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// One message of an Announce Stream, and the first one of those that have another one there.
+    Announce,
+    AnnounceFirst,
+    AnnounceRequest,
+    Group,
+    Subscribe,
+    SubscribeUpdate,
+    /// What a publisher says of a subscription.
+    Answer,
+    Track,
+    TrackInfo,
+    Datagrams,
+    DatagramsUpdate,
+    DatagramsInfo,
+    Fetch,
+    Setup,
+    Auth,
+    Verdict,
+    Goaway,
+    /// What a client offers without a version of its transport's, which is answered with the first one that is there.
+    Offer { version: u64 },
+}
+
+/// Messages that the version doesn't have fail too.
+#[derive(Clone, Copy, Drop)]
+enum Failed {
+    Read,
+    Written,
+}
+
+impl Failed {
+    fn read(_: DecodeError) -> Failed {
+        Failed::Read
+    }
+
+    fn written(_: EncodeError) -> Failed {
+        Failed::Written
+    }
+}
+
+fn ok<T: Drop>(read: Result<T, DecodeError>) -> Result<T, Failed> {
+    match read {
+        Ok(it) => Ok(it),
+        Err(error) => Err(Failed::read(error)),
+    }
+}
+
+fn seven(message: Message, r: &mut Decoder<'_>, w: &mut Encoder) -> Result<(), Failed> {
+    let written = match message {
+        Message::Announce => ok(announce::Message::read(r))?.put(w),
+        Message::Group => ok(group::Header::read(r))?.put(w),
+        Message::Subscribe => ok(subscribe::Subscribe::read(r))?.put(w),
+        Message::SubscribeUpdate => ok(subscribe::Update::read(r))?.put(w),
+        Message::Answer => subscribe::put_response(&ok(subscribe::read_response(r))?, w),
+        Message::Track => ok(track::Track::read(r))?.put(w),
+        Message::TrackInfo => track::put_info(&ok(track::read_info(r))?, w),
+        Message::Datagrams => ok(track::Datagrams::read(r))?.put(w),
+        Message::DatagramsUpdate => track::put_priority(w, ok(track::read_priority(r))?),
+        Message::DatagramsInfo => track::put_datagrams_info(&ok(track::read_datagrams_info(r))?, w),
+        Message::Setup => ok(session::Setup::read(r))?.put(w),
+        Message::Auth => session::put_auth(w, ok(session::read_auth(r))?.as_slice()),
+        Message::Verdict => ok(session::Verdict::read(r))?.put(w),
+        Message::Goaway => session::put_goaway(w, ok(session::read_goaway(r))?.as_str()),
+        Message::AnnounceFirst | Message::AnnounceRequest | Message::Fetch | Message::Offer { .. } => return Err(Failed::Read),
+    };
+    match written {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Failed::written(error)),
+    }
+}
+
+fn older(version: Version, message: Message, r: &mut Decoder<'_>, w: &mut Encoder) -> Result<(), Failed> {
+    let written = match message {
+        Message::Announce => ok(old_announce::Message::read(r, version))?.put(w, version),
+        Message::AnnounceFirst => ok(old_announce::Message::read_first(r, version))?.put(w, version),
+        Message::Group => ok(old_group::Header::read(r, version))?.put(w, version),
+        Message::Subscribe => ok(old_subscribe::Subscribe::read(r, version))?.put(w, version),
+        Message::SubscribeUpdate => old_subscribe::put_update(w, &ok(old_subscribe::read_update(r, version))?, version),
+        Message::Track => {
+            let (path, name) = ok(old_track::read_track(r))?;
+            old_track::put_track(w, &path, &name)
+        }
+        Message::TrackInfo => old_track::put_info(&ok(old_track::read_info(r, version))?, w, version),
+        Message::Fetch => ok(old_track::Fetch::read(r, version))?.put(w, version),
+        Message::Goaway => {
+            let uri = ok(hello::read_goaway(r))?;
+            hello::put_goaway(w, &uri)
+        }
+        Message::AnnounceRequest => {
+            let (prefix, exclude) = ok(old_announce::read_request(r, version))?;
+            let Some(exclude) = exclude else { return Err(Failed::Read) };
+            old_announce::put_request(w, &prefix, exclude, version)
+        }
+        Message::Answer => {
+            let answer = ok(old_subscribe::read_answer(r, version))?;
+            let said = match answer {
+                old_subscribe::Answer::Ok { .. } => {
+                    return match old_subscribe::put_ok(w, 0, version) {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(Failed::written(error)),
+                    };
+                },
+                old_subscribe::Answer::Start { group } => {
+                    Response::Start { id: 0, start: Some(group), edge: Edge::Unknown }
+                }
+                old_subscribe::Answer::End { group } => Response::End { group },
+                old_subscribe::Answer::Drop { start, end } => Response::Drop { start, end },
+            };
+            old_subscribe::put_response(w, &said, version)
+        }
+        Message::Setup => {
+            let (Some(node), _) = ok(hello::read_setup(r))? else { return Err(Failed::Read) };
+            hello::put_setup(w, node, 0)
+        }
+        Message::Offer { version } => match ok(hello::read_offer(r, &[version]))? {
+            Some(version) => hello::put_choice(w, version),
+            None => return Err(Failed::Read),
+        },
+        Message::Auth
+        | Message::Verdict
+        | Message::Datagrams
+        | Message::DatagramsUpdate
+        | Message::DatagramsInfo => return Err(Failed::Read),
+    };
+    match written {
+        Ok(()) => Ok(()),
+        Err(error) => Err(Failed::written(error)),
+    }
+}
+
+/// How many of these bytes one message of this version is, and what it is written as. `None` if it is refused, or not whole.
+pub fn reencode(version: u64, message: Message, bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
+    let form = if version == 7 { wire::FORM } else { Form::Quic };
+    let mut r = Decoder::new(bytes, form);
+    let mut w = Encoder::new(Vec::new(), form);
+    let done = if version == 7 { seven(message, &mut r, &mut w) } else { older(Version::new(version)?, message, &mut r, &mut w) };
+    match done {
+        Ok(()) => Some((bytes.len().saturating_sub(r.remaining()) as u64, w.finish())),
+        Err(_) => None,
+    }
+}
+
+/// The same for a script: its first bytes are the version and the message.
+pub fn run(bytes: &[u8]) -> Vec<u64> {
+    let mut seen = Vec::new();
+    let [version, message, rest @ ..] = bytes else { return seen };
+    let message = match *message {
+        0 => Message::Announce,
+        1 => Message::AnnounceFirst,
+        2 => Message::AnnounceRequest,
+        3 => Message::Group,
+        4 => Message::Subscribe,
+        5 => Message::SubscribeUpdate,
+        6 => Message::Answer,
+        7 => Message::Track,
+        8 => Message::TrackInfo,
+        9 => Message::Fetch,
+        10 => Message::Setup,
+        11 => Message::Auth,
+        12 => Message::Verdict,
+        13 => Message::Goaway,
+        14 => Message::Datagrams,
+        15 => Message::DatagramsUpdate,
+        16 => Message::DatagramsInfo,
+        other => Message::Offer { version: other as u64 % 16 },
+    };
+    if let Some((consumed, bytes)) = reencode(*version as u64, message, rest) {
+        seen.push(consumed);
+        for byte in bytes.iter() {
+            seen.push(*byte as u64);
+        }
+    }
+    seen
+}

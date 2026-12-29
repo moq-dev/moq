@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Proven ⦃this_target : ThisTarget⦄ where
+
+from Rattle.moq_wire_lite.crate.needs use
+    proven-impl-Proven-add-known-preserved-goal, proven-impl-Proven-add-returns-goal,
+    proven-impl-Proven-prev-returns-then-last-key-goal
+from Rattle.moq_wire_lite.specs use AllHold, Holds, IsPrev
+from Rattle.moq_wire_lite.types use proven-Known as Known
+from RattleGenerated.Prelude use Bool, List, [], drop, take, ℕ, inl, inr, ◌+◌, ◌++◌, ◌≡◌, ◌∷◌
+from std.Path use subst, subst⁻¹, sym
+
+mod _ (truth : ℕ → Bool) where
+  hold-more : (list : List Known) (it : Known) → AllHold truth list → Holds truth it → AllHold truth (list ++ [ it ])
+  hold-more [] it all new = (new, tt)
+  hold-more (first ∷ rest) it all new = (all.0, hold-more rest it all.1 new)
+
+  hold-less : (list : List Known) → AllHold truth list → AllHold truth (take 0 list ++ drop (0 + 1) list)
+  hold-less [] all = grind
+  hold-less (first ∷ rest) all = all.1
+
+pub proven-impl-Proven-add-known-preserved {𝓁} : proven-impl-Proven-add-known-preserved-goal {𝓁}
+proven-impl-Proven-add-known-preserved known truth all new =
+    let was = known.known.invariant truth all new in
+    let split : known.in-Some.field-0 ∷ known.borrow-next.new ≡ known.known.known-iterator =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let left : AllHold truth (known.in-Some.field-0 ∷ known.borrow-next.new) = subst⁻¹ (AllHold truth) split was.2 in
+    elim known.match-with.branch [
+      | inl way ↦
+          (subst⁻¹ (AllHold truth) way.self-known-is was.0,
+           subst⁻¹ (Holds truth) way.whole-is
+             (known.with.ensures.value way.in-Some-with.field-0 way.in-Some-with.is truth was.1 left.0),
+           left.1)
+      | inr way ↦
+          (subst⁻¹ (AllHold truth) way.self-known-is
+             (subst⁻¹ (AllHold truth) way.push.ensures.value (hold-more truth _ _ was.0 left.0)),
+           subst⁻¹ (Holds truth) way.whole-is was.1,
+           left.1)
+    ]
+
+pub proven-impl-Proven-add-returns {𝓁} : proven-impl-Proven-add-returns-goal {𝓁}
+proven-impl-Proven-add-returns known truth all new =
+    let was = known.known.invariant truth all new in
+    let kept : AllHold truth known.if-len-ge64.self-known =
+      elim known.if-len-ge64.branch [
+        | inl way ↦
+            subst⁻¹ (AllHold truth) way.self-known-is
+              (subst⁻¹ (AllHold truth) way.remove.ensures.rest (hold-less truth _ was.0))
+        | inr way ↦ subst⁻¹ (AllHold truth) way.self-known-is was.0
+      ] in
+    subst⁻¹ (λ now. AllHold truth now.known) known.end-self
+      (subst⁻¹ (AllHold truth) known.push-2.ensures.value (hold-more truth _ _ kept was.1))
+
+pub proven-impl-Proven-prev-returns-then-last-key {𝓁} : proven-impl-Proven-prev-returns-then-last-key-goal {𝓁}
+proven-impl-Proven-prev-returns-then-last-key known truth all =
+    let was = known.known.invariant truth all in
+    let split : known.in-Some.field-0.now ∷ known.borrow-next.new ≡ known.known.known-iterator =
+      grind only (known.next.ensures.value, known.in-Some.is) in
+    let left : AllHold truth (known.in-Some.field-0.now ∷ known.borrow-next.new) = subst⁻¹ (AllHold truth) split was in
+    (known.if-last-key.is,
+     λ it after before. grind only (left.0 it, after, before, known.in-Some-last.is, known.if-start-key.is, known.if-key-end.is, known.ranges-known))

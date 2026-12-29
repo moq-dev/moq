@@ -1,0 +1,33 @@
+-- What the clauses of this crate say.
+
+from native.List use length
+from Rattle.live_track.types use id-Prev as Prev
+from Rattle.moq_wire_lite.types use proven-Known as Known
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, ltb, true, ℕ, ⊤, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+
+-- ---- What a publisher proved
+--
+-- `truth` says at which keys the publisher ever has a group.
+
+abbrev pub later : Option ℕ → Option ℕ → Option ℕ
+later (Some one) (Some other) = Some (cond (ltb one other) other one)
+later (Some one) None = Some one
+later None other = other
+
+abbrev pub UpTo : ℕ → Option ℕ → Type 0
+UpTo _ None = ⊥
+UpTo key (Some last) = key ≤ last
+
+-- None of its groups is later than the last one it knows of.
+abbrev pub Holds : (truth : ℕ → Bool) → Known → Type 0
+Holds truth known = (key : ℕ) → known.start ≤ key → key < known.end → truth key ≡ true → UpTo key known.last
+
+abbrev pub AllHold : (truth : ℕ → Bool) → List Known → Type 0
+AllHold _ [] = ⊤
+AllHold truth (known ∷ rest) = Holds truth known × AllHold truth rest
+
+-- No group is between the two, and `First` has none before it at all.
+abbrev pub IsPrev : (truth : ℕ → Bool) → ℕ → Prev → Type 0
+IsPrev _ _ Prev.Unknown = ⊤
+IsPrev truth key Prev.First = (it : ℕ) → it < key → truth it ≡ false
+IsPrev truth key (Prev.Group prev) = (prev < key) × ((it : ℕ) → prev < it → it < key → truth it ≡ false)

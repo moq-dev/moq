@@ -1,0 +1,34 @@
+# Runs moq_wire_lite06 and moq_wire_lite07 on everything below it, for the tests beside it. No crate uses this one.
+deps = [
+    "fetch_coalesce",
+    "group_cache",
+    "kio",
+    "kixel_net",
+    "kixel_route",
+    "live_datagrams",
+    "live_track",
+    "moq_coding",
+    "moq_wire_lite",
+    "moq_wire_lite06",
+    "moq_wire_lite07",
+    "route_node",
+    "slab_store",
+    "track_bridge",
+    "track_reader",
+    "waiters",
+]
+
+# The Rust that `snek rs` makes of its MIR.
+[rs]
+# What safe Rust can call.
+exports = [
+    "lite07_cases::codec::reencode",
+    "lite07_cases::codec_cases",
+    "lite07_cases::talk_cases",
+    "lite07_cases::world::impl-World::close",
+    "lite07_cases::world::impl-World::new",
+    "lite07_cases::world::impl-World::take",
+]
+
+# What Rattle's interpreter runs, for the tests to compare.
+interpreted = ["lite07_cases::codec_cases", "lite07_cases::talk_cases"]

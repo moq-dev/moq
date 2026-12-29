@@ -1,0 +1,143 @@
+//! Puts the frames of a Group Stream together, as their bytes come.
+
+use group_cache::group;
+use live_track::frame::{self, Frame, MAX_FRAME_BYTES, Payload};
+use slab_store::store::{SliceRef, StreamSlab};
+
+/// The frame that is on its way.
+#[derive(Clone, Copy, Drop)]
+struct Partial {
+    ts: u64,
+    left: u32,
+    inflated_size: Option<u32>,
+}
+
+/// The most pieces that one frame comes in, as many as a live track takes. A peer that sends tinier ones wastes what holds them.
+const MAX_PIECES: usize = frame::MAX_PIECES as usize;
+
+/// One stream's frames. It holds bytes, so it has to be [closed](Assembly::close).
+pub struct Assembly {
+    key: u64,
+    /// The index of the next frame, or of the one that is on its way.
+    at: u64,
+    partial: Option<Partial>,
+    pieces: Vec<SliceRef>,
+}
+
+fn size(size: u64) -> Option<u32> {
+    if size > MAX_FRAME_BYTES as u64 { None } else { u32::try_from(size).ok() }
+}
+
+impl Assembly {
+    pub fn new(key: u64, first: u64) -> Assembly {
+        Assembly { key, at: first, partial: None, pieces: Vec::new() }
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// How many frames of the group came, with those before the first one here.
+    pub fn frames(&self) -> u64 {
+        self.at
+    }
+
+    /// A frame of `len` bytes begins. False if it is larger than any may be.
+    pub fn begin(&mut self, ts: u64, len: u64, inflated_size: Option<u64>) -> bool {
+        let Some(left) = size(len) else { return false };
+        let inflated_size = match inflated_size {
+            Some(inflated) => match size(inflated) {
+                Some(inflated) => Some(inflated),
+                None => return false,
+            },
+            None => None,
+        };
+        self.partial = Some(Partial { ts, left, inflated_size });
+        true
+    }
+
+    /// More of its bytes came. False if there is no room for them, or if they are more than it has.
+    pub fn push(&mut self, bytes: &[u8], slab: &mut StreamSlab) -> bool {
+        let Some(partial) = &mut self.partial else { return bytes.is_empty() };
+        let Ok(len) = u32::try_from(bytes.len()) else { return false };
+        if len > partial.left || self.pieces.len() >= MAX_PIECES {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        if self.pieces.is_empty() && len == partial.left {
+            // Small frames that come whole share slabs of their own.
+            if let Some(piece) = slab.append_whole(bytes) {
+                partial.left = 0;
+                self.pieces.push(piece);
+                return true;
+            }
+        }
+        let mut rest = bytes;
+        'pieces: for _ in 0..bytes.len() {
+            if rest.is_empty() {
+                break;
+            }
+            let Some(piece) = slab.append(rest) else { return false };
+            partial.left = partial.left.saturating_sub(piece.len());
+            rest = rest.split_at(rest.len().min(piece.len() as usize)).1;
+            self.pieces.push(piece);
+        }
+        rest.is_empty()
+    }
+
+    /// Whether a frame is on its way that isn't all there.
+    pub fn is_partial(&self) -> bool {
+        self.partial.is_some_and(|partial| partial.left > 0)
+    }
+
+    fn whole(&mut self) -> Option<Partial> {
+        if self.is_partial() {
+            return None;
+        }
+        let partial = self.partial.take()?;
+        self.at = self.at.saturating_add(1);
+        Some(partial)
+    }
+
+    /// The frame that is all there, for a live track.
+    pub fn take(&mut self, slab: &mut StreamSlab) -> Option<Frame> {
+        let Partial { ts, left: _, inflated_size } = self.whole()?;
+        let mut payload = Payload::new();
+        let mut is_whole = true;
+        'pieces: for piece in std::mem::take(&mut self.pieces) {
+            if let Some(piece) = payload.push(piece) {
+                slab.release(piece);
+                is_whole = false;
+            }
+        }
+        if !is_whole {
+            payload.release(slab);
+            return None;
+        }
+        Some(Frame { ts, payload, inflated_size, ext: None })
+    }
+
+    /// The same for a cache.
+    pub fn take_held(&mut self) -> Option<group::Frame> {
+        let Partial { ts, left: _, inflated_size } = self.whole()?;
+        let mut frame = group::Frame { ts, payload: None, rest: Vec::new(), inflated_size, ext: None };
+        let mut pieces = std::mem::take(&mut self.pieces);
+        if !pieces.is_empty() {
+            frame.payload = Some(pieces.remove(0));
+        }
+        frame.rest.append(&mut pieces);
+        pieces.destroy_empty();
+        Some(frame)
+    }
+
+    pub fn close(self, slab: &mut StreamSlab) {
+        let Assembly { key: _, at: _, partial: _, pieces } = self;
+        let mut pieces = pieces;
+        'pieces: while let Some(piece) = pieces.pop() {
+            slab.release(piece);
+        }
+        pieces.destroy_empty();
+    }
+}

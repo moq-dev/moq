@@ -1,0 +1,198 @@
+//! The ranges of a subscription, for each version of moq-lite that asks for groups by range.
+
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+
+/// The most ranges that one subscription has at a time. Players and relays have two or three: the live edge, what came shortly
+/// before it, and a seek. A subscription with more is reset with NOT_SUPPORTED, as the draft allows.
+pub const MAX_RANGES: usize = 16;
+
+/// Where a range starts or ends.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// The oldest group, or no end.
+    None,
+    /// The group that spans this time.
+    Time(u64),
+    /// This frame of the group that starts here. As an end, all before it.
+    Position { group: u64, frame: u64 },
+    /// The live edge: at the latest group, or else at the oldest one, without those that are older than `max_age`.
+    Live { is_latest: bool, max_age: Option<Duration> },
+    /// The live edge, by one that had all before this frame.
+    Joined { group: u64, frame: u64, max_age: Option<Duration> },
+}
+
+/// Which groups are asked for, and how urgently.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub priority: i8,
+    pub order: Order,
+    pub start: Anchor,
+    pub end: Anchor,
+}
+
+/// How a range is served from now on. Only one that joined the live edge has a `max_age`.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Retune {
+    pub id: u64,
+    pub priority: i8,
+    pub order: Order,
+    pub max_age: Option<Duration>,
+}
+
+impl Anchor {
+    /// Whether a range may end here.
+    pub fn can_end(self) -> bool {
+        match self {
+            Anchor::Live { .. } | Anchor::Joined { .. } => false,
+            Anchor::None | Anchor::Time(_) | Anchor::Position { .. } => true,
+        }
+    }
+}
+
+impl Range {
+    /// As this edit has it from now on. `None` if that sets a `max_age` for one that didn't join the live edge.
+    fn retuned(self, it: &Retune) -> Option<Range> {
+        let start = match self.start {
+            Anchor::Live { is_latest, max_age: _ } => Anchor::Live { is_latest, max_age: it.max_age },
+            Anchor::Joined { group, frame, max_age: _ } => Anchor::Joined { group, frame, max_age: it.max_age },
+            start => if it.max_age.is_some() { return None } else { start },
+        };
+        Some(Range { priority: it.priority, order: it.order, start, end: self.end })
+    }
+
+    /// Whether it goes on for as long as the track does.
+    pub fn is_live(&self) -> bool {
+        match (self.start, self.end) {
+            (Anchor::Live { .. }, _) | (_, Anchor::None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// An edit of the ranges, in this order: what goes, what is served in another way, and what comes.
+#[derive(Clone, Copy)]
+pub struct Edit<'a> {
+    pub remove: &'a [u64],
+    pub retune: &'a [Retune],
+    pub add: &'a [Range],
+    /// It adds more ranges than [`MAX_RANGES`], so it is refused.
+    pub is_wide: bool,
+}
+
+/// Why an edit wasn't taken.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It broke the protocol, so the session closes.
+    Violation,
+    /// It asks for more than this side keeps, so the stream is reset with NOT_SUPPORTED.
+    TooMany,
+}
+
+/// The ranges of a subscription that are live, each under the number that both sides count for it.
+#[derive(Clone, Drop)]
+pub struct Ranges {
+    live: Vec<(u64, Range)>,
+    next: u64,
+    ghost few: { length live ≤ 16 },
+}
+
+impl Ranges {
+    /// None yet.
+    pub fn new() -> Ranges {
+        Ranges { live: Vec::new(), next: 0 }
+    }
+
+    fn at(&self, id: u64) -> Option<usize>
+        ensures { (it : ℕ) → result ≡ Some it → it < length self.now.live }
+    {
+        'at: for it in 0..self.live.len() {
+            if self.live[it].0 == id {
+                return Some(it);
+            }
+        }
+        None
+    }
+
+    pub fn get(&self, id: u64) -> Option<Range> {
+        let it = self.at(id)?;
+        Some(self.live[it].1)
+    }
+
+    /// Those that are live, in the order that they were added.
+    pub fn live(&self) -> &[(u64, Range)]
+        ensures few { length result.now ≤ 16 }
+    {
+        self.live.as_slice()
+    }
+
+    /// The number that the next range takes.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Takes the ranges of a SUBSCRIBE, or of an edit.
+    pub fn add(&mut self, ranges: &[Range], is_wide: bool) -> Result<(), Refused> {
+        if is_wide {
+            return Err(Refused::TooMany);
+        }
+        for range in ranges {
+            if self.live.len() >= MAX_RANGES {
+                return Err(Refused::TooMany);
+            }
+            self.live.push((self.next, *range));
+            self.next = self.next.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Takes an edit: what it removes, then what it retunes, then what it adds. Once it is refused, the subscription is over.
+    pub fn edit(&mut self, edit: &Edit<'_>) -> Result<(), Refused> {
+        for id in edit.remove.iter() {
+            let Some(it) = self.at(*id) else { return Err(Refused::Violation) };
+            self.live.remove(it);
+        }
+        if edit.retune.len() > self.live.len() {
+            // One of them is there twice, or isn't live.
+            return Err(Refused::Violation);
+        }
+        let mut seen: Vec<u64> = Vec::new();
+        for retune in edit.retune.iter() {
+            if seen.contains(&retune.id) {
+                return Err(Refused::Violation);
+            }
+            seen.push(retune.id);
+            let Some(it) = self.at(retune.id) else { return Err(Refused::Violation) };
+            let Some(range) = self.live[it].1.retuned(retune) else { return Err(Refused::Violation) };
+            self.live[it].1 = range;
+        }
+        self.add(edit.add, edit.is_wide)?;
+        if self.live.is_empty() { Err(Refused::Violation) } else { Ok(()) }
+    }
+}
+
+/// What the publisher has at its live edge.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// It doesn't say, as for a range that doesn't reach it.
+    Unknown,
+    Empty,
+    /// The latest group, how many frames it had, and whether it was over.
+    Largest { group: u64, frame: u64, has_ended: bool },
+}
+
+/// What a publisher says on a Subscribe Stream.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Response {
+    /// The first group of the range `id`, or `None` if it has none.
+    Start { id: u64, start: Option<u64>, edge: Edge },
+    /// The track has no group from here on.
+    End { group: u64 },
+    /// No groups with these keys come on this subscription. They may be elsewhere.
+    Drop { start: u64, end: u64 },
+    /// The original publisher says that these keys never have a group.
+    Skip { start: u64, end: u64 },
+    /// These were too old for a live range that has this `max_age`.
+    Old { start: u64, end: u64, max_age: Duration },
+}

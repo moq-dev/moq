@@ -3,7 +3,7 @@
 #
 # - The Rust that `snek` makes of rattle/parity and each rattle/*_cases, and so of every crate there, answers what Rattle's
 #   interpreter answered, in debug and in release, and slab_store, rangemap, the live rings and the group cache also from
-#   safe Rust.
+#   safe Rust. rattle/lite07_cases is also a relay between endpoints of rs/moq-net, on every version of moq-lite that ships.
 # - The Rust that ships, in rs/kixel-net and rs/moq-net, answers the same as the port of it.
 #
 # `asan` runs the first under AddressSanitizer with its leak check instead, and `miri` some of its cases under Miri. They
@@ -20,7 +20,7 @@ case "$mode" in
         ;;
 esac
 
-crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite08_cases)
+crates=(parity live_cases cache_cases route_cases bridge_cases ietf_cases lite07_cases lite08_cases)
 snek fetch "${crates[@]}"
 # Runs Cargo in each crate. They are workspaces of their own, without the profiles of the root's .config/nextest.toml.
 translated() {

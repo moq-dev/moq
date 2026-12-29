@@ -1,0 +1,341 @@
+//! A session of whichever version its peer speaks.
+
+use kixel_net::Prefixes;
+use kixel_route::{Msg, NodeName};
+use moq_wire_lite::range::{Range, Retune};
+use moq_wire_lite::session::{DatagramsInfo, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::stream::{Out, Outbox};
+use moq_wire_lite06::hello::Hello;
+use moq_wire_lite06::peer::Peer as Older;
+use moq_wire_lite06::wire::Version;
+use moq_wire_lite07::peer::Peer as Seven;
+use moq_wire_lite07::session::{Setup, Verdict};
+
+/// What a session is for.
+#[derive(Clone, Copy, Drop)]
+pub struct How {
+    /// It exchanges routes with a peer that does too, if the version has any.
+    pub is_relay: bool,
+    /// This side dialed.
+    pub is_client: bool,
+    pub cost: u64,
+}
+
+#[derive(Drop)]
+pub enum Wire {
+    /// It has no version yet.
+    Hello { hello: Hello, me: NodeName, how: How, seed: u64 },
+    Seven(Seven),
+    Older(Older),
+}
+
+impl Wire {
+    /// With one version that is what the transport agreed on, unless that is moq-lite-01 or -02, which no transport does. With
+    /// several, or those, the peers agree on one first. `None` for a version that there isn't.
+    pub fn new(versions: Vec<u64>, me: NodeName, how: How, seed: u64) -> Option<Wire> {
+        match versions.first() {
+            Some(version) if versions.len() == 1 && *version > 2 => Wire::over(*version, me, how, seed, Outbox::new(), None),
+            Some(_) => Some(Wire::Hello { hello: Hello::new(versions, how.is_client), me, how, seed }),
+            None => None,
+        }
+    }
+
+    fn over(version: u64, me: NodeName, how: How, seed: u64, out: Outbox, hello: Option<u64>) -> Option<Wire> {
+        if version == 7 {
+            let mut setup = Setup::new();
+            setup.node = if how.is_relay { Some(me) } else { None };
+            setup.cost = Some(how.cost);
+            return Some(Wire::Seven(Seven::over(setup, out, hello)));
+        }
+        Some(Wire::Older(Older::over(Version::new(version)?, me.relay, how.cost, seed, out, hello)))
+    }
+
+    /// Whether the peer says by tokens what it allows. Only one that does also sends the headers of frames alone.
+    pub fn has_auth(&self) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(_) => true,
+            Wire::Older(_) => false,
+        }
+    }
+
+    /// Whether its peer counts the groups of a track.
+    pub fn is_counted(&self) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(_) => false,
+            Wire::Older(_) => true,
+        }
+    }
+
+    pub fn next(&mut self) -> Option<Out> {
+        match self {
+            Wire::Hello { hello, .. } => hello.next(),
+            Wire::Seven(peer) => peer.next(),
+            Wire::Older(peer) => peer.next(),
+        }
+    }
+
+    pub fn wrote(&mut self, stream: u64, len: usize) {
+        match self {
+            Wire::Hello { hello, .. } => hello.wrote(stream, len),
+            Wire::Seven(peer) => peer.wrote(stream, len),
+            Wire::Older(peer) => peer.wrote(stream, len),
+        }
+    }
+
+    pub fn event(&mut self) -> Option<Event> {
+        match self {
+            Wire::Hello { .. } => None,
+            Wire::Seven(peer) => peer.event(),
+            Wire::Older(peer) => peer.event(),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Wire::Hello { hello, .. } => hello.is_closed(),
+            Wire::Seven(peer) => peer.is_closed(),
+            Wire::Older(peer) => peer.is_closed(),
+        }
+    }
+
+    pub fn close(&mut self, fault: Fault) {
+        match self {
+            Wire::Hello { hello, .. } => hello.close(fault),
+            Wire::Seven(peer) => peer.close(fault),
+            Wire::Older(peer) => peer.close(fault),
+        }
+    }
+
+    pub fn may_announce(&self) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(peer) => peer.may_announce(),
+            Wire::Older(peer) => peer.may_announce(),
+        }
+    }
+
+    pub fn say(&mut self, msg: Msg) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.say(msg),
+            Wire::Older(peer) => peer.say(msg),
+        }
+    }
+
+    pub fn present(&mut self, token: &[u8]) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => {
+                peer.present(token);
+            }
+            Wire::Older(_) => {}
+        }
+    }
+
+    /// Answers a token with what it allows its holder to publish, and to subscribe to.
+    pub fn verdict(&mut self, stream: u64, granted: Option<(Prefixes, Prefixes)>) {
+        let verdict = match granted {
+            Some((publish, subscribe)) => Verdict::Granted { publish, subscribe, expires: None },
+            None => Verdict::Refused { code: Fault::UNAUTHORIZED, reason: String::new() },
+        };
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.verdict(stream, &verdict),
+            Wire::Older(_) => {}
+        }
+    }
+
+    pub fn goaway(&mut self, uri: &str) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.goaway(uri),
+            Wire::Older(peer) => peer.goaway(uri),
+        }
+    }
+
+    pub fn subscribe(&mut self, wanted: &Wanted, range: Range, info: Option<&TrackInfo>) -> u64 {
+        match self {
+            Wire::Hello { .. } => 0,
+            Wire::Seven(peer) => peer.subscribe(wanted, range, info),
+            Wire::Older(peer) => peer.subscribe(wanted, range, info),
+        }
+    }
+
+    pub fn track(&mut self, wanted: &Wanted) -> u64 {
+        match self {
+            Wire::Hello { .. } => 0,
+            Wire::Seven(peer) => peer.track(wanted),
+            Wire::Older(peer) => peer.track(wanted),
+        }
+    }
+
+    /// `None` if the version has no datagram tracks.
+    pub fn datagrams(&mut self, wanted: &Wanted, priority: i8) -> Option<u64> {
+        match self {
+            Wire::Hello { .. } => None,
+            Wire::Seven(peer) => Some(peer.datagrams(wanted, priority)),
+            Wire::Older(_) => None,
+        }
+    }
+
+    pub fn prioritize(&mut self, sub: u64, priority: i8) {
+        if let Wire::Seven(peer) = self {
+            peer.prioritize(sub, priority);
+        }
+    }
+
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo) {
+        if let Wire::Seven(peer) = self {
+            peer.describe_datagrams(request, info);
+        }
+    }
+
+    pub fn may_datagram(&self) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(peer) => peer.may_datagram(),
+            Wire::Older(_) => false,
+        }
+    }
+
+    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8]) {
+        if let Wire::Seven(peer) = self {
+            peer.datagram(request, ts, payload);
+        }
+    }
+
+    pub fn recv_datagram<H: Host>(&mut self, bytes: &[u8], host: &mut H) {
+        if let Wire::Seven(peer) = self {
+            peer.recv_datagram(bytes, host);
+        }
+    }
+
+    pub fn retune(&mut self, sub: u64, retune: Retune) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.retune(sub, retune),
+            Wire::Older(peer) => peer.retune(sub, retune),
+        }
+    }
+
+    /// Asks for a group from this key on. Only moq-lite-07 has a way to.
+    pub fn refresh(&mut self, sub: u64, key: u64) {
+        if let Wire::Seven(peer) = self {
+            peer.refresh(sub, key);
+        }
+    }
+
+    pub fn bound(&mut self, sub: u64, range: Range) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.bound(sub, range),
+            Wire::Older(peer) => peer.bound(sub, range),
+        }
+    }
+
+    pub fn unsubscribe(&mut self, sub: u64) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.unsubscribe(sub),
+            Wire::Older(peer) => peer.unsubscribe(sub),
+        }
+    }
+
+    pub fn describe(&mut self, request: u64, info: &TrackInfo) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.describe(request, info),
+            Wire::Older(peer) => peer.describe(request, info),
+        }
+    }
+
+    pub fn may_answer(&self, request: u64) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(peer) => peer.may_answer(request),
+            Wire::Older(peer) => peer.may_answer(request),
+        }
+    }
+
+    pub fn is_framed(&self, request: u64) -> bool {
+        match self {
+            Wire::Hello { .. } => false,
+            Wire::Seven(peer) => peer.is_framed(request),
+            Wire::Older(peer) => peer.is_framed(request),
+        }
+    }
+
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.frame_as(request, info, is_meta),
+            Wire::Older(peer) => peer.frame_as(request, info),
+        }
+    }
+
+    pub fn finish(&mut self, request: u64) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.finish(request),
+            Wire::Older(peer) => peer.finish(request),
+        }
+    }
+
+    pub fn refuse(&mut self, request: u64, why: Refusal) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.refuse(request, why),
+            Wire::Older(peer) => peer.refuse(request, why),
+        }
+    }
+
+    pub fn wants(&self, stream: u64) -> bool {
+        match self {
+            Wire::Hello { hello, .. } => hello.wants(stream),
+            Wire::Seven(peer) => peer.wants(stream),
+            Wire::Older(peer) => peer.wants(stream),
+        }
+    }
+
+    pub fn recv<H: Host>(&mut self, stream: u64, bytes: &[u8], is_end: bool, host: &mut H) {
+        match self {
+            Wire::Hello { hello, me, how, seed } => {
+                let Some(version) = hello.recv(stream, bytes, is_end) else { return };
+                let (me, how, seed) = (*me, *how, *seed);
+                let hello = std::mem::replace(hello, Hello::new(Vec::new(), false));
+                let (out, stream) = hello.finish();
+                if let Some(wire) = Wire::over(version, me, how, seed, out, Some(stream)) {
+                    *self = wire;
+                }
+            }
+            Wire::Seven(peer) => peer.recv(stream, bytes, is_end, host),
+            Wire::Older(peer) => peer.recv(stream, bytes, is_end, host),
+        }
+    }
+
+    pub fn resume<H: Host>(&mut self, host: &mut H) {
+        match self {
+            Wire::Hello { .. } => {}
+            Wire::Seven(peer) => peer.resume(host),
+            Wire::Older(peer) => peer.resume(host),
+        }
+    }
+
+    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+        match self {
+            Wire::Hello { hello, .. } => hello.close(Fault::Violation),
+            Wire::Seven(peer) => peer.reset(stream, host),
+            Wire::Older(peer) => peer.reset(stream, host),
+        }
+    }
+
+    pub fn stopped(&mut self, stream: u64) {
+        match self {
+            Wire::Hello { hello, .. } => hello.close(Fault::Violation),
+            Wire::Seven(peer) => peer.stopped(stream),
+            Wire::Older(peer) => peer.stopped(stream),
+        }
+    }
+}

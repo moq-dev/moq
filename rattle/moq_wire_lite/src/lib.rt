@@ -1,0 +1,19 @@
+//! What moq-lite before version 8 has in common, on top of a core that knows only live tracks and fetches.
+//!
+//! No version's wire format is here, so that each has all of this: which ranges a subscription has, how each is served, how what
+//! the core asks for becomes a subscription of its own, and what a session hears and sends.
+
+#![total]
+#![never_panics]
+
+pub mod assemble;
+pub mod closes;
+pub mod feed;
+pub mod fetch;
+pub mod proven;
+pub mod range;
+pub mod readings;
+pub mod serve;
+pub mod session;
+pub mod stream;
+pub mod wire;

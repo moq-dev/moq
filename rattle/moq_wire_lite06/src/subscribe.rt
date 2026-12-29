@@ -1,0 +1,262 @@
+//! A subscription, each of which has one range, and what its publisher says of it.
+
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+use kixel_net::Path;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::range::{Anchor, Range, Response};
+use moq_wire_lite::wire as shared;
+
+use crate::wire::{self, Version};
+
+/// Which groups a subscription is for, and how urgently.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub priority: i8,
+    /// Groups that are older than this needn't come.
+    pub max_age: Option<Duration>,
+    /// The first group and its first frame. `None` for what the version takes that to be.
+    pub start: Option<(u64, u64)>,
+    /// The last group, and its last frame, if not all of it is wanted.
+    pub end: Option<(u64, Option<u64>)>,
+}
+
+impl Bounds {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Bounds, DecodeError> {
+        let priority = shared::priority(r.u8()?);
+        if !version.has_update() {
+            return Ok(Bounds { priority, max_age: None, start: None, end: None });
+        }
+        wire::skip_order(r, version)?;
+        let max_age = wire::read_millis(r)?;
+        let start = if version.is_last() { Some(r.varint()?) } else { r.varint_opt()? };
+        let end = r.varint_opt()?;
+        let (first, last) = if version.is_last() { (r.varint()?, r.varint_opt()?) } else { (0, None) };
+        let start = match start {
+            Some(0) if version.is_last() && first == 0 => None,
+            Some(group) => Some((group, first)),
+            None => None,
+        };
+        let end = match end {
+            Some(group) => Some((group, last)),
+            None => if last.is_some() { return Err(DecodeError::InvalidValue) } else { None },
+        };
+        Ok(Bounds { priority, max_age, start, end })
+    }
+
+    pub fn put(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        w.u8(shared::priority_byte(self.priority));
+        if !version.has_update() {
+            return Ok(());
+        }
+        wire::put_order(w, version);
+        wire::put_millis(w, self.max_age)?;
+        let start = self.start.map(|start| start.0);
+        if version.is_last() {
+            w.varint(start.unwrap_or(0))?;
+        } else {
+            w.varint_opt(start)?;
+        }
+        w.varint_opt(self.end.map(|end| end.0))?;
+        if version.is_last() {
+            w.varint(match self.start {
+                Some((_, first)) => first,
+                None => 0,
+            })?;
+            w.varint_opt(match self.end {
+                Some((_, last)) => last,
+                None => None,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The same as later versions say it.
+    pub fn range(&self, version: Version) -> Range {
+        let end = match self.end {
+            Some((group, Some(last))) => Anchor::Position { group, frame: last.saturating_add(1) },
+            Some((group, None)) => Anchor::Position { group: group.saturating_add(1), frame: 0 },
+            None => Anchor::None,
+        };
+        let start = match (self.start, self.max_age) {
+            (Some((group, frame)), Some(age)) if self.end.is_none() => Anchor::Joined { group, frame, max_age: Some(age) },
+            (Some((0, 0)), _) => Anchor::None,
+            (Some((group, frame)), _) => Anchor::Position { group, frame },
+            // Before the last version, that is the latest group.
+            (None, max_age) if !version.is_last() => Anchor::Live { is_latest: true, max_age },
+            (None, Some(age)) => Anchor::Live { is_latest: false, max_age: Some(age) },
+            (None, None) => Anchor::None,
+        };
+        Range { priority: self.priority, order: Order::Descending, start, end }
+    }
+
+    /// What this version has for a range that goes on live. Where it joins is all that it can say of a start.
+    pub fn of(range: &Range) -> Bounds {
+        let (start, max_age) = match range.start {
+            Anchor::Joined { group, frame, max_age } => (Some((group, frame)), max_age),
+            Anchor::Position { group, frame } => (Some((group, frame)), None),
+            Anchor::Live { max_age, .. } => (None, max_age),
+            Anchor::None | Anchor::Time(_) => (None, None),
+        };
+        Bounds { priority: range.priority, max_age, start, end: None }
+    }
+
+    /// What this version has for a range that ends, and the first group after that. `None` if it can't say which groups those are:
+    /// before the last version, how old a group may be says nothing of where to start.
+    pub fn back(range: &Range, version: Version) -> Option<(Bounds, u64)> {
+        let Anchor::Position { group: end, frame: 0 } = range.end else { return None };
+        let last = end.checked_sub(1)?;
+        let (start, max_age) = match range.start {
+            Anchor::None => (Some((0, 0)), None),
+            Anchor::Time(group) => (Some((group, 0)), None),
+            Anchor::Position { group, frame } => (Some((group, frame)), None),
+            Anchor::Live { is_latest: false, max_age: Some(age) } if version.is_last() => (None, Some(age)),
+            Anchor::Live { .. } | Anchor::Joined { .. } => return None,
+        };
+        Some((Bounds { priority: range.priority, max_age, start, end: Some((last, None)) }, end))
+    }
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Subscribe {
+    pub id: u64,
+    pub path: Path,
+    pub track: String,
+    pub bounds: Bounds,
+}
+
+impl Subscribe {
+    pub fn read(r: &mut Decoder<'_>, version: Version) -> Result<Subscribe, DecodeError> {
+        let mut body = wire::body(r)?;
+        let read = Subscribe::fields(&mut body, version);
+        shared::whole(&body, read)
+    }
+
+    fn fields(r: &mut Decoder<'_>, version: Version) -> Result<Subscribe, DecodeError> {
+        let id = r.varint()?;
+        let path = shared::read_path(r)?;
+        let track = String::from(r.str()?);
+        Ok(Subscribe { id, path, track, bounds: Bounds::read(r, version)? })
+    }
+
+    pub fn put(&self, w: &mut Encoder, version: Version) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        body.varint(self.id)?;
+        body.string(self.path.as_str())?;
+        body.string(&self.track)?;
+        self.bounds.put(&mut body, version)?;
+        shared::put(w, body)
+    }
+}
+
+/// SUBSCRIBE_UPDATE, which says all of it anew.
+pub fn read_update(r: &mut Decoder<'_>, version: Version) -> Result<Bounds, DecodeError> {
+    if !version.has_update() {
+        return Err(DecodeError::Version);
+    }
+    let mut body = wire::body(r)?;
+    let read = Bounds::read(&mut body, version);
+    shared::whole(&body, read)
+}
+
+pub fn put_update(w: &mut Encoder, bounds: &Bounds, version: Version) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    bounds.put(&mut body, version)?;
+    shared::put(w, body)
+}
+
+/// What a publisher says of a subscription.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Before moq-lite-05: it is served, from this group on, if it says.
+    Ok { start: Option<u64> },
+    /// The first group that comes.
+    Start { group: u64 },
+    /// The track ends before this group. In moq-lite-05 some publishers meant after it.
+    End { group: u64 },
+    /// These groups don't come.
+    Drop { start: u64, end: u64 },
+}
+
+fn answer(r: &mut Decoder<'_>, version: Version, kind: u64) -> Result<Answer, DecodeError> {
+    match (version.has_setup(), kind) {
+        (true, 0) => Ok(Answer::Start { group: r.varint()? }),
+        (true, 1) => Ok(Answer::End { group: r.varint()? }),
+        (false, 0) => {
+            if version.number() != 2 {
+                r.u8()?;
+            }
+            if !version.has_update() {
+                return Ok(Answer::Ok { start: None });
+            }
+            r.u8()?;
+            r.varint()?;
+            let start = r.varint_opt()?;
+            r.varint_opt()?;
+            Ok(Answer::Ok { start })
+        }
+        (true, 2) | (false, 1) => {
+            let start = r.varint()?;
+            let end = r.varint()?.saturating_add(1);
+            // Why says nothing that anybody goes by.
+            r.varint()?;
+            if end < start { Err(DecodeError::InvalidValue) } else { Ok(Answer::Drop { start, end }) }
+        }
+        _ => Err(DecodeError::InvalidMessage(kind)),
+    }
+}
+
+pub fn read_answer(r: &mut Decoder<'_>, version: Version) -> Result<Answer, DecodeError> {
+    let kind = if version.has_update() { r.varint()? } else { 0 };
+    let mut body = wire::body(r)?;
+    let read = answer(&mut body, version, kind);
+    shared::whole(&body, read)
+}
+
+/// Before moq-lite-05, this comes first.
+pub fn put_ok(w: &mut Encoder, priority: i8, version: Version) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    if version.number() != 2 {
+        body.u8(shared::priority_byte(priority));
+    }
+    if version.has_update() {
+        w.varint(0)?;
+        wire::put_order(&mut body, version);
+        body.varint(0)?;
+        body.varint(0)?;
+        body.varint(0)?;
+    }
+    shared::put(w, body)
+}
+
+/// Writes what this version can say of that. The caller sees to it that one start is said, and first.
+pub fn put_response(w: &mut Encoder, said: &Response, version: Version) -> Result<(), EncodeError> {
+    let mut body = wire::begin();
+    let kind = match said {
+        Response::Start { start: Some(group), .. } if version.has_setup() => {
+            body.varint(*group)?;
+            0
+        }
+        Response::End { group } if version.has_setup() => {
+            body.varint(*group)?;
+            1
+        }
+        Response::Drop { start, end } | Response::Skip { start, end } | Response::Old { start, end, .. } if version.has_update() => {
+            let Some(last) = end.checked_sub(1) else { return Ok(()) };
+            if last < *start {
+                return Ok(());
+            }
+            body.varint(*start)?;
+            // The last one that this version can name stands for all from there on.
+            body.varint(last.min(MAX_GROUP))?;
+            body.varint(0)?;
+            if version.has_setup() { 2 } else { 1 }
+        }
+        _ => return Ok(()),
+    };
+    w.varint(kind)?;
+    shared::put(w, body)
+}
+
+const MAX_GROUP: u64 = 0x3fff_ffff_ffff_ffff;

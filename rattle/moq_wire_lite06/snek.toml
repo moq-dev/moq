@@ -1,0 +1,1 @@
+deps = ["fetch_coalesce", "kio", "kixel_net", "kixel_route", "live_track", "moq_coding", "moq_wire_lite", "track_reader"]

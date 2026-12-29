@@ -1,0 +1,283 @@
+//! What an Announce Stream carries: the claims of broadcasts, the routes between relays, and the edits of what is asked for.
+
+use kixel_net::{Identity, NodeId, Path};
+use kixel_route::{Attr, Claim, Hop, MAX_COST, MAX_HOPS, NodeName, Offer};
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder, varint};
+
+use crate::wire::{self, FORM, MAX_MESSAGE};
+
+/// A path of ANNOUNCE_START. Its first `keep` segments are those of the claim `base` STARTs back, unless `base` is 0.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Short {
+    pub base: u64,
+    pub keep: u64,
+    pub rest: Path,
+}
+
+/// One message. Announce IDs, Route IDs, and Prefix IDs are each counted by both sides, from 0.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// A claim, which takes the next Announce ID.
+    Start { path: Short, identity: Identity, claim: Claim },
+    End { id: u64, is_lost: bool },
+    Update { id: u64, claim: Claim },
+    /// The claims since the last one are those of the node that this route leads to, as of its `revision`.
+    Floor { route: u64, revision: u64 },
+    /// All claims that the prefix covers were sent.
+    Synced { prefix: u64 },
+    /// An edit of the prefixes that the sender asks for. With `more`, it goes on in the next message.
+    Request { more: bool, remove: Vec<u64>, add: Vec<(Path, bool)> },
+    Edited,
+    Route(Offer),
+    RouteEnd { route: u64 },
+    /// The session that `hop` names closed. `far` is at its other end.
+    Dead { hop: Hop, far: NodeName },
+    /// From relays of old, and ignored.
+    Drain { node: NodeName },
+}
+
+const UNAVAILABLE: u8 = 1;
+const DRAINING: u8 = 2;
+const CLAIM_MARKED: u8 = 4;
+const ROUTE_MARKED: u8 = 1;
+
+fn has(flags: u8, flag: u8) -> bool {
+    flags & flag != 0
+}
+
+fn flag(is_set: bool, flag: u8) -> u8 {
+    if is_set { flag } else { 0 }
+}
+
+fn read_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
+    let cost = r.varint()?.min(MAX_COST);
+    let above = r.varint()?;
+    let flags = r.u8()?;
+    if flags > 7 {
+        return Err(DecodeError::InvalidValue);
+    }
+    let priority = wire::priority(r.u8()?);
+    let count = r.varint()?;
+    if count >= MAX_HOPS as u64 {
+        return Err(DecodeError::TooMany);
+    }
+    let mut chain = Vec::new();
+    for _ in 0..count {
+        match NodeId::new(r.varint()?) {
+            Some(relay) => chain.push(relay),
+            None => return Err(DecodeError::InvalidValue),
+        }
+    }
+    Ok(Claim {
+        item: Attr { epoch, above },
+        cost,
+        priority,
+        draining: has(flags, DRAINING),
+        unavailable: has(flags, UNAVAILABLE),
+        chain,
+        marked: has(flags, CLAIM_MARKED),
+    })
+}
+
+fn put_claim(w: &mut Encoder, claim: &Claim) -> Result<(), EncodeError> {
+    if claim.chain.len() >= MAX_HOPS {
+        return Err(EncodeError::InvalidState);
+    }
+    w.varint(claim.cost)?;
+    w.varint(claim.item.above)?;
+    w.u8(
+        flag(claim.unavailable, UNAVAILABLE) | flag(claim.draining, DRAINING) | flag(claim.marked, CLAIM_MARKED),
+    );
+    w.u8(wire::priority_byte(claim.priority));
+    w.varint(claim.chain.len() as u64)?;
+    for relay in claim.chain.iter() {
+        w.varint(relay.get())?;
+    }
+    Ok(())
+}
+
+fn read_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
+    let count = r.varint()?;
+    if count == 0 {
+        return Err(DecodeError::InvalidValue);
+    }
+    if count > MAX_HOPS as u64 {
+        return Err(DecodeError::TooMany);
+    }
+    let mut path = Vec::new();
+    for at in 0..count {
+        let node = wire::read_node(r)?;
+        if node.marked && at != 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let session = r.varint()?;
+        path.push(Hop { node, session });
+    }
+    let flags = r.u8()?;
+    if flags > 3 {
+        return Err(DecodeError::InvalidValue);
+    }
+    let priority = wire::priority(r.u8()?);
+    let cost = r.varint()?;
+    Ok(Offer { path, draining: has(flags, DRAINING), priority, cost, marked: has(flags, ROUTE_MARKED) })
+}
+
+fn put_offer(w: &mut Encoder, offer: &Offer) -> Result<(), EncodeError> {
+    if offer.path.is_empty() || offer.path.len() > MAX_HOPS {
+        return Err(EncodeError::InvalidState);
+    }
+    w.varint(offer.path.len() as u64)?;
+    for hop in offer.path.iter() {
+        wire::put_node(w, hop.node)?;
+        w.varint(hop.session)?;
+    }
+    w.u8(flag(offer.marked, ROUTE_MARKED) | flag(offer.draining, DRAINING));
+    w.u8(wire::priority_byte(offer.priority));
+    w.varint(offer.cost)
+}
+
+impl Message {
+    pub fn read(r: &mut Decoder<'_>) -> Result<Message, DecodeError> {
+        let kind = r.varint()?;
+        let mut body = wire::body(r, MAX_MESSAGE)?;
+        let read = Message::fields(kind, &mut body);
+        wire::whole(&body, read)
+    }
+
+    fn fields(kind: u64, r: &mut Decoder<'_>) -> Result<Message, DecodeError> {
+        match kind {
+            0 => {
+                let base = r.varint()?;
+                let keep = r.varint()?;
+                if base == 0 && keep != 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let rest = wire::read_path(r)?;
+                let identity = wire::read_identity(r)?;
+                let epoch = r.varint()?;
+                let claim = read_claim(r, epoch)?;
+                Ok(Message::Start { path: Short { base, keep, rest }, identity, claim })
+            }
+            1 => {
+                let id = r.varint()?;
+                let is_lost = r.bool()?;
+                Ok(Message::End { id, is_lost })
+            }
+            2 => {
+                let id = r.varint()?;
+                let epoch = r.varint()?;
+                let claim = read_claim(r, epoch)?;
+                Ok(Message::Update { id, claim })
+            }
+            3 => {
+                let route = r.varint()?;
+                let revision = r.varint()?;
+                Ok(Message::Floor { route, revision })
+            }
+            4 => Ok(Message::Synced { prefix: r.varint()? }),
+            5 => Message::request(r),
+            6 => Ok(Message::Edited),
+            7 => Ok(Message::Route(read_offer(r)?)),
+            8 => Ok(Message::RouteEnd { route: r.varint()? }),
+            9 => {
+                let node = wire::read_session_node(r)?;
+                let session = r.varint()?;
+                let far = wire::read_session_node(r)?;
+                Ok(Message::Dead { hop: Hop { node, session }, far })
+            }
+            10 => Ok(Message::Drain { node: wire::read_session_node(r)? }),
+            _ => Err(DecodeError::InvalidMessage(kind)),
+        }
+    }
+
+    fn request(r: &mut Decoder<'_>) -> Result<Message, DecodeError> {
+        let more = r.bool()?;
+        let count = r.varint()?;
+        let mut remove = Vec::new();
+        for _ in 0..count {
+            remove.push(r.varint()?);
+        }
+        let count = r.varint()?;
+        let mut add = Vec::new();
+        for _ in 0..count {
+            let prefix = wire::read_path(r)?;
+            let hidden = r.bool()?;
+            add.push((prefix, hidden));
+        }
+        Ok(Message::Request { more, remove, add })
+    }
+
+    pub fn put(&self, w: &mut Encoder) -> Result<(), EncodeError> {
+        let mut body = wire::begin();
+        let kind = match self {
+            Message::Start { path, identity, claim } => {
+                body.varint(path.base)?;
+                body.varint(path.keep)?;
+                body.string(path.rest.as_str())?;
+                wire::put_identity(&mut body, identity)?;
+                body.varint(claim.item.epoch)?;
+                put_claim(&mut body, claim)?;
+                0
+            }
+            Message::End { id, is_lost } => {
+                body.varint(*id)?;
+                body.bool(*is_lost);
+                1
+            }
+            Message::Update { id, claim } => {
+                body.varint(*id)?;
+                body.varint(claim.item.epoch)?;
+                put_claim(&mut body, claim)?;
+                2
+            }
+            Message::Floor { route, revision } => {
+                body.varint(*route)?;
+                body.varint(*revision)?;
+                3
+            }
+            Message::Synced { prefix } => {
+                body.varint(*prefix)?;
+                4
+            }
+            Message::Request { more, remove, add } => {
+                body.bool(*more);
+                body.varint(remove.len() as u64)?;
+                for id in remove.iter() {
+                    body.varint(*id)?;
+                }
+                body.varint(add.len() as u64)?;
+                for (prefix, hidden) in add.iter() {
+                    body.string(prefix.as_str())?;
+                    body.bool(*hidden);
+                }
+                5
+            }
+            Message::Edited => 6,
+            Message::Route(offer) => {
+                put_offer(&mut body, offer)?;
+                7
+            }
+            Message::RouteEnd { route } => {
+                body.varint(*route)?;
+                8
+            }
+            Message::Dead { hop, far } => {
+                wire::put_node(&mut body, hop.node)?;
+                body.varint(hop.session)?;
+                wire::put_node(&mut body, *far)?;
+                9
+            }
+            Message::Drain { node } => {
+                wire::put_node(&mut body, *node)?;
+                10
+            }
+        };
+        w.varint(kind)?;
+        wire::put(w, body)
+    }
+}
+
+/// How many bytes a prefix takes in a request.
+pub fn prefix_size(prefix: &Path) -> usize {
+    varint::size(prefix.len() as u64, FORM).unwrap_or(9).saturating_add(prefix.len()).saturating_add(1)
+}

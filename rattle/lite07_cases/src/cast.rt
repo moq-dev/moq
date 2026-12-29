@@ -1,0 +1,172 @@
+//! One datagram track: who brings it, and everyone who reads it.
+
+use kixel_route::Broadcast;
+use live_datagrams::{Datagram, LiveDatagrams, Next, Reader};
+use kio::clock::Instant;
+use moq_wire_lite::session::DatagramsInfo;
+use route_node::{BroadcastRef, PeerId, RouteNode};
+use slab_store::store::StreamSlab;
+use waiters::Owed;
+
+/// The most datagrams that a track keeps for those who read slowly.
+const KEPT: u32 = 256;
+
+/// A peer that reads the track.
+#[derive(Drop)]
+pub struct Viewer {
+    pub conn: u64,
+    pub request: u64,
+    pub peer: PeerId,
+    pub priority: i8,
+    /// Once the peer was told what the track is.
+    reader: Option<Reader>,
+}
+
+/// The subscription that brings it.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct Source {
+    pub conn: u64,
+    pub sub: u64,
+    pub priority: i8,
+}
+
+/// What a viewer does next.
+#[derive(Clone, Copy, Drop)]
+pub enum Turn<'a> {
+    /// It is told what the track is.
+    Describe(DatagramsInfo),
+    Send { ts: u64, payload: &'a [u8] },
+    /// Some were lost.
+    Skip,
+    Wait,
+    End,
+}
+
+pub struct Cast {
+    pub number: u32,
+    pub broadcast: Broadcast,
+    pub title: String,
+    pub name: BroadcastRef,
+    pub viewers: Vec<Viewer>,
+    pub source: Option<Source>,
+    live: LiveDatagrams,
+    info: Option<DatagramsInfo>,
+    /// Its publisher ended it, so nobody is asked for more.
+    pub is_over: bool,
+    /// Who was to bring it doesn't.
+    pub is_refused: bool,
+}
+
+impl Cast {
+    /// Without a routing reference left, it gives `name` back.
+    pub fn new(number: u32, broadcast: Broadcast, title: String, name: BroadcastRef, slab: &mut StreamSlab) -> Result<Cast, BroadcastRef> {
+        let Some(live) = LiveDatagrams::new(None, KEPT, slab) else { return Err(name) };
+        Ok(Cast { number, broadcast, title, name, viewers: Vec::new(), source: None, live, info: None, is_over: false, is_refused: false })
+    }
+
+    pub fn close(self, routes: &mut RouteNode, slab: &mut StreamSlab, woken: &mut Vec<Owed>) {
+        let Cast { number: _, broadcast: _, title: _, name, viewers: _, source: _, live, info: _, is_over: _, is_refused: _ } = self;
+        let mut live = live;
+        live.close(slab, woken);
+        routes.release(name);
+    }
+
+    /// The most that anyone wants it.
+    pub fn priority(&self) -> i8 {
+        let mut most = i8::MIN;
+        for viewer in self.viewers.iter() {
+            most = most.max(viewer.priority);
+        }
+        most
+    }
+
+    pub fn view(&mut self, conn: u64, request: u64, peer: PeerId, priority: i8) {
+        self.viewers.push(Viewer { conn, request, peer, priority, reader: None });
+    }
+
+    /// The peer that reads it at `at`, and by which request.
+    pub fn viewer(&self, at: usize) -> Option<(u64, u64)> {
+        let viewer = self.viewers.get(at)?;
+        Some((viewer.conn, viewer.request))
+    }
+
+    pub fn remove(&mut self, at: usize) {
+        if at < self.viewers.len() {
+            self.viewers.remove(at);
+        }
+    }
+
+    pub fn prioritize(&mut self, conn: u64, request: u64, priority: i8) {
+        'viewers: for viewer in self.viewers.iter_mut() {
+            if viewer.conn == conn && viewer.request == request {
+                viewer.priority = priority;
+            }
+        }
+    }
+
+    pub fn find(&self, conn: u64, request: u64) -> Option<usize>
+    {
+        'viewers: for at in 0..self.viewers.len() {
+            if self.viewers[at].conn == conn && self.viewers[at].request == request {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Nothing that a session wanted, or brought, counts any more.
+    pub fn leave(&mut self, conn: u64) {
+        self.viewers.retain(|viewer| viewer.conn != conn);
+        if self.source.is_some_and(|source| source.conn == conn) {
+            self.source = None;
+        }
+    }
+
+    pub fn described(&mut self, info: DatagramsInfo) {
+        if self.info.is_none() {
+            self.info = Some(info);
+        }
+    }
+
+    /// One came. If there is no room for it, it is lost.
+    pub fn publish(&mut self, ts: u64, payload: &[u8], now: Instant, slab: &mut StreamSlab, woken: &mut Vec<Owed>) {
+        let piece = slab.append_whole(payload);
+        if piece.is_none() && !payload.is_empty() {
+            return;
+        }
+        let _ = self.live.publish(Datagram { ts, payload: piece, ext: None }, now, slab, woken);
+    }
+
+    pub fn finish(&mut self, woken: &mut Vec<Owed>) {
+        self.live.finish(woken);
+        self.source = None;
+        self.is_over = true;
+    }
+
+    /// Takes a step with the viewer at `at`. moq-lite-07 has no Max Delay for datagrams, so none is too old.
+    pub fn turn<'a>(&'a mut self, at: usize, now: Instant, slab: &'a StreamSlab) -> Turn<'a> {
+        let Some(viewer) = self.viewers.get_mut(at) else { return Turn::Wait };
+        let Some(info) = self.info else {
+            return if self.is_over { Turn::End } else { Turn::Wait };
+        };
+        let Some(reader) = &mut viewer.reader else {
+            viewer.reader = Some(self.live.reader(None));
+            return Turn::Describe(info);
+        };
+        match self.live.poll(reader, now) {
+            Next::Got { seq: _, datagram } => {
+                let payload: &[u8] = match &datagram.payload {
+                    Some(piece) => match slab.get(piece) {
+                        Some(payload) => payload,
+                        None => return Turn::Skip,
+                    },
+                    None => &[],
+                };
+                Turn::Send { ts: datagram.ts, payload }
+            }
+            Next::Lost(_) => Turn::Skip,
+            Next::Pending => Turn::Wait,
+            Next::End | Next::Closed => Turn::End,
+        }
+    }
+}

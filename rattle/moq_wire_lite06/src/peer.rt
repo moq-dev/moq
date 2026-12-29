@@ -1,0 +1,1394 @@
+//! One session: which stream carries what, both ways.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+use fetch_coalesce::span::Order;
+use kio::clock::Instant;
+use kixel_net::{NodeId, Path};
+use kixel_route::{Edit, Msg};
+use live_track::track::Compression;
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::feed::{Heard, Over};
+use moq_wire_lite::range::{Anchor, Edge, Range, Response, Retune};
+use moq_wire_lite::readings::{Hold, Readings, Reads, is_theirs};
+use moq_wire_lite::serve::{Reset, Sink};
+use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::stream::{Out, Outbox, is_uni};
+use track_reader::ledger::Ledger;
+
+use crate::announce::{self, Message};
+use crate::discovery::{Broken, Discovery};
+use crate::group::{Frames, Framing, Header, Piece, Writer};
+use crate::hello;
+use crate::subscribe::{self, Bounds, Subscribe};
+use crate::track::{self, Fetch};
+use crate::wire::{self, FORM, Version};
+
+/// How long after the last thing that came of a subscription its groups are still waited for that nothing said don't come, as
+/// long as `moq-net` waits. A stream may come after the end of the one that says that all were sent, and these versions
+/// don't say that a track lacks a group.
+pub const GRACE: Duration = Duration::from_secs(1);
+
+/// The most ranges of keys that a subscription was told of.
+const MAX_TOLD: usize = 1024;
+
+/// The types of streams that begin with one, by who writes on them.
+const GROUP: u64 = 0;
+const SETUP: u64 = 1;
+const ANNOUNCE: u64 = 1;
+const SUBSCRIBE: u64 = 2;
+const FETCH: u64 = 3;
+const GOAWAY: u64 = 5;
+const TRACK: u64 = 6;
+
+/// What comes on a stream.
+#[derive(Clone, Drop)]
+enum Kind {
+    /// Its type, first.
+    New,
+    /// What moq-lite-01 and -02 began with, on which each message only says how fast the session is.
+    Session,
+    Setup { is_read: bool },
+    /// `None` until it says whose group it is.
+    Group(Option<Coming>),
+    /// A request of the peer. `is_known` once the first message was read.
+    Announce { is_known: bool },
+    Subscribe { is_known: bool },
+    Fetch { is_known: bool },
+    Track { is_known: bool },
+    Goaway { is_known: bool },
+    /// What it answers to this side's requests.
+    Announced,
+    Answers { sub: u64 },
+    Info { sub: u64 },
+    /// Nothing more of it counts.
+    Over,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Coming {
+    header: Header,
+    /// Once the group began here.
+    frames: Option<Frames>,
+}
+
+/// A stream that the peer writes on.
+#[derive(Drop)]
+struct Reading {
+    kind: Kind,
+    /// What came of a message that isn't whole, or that waits.
+    rest: Vec<u8>,
+    hold: Option<Hold>,
+    /// Nothing follows what is there.
+    has_ended: bool,
+}
+
+impl Reads for Reading {
+    fn hold(&self) -> Option<Hold> {
+        self.hold
+    }
+}
+
+/// How reading a stream goes on.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Then {
+    More,
+    /// There is no whole message.
+    Short,
+    /// Something else has to happen first.
+    Wait(Hold),
+    Over,
+    Close(Fault),
+}
+
+/// A subscription of this side.
+#[derive(Drop)]
+struct Asked {
+    /// Where the peer says what the track is, until it did.
+    info: Option<u64>,
+    work: Work,
+}
+
+#[derive(Drop)]
+enum Work {
+    /// It only asks what the track is.
+    Info,
+    Live(Live),
+}
+
+#[derive(Drop)]
+struct Live {
+    stream: u64,
+    bounds: Bounds,
+    /// The first group that it isn't for. `None` if it goes on for as long as the track does.
+    until: Option<u64>,
+    /// It changed before the peer said where it starts, so the peer hears of that later.
+    is_stale: bool,
+    is_accepted: bool,
+    start: Option<u64>,
+    end: Option<u64>,
+    /// The latest group that came.
+    last: Option<u64>,
+    /// Those that came, or that the peer said don't.
+    told: Ledger,
+    /// How many of its groups are on their way.
+    open: usize,
+    /// The peer has nothing more on its stream.
+    is_over: bool,
+    /// When only the grace was left to wait for, unless something came since.
+    quiet: Option<Instant>,
+}
+
+/// A subscription of the peer, or a group that it fetches.
+#[derive(Drop)]
+struct Served {
+    id: u64,
+    is_fetch: bool,
+    range: Range,
+    /// The number that the range has at its reader.
+    number: u64,
+    framing: Option<Framing>,
+    /// The first answer is out.
+    is_accepted: bool,
+    /// It knows where it starts.
+    is_started: bool,
+}
+
+/// A group on its way to the peer.
+#[derive(Drop)]
+struct Going {
+    request: u64,
+    group: u64,
+    writer: Writer,
+    /// The frame that is on its way, if it is compressed: how much of that is left, and how long it really is.
+    packed: Option<(u64, u32)>,
+}
+
+/// A session of moq-lite-01 to -06.
+#[derive(Drop)]
+pub struct Peer {
+    version: Version,
+    me: NodeId,
+    out: Outbox,
+    /// The peer said who it is, if its version does that at all.
+    is_ready: bool,
+    /// Just now, so what waited for that goes on.
+    is_settled: bool,
+    /// The relay that the peer is.
+    node: Option<NodeId>,
+    declared: Declared,
+    discovery: Discovery,
+    reading: Readings<Reading>,
+    asked: BTreeMap<u64, Asked>,
+    next_sub: u64,
+    served: BTreeMap<u64, Served>,
+    going: BTreeMap<u64, Going>,
+    events: VecDeque<Event>,
+}
+
+/// `None` for a message that isn't whole yet.
+fn read<T: Drop>(read: Result<T, DecodeError>) -> Result<T, Then> {
+    match read {
+        Ok(it) => Ok(it),
+        Err(DecodeError::Short) => Err(Then::Short),
+        Err(_) => Err(Then::Close(Fault::Violation)),
+    }
+}
+
+/// Whether two ranges are of the same groups, but for how long those are waited for.
+fn is_same(one: &Range, other: &Range) -> bool {
+    one.end == other.end
+        && match (one.start, other.start) {
+            (Anchor::Live { is_latest: one, .. }, Anchor::Live { is_latest: other, .. }) => one == other,
+            (Anchor::Joined { group: one, frame: at, .. }, Anchor::Joined { group: other, frame: to, .. }) => {
+                one == other && at == to
+            }
+            (one, other) => one == other,
+        }
+}
+
+fn max_age(range: &Range) -> Option<Duration> {
+    match range.start {
+        Anchor::Live { max_age, .. } | Anchor::Joined { max_age, .. } => max_age,
+        Anchor::None | Anchor::Time(_) | Anchor::Position { .. } => None,
+    }
+}
+
+impl Live {
+    /// This group's stream began.
+    fn comes(&mut self, group: u64) {
+        self.quiet = None;
+        self.open = self.open.saturating_add(1);
+        if !self.last.is_some_and(|last| last >= group) {
+            self.last = Some(group);
+        }
+    }
+
+    /// These groups came, or don't. Once there are too many gaps between them, whoever waits gave up the oldest too.
+    fn mark(&mut self, start: u64, end: u64) {
+        self.told.mark(start, end);
+        if self.told.len() > MAX_TOLD {
+            if let Some((start, end)) = self.told.gap(self.start.unwrap_or(0), u64::MAX) {
+                self.told.mark(start, end);
+            }
+        }
+    }
+
+    /// Whether it waits for nothing but groups that may never come, and which those are.
+    fn owed(&self, version: Version) -> Option<(u64, u64)> {
+        if self.open > 0 {
+            return None;
+        }
+        if self.is_over {
+            let end = self.settled(version).unwrap_or(0).min(self.until.unwrap_or(u64::MAX));
+            return Some((self.start.unwrap_or(end), end));
+        }
+        Some((self.start?, self.until?))
+    }
+
+    /// Whether all that it waits for is given up.
+    fn is_due(&mut self, version: Version, now: Instant) -> bool {
+        let Some((start, end)) = self.owed(version) else { return false };
+        // Before moq-lite-05 nothing says which group was the last.
+        let is_sure = self.told.is_done(start, end) && (version.has_setup() || self.settled(version).is_none());
+        if is_sure {
+            return self.is_over;
+        }
+        match self.quiet {
+            Some(since) => since.saturating_add(GRACE) <= now,
+            None => {
+                self.quiet = Some(now);
+                false
+            }
+        }
+    }
+
+    /// The first group after all of the track, once its stream is over. `None` if the peer never said that the track ended.
+    fn settled(&self, version: Version) -> Option<u64> {
+        let after = self.last.map(|last| last.saturating_add(1));
+        if !version.has_setup() {
+            // It ends the stream with the track, and with nothing else.
+            return if self.is_accepted { Some(after.unwrap_or(0)) } else { None };
+        }
+        let end = self.end?;
+        if version.is_last() || end == 0 && after.is_none() {
+            return Some(end);
+        }
+        // Some publishers of moq-lite-05 named the last group instead.
+        match after {
+            Some(after) if after >= end => Some(after),
+            _ => Some(end.saturating_add(1)),
+        }
+    }
+}
+
+impl Peer {
+    /// `me` is who this side says it is, to a peer that asks, and `seed` is what the names of the peer's broadcasts are made of. No
+    /// two sessions may have the same one. moq-lite-01 and -02 always go on [over](Peer::over) another start.
+    pub fn new(version: Version, me: NodeId, cost: u64, seed: u64) -> Peer {
+        Peer::over(version, me, cost, seed, Outbox::new(), None)
+    }
+
+    /// Goes on after a [`Hello`](hello::Hello) that was on this stream.
+    pub fn over(version: Version, me: NodeId, cost: u64, seed: u64, out: Outbox, hello: Option<u64>) -> Peer {
+        let mut peer = Peer {
+            version,
+            me,
+            out,
+            is_ready: false,
+            is_settled: false,
+            node: None,
+            declared: Declared::nothing(),
+            discovery: Discovery::new(version, me, seed),
+            reading: Readings::new(),
+            asked: BTreeMap::new(),
+            next_sub: 0,
+            served: BTreeMap::new(),
+            going: BTreeMap::new(),
+            events: VecDeque::new(),
+        };
+        if let Some(stream) = hello {
+            peer.expect(stream, if version.is_negotiated() { Kind::Session } else { Kind::Over });
+        }
+        if version.has_setup() {
+            let stream = peer.out.open_uni();
+            let mut w = wire::begin();
+            let put = w.varint(SETUP).and(hello::put_setup(&mut w, me, cost));
+            if !peer.put(stream, w, put) {
+                peer.out.close(1);
+            }
+            peer.out.fin(stream);
+        } else {
+            peer.ready();
+        }
+        peer
+    }
+
+    fn ready(&mut self) {
+        self.is_ready = true;
+        self.is_settled = true;
+        self.events.push_back(Event::Ready { node: None, declared: self.declared.clone() });
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// What to do next on the transport.
+    pub fn next(&mut self) -> Option<Out> {
+        self.out.next()
+    }
+
+    pub fn wrote(&mut self, stream: u64, len: usize) {
+        self.out.wrote(stream, len);
+        self.begin();
+    }
+
+    /// What the peer did next.
+    pub fn event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.out.is_closed()
+    }
+
+    pub fn close(&mut self, fault: Fault) {
+        self.out.close(fault.code());
+    }
+
+    /// Sends what was written, if all of it could be.
+    fn put(&mut self, stream: u64, w: Encoder, put: Result<(), EncodeError>) -> bool {
+        let is_right = put.is_ok();
+        if is_right {
+            self.out.write(stream, w.finish());
+        }
+        is_right
+    }
+
+    // ---- What this side says
+
+    /// Whether the peer takes more of what is announced.
+    pub fn may_announce(&self) -> bool {
+        if !self.is_ready {
+            return false;
+        }
+        'streams: for stream in self.discovery.streams() {
+            if self.out.room(stream) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Something of the core's for the peer.
+    pub fn say(&mut self, msg: Msg) {
+        let (mut msgs, mut messages) = (Vec::new(), Vec::new());
+        match msg {
+            Msg::Ask(Edit { remove, add }) => {
+                'gone: for stream in self.discovery.drop_asked(&remove) {
+                    self.leave(stream);
+                }
+                msgs.push(Msg::Edited);
+                'add: for prefix in add {
+                    let stream = self.request(ANNOUNCE, Kind::Announced);
+                    let mut w = wire::begin();
+                    let put = announce::put_request(&mut w, &prefix, self.me, self.version);
+                    self.put(stream, w, put);
+                    self.discovery.opened(stream, prefix, &mut msgs);
+                }
+            }
+            msg => self.discovery.say(msg, &mut msgs, &mut messages),
+        }
+        self.hand(msgs);
+        self.send(messages);
+        self.begin();
+    }
+
+    fn hand(&mut self, msgs: Vec<Msg>) {
+        if !msgs.is_empty() {
+            self.events.push_back(Event::Msgs(msgs));
+        }
+    }
+
+    fn send(&mut self, messages: Vec<(u64, Message)>) {
+        'messages: for (stream, message) in messages {
+            let mut w = wire::begin();
+            let put = message.put(&mut w, self.version);
+            if !self.put(stream, w, put) {
+                // Both sides count what is sent, so none can be left out.
+                self.out.close(1);
+                return;
+            }
+        }
+    }
+
+    /// Answers the next prefix that the peer asked for, as long as it takes what it gets.
+    fn begin(&mut self) {
+        'due: for _ in 0..=self.discovery.streams().len() {
+            if !self.may_announce() {
+                return;
+            }
+            let Some(stream) = self.discovery.due() else { return };
+            let mut messages = Vec::new();
+            self.discovery.begin(stream, &mut messages);
+            self.send(messages);
+        }
+    }
+
+    /// False if the peer has too many streams open for one more.
+    fn expect(&mut self, stream: u64, kind: Kind) -> bool {
+        self.reading.insert(stream, Reading { kind, rest: Vec::new(), hold: None, has_ended: false })
+    }
+
+    fn request(&mut self, number: u64, kind: Kind) -> u64 {
+        let stream = self.out.open_bi();
+        let mut w = wire::begin();
+        let put = w.varint(number);
+        self.put(stream, w, put);
+        self.expect(stream, kind);
+        stream
+    }
+
+    /// Asks for this range of a track. If `info` isn't known, it asks for that too.
+    ///
+    /// One that ends has to say at which group, and nobody asks a peer below moq-lite-05 for that: it doesn't say where it starts.
+    pub fn subscribe(&mut self, wanted: &Wanted, range: Range, info: Option<&TrackInfo>) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        if !self.discovery.has(&wanted.path, &wanted.identity) {
+            self.events.push_back(Event::Lost { sub });
+            return sub;
+        }
+        let asks = if range.order == Order::Descending && range.end == Anchor::None {
+            Some((Bounds::of(&range), None))
+        } else if self.version.has_setup() {
+            Bounds::back(&range, self.version).map(|(bounds, end)| (bounds, Some(end)))
+        } else {
+            None
+        };
+        let Some((bounds, until)) = asks else {
+            self.events.push_back(Event::Lost { sub });
+            return sub;
+        };
+        let stream = self.request(SUBSCRIBE, Kind::Answers { sub });
+        let subscribe = Subscribe { id: sub, path: wanted.path.clone(), track: wanted.track.clone(), bounds };
+        let mut w = wire::begin();
+        let put = subscribe.put(&mut w, self.version);
+        self.put(stream, w, put);
+        let work = Work::Live(Live {
+            stream,
+            bounds,
+            until,
+            is_stale: false,
+            is_accepted: false,
+            start: None,
+            end: None,
+            last: None,
+            told: Ledger::new(),
+            open: 0,
+            is_over: false,
+            quiet: None,
+        });
+        let info = if info.is_none() { self.ask_info(sub, wanted) } else { None };
+        self.asked.insert(sub, Asked { info, work });
+        sub
+    }
+
+    /// Asks only what a track is.
+    pub fn track(&mut self, wanted: &Wanted) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        if !self.discovery.has(&wanted.path, &wanted.identity) {
+            self.events.push_back(Event::Lost { sub });
+            return sub;
+        }
+        let info = self.ask_info(sub, wanted);
+        self.asked.insert(sub, Asked { info, work: Work::Info });
+        sub
+    }
+
+    fn ask_info(&mut self, sub: u64, wanted: &Wanted) -> Option<u64> {
+        if !self.version.has_setup() {
+            // There is nothing to ask.
+            self.events.push_back(Event::Info { sub, info: track::unknown() });
+            return None;
+        }
+        let stream = self.request(TRACK, Kind::Info { sub });
+        let mut w = wire::begin();
+        let put = track::put_track(&mut w, &wanted.path, &wanted.track);
+        self.put(stream, w, put);
+        Some(stream)
+    }
+
+    /// Changes how a range of its subscription is wanted.
+    pub fn retune(&mut self, sub: u64, it: Retune) {
+        let Some(asked) = self.asked.get_mut(&sub) else { return };
+        match &mut asked.work {
+            Work::Info => return,
+            Work::Live(live) => {
+                live.bounds.priority = it.priority;
+                if live.until.is_none() {
+                    live.bounds.max_age = it.max_age;
+                }
+                live.is_stale = true;
+            }
+        }
+        self.update(sub);
+    }
+
+    /// Tells the peer what changed about a subscription. An update has to say again where it starts, and without that moq-lite-06
+    /// would go back as far as its new `max_age`. So this waits until that is known.
+    fn update(&mut self, sub: u64) {
+        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) else { return };
+        let Some(start) = live.start else { return };
+        if !live.is_stale || !self.version.has_update() {
+            return;
+        }
+        live.is_stale = false;
+        if live.bounds.start.is_none() {
+            live.bounds.start = Some((start, 0));
+        }
+        let (stream, bounds) = (live.stream, live.bounds);
+        let mut w = wire::begin();
+        let put = subscribe::put_update(&mut w, &bounds, self.version);
+        self.put(stream, w, put);
+    }
+
+    /// Asks for this range instead of the first one. That is only for a peer that says where its groups end when it is asked.
+    pub fn bound(&mut self, _sub: u64, _range: Range) {}
+
+    /// This side wants no more of its subscription.
+    pub fn unsubscribe(&mut self, sub: u64) {
+        let Some(Asked { info, work }) = self.asked.remove(&sub) else { return };
+        if let Some(info) = info {
+            self.leave(info);
+        }
+        match work {
+            Work::Info => {}
+            Work::Live(live) => self.leave(live.stream),
+        }
+    }
+
+    fn leave(&mut self, stream: u64) {
+        self.reading.remove(stream);
+        self.out.cancel(stream, Refusal::Cancelled.code());
+    }
+
+    /// Answers a request for what a track is.
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo) {
+        let mut w = wire::begin();
+        let put = track::put_info(info, &mut w, self.version);
+        if !self.put(stream, w, put) {
+            self.refuse(stream, Refusal::Internal);
+            return;
+        }
+        self.out.fin(stream);
+    }
+
+    /// Whether the subscriber takes more of what is said of its subscription. A fetch is told nothing.
+    pub fn may_answer(&self, request: u64) -> bool {
+        self.out.room(request) > 0 || self.served.get(&request).is_some_and(|served| served.is_fetch)
+    }
+
+    /// Whether it is known yet how the frames that this subscriber gets are written, and this says how.
+    pub fn is_framed(&self, request: u64) -> bool {
+        self.served.get(&request).is_some_and(|served| served.framing.is_some())
+    }
+
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo) {
+        if let Some(served) = self.served.get_mut(&request) {
+            served.framing =
+                Some(Framing { is_timed: info.timescale > 0, is_compressed: info.compression == Compression::Deflate });
+        }
+        // The track is there.
+        self.accept(request, info.priority);
+    }
+
+    fn accept(&mut self, request: u64, priority: i8) {
+        let Some(served) = self.served.get_mut(&request) else { return };
+        if std::mem::replace(&mut served.is_accepted, true) || served.is_fetch || self.version.has_setup() {
+            return;
+        }
+        let mut w = wire::begin();
+        let put = subscribe::put_ok(&mut w, priority, self.version);
+        self.put(request, w, put);
+    }
+
+    /// The subscriber has all that it asked for.
+    pub fn finish(&mut self, request: u64) {
+        let Some(served) = self.served.remove(&request) else { return };
+        if served.is_fetch {
+            // Nothing came of it, or its stream is over already.
+            self.out.reset(request, Refusal::NotFound.code());
+        } else {
+            self.out.fin(request);
+        }
+    }
+
+    /// Lets go of a request, and of its groups that are on their way.
+    fn unserve(&mut self, request: u64, why: Refusal) {
+        self.served.remove(&request);
+        let mut gone = Vec::new();
+        'going: for (stream, going) in self.going.iter() {
+            if going.request == request {
+                gone.push(*stream);
+            }
+        }
+        'gone: for stream in gone {
+            self.going.remove(&stream);
+            self.out.reset(stream, why.code());
+        }
+        if let Some(reading) = self.reading.get_mut(request) {
+            reading.kind = Kind::Over;
+        }
+    }
+
+    /// A request isn't answered, or not any further.
+    pub fn refuse(&mut self, request: u64, why: Refusal) {
+        self.unserve(request, why);
+        self.out.cancel(request, why.code());
+    }
+
+    /// The streams of one of the peer's subscriptions.
+    pub fn sink(&mut self, request: u64) -> Groups<'_> {
+        Groups { peer: self, request }
+    }
+
+    /// Asks the peer to leave, and to go on at this URI unless it is empty. Before moq-lite-04, a session only closes.
+    pub fn goaway(&mut self, uri: &str) {
+        if !self.version.has_goaway() {
+            return;
+        }
+        let stream = self.request(GOAWAY, Kind::Over);
+        let mut w = wire::begin();
+        let put = hello::put_goaway(&mut w, uri);
+        self.put(stream, w, put);
+    }
+
+    // ---- What the peer says
+
+    /// Whether it takes more of this stream for now. What waits is read again by [`Peer::resume`].
+    pub fn wants(&self, stream: u64) -> bool {
+        match self.reading.get(stream) {
+            Some(reading) => reading.hold.is_none(),
+            None => true,
+        }
+    }
+
+    /// These bytes came on a stream, and with `is_end` nothing more does.
+    pub fn recv<H: Host>(&mut self, stream: u64, bytes: &[u8], is_end: bool, host: &mut H) {
+        if self.out.is_closed() {
+            return;
+        }
+        if is_theirs(stream) && !self.reading.has(stream) {
+            if !self.expect(stream, Kind::New) {
+                self.close(Fault::TooMany);
+                return;
+            }
+            if !is_uni(stream) {
+                self.out.accept(stream);
+            }
+        }
+        let Some(mut reading) = self.reading.remove(stream) else { return };
+        reading.rest.extend_from_slice(bytes);
+        reading.has_ended = reading.has_ended || is_end;
+        self.read(stream, reading, host);
+    }
+
+    /// Reads on what had to wait, and asks for what is next of what is over.
+    pub fn resume<H: Host>(&mut self, host: &mut H) {
+        if std::mem::take(&mut self.is_settled) {
+            // They don't wait for quite the same.
+            'streams: for stream in self.reading.held(Hold::Session) {
+                self.again(stream, host);
+            }
+        }
+        'holds: for hold in self.reading.holds() {
+            if hold == Hold::Session {
+                continue;
+            }
+            'held: for _ in 0..self.reading.count(hold) {
+                let Some(stream) = self.reading.first(hold) else { break };
+                self.again(stream, host);
+                if self.reading.first(hold) == Some(stream) {
+                    break;
+                }
+            }
+        }
+        let now = host.now();
+        let version = self.version;
+        let mut subs = Vec::new();
+        'asked: for (sub, asked) in self.asked.iter_mut() {
+            if let (Work::Live(live), None) = (&mut asked.work, asked.info) {
+                if live.is_due(version, now) {
+                    subs.push(*sub);
+                }
+            }
+        }
+        'subs: for sub in subs {
+            self.settle(sub, host);
+        }
+    }
+
+    /// When to [resume](Peer::resume) if nothing happens before.
+    pub fn deadline(&self) -> Option<Instant> {
+        let mut first: Option<Instant> = None;
+        'asked: for asked in self.asked.values() {
+            let Work::Live(Live { quiet: Some(since), .. }) = &asked.work else { continue };
+            let due = since.saturating_add(GRACE);
+            if !first.is_some_and(|first| first <= due) {
+                first = Some(due);
+            }
+        }
+        first
+    }
+
+    /// Whatever a subscription still waits for is over, as nothing more comes. One that ends stays until whoever asked has it all.
+    fn settle<H: Host>(&mut self, sub: u64, host: &mut H) {
+        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) else { return };
+        if !host.may_say(sub) {
+            return;
+        }
+        let is_over = live.is_over;
+        let ended = if is_over { live.settled(self.version) } else { None };
+        let mut missing = Vec::new();
+        if let Some((start, end)) = live.owed(self.version) {
+            'gaps: for _ in 0..=live.told.len() {
+                let Some((start, end)) = live.told.gap(start, end) else { break };
+                live.told.mark(start, end);
+                missing.push((start, end));
+            }
+        }
+        'missing: for (start, end) in missing {
+            host.said(sub, Response::Drop { start, end });
+        }
+        if !is_over {
+            return;
+        }
+        if let Some(group) = ended {
+            if !self.version.is_last() {
+                host.said(sub, Response::End { group });
+            }
+        }
+        self.lost(sub);
+    }
+
+    fn again<H: Host>(&mut self, stream: u64, host: &mut H) {
+        if self.out.is_closed() {
+            return;
+        }
+        if let Some(reading) = self.reading.remove(stream) {
+            self.read(stream, reading, host);
+        }
+    }
+
+    fn read<H: Host>(&mut self, stream: u64, mut reading: Reading, host: &mut H) {
+        let bytes = std::mem::take(&mut reading.rest);
+        let mut r = Decoder::new(&bytes, FORM);
+        reading.hold = None;
+        let mut then = Then::Short;
+        'messages: for _ in 0..=bytes.len() {
+            // A group begins with its header, even if no frame follows.
+            if r.is_empty() && !matches!(reading.kind, Kind::Group(Some(Coming { frames: None, .. }))) {
+                then = Then::Short;
+                break;
+            }
+            let mut ahead = r.clone();
+            then = self.step(stream, &mut reading.kind, &mut ahead, host);
+            match then {
+                Then::More => r = ahead,
+                Then::Short | Then::Wait(_) | Then::Over | Then::Close(_) => break,
+            }
+        }
+        match then {
+            Then::Close(fault) => {
+                self.close(fault);
+                return;
+            }
+            Then::Over => {
+                if reading.has_ended {
+                    return;
+                }
+                reading.kind = Kind::Over;
+                self.reading.insert(stream, reading);
+                return;
+            }
+            Then::Wait(hold) => reading.hold = Some(hold),
+            Then::More | Then::Short => {}
+        }
+        if r.remaining() < bytes.len() {
+            reading.rest.extend_from_slice(r.rest());
+        } else {
+            // Nothing was read, so what is there stays where it is, however often a message goes on.
+            reading.rest = bytes;
+        }
+        if reading.hold.is_some() || !reading.has_ended {
+            self.reading.insert(stream, reading);
+            return;
+        }
+        let is_whole = reading.rest.is_empty();
+        self.ended(stream, reading.kind, is_whole, host);
+    }
+
+    /// Reads one message.
+    fn step<H: Host>(&mut self, stream: u64, kind: &mut Kind, r: &mut Decoder<'_>, host: &mut H) -> Then {
+        match self.message(stream, kind, r, host) {
+            Ok(then) => then,
+            Err(then) => then,
+        }
+    }
+
+    fn message<H: Host>(&mut self, stream: u64, kind: &mut Kind, r: &mut Decoder<'_>, host: &mut H) -> Result<Then, Then> {
+        match kind {
+            Kind::New => {
+                let number = read(r.varint())?;
+                let known = if is_uni(stream) { uni(number, self.version) } else { bidi(number, self.version) };
+                match known {
+                    Some(Kind::Setup { .. }) if self.is_ready => return Ok(Then::Close(Fault::Violation)),
+                    Some(known) => *kind = known,
+                    None => {
+                        self.out.cancel(stream, Refusal::NotSupported.code());
+                        return Ok(Then::Over);
+                    }
+                }
+                Ok(Then::More)
+            }
+            Kind::Session => {
+                r.rest();
+                Ok(Then::More)
+            }
+            Kind::Setup { is_read: true } => Ok(Then::Close(Fault::Violation)),
+            Kind::Setup { is_read } => {
+                (self.node, self.declared) = read(hello::read_setup(r))?;
+                *is_read = true;
+                self.ready();
+                Ok(Then::More)
+            }
+            Kind::Group(None) => {
+                let header = read(Header::read(r, self.version))?;
+                let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&header.id) else {
+                    // It crossed the end of the subscription.
+                    self.out.stop(stream, Refusal::Cancelled.code());
+                    return Ok(Then::Over);
+                };
+                live.comes(header.group);
+                *kind = Kind::Group(Some(Coming { header, frames: None }));
+                Ok(Then::More)
+            }
+            Kind::Group(Some(coming)) => self.group(stream, coming, r, host),
+            // Who asks has to be known first.
+            Kind::Announce { .. } | Kind::Subscribe { .. } | Kind::Fetch { .. } | Kind::Track { .. } if !self.is_ready => {
+                Ok(Then::Wait(Hold::Session))
+            }
+            Kind::Announce { is_known: true }
+            | Kind::Fetch { is_known: true }
+            | Kind::Track { is_known: true }
+            | Kind::Goaway { is_known: true } => Ok(Then::Close(Fault::Violation)),
+            Kind::Announce { is_known } => {
+                let (prefix, exclude) = read(announce::read_request(r, self.version))?;
+                *is_known = true;
+                // moq-lite-06 has it from the Setup.
+                let exclude = if self.version.has_exclude() { exclude } else { self.node };
+                let mut msgs = Vec::new();
+                if !self.discovery.asks(stream, prefix, exclude, &mut msgs) {
+                    self.out.cancel(stream, Refusal::NotSupported.code());
+                    return Ok(Then::Over);
+                }
+                self.hand(msgs);
+                self.begin();
+                Ok(Then::More)
+            }
+            Kind::Subscribe { is_known: true } => {
+                let bounds = read(subscribe::read_update(r, self.version))?;
+                self.edit(stream, bounds.range(self.version));
+                Ok(Then::More)
+            }
+            Kind::Subscribe { is_known } => {
+                let Subscribe { id, path, track, bounds } = read(Subscribe::read(r, self.version))?;
+                *is_known = true;
+                if self.served.values().any(|served| served.id == id && !served.is_fetch) {
+                    return Ok(Then::Close(Fault::Violation));
+                }
+                self.serve(stream, id, path, track, bounds.range(self.version), false);
+                Ok(Then::More)
+            }
+            Kind::Fetch { is_known } => {
+                let Fetch { path, track, priority, group, first, last } = read(Fetch::read(r, self.version))?;
+                *is_known = true;
+                let start = Anchor::Position { group, frame: first };
+                let end = match last {
+                    Some(last) => Anchor::Position { group, frame: last.saturating_add(1) },
+                    None => Anchor::Position { group: group.saturating_add(1), frame: 0 },
+                };
+                self.serve(stream, 0, path, track, Range { priority, order: Order::Ascending, start, end }, true);
+                Ok(Then::More)
+            }
+            Kind::Track { is_known } => {
+                let (path, track) = read(track::read_track(r))?;
+                *is_known = true;
+                let wanted = self.wanted(path, track);
+                self.events.push_back(Event::Track { stream, wanted });
+                Ok(Then::More)
+            }
+            Kind::Goaway { is_known } => {
+                let uri = read(hello::read_goaway(r))?;
+                *is_known = true;
+                self.events.push_back(Event::Goaway { uri });
+                Ok(Then::More)
+            }
+            Kind::Announced => {
+                let message = if self.discovery.is_first(stream) {
+                    Message::read_first(r, self.version)
+                } else {
+                    Message::read(r, self.version)
+                };
+                let message = read(message)?;
+                let mut msgs = Vec::new();
+                match self.discovery.hear(stream, message, &mut msgs) {
+                    Ok(()) => {}
+                    Err(Broken::Violation) => return Ok(Then::Close(Fault::Violation)),
+                    Err(Broken::TooMany) => return Ok(Then::Close(Fault::TooMany)),
+                }
+                self.hand(msgs);
+                Ok(Then::More)
+            }
+            Kind::Answers { sub } => {
+                if !host.may_say(*sub) {
+                    return Ok(Then::Wait(Hold::Answers(*sub)));
+                }
+                let answer = read(subscribe::read_answer(r, self.version))?;
+                match self.answer(*sub, answer, host) {
+                    Heard::Violation => Ok(Then::Close(Fault::Violation)),
+                    Heard::Fine | Heard::Stop => Ok(Then::More),
+                }
+            }
+            Kind::Info { sub } => {
+                let info = read(track::read_info(r, self.version))?;
+                let sub = *sub;
+                if let Some(asked) = self.asked.get_mut(&sub) {
+                    asked.info = None;
+                    self.events.push_back(Event::Info { sub, info });
+                }
+                self.out.fin(stream);
+                Ok(Then::Over)
+            }
+            Kind::Over => Ok(Then::Over),
+        }
+    }
+
+    /// The broadcast is the one that this peer was told of. If it was told of none, there may be one all the same.
+    fn wanted(&self, path: Path, track: String) -> Wanted {
+        let identity = self.discovery.identity(&path);
+        Wanted { path, identity, node: None, track, is_meta: false }
+    }
+
+    fn serve(&mut self, stream: u64, id: u64, path: Path, track: String, range: Range, is_fetch: bool) {
+        self.served.insert(
+            stream,
+            Served { id, is_fetch, range, number: 0, framing: None, is_accepted: false, is_started: false },
+        );
+        let mut ranges = Vec::new();
+        ranges.push(range);
+        let wanted = self.wanted(path, track);
+        self.events.push_back(Event::Subscribe { stream, wanted, ranges });
+        // It ends with the last group. Until then the subscriber may still change it. From moq-lite-05 on, a subscription that isn't
+        // told where the track ends is the subscriber's to finish, and to do so here breaks the session.
+        if is_fetch || !self.version.has_setup() {
+            self.events.push_back(Event::Finish { stream });
+        }
+    }
+
+    /// The subscriber wants this instead.
+    fn edit(&mut self, stream: u64, range: Range) {
+        let Some(served) = self.served.get_mut(&stream) else { return };
+        let before = std::mem::replace(&mut served.range, range);
+        let (mut remove, mut add, mut retune) = (Vec::new(), Vec::new(), Vec::new());
+        if is_same(&before, &range) {
+            retune.push(Retune { id: served.number, priority: range.priority, order: range.order, max_age: max_age(&range) });
+        } else {
+            remove.push(served.number);
+            add.push(range);
+            served.number = served.number.saturating_add(1);
+        }
+        self.events.push_back(Event::Edit { stream, remove, add, retune, is_wide: false });
+    }
+
+    /// What the publisher said of a subscription of this side.
+    fn answer<H: Host>(&mut self, sub: u64, answer: subscribe::Answer, host: &mut H) -> Heard {
+        let version = self.version;
+        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) else { return Heard::Stop };
+        live.quiet = None;
+        let start = match answer {
+            subscribe::Answer::Ok { start } => {
+                if std::mem::replace(&mut live.is_accepted, true) {
+                    return Heard::Violation;
+                }
+                match start {
+                    Some(start) => start,
+                    None => return Heard::Fine,
+                }
+            }
+            subscribe::Answer::Start { group } => group,
+            subscribe::Answer::End { group } => {
+                if live.end.is_some() {
+                    return Heard::Violation;
+                }
+                live.end = Some(group);
+                // What moq-lite-05 means by that is known once all groups are there.
+                return if version.is_last() { host.said(sub, Response::End { group }) } else { Heard::Fine };
+            }
+            subscribe::Answer::Drop { start, end } => {
+                live.mark(start, end);
+                // Before it starts, none of its groups were waited for.
+                return if live.start.is_some() { host.said(sub, Response::Drop { start, end }) } else { Heard::Fine };
+            }
+        };
+        if live.start.is_some() {
+            return Heard::Violation;
+        }
+        live.start = Some(start);
+        self.update(sub);
+        host.said(sub, Response::Start { id: 0, start: Some(start), edge: Edge::Unknown })
+    }
+
+    fn group<H: Host>(&mut self, stream: u64, coming: &mut Coming, r: &mut Decoder<'_>, host: &mut H) -> Result<Then, Then> {
+        let Header { id, group, first } = coming.header;
+        let has_setup = self.version.has_setup();
+        let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&id) else {
+            self.out.stop(stream, Refusal::Cancelled.code());
+            return Ok(Then::Over);
+        };
+        let heard = match &mut coming.frames {
+            None => {
+                if !has_setup && live.start.is_none() {
+                    // Nothing else says where it starts.
+                    if !host.may_say(id) {
+                        return Ok(Then::Wait(Hold::Groups(id)));
+                    }
+                    live.start = Some(group);
+                    self.update(id);
+                    host.said(id, Response::Start { id: 0, start: Some(group), edge: Edge::Unknown });
+                }
+                if !host.may_open(id) {
+                    return Ok(Then::Wait(Hold::Groups(id)));
+                }
+                coming.frames = Some(Frames::new(self.version));
+                match host.open(id, group, first) {
+                    Heard::Fine => {
+                        if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&id) {
+                            live.mark(group, group.saturating_add(1));
+                        }
+                        Heard::Fine
+                    }
+                    heard => heard,
+                }
+            }
+            Some(frames) => match frames.next(r) {
+                Ok(None) => return Ok(Then::Short),
+                Ok(Some(Piece::Frame { len })) => host.begin(id, group, group, len, None),
+                Ok(Some(Piece::Bytes(bytes))) => host.bytes(id, group, bytes),
+                Err(_) => Heard::Violation,
+            },
+        };
+        match heard {
+            Heard::Fine => Ok(Then::More),
+            Heard::Stop => {
+                self.out.stop(stream, Refusal::Cancelled.code());
+                self.came(id);
+                Ok(Then::Over)
+            }
+            Heard::Violation => {
+                self.broken(stream, id);
+                Ok(Then::Over)
+            }
+        }
+    }
+
+    /// Only the track is broken.
+    fn broken(&mut self, stream: u64, sub: u64) {
+        self.out.stop(stream, Refusal::Malformed.code());
+        self.lost(sub);
+    }
+
+    /// A group's stream is over.
+    fn came(&mut self, sub: u64) {
+        if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) {
+            live.open = live.open.saturating_sub(1);
+            live.quiet = None;
+        }
+    }
+
+    /// The peer finished a stream, after a whole message or not.
+    fn ended<H: Host>(&mut self, stream: u64, kind: Kind, is_whole: bool, host: &mut H) {
+        match kind {
+            Kind::Group(Some(Coming { header: Header { id, group, .. }, frames: Some(frames) })) => {
+                self.came(id);
+                let is_whole = is_whole && frames.is_between();
+                host.done(id, group, if is_whole { Over::Whole { end_ts: group.saturating_add(1) } } else { Over::Cut });
+            }
+            Kind::Group(Some(Coming { header, frames: None })) => self.came(header.id),
+            // The header was lost, or nobody waits for it.
+            Kind::Group(None) | Kind::Over => {}
+            Kind::New if is_uni(stream) => {}
+            _ if !is_whole => self.close(Fault::Violation),
+            Kind::Setup { is_read: true } => {}
+            Kind::Announce { is_known: true } => {
+                self.out.fin(stream);
+                self.quiet(stream);
+            }
+            Kind::Announced => {
+                self.out.fin(stream);
+                self.unheard(stream);
+            }
+            Kind::Subscribe { is_known: true } => {
+                // It wants no more of it.
+                if self.served.contains_key(&stream) {
+                    self.unserve(stream, Refusal::Cancelled);
+                    self.out.fin(stream);
+                    self.events.push_back(Event::Gone { stream });
+                }
+            }
+            Kind::Fetch { is_known: true } => self.gone(stream),
+            Kind::Track { is_known: true } => {}
+            Kind::Goaway { is_known: true } => self.out.fin(stream),
+            Kind::Answers { sub } => {
+                if let Some(Asked { work: Work::Live(live), .. }) = self.asked.get_mut(&sub) {
+                    // Its groups may still be on their way.
+                    live.is_over = true;
+                    self.out.fin(stream);
+                }
+            }
+            Kind::Info { sub } => self.lost(sub),
+            // The session goes with it.
+            Kind::Session => self.close(Fault::Violation),
+            Kind::New
+            | Kind::Setup { .. }
+            | Kind::Announce { .. }
+            | Kind::Subscribe { .. }
+            | Kind::Fetch { .. }
+            | Kind::Track { .. }
+            | Kind::Goaway { .. } => self.close(Fault::Violation),
+        }
+    }
+
+    /// The peer asks for no more announcements on this stream.
+    fn quiet(&mut self, stream: u64) {
+        let mut msgs = Vec::new();
+        self.discovery.leaves(stream, &mut msgs);
+        self.hand(msgs);
+        self.begin();
+    }
+
+    /// The peer announces nothing more on this stream.
+    fn unheard(&mut self, stream: u64) {
+        let mut msgs = Vec::new();
+        self.discovery.ended(stream, &mut msgs);
+        self.hand(msgs);
+    }
+
+    fn lost(&mut self, sub: u64) {
+        if self.asked.contains_key(&sub) {
+            self.unsubscribe(sub);
+            self.events.push_back(Event::Lost { sub });
+        }
+    }
+
+    /// The peer gave up a request.
+    fn gone(&mut self, stream: u64) {
+        if self.served.contains_key(&stream) {
+            self.refuse(stream, Refusal::Cancelled);
+            self.events.push_back(Event::Gone { stream });
+        }
+    }
+
+    /// The peer reset a stream.
+    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+        let Some(reading) = self.reading.remove(stream) else { return };
+        match reading.kind {
+            Kind::Group(Some(Coming { header, frames })) => {
+                self.came(header.id);
+                if frames.is_some() {
+                    host.done(header.id, header.group, Over::Cut);
+                }
+            }
+            Kind::Setup { .. } | Kind::Session => self.close(Fault::Violation),
+            Kind::Announce { .. } => {
+                self.out.reset(stream, Refusal::Cancelled.code());
+                self.quiet(stream);
+            }
+            Kind::Announced => {
+                self.out.reset(stream, Refusal::Cancelled.code());
+                self.unheard(stream);
+            }
+            Kind::Subscribe { is_known: true } | Kind::Fetch { is_known: true } => self.gone(stream),
+            Kind::Answers { sub } | Kind::Info { sub } => self.lost(sub),
+            Kind::New
+            | Kind::Group(None)
+            | Kind::Subscribe { .. }
+            | Kind::Fetch { .. }
+            | Kind::Track { .. }
+            | Kind::Goaway { .. }
+            | Kind::Over => self.out.reset(stream, Refusal::Cancelled.code()),
+        }
+    }
+
+    /// The peer wants no more of a stream that this side writes on.
+    pub fn stopped(&mut self, stream: u64) {
+        if self.served.contains_key(&stream) {
+            self.gone(stream);
+            return;
+        }
+        if let Some(going) = self.going.remove(&stream) {
+            self.out.reset(stream, Refusal::Cancelled.code());
+            self.events.push_back(Event::Stopped { stream: going.request, group: stream });
+            return;
+        }
+        if let Some(reading) = self.reading.get_mut(stream) {
+            if let Kind::Announce { .. } = reading.kind {
+                reading.kind = Kind::Over;
+                self.out.reset(stream, Refusal::Cancelled.code());
+                self.quiet(stream);
+            }
+        }
+    }
+}
+
+fn uni(number: u64, version: Version) -> Option<Kind> {
+    match number {
+        GROUP => Some(Kind::Group(None)),
+        SETUP if version.has_setup() => Some(Kind::Setup { is_read: false }),
+        _ => None,
+    }
+}
+
+/// `None` also for a probe, as this side reports no rates.
+fn bidi(number: u64, version: Version) -> Option<Kind> {
+    match number {
+        ANNOUNCE => Some(Kind::Announce { is_known: false }),
+        SUBSCRIBE => Some(Kind::Subscribe { is_known: false }),
+        FETCH if version.has_setup() => Some(Kind::Fetch { is_known: false }),
+        GOAWAY if version.has_goaway() => Some(Kind::Goaway { is_known: false }),
+        TRACK if version.has_setup() => Some(Kind::Track { is_known: false }),
+        _ => None,
+    }
+}
+
+/// The streams of one subscription of the peer, or the one of its fetch.
+#[derive(Drop)]
+pub struct Groups<'a> {
+    peer: &'a mut Peer,
+    request: u64,
+}
+
+impl Groups<'_> {
+    /// What this group is can't be said, so it isn't sent.
+    fn give_up(&mut self, stream: u64) {
+        let Some(going) = self.peer.going.remove(&stream) else { return };
+        self.peer.out.reset(stream, Refusal::Malformed.code());
+        self.say(Response::Drop { start: going.group, end: going.group.saturating_add(1) });
+    }
+}
+
+impl Sink for Groups<'_> {
+    fn say(&mut self, said: Response) {
+        self.peer.accept(self.request, 0);
+        let Some(served) = self.peer.served.get_mut(&self.request) else { return };
+        if served.is_fetch {
+            return;
+        }
+        if let Response::Start { start: Some(_), .. } = said {
+            // Only the first one is said.
+            if std::mem::replace(&mut served.is_started, true) {
+                return;
+            }
+        }
+        let mut w = wire::begin();
+        let put = subscribe::put_response(&mut w, &said, self.peer.version);
+        self.peer.put(self.request, w, put);
+        if let Response::End { .. } = said {
+            self.peer.events.push_back(Event::Finish { stream: self.request });
+        }
+    }
+
+    fn open(&mut self, group: u64, first: u64, priority: i8) -> Option<u64> {
+        let served = self.peer.served.get(&self.request)?;
+        let framing = served.framing?;
+        let (id, is_fetch) = (served.id, served.is_fetch);
+        let stream = if is_fetch { self.request } else { self.peer.out.open_uni() };
+        self.peer.out.tune(stream, priority);
+        let writer = Writer::new(self.peer.version, framing);
+        self.peer.going.insert(stream, Going { request: self.request, group, writer, packed: None });
+        // Whoever inflates it needs all of it from the start.
+        let mut is_right = !framing.is_compressed || first == 0;
+        if !is_fetch {
+            let mut w = wire::begin();
+            let put = w.varint(GROUP).and(Header { id, group, first }.put(&mut w, self.peer.version));
+            is_right = self.peer.put(stream, w, put) && is_right;
+        }
+        if !is_right {
+            self.give_up(stream);
+        }
+        Some(stream)
+    }
+
+    fn room(&self, stream: u64) -> usize {
+        // Whatever is left of one that was given up goes nowhere.
+        if self.peer.going.contains_key(&stream) { self.peer.out.room(stream) } else { usize::MAX }
+    }
+
+    fn frame(&mut self, stream: u64, ts: u64, len: u64, inflated_size: Option<u32>) {
+        let mut w = wire::begin();
+        let Some(going) = self.peer.going.get_mut(&stream) else { return };
+        let mut size = len;
+        let mut is_right = true;
+        if going.writer.is_compressed() {
+            match inflated_size {
+                Some(inflated) if len > 0 || inflated == 0 => {
+                    size = inflated as u64;
+                    going.packed = if len > 0 { Some((len, inflated)) } else { None };
+                }
+                _ => is_right = false,
+            }
+        }
+        if !is_right || going.writer.frame(&mut w, ts, size).is_err() {
+            self.give_up(stream);
+            return;
+        }
+        self.peer.out.write(stream, w.finish());
+    }
+
+    fn bytes(&mut self, stream: u64, bytes: &[u8]) {
+        let Some(going) = self.peer.going.get_mut(&stream) else { return };
+        match going.packed {
+            None => self.peer.out.write(stream, bytes.to_vec()),
+            Some((left, size)) => {
+                let left = left.saturating_sub(bytes.len() as u64);
+                going.packed = if left > 0 { Some((left, size)) } else { None };
+                self.peer.out.inflate(stream, bytes.to_vec(), size, left == 0);
+            }
+        }
+    }
+
+    fn finish(&mut self, stream: u64, _end_ts: Option<u64>) {
+        if self.peer.going.remove(&stream).is_some() {
+            self.peer.out.fin(stream);
+        }
+    }
+
+    fn reset(&mut self, stream: u64, why: Reset) {
+        if self.peer.going.remove(&stream).is_some() {
+            let why = match why {
+                Reset::Cut => Refusal::Internal,
+                Reset::Old => Refusal::Old,
+                Reset::Skipped => Refusal::Skipped,
+            };
+            self.peer.out.reset(stream, why.code());
+        }
+    }
+
+    fn tune(&mut self, stream: u64, priority: i8) {
+        self.peer.out.tune(stream, priority);
+    }
+}

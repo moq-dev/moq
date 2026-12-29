@@ -42,7 +42,7 @@ Settled maintainer decisions (2026-12-28, `/quest-plan` redesign spike):
 Standing rules across all child quests:
 - **Implementer routing (maintainer, 2026-12-28):** Every quest in `quest/0.23/moq-net-redesign/` sets `## Role: advice` so `quest next` excludes it from the `astra-opus` A/B split and never puts Codex/Astra on its `models` list; when dispatching from `/quest-run` or `/quest-yolo`, run on **Claude Opus (`claude-opus-5-6`)** (never Codex/Astra; prefer Opus over Neon from the `advice` ladder).
 - **Modular single-owner Rattle crates:** Keep each new Rattle core/wire crate small (`<= ~1,000-1,500` LOC where practical), single-owner (`&mut self` + events), `#![never_panics]`, and `#![total]`, bounding every peer-controlled map, queue, and buffer by spent credit or a documented limit well above real use (`AGENTS.md`).
-- **Acyclic layering:** `rattle/kixel_{route,relay,node}` own link/mesh routing primitives with zero dependency on `rattle/moq_*`; core `moq` crates (`live_track`, `group_cache`, `route_node`, `health_monitor`, `track_bridge`, `track_reader`) have zero wire-version or IETF knowledge; wire adapters (`moq_lite08`, `moq_wire_lite07_06`, `moq_wire_ietf`) sit cleanly above core.
+- **Acyclic layering:** `rattle/kixel_{route,relay,node}` own link/mesh routing primitives with zero dependency on `rattle/moq_*`; core `moq` crates (`live_track`, `group_cache`, `route_node`, `health_monitor`, `track_bridge`, `track_reader`) have zero wire-version or IETF knowledge; wire adapters (`moq_lite08`, `moq_wire_lite{,06,07}`, `moq_wire_ietf`) sit cleanly above core.
 - **Trust boundary:** Rattle proves 64-bit MIR (`core`/`alloc`) only. `mir2rs`, `snek js` (`mir2wasmgc`), `rustc`, `klaw` liveness checks, ASan/Miri, and wire interop remain tested only. Every crate documents its proven-vs-tested boundary explicitly.
 - **Proving and MIR uploads:** Run `snek prove --check` on Linux (`x86_64` or `aarch64`) with bwrap-free `snek-v0.2.0`, upload new/updated MIR objects to `https://mir.moq.dev` via `snek upload` (`SNEK_R2_*` from `bws`), and verify `snek upload --check` and `just ci`.
 
@@ -58,7 +58,7 @@ Execution waves:
   6. Done: [`rattle/`](/rattle/README.md) has `track_bridge` and `track_reader`, tested through `bridge_cases`, which joins all of these into relays. The docs of both say what a wire adapter has to do for them
 - **Wave 3 (Isolated wire protocol adapters, parallel):**
   7. Done: [`rattle/`](/rattle/README.md) has `moq_lite08_wire`, `moq_lite08`, and `kixel_moq`, tested through `lite08_cases`, which joins sessions of both into relays. What joins a session to the route table, the bridge, and the cache lives in that harness (`hub.rt`, `node.rt`), for the cutover to take over
-  8. [Implement isolated moq-lite-07 and moq-lite-01..06 compatibility adapter](/quest/0.23/moq-net-redesign/wire-lite07-compat.md) (`[M]`)
+  8. Done: [`rattle/`](/rattle/README.md) has `moq_wire_lite07`, `moq_wire_lite06`, and what they share in `moq_wire_lite`, tested through `lite07_cases` against the `rs/moq-net` that ships
   9. Done: [`rattle/`](/rattle/README.md) has the `moq-transport` adapter in the `moq_wire_ietf*` crates, tested through `ietf_cases`. The docs of `Link` say what a host has to do for it
 - **Wave 4 (Host cutovers & legacy deletion):**
   10. [Cut rs/moq-net and rs/moq-wire over to native Rattle core and delete legacy engine](/quest/0.23/moq-net-redesign/cutover-rs.md) (`[L]`)

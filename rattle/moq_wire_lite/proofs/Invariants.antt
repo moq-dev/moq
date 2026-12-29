@@ -1,0 +1,52 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.moq_wire_lite.crate.given use
+    assemble-impl-Assembly-close-given, feed-impl-Feed-close-given, fetch-impl-Fetch-release-given, fetch-impl-Fetches-close-given
+from Rattle.moq_wire_lite.crate.given use proven-impl-Proven-add-given, proven-impl-Proven-prev-given
+from Rattle.moq_wire_lite.crate.given use range-impl-Ranges-add-given, range-impl-Ranges-edit-given
+from Rattle.moq_wire_lite.crate.given use serve-impl-Flow-release-given, serve-impl-Serving-close-given
+from Rattle.moq_wire_lite.specs use AllHold, Holds
+from RattleGenerated.Prelude use Bool, length, ℕ, ⊤
+
+abbrev pub range-impl-Ranges-add {𝓁} : range-impl-Ranges-add-given {𝓁, _}
+range-impl-Ranges-add = record { loop-range = λ now. length now.self.old.live ≤ 16; }
+
+abbrev pub range-impl-Ranges-edit {𝓁} : range-impl-Ranges-edit-given {𝓁, _}
+range-impl-Ranges-edit = record {
+  loop-id = λ now. length now.self.old.live ≤ 16;
+  loop-retune = λ now. length now.self.old.live ≤ 16;
+}
+
+abbrev pub serve-impl-Flow-release {𝓁} : serve-impl-Flow-release-given {𝓁, _}
+serve-impl-Flow-release = record { left = λ now. ⊤; left-measure = λ now. length now.left; }
+
+abbrev pub serve-impl-Serving-close {𝓁} : serve-impl-Serving-close-given {𝓁, _}
+serve-impl-Serving-close = record {
+  parts = λ now. ⊤;
+  parts-measure = λ now. length now.parts;
+  flows = λ now. ⊤;
+  flows-measure = λ now. length now.flows;
+}
+
+abbrev pub proven-impl-Proven-add {𝓁} : proven-impl-Proven-add-given {𝓁, _}
+proven-impl-Proven-add = record {
+  known = λ now. (truth : ℕ → Bool) → AllHold truth now.args.self.old.known → Holds truth now.args.new
+    → AllHold truth now.self.old.known × Holds truth now.whole × AllHold truth now.known-iterator;
+}
+
+abbrev pub proven-impl-Proven-prev {𝓁} : proven-impl-Proven-prev-given {𝓁, _}
+proven-impl-Proven-prev = record { known = λ now. (truth : ℕ → Bool) → AllHold truth now.args.self.now.known → AllHold truth now.known-iterator; }
+
+abbrev pub assemble-impl-Assembly-close {𝓁} : assemble-impl-Assembly-close-given {𝓁, _}
+assemble-impl-Assembly-close = record { pieces = λ now. ⊤; pieces-measure = λ now. length now.pieces; }
+
+abbrev pub feed-impl-Feed-close {𝓁} : feed-impl-Feed-close-given {𝓁, _}
+feed-impl-Feed-close = record { groups = λ now. ⊤; groups-measure = λ now. length now.groups; }
+
+abbrev pub fetch-impl-Fetch-release {𝓁} : fetch-impl-Fetch-release-given {𝓁, _}
+fetch-impl-Fetch-release = record { coming = λ now. ⊤; coming-measure = λ now. length now.coming; held = λ now. ⊤; held-measure = λ now. length now.held; }
+
+abbrev pub fetch-impl-Fetches-close {𝓁} : fetch-impl-Fetches-close-given {𝓁, _}
+fetch-impl-Fetches-close = record { fetches = λ now. ⊤; fetches-measure = λ now. length now.fetches; answers = λ now. ⊤; answers-measure = λ now. length now.answers; gone = λ now. ⊤; gone-measure = λ now. length now.gone; }

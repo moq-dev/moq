@@ -1,0 +1,39 @@
+//! A relay that speaks moq-lite-01 to 07 on top of the core of moq-lite-08, as one [`World`](world::World).
+//!
+//! The Rust in `tests/` puts it between endpoints of `moq-net`, the library that ships.
+
+#![total]
+#![never_panics]
+
+mod cast;
+pub mod codec;
+mod talk;
+mod wire;
+pub mod world;
+
+/// Folds numbers into a hash.
+fn mix(numbers: &[u64]) -> u64 {
+    let mut hash: u64 = 1;
+    for it in numbers {
+        hash = (hash ^ *it).wrapping_mul(0x100_0000_01b3).rotate_left(23);
+    }
+    hash
+}
+
+/// `codec.rt`: one message of any version, read and written again.
+pub fn codec_cases(bytes: &[u8]) -> u64 {
+    mix(&codec::run(bytes))
+}
+
+/// `talk.rt`: all that a relay says to two peers, of which the script plays one.
+pub fn talk_cases(bytes: &[u8]) -> u64 {
+    mix(&talk::run(bytes))
+}
+
+/// Only a program has a verdict, and so MIR.
+#[partial]
+fn main() -> u8 {
+    let mut world = world::World::new(1, 4096, 1);
+    world.take(world::Op::Connect { versions: vec![7], is_relay: false, is_client: false, cost: 1 });
+    if world.close() { 0 } else { 1 }
+}

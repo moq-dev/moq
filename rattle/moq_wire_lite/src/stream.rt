@@ -1,0 +1,173 @@
+//! The streams of a session, as calls to whoever has the transport.
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// The most bytes of a stream that the transport has yet to take. Whoever writes more waits until it took some.
+pub const MAX_UNSENT: usize = 1 << 16;
+
+/// The most datagrams that wait for the transport to come for them.
+pub const MAX_DATAGRAMS: usize = 64;
+
+/// What the transport has to do. A stream's number tells who opened it, in its lowest bit, and whether only they write on it, in
+/// the next one. Those that this side opens have the lowest bit clear.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Out {
+    Open { stream: u64 },
+    /// Once these are on their way, it says so by [`Outbox::wrote`].
+    Write { stream: u64, bytes: Vec<u8> },
+    /// What these inflate to goes out, for a peer whose version has no compression. All that is inflated on a stream is one raw
+    /// DEFLATE stream, with a sync flush after each frame that lacks its last four bytes: `00 00 ff ff`. The frame has to have
+    /// `size` bytes then, and it is over if this `is_last`. If it has more or fewer, the transport resets the stream and calls
+    /// that stopped, and the peer never gets more than that. By [`Outbox::wrote`] it says how many of `bytes` it took, not how
+    /// many they became.
+    Inflate { stream: u64, bytes: Vec<u8>, size: u32, is_last: bool },
+    Fin { stream: u64 },
+    /// Nothing more goes out on it. What was written before is still wanted, so a transport that has RESET_STREAM_AT uses that.
+    Reset { stream: u64, code: u64 },
+    /// Nothing more is read from it.
+    Stop { stream: u64, code: u64 },
+    Tune { stream: u64, priority: i8 },
+    /// It is sent at once, or never.
+    Datagram { bytes: Vec<u8>, priority: i8 },
+    /// The session is over.
+    Close { code: u64 },
+}
+
+pub fn is_uni(stream: u64) -> bool {
+    stream / 2 % 2 == 1
+}
+
+/// What a session has yet to send.
+#[derive(Drop)]
+pub struct Outbox {
+    next_bi: u64,
+    next_uni: u64,
+    queue: VecDeque<Out>,
+    /// Every stream that this side writes on, and how much of that the transport has yet to take.
+    unsent: BTreeMap<u64, usize>,
+    /// How many of the queue are datagrams.
+    datagrams: usize,
+    is_closed: bool,
+    ghost few: { datagrams ≤ 64 },
+}
+
+impl Outbox {
+    pub fn new() -> Outbox {
+        Outbox { next_bi: 0, next_uni: 2, queue: VecDeque::new(), unsent: BTreeMap::new(), datagrams: 0, is_closed: false }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
+    pub fn open_bi(&mut self) -> u64 {
+        let stream = self.next_bi;
+        self.next_bi = stream.saturating_add(4);
+        self.start(stream)
+    }
+
+    pub fn open_uni(&mut self) -> u64 {
+        let stream = self.next_uni;
+        self.next_uni = stream.saturating_add(4);
+        self.start(stream)
+    }
+
+    fn start(&mut self, stream: u64) -> u64 {
+        self.queue.push_back(Out::Open { stream });
+        self.unsent.insert(stream, 0);
+        stream
+    }
+
+    /// The peer opened this one, and this side writes on it too.
+    pub fn accept(&mut self, stream: u64) {
+        if !self.unsent.contains_key(&stream) {
+            self.unsent.insert(stream, 0);
+        }
+    }
+
+    /// How much more of this stream it takes for now. Nothing, once this side doesn't write on it any more.
+    pub fn room(&self, stream: u64) -> usize {
+        match self.unsent.get(&stream) {
+            Some(unsent) => MAX_UNSENT.saturating_sub(*unsent),
+            None => 0,
+        }
+    }
+
+    pub fn write(&mut self, stream: u64, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(unsent) = self.unsent.get_mut(&stream) else { return };
+        *unsent = unsent.saturating_add(bytes.len());
+        self.queue.push_back(Out::Write { stream, bytes });
+    }
+
+    pub fn inflate(&mut self, stream: u64, bytes: Vec<u8>, size: u32, is_last: bool) {
+        let Some(unsent) = self.unsent.get_mut(&stream) else { return };
+        *unsent = unsent.saturating_add(bytes.len());
+        self.queue.push_back(Out::Inflate { stream, bytes, size, is_last });
+    }
+
+    /// The transport took so many bytes.
+    pub fn wrote(&mut self, stream: u64, len: usize) {
+        if let Some(unsent) = self.unsent.get_mut(&stream) {
+            *unsent = unsent.saturating_sub(len);
+        }
+    }
+
+    pub fn fin(&mut self, stream: u64) {
+        if self.unsent.remove(&stream).is_some() {
+            self.queue.push_back(Out::Fin { stream });
+        }
+    }
+
+    pub fn reset(&mut self, stream: u64, code: u64) {
+        if self.unsent.remove(&stream).is_some() {
+            self.queue.push_back(Out::Reset { stream, code });
+        }
+    }
+
+    pub fn stop(&mut self, stream: u64, code: u64) {
+        self.queue.push_back(Out::Stop { stream, code });
+    }
+
+    /// Neither side has more to say on it.
+    pub fn cancel(&mut self, stream: u64, code: u64) {
+        self.reset(stream, code);
+        self.stop(stream, code);
+    }
+
+    pub fn tune(&mut self, stream: u64, priority: i8) {
+        if self.unsent.contains_key(&stream) {
+            self.queue.push_back(Out::Tune { stream, priority });
+        }
+    }
+
+    /// Whether a datagram that is sent now goes out soon.
+    pub fn may_datagram(&self) -> bool {
+        !self.is_closed && self.datagrams < MAX_DATAGRAMS
+    }
+
+    pub fn datagram(&mut self, bytes: Vec<u8>, priority: i8) {
+        if !self.is_closed && self.datagrams < MAX_DATAGRAMS {
+            self.datagrams += 1;
+            self.queue.push_back(Out::Datagram { bytes, priority });
+        }
+    }
+
+    pub fn close(&mut self, code: u64) {
+        if !self.is_closed {
+            self.is_closed = true;
+            self.unsent.clear();
+            self.queue.push_back(Out::Close { code });
+        }
+    }
+
+    pub fn next(&mut self) -> Option<Out> {
+        let next = self.queue.pop_front();
+        if let Some(Out::Datagram { .. }) = &next {
+            self.datagrams = self.datagrams.saturating_sub(1);
+        }
+        next
+    }
+}

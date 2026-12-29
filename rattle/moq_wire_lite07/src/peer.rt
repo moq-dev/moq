@@ -1,0 +1,1110 @@
+//! One session: which stream carries what, both ways.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use kixel_net::Prefixes;
+use kixel_route::{Msg, NodeName};
+use moq_coding::coding::{DecodeError, Decoder, EncodeError, Encoder};
+use moq_wire_lite::feed::{Heard, Over};
+use moq_wire_lite::range::{Range, Response, Retune};
+use moq_wire_lite::readings::{Hold, Readings, Reads, is_theirs};
+use moq_wire_lite::serve::{Reset, Sink};
+use moq_wire_lite::session::{DatagramsInfo, Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::stream::{Out, Outbox, is_uni};
+
+use crate::announce::Message;
+use crate::discovery::{Broken, Discovery};
+use crate::group::{Frames, Framing, Header, Piece, Writer};
+use crate::session::{self, Bidi, Setup, Uni, Verdict};
+use crate::subscribe::{self, Subscribe, Update};
+use crate::track;
+use crate::wire::{self, FORM, Target};
+
+/// What comes on a stream.
+#[derive(Clone, Drop)]
+enum Kind {
+    /// Its type, first.
+    New,
+    Setup { is_read: bool },
+    Announce,
+    /// `None` until it says whose group it is.
+    Group(Option<Coming>),
+    /// A request of the peer. `is_known` once the first message was read.
+    Subscribe { is_known: bool },
+    Track { is_known: bool },
+    Datagrams { is_known: bool },
+    Auth { is_known: bool },
+    Goaway { is_known: bool },
+    /// What it answers to this side's requests.
+    Answers { sub: u64 },
+    Info { sub: u64 },
+    /// What it answers for a datagram track.
+    Carried { sub: u64 },
+    Verdicts { is_known: bool },
+    /// Nothing more of it counts.
+    Over,
+}
+
+#[derive(Clone, Drop)]
+struct Coming {
+    header: Header,
+    /// Once it is known how its track's frames are written.
+    frames: Option<Frames>,
+}
+
+/// A stream that the peer writes on.
+#[derive(Drop)]
+struct Reading {
+    kind: Kind,
+    /// What came of a message that isn't whole, or that waits.
+    rest: Vec<u8>,
+    hold: Option<Hold>,
+    /// Nothing follows what is there.
+    has_ended: bool,
+}
+
+impl Reads for Reading {
+    fn hold(&self) -> Option<Hold> {
+        self.hold
+    }
+}
+
+/// How reading a stream goes on.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+enum Then {
+    More,
+    /// There is no whole message.
+    Short,
+    /// Something else has to happen first.
+    Wait(Hold),
+    Over,
+    Close(Fault),
+}
+
+/// A subscription of this side.
+#[derive(Drop)]
+struct Asked {
+    /// `None` for one that only asks what the track is.
+    stream: Option<u64>,
+    /// Where the peer says what the track is, until it did.
+    info: Option<u64>,
+    framing: Option<Framing>,
+    is_meta: bool,
+}
+
+/// A datagram track that this side wants.
+#[derive(Drop)]
+struct Carried {
+    stream: u64,
+    /// Whether its info came. Datagrams before that are lost.
+    is_known: bool,
+}
+
+/// A datagram track that the peer wants.
+#[derive(Drop)]
+struct Carrying {
+    id: u64,
+    priority: i8,
+}
+
+/// A subscription of the peer.
+#[derive(Drop)]
+struct Served {
+    id: u64,
+    framing: Option<Framing>,
+}
+
+/// A group on its way to the peer.
+#[derive(Drop)]
+struct Going {
+    request: u64,
+    header: Header,
+    writer: Writer,
+}
+
+/// A session of moq-lite-07.
+#[derive(Drop)]
+pub struct Peer {
+    out: Outbox,
+    ours: Setup,
+    theirs: Option<Setup>,
+    /// The first token that this side presented, until the peer said what it allows.
+    undecided: Option<u64>,
+    /// One of the two just came, so what waited for them goes on.
+    is_settled: bool,
+    has_announce: bool,
+    announce: u64,
+    discovery: Discovery,
+    /// Whether routes go over it. `None` until the peer said who it is.
+    is_routing: Option<bool>,
+    reading: Readings<Reading>,
+    asked: BTreeMap<u64, Asked>,
+    carried: BTreeMap<u64, Carried>,
+    next_sub: u64,
+    served: BTreeMap<u64, Served>,
+    carrying: BTreeMap<u64, Carrying>,
+    going: BTreeMap<u64, Going>,
+    events: VecDeque<Event>,
+}
+
+fn framing(info: &TrackInfo, is_meta: bool) -> Framing {
+    Framing {
+        is_timed: info.timescale > 0,
+        is_compressed: info.compression == live_track::track::Compression::Deflate,
+        is_meta,
+    }
+}
+
+/// `None` for a message that isn't whole yet.
+fn read<T: Drop>(read: Result<T, DecodeError>) -> Result<T, Then> {
+    match read {
+        Ok(it) => Ok(it),
+        Err(DecodeError::Short) => Err(Then::Short),
+        Err(_) => Err(Then::Close(Fault::Violation)),
+    }
+}
+
+fn target(wanted: &Wanted) -> Target {
+    Target { path: wanted.path.clone(), identity: wanted.identity.clone(), node: wanted.node }
+}
+
+fn wanted(target: Target, track: String, is_meta: bool) -> Wanted {
+    let Target { path, identity, node } = target;
+    Wanted { path, identity, node, track, is_meta }
+}
+
+impl Peer {
+    /// Its side of the session starts at once, with the token that it presents for its connection, if any.
+    pub fn new(ours: Setup) -> Peer {
+        Peer::over(ours, Outbox::new(), None)
+    }
+
+    /// Goes on after both sides agreed on the version on this stream, where nothing more counts.
+    pub fn over(ours: Setup, out: Outbox, hello: Option<u64>) -> Peer {
+        let mut out = out;
+        let setup = out.open_uni();
+        let mut w = wire::begin();
+        let is_right = w.varint(Uni::Setup.kind()).is_ok() && ours.put(&mut w).is_ok();
+        out.write(setup, w.finish());
+        out.fin(setup);
+        if !is_right {
+            out.close(1);
+        }
+        let announce = out.open_uni();
+        let mut peer = Peer {
+            out,
+            ours,
+            theirs: None,
+            undecided: None,
+            is_settled: false,
+            has_announce: false,
+            announce,
+            discovery: Discovery::new(false),
+            is_routing: None,
+            reading: Readings::new(),
+            asked: BTreeMap::new(),
+            carried: BTreeMap::new(),
+            next_sub: 0,
+            served: BTreeMap::new(),
+            carrying: BTreeMap::new(),
+            going: BTreeMap::new(),
+            events: VecDeque::new(),
+        };
+        if let Some(stream) = hello {
+            peer.reading.insert(stream, Reading { kind: Kind::Over, rest: Vec::new(), hold: None, has_ended: false });
+        }
+        let mut w = wire::begin();
+        if w.varint(Uni::Announce.kind()).is_ok() {
+            peer.out.write(announce, w.finish());
+        }
+        peer.present(&[]);
+        peer
+    }
+
+    /// What to do next on the transport.
+    pub fn next(&mut self) -> Option<Out> {
+        self.out.next()
+    }
+
+    pub fn wrote(&mut self, stream: u64, len: usize) {
+        self.out.wrote(stream, len);
+    }
+
+    /// What the peer did next.
+    pub fn event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.out.is_closed()
+    }
+
+    pub fn close(&mut self, fault: Fault) {
+        self.out.close(fault.code());
+    }
+
+    /// Sends what was written, if all of it could be.
+    fn put(&mut self, stream: u64, w: Encoder, put: Result<(), EncodeError>) -> bool {
+        let is_right = put.is_ok();
+        if is_right {
+            self.out.write(stream, w.finish());
+        }
+        is_right
+    }
+
+    // ---- What this side says
+
+    /// Whether the peer takes more of what is announced.
+    pub fn may_announce(&self) -> bool {
+        self.is_routing.is_some() && self.out.room(self.announce) > 0
+    }
+
+    /// Something of the core's for the peer.
+    pub fn say(&mut self, msg: Msg) {
+        let mut messages = Vec::new();
+        self.discovery.say(msg, &mut messages);
+        self.send(messages);
+    }
+
+    fn send(&mut self, messages: Vec<Message>) {
+        let mut w = wire::begin();
+        'messages: for message in messages {
+            if message.put(&mut w).is_err() {
+                // Both sides count what is sent, so none can be left out.
+                self.out.close(1);
+                return;
+            }
+        }
+        self.out.write(self.announce, w.finish());
+    }
+
+    /// Presents a token on a stream of its own. What it allows comes as [`Event::Granted`].
+    pub fn present(&mut self, token: &[u8]) -> u64 {
+        let stream = self.request(Bidi::Auth, Kind::Verdicts { is_known: false });
+        let mut w = wire::begin();
+        let put = session::put_auth(&mut w, token);
+        self.put(stream, w, put);
+        if self.theirs.is_none() && self.undecided.is_none() {
+            self.undecided = Some(stream);
+        }
+        stream
+    }
+
+    fn decided(&mut self, stream: u64) {
+        if self.undecided == Some(stream) {
+            self.undecided = None;
+            self.is_settled = true;
+        }
+    }
+
+    fn request(&mut self, bidi: Bidi, kind: Kind) -> u64 {
+        let stream = self.out.open_bi();
+        let mut w = wire::begin();
+        let put = w.varint(bidi.kind());
+        self.put(stream, w, put);
+        self.reading.insert(stream, Reading { kind, rest: Vec::new(), hold: None, has_ended: false });
+        stream
+    }
+
+    /// Asks for this range of a track. If `info` isn't known, it asks for that too.
+    pub fn subscribe(&mut self, wanted: &Wanted, range: Range, info: Option<&TrackInfo>) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        let asks = if info.is_none() { Some(self.ask_info(sub, wanted)) } else { None };
+        let stream = self.request(Bidi::Subscribe, Kind::Answers { sub });
+        let mut ranges = Vec::new();
+        ranges.push(range);
+        let subscribe = Subscribe {
+            id: sub,
+            target: target(wanted),
+            track: wanted.track.clone(),
+            ranges,
+            is_wide: false,
+            is_meta: wanted.is_meta,
+        };
+        let mut w = wire::begin();
+        let put = subscribe.put(&mut w);
+        self.put(stream, w, put);
+        let framing = info.map(|info| framing(info, wanted.is_meta));
+        self.asked.insert(sub, Asked { stream: Some(stream), info: asks, framing, is_meta: wanted.is_meta });
+        sub
+    }
+
+    /// Asks only what a track is.
+    pub fn track(&mut self, wanted: &Wanted) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        let info = self.ask_info(sub, wanted);
+        self.asked.insert(sub, Asked { stream: None, info: Some(info), framing: None, is_meta: false });
+        sub
+    }
+
+    fn ask_info(&mut self, sub: u64, wanted: &Wanted) -> u64 {
+        let asks = track::Track { target: target(wanted), name: wanted.track.clone() };
+        let stream = self.request(Bidi::Track, Kind::Info { sub });
+        let mut w = wire::begin();
+        let put = asks.put(&mut w);
+        self.put(stream, w, put);
+        stream
+    }
+
+    fn update(&mut self, sub: u64, update: Update) {
+        let Some(Asked { stream: Some(stream), .. }) = self.asked.get(&sub) else { return };
+        let stream = *stream;
+        let mut w = wire::begin();
+        let put = update.put(&mut w);
+        self.put(stream, w, put);
+    }
+
+    /// Changes how a range of its subscription is wanted.
+    pub fn retune(&mut self, sub: u64, it: Retune) {
+        let mut retune = Vec::new();
+        retune.push(it);
+        self.update(sub, Update { remove: Vec::new(), add: Vec::new(), is_wide: false, retune, wanted: None });
+    }
+
+    /// Asks for a group from this key on, which the publisher may have to begin.
+    pub fn refresh(&mut self, sub: u64, key: u64) {
+        self.update(sub, Update { remove: Vec::new(), add: Vec::new(), is_wide: false, retune: Vec::new(), wanted: Some(key) });
+    }
+
+    /// Asks for this range instead of the first one.
+    pub fn bound(&mut self, sub: u64, range: Range) {
+        let (mut remove, mut add) = (Vec::new(), Vec::new());
+        remove.push(0);
+        add.push(range);
+        self.update(sub, Update { remove, add, is_wide: false, retune: Vec::new(), wanted: None });
+    }
+
+    /// Asks for the datagrams of a track.
+    pub fn datagrams(&mut self, wanted: &Wanted, priority: i8) -> u64 {
+        let sub = self.next_sub;
+        self.next_sub = sub.saturating_add(1);
+        let stream = self.request(Bidi::Datagrams, Kind::Carried { sub });
+        let asks = track::Datagrams { id: sub, target: target(wanted), track: wanted.track.clone(), priority };
+        let mut w = wire::begin();
+        let put = asks.put(&mut w);
+        self.put(stream, w, put);
+        self.carried.insert(sub, Carried { stream, is_known: false });
+        sub
+    }
+
+    /// Changes how much this side wants a datagram track.
+    pub fn prioritize(&mut self, sub: u64, priority: i8) {
+        let Some(carried) = self.carried.get(&sub) else { return };
+        let stream = carried.stream;
+        let mut w = wire::begin();
+        let put = track::put_priority(&mut w, priority);
+        self.put(stream, w, put);
+    }
+
+    /// This side wants no more of its subscription.
+    pub fn unsubscribe(&mut self, sub: u64) {
+        if let Some(carried) = self.carried.remove(&sub) {
+            self.leave(carried.stream);
+        }
+        let Some(asked) = self.asked.remove(&sub) else { return };
+        if let Some(stream) = asked.stream {
+            self.leave(stream);
+        }
+        if let Some(info) = asked.info {
+            self.leave(info);
+        }
+    }
+
+    fn leave(&mut self, stream: u64) {
+        self.reading.remove(stream);
+        self.out.cancel(stream, Refusal::Cancelled.code());
+    }
+
+    /// Answers a token.
+    pub fn verdict(&mut self, stream: u64, verdict: &Verdict) {
+        let mut w = wire::begin();
+        let put = verdict.put(&mut w);
+        self.put(stream, w, put);
+        if let Verdict::Refused { .. } = verdict {
+            self.out.fin(stream);
+        }
+    }
+
+    /// Answers a request for what a track is.
+    pub fn describe(&mut self, stream: u64, info: &TrackInfo) {
+        let mut w = wire::begin();
+        let put = track::put_info(info, &mut w);
+        if !self.put(stream, w, put) {
+            self.refuse(stream, Refusal::Internal);
+            return;
+        }
+        self.out.fin(stream);
+    }
+
+    /// Says what a datagram track is, ahead of its datagrams.
+    pub fn describe_datagrams(&mut self, request: u64, info: &DatagramsInfo) {
+        let mut w = wire::begin();
+        let put = track::put_datagrams_info(info, &mut w);
+        self.put(request, w, put);
+    }
+
+    /// Whether a datagram that is sent now goes out soon.
+    pub fn may_datagram(&self) -> bool {
+        self.out.may_datagram()
+    }
+
+    /// Sends one to whoever asked for its track. One that is too long isn't sent.
+    pub fn datagram(&mut self, request: u64, ts: u64, payload: &[u8]) {
+        let Some(carrying) = self.carrying.get(&request) else { return };
+        let priority = carrying.priority;
+        if let Some(bytes) = (track::Datagram { id: carrying.id, ts, payload }).write() {
+            self.out.datagram(bytes, priority);
+        }
+    }
+
+    /// Whether the subscriber takes more of what is said of its subscription.
+    pub fn may_answer(&self, request: u64) -> bool {
+        self.out.room(request) > 0
+    }
+
+    /// Whether it is known yet how the frames that this subscriber gets are written, and this says how.
+    pub fn is_framed(&self, request: u64) -> bool {
+        self.served.get(&request).is_some_and(|served| served.framing.is_some())
+    }
+
+    pub fn frame_as(&mut self, request: u64, info: &TrackInfo, is_meta: bool) {
+        if let Some(served) = self.served.get_mut(&request) {
+            served.framing = Some(framing(info, is_meta));
+        }
+    }
+
+    /// The subscriber has all that it asked for.
+    pub fn finish(&mut self, request: u64) {
+        self.served.remove(&request);
+        self.carrying.remove(&request);
+        self.out.fin(request);
+    }
+
+    /// A request isn't answered, or not any further.
+    pub fn refuse(&mut self, request: u64, why: Refusal) {
+        self.served.remove(&request);
+        self.carrying.remove(&request);
+        let mut gone = Vec::new();
+        'going: for (stream, going) in self.going.iter() {
+            if going.request == request {
+                gone.push(*stream);
+            }
+        }
+        'gone: for stream in gone {
+            self.going.remove(&stream);
+            self.out.reset(stream, why.code());
+        }
+        self.out.cancel(request, why.code());
+        if let Some(reading) = self.reading.get_mut(request) {
+            reading.kind = Kind::Over;
+        }
+    }
+
+    /// The streams of one of the peer's subscriptions.
+    pub fn sink(&mut self, request: u64) -> Groups<'_> {
+        Groups { peer: self, request }
+    }
+
+    /// Asks the peer to leave, and to go on at this URI unless it is empty.
+    pub fn goaway(&mut self, uri: &str) {
+        let stream = self.request(Bidi::Goaway, Kind::Over);
+        let mut w = wire::begin();
+        let put = session::put_goaway(&mut w, uri);
+        self.put(stream, w, put);
+    }
+
+    // ---- What the peer says
+
+    /// Whether it takes more of this stream for now. What waits is read again by [`Peer::resume`].
+    pub fn wants(&self, stream: u64) -> bool {
+        match self.reading.get(stream) {
+            Some(reading) => reading.hold.is_none(),
+            None => true,
+        }
+    }
+
+    /// These bytes came on a stream, and with `is_end` nothing more does.
+    pub fn recv<H: Host>(&mut self, stream: u64, bytes: &[u8], is_end: bool, host: &mut H) {
+        if self.out.is_closed() {
+            return;
+        }
+        if is_theirs(stream) && !self.reading.has(stream) {
+            if !self.reading.insert(stream, Reading { kind: Kind::New, rest: Vec::new(), hold: None, has_ended: false }) {
+                self.close(Fault::TooMany);
+                return;
+            }
+            if !is_uni(stream) {
+                self.out.accept(stream);
+            }
+        }
+        let Some(mut reading) = self.reading.remove(stream) else { return };
+        reading.rest.extend_from_slice(bytes);
+        reading.has_ended = reading.has_ended || is_end;
+        self.read(stream, reading, host);
+    }
+
+    /// This datagram came. One that nobody waits for is lost, as any may be.
+    pub fn recv_datagram<H: Host>(&mut self, bytes: &[u8], host: &mut H) {
+        let Some(track::Datagram { id, ts, payload }) = track::Datagram::read(bytes) else { return };
+        if self.carried.get(&id).is_some_and(|carried| carried.is_known) {
+            host.datagram(id, ts, payload);
+        }
+    }
+
+    /// Reads on what had to wait.
+    pub fn resume<H: Host>(&mut self, host: &mut H) {
+        if std::mem::take(&mut self.is_settled) {
+            // They don't wait for quite the same.
+            'streams: for stream in self.reading.held(Hold::Session) {
+                self.again(stream, host);
+            }
+        }
+        'holds: for hold in self.reading.holds() {
+            if hold == Hold::Session {
+                continue;
+            }
+            'held: for _ in 0..self.reading.count(hold) {
+                let Some(stream) = self.reading.first(hold) else { break };
+                self.again(stream, host);
+                if self.reading.first(hold) == Some(stream) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn again<H: Host>(&mut self, stream: u64, host: &mut H) {
+        if self.out.is_closed() {
+            return;
+        }
+        if let Some(reading) = self.reading.remove(stream) {
+            self.read(stream, reading, host);
+        }
+    }
+
+    fn read<H: Host>(&mut self, stream: u64, mut reading: Reading, host: &mut H) {
+        let bytes = std::mem::take(&mut reading.rest);
+        let mut r = Decoder::new(&bytes, FORM);
+        reading.hold = None;
+        let mut then = Then::Short;
+        'messages: for _ in 0..=bytes.len() {
+            if r.is_empty() {
+                then = Then::Short;
+                break;
+            }
+            let mut ahead = r.clone();
+            then = self.step(stream, &mut reading.kind, &mut ahead, host);
+            match then {
+                Then::More => r = ahead,
+                Then::Short | Then::Wait(_) | Then::Over | Then::Close(_) => break,
+            }
+        }
+        match then {
+            Then::Close(fault) => {
+                self.close(fault);
+                return;
+            }
+            Then::Over => {
+                if reading.has_ended {
+                    return;
+                }
+                reading.kind = Kind::Over;
+                self.reading.insert(stream, reading);
+                return;
+            }
+            Then::Wait(hold) => reading.hold = Some(hold),
+            Then::More | Then::Short => {}
+        }
+        if r.remaining() < bytes.len() {
+            reading.rest.extend_from_slice(r.rest());
+        } else {
+            // Nothing was read, so what is there stays where it is, however often a message goes on.
+            reading.rest = bytes;
+        }
+        if reading.hold.is_some() || !reading.has_ended {
+            self.reading.insert(stream, reading);
+            return;
+        }
+        let is_whole = reading.rest.is_empty();
+        self.ended(stream, reading.kind, is_whole, host);
+    }
+
+    /// Reads one message.
+    fn step<H: Host>(&mut self, stream: u64, kind: &mut Kind, r: &mut Decoder<'_>, host: &mut H) -> Then {
+        match self.message(stream, kind, r, host) {
+            Ok(then) => then,
+            Err(then) => then,
+        }
+    }
+
+    fn message<H: Host>(&mut self, stream: u64, kind: &mut Kind, r: &mut Decoder<'_>, host: &mut H) -> Result<Then, Then> {
+        match kind {
+            Kind::New => {
+                let number = read(r.varint())?;
+                let known = if is_uni(stream) { uni(number) } else { bidi(number) };
+                match known {
+                    Some(Kind::Setup { .. }) if self.theirs.is_some() => return Ok(Then::Close(Fault::Violation)),
+                    Some(Kind::Announce) => {
+                        if std::mem::replace(&mut self.has_announce, true) {
+                            return Ok(Then::Close(Fault::Violation));
+                        }
+                        *kind = Kind::Announce;
+                    }
+                    Some(known) => *kind = known,
+                    None => {
+                        self.out.cancel(stream, Refusal::NotSupported.code());
+                        return Ok(Then::Over);
+                    }
+                }
+                Ok(Then::More)
+            }
+            // Streams come in any order, and who asks has to be known first, and what it lets this side send.
+            Kind::Subscribe { is_known: false } | Kind::Track { is_known: false } | Kind::Datagrams { is_known: false }
+                if self.theirs.is_none() || self.undecided.is_some() =>
+            {
+                Ok(Then::Wait(Hold::Session))
+            }
+            Kind::Setup { is_read: true } => Ok(Then::Close(Fault::Violation)),
+            Kind::Setup { is_read } => {
+                let theirs = read(Setup::read(r))?;
+                if self.theirs.is_some() {
+                    return Ok(Then::Close(Fault::Violation));
+                }
+                *is_read = true;
+                let node = if self.ours.node.is_some() { theirs.node } else { None };
+                self.is_routing = Some(node.is_some());
+                self.discovery = Discovery::new(node.is_some());
+                let declared = Declared { path: theirs.path.clone(), role: theirs.role, cost: theirs.cost };
+                self.theirs = Some(theirs);
+                self.is_settled = true;
+                self.events.push_back(Event::Ready { node, declared });
+                Ok(Then::More)
+            }
+            Kind::Announce => {
+                if self.is_routing.is_none() {
+                    return Ok(Then::Wait(Hold::Session));
+                }
+                let message = read(Message::read(r))?;
+                let (mut msgs, mut messages) = (Vec::new(), Vec::new());
+                match self.discovery.hear(message, &mut msgs, &mut messages) {
+                    Ok(()) => {}
+                    Err(Broken::Violation) => return Ok(Then::Close(Fault::Violation)),
+                    Err(Broken::TooMany) => return Ok(Then::Close(Fault::TooMany)),
+                }
+                if !msgs.is_empty() {
+                    self.events.push_back(Event::Msgs(msgs));
+                }
+                self.send(messages);
+                Ok(Then::More)
+            }
+            Kind::Group(None) => {
+                let header = read(Header::read(r))?;
+                *kind = Kind::Group(Some(Coming { header, frames: None }));
+                Ok(Then::More)
+            }
+            Kind::Group(Some(coming)) => self.group(stream, coming, r, host),
+            Kind::Subscribe { is_known: true } => {
+                let Update { remove, add, is_wide, retune, wanted } = read(Update::read(r))?;
+                self.events.push_back(Event::Edit { stream, remove, add, retune, is_wide });
+                if let Some(key) = wanted {
+                    self.events.push_back(Event::Refresh { stream, key });
+                }
+                Ok(Then::More)
+            }
+            Kind::Subscribe { is_known } => {
+                let asked = read(Subscribe::read(r))?;
+                *is_known = true;
+                if self.is_taken(asked.id) {
+                    return Ok(Then::Close(Fault::Violation));
+                }
+                if asked.is_wide || asked.target.is_unroutable() {
+                    self.out.cancel(stream, if asked.is_wide { Refusal::NotSupported } else { Refusal::Unroutable }.code());
+                    return Ok(Then::Over);
+                }
+                self.served.insert(stream, Served { id: asked.id, framing: None });
+                let Subscribe { id: _, target, track, ranges, is_wide: _, is_meta } = asked;
+                self.events.push_back(Event::Subscribe { stream, wanted: wanted(target, track, is_meta), ranges });
+                Ok(Then::More)
+            }
+            Kind::Datagrams { is_known: true } => {
+                let priority = read(track::read_priority(r))?;
+                if let Some(carrying) = self.carrying.get_mut(&stream) {
+                    carrying.priority = priority;
+                    self.events.push_back(Event::Prioritize { stream, priority });
+                }
+                Ok(Then::More)
+            }
+            Kind::Datagrams { is_known } => {
+                let track::Datagrams { id, target, track, priority } = read(track::Datagrams::read(r))?;
+                *is_known = true;
+                if self.is_taken(id) {
+                    return Ok(Then::Close(Fault::Violation));
+                }
+                if target.is_unroutable() {
+                    self.out.cancel(stream, Refusal::Unroutable.code());
+                    return Ok(Then::Over);
+                }
+                self.carrying.insert(stream, Carrying { id, priority });
+                self.events.push_back(Event::Datagrams { stream, wanted: wanted(target, track, false), priority });
+                Ok(Then::More)
+            }
+            Kind::Track { is_known: true } | Kind::Auth { is_known: true } | Kind::Goaway { is_known: true } => {
+                Ok(Then::Close(Fault::Violation))
+            }
+            Kind::Track { is_known } => {
+                let asked = read(track::Track::read(r))?;
+                *is_known = true;
+                if asked.target.is_unroutable() {
+                    self.out.cancel(stream, Refusal::Unroutable.code());
+                    return Ok(Then::Over);
+                }
+                self.events.push_back(Event::Track { stream, wanted: wanted(asked.target, asked.name, false) });
+                Ok(Then::More)
+            }
+            Kind::Auth { is_known } => {
+                let Some(theirs) = &self.theirs else { return Ok(Then::Wait(Hold::Session)) };
+                let mut token = read(session::read_auth(r))?;
+                if token.is_empty() {
+                    // It asks what its connection may do, which its Setup may have named a token for.
+                    if let Some(shown) = &theirs.token {
+                        token = shown.clone();
+                    }
+                }
+                *is_known = true;
+                self.events.push_back(Event::Token { stream, token });
+                Ok(Then::More)
+            }
+            Kind::Goaway { is_known } => {
+                let uri = read(session::read_goaway(r))?;
+                *is_known = true;
+                self.events.push_back(Event::Goaway { uri });
+                Ok(Then::More)
+            }
+            Kind::Answers { sub } => {
+                if !host.may_say(*sub) {
+                    return Ok(Then::Wait(Hold::Answers(*sub)));
+                }
+                let said = read(subscribe::read_response(r))?;
+                match host.said(*sub, said) {
+                    Heard::Violation => Ok(Then::Close(Fault::Violation)),
+                    Heard::Fine | Heard::Stop => Ok(Then::More),
+                }
+            }
+            Kind::Info { sub } => {
+                let info = read(track::read_info(r))?;
+                let sub = *sub;
+                if let Some(asked) = self.asked.get_mut(&sub) {
+                    asked.framing = Some(framing(&info, asked.is_meta));
+                    asked.info = None;
+                    self.events.push_back(Event::Info { sub, info });
+                }
+                self.out.fin(stream);
+                Ok(Then::Over)
+            }
+            Kind::Carried { sub } => {
+                let info = read(track::read_datagrams_info(r))?;
+                let sub = *sub;
+                if let Some(carried) = self.carried.get_mut(&sub) {
+                    if std::mem::replace(&mut carried.is_known, true) {
+                        return Ok(Then::Close(Fault::Violation));
+                    }
+                    self.events.push_back(Event::DatagramsInfo { sub, info });
+                }
+                Ok(Then::More)
+            }
+            Kind::Verdicts { .. } => {
+                let grant = match read(Verdict::read(r))? {
+                    Verdict::Granted { publish, subscribe, expires: _ } => Some((publish, subscribe)),
+                    // The peer doesn't say what it allows, so this side can only try.
+                    Verdict::Refused { code, .. } if code as u64 == Refusal::NotSupported.code() => {
+                        Some((Prefixes::all(), Prefixes::all()))
+                    }
+                    Verdict::Refused { .. } => None,
+                };
+                *kind = Kind::Verdicts { is_known: true };
+                self.decided(stream);
+                self.events.push_back(Event::Granted { stream, grant });
+                Ok(Then::More)
+            }
+            Kind::Over => Ok(Then::Over),
+        }
+    }
+
+    /// Whether the peer uses the number of a request already.
+    fn is_taken(&self, id: u64) -> bool {
+        self.served.values().any(|served| served.id == id) || self.carrying.values().any(|carrying| carrying.id == id)
+    }
+
+    fn group<H: Host>(&mut self, stream: u64, coming: &mut Coming, r: &mut Decoder<'_>, host: &mut H) -> Result<Then, Then> {
+        let Header { id, key, first } = coming.header;
+        let Some(asked) = self.asked.get(&id) else {
+            // It crossed the end of the subscription.
+            self.out.stop(stream, Refusal::Cancelled.code());
+            return Ok(Then::Over);
+        };
+        let heard = match &mut coming.frames {
+            // No group begins there, as none could end.
+            None if key == u64::MAX => Heard::Violation,
+            None => {
+                let Some(framing) = asked.framing else { return Ok(Then::Wait(Hold::Groups(id))) };
+                if !host.may_open(id) {
+                    return Ok(Then::Wait(Hold::Groups(id)));
+                }
+                coming.frames = Some(Frames::new(coming.header, framing));
+                host.open(id, key, first)
+            }
+            Some(frames) => match frames.next(r) {
+                Ok(None) => return Ok(Then::Short),
+                Ok(Some(Piece::Frame { ts, len, inflated_size })) => host.begin(id, key, ts, len, inflated_size),
+                Ok(Some(Piece::Bytes(bytes))) => host.bytes(id, key, bytes),
+                Ok(Some(Piece::End { end_ts })) => {
+                    host.done(id, key, Over::Whole { end_ts });
+                    return Ok(Then::Over);
+                }
+                Err(_) => Heard::Violation,
+            },
+        };
+        match heard {
+            Heard::Fine => Ok(Then::More),
+            Heard::Stop => {
+                self.out.stop(stream, Refusal::Cancelled.code());
+                Ok(Then::Over)
+            }
+            Heard::Violation => {
+                // Only the track is broken.
+                self.out.stop(stream, Refusal::Malformed.code());
+                self.unsubscribe(id);
+                self.events.push_back(Event::Lost { sub: id });
+                Ok(Then::Over)
+            }
+        }
+    }
+
+    /// The peer finished a stream, after a whole message or not.
+    fn ended<H: Host>(&mut self, stream: u64, kind: Kind, is_whole: bool, host: &mut H) {
+        match kind {
+            Kind::Group(Some(Coming { header, frames: Some(frames) })) => {
+                let is_closed = is_whole && frames.is_between();
+                host.done(header.id, header.key, if is_closed { Over::Closed } else { Over::Cut });
+            }
+            // The header was lost, or nobody waits for it.
+            Kind::Group(_) | Kind::Over => {}
+            Kind::New if is_uni(stream) => {}
+            _ if !is_whole => self.close(Fault::Violation),
+            Kind::Setup { is_read: true } => {}
+            Kind::Announce => {
+                // All that the peer had goes with it.
+                self.events.push_back(Event::Msgs(self.discovery.finished()));
+            }
+            Kind::Subscribe { is_known: true } => self.events.push_back(Event::Finish { stream }),
+            // It says no more of its priority, and still gets them.
+            Kind::Datagrams { is_known: true } => {}
+            Kind::Auth { is_known: true } => {
+                self.out.fin(stream);
+                self.events.push_back(Event::Withdrawn { stream });
+            }
+            Kind::Goaway { is_known: true } => self.out.fin(stream),
+            // It hears the answer all the same.
+            Kind::Track { is_known: true } => {}
+            Kind::Answers { sub } => self.lost(sub),
+            Kind::Info { sub } => self.lost(sub),
+            Kind::Carried { sub } => {
+                if self.carried.get(&sub).is_some_and(|carried| carried.is_known) {
+                    self.unsubscribe(sub);
+                    self.events.push_back(Event::Ended { sub });
+                } else {
+                    self.lost(sub);
+                }
+            }
+            // What it said last stands: a refusal, unless it said nothing.
+            Kind::Verdicts { is_known } => {
+                self.decided(stream);
+                self.out.fin(stream);
+                if !is_known {
+                    self.events.push_back(Event::Granted { stream, grant: None });
+                }
+            }
+            Kind::New
+            | Kind::Setup { .. }
+            | Kind::Subscribe { .. }
+            | Kind::Datagrams { .. }
+            | Kind::Track { .. }
+            | Kind::Auth { .. }
+            | Kind::Goaway { .. } => {
+                self.close(Fault::Violation);
+            }
+        }
+    }
+
+    fn lost(&mut self, sub: u64) {
+        if self.asked.contains_key(&sub) || self.carried.contains_key(&sub) {
+            self.unsubscribe(sub);
+            self.events.push_back(Event::Lost { sub });
+        }
+    }
+
+    /// The peer reset a stream.
+    pub fn reset<H: Host>(&mut self, stream: u64, host: &mut H) {
+        let Some(reading) = self.reading.remove(stream) else { return };
+        match reading.kind {
+            Kind::Group(Some(Coming { header, frames: Some(_) })) => host.done(header.id, header.key, Over::Cut),
+            Kind::Setup { is_read: false } | Kind::Announce => self.close(Fault::Violation),
+            Kind::Subscribe { is_known: true } | Kind::Datagrams { is_known: true } => {
+                if self.is_served(stream) {
+                    self.refuse(stream, Refusal::Cancelled);
+                    self.events.push_back(Event::Gone { stream });
+                }
+            }
+            Kind::Auth { .. } => {
+                self.out.reset(stream, Refusal::Cancelled.code());
+                self.events.push_back(Event::Withdrawn { stream });
+            }
+            Kind::Answers { sub } | Kind::Info { sub } | Kind::Carried { sub } => self.lost(sub),
+            Kind::Verdicts { is_known } => {
+                self.decided(stream);
+                self.out.reset(stream, Refusal::Cancelled.code());
+                // One that was reset before any answer says as little as a peer that doesn't support it.
+                let grant = if is_known { None } else { Some((Prefixes::all(), Prefixes::all())) };
+                self.events.push_back(Event::Granted { stream, grant });
+            }
+            Kind::New
+            | Kind::Setup { .. }
+            | Kind::Group(_)
+            | Kind::Subscribe { .. }
+            | Kind::Datagrams { .. }
+            | Kind::Track { .. }
+            | Kind::Goaway { .. }
+            | Kind::Over => self.out.reset(stream, Refusal::Cancelled.code()),
+        }
+    }
+
+    /// The peer wants no more of a stream that this side writes on.
+    pub fn stopped(&mut self, stream: u64) {
+        if let Some(going) = self.going.remove(&stream) {
+            self.out.reset(stream, Refusal::Cancelled.code());
+            self.events.push_back(Event::Stopped { stream: going.request, group: stream });
+            return;
+        }
+        if stream == self.announce {
+            self.close(Fault::Violation);
+            return;
+        }
+        if self.is_served(stream) {
+            self.refuse(stream, Refusal::Cancelled);
+            self.events.push_back(Event::Gone { stream });
+        }
+    }
+
+    fn is_served(&self, request: u64) -> bool {
+        self.served.contains_key(&request) || self.carrying.contains_key(&request)
+    }
+}
+
+fn uni(number: u64) -> Option<Kind> {
+    Some(match Uni::new(number)? {
+        Uni::Setup => Kind::Setup { is_read: false },
+        Uni::Announce => Kind::Announce,
+        Uni::Group => Kind::Group(None),
+    })
+}
+
+fn bidi(number: u64) -> Option<Kind> {
+    Some(match Bidi::new(number)? {
+        Bidi::Subscribe => Kind::Subscribe { is_known: false },
+        Bidi::Track => Kind::Track { is_known: false },
+        Bidi::Auth => Kind::Auth { is_known: false },
+        Bidi::Goaway => Kind::Goaway { is_known: false },
+        Bidi::Datagrams => Kind::Datagrams { is_known: false },
+    })
+}
+
+/// The streams of one subscription of the peer.
+#[derive(Drop)]
+pub struct Groups<'a> {
+    peer: &'a mut Peer,
+    request: u64,
+}
+
+impl Groups<'_> {
+    /// What this group is can't be said, so it isn't sent.
+    fn give_up(&mut self, stream: u64) {
+        let Some(going) = self.peer.going.remove(&stream) else { return };
+        self.peer.out.reset(stream, Refusal::Malformed.code());
+        let key = going.header.key;
+        self.say(Response::Drop { start: key, end: key.saturating_add(1) });
+    }
+}
+
+impl Sink for Groups<'_> {
+    fn say(&mut self, said: Response) {
+        let mut w = wire::begin();
+        let put = subscribe::put_response(&said, &mut w);
+        self.peer.put(self.request, w, put);
+    }
+
+    fn open(&mut self, key: u64, first: u64, priority: i8) -> Option<u64> {
+        let served = self.peer.served.get(&self.request)?;
+        let framing = served.framing?;
+        let header = Header { id: served.id, key, first };
+        let stream = self.peer.out.open_uni();
+        self.peer.out.tune(stream, priority);
+        let mut w = wire::begin();
+        let put = w.varint(Uni::Group.kind()).and(header.put(&mut w));
+        self.peer.put(stream, w, put);
+        self.peer.going.insert(stream, Going { request: self.request, header, writer: Writer::new(header, framing) });
+        Some(stream)
+    }
+
+    fn room(&self, stream: u64) -> usize {
+        // Whatever is left of one that was given up goes nowhere.
+        if self.peer.going.contains_key(&stream) { self.peer.out.room(stream) } else { usize::MAX }
+    }
+
+    fn frame(&mut self, stream: u64, ts: u64, len: u64, inflated_size: Option<u32>) {
+        let mut w = wire::begin();
+        let Some(going) = self.peer.going.get_mut(&stream) else { return };
+        if going.writer.frame(&mut w, ts, len, inflated_size.map(|size| size as u64)).is_err() {
+            self.give_up(stream);
+            return;
+        }
+        self.peer.out.write(stream, w.finish());
+    }
+
+    fn bytes(&mut self, stream: u64, bytes: &[u8]) {
+        if self.peer.going.contains_key(&stream) {
+            self.peer.out.write(stream, bytes.to_vec());
+        }
+    }
+
+    fn finish(&mut self, stream: u64, end_ts: Option<u64>) {
+        if let Some(end_ts) = end_ts {
+            let mut w = wire::begin();
+            let Some(going) = self.peer.going.get_mut(&stream) else { return };
+            if going.writer.end(&mut w, end_ts).is_err() {
+                self.give_up(stream);
+                return;
+            }
+            self.peer.out.write(stream, w.finish());
+        }
+        if self.peer.going.remove(&stream).is_some() {
+            self.peer.out.fin(stream);
+        }
+    }
+
+    fn reset(&mut self, stream: u64, why: Reset) {
+        if self.peer.going.remove(&stream).is_some() {
+            let why = match why {
+                Reset::Cut => Refusal::Internal,
+                Reset::Old => Refusal::Old,
+                Reset::Skipped => Refusal::Skipped,
+            };
+            self.peer.out.reset(stream, why.code());
+        }
+    }
+
+    fn tune(&mut self, stream: u64, priority: i8) {
+        self.peer.out.tune(stream, priority);
+    }
+}

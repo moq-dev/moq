@@ -1,0 +1,118 @@
+//! Which keys a peer proved to have no group, so that a group can say which one was before it.
+//!
+//! A version of moq-lite that names only a group's own start says where it ends, and which starts never have a group. Only where
+//! those meet without a gap is the group before another one known. All else is [`Prev::Unknown`], never a guess.
+
+use live_track::id::Prev;
+
+/// The most stretches of keys that it knows of. What is forgotten is unknown again, which is never wrong.
+const MAX_KNOWN: usize = 64;
+
+/// All groups from `start` to before `end` are known, and `last` is the latest of them.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct Known {
+    start: u64,
+    end: u64,
+    last: Option<u64>,
+    ghost inside: { (at : ℕ) → last ≡ Some at → start ≤ at },
+}
+
+fn later(one: Option<u64>, other: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.later one other }
+{
+    match (one, other) {
+        (Some(one), Some(other)) => Some(if one < other { other } else { one }),
+        (Some(one), None) => Some(one),
+        (None, other) => other,
+    }
+}
+
+impl Known {
+    /// Both in one, if no key is between them.
+    fn with(self, other: Known) -> Option<Known>
+        ensures {
+            (whole : _) → result ≡ Some whole
+            → (truth : _) → specs.Holds truth self → specs.Holds truth other → specs.Holds truth whole
+        }
+    {
+        if self.end < other.start || other.end < self.start {
+            return None;
+        }
+        let start = if self.start < other.start { self.start } else { other.start };
+        let end = if self.end < other.end { other.end } else { self.end };
+        Some(Known { start, end, last: later(self.last, other.last) })
+    }
+}
+
+/// What one subscription's publisher proved.
+#[derive(Clone, Drop)]
+pub struct Proven {
+    known: Vec<Known>,
+}
+
+impl Proven {
+    pub fn new() -> Proven {
+        Proven { known: Vec::new() }
+    }
+
+    /// The group at `key` spans all keys up to `end`.
+    pub fn group(&mut self, key: u64, end: u64)
+        ensures {
+            (truth : _) → specs.AllHold truth self.old.known → ((it : ℕ) → key < it → it < end → truth it ≡ false)
+            → specs.AllHold truth self.new.known
+        }
+    {
+        self.add(Known { start: key, end, last: Some(key) });
+    }
+
+    /// No group ever starts at any of these keys.
+    pub fn skip(&mut self, start: u64, end: u64)
+        ensures {
+            (truth : _) → specs.AllHold truth self.old.known → ((it : ℕ) → start ≤ it → it < end → truth it ≡ false)
+            → specs.AllHold truth self.new.known
+        }
+    {
+        self.add(Known { start, end, last: None });
+    }
+
+    fn add(&mut self, new: Known)
+        ensures {
+            (truth : _) → specs.AllHold truth self.old.known → specs.Holds truth new → specs.AllHold truth self.new.known
+        }
+    {
+        if new.start >= new.end {
+            return;
+        }
+        let mut whole = new;
+        'known: for known in std::mem::take(&mut self.known) {
+            match whole.with(known) {
+                Some(both) => whole = both,
+                None => self.known.push(known),
+            }
+        }
+        if self.known.len() >= MAX_KNOWN {
+            self.known.remove(0);
+        }
+        self.known.push(whole);
+    }
+
+    /// The group before the one at `key`. `truth` is whatever the publisher's groups are: if all that it said of them holds, then so
+    /// does this.
+    pub fn prev(&self, key: u64) -> Prev
+        ensures { (truth : _) → specs.AllHold truth self.now.known → specs.IsPrev truth key result }
+    {
+        'known: for known in self.known.iter() {
+            if known.start < key && key <= known.end {
+                match known.last {
+                    Some(last) => if last < key {
+                        return Prev::Group(last);
+                    },
+                    None => if known.start == 0 {
+                        return Prev::First;
+                    },
+                }
+            }
+        }
+        Prev::Unknown
+    }
+}

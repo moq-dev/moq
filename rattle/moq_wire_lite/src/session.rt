@@ -1,0 +1,184 @@
+//! What a session of any version hears from its peer, for whoever owns the core.
+
+use std::time::Duration;
+
+use kio::clock::Instant;
+use kixel_net::{Identity, Path, Prefixes};
+use kixel_route::{Msg, NodeName};
+use live_track::track::Compression;
+
+use crate::feed::{Heard, Over};
+use crate::range::{Range, Response, Retune};
+
+/// Why a request isn't answered, or a stream is given up. The numbers are those of all versions.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Internal,
+    Cancelled,
+    Malformed,
+    NotSupported,
+    NotFound,
+    Old,
+    Unroutable,
+    Skipped,
+    Unauthorized,
+}
+
+impl Refusal {
+    pub fn code(self) -> u64 {
+        match self {
+            Refusal::Internal => 0,
+            Refusal::Cancelled => 1,
+            Refusal::Malformed => 0x12,
+            Refusal::NotSupported => 0x30,
+            Refusal::NotFound => 0x33,
+            Refusal::Old => 0x34,
+            Refusal::Unroutable => 0x36,
+            Refusal::Skipped => 0x3a,
+            Refusal::Unauthorized => 0x3b,
+        }
+    }
+}
+
+/// Why a session closes.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Violation,
+    TooMany,
+}
+
+impl Fault {
+    /// What a token is refused with that nobody knows.
+    pub const UNAUTHORIZED: u32 = 2;
+
+    pub fn code(self) -> u64 {
+        match self {
+            Fault::Violation => 3,
+            Fault::TooMany => 7,
+        }
+    }
+}
+
+/// The track that a request is about.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    pub path: Path,
+    /// `None` for whichever stream of the broadcast this side has.
+    pub identity: Option<Identity>,
+    /// The node whose claim the request follows.
+    pub node: Option<NodeName>,
+    pub track: String,
+    /// Only the header of each frame is wanted.
+    pub is_meta: bool,
+}
+
+/// What stays the same of a track.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub priority: i8,
+    /// How long its publisher keeps a group that isn't the latest, at most.
+    pub max_age: Option<Duration>,
+    /// How many ticks a second has, or 0 if its keys only count.
+    pub timescale: u64,
+    /// The latest group is replaced once it has so many times the bytes of its first frame, and no sooner than this after the
+    /// one before.
+    pub refresh_ratio: Option<u32>,
+    pub refresh_interval: Option<Duration>,
+    pub compression: Compression,
+}
+
+/// What stays the same of a datagram track.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub struct DatagramsInfo {
+    pub priority: i8,
+    /// How many ticks a second has, or 0 if its times only count.
+    pub timescale: u64,
+}
+
+/// Which way a client means to use the session.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+pub enum Role {
+    Publisher,
+    Subscriber,
+}
+
+/// What a peer says of its session as that begins. What follows from it is for the host to say.
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub struct Declared {
+    /// The path and query that the client asks for, if the transport doesn't say.
+    pub path: Option<String>,
+    pub role: Option<Role>,
+    /// What it costs to go over this link, for a side that wasn't told so itself.
+    pub cost: Option<u64>,
+}
+
+impl Declared {
+    /// Nothing, as before moq-lite-05.
+    pub fn nothing() -> Declared {
+        Declared { path: None, role: None, cost: None }
+    }
+}
+
+/// What a peer asked for, or answered. Each `stream` is the one that the request came on, and names the request.
+#[derive(Drop)]
+pub enum Event {
+    /// The peer said who it is, so what it announces follows. `None` for an endpoint, or a relay that has no routes here.
+    Ready { node: Option<NodeName>, declared: Declared },
+    Msgs(Vec<Msg>),
+    Subscribe { stream: u64, wanted: Wanted, ranges: Vec<Range> },
+    Edit { stream: u64, remove: Vec<u64>, add: Vec<Range>, retune: Vec<Retune>, is_wide: bool },
+    /// The subscriber wants a group from this key on, so the publisher may have to begin one.
+    Refresh { stream: u64, key: u64 },
+    /// The subscriber edits no more, but wants what it asked for.
+    Finish { stream: u64 },
+    /// The subscriber wants no more.
+    Gone { stream: u64 },
+    /// It wants no more of one group.
+    Stopped { stream: u64, group: u64 },
+    Track { stream: u64, wanted: Wanted },
+    /// What the track of the subscription `sub` is.
+    Info { sub: u64, info: TrackInfo },
+    /// The peer wants the datagrams of a track, and later with another priority. The track is a datagram track, which has nothing
+    /// to do with the other one of its name.
+    Datagrams { stream: u64, wanted: Wanted, priority: i8 },
+    Prioritize { stream: u64, priority: i8 },
+    /// What the datagram track of the subscription `sub` is, and that its publisher ended it.
+    DatagramsInfo { sub: u64, info: DatagramsInfo },
+    Ended { sub: u64 },
+    /// The subscription `sub` is over. Not even what was on its way comes.
+    Lost { sub: u64 },
+    /// The peer presents a token, and takes it back.
+    Token { stream: u64, token: Vec<u8> },
+    Withdrawn { stream: u64 },
+    /// What this side's token on `stream` allows it to publish and to subscribe to. `None` for nothing.
+    Granted { stream: u64, grant: Option<(Prefixes, Prefixes)> },
+    /// The peer goes, and asks this side to go on at the URI, if it says one.
+    Goaway { uri: String },
+}
+
+/// Who takes in what the subscriptions of this side bring, as it comes.
+pub trait Host {
+    fn now(&self) -> Instant;
+
+    /// Whether it takes what the publisher says of the subscription yet.
+    fn may_say(&self, sub: u64) -> bool;
+
+    /// Whether it takes its groups yet.
+    fn may_open(&self, sub: u64) -> bool;
+
+    fn said(&mut self, sub: u64, said: Response) -> Heard;
+
+    /// A group's stream began, at frame `first`.
+    fn open(&mut self, sub: u64, key: u64, first: u64) -> Heard;
+
+    /// A frame of so many bytes begins, which follow.
+    fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard;
+
+    fn bytes(&mut self, sub: u64, key: u64, bytes: &[u8]) -> Heard;
+
+    /// One of a datagram track, whose info came before.
+    fn datagram(&mut self, sub: u64, ts: u64, payload: &[u8]);
+
+    /// The group's stream is over.
+    fn done(&mut self, sub: u64, key: u64, over: Over);
+}

@@ -1,0 +1,1686 @@
+//! One relay: its routes, its cache, and each track with its bridge, for sessions of any moq-lite version below 8.
+//!
+//! It sends nothing itself. What came on a stream is an [`Op`], and what goes out is a [`Reply`].
+
+use std::collections::{BTreeMap, VecDeque};
+use std::slot::{self as room, Slot};
+use std::time::Duration;
+
+use fetch_coalesce::coalesce::Coalescer;
+use group_cache::shard::Shard;
+use kio::clock::Instant;
+use kixel_net::{Identity, NodeId, Path, Prefix, Prefixes};
+use kixel_route::{Broadcast, NodeName, Port, Role};
+use live_track::track::{Compression, Info};
+use moq_wire_lite::closes::Closes;
+use moq_wire_lite::feed::{self, Described, Feed, Heard, Over};
+use moq_wire_lite::fetch::{Call, Fetches};
+use moq_wire_lite::range::{Edit, Range, Refused, Response, Retune};
+use moq_wire_lite::serve::{Did, Serving, Sink};
+use moq_wire_lite::session::{Declared, Event, Fault, Host, Refusal, TrackInfo, Wanted};
+use moq_wire_lite::stream::Out;
+use route_node::{Access, Answer, BroadcastRef, Event as RouteEvent, Grants, PeerId, RouteNode, Rules, ScopeId, TrackRef};
+use slab_store::store::StreamSlab;
+use track_bridge::{Action, Ask, Attached, Desk, TrackBridge, Via, Which};
+use track_reader::past::Past;
+use track_reader::{TrackReader, Waiting, pump};
+use waiters::Owed;
+
+use crate::cast::{Cast, Source as Casting, Turn};
+use crate::wire::{How, Wire};
+
+/// The most rounds that one step takes until all is quiet.
+const MAX_ROUNDS: usize = 10_000;
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// So many milliseconds pass.
+    Advance(u64),
+    /// A session of this version of moq-lite begins, or of one of several that its two sides agree on first. Both sides of one that
+    /// `is_relay` exchange routes, and this one dialed if it `is_client`.
+    Connect { versions: Vec<u64>, is_relay: bool, is_client: bool, cost: u64 },
+    /// These bytes came on a stream, and with `is_end` no more do.
+    Recv { conn: u64, stream: u64, bytes: Vec<u8>, is_end: bool },
+    /// This datagram came.
+    Datagram { conn: u64, bytes: Vec<u8> },
+    /// The peer gave up a stream, or wants no more of one.
+    Reset { conn: u64, stream: u64 },
+    Stopped { conn: u64, stream: u64 },
+    /// The transport took so many bytes of a stream.
+    Wrote { conn: u64, stream: u64, len: u64 },
+    /// Whether more of a stream can come.
+    Wants { conn: u64, stream: u64 },
+    /// What to do next on the session's transport.
+    Next { conn: u64 },
+    Leave { conn: u64 },
+    /// A token that a peer may present, and the prefixes that it lets it publish and subscribe to.
+    Allow { token: Vec<u8>, publish: String, subscribe: String },
+    /// Presents a token to the peer.
+    Present { conn: u64, token: Vec<u8> },
+    Goaway { conn: u64, uri: String },
+    Usage,
+}
+
+#[derive(Clone, Drop, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Done,
+    Closed,
+    Refused,
+    Conn(u64),
+    Is(bool),
+    Out(Option<Out>),
+    Usage { slabs: u64, cached: u64, tickets: u64 },
+}
+
+/// What all tracks share.
+struct Core {
+    slab: StreamSlab,
+    shard: Shard,
+    routes: RouteNode,
+    woken: Vec<Owed>,
+    now: Instant,
+}
+
+impl Core {
+    fn lend(&mut self, number: u32) -> (Desk<'_>, &mut RouteNode) {
+        let desk = Desk {
+            slab: &mut self.slab,
+            shard: &mut self.shard,
+            number,
+            now: self.now,
+            woken: &mut self.woken,
+        };
+        (desk, &mut self.routes)
+    }
+}
+
+/// A subscription of a peer.
+struct Served {
+    conn: u64,
+    request: u64,
+    peer: PeerId,
+    is_meta: bool,
+    serving: Serving,
+    attached: Option<(Which, Ask)>,
+}
+
+/// All that read one track.
+struct Readers {
+    served: Vec<Served>,
+}
+
+impl Waiting for Readers {
+    fn reader(&mut self, waiter: u64) -> Option<&mut TrackReader> {
+        'served: for served in self.served.iter_mut() {
+            if let Some(it) = served.serving.reader(waiter) {
+                return Some(it);
+            }
+        }
+        None
+    }
+
+    fn fetch(&mut self, waiter: u64) -> Option<&mut Past> {
+        'served: for served in self.served.iter_mut() {
+            if let Some(it) = served.serving.fetch(waiter) {
+                return Some(it);
+            }
+        }
+        None
+    }
+}
+
+/// One subscription upstream that feeds the live track.
+struct Source {
+    conn: u64,
+    sub: u64,
+    feed: Feed,
+    /// The group that it was asked for, which the publisher may have to begin.
+    refresh: Option<u64>,
+}
+
+/// Someone who asks what the track is.
+#[derive(Clone, Copy, Drop)]
+struct Asking {
+    conn: u64,
+    request: u64,
+    peer: PeerId,
+}
+
+/// One track, or only the headers of its frames.
+struct Hosted {
+    number: u32,
+    broadcast: Broadcast,
+    title: String,
+    is_meta: bool,
+    name: BroadcastRef,
+    track: TrackRef,
+    bridge: TrackBridge,
+    /// Whether the bridge had a reader.
+    is_awake: bool,
+    coalescer: Coalescer,
+    readers: Readers,
+    sources: Vec<Source>,
+    fetches: Fetches,
+    closes: Closes,
+    /// A subscriber wants a group from this key on, and none came yet.
+    refresh: Option<u64>,
+    /// What is yet to go upstream, and where each fetch went.
+    calls: VecDeque<Call>,
+    fetching: BTreeMap<u64, (u64, u64)>,
+    info: Option<TrackInfo>,
+    asking: Vec<Asking>,
+    /// Whom it was asked of what the track is.
+    asked: Option<(u64, u64)>,
+}
+
+/// What a subscription of this side is for.
+#[derive(Clone, Copy, Drop)]
+struct Use {
+    number: u32,
+    /// `None` for one that feeds the live track.
+    fetch: Option<u64>,
+}
+
+type Granted = (Prefixes, Prefixes);
+
+/// One session.
+#[derive(Drop)]
+struct Link {
+    wire: Wire,
+    /// It exchanges routes, and is trusted with all of them.
+    is_routing: bool,
+    cost: u64,
+    /// Once it said who it is.
+    peer: Option<PeerId>,
+    grants: Grants,
+    /// What its tokens allow it, and what it allows this side.
+    tokens: BTreeMap<u64, Granted>,
+    granted: BTreeMap<u64, Granted>,
+    uses: BTreeMap<u64, Use>,
+    /// Nothing of it is left but what goes out.
+    is_gone: bool,
+    /// What the peer said of the session, and where it sent this side as it went.
+    declared: Option<Declared>,
+    uri: Option<String>,
+}
+
+struct Parts {
+    core: Core,
+    whole: ScopeId,
+    links: BTreeMap<u64, Link>,
+    next_conn: u64,
+    tracks: VecDeque<Hosted>,
+    casts: VecDeque<Cast>,
+    next_number: u32,
+    next_waiter: u64,
+    tokens: BTreeMap<Vec<u8>, Granted>,
+    seed: u64,
+    me: NodeName,
+}
+
+/// It has to be closed, or all that it holds leaks.
+#[derive(Drop)]
+pub struct World {
+    parts: Slot<Parts>,
+    is_open: bool,
+    ghost full: { is_open ≡ true → specs.IsFull parts },
+}
+
+fn all() -> Granted {
+    (Prefixes::all(), Prefixes::all())
+}
+
+fn settle(woken: &mut Vec<Owed>) {
+    'woken: while let Some(owed) = woken.pop() {
+        owed.settle();
+    }
+}
+
+fn keys<T>(map: &BTreeMap<u64, T>) -> Vec<u64> {
+    let mut keys = Vec::new();
+    for key in map.keys() {
+        keys.push(*key);
+    }
+    keys
+}
+
+/// All that one side of these grants has.
+fn union(grants: &BTreeMap<u64, Granted>, is_publish: bool) -> Prefixes {
+    let mut found = Vec::new();
+    for (publish, subscribe) in grants.values() {
+        if is_publish {
+            publish.add_to(&mut found);
+        } else {
+            subscribe.add_to(&mut found);
+        }
+    }
+    Prefixes::from_vec(found)
+}
+
+fn position(served: &[Served], conn: u64, request: u64) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length served.now }
+{
+    'served: for at in 0..served.len() {
+        if served[at].conn == conn && served[at].request == request {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn source_at(sources: &[Source], conn: u64, sub: u64) -> Option<usize>
+    ensures { (it : ℕ) → result ≡ Some it → it < length sources.now }
+{
+    'sources: for at in 0..sources.len() {
+        if sources[at].conn == conn && sources[at].sub == sub {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// Why a request that the routes don't serve is refused.
+fn refusal(answer: Answer) -> Refusal {
+    match answer {
+        Answer::Ended => Refusal::NotFound,
+        Answer::Unauthorized => Refusal::Unauthorized,
+        Answer::Local(_) | Answer::Upstream(_, _) | Answer::Waiting | Answer::Unroutable(_) => Refusal::Unroutable,
+    }
+}
+
+fn described(info: &TrackInfo, is_meta: bool) -> Described {
+    // The frames of a metadata track are empty, and only say how long the real ones are once inflated.
+    let compression = if is_meta { Compression::Deflate } else { info.compression };
+    Described { info: Info { compression, ext: None }, timescale: info.timescale, max_age: info.max_age }
+}
+
+impl Hosted {
+    fn wanted(&self, node: Option<NodeName>) -> Wanted {
+        Wanted {
+            path: self.broadcast.0.clone(),
+            identity: Some(self.broadcast.1.clone()),
+            node,
+            track: self.title.clone(),
+            is_meta: self.is_meta,
+        }
+    }
+
+    /// A subscriber is gone.
+    fn unserve(&mut self, at: usize, core: &mut Core)
+        requires { at < length self.old.readers.served }
+    {
+        let served = self.readers.served.remove(at);
+        let Served { conn: _, request: _, peer, is_meta: _, serving, attached } = served;
+        let (mut desk, routes) = core.lend(self.number);
+        serving.close(&mut self.coalescer, &mut desk);
+        if let Some((which, ask)) = attached {
+            self.bridge.detach(which, Some(peer), ask, routes, &mut desk);
+        }
+    }
+
+    fn unsource(&mut self, at: usize, core: &mut Core)
+        requires { at < length self.old.sources }
+    {
+        let Source { conn: _, sub: _, feed, refresh: _ } = self.sources.remove(at);
+        feed.close(&mut core.slab);
+    }
+
+    fn known(&mut self, info: TrackInfo, core: &mut Core) {
+        if self.info.is_none() {
+            self.info = Some(info);
+        }
+        let (mut desk, routes) = core.lend(self.number);
+        'sources: for source in self.sources.iter_mut() {
+            source.feed.described(described(&info, self.is_meta), &mut self.bridge, routes, None, &mut desk);
+        }
+    }
+
+    fn close(self, core: &mut Core) {
+        let Hosted {
+            number,
+            broadcast: _,
+            title: _,
+            is_meta: _,
+            name,
+            track,
+            bridge,
+            is_awake: _,
+            coalescer,
+            readers,
+            sources,
+            fetches,
+            closes: _,
+            refresh: _,
+            calls: _,
+            fetching: _,
+            info: _,
+            asking: _,
+            asked: _,
+        } = self;
+        let mut coalescer = coalescer;
+        let Readers { mut served } = readers;
+        let mut sources = sources;
+        let (mut desk, routes) = core.lend(number);
+        'served: while let Some(it) = served.pop() {
+            let Served { conn: _, request: _, peer: _, is_meta: _, serving, attached: _ } = it;
+            serving.close(&mut coalescer, &mut desk);
+        }
+        served.destroy_empty();
+        'sources: while let Some(it) = sources.pop() {
+            let Source { conn: _, sub: _, feed, refresh: _ } = it;
+            feed.close(desk.slab);
+        }
+        sources.destroy_empty();
+        let mut actions = bridge.close(routes, None, &mut desk);
+        actions.clear();
+        fetches.close(desk.slab);
+        let mut settled = coalescer.close();
+        'settled: while let Some(it) = settled.pop() {
+            it.redeem();
+        }
+        settled.destroy_empty();
+        routes.release_track(track);
+        routes.release(name);
+    }
+}
+
+/// Takes in what comes from one peer.
+#[derive(Drop)]
+struct Taking<'a> {
+    core: &'a mut Core,
+    tracks: &'a mut VecDeque<Hosted>,
+    casts: &'a mut VecDeque<Cast>,
+    uses: &'a BTreeMap<u64, Use>,
+    conn: u64,
+}
+
+impl Taking<'_> {
+    fn hosted(&mut self, sub: u64) -> Option<(&mut Hosted, &mut Core, Use)> {
+        let it = self.uses.get(&sub).copied()?;
+        let hosted = of(self.tracks, it.number)?;
+        Some((hosted, &mut *self.core, it))
+    }
+}
+
+fn of(tracks: &mut VecDeque<Hosted>, number: u32) -> Option<&mut Hosted> {
+    'tracks: for hosted in tracks.iter_mut() {
+        if hosted.number == number {
+            return Some(hosted);
+        }
+    }
+    None
+}
+
+fn cast_of(casts: &mut VecDeque<Cast>, number: u32) -> Option<&mut Cast> {
+    'casts: for cast in casts.iter_mut() {
+        if cast.number == number {
+            return Some(cast);
+        }
+    }
+    None
+}
+
+impl Host for Taking<'_> {
+    fn now(&self) -> Instant {
+        self.core.now
+    }
+
+    fn datagram(&mut self, sub: u64, ts: u64, payload: &[u8]) {
+        let Some(it) = self.uses.get(&sub).copied() else { return };
+        let Some(cast) = cast_of(self.casts, it.number) else { return };
+        let Core { slab, woken, now, .. } = &mut *self.core;
+        cast.publish(ts, payload, *now, slab, woken);
+    }
+
+    fn may_say(&self, sub: u64) -> bool {
+        let Some(it) = self.uses.get(&sub) else { return true };
+        'tracks: for hosted in self.tracks.iter() {
+            if hosted.number == it.number && it.fetch.is_none() {
+                return match source_at(&hosted.sources, self.conn, sub) {
+                    Some(at) => !hosted.sources[at].feed.is_waiting(),
+                    None => true,
+                };
+            }
+        }
+        true
+    }
+
+    fn may_open(&self, sub: u64) -> bool {
+        let Some(it) = self.uses.get(&sub) else { return true };
+        'tracks: for hosted in self.tracks.iter() {
+            if hosted.number == it.number && it.fetch.is_none() {
+                return match source_at(&hosted.sources, self.conn, sub) {
+                    Some(at) => hosted.sources[at].feed.is_open(),
+                    None => true,
+                };
+            }
+        }
+        true
+    }
+
+    fn said(&mut self, sub: u64, said: Response) -> Heard {
+        let conn = self.conn;
+        let Some((hosted, core, it)) = self.hosted(sub) else { return Heard::Stop };
+        if let Some(fetch) = it.fetch {
+            return hosted.fetches.said(fetch, said, &mut core.slab);
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
+        let (mut desk, routes) = core.lend(hosted.number);
+        hosted.sources[at].feed.said(said, &mut hosted.bridge, routes, None, &mut desk)
+    }
+
+    fn open(&mut self, sub: u64, key: u64, first: u64) -> Heard {
+        let conn = self.conn;
+        let Some((hosted, core, it)) = self.hosted(sub) else { return Heard::Stop };
+        if let Some(fetch) = it.fetch {
+            return hosted.fetches.open(fetch, key, first, &mut core.slab);
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
+        let (mut desk, _) = core.lend(hosted.number);
+        hosted.sources[at].feed.open(key, first, &mut hosted.bridge, &mut desk)
+    }
+
+    fn begin(&mut self, sub: u64, key: u64, ts: u64, len: u64, inflated_size: Option<u64>) -> Heard {
+        let conn = self.conn;
+        let Some((hosted, core, it)) = self.hosted(sub) else { return Heard::Stop };
+        if let Some(fetch) = it.fetch {
+            return hosted.fetches.begin(fetch, key, ts, len, inflated_size);
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
+        let (mut desk, _) = core.lend(hosted.number);
+        hosted.sources[at].feed.begin(key, ts, len, inflated_size, &mut hosted.bridge, None, &mut desk)
+    }
+
+    fn bytes(&mut self, sub: u64, key: u64, bytes: &[u8]) -> Heard {
+        let conn = self.conn;
+        let Some((hosted, core, it)) = self.hosted(sub) else { return Heard::Stop };
+        if let Some(fetch) = it.fetch {
+            return hosted.fetches.bytes(fetch, key, bytes, &mut core.slab);
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return Heard::Stop };
+        let (mut desk, _) = core.lend(hosted.number);
+        hosted.sources[at].feed.bytes(key, bytes, &mut hosted.bridge, None, &mut desk)
+    }
+
+    fn done(&mut self, sub: u64, key: u64, over: Over) {
+        let conn = self.conn;
+        let Some((hosted, core, it)) = self.hosted(sub) else { return };
+        if let Some(fetch) = it.fetch {
+            hosted.fetches.done(fetch, key, over, &mut hosted.closes, &mut core.slab);
+            return;
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return };
+        let (mut desk, _) = core.lend(hosted.number);
+        hosted.sources[at].feed.done(key, over, &mut hosted.closes, &mut hosted.bridge, None, &mut desk);
+    }
+}
+
+/// Takes one step with a subscription that is served.
+fn step<S: Sink>(served: &mut Served, bridge: &TrackBridge, closes: &Closes, coalescer: &mut Coalescer, desk: &mut Desk<'_>, sink: &mut S) -> Did {
+    let line = match served.attached {
+        Some((which, _)) => bridge.line(which),
+        None => None,
+    };
+    served.serving.poll(line, closes, coalescer, desk, sink)
+}
+
+fn edit<S: Sink>(
+    serving: &mut Serving,
+    edit: Edit<'_>,
+    waiter: &mut u64,
+    coalescer: &mut Coalescer,
+    desk: &mut Desk<'_>,
+    sink: &mut S,
+) -> Result<(), Refused> {
+    serving.edit(edit, waiter, coalescer, desk, sink)
+}
+
+impl Parts {
+    fn new(node: u64, capacity: u64, seed: u64) -> Option<Parts> {
+        let now = Instant::from_nanos(1_000_000_000_000);
+        let me = NodeName::new(NodeId::new(node)?);
+        let mut routes = RouteNode::new(me, true, now);
+        let whole = routes.derive(None, Rules::new(Path::empty(), Prefixes::all()))?;
+        Some(Parts {
+            core: Core { slab: StreamSlab::new(4096, 1 << 14), shard: Shard::new(capacity), routes, woken: Vec::new(), now },
+            whole,
+            links: BTreeMap::new(),
+            next_conn: 0,
+            tracks: VecDeque::new(),
+            casts: VecDeque::new(),
+            next_number: 0,
+            next_waiter: 0,
+            tokens: BTreeMap::new(),
+            seed,
+            me,
+        })
+    }
+
+    fn close(self) -> bool {
+        let Parts { core, whole: _, links: _, next_conn: _, tracks, casts, next_number: _, next_waiter: _, tokens: _, seed: _, me: _ } = self;
+        let (mut core, mut tracks, mut casts) = (core, tracks, casts);
+        'tracks: while let Some(hosted) = tracks.pop_front() {
+            hosted.close(&mut core);
+        }
+        tracks.destroy_empty();
+        'casts: while let Some(cast) = casts.pop_front() {
+            cast.close(&mut core.routes, &mut core.slab, &mut core.woken);
+        }
+        casts.destroy_empty();
+        let Core { mut slab, shard, routes, mut woken, now: _ } = core;
+        'woken: while let Some(owed) = woken.pop() {
+            owed.settle();
+        }
+        woken.destroy_empty();
+        shard.close(&mut slab);
+        slab.in_use() == 0 && routes.usage().tickets == 0
+    }
+
+    fn act(&mut self, op: Op) -> Reply {
+        match op {
+            Op::Advance(count) => {
+                self.core.now = self.core.now.saturating_add(Duration::from_millis(count));
+                self.core.routes.clock(self.core.now);
+                self.core.routes.timeout(self.core.now);
+            }
+            Op::Connect { versions, is_relay, is_client, cost } => {
+                return self.connect(versions, How { is_relay, is_client, cost });
+            },
+            Op::Recv { conn, stream, bytes, is_end } => {
+                let Some(mut link) = self.links.remove(&conn) else { return Reply::Refused };
+                let mut taking =
+                    Taking { core: &mut self.core, tracks: &mut self.tracks, casts: &mut self.casts, uses: &link.uses, conn };
+                link.wire.recv(stream, &bytes, is_end, &mut taking);
+                self.links.insert(conn, link);
+            }
+            Op::Datagram { conn, bytes } => {
+                let Some(mut link) = self.links.remove(&conn) else { return Reply::Refused };
+                let mut taking =
+                    Taking { core: &mut self.core, tracks: &mut self.tracks, casts: &mut self.casts, uses: &link.uses, conn };
+                link.wire.recv_datagram(&bytes, &mut taking);
+                self.links.insert(conn, link);
+            }
+            Op::Reset { conn, stream } => {
+                let Some(mut link) = self.links.remove(&conn) else { return Reply::Refused };
+                let mut taking =
+                    Taking { core: &mut self.core, tracks: &mut self.tracks, casts: &mut self.casts, uses: &link.uses, conn };
+                link.wire.reset(stream, &mut taking);
+                self.links.insert(conn, link);
+            }
+            Op::Stopped { conn, stream } => match self.links.get_mut(&conn) {
+                Some(link) => link.wire.stopped(stream),
+                None => return Reply::Refused,
+            },
+            Op::Wrote { conn, stream, len } => match self.links.get_mut(&conn) {
+                Some(link) => link.wire.wrote(stream, usize::try_from(len).unwrap_or(usize::MAX)),
+                None => return Reply::Refused,
+            },
+            Op::Wants { conn, stream } => {
+                return Reply::Is(self.links.get(&conn).is_some_and(|link| link.wire.wants(stream)));
+            }
+            Op::Next { conn } => {
+                return Reply::Out(self.links.get_mut(&conn).and_then(|link| link.wire.next()));
+            }
+            Op::Leave { conn } => {
+                let Some(mut link) = self.links.remove(&conn) else { return Reply::Refused };
+                self.leave(conn, &mut link);
+            }
+            Op::Allow { token, publish, subscribe } => {
+                let (Ok(publish), Ok(subscribe)) = (Prefix::parse(&publish), Prefix::parse(&subscribe)) else {
+                    return Reply::Refused;
+                };
+                let (mut one, mut other) = (Prefixes::new(), Prefixes::new());
+                one.insert(publish);
+                other.insert(subscribe);
+                self.tokens.insert(token, (one, other));
+                return Reply::Done;
+            }
+            Op::Present { conn, token } => match self.links.get_mut(&conn) {
+                Some(link) => link.wire.present(&token),
+                None => return Reply::Refused,
+            },
+            Op::Goaway { conn, uri } => match self.links.get_mut(&conn) {
+                Some(link) => {
+                    link.wire.goaway(&uri);
+                    if let Some(peer) = link.peer {
+                        self.core.routes.leave(peer);
+                    }
+                }
+                None => return Reply::Refused,
+            },
+            Op::Usage => {
+                return Reply::Usage {
+                    slabs: self.core.slab.in_use() as u64,
+                    cached: self.core.shard.used(),
+                    tickets: self.core.routes.usage().tickets as u64,
+                };
+            }
+        }
+        Reply::Done
+    }
+
+    fn take(&mut self, op: Op) -> Reply {
+        let is_look = matches!(op, Op::Next { .. } | Op::Wants { .. } | Op::Usage);
+        let reply = self.act(op);
+        if !is_look {
+            'rounds: for _ in 0..MAX_ROUNDS {
+                if !self.round() {
+                    break;
+                }
+            }
+        }
+        reply
+    }
+
+    // ---- Sessions
+
+    fn scope(&mut self, prefixes: Prefixes) -> Option<ScopeId> {
+        self.core.routes.derive(Some(self.whole), Rules::new(Path::empty(), prefixes))
+    }
+
+    fn connect(&mut self, versions: Vec<u64>, how: How) -> Reply {
+        let conn = self.next_conn;
+        self.next_conn = conn.saturating_add(1);
+        // Each session mints its own identities.
+        let seed = self.seed.wrapping_add(conn.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let Some(wire) = Wire::new(versions, self.me, how, seed) else { return Reply::Refused };
+        let (Some(publish), Some(subscribe)) = (self.scope(Prefixes::new()), self.scope(Prefixes::new())) else { return Reply::Refused };
+        let link = Link {
+            wire,
+            is_routing: false,
+            cost: how.cost,
+            peer: None,
+            grants: Grants { publish, subscribe },
+            tokens: BTreeMap::new(),
+            granted: BTreeMap::new(),
+            uses: BTreeMap::new(),
+            is_gone: false,
+            declared: None,
+            uri: None,
+        };
+        self.links.insert(conn, link);
+        Reply::Conn(conn)
+    }
+
+    /// What the peer may do follows from its tokens, and what it is told also from what it lets this side publish.
+    fn rescope(&mut self, conn: u64, link: &Link) {
+        if link.is_routing {
+            return;
+        }
+        let publish = union(&link.tokens, true);
+        let subscribe = union(&link.tokens, false);
+        let seen = subscribe.intersect(&union(&link.granted, true));
+        self.core.routes.set_scope(link.grants.publish, publish);
+        self.core.routes.set_scope(link.grants.subscribe, seen);
+        let Some(peer) = link.peer else { return };
+        'tracks: for hosted in self.tracks.iter_mut() {
+            if self.core.routes.allows(peer, Access::Subscribe, &hosted.broadcast.0) {
+                continue;
+            }
+            'served: for at in 0..hosted.readers.served.len() {
+                // The next step refuses it.
+                if let Some(served) = hosted.readers.served.get_mut(at) {
+                    if served.conn == conn {
+                        served.serving.revoke();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The session is over. Whoever reads for the peer goes first.
+    fn leave(&mut self, conn: u64, link: &mut Link) {
+        if std::mem::replace(&mut link.is_gone, true) {
+            return;
+        }
+        'readers: for hosted in self.tracks.iter_mut() {
+            hosted.asking.retain(|it| it.conn != conn);
+            let mut at = 0;
+            'served: for _ in 0..hosted.readers.served.len() {
+                let Some(served) = hosted.readers.served.get(at) else { break };
+                if served.conn != conn {
+                    at += 1;
+                    continue;
+                }
+                hosted.unserve(at, &mut self.core);
+            }
+        }
+        'casts: for cast in self.casts.iter_mut() {
+            cast.leave(conn);
+        }
+        if let Some(peer) = link.peer.take() {
+            self.core.routes.disconnect(peer);
+        }
+        let subs = keys(&link.uses);
+        'subs: for sub in subs {
+            self.lost(conn, sub, link, true);
+        }
+    }
+
+    /// Nothing comes of a subscription any more. `is_closed` if its session closed.
+    fn lost(&mut self, conn: u64, sub: u64, link: &mut Link, is_closed: bool) {
+        let Some(it) = link.uses.remove(&sub) else { return };
+        if let Some(cast) = cast_of(&mut self.casts, it.number) {
+            cast.source = None;
+            if !is_closed {
+                // Whoever was to bring it doesn't, and that won't change.
+                cast.is_refused = true;
+            }
+            return;
+        }
+        let Some(hosted) = of(&mut self.tracks, it.number) else { return };
+        if hosted.asked == Some((conn, sub)) {
+            hosted.asked = None;
+            if !is_closed {
+                'asking: for it in std::mem::take(&mut hosted.asking) {
+                    if it.conn == conn {
+                        link.wire.refuse(it.request, Refusal::NotFound);
+                    } else if let Some(link) = self.links.get_mut(&it.conn) {
+                        link.wire.refuse(it.request, Refusal::NotFound);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(fetch) = it.fetch {
+            hosted.fetching.remove(&fetch);
+            hosted.fetches.failed(fetch, &mut self.core.slab);
+            return;
+        }
+        let Some(at) = source_at(&hosted.sources, conn, sub) else { return };
+        let (source, is_over) = (hosted.sources[at].feed.source(), hosted.sources[at].feed.is_over());
+        hosted.unsource(at, &mut self.core);
+        let (mut desk, routes) = self.core.lend(it.number);
+        if is_closed || is_over {
+            hosted.bridge.closed(source, routes, None, &mut desk);
+        } else {
+            hosted.bridge.failed(source, routes, None, &mut desk);
+        }
+    }
+
+    fn hear(&mut self, conn: u64, link: &mut Link, event: Event) {
+        match event {
+            Event::Ready { node, declared } => {
+                let is_routing = node.is_some();
+                let port = Port {
+                    // What was set here counts, or else what the peer says.
+                    cost: if link.cost > 0 { link.cost } else { declared.cost.unwrap_or(0) },
+                    priority: 0,
+                    upstream: false,
+                    local: !is_routing,
+                    view_local: false,
+                    // No version below 8 can be told so.
+                    reach: false,
+                    role: match node {
+                        Some(node) => Role::Routing(node),
+                        None => Role::Scoped(Vec::new()),
+                    },
+                };
+                link.is_routing = is_routing;
+                link.declared = Some(declared);
+                if !link.wire.has_auth() {
+                    // It has no tokens, so the transport said all there is to say.
+                    link.tokens.insert(0, all());
+                    link.granted.insert(0, all());
+                    self.rescope(conn, link);
+                }
+                if is_routing {
+                    link.grants = Grants { publish: self.whole, subscribe: self.whole };
+                }
+                match self.core.routes.connect(port, link.grants) {
+                    Ok(peer) => link.peer = Some(peer),
+                    Err(_) => link.wire.close(Fault::Violation),
+                }
+            }
+            Event::Msgs(msgs) => {
+                let Some(peer) = link.peer else { return };
+                if self.core.routes.recv(peer, msgs).is_err() {
+                    link.wire.close(Fault::Violation);
+                }
+            }
+            Event::Subscribe { stream, wanted, ranges } => self.serve(conn, link, stream, wanted, &ranges),
+            Event::Edit { stream, remove, add, retune, is_wide } => {
+                let edit = Edit { remove: &remove, retune: &retune, add: &add, is_wide };
+                match self.edit(conn, link, stream, edit) {
+                    Ok(()) => {}
+                    Err(Refused::Violation) => link.wire.close(Fault::Violation),
+                    Err(Refused::TooMany) => {
+                        self.gone(conn, stream);
+                        link.wire.refuse(stream, Refusal::NotSupported);
+                    }
+                }
+            }
+            Event::Refresh { stream, key } => {
+                'tracks: for hosted in self.tracks.iter_mut() {
+                    if position(&hosted.readers.served, conn, stream).is_some() && !hosted.refresh.is_some_and(|before| before >= key) {
+                        hosted.refresh = Some(key);
+                    }
+                }
+            }
+            Event::Finish { stream } => {
+                'tracks: for hosted in self.tracks.iter_mut() {
+                    if let Some(at) = position(&hosted.readers.served, conn, stream) {
+                        hosted.readers.served[at].serving.finish();
+                    }
+                }
+            }
+            Event::Gone { stream } => self.gone(conn, stream),
+            Event::Stopped { stream, group } => {
+                'tracks: for hosted in self.tracks.iter_mut() {
+                    if let Some(at) = position(&hosted.readers.served, conn, stream) {
+                        hosted.readers.served[at].serving.stopped(group, &mut self.core.slab);
+                    }
+                }
+            }
+            Event::Track { stream, wanted } => match self.find(link, wanted) {
+                Ok((number, peer)) => {
+                    if let Some(hosted) = of(&mut self.tracks, number) {
+                        hosted.asking.push(Asking { conn, request: stream, peer });
+                    }
+                }
+                Err(why) => link.wire.refuse(stream, why),
+            },
+            Event::Info { sub, info } => {
+                let Some(it) = link.uses.get(&sub).copied() else { return };
+                let Some(hosted) = of(&mut self.tracks, it.number) else { return };
+                if hosted.asked == Some((conn, sub)) {
+                    hosted.asked = None;
+                    link.uses.remove(&sub);
+                    link.wire.unsubscribe(sub);
+                }
+                hosted.known(info, &mut self.core);
+            }
+            Event::Datagrams { stream, wanted, priority } => {
+                if let Err(why) = self.show(conn, link, stream, wanted, priority) {
+                    link.wire.refuse(stream, why);
+                }
+            }
+            Event::Prioritize { stream, priority } => {
+                'casts: for cast in self.casts.iter_mut() {
+                    cast.prioritize(conn, stream, priority);
+                }
+            }
+            Event::DatagramsInfo { sub, info } => {
+                let Some(it) = link.uses.get(&sub).copied() else { return };
+                if let Some(cast) = cast_of(&mut self.casts, it.number) {
+                    cast.described(info);
+                }
+            }
+            Event::Ended { sub } => {
+                let Some(it) = link.uses.remove(&sub) else { return };
+                if let Some(cast) = cast_of(&mut self.casts, it.number) {
+                    cast.finish(&mut self.core.woken);
+                }
+            }
+            Event::Lost { sub } => self.lost(conn, sub, link, false),
+            Event::Token { stream, token } => {
+                let granted = match self.tokens.get(&token) {
+                    Some(granted) => Some(granted.clone()),
+                    None => if token.is_empty() { Some(all()) } else { None },
+                };
+                if let Some(granted) = &granted {
+                    link.tokens.insert(stream, granted.clone());
+                    self.rescope(conn, link);
+                }
+                link.wire.verdict(stream, granted);
+            }
+            Event::Withdrawn { stream } => {
+                link.tokens.remove(&stream);
+                self.rescope(conn, link);
+            }
+            Event::Granted { stream, grant } => {
+                match grant {
+                    Some(grant) => {
+                        link.granted.insert(stream, grant);
+                    }
+                    None => {
+                        link.granted.remove(&stream);
+                    }
+                }
+                self.rescope(conn, link);
+            }
+            Event::Goaway { uri } => {
+                link.uri = Some(uri);
+                if let Some(peer) = link.peer {
+                    self.core.routes.goaway(peer);
+                }
+            }
+        }
+    }
+
+    // ---- Requests
+
+    /// The broadcast that a request is about, and who asks.
+    fn broadcast(&mut self, link: &Link, path: Path, identity: Option<Identity>) -> Result<(Broadcast, PeerId), Refusal> {
+        let Some(peer) = link.peer else { return Err(Refusal::Unroutable) };
+        if !self.core.routes.allows(peer, Access::Subscribe, &path) {
+            return Err(Refusal::Unauthorized);
+        }
+        let identity = match identity {
+            Some(identity) => identity,
+            None => {
+                let listing = self.core.routes.snapshot();
+                let mut found = None;
+                'claims: for ((at, identity), listed) in listing.claims().iter() {
+                    if *at == path && (listed.available || found.is_none()) {
+                        found = Some(identity.clone());
+                    }
+                }
+                match found {
+                    Some(identity) => identity,
+                    None => return Err(Refusal::Unroutable),
+                }
+            }
+        };
+        Ok(((path, identity), peer))
+    }
+
+    /// The peer wants a datagram track.
+    fn show(&mut self, conn: u64, link: &Link, request: u64, wanted: Wanted, priority: i8) -> Result<(), Refusal> {
+        let Wanted { path, identity, node: _, track, is_meta: _ } = wanted;
+        let (broadcast, peer) = self.broadcast(link, path, identity)?;
+        'casts: for cast in self.casts.iter_mut() {
+            if cast.broadcast == broadcast && cast.title == track && !cast.is_over && !cast.is_refused {
+                cast.view(conn, request, peer, priority);
+                return Ok(());
+            }
+        }
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
+            return Err(Refusal::Internal);
+        };
+        let number = self.next_number;
+        self.next_number = number.wrapping_add(1);
+        match Cast::new(number, broadcast, track, name, &mut self.core.slab) {
+            Ok(mut cast) => {
+                cast.view(conn, request, peer, priority);
+                self.casts.push_back(cast);
+                Ok(())
+            }
+            Err(name) => {
+                self.core.routes.release(name);
+                Err(Refusal::Internal)
+            }
+        }
+    }
+
+    /// The track that a request is about, and who asks.
+    fn find(&mut self, link: &Link, wanted: Wanted) -> Result<(u32, PeerId), Refusal> {
+        let Wanted { path, identity, node: _, track, is_meta } = wanted;
+        let (broadcast, peer) = self.broadcast(link, path, identity)?;
+        // Only another peer of this version says how long frames are without sending them.
+        let is_meta = is_meta && self.is_direct(&broadcast, peer);
+        'tracks: for hosted in self.tracks.iter() {
+            if hosted.broadcast == broadcast && hosted.title == track && hosted.is_meta == is_meta {
+                return Ok((hosted.number, peer));
+            }
+        }
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else {
+            return Err(Refusal::Internal);
+        };
+        let Some(id) = self.core.routes.open_track(&name, &track) else {
+            self.core.routes.release(name);
+            return Err(Refusal::Internal);
+        };
+        let number = self.next_number;
+        self.next_number = number.wrapping_add(1);
+        self.core.shard.open(number, None);
+        let bridge = TrackBridge::new(name.id(), id.id());
+        self.tracks.push_back(Hosted {
+            number,
+            broadcast,
+            title: track,
+            is_meta,
+            name,
+            track: id,
+            bridge,
+            is_awake: false,
+            coalescer: Coalescer::new(),
+            readers: Readers { served: Vec::new() },
+            sources: Vec::new(),
+            fetches: Fetches::new(false),
+            closes: Closes::new(),
+            refresh: None,
+            calls: VecDeque::new(),
+            fetching: BTreeMap::new(),
+            info: None,
+            asking: Vec::new(),
+            asked: None,
+        });
+        Ok((number, peer))
+    }
+
+    /// Whether what `peer` asks for comes from a session that can bring only the headers of frames.
+    fn is_direct(&mut self, broadcast: &Broadcast, peer: PeerId) -> bool {
+        let Some(name) = self.core.routes.open(broadcast.0.clone(), broadcast.1.clone()) else { return false };
+        let answer = self.core.routes.answer(name.id(), Some(peer));
+        self.core.routes.release(name);
+        match answer {
+            Answer::Upstream(peer, _) => match self.conn_of(peer) {
+                Some(conn) => self.links.get(&conn).is_some_and(|link| link.wire.has_auth()),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn conn_of(&self, peer: PeerId) -> Option<u64> {
+        'links: for (conn, link) in self.links.iter() {
+            if link.peer == Some(peer) {
+                return Some(*conn);
+            }
+        }
+        None
+    }
+
+    fn serve(&mut self, conn: u64, link: &mut Link, request: u64, wanted: Wanted, ranges: &[Range]) {
+        let is_meta = wanted.is_meta;
+        let (number, peer) = match self.find(link, wanted) {
+            Ok(found) => found,
+            Err(why) => {
+                link.wire.refuse(request, why);
+                return;
+            }
+        };
+        let Some(hosted) = of(&mut self.tracks, number) else { return };
+        hosted.readers.served.push(Served { conn, request, peer, is_meta, serving: Serving::new(is_meta), attached: None });
+        let edit = Edit { remove: &[], retune: &[], add: ranges, is_wide: false };
+        if self.edit(conn, link, request, edit).is_err() {
+            self.gone(conn, request);
+            link.wire.refuse(request, Refusal::NotSupported);
+        }
+    }
+
+    fn edit(&mut self, conn: u64, link: &mut Link, request: u64, it: Edit<'_>) -> Result<(), Refused> {
+        'tracks: for hosted in self.tracks.iter_mut() {
+            let Some(at) = position(&hosted.readers.served, conn, request) else { continue };
+            let serving = &mut hosted.readers.served[at].serving;
+            let (mut desk, _) = self.core.lend(hosted.number);
+            let (waiter, coalescer) = (&mut self.next_waiter, &mut hosted.coalescer);
+            return match &mut link.wire {
+                Wire::Hello { .. } => Ok(()),
+                Wire::Seven(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request)),
+                Wire::Older(peer) => edit(serving, it, waiter, coalescer, &mut desk, &mut peer.sink(request)),
+            };
+        }
+        Ok(())
+    }
+
+    fn gone(&mut self, conn: u64, request: u64) {
+        'tracks: for hosted in self.tracks.iter_mut() {
+            if let Some(at) = position(&hosted.readers.served, conn, request) {
+                hosted.unserve(at, &mut self.core);
+            }
+        }
+        'casts: for cast in self.casts.iter_mut() {
+            if let Some(at) = cast.find(conn, request) {
+                cast.remove(at);
+            }
+        }
+    }
+
+    // ---- What happens next
+
+    /// Takes a step with everything. False once all is quiet.
+    fn round(&mut self) -> bool {
+        let mut is_busy = false;
+        let conns = keys(&self.links);
+        'conns: for conn in conns.iter() {
+            let Some(mut link) = self.links.remove(conn) else { continue };
+            'events: for _ in 0..MAX_ROUNDS {
+                let Some(event) = link.wire.event() else { break };
+                is_busy = true;
+                self.hear(*conn, &mut link, event);
+            }
+            if link.wire.is_closed() {
+                self.leave(*conn, &mut link);
+            } else {
+                let mut taking =
+                    Taking { core: &mut self.core, tracks: &mut self.tracks, casts: &mut self.casts, uses: &link.uses, conn: *conn };
+                link.wire.resume(&mut taking);
+            }
+            self.links.insert(*conn, link);
+        }
+        self.route_events();
+        'tracks: for _ in 0..self.tracks.len() {
+            let Some(mut hosted) = self.tracks.pop_front() else { break };
+            if self.host(&mut hosted) {
+                is_busy = true;
+            }
+            if self.is_over(&hosted) {
+                self.core.shard.close_track(hosted.number, &mut self.core.slab);
+                hosted.close(&mut self.core);
+            } else {
+                self.tracks.push_back(hosted);
+            }
+        }
+        'casts: for _ in 0..self.casts.len() {
+            let Some(mut cast) = self.casts.pop_front() else { break };
+            if self.cast(&mut cast) {
+                is_busy = true;
+            }
+            if cast.viewers.is_empty() {
+                self.uncast(&mut cast);
+                cast.close(&mut self.core.routes, &mut self.core.slab, &mut self.core.woken);
+            } else {
+                self.casts.push_back(cast);
+            }
+        }
+        self.route_events();
+        // Whoever waits is looked at in every round anyway.
+        settle(&mut self.core.woken);
+        'links: for link in self.links.values_mut() {
+            let Some(peer) = link.peer else { continue };
+            'say: for _ in 0..MAX_ROUNDS {
+                if !link.wire.may_announce() {
+                    break;
+                }
+                let Some(msg) = self.core.routes.wire(peer) else { break };
+                is_busy = true;
+                link.wire.say(msg);
+            }
+        }
+        is_busy
+    }
+
+    fn route_events(&mut self) {
+        'events: for _ in 0..MAX_ROUNDS {
+            let Some(event) = self.core.routes.event() else { return };
+            match event {
+                RouteEvent::Woken(ticket) => {
+                    'tracks: for hosted in self.tracks.iter_mut() {
+                        let (mut desk, routes) = self.core.lend(hosted.number);
+                        if hosted.bridge.woken(ticket, routes, None, &mut desk) {
+                            break;
+                        }
+                    }
+                }
+                RouteEvent::Close(peer) => {
+                    'links: for link in self.links.values_mut() {
+                        if link.peer == Some(peer) {
+                            link.wire.close(Fault::Violation);
+                        }
+                    }
+                }
+                RouteEvent::Revoked(_) | RouteEvent::RouteEnded(_) => {}
+            }
+        }
+    }
+
+    /// Nobody brings a datagram track any more.
+    fn uncast(&mut self, cast: &mut Cast) {
+        let Some(source) = cast.source.take() else { return };
+        if let Some(link) = self.links.get_mut(&source.conn) {
+            link.uses.remove(&source.sub);
+            link.wire.unsubscribe(source.sub);
+        }
+    }
+
+    /// Takes a step with a datagram track: it comes from where the routes say now, and goes to all who may have it.
+    fn cast(&mut self, cast: &mut Cast) -> bool {
+        let (mut is_busy, from) = self.vet(cast);
+        if cast.viewers.is_empty() {
+            return is_busy;
+        }
+        if let Some((conn, node)) = from {
+            if self.follow(cast, conn, node) {
+                is_busy = true;
+            }
+        }
+        let mut at = 0;
+        'sends: for _ in 0..cast.viewers.len() {
+            let Some((conn, request)) = cast.viewer(at) else { break };
+            if self.send(cast, at, conn, request, &mut is_busy) {
+                cast.remove(at);
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+        is_busy
+    }
+
+    /// Refuses whoever can't have the track any more, and says who brings it to the others.
+    fn vet(&mut self, cast: &mut Cast) -> (bool, Option<(u64, Option<NodeName>)>) {
+        let mut is_busy = false;
+        let mut from = None;
+        let mut at = 0;
+        'viewers: for _ in 0..cast.viewers.len() {
+            let Some(viewer) = cast.viewers.get(at) else { break };
+            let (conn, request, peer) = (viewer.conn, viewer.request, viewer.peer);
+            let why = match self.may_view(cast, peer) {
+                Ok(source) => {
+                    if from.is_none() {
+                        from = source;
+                    }
+                    if !from.is_some_and(|(from, _)| from == conn) {
+                        at = at.saturating_add(1);
+                        continue;
+                    }
+                    // It would get its own back.
+                    Refusal::Unroutable
+                }
+                Err(why) => why,
+            };
+            is_busy = true;
+            cast.remove(at);
+            if let Some(link) = self.links.get_mut(&conn) {
+                link.wire.refuse(request, why);
+            }
+        }
+        (is_busy, from)
+    }
+
+    /// Whom the routes have a viewer get the track from. `None` while they don't know.
+    fn may_view(&mut self, cast: &Cast, peer: PeerId) -> Result<Option<(u64, Option<NodeName>)>, Refusal> {
+        if !self.core.routes.allows(peer, Access::Subscribe, &cast.broadcast.0) {
+            return Err(Refusal::Unauthorized);
+        }
+        if cast.is_over {
+            // It has all that came.
+            return Ok(None);
+        }
+        if cast.is_refused {
+            return Err(Refusal::NotFound);
+        }
+        match self.core.routes.answer(cast.name.id(), Some(peer)) {
+            Answer::Waiting => Ok(None),
+            Answer::Upstream(peer, node) => Ok(self.conn_of(peer).map(|conn| (conn, node))),
+            answer => Err(refusal(answer)),
+        }
+    }
+
+    /// Has this session bring the track, as much as anyone wants it.
+    fn follow(&mut self, cast: &mut Cast, conn: u64, node: Option<NodeName>) -> bool {
+        let priority = cast.priority();
+        if let Some(source) = cast.source {
+            if source.conn == conn {
+                if source.priority != priority {
+                    cast.source = Some(Casting { conn, sub: source.sub, priority });
+                    if let Some(link) = self.links.get_mut(&conn) {
+                        link.wire.prioritize(source.sub, priority);
+                    }
+                }
+                return false;
+            }
+        }
+        self.uncast(cast);
+        let wanted = Wanted {
+            path: cast.broadcast.0.clone(),
+            identity: Some(cast.broadcast.1.clone()),
+            node,
+            track: cast.title.clone(),
+            is_meta: false,
+        };
+        let Some(link) = self.links.get_mut(&conn) else { return false };
+        match link.wire.datagrams(&wanted, priority) {
+            Some(sub) => {
+                link.uses.insert(sub, Use { number: cast.number, fetch: None });
+                cast.source = Some(Casting { conn, sub, priority });
+            }
+            // Its version has none.
+            None => cast.is_refused = true,
+        }
+        true
+    }
+
+    /// Sends a viewer what there is. Whether it has all.
+    fn send(&mut self, cast: &mut Cast, at: usize, conn: u64, request: u64, is_busy: &mut bool) -> bool {
+        let Some(link) = self.links.get_mut(&conn) else { return true };
+        'turns: for _ in 0..MAX_ROUNDS {
+            if !link.wire.may_datagram() {
+                return false;
+            }
+            match cast.turn(at, self.core.now, &self.core.slab) {
+                Turn::Describe(info) => link.wire.describe_datagrams(request, &info),
+                Turn::Send { ts, payload } => link.wire.datagram(request, ts, payload),
+                Turn::Skip => {}
+                Turn::Wait => return false,
+                Turn::End => {
+                    link.wire.finish(request);
+                    *is_busy = true;
+                    return true;
+                }
+            }
+            *is_busy = true;
+        }
+        false
+    }
+
+    fn host(&mut self, hosted: &mut Hosted) -> bool {
+        let mut is_busy = false;
+        'actions: for _ in 0..MAX_ROUNDS {
+            let Some(action) = hosted.bridge.action() else { break };
+            is_busy = true;
+            self.carry(hosted, action);
+        }
+        self.refresh(hosted);
+        {
+            let mut polled = Vec::new();
+            let (mut desk, _) = self.core.lend(hosted.number);
+            if pump(&mut hosted.readers, &mut hosted.coalescer, &mut hosted.fetches, &mut polled, &mut desk) {
+                is_busy = true;
+            }
+        }
+        'calls: for _ in 0..MAX_ROUNDS {
+            let Some(call) = hosted.fetches.call() else { break };
+            hosted.calls.push_back(call);
+        }
+        'waiting: for _ in 0..hosted.calls.len() {
+            let Some(call) = hosted.calls.pop_front() else { break };
+            if self.fetch(hosted, call) {
+                is_busy = true;
+            } else {
+                hosted.calls.push_back(call);
+            }
+        }
+        if self.describe(hosted) {
+            is_busy = true;
+        }
+        let mut at = 0;
+        'served: for _ in 0..hosted.readers.served.len() {
+            if self.poll(hosted, &mut at) {
+                is_busy = true;
+            }
+        }
+        if hosted.is_awake && hosted.readers.served.is_empty() {
+            self.rest(hosted);
+            is_busy = true;
+        }
+        is_busy
+    }
+
+    /// Nobody reads the track any more, so nothing of it comes from upstream. What is cached stays.
+    fn rest(&mut self, hosted: &mut Hosted) {
+        hosted.is_awake = false;
+        let next = TrackBridge::new(hosted.name.id(), hosted.track.id());
+        let bridge = std::mem::replace(&mut hosted.bridge, next);
+        let mut actions = {
+            let (mut desk, routes) = self.core.lend(hosted.number);
+            bridge.close(routes, None, &mut desk)
+        };
+        'actions: for _ in 0..actions.len() {
+            let Some(action) = actions.pop_front() else { return };
+            self.carry(hosted, action);
+        }
+    }
+
+    /// Whether nothing is left that the track is kept for: nobody wants it, and it was never there or its broadcast ended.
+    fn is_over(&mut self, hosted: &Hosted) -> bool {
+        if !hosted.readers.served.is_empty() || !hosted.asking.is_empty() || hosted.asked.is_some() {
+            return false;
+        }
+        if !hosted.sources.is_empty() || !hosted.fetching.is_empty() || !hosted.calls.is_empty() {
+            return false;
+        }
+        hosted.info.is_none() || matches!(self.core.routes.answer(hosted.name.id(), None), Answer::Ended)
+    }
+
+    /// Does what the bridge wants of upstream.
+    /// Asks each source once for the group that a subscriber wants, until it is there.
+    fn refresh(&mut self, hosted: &mut Hosted) {
+        let Some(key) = hosted.refresh else { return };
+        'sources: for source in hosted.sources.iter_mut() {
+            if !source.feed.is_past(key) {
+                hosted.refresh = None;
+                return;
+            }
+            if source.refresh == Some(key) {
+                continue;
+            }
+            source.refresh = Some(key);
+            if let Some(link) = self.links.get_mut(&source.conn) {
+                link.wire.refresh(source.sub, key);
+            }
+        }
+    }
+
+    fn carry(&mut self, hosted: &mut Hosted, action: Action) {
+        match action {
+            Action::Subscribe { source, via, start, ask } => {
+                let conn = match via {
+                    Via::Peer(peer, _) => self.conn_of(peer),
+                    Via::Local(_) => None,
+                };
+                let link = match conn {
+                    Some(conn) => self.links.get_mut(&conn),
+                    None => None,
+                };
+                let (Some(conn), Some(link), Via::Peer(_, node)) = (conn, link, via) else {
+                    let (mut desk, routes) = self.core.lend(hosted.number);
+                    hosted.bridge.failed(source, routes, None, &mut desk);
+                    return;
+                };
+                let (range, retune) = feed::range(start, ask);
+                let sub = link.wire.subscribe(&hosted.wanted(node), range, hosted.info.as_ref());
+                if let Some(retune) = retune {
+                    link.wire.retune(sub, retune);
+                }
+                link.uses.insert(sub, Use { number: hosted.number, fetch: None });
+                let mut feed = Feed::new(source, start, link.wire.is_counted());
+                if let Some(info) = &hosted.info {
+                    let (mut desk, routes) = self.core.lend(hosted.number);
+                    feed.described(described(info, hosted.is_meta), &mut hosted.bridge, routes, None, &mut desk);
+                }
+                hosted.sources.push(Source { conn, sub, feed, refresh: None });
+            }
+            Action::Update { source, ask } => {
+                'sources: for it in hosted.sources.iter() {
+                    if it.feed.source() == source {
+                        if let Some(link) = self.links.get_mut(&it.conn) {
+                            link.wire.retune(it.sub, feed::retune(ask));
+                        }
+                    }
+                }
+            }
+            Action::Unsubscribe { source } => {
+                'sources: for at in 0..hosted.sources.len() {
+                    let (conn, sub) = (hosted.sources[at].conn, hosted.sources[at].sub);
+                    if hosted.sources[at].feed.source() != source {
+                        continue;
+                    }
+                    if let Some(link) = self.links.get_mut(&conn) {
+                        link.uses.remove(&sub);
+                        link.wire.unsubscribe(sub);
+                    }
+                    hosted.unsource(at, &mut self.core);
+                    return;
+                }
+            }
+            Action::Detach { peer } => {
+                let mut at = 0;
+                'served: for _ in 0..hosted.readers.served.len() {
+                    let Some(served) = hosted.readers.served.get(at) else { break };
+                    let (conn, request) = (served.conn, served.request);
+                    if served.peer != peer {
+                        at += 1;
+                        continue;
+                    }
+                    hosted.unserve(at, &mut self.core);
+                    if let Some(link) = self.links.get_mut(&conn) {
+                        link.wire.refuse(request, Refusal::Unroutable);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends what a fetch wants of upstream. False if there is nobody to ask yet.
+    fn fetch(&mut self, hosted: &mut Hosted, call: Call) -> bool {
+        match call {
+            Call::Open { fetch, range } => {
+                let (conn, node) = match self.core.routes.answer(hosted.name.id(), None) {
+                    Answer::Upstream(peer, node) => (self.conn_of(peer), node),
+                    Answer::Waiting => return false,
+                    _ => (None, None),
+                };
+                let link = match conn {
+                    Some(conn) => self.links.get_mut(&conn),
+                    None => None,
+                };
+                let (Some(conn), Some(link)) = (conn, link) else {
+                    hosted.fetches.failed(fetch, &mut self.core.slab);
+                    return true;
+                };
+                hosted.fetches.count(link.wire.is_counted());
+                let sub = link.wire.subscribe(&hosted.wanted(node), range, hosted.info.as_ref());
+                link.uses.insert(sub, Use { number: hosted.number, fetch: Some(fetch) });
+                hosted.fetching.insert(fetch, (conn, sub));
+            }
+            Call::Bound { fetch, range } => {
+                if let Some((link, sub)) = self.fetching(hosted, fetch) {
+                    link.wire.bound(sub, range);
+                }
+            }
+            Call::Update { fetch, id, priority } => {
+                if let Some((link, sub)) = self.fetching(hosted, fetch) {
+                    let order = fetch_coalesce::span::Order::Ascending;
+                    link.wire.retune(sub, Retune { id, priority, order, max_age: None });
+                }
+            }
+            Call::Reset { fetch } => {
+                if let Some((link, sub)) = self.fetching(hosted, fetch) {
+                    link.uses.remove(&sub);
+                    link.wire.unsubscribe(sub);
+                }
+                hosted.fetching.remove(&fetch);
+            }
+        }
+        true
+    }
+
+    fn fetching(&mut self, hosted: &Hosted, fetch: u64) -> Option<(&mut Link, u64)> {
+        let (conn, sub) = hosted.fetching.get(&fetch).copied()?;
+        Some((self.links.get_mut(&conn)?, sub))
+    }
+
+    /// Answers whoever asks what the track is, or asks upstream.
+    fn describe(&mut self, hosted: &mut Hosted) -> bool {
+        let Some(first) = hosted.asking.first().copied() else { return false };
+        if let Some(info) = &hosted.info {
+            'asking: for it in std::mem::take(&mut hosted.asking) {
+                if let Some(link) = self.links.get_mut(&it.conn) {
+                    link.wire.describe(it.request, info);
+                }
+            }
+            return true;
+        }
+        if hosted.asked.is_some() || !hosted.sources.is_empty() || !hosted.fetching.is_empty() {
+            // The answer comes with that.
+            return false;
+        }
+        let answer = self.core.routes.answer(hosted.name.id(), Some(first.peer));
+        let (conn, node) = match answer {
+            Answer::Upstream(peer, node) => (self.conn_of(peer), node),
+            Answer::Waiting => return false,
+            _ => (None, None),
+        };
+        if let Some(conn) = conn {
+            if let Some(link) = self.links.get_mut(&conn) {
+                let sub = link.wire.track(&hosted.wanted(node));
+                link.uses.insert(sub, Use { number: hosted.number, fetch: None });
+                hosted.asked = Some((conn, sub));
+                return true;
+            }
+        }
+        hosted.asking.remove(0);
+        if let Some(link) = self.links.get_mut(&first.conn) {
+            link.wire.refuse(first.request, refusal(answer));
+        }
+        true
+    }
+
+    /// Takes a step with the subscription at `at`, and moves on to the next one.
+    fn poll(&mut self, hosted: &mut Hosted, at: &mut usize) -> bool {
+        let Some(served) = hosted.readers.served.get_mut(*at) else { return false };
+        let (conn, request) = (served.conn, served.request);
+        let Some(link) = self.links.get_mut(&conn) else {
+            *at += 1;
+            return false;
+        };
+        let (mut desk, routes) = self.core.lend(hosted.number);
+        // What it needs of the live track may have changed.
+        let ask = served.serving.ask();
+        let refused = match (served.attached, ask) {
+            (None, Some(ask)) => match hosted.bridge.attach(Some(served.peer), ask, None, routes, None, &mut desk) {
+                Attached::To(which) => {
+                    hosted.is_awake = true;
+                    served.attached = Some((which, ask));
+                    None
+                }
+                Attached::Refused(answer) => Some(refusal(answer)),
+            },
+            (Some((which, before)), Some(ask)) => {
+                if before != ask {
+                    hosted.bridge.update(which, before, ask);
+                    served.attached = Some((which, ask));
+                }
+                None
+            }
+            // Its groups may still go on.
+            (_, None) => None,
+        };
+        if !link.wire.is_framed(request) {
+            if let Some(info) = &hosted.info {
+                link.wire.frame_as(request, info, served.is_meta);
+            }
+        }
+        let did = match refused {
+            Some(_) => Did::Failed,
+            None => {
+                if !link.wire.may_answer(request) {
+                    *at += 1;
+                    return false;
+                }
+                let coalescer = &mut hosted.coalescer;
+                match &mut link.wire {
+                    Wire::Hello { .. } => Did::Pending,
+                    Wire::Seven(peer) => step(served, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request)),
+                    Wire::Older(peer) => step(served, &hosted.bridge, &hosted.closes, coalescer, &mut desk, &mut peer.sink(request)),
+                }
+            }
+        };
+        match did {
+            Did::Again => {
+                *at += 1;
+                true
+            }
+            Did::Pending => {
+                *at += 1;
+                false
+            }
+            Did::Done => {
+                link.wire.finish(request);
+                hosted.unserve(*at, &mut self.core);
+                true
+            }
+            Did::Failed => {
+                link.wire.refuse(request, refused.unwrap_or(Refusal::Unroutable));
+                hosted.unserve(*at, &mut self.core);
+                true
+            }
+        }
+    }
+}
+
+impl World {
+    /// A relay of this name, whose cache holds up to `capacity` bytes. `seed` is what it names broadcasts from that came without
+    /// an identity.
+    pub fn new(node: u64, capacity: u64, seed: u64) -> World {
+        let [mut parts] = room::empty_array();
+        let Some(made) = Parts::new(node, capacity, seed) else { return World { parts, is_open: false } };
+        parts.put(made);
+        World { parts, is_open: true }
+    }
+
+    pub fn take(&mut self, op: Op) -> Reply {
+        if self.is_open { self.parts.get_mut().take(op) } else { Reply::Closed }
+    }
+
+    /// Gives everything back, and says whether that was all: no slab has a byte that is still in use, and no route has a waiter.
+    pub fn close(&mut self) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        self.is_open = false;
+        self.parts.take().close()
+    }
+}
