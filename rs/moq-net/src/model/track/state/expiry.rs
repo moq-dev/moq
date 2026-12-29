@@ -1195,7 +1195,11 @@ impl TrackState {
 			{
 				continue;
 			}
-			break self.drifted(key, &edge, budget);
+			// The wall clock above used the successor this reader remembers. After eviction,
+			// judging it again against the cache could expire the group before its armed deadline.
+			break self
+				.live_above(key, &edge)
+				.is_some_and(|live| live.behind(Some(reach), budget));
 		};
 		drifting
 	}

@@ -752,6 +752,43 @@ fn forgetting_a_shadowed_departure_wakes_the_expiry_reader() {
 	assert!(head_stale());
 }
 
+/// A publisher awaiting FIN acknowledgement remembers a late successor even after both
+/// groups leave the cache. A second reader that never saw it ages against the live edge.
+#[kio::test]
+async fn a_held_group_expires_at_its_recorded_successors_deadline() {
+	let budget = Duration::from_millis(200);
+	let producer = track_producer_aged(budget);
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+	let mut sibling = producer.subscribe(Subscription::default().with_max(budget));
+	write_group(&producer, 1);
+	let mut held = subscriber.assert_group();
+	let mut other = sibling.assert_group();
+	write_group(&producer, 3);
+	elapse(&producer, budget / 2);
+	write_group(&producer, 2);
+	assert!(!held.poll_expired(&kio::Waiter::noop()));
+	evict(&producer, 1);
+	evict(&producer, 2);
+
+	// Only departure 1 survives. The first reader recorded 2, the second now sees 3.
+	let (woken, waiter) = Flag::waiter();
+	let (also, second) = Flag::waiter();
+	assert!(!held.poll_expired(&waiter));
+	assert!(!other.poll_expired(&second));
+	elapse(&producer, budget / 2);
+	assert!(also.take());
+	assert!(other.poll_expired(&second));
+	assert!(!woken.take());
+	assert!(
+		!held.poll_expired(&waiter),
+		"the earlier deadline belongs to the other reader"
+	);
+
+	elapse(&producer, budget / 2);
+	assert!(woken.take());
+	assert!(held.poll_expired(&waiter));
+}
+
 /// A handed-out group stays judgeable after the cache evicts it, and its successor too:
 /// under a budget past the cache window, a stream still waiting on it (a FIN never
 /// acknowledged) is convicted once its successor's arrival plus the budget passes, not
