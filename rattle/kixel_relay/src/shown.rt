@@ -39,6 +39,7 @@ impl Router {
         // An endpoint or scoped neighbour hears it lost only now.
         for broadcast in gone.iter() {
             self.exports(broadcast);
+            self.part(broadcast);
         }
         if let Some(log) = &mut self.log {
             for broadcast in gone {
@@ -81,6 +82,7 @@ impl Router {
         }
         for broadcast in gone {
             self.exports(broadcast);
+            self.part(broadcast);
         }
         for broadcast in dirty.iter() {
             self.ended.remove(broadcast);

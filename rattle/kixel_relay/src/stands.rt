@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kixel_net::{Identity, Path};
 use kixel_route::claim::precedence;
 use kixel_route::prefix::{below_set, within_any, within_set};
-use kixel_route::{Broadcast, Change, Claim, Key, Msg, NodeName, Precedence, Queued};
+use kixel_route::{Broadcast, Change, Claim, Clear, Held, Key, Msg, NodeName, Precedence, Queued};
 
 use crate::index::covering;
 use crate::peer::Source;
@@ -141,6 +141,26 @@ impl Stands {
 }
 
 impl Router {
+    /// This node's reader no longer shows `broadcast`, so no neighbour owed it is told it again. If its publisher ended it,
+    /// each still asking for it hears so, of the claim it held: one that only finds it missing from what it asked for would
+    /// take it for lost.
+    pub(crate) fn part(&mut self, broadcast: &Broadcast) {
+        let is_ended = self.ended.contains(broadcast);
+        for peer in self.owing.iter() {
+            let Some(state) = self.peers.get_mut(peer) else { continue };
+            let Some(claim) = state.owed.remove(broadcast) else { continue };
+            if !is_ended || !within_any(&broadcast.0, &state.asks) {
+                continue;
+            }
+            for (change, existed) in [(Change::Live(claim), Held::Dropped), (Change::Ended, Held::Uniform(true))] {
+                let mut changes = Vec::with_capacity(1);
+                changes.push((broadcast.clone(), change));
+                let msg = Msg::Announce { changes };
+                self.out.push((*peer, Queued { msg, existed, clear: Clear::None }));
+            }
+        }
+    }
+
     /// Tell each endpoint and scoped neighbour asking for `broadcast` what it shows there. One asking for several prefixes
     /// below it is resolved once, and told at each only where that changed.
     pub(crate) fn exports(&mut self, broadcast: &Broadcast) {
@@ -280,10 +300,14 @@ impl Router {
             None => false,
         };
         let mut existed = false;
+        let mut is_owed = false;
         let mut was_broader = false;
         let mut change: Option<Change> = None;
         match now {
             Some(now) => {
+                if !state.owed.is_empty() {
+                    is_owed = state.owed.remove(&(path.clone(), identity.clone())).is_some();
+                }
                 let told = state.told.entry(path.clone()).or_default();
                 let mut is_same = false;
                 if let Some(was) = told.get(identity) {
@@ -323,7 +347,9 @@ impl Router {
         let Some(change) = change else { return };
         let mut changes = Vec::with_capacity(1);
         changes.push(((path.clone(), identity.clone()), change));
-        self.out.push((peer, Queued::held(Msg::Announce { changes }, existed)));
+        let msg = Msg::Announce { changes };
+        let existed = if is_owed { Held::Dropped } else { Held::Uniform(existed) };
+        self.out.push((peer, Queued { msg, existed, clear: Clear::None }));
     }
 
     /// What `peer` is told of `identity` at `path`: what this node's reader shows of the claim there, or at a prefix it asks

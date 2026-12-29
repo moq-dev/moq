@@ -171,6 +171,10 @@ pub fn put_queued(out: &mut Vec<u8>, queued: &Queued) {
                 _ => 1,
             }
         }
+        Held::Dropped => {
+            out.push(2);
+            1
+        }
     };
     for index in 0..count {
         put_bool(out, queued.existed.at(index));

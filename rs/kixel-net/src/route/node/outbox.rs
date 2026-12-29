@@ -11,7 +11,8 @@
 //! What it sends is what the router would have, but coalesced: each route's latest offer,
 //! and each claimant's claims as of its latest floor. A route withdrawn and offered again
 //! is ended first, so the peer drops its copy as the router assumed. A claim that started
-//! and went while queued is never sent. Markers (`Edited`, `Synced`) are never moved:
+//! and went while queued is never sent, unless the peer held it until an edit dropped it: only
+//! its end tells the peer that it was not lost. Markers (`Edited`, `Synced`) are never moved:
 //! edits retire unsent snapshots, but surviving changes stay on their side of each marker.
 //! Within that, a closed session (`Dead`) goes
 //! before changes to routes it names, while they stand at the peer. Send each origin's complete delta
@@ -34,7 +35,7 @@ use crate::Path;
 use super::{Broadcast, Change, Claim, Msg, Output};
 use crate::route::{
 	Rev,
-	relay::{Clear, Edit, Hop, NodeName, Offer, Queued, precedence},
+	relay::{Clear, Edit, Held, Hop, NodeName, Offer, Queued, precedence},
 };
 
 /// How many changes later flushes may add to what waits as queued before the outbox
@@ -94,6 +95,9 @@ struct Epoch {
 	phase: Phase,
 	/// Closed sessions to name, each with its far end, in the order the router named them.
 	dead: VecDeque<(Hop, NodeName)>,
+	/// Claims an edit dropped that ended before the peer was sent them again. Each is
+	/// announced, then ended: `None` once it was.
+	parting: BTreeMap<Broadcast, Option<Claim>>,
 	/// Claims to announce.
 	arrive: BTreeMap<Broadcast, Arrive>,
 	/// Claims the peer holds that go, and why.
@@ -165,6 +169,8 @@ struct Arrive {
 	claim: Claim,
 	/// The peer held the claim before this epoch.
 	held: bool,
+	/// The peer held the claim until an edit dropped it, and was not sent it since.
+	dropped: bool,
 	/// The claim's run as it was available, when it turned unavailable since: a neighbour
 	/// takes a run only once told it available, so that goes first.
 	taken: Option<Claim>,
@@ -225,6 +231,7 @@ impl Epoch {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
 			&& !matches!(&self.phase, Phase::Ordered(order) if !order.is_empty())
+			&& self.parting.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
 			&& self.replaced.is_empty()
@@ -260,7 +267,7 @@ impl Epoch {
 		}
 		// Freeze the scoped delta too. Repeated changes to one path must not
 		// indefinitely postpone the withdrawal of another.
-		if !self.depart.is_empty() || !self.arrive.is_empty() {
+		if !self.depart.is_empty() || !self.parting.is_empty() || !self.arrive.is_empty() {
 			self.phase = Phase::Announcing;
 		}
 		// Free every unrelated slot before starting replacements.
@@ -269,6 +276,20 @@ impl Epoch {
 				self.replaced.insert(broadcast, change);
 				continue;
 			}
+			return Some(Msg::Announce {
+				changes: vec![(broadcast, change)],
+			});
+		}
+		// Before the same claim starts again.
+		if let Some(mut parting) = self.parting.first_entry() {
+			let broadcast = parting.key().clone();
+			let change = match parting.get_mut().take() {
+				Some(claim) => Change::Live(claim),
+				None => {
+					parting.remove();
+					Change::Ended
+				}
+			};
 			return Some(Msg::Announce {
 				changes: vec![(broadcast, change)],
 			});
@@ -611,8 +632,9 @@ impl Outbox {
 			Msg::Drain { .. } => {}
 			Msg::Announce { changes } => {
 				let epoch = self.open();
+				let dropped = matches!(existed, Held::Dropped);
 				for (index, (broadcast, change)) in changes.into_iter().enumerate() {
-					epoch.announce(broadcast, change, existed.at(index));
+					epoch.announce(broadcast, change, existed.at(index), dropped);
 				}
 			}
 		}
@@ -629,6 +651,12 @@ impl Outbox {
 		// A later epoch may withdraw a start retired here. Only the first
 		// withdrawal of a claim already sent has an observer.
 		let mut absent = BTreeSet::new();
+		// A claim an earlier edit dropped, started again and ended since, is still told both.
+		let ended: BTreeSet<Broadcast> = (self.epochs.iter())
+			.flat_map(|epoch| epoch.depart.iter().chain(&epoch.replaced))
+			.filter(|(_, change)| matches!(change, Change::Ended))
+			.map(|(key, _)| key.clone())
+			.collect();
 		for mut epoch in std::mem::take(&mut self.epochs) {
 			if let Some(paths) = &removed {
 				let removed = |(path, _): &Broadcast| crate::route::within_any(path, paths);
@@ -636,7 +664,7 @@ impl Outbox {
 				epoch.depart.retain(&mut keep);
 				epoch.replaced.retain(keep);
 				epoch.arrive.retain(|key, arrival| {
-					if !removed(key) {
+					if !removed(key) || (arrival.dropped && ended.contains(key)) {
 						return true;
 					}
 					if !arrival.held {
@@ -800,6 +828,7 @@ impl Outbox {
 			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
 			origins
 				+ epoch.dead.len()
+				+ epoch.parting.len()
 				+ epoch.arrive.len()
 				+ epoch.depart.len()
 				+ epoch.replaced.len()
@@ -818,12 +847,15 @@ fn weight(msg: &Msg) -> usize {
 }
 
 impl Epoch {
-	fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
+	/// With `existed`, the peer held the claim before it, and with `dropped`, until an edit
+	/// dropped it.
+	fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool, dropped: bool) {
 		match change {
 			Change::Live(claim) => {
 				let was = self.arrive.remove(&broadcast);
 				// A held claim's withdrawal must precede its restart, even at the same path.
 				let held = self.depart.contains_key(&broadcast) || was.as_ref().map_or(existed, |was| was.held);
+				let dropped = dropped || was.as_ref().is_some_and(|was| was.dropped);
 				// The run as it was available, if this turns it unavailable.
 				let run = |was: &Claim| precedence(&was.item) == precedence(&claim.item);
 				let taken = (was.filter(|_| claim.unavailable))
@@ -832,10 +864,21 @@ impl Epoch {
 						true => was.taken,
 					})
 					.filter(run);
-				self.arrive.insert(broadcast, Arrive { claim, held, taken });
+				let arrive = Arrive {
+					claim,
+					held,
+					dropped,
+					taken,
+				};
+				self.arrive.insert(broadcast, arrive);
 			}
 			gone => {
 				let held = match self.arrive.remove(&broadcast) {
+					// Only its end says that it was not lost.
+					Some(was) if was.dropped && !was.held && matches!(gone, Change::Ended) => {
+						self.parting.insert(broadcast, Some(was.taken.unwrap_or(was.claim)));
+						return;
+					}
 					Some(was) => was.held,
 					None => existed || self.depart.contains_key(&broadcast),
 				};

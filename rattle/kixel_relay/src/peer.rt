@@ -45,6 +45,9 @@ pub struct Peer {
     pub presented: usize,
     /// What it asked for and has yet to be told.
     pub backlog: Backlog,
+    /// Claims it was told until an edit in effect dropped them at both sides, though it asks for them still, that
+    /// [`Router::fill`](crate::Router::fill) has yet to tell it again. One that ends first ends there too.
+    pub owed: BTreeMap<Broadcast, Claim>,
 }
 
 /// The claim a lost broadcast showed, kept while it waits out the debounce so a neighbour that asks meanwhile is told it

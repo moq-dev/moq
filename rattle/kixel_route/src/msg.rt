@@ -173,6 +173,9 @@ pub enum Held {
     Uniform(bool),
     /// Each by itself.
     Each(Arc<Vec<bool>>),
+    /// The neighbour holds none, but held each until an edit dropped it. If its publisher ends it, both the claim and its
+    /// end go out, however they coalesce: nothing else says that it ended rather than being lost.
+    Dropped,
 }
 
 impl Held {
@@ -184,6 +187,7 @@ impl Held {
                 Some(held) => *held,
                 None => false,
             },
+            Held::Dropped => false,
         }
     }
 }

@@ -11,7 +11,7 @@ use std::ops::Bound;
 use kixel_net::Path;
 use kixel_route::claim::precedence;
 use kixel_route::prefix::within_any;
-use kixel_route::{Broadcast, Change, Claim, Clear, Edit, Hop, Msg, NodeName, Offer, Queued, Rev};
+use kixel_route::{Broadcast, Change, Claim, Clear, Edit, Held, Hop, Msg, NodeName, Offer, Queued, Rev};
 
 use crate::node::Output;
 use crate::schedule::{Step, order_origins};
@@ -68,6 +68,9 @@ struct Epoch {
     phase: Phase,
     /// Closed sessions to name, each with its far end, in the order the router named them.
     dead: VecDeque<(Hop, NodeName)>,
+    /// Claims an edit dropped that ended before the peer was sent them again. Each is announced, then ended: `None` once it
+    /// was.
+    parting: BTreeMap<Broadcast, Option<Claim>>,
     /// Claims to announce.
     arrive: BTreeMap<Broadcast, Arrive>,
     /// Claims the peer holds that go, and why.
@@ -132,6 +135,8 @@ struct Arrive {
     claim: Claim,
     /// The peer held the claim before this epoch.
     held: bool,
+    /// The peer held the claim until an edit dropped it, and was not sent it since.
+    dropped: bool,
     /// The claim's run as it was available, when it turned unavailable since: a neighbour takes a run only once told it
     /// available, so that goes first.
     taken: Option<Claim>,
@@ -231,6 +236,7 @@ impl Epoch {
             origins: BTreeMap::new(),
             phase: Phase::Collecting,
             dead: VecDeque::new(),
+            parting: BTreeMap::new(),
             arrive: BTreeMap::new(),
             depart: BTreeMap::new(),
             replaced: BTreeMap::new(),
@@ -259,6 +265,7 @@ impl Epoch {
         self.origins.is_empty()
             && self.dead.is_empty()
             && !is_ordered
+            && self.parting.is_empty()
             && self.arrive.is_empty()
             && self.depart.is_empty()
             && self.replaced.is_empty()
@@ -305,7 +312,7 @@ impl Epoch {
         }
         // Freeze the scoped delta too. Repeated changes to one path must not indefinitely postpone the withdrawal of
         // another.
-        if !self.depart.is_empty() || !self.arrive.is_empty() {
+        if !self.depart.is_empty() || !self.parting.is_empty() || !self.arrive.is_empty() {
             self.phase = Phase::Announcing;
         }
         // Free every unrelated slot before starting replacements.
@@ -315,6 +322,19 @@ impl Epoch {
                 self.replaced.insert(broadcast, change);
                 continue;
             }
+            let mut changes = Vec::with_capacity(1);
+            changes.push((broadcast, change));
+            return Some(Msg::Announce { changes });
+        }
+        // Before the same claim starts again.
+        if let Some((broadcast, claim)) = self.parting.pop_first() {
+            let change = match claim {
+                Some(claim) => {
+                    self.parting.insert(broadcast.clone(), None);
+                    Change::Live(claim)
+                }
+                None => Change::Ended,
+            };
             let mut changes = Vec::with_capacity(1);
             changes.push((broadcast, change));
             return Some(Msg::Announce { changes });
@@ -425,17 +445,20 @@ impl Epoch {
         Some(msg)
     }
 
-    fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool) {
+    /// With `existed`, the peer held the claim before it, and with `dropped`, until an edit dropped it.
+    fn announce(&mut self, broadcast: Broadcast, change: Change, existed: bool, dropped: bool) {
         let was = self.arrive.remove(&broadcast);
         // A held claim's withdrawal must precede its restart, even at the same path.
         let departs = self.depart.contains_key(&broadcast);
         match change {
             Change::Live(claim) => {
                 let mut held = departs || existed;
+                let mut dropped = dropped;
                 // The run as it was available, if this turns it unavailable.
                 let mut taken: Option<Claim> = None;
                 if let Some(was) = was {
                     held = departs || was.held;
+                    dropped = dropped || was.dropped;
                     if claim.unavailable {
                         taken = if was.claim.unavailable { was.taken } else { Some(was.claim) };
                     }
@@ -445,11 +468,22 @@ impl Epoch {
                         taken = Some(was);
                     }
                 }
-                self.arrive.insert(broadcast, Arrive { claim, held, taken });
+                self.arrive.insert(broadcast, Arrive { claim, held, dropped, taken });
             }
             Change::Ended | Change::Lost => {
                 let held = match was {
-                    Some(was) => was.held,
+                    Some(was) => {
+                        // Only its end says that it was not lost.
+                        if was.dropped && !was.held && change == Change::Ended {
+                            let claim = match was.taken {
+                                Some(taken) => taken,
+                                None => was.claim,
+                            };
+                            self.parting.insert(broadcast, Some(claim));
+                            return;
+                        }
+                        was.held
+                    }
                     None => existed || departs,
                 };
                 if held {
@@ -459,8 +493,20 @@ impl Epoch {
         }
     }
 
-    /// Both ends drop what lies within `removed`: forget what was queued of it, but the withdrawals that [`keep`] keeps.
-    fn retire(&mut self, removed: &BTreeSet<Path>, absent: &mut BTreeSet<Broadcast>) {
+    /// Add the claims whose publisher ended them to `ended`.
+    fn ended(&self, ended: &mut BTreeSet<Broadcast>) {
+        for departs in [&self.depart, &self.replaced] {
+            for (key, change) in departs.iter() {
+                if *change == Change::Ended {
+                    ended.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    /// Both ends drop what lies within `removed`: forget what was queued of it, but the withdrawals that [`keep`] keeps, and
+    /// any claim of `ended` that an earlier edit dropped, which is still told both.
+    fn retire(&mut self, removed: &BTreeSet<Path>, ended: &BTreeSet<Broadcast>, absent: &mut BTreeSet<Broadcast>) {
         for (key, change) in std::mem::take(&mut self.depart) {
             if keep(&key, removed, absent) {
                 self.depart.insert(key, change);
@@ -472,7 +518,7 @@ impl Epoch {
             }
         }
         for (key, arrival) in std::mem::take(&mut self.arrive) {
-            if !within_any(&key.0, removed) {
+            if !within_any(&key.0, removed) || (arrival.dropped && ended.contains(&key)) {
                 self.arrive.insert(key, arrival);
             } else if !arrival.held {
                 absent.insert(key);
@@ -666,9 +712,13 @@ impl Outbox {
             Msg::Drain { .. } => {}
             Msg::Announce { changes } => {
                 let mut epoch = self.open();
+                let dropped = match &existed {
+                    Held::Dropped => true,
+                    Held::Uniform(_) | Held::Each(_) => false,
+                };
                 let mut index: usize = 0;
                 for (broadcast, change) in changes {
-                    epoch.announce(broadcast, change, existed.at(index));
+                    epoch.announce(broadcast, change, existed.at(index), dropped);
                     index = index.saturating_add(1);
                 }
                 self.epochs.push_back(epoch);
@@ -693,6 +743,10 @@ impl Outbox {
                 false
             }
         };
+        let mut ended: BTreeSet<Broadcast> = BTreeSet::new();
+        for epoch in self.epochs.iter() {
+            epoch.ended(&mut ended);
+        }
         let mut absent: BTreeSet<Broadcast> = BTreeSet::new();
         for epoch in std::mem::take(&mut self.epochs) {
             let mut epoch = epoch;
@@ -701,7 +755,7 @@ impl Outbox {
                 rest.markers = epoch.markers;
                 epoch = rest;
             } else {
-                epoch.retire(&removed, &mut absent);
+                epoch.retire(&removed, &ended, &mut absent);
             }
             if epoch.is_empty() {
                 if let Some(previous) = self.epochs.back_mut() {

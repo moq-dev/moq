@@ -393,6 +393,8 @@ Only one edit may be unanswered at a time.
 
 The publisher answers each edit with one `ANNOUNCE_OK` where the edit takes effect: both sides immediately drop all claims under removed prefixes (retiring their Announce IDs with no `ANNOUNCE_END`).
 For each added prefix, the publisher sends all covered claims (initial set local to this hop; may coalesce unsent changes; retractions of sent claims may precede `SYNCED`) followed by exactly one `SYNCED(Prefix ID)` unless removed first.
+A dropped claim that an added prefix still covers may end before the publisher sends it again.
+The publisher then SHOULD send its `ANNOUNCE_START` followed by `ANNOUNCE_END` with `Lost = 0`, as omitting it would read as lost rather than withdrawn.
 
 Scope filtering: prefixes outside the subscriber's scope sync empty immediately; a prefix wider than the scope is answered per maximal scope region (presenting broader claims clamped to each region with `Above`), followed by one `SYNCED`.
 Scope changes take effect before the `ANNOUNCE_OK` of any subsequent edit (an empty edit syncs widened regions).
@@ -1154,6 +1156,7 @@ This document has no IANA actions.
 - Removed `Path Base`, `Path Keep`, and `More` from announcements: a path is always whole, and an edit is one message of at most 1,024 prefixes.
 - Named Groups by `Group Key` (formerly `Group Start`) and added `Prev`, which links each to its predecessor.
 - Split the multi-Range `SUBSCRIBE` into a live, forward-only `SUBSCRIBE` with a `Latest` or `Position` Start, and `FETCH` (`0x3`) for bounded reads of the past. This removes Ranges, Anchors, `SUBSCRIBE_START`, `SUBSCRIBE_OLD`, and the Handover parameter.
+- A claim that an edit dropped, and that ends before it is sent again, SHOULD be started and ended.
 - Added `FETCH_UPDATE`, to change the priority of a fetch in progress.
 - Removed the Track Stream (`0x6`): `SUBSCRIBE_OK` and `FETCH_OK` carry the Track Info, and a `FETCH` with `Max Groups` of 0 asks for it alone.
 - `SUBSCRIBE_END` is the last message of a subscription and is followed by a FIN; it names the last Group and its explicit end.

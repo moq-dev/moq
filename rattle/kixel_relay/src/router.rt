@@ -118,6 +118,8 @@ pub struct Router {
     pub(crate) stands: BTreeMap<Key, Stands>,
     /// Those whose `presented` changed since [`Router::presented`] last took them.
     pub(crate) recounted: BTreeSet<Key>,
+    /// Those that may be `owed` a claim again.
+    pub(crate) owing: BTreeSet<Key>,
     /// Broadcasts whose last removal was the publisher's own withdrawal.
     pub(crate) ended: BTreeSet<Broadcast>,
     pub(crate) dirty: BTreeSet<Broadcast>,
@@ -174,6 +176,7 @@ impl Router {
             under: BTreeMap::new(),
             stands: BTreeMap::new(),
             recounted: BTreeSet::new(),
+            owing: BTreeSet::new(),
             ended: BTreeSet::new(),
             dirty: BTreeSet::new(),
             waiting: BTreeMap::new(),

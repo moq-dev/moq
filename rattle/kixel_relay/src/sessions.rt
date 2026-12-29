@@ -86,6 +86,7 @@ impl Router {
                 told: BTreeMap::new(),
                 presented: 0,
                 backlog: Backlog::default(),
+                owed: BTreeMap::new(),
             },
         );
         if !asks_nothing {
@@ -194,6 +195,7 @@ impl Router {
         self.unsend_all(peer);
         self.stands.remove(&peer);
         self.recounted.remove(&peer);
+        self.owing.remove(&peer);
         if !is_routing {
             for prefix in asks.iter() {
                 self.unask(prefix, peer);

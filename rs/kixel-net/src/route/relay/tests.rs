@@ -893,6 +893,110 @@ fn a_broadcast_withdrawn_during_a_move_ends() {
 	}
 }
 
+/// A relay and a subscriber that asks it for `live`, which the subscriber holds, and what
+/// the relay's giver says of it goes through [`give_live`].
+fn subscribed() -> (Runs, Runs) {
+	let mut relay = runs();
+	open(&mut relay, 2, Role::Scoped(vec![p(ROOT)]));
+	relay.connect(3, port(Role::Scoped(vec![]))).unwrap();
+	let mut reader = Runs::new(node(5), debounce(HOP));
+	reader.connect(1, port(Role::Scoped(vec![]))).unwrap();
+	give_live(&mut relay, claim(run(1), 0));
+	reask(&mut reader, &mut relay, swap(&[], &["live"]));
+	hear(&mut reader, &mut relay);
+	assert_eq!(kinds(&mut reader), [Kind::Start]);
+	(relay, reader)
+}
+
+fn give_live(relay: &mut Runs, change: Change<Run>) {
+	relay.take(2, announce(vec![at("live", change)])).unwrap();
+}
+
+/// `reader` edits what it asks `relay` for, which takes the edit and has yet to answer it.
+fn reask(reader: &mut Runs, relay: &mut Runs, edit: Edit) {
+	reader.ask(1, edit).unwrap();
+	for (_, msg) in reader.drain() {
+		relay.take(3, msg).unwrap();
+	}
+}
+
+/// `reader` reads all `relay` has to say, some of what it asks for at a time.
+fn hear(reader: &mut Runs, relay: &mut Runs) {
+	loop {
+		for queued in relay.fill(3, 1) {
+			reader.recv(1, queued.msg).unwrap();
+		}
+		if !relay.filling(3) {
+			return;
+		}
+	}
+}
+
+/// What `reader` heard of whether the broadcast is there, but for whether it is available.
+fn comes_and_goes(reader: &mut Runs) -> Vec<Kind> {
+	let mut kinds = kinds(reader);
+	kinds.retain(|kind| matches!(kind, Kind::Start | Kind::End | Kind::Offline));
+	kinds
+}
+
+/// A broadcast that ends once an edit dropped it, before the edit's answer tells it again,
+/// ends at a subscriber that still asks for it rather than going offline there. One that was
+/// lost meanwhile goes offline, and one that was announced again starts again.
+#[test]
+fn a_broadcast_that_ends_behind_an_edit_ends() {
+	for (removed, added) in [("live", ROOT), ("live", "live"), (ROOT, "live")] {
+		for (changes, heard) in [
+			(vec![Change::Ended], vec![Kind::End]),
+			(vec![Change::Ended, claim(run(2), 0)], vec![Kind::End, Kind::Start]),
+			(vec![Change::Lost], vec![Kind::Offline]),
+			(vec![Change::Lost, Change::Ended], vec![Kind::End]),
+			(vec![claim(run(2), 0), Change::Ended], vec![Kind::End]),
+		] {
+			let why = format!("{removed:?} to {added:?}: {changes:?}");
+			let (mut relay, mut reader) = subscribed();
+			if removed == ROOT {
+				reask(&mut reader, &mut relay, swap(&["live"], &[ROOT]));
+				hear(&mut reader, &mut relay);
+				reader.events();
+			}
+			reask(&mut reader, &mut relay, swap(&[removed], &[added]));
+			for change in changes {
+				give_live(&mut relay, change);
+			}
+			hear(&mut reader, &mut relay);
+			for router in [&mut relay, &mut reader] {
+				router.timeout(Instant::ZERO.saturating_add(debounce(HOP)));
+			}
+			hear(&mut reader, &mut relay);
+			reader.timeout(Instant::ZERO.saturating_add(debounce(HOP) * 2));
+			assert_eq!(comes_and_goes(&mut reader), heard, "{why}");
+			relay.check();
+		}
+	}
+}
+
+/// Behind a second edit that cut the answer to the first short, an end is told if that edit
+/// still asks for the broadcast, and not once it stops, which would be more than it asks for.
+#[test]
+fn an_end_behind_two_edits_is_told_only_if_asked_for() {
+	for (last, heard) in [("live", Kind::End), ("other", Kind::Offline)] {
+		let (mut relay, mut reader) = subscribed();
+		reask(&mut reader, &mut relay, swap(&["live"], &[ROOT]));
+		reask(&mut reader, &mut relay, swap(&[ROOT], &[last]));
+		while !relay.peers[&3].asks.contains(&p(last)) {
+			for queued in relay.fill(3, 1) {
+				reader.recv(1, queued.msg).unwrap();
+			}
+		}
+		assert!(relay.filling(3), "the second edit is yet to be answered");
+		give_live(&mut relay, Change::Ended);
+		hear(&mut reader, &mut relay);
+		reader.timeout(Instant::ZERO.saturating_add(debounce(HOP)));
+		assert_eq!(comes_and_goes(&mut reader), [heard], "{last:?}");
+		relay.check();
+	}
+}
+
 /// An explicit end after an unavailable scoped claim reaches this relay's own reader.
 #[test]
 fn a_late_scoped_end_reaches_the_reader() {

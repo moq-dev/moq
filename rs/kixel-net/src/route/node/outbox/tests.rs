@@ -255,6 +255,75 @@ fn a_run_is_told_available_before_unavailable() {
 	assert_eq!(sent(&mut outbox), [told(live(2, true))]);
 }
 
+/// A claim an edit dropped that ended before it was sent again is announced and ended,
+/// however far the peer fell behind and whatever is dropped or starts after it.
+#[test]
+fn a_dropped_claim_that_ends_is_told_and_ended() {
+	let told = |change| Msg::Announce {
+		changes: vec![(cast("a"), change)],
+	};
+	let again = |epoch, unavailable| Queued {
+		existed: crate::route::relay::Held::Dropped,
+		..queued(told(live(epoch, unavailable)), &[])
+	};
+	let gone = |change| queued(told(change), &[true]);
+	let synced = || queued(Msg::Synced(Path::empty()), &[]);
+	let edited = || Queued {
+		clear: Clear::Prefixes(vec![Path::empty()]),
+		..queued(Msg::Edited, &[])
+	};
+	let [start, end] = [told(live(1, false)), told(Change::Ended)];
+	for eager in [false, true] {
+		let outbox = || Outbox {
+			eager,
+			..Outbox::default()
+		};
+		let mut behind = outbox();
+		behind.flushed([edited(), again(1, false)]);
+		behind.flushed([gone(Change::Ended)]);
+		behind.flushed([queued(told(live(2, false)), &[false])]);
+		assert_eq!(
+			sent(&mut behind),
+			[Msg::Edited, start.clone(), end.clone(), told(live(2, false))]
+		);
+
+		// A later edit drops the claim that started again, and not the end, which stays ahead
+		// of it: the peer still asks for the claim until then.
+		for cut in [false, true] {
+			let mut behind = outbox();
+			behind.flushed([again(1, false)]);
+			if cut {
+				behind.flushed([synced()]);
+			}
+			behind.flushed([gone(Change::Ended)]);
+			behind.flushed([queued(told(live(2, false)), &[false])]);
+			behind.eager = true;
+			behind.flushed([edited()]);
+			let mut expected = vec![start.clone(), end.clone(), Msg::Edited];
+			if cut {
+				expected.insert(1, Msg::Synced(Path::empty()));
+			}
+			assert_eq!(sent(&mut behind), expected, "cut {cut}");
+		}
+	}
+	// Turned unavailable meanwhile, it goes as the peer takes it. Lost, it is just missing.
+	let mut behind = eager();
+	behind.flushed([again(1, false)]);
+	behind.flushed([queued(told(live(1, true)), &[true])]);
+	behind.flushed([gone(Change::Ended)]);
+	assert_eq!(sent(&mut behind), [start.clone(), end.clone()]);
+	behind.flushed([again(1, false)]);
+	behind.flushed([gone(Change::Lost)]);
+	assert_eq!(sent(&mut behind), []);
+	// Coalesced once the claim alone was sent, its end still follows.
+	let mut behind = Outbox::default();
+	behind.flushed([again(1, false), gone(Change::Ended)]);
+	assert_eq!(behind.pop(), Some(start));
+	behind.eager = true;
+	behind.flushed([edited()]);
+	assert_eq!(sent(&mut behind), [end, Msg::Edited]);
+}
+
 /// A peer that read everything is sent what the router queued as queued; once it falls
 /// behind, what follows is coalesced against what it was sent.
 #[test]

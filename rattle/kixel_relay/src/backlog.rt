@@ -6,7 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use kixel_net::{Identity, Path};
-use kixel_route::prefix::reshaped;
+use kixel_route::prefix::{reshaped, within_any};
 use kixel_route::{Broadcast, Clear, Edit, Error, Key, Msg, Queued};
 
 use crate::index::remove_region;
@@ -248,21 +248,38 @@ impl Router {
         if let Some(state) = self.peers.get_mut(&peer) {
             state.backlog.fills = fills;
         }
+        self.repaid(peer);
     }
 
-    /// Both sides drop what `prefixes` covered of what `peer` was told.
+    /// Once `peer` was told everything it asked for, whatever it is still owed is gone.
+    fn repaid(&mut self, peer: Key)
+        ensures { self.new.out ≡ self.old.out }
+    {
+        let Some(state) = self.peers.get_mut(&peer) else { return };
+        if state.backlog.is_empty() && self.owing.remove(&peer) {
+            state.owed.clear();
+        }
+    }
+
+    /// Both sides drop what `prefixes` covered of what `peer` was told, which it is owed again if it still asks for it.
     fn untell(&mut self, peer: Key, prefixes: &[Path])
         ensures { self.new.out ≡ self.old.out }
     {
         let Some(state) = self.peers.get_mut(&peer) else { return };
         for prefix in prefixes {
-            for (_, told) in remove_region(&mut state.told, prefix) {
-                for told in told.values() {
+            for (path, told) in remove_region(&mut state.told, prefix) {
+                let is_asked = within_any(&path, &state.asks);
+                for (identity, told) in told.iter() {
                     if told.broader() {
                         state.presented = state.presented.saturating_sub(1);
+                    } else if is_asked {
+                        state.owed.insert((path.clone(), identity.clone()), told.claim());
                     }
                 }
             }
+        }
+        if !state.owed.is_empty() {
+            self.owing.insert(peer);
         }
         self.recounted.insert(peer);
     }
@@ -374,9 +391,13 @@ impl Router {
                     fill.after = None;
                     fill.pass = Pass::Above;
                 }
-                Pass::Shed => return if visited == 0 { 1 } else { visited },
+                Pass::Shed => {
+                    self.repaid(peer);
+                    return if visited == 0 { 1 } else { visited };
+                }
                 Pass::Above => {
                     self.out.push((peer, Queued::new(Msg::Synced(fill.prefix))));
+                    self.repaid(peer);
                     return if visited == 0 { 1 } else { visited };
                 }
             }

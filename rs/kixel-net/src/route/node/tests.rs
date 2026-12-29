@@ -1409,11 +1409,13 @@ struct Holder {
 	stream: Stream,
 	/// Each claim it holds, as it was last told.
 	held: BTreeMap<Broadcast, Claim>,
+	/// What an edit dropped though it still asks for it, until told again or that it ended.
+	dropped: BTreeSet<Broadcast>,
 	/// The prefixes asked for now, as the node sees them.
 	asks: BTreeSet<Path>,
-	/// What each `Edited` still to come drops at both sides: an edit's removed prefixes, or
-	/// nothing for a reshape.
-	markers: std::collections::VecDeque<Vec<Path>>,
+	/// What each `Edited` still to come drops at both sides, an edit's removed prefixes or
+	/// nothing for a reshape, and what it asks for from there on.
+	markers: std::collections::VecDeque<(Vec<Path>, BTreeSet<Path>)>,
 }
 
 impl Holder {
@@ -1421,6 +1423,7 @@ impl Holder {
 		Self {
 			stream: node.connect(tag, port(Role::Scoped(Vec::new()))).unwrap(),
 			held: BTreeMap::new(),
+			dropped: BTreeSet::new(),
 			asks: BTreeSet::new(),
 			markers: Default::default(),
 		}
@@ -1436,10 +1439,10 @@ impl Holder {
 		match reshape {
 			true => {
 				self.stream.reshape(edit).unwrap();
-				self.markers.push_back(Vec::new());
+				self.markers.push_back((Vec::new(), next.clone()));
 			}
 			false => {
-				self.markers.push_back(edit.remove.clone());
+				self.markers.push_back((edit.remove.clone(), next.clone()));
 				self.stream.recv(Msg::Ask(edit)).unwrap();
 			}
 		}
@@ -1455,17 +1458,21 @@ impl Holder {
 			};
 			match msg {
 				Msg::Edited => {
-					let removed: BTreeSet<Path> = self
-						.markers
-						.pop_front()
-						.expect("a marker answers an edit")
-						.into_iter()
-						.collect();
-					self.held
-						.retain(|(path, _), _| !crate::route::within_any(path, &removed));
+					let (removed, asks) = self.markers.pop_front().expect("a marker answers an edit");
+					let removed: BTreeSet<Path> = removed.into_iter().collect();
+					for (broadcast, claim) in std::mem::take(&mut self.held) {
+						match crate::route::within_any(&broadcast.0, &removed) {
+							// One told at a prefix below where it is filed is another there.
+							true if claim.item.above > 0 => {}
+							true => _ = self.dropped.insert(broadcast),
+							false => _ = self.held.insert(broadcast, claim),
+						}
+					}
+					(self.dropped).retain(|(path, _)| crate::route::within_any(path, &asks));
 				}
 				Msg::Announce { changes } => {
 					for (broadcast, change) in changes {
+						self.dropped.remove(&broadcast);
 						match change {
 							Change::Live(claim) => _ = self.held.insert(broadcast, claim),
 							_ => assert!(self.held.remove(&broadcast).is_some(), "{broadcast:?} ends, never held"),
@@ -1481,7 +1488,8 @@ impl Holder {
 
 /// A reader that reshapes what it asks for, in place or by its own edits, while claims churn
 /// and it reads late, ends up holding exactly what a fresh reader of the same prefixes is
-/// told: the stream keeps every change on its side of each marker, however it coalesces.
+/// told: the stream keeps every change on its side of each marker, however it coalesces. What an
+/// edit of its own dropped that it still asks for is told again or, if its publisher ended it, that.
 #[test]
 fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 	for seed in 0..48 {
@@ -1489,30 +1497,42 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 		let mut rng = Rng(seed);
 		let identities: Vec<Identity> = ["i", "j"].map(|id| id.parse().unwrap()).to_vec();
 		let mut reader = Holder::new(&node, 1);
-		if rng.below(2) == 0 {
-			node.lock().queues[&reader.stream.key].lock().eager = true;
-		}
+		// What its publisher last ended, while it was shown here.
+		let mut ended = BTreeSet::new();
 		// What it asks for arrives a few claims at a time, with changes and edits in between.
-		node.lock().queues[&reader.stream.key].lock().step = Some(1 + rng.below(4) as usize);
+		node.lock().queues[&reader.stream.key].lock().step = Some(1 + rng.below(12) as usize);
 		for step in 0..120 {
+			// It falls behind now and then, and so has what it was already queued coalesced.
+			if rng.below(4) == 0 {
+				node.lock().queues[&reader.stream.key].lock().eager = rng.below(2) == 0;
+			}
 			match rng.below(10) {
 				0..=2 => {
 					let batch: Vec<_> = (0..1 + rng.below(3))
 						.map(|_| {
 							let path = Path::new(RESHAPED[rng.below(RESHAPED.len() as u64) as usize]).unwrap();
 							let identity = identities[rng.below(2) as usize].clone();
-							let change = match rng.below(5) {
-								0 => Change::Ended,
-								1 => Change::Lost,
+							let change = match rng.below(6) {
+								0..=1 => Change::Ended,
+								2 => Change::Lost,
 								_ => live(rng.below(3)),
 							};
 							(Filing::default(), (path, identity), change)
 						})
 						.collect();
+					for (_, broadcast, change) in &batch {
+						let key = (broadcast.1.clone(), broadcast.0.clone());
+						let shown = node.lock().router.shown().contains_key(&key);
+						match change {
+							Change::Ended if shown => _ = ended.insert(broadcast.clone()),
+							Change::Ended => {}
+							_ => _ = ended.remove(broadcast),
+						}
+					}
 					node.own_batch(batch);
 				}
-				3..=4 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], true),
-				5 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], false),
+				3 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], true),
+				4..=5 => reader.ask(ASKS[rng.below(ASKS.len() as u64) as usize], false),
 				6 => {
 					if let Poll::Ready(Some(_)) = node.poll_deadline(None, &kio::Waiter::noop()) {
 						expire(&node, &clock);
@@ -1524,6 +1544,11 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 				continue;
 			}
 			reader.read(usize::MAX);
+			let unheard: Vec<_> = reader.dropped.intersection(&ended).collect();
+			assert!(
+				unheard.is_empty(),
+				"seed {seed}, step {step}: never heard {unheard:?} end"
+			);
 			let mut fresh = Holder::new(&node, 2);
 			let asks: Vec<&str> = reader.asks.iter().map(Path::as_str).collect();
 			fresh.ask(&asks, false);
@@ -1531,6 +1556,32 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 			assert_eq!(reader.held, fresh.held, "seed {seed}, step {step}: asking for {asks:?}");
 		}
 	}
+}
+
+/// A reader blocked partway through what an edit has it told again hears what ends meanwhile,
+/// though the end coalesces with the start it was yet to read.
+#[test]
+fn a_blocked_reader_hears_what_ends_before_it_is_read_again() {
+	let (node, _) = node();
+	let casts: Vec<Broadcast> = (0..super::outbox::RAW).map(|at| cast(&format!("live/{at}"))).collect();
+	for broadcast in &casts {
+		node.own(Filing::default(), broadcast.clone(), live(0));
+	}
+	let mut reader = Holder::new(&node, 1);
+	reader.ask(&["live"], false);
+	reader.read(usize::MAX);
+	assert_eq!(reader.held.len(), casts.len());
+
+	reader.ask(&[""], false);
+	// The marker, and the first claim behind it.
+	reader.read(2);
+	assert_eq!((reader.held.len(), reader.dropped.len()), (1, casts.len() - 1));
+	let last = reader.dropped.last().expect("dropped").clone();
+	node.own(Filing::default(), last.clone(), Change::Ended);
+	reader.read(usize::MAX);
+	assert!(reader.dropped.is_empty(), "never heard of {:?}", reader.dropped);
+	assert!(!reader.held.contains_key(&last));
+	assert_eq!(reader.held.len(), casts.len() - 1);
 }
 
 /// A reshape's changes stay between its marker and its SYNCED: behind everything an edit before

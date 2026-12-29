@@ -790,6 +790,10 @@ impl<I, A> Queued<I, A> {
 pub(super) enum Held {
 	Uniform(bool),
 	Each(Arc<[bool]>),
+	/// The neighbour holds none, but held each until an edit dropped it. If its publisher
+	/// ends it, both the claim and its end go out, however they coalesce: nothing else says
+	/// that it ended rather than being lost.
+	Dropped,
 }
 
 impl Held {
@@ -797,6 +801,7 @@ impl Held {
 		match self {
 			Self::Uniform(held) => *held,
 			Self::Each(flags) => flags[index],
+			Self::Dropped => false,
 		}
 	}
 }
@@ -912,6 +917,10 @@ struct Peer<I, A> {
 	presented: usize,
 	/// What it asked for and has yet to be told.
 	backlog: Backlog<I>,
+	/// Claims it was told until an edit in effect dropped them at both sides, though it asks
+	/// for them still, that [`Router::fill`] has yet to tell it again. One that ends first
+	/// ends there too ([`Router::part`]).
+	owed: BTreeMap<Broadcast<I>, Claim<A>>,
 }
 
 /// What a neighbour that exchanges no routes asked for and has yet to be told. It is worked
@@ -1384,6 +1393,8 @@ pub struct Router<N, I, A> {
 	stands: BTreeMap<N, Stands<I, A>>,
 	/// Those whose `presented` changed since [`Self::presented`] last took them.
 	recounted: BTreeSet<N>,
+	/// Those that may be `owed` a claim again.
+	owing: BTreeSet<N>,
 	/// Broadcasts whose last removal was the publisher's own withdrawal.
 	ended: BTreeSet<Broadcast<I>>,
 	dirty: BTreeSet<Broadcast<I>>,
@@ -1480,6 +1491,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			under: BTreeMap::new(),
 			stands: BTreeMap::new(),
 			recounted: BTreeSet::new(),
+			owing: BTreeSet::new(),
 			ended: BTreeSet::new(),
 			dirty: BTreeSet::new(),
 			waiting: BTreeMap::new(),
@@ -1592,6 +1604,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// An endpoint or scoped neighbour hears it lost only now.
 		for broadcast in &gone {
 			self.exports(broadcast);
+			self.part(broadcast);
 		}
 		if let Some(log) = &mut self.log {
 			log.broadcasts.extend(gone);
@@ -1643,6 +1656,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				told: BTreeMap::new(),
 				presented: 0,
 				backlog: Backlog::default(),
+				owed: BTreeMap::new(),
 			},
 		);
 		// A scoped neighbour whose grant covers nothing is asked for nothing.
@@ -1782,6 +1796,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		self.stands.remove(&peer);
 		self.recounted.remove(&peer);
+		self.owing.remove(&peer);
 		if !routing {
 			for prefix in &asks {
 				self.unask(prefix, peer);
@@ -2047,9 +2062,18 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			// Both sides drop what the removed prefixes covered at the marker.
 			let state = self.peers.get_mut(&peer).expect("a neighbour");
 			for prefix in &remove {
-				let dropped = remove_region(&mut state.told, prefix);
-				let broader = dropped.map(|(_, told)| told.values().filter(|told| told.broader()).count());
-				state.presented -= broader.sum::<usize>();
+				for (path, claims) in remove_region(&mut state.told, prefix) {
+					state.presented -= claims.values().filter(|told| told.broader()).count();
+					if !within_any(&path, &state.asks) {
+						continue;
+					}
+					for (identity, told) in claims.iter().filter(|(_, told)| !told.broader()) {
+						(state.owed).insert((path.clone(), identity.clone()), told.claim());
+					}
+				}
+			}
+			if !state.owed.is_empty() {
+				self.owing.insert(peer);
 			}
 			self.recounted.insert(peer);
 		}
@@ -2073,6 +2097,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		self.out.push((peer, edited));
 		self.peers.get_mut(&peer).expect("a neighbour").backlog.fills = fills;
+		self.repaid(peer);
+	}
+
+	/// Once `peer` was told everything it asked for, whatever it is still owed is gone.
+	fn repaid(&mut self, peer: N) {
+		let state = self.peers.get_mut(&peer).expect("a neighbour");
+		if state.backlog.is_empty() && self.owing.remove(&peer) {
+			state.owed.clear();
+		}
 	}
 
 	/// Whether `peer` asked for something it has yet to be told ([`Self::fill`]).
@@ -2164,10 +2197,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				None
 			}
 		};
-		if let Some(pass) = next {
-			fill.pass = pass;
-			let state = self.peers.get_mut(&peer).expect("a neighbour");
-			state.backlog.fills.push_front(fill);
+		match next {
+			Some(pass) => {
+				fill.pass = pass;
+				let state = self.peers.get_mut(&peer).expect("a neighbour");
+				state.backlog.fills.push_front(fill);
+			}
+			None => self.repaid(peer),
 		}
 		visited.max(1)
 	}
@@ -4309,8 +4345,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let (shown, gone): (Vec<_>, Vec<_>) = dirty
 			.iter()
 			.partition(|(path, identity)| self.reader.get(identity.clone(), path).is_some());
-		for broadcast in shown.into_iter().chain(gone) {
+		for broadcast in shown {
 			self.exports(broadcast);
+		}
+		for broadcast in gone {
+			self.exports(broadcast);
+			self.part(broadcast);
 		}
 		for broadcast in &dirty {
 			self.ended.remove(broadcast);
@@ -4333,6 +4373,34 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			gone.remove(identity);
 			if gone.is_empty() {
 				self.gone.remove(path);
+			}
+		}
+	}
+
+	/// This node's reader no longer shows `broadcast`, so no neighbour owed it is told it again.
+	/// If its publisher ended it, each still asking for it hears so, of the claim it held: one
+	/// that only finds it missing from what it asked for would take it for lost.
+	fn part(&mut self, broadcast: &Broadcast<I>) {
+		let ended = self.ended.contains(broadcast);
+		for &peer in &self.owing {
+			let state = self.peers.get_mut(&peer).expect("a neighbour");
+			let Some(claim) = state.owed.remove(broadcast) else {
+				continue;
+			};
+			if !ended || !within_any(&broadcast.0, &state.asks) {
+				continue;
+			}
+			for (change, existed) in [
+				(Change::Live(claim), Held::Dropped),
+				(Change::Ended, Held::Uniform(true)),
+			] {
+				let queued = Queued {
+					existed,
+					..Queued::new(Msg::Announce {
+						changes: vec![(broadcast.clone(), change)],
+					})
+				};
+				self.out.push((peer, queued));
 			}
 		}
 	}
@@ -4432,6 +4500,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.visit();
 		let now = self.shown_to(peer, path, identity);
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
+		let owed =
+			now.is_some() && !state.owed.is_empty() && (state.owed.remove(&(path.clone(), identity.clone()))).is_some();
 		let told = state.told.get_mut(path).and_then(|told| told.get_mut(identity));
 		let existed = told.is_some();
 		let (was, is) = (
@@ -4473,7 +4543,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		};
 		let changes = vec![((path.clone(), identity.clone()), change)];
 		let queued = Queued {
-			existed: Held::Uniform(existed),
+			existed: match owed {
+				true => Held::Dropped,
+				false => Held::Uniform(existed),
+			},
 			..Queued::new(Msg::Announce { changes })
 		};
 		self.out.push((peer, queued));
@@ -4857,6 +4930,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			under: _,
 			stands: _,
 			recounted: _,
+			owing: _,
 		} = self;
 		// A deadline counts by how far off it is; one due counts as zero.
 		let waiting: BTreeMap<&Broadcast<I>, Duration> = (waiting.iter())
@@ -4915,6 +4989,16 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// Rebuild every index from what it indexes, and compare.
 	fn check(&self) {
+		for (peer, state) in &self.peers {
+			assert!(state.owed.is_empty() || self.owing.contains(peer), "owing");
+			assert!(state.owed.is_empty() || !state.backlog.is_empty(), "owed once told all");
+			for (path, identity) in state.owed.keys() {
+				let told = state.told.get(path).is_some_and(|told| told.get(identity).is_some());
+				assert!(!told, "{peer:?} is owed what it was told at {path}");
+				let shown = self.reader.get(identity.clone(), path).is_some();
+				assert!(shown, "{peer:?} is owed what is gone at {path}");
+			}
+		}
 		let mut rx_hops: BTreeMap<Hop, BTreeMap<N, BTreeSet<NodeName>>> = BTreeMap::new();
 		let mut rx_pairs: BTreeMap<(Id, Id), BTreeSet<(NodeName, N)>> = BTreeMap::new();
 		let mut live: BTreeMap<Hop, usize> = BTreeMap::new();
