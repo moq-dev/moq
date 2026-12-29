@@ -79,6 +79,11 @@ export class Gate {
 		return !this.#state.open && this.#state.held.length > 0;
 	}
 
+	/** Where the oldest frame held back starts, which nothing sent on reopening precedes. */
+	get held(): Duration | undefined {
+		return this.#state.open ? undefined : this.#state.held[0]?.frame.timestamp;
+	}
+
 	/** Score one codec frame ending at `end`, returning the frames to encode now, in order. */
 	push(frame: AudioFrame, end: Duration): Gated[] {
 		if (this.#end !== undefined && !frame.timestamp.eq(this.#end)) this.reset();

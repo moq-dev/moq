@@ -205,6 +205,7 @@ function fakeCapture(feed: Feed) {
 		},
 		blocked: new Signal(undefined),
 		failure: new Signal(undefined),
+		idle: new Signal<Duration | undefined>(undefined),
 		placed: () => yieldNow(),
 	};
 }
@@ -1307,6 +1308,173 @@ test("re-enabling with a changed sample rate probes again", async () => {
 	expect(encoder.out.catalog.peek()?.enabled).toBeUndefined();
 });
 
+// A track that starts silent has no audio for a break to follow, so its listeners would wait on the
+// first frame as if it were late. Declare the silence instead, as a screen share that starts muted does.
+describe("a track that starts silent declares it", () => {
+	const tone = (timestamp: number) => ({
+		timestamp: Duration.micros(timestamp),
+		channels: [new Float32Array(960).fill(0.5)],
+	});
+
+	test("while muted", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using _clock = manualAt(1_000);
+		using env = await setup();
+		const { encoder, feed, written, rendition } = env;
+		const listed = encoder.out.catalog.peek();
+
+		// Muted before any audio went out.
+		encoder.muted.set(true);
+		await settle();
+		expect(written).toEqual([[999_999, 0]]);
+		expect(rendition.config.peek()).toEqual(listed as never);
+
+		// Still sends nothing, and says so once.
+		await feed.push(tone(1_020_000));
+		await feed.drain();
+		expect(written).toEqual([[999_999, 0]]);
+
+		encoder.muted.set(false);
+		await settle();
+		await feed.push(tone(1_040_000));
+		await feed.push(tone(1_060_000));
+		await feed.drain();
+		expect(written).toEqual([
+			[999_999, 0],
+			[1_040_000, 1],
+			[1_060_000, 1],
+		]);
+	});
+
+	test("on a track that arrives during the mute", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using _clock = manualAt(1_000);
+		using env = await setup();
+		const { encoder, feed, written, rendition, track } = env;
+		rendition.track.set(undefined);
+		encoder.muted.set(true);
+		await settle();
+		expect(written).toEqual([]);
+
+		rendition.track.set(track);
+		await settle();
+		expect(written).toEqual([[999_999, 0]]);
+
+		encoder.muted.set(false);
+		await settle();
+		await feed.push(tone(1_040_000));
+		await feed.drain();
+		expect(written).toEqual([
+			[999_999, 0],
+			[1_040_000, 1],
+		]);
+	});
+
+	test("while its talker is silent", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using env = await setup();
+		const { capture, feed, written } = env;
+		const configuring = configured();
+		capture.in.source.set({ track: {}, kind: "voice" } as never);
+		await configuring;
+
+		for (let i = 0; i < 5; i++) {
+			await feed.push({ timestamp: Duration.micros(1_000_000 + i * 20_000), channels: [new Float32Array(960)] });
+		}
+		await feed.drain();
+		await settle();
+		expect(written).toEqual([[999_999, 0]]);
+	});
+
+	test("while its capture delivers nothing", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using env = await setup();
+		const { capture, feed, written } = env;
+		// Chrome delivers no samples for a shared tab that plays nothing.
+		capture.idle.set(Duration.secs(1));
+		await settle();
+		expect(written).toEqual([[999_999, 0]]);
+
+		capture.idle.set(undefined);
+		await feed.push(tone(1_040_000));
+		await feed.drain();
+		expect(written).toEqual([
+			[999_999, 0],
+			[1_040_000, 1],
+		]);
+	});
+
+	// Audio nobody was there to hear is retained, not sent, so a mute after it still has nothing to end.
+	test("once the audio retained before a mute expires", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using clock = manualAt(1_000);
+		using env = await setup(undefined, undefined, undefined, undefined, "retain");
+		const { encoder, feed, written } = env;
+		await feed.push(tone(1_000_000));
+		await feed.drain();
+		clock.set(1_100);
+		encoder.muted.set(true);
+		await settle();
+		// A listener could still join in time to hear it.
+		expect(written).toEqual([]);
+
+		clock.set(60_000);
+		await settle();
+		expect(written).toEqual([[1_099_999, 0]]);
+	});
+
+	test("when a listener joins too late for the audio retained before a mute", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using clock = manualAt(1_000);
+		using env = await setup(undefined, undefined, undefined, undefined, "retain");
+		const { encoder, feed, track, written } = env;
+		await feed.push(tone(1_000_000));
+		await feed.drain();
+		clock.set(1_100);
+		encoder.muted.set(true);
+		await settle();
+		clock.set(5_000);
+		await settle();
+		expect(written).toEqual([]);
+
+		const listener = track.subscribe(within(100));
+		await settle();
+		expect(written).toEqual([[1_099_999, 0]]);
+		listener.close();
+	});
+
+	test("when the mute releases the capture", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using clock = manualAt(1_000);
+		using env = await setup(undefined, undefined, undefined, undefined, "retain");
+		const { capture, encoder, feed, rendition, written } = env;
+		const listed = rendition.config.peek();
+		await feed.push(tone(1_000_000));
+		await feed.drain();
+		clock.set(1_100);
+		encoder.muted.set(true);
+		capture.out.format.set(undefined as never);
+		await settle();
+		// Still listed as enabled, so a listener subscribes and needs to be told.
+		expect(rendition.config.peek()).toEqual(listed as never);
+		expect(written).toEqual([[1_099_999, 0]]);
+	});
+
+	test("but not while the audio before a mute is still in the codec", async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using _clock = manualAt(5_000);
+		FakeAudioEncoder.LAG = 2;
+		using env = await setup();
+		const { encoder, feed, written } = env;
+		await feed.push(tone(1_000_000));
+		await feed.drain();
+		expect(written).toEqual([]);
+		encoder.muted.set(true);
+		await settle();
+		expect(written).toEqual([]);
+	});
+});
+
 // Push-to-talk: a mute sends nothing and ends the utterance with a marker, while the rendition stays
 // enabled and its track stays the same, so a listener hears the next press with no catalog update.
 test("muting sends nothing and marks where the audio ends, keeping the rendition enabled", async () => {
@@ -1377,10 +1545,11 @@ test("a voice source sends nothing while its talker is silent", async () => {
 
 	await push(0, 5, false);
 	await push(100_000, 3, true);
-	// 200 ms of hangover, then the end is declared where the sent audio stops.
+	// The silence it starts in is declared, then after 200 ms of hangover the end is, where the sent
+	// audio stops.
 	await push(160_000, 15, false);
 	await push(460_000, 2, true);
-	expect(written).toEqual([...frames(80_000, 14), [359_999, 0], ...frames(440_000, 3)]);
+	expect(written).toEqual([[0, 0], ...frames(80_000, 14), [359_999, 0], ...frames(440_000, 3)]);
 	expect(encoder.out.active.peek()).toBe(true);
 
 	// A mute in the middle of a word ends it there, and unmuting into silence sends nothing.
@@ -3931,7 +4100,8 @@ test("flush resolves with nothing to send", async () => {
 		await settle();
 	}
 	await encoder.flush();
-	expect(written).toEqual([]);
+	// Only the declared silence, which carries no audio.
+	expect(written.filter(([, bytes]) => bytes > 0)).toEqual([]);
 	expect(FakeAudioEncoder.instances).toHaveLength(1);
 });
 

@@ -716,6 +716,14 @@ export class Encoder {
 			});
 		});
 
+		// A mute that releases the capture closes the pipeline that would declare its silence, along with
+		// whatever audio it retained, while the rendition stays listed.
+		effect.run((effect) => {
+			const capture = effect.get(this.in.capture);
+			if (!effect.get(this.muted) || (capture && effect.get(capture.out.format))) return;
+			if (effect.get(this.#sink.live)) this.#silence(MediaClock.now());
+		});
+
 		// Whether the previous run encoded, which this run's cleanup has already cleared from #encoding.
 		let encoding = false;
 		effect.run((effect) => {
@@ -1013,6 +1021,20 @@ export class Encoder {
 		live.start = undefined;
 	}
 
+	// Declare that the live track starts in silence at `since`, before which nothing will be sent. It has
+	// no audio for {@link #cut} to end, and without a marker its subscribers wait for a first frame as if
+	// it were late.
+	#silence(since: Duration): void {
+		const sink = this.#sink;
+		const live = sink.live.peek();
+		if (!live || live.end || live.closing || live.track.closed.peek() !== undefined) return;
+		// The marker sits a microsecond before the end it declares, so that end can't be zero.
+		const end = since.max(sink.floor ?? Duration.ZERO).max(Duration.micros(1));
+		sink.floor = end;
+		live.producer.discontinuity(end);
+		live.end = end;
+	}
+
 	// End the open group at `end` without a marker (see Container.Legacy.Producer.cut): the epoch
 	// continues, so the audio that follows opens the next group as its continuation.
 	#endGroup(live: Live | undefined, end: Duration): void {
@@ -1264,6 +1286,21 @@ export class Encoder {
 
 				// Disabled or muted: capture is dropped, while the retained audio stays reachable.
 				let paused = false;
+				// Since when a mute or a silent talker has held the audio back, while it does.
+				const quiet = new Signal<Duration | undefined>(undefined);
+				const idle = this.in.capture.peek()?.idle;
+				const declare = () => {
+					const since = quiet.peek() ?? idle?.peek();
+					// Audio from before the silence can still go out, and is what ends if it does.
+					if (!since || !attached() || owed.length || pending || !backlog.empty) return;
+					this.#silence(stamp(since));
+				};
+				effect.run((inner) => {
+					inner.get(quiet);
+					if (idle) inner.get(idle);
+					inner.get(sink.live);
+					declare();
+				});
 				// A pause left retained audio, so the timeline breaks after it rather than at once.
 				let breakPending = false;
 				// End the epoch where the encoded audio stops, or once the audio retained before it is.
@@ -1282,6 +1319,7 @@ export class Encoder {
 					if (at === undefined) return;
 					timer.timer(() => {
 						backlog.expire(clock());
+						declare();
 						deadline.set(backlog.deadline);
 					}, at.saturatingSub(clock()));
 				});
@@ -1648,6 +1686,8 @@ export class Encoder {
 							breakPending = false;
 							cut();
 						}
+						// A subscriber too far behind to hear what was retained is left with the silence.
+						declare();
 					},
 					// Unlike a break, the next frame still continues this one, so `contiguous` stays. A
 					// stop with no input since the last one owes nothing new, so subscription churn can't
@@ -1684,6 +1724,8 @@ export class Encoder {
 						const frames = framer.push(input);
 						pass(frames, framer.next);
 						if (this.#pipeline && attached()) publishSilence();
+						// The silence began at its first frame, so later ones change nothing.
+						quiet.set(gate?.silent ? (quiet.peek() ?? gate.held) : undefined);
 						deadline.set(backlog.deadline);
 					},
 				};
@@ -1723,9 +1765,11 @@ export class Encoder {
 				effect.run((toggle) => {
 					if (toggle.get(this.in.enabled) && !toggle.get(this.muted)) {
 						paused = false;
+						quiet.set(undefined);
 						return;
 					}
 					paused = true;
+					quiet.set(clock());
 					// The capture resumes on a later timeline, so drop the partial frame and filter state.
 					resampler = createResampler();
 					framer = createFramer(resolved, config.sampleRate);

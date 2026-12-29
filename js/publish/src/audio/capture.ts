@@ -188,6 +188,13 @@ export class Capture {
 	 */
 	readonly blocked: Computed<"gesture" | "failed" | undefined>;
 
+	readonly #idle = new Signal<Duration | undefined>(undefined);
+	/**
+	 * @internal Since when a track has delivered nothing at all, as Chrome does for a shared tab that
+	 * plays nothing, until its first block.
+	 */
+	readonly idle: Getter<Duration | undefined> = this.#idle;
+
 	// Pending while blocks a stalled page read late wait to be placed.
 	#held?: PromiseWithResolvers<void>;
 
@@ -382,7 +389,10 @@ export class Capture {
 			scope.set(this.#out.root, this.#context(source, rate, scope).root, undefined);
 		});
 		effect.set(this.#out.frames, frames, undefined);
-		effect.cleanup(() => this.#out.format.set(undefined));
+		effect.cleanup(() => {
+			this.#out.format.set(undefined);
+			this.#idle.set(undefined);
+		});
 
 		let heard = false;
 		effect.run((scope) => {
@@ -391,7 +401,9 @@ export class Capture {
 			const requested = scope.get(this.channelCount) ?? requestedChannelCount(track);
 			const channelCount = requested ?? settings.channelCount ?? 1;
 			scope.timer(() => {
-				if (!heard) this.#out.format.set({ sampleRate, channelCount });
+				if (heard) return;
+				this.#out.format.set({ sampleRate, channelCount });
+				this.#idle.set(MediaClock.now());
 			}, IDLE);
 		});
 
@@ -429,6 +441,7 @@ export class Capture {
 				const frame = stamper.stamper.push(channels, anchor, skipped);
 				if (!frame) return;
 				heard = true;
+				this.#idle.set(undefined);
 				end = frame.timestamp.asMicros() + (frame.channels[0].length / to) * 1_000_000;
 				this.#out.format.set({ sampleRate: to, channelCount });
 				if ((output.desiredSize ?? 0) > 0) output.enqueue(frame);
