@@ -178,7 +178,7 @@ impl Slot {
 	/// Whether a copy finished the group whole, reaching the group's own end rather than a
 	/// bound its transport cut it short at.
 	pub(super) fn finished_whole(&self) -> bool {
-		self.copies().any(|copy| copy.is_settled() && !copy.back_cut())
+		self.copies().any(group::Handle::is_finished)
 	}
 
 	/// Whether a copy holds the group whole, every frame from its first to its end still held,

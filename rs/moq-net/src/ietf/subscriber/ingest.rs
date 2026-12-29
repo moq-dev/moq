@@ -271,7 +271,7 @@ impl RecvGroup {
 
 		let res = match res {
 			Err(err @ Error::Stream(crate::StreamError::Cancel)) => {
-				let _ = producer.abort(err);
+				let _ = producer.reset(err);
 				Ok(())
 			}
 			// The peer's fault: a group we cannot carry, or one it sent malformed.

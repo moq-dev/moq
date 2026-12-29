@@ -193,6 +193,15 @@ impl Group {
 		self.finish()
 	}
 
+	/// The peer cancelled a live group after sending some of its frames.
+	pub fn reset(mut self, err: Error) -> Result<(), Error> {
+		self.armed = false;
+		match self.handle.is_filled() {
+			true => self.handle.abort_received(err),
+			false => self.handle.reset(err),
+		}
+	}
+
 	/// Abort with the receive error instead of cancellation.
 	pub fn abort(mut self, err: Error) -> Result<(), Error> {
 		self.armed = false;

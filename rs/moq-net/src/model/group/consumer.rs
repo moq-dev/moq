@@ -258,9 +258,10 @@ impl Consumer {
 		self.cursor.state.read().outcome.frames()
 	}
 
-	/// Whether this copy settled at its transport back-cut at or before `index`.
+	/// Whether a cap or reset stopped this copy at or before `index`.
 	pub(in crate::model) fn past_cut(&self, index: usize) -> bool {
-		self.cursor.state.read().past_cut(index)
+		let state = self.cursor.state.read();
+		state.past_cut(index) || (matches!(state.outcome, Outcome::Reset(_)) && state.committed() <= index)
 	}
 
 	/// The last data object's ID, as [`Handle::last_data_object`]: never the terminal object.

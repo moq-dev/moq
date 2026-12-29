@@ -19,7 +19,7 @@ impl TrackState {
 		// Whether the group ended is read before its frames, so a commit racing this is never
 		// taken for a group given up without it.
 		let group = self.cached_handle(key).map(|group| {
-			let over = group.is_aborted() || group.is_finished();
+			let over = group.is_aborted() || group.is_finished() || group.is_reset();
 			(over, group.watch_held(waiter))
 		});
 		// Judged before the drops: a group given up after it delivered still delivered.

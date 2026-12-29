@@ -283,7 +283,7 @@ impl Handle {
 	}
 
 	/// Whether a fill delivers this copy, rather than the live feed.
-	pub(in crate::model) fn is_filled(&self) -> bool {
+	pub(crate) fn is_filled(&self) -> bool {
 		self.alive.filled.get().is_some()
 	}
 
@@ -296,6 +296,11 @@ impl Handle {
 			Poll::<()>::Pending
 		});
 		held
+	}
+
+	/// Whether a peer reset this copy after landing a prefix.
+	pub(in crate::model) fn is_reset(&self) -> bool {
+		matches!(self.state.read().outcome, Outcome::Reset(_))
 	}
 
 	/// Whether `reader` reads this copy.
@@ -326,6 +331,23 @@ impl Handle {
 		if !cached {
 			let _ = self.close_aborted(Abort::Evicted);
 		}
+	}
+
+	/// A live stream cancelled between frames leaves its prefix in the ordinary cache.
+	/// Keep the reset at the end of the log so readers see it after the landed frames.
+	pub(crate) fn reset(&self, err: Error) -> Result<()> {
+		let mut state = modify(&self.state)?;
+		if state.partial.is_some() {
+			drop(state);
+			return self.abort_received(err);
+		}
+		state.outcome = Outcome::Reset(err);
+		self.mark_started();
+		state.pace.flush_window();
+		state.charge.finish(false);
+		drop(state);
+		self.cache.record_change(self.start);
+		Ok(())
 	}
 
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
@@ -373,7 +395,7 @@ impl Handle {
 	/// Abort the copy unless it already ended, returning whether it did.
 	pub(in crate::model) fn abort_unfinished(&self, abort: impl Into<Abort>) -> bool {
 		if let Ok(state) = self.state.write()
-			&& state.outcome.frames().is_none()
+			&& matches!(state.outcome, Outcome::Open)
 		{
 			self.commit_abort(state, abort);
 			return true;
@@ -962,10 +984,10 @@ impl Handle {
 		state.range_end.is_some_and(|end| state.next_index >= end)
 	}
 
-	/// Whether the writer finished this copy, which a transport bound may end short of the
-	/// group's end.
+	/// Whether the writer finished this copy or left a readable prefix at a reset.
 	pub(in crate::model) fn is_settled(&self) -> bool {
-		self.state.read().outcome.frames().is_some()
+		let state = self.state.read();
+		state.outcome.frames().is_some() || matches!(state.outcome, Outcome::Reset(_))
 	}
 
 	/// Whether the group's outcome is final, finished or aborted; see [`Self::poll_closed`].
@@ -1549,7 +1571,7 @@ impl EndWatch {
 	pub(crate) fn poll_end(&self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		let end = |state: &ChannelState| match state.outcome {
 			Outcome::Finished(_, end) | Outcome::Released(_, end, _) => end,
-			Outcome::Open | Outcome::Aborted(_) => None,
+			Outcome::Open | Outcome::Reset(_) | Outcome::Aborted(_) => None,
 		};
 		let polled = self.state.poll(waiter, |state| match state.outcome {
 			Outcome::Open => Poll::Pending,

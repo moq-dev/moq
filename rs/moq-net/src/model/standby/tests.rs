@@ -344,6 +344,20 @@ fn a_partial_group_lags_from_its_first_missing_frame() {
 	assert_eq!(fixture.at(5_000), Poll::Pending, "a finished group owes nothing");
 }
 
+#[test]
+fn a_reset_clears_the_debt_for_the_rest_of_the_group() {
+	let mut fixture = Fixture::new(4);
+	fixture.alternate.write(0);
+	fixture.alternate.write(0);
+	fixture.copy.write(0);
+	assert_eq!(fixture.at(0), Poll::Pending);
+	let group = fixture.copy.groups.remove(&0).unwrap();
+	crate::recv::Group::new(group)
+		.reset(crate::Error::Stream(crate::StreamError::Cancel))
+		.unwrap();
+	assert_eq!(fixture.at(2_000), Poll::Pending);
+}
+
 /// A copy whose track ended still owes the rest of a group it holds part of: an end declared
 /// over a stalled route's control stream ends nothing still in flight.
 #[test]

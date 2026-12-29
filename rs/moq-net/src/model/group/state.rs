@@ -305,6 +305,9 @@ pub(in crate::model) enum Outcome {
 	/// cache: a reader that took every frame got every frame the group finished with, and one
 	/// short of it gets the error.
 	Released(usize, Option<u64>, Abort),
+	/// A live stream reset between frames. Readers can still drain its cached prefix,
+	/// but its length and span remain unknown and a fetch must ask for another copy.
+	Reset(Error),
 	/// Aborted before it finished.
 	Aborted(Abort),
 }
@@ -314,7 +317,7 @@ impl Outcome {
 	pub(in crate::model) fn frames(&self) -> Option<usize> {
 		match self {
 			Self::Finished(frames, _) | Self::Released(frames, ..) => Some(*frames),
-			Self::Open | Self::Aborted(_) => None,
+			Self::Open | Self::Reset(_) | Self::Aborted(_) => None,
 		}
 	}
 
@@ -322,6 +325,7 @@ impl Outcome {
 	pub(in crate::model) fn error(&self) -> Option<&Error> {
 		match self {
 			Self::Released(.., abort) | Self::Aborted(abort) => Some(abort.error()),
+			Self::Reset(err) => Some(err),
 			Self::Open | Self::Finished(..) => None,
 		}
 	}
@@ -1523,6 +1527,7 @@ impl GroupState {
 		match &self.outcome {
 			Outcome::Released(total, _, abort) if index < *total => Poll::Ready(Err(abort.error().clone())),
 			Outcome::Finished(..) | Outcome::Released(..) => Poll::Ready(Ok(())),
+			Outcome::Reset(err) => Poll::Ready(Err(err.clone())),
 			Outcome::Aborted(abort) => Poll::Ready(Err(abort.error().clone())),
 			Outcome::Open => {
 				// Waiting on frames the writer has yet to commit, wherever the reader skipped
@@ -1590,6 +1595,7 @@ impl GroupState {
 	pub(super) fn poll_outcome(&self) -> Poll<Result<()>> {
 		match &self.outcome {
 			Outcome::Finished(..) | Outcome::Released(..) => Poll::Ready(Ok(())),
+			Outcome::Reset(err) => Poll::Ready(Err(err.clone())),
 			Outcome::Aborted(abort) => Poll::Ready(Err(abort.error().clone())),
 			Outcome::Open => Poll::Pending,
 		}

@@ -457,7 +457,10 @@ impl GroupRecv {
 				ended
 			}
 			Err(err @ Error::Stream(crate::StreamError::Cancel)) => {
-				let _ = group.abort(err);
+				let _ = match target {
+					OpenedTarget::Copy(_) => group.reset(err),
+					OpenedTarget::Fill(..) => group.abort(err),
+				};
 				Ok(())
 			}
 			Err(err) => {

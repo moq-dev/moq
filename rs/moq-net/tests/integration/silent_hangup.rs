@@ -273,10 +273,9 @@ async fn a_reset_group_spanning_a_reconnect_ends_as_over_one_session() {
 	for behind in [Duration::ZERO, BEHIND] {
 		for close in [false, true] {
 			for held in 1..=3 {
-				// A reset drops the frames of that copy still unread, but none of those held over
-				// the first session.
-				let read = if behind.is_zero() { held + 1 } else { held };
-				let mut want: Vec<_> = (0..read).map(|n| n.to_string()).collect();
+				// Even a reader still on frame 0 drains the frame that landed on the last
+				// session. The reset ends the group and the track ends independently.
+				let mut want: Vec<_> = (0..=held).map(|n| n.to_string()).collect();
 				want.extend(["cut".into(), "end".into()]);
 				for redial in [false, true] {
 					let logs = reset_group(behind, redial, held, close).await;
@@ -349,8 +348,7 @@ impl HangUp {
 		}
 		write(last);
 		if last == 0 {
-			// The reader pauses in the first group to land, and a reset takes what it has yet to
-			// open. Both groups landing at one instant would leave that choice to the task order.
+			// Pause in the first group before the next lands, regardless of task order.
 			kio::clock::sleep(TRIP * 2).await;
 		}
 		(last + 1..last + 7).for_each(&mut write);
@@ -401,9 +399,7 @@ async fn hang_up_as_over_one_session(paused: bool, late: &[Option<u32>]) {
 							apart,
 						};
 						let want = case.run(false).await;
-						if whole {
-							assert_eq!(want.last().map(String::as_str), Some("end"), "{case:?}");
-						}
+						assert_eq!(want.last().map(String::as_str), Some("end"), "{case:?}");
 						assert_eq!(groups(case.run(true).await), groups(want), "{case:?}");
 					}
 				}
@@ -420,6 +416,29 @@ async fn groups_landing_after_the_withdrawal_are_read() {
 #[kio::test]
 async fn a_lagging_reader_ends_with_everything_that_landed() {
 	hang_up_as_over_one_session(true, &[None, Some(3)]).await;
+}
+
+/// Regression for the schedule that reset the last group before the clean track end was observed.
+#[test]
+fn lagging_reader_group_reset_order_seed_4605212638988588454() {
+	kio::clock::sim::run_seeded(4605212638988588454, async {
+		let case = HangUp {
+			paused: true,
+			late: None,
+			whole: false,
+			before: 0,
+			during: 0,
+			apart: 0,
+		};
+		for redial in [false, true] {
+			let got = case.run(redial).await;
+			assert_eq!(
+				got,
+				["0", "1", "2", "3", "4", "fin", "5", "6", "cut", "end"],
+				"redial={redial}"
+			);
+		}
+	});
 }
 
 /// Every group that arrived whole is delivered whole to a default reader, who skips only what it
