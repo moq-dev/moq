@@ -2,14 +2,13 @@
 
 ## Goal
 
-When the maintainer asks, `main` merges into `release` as an additive patch
-cut that carries no public API break and no wire change, and every package it
+When the maintainer asks, merge an additive patch cut into `release` with
+no public API break and no wire change. Every package it
 changes publishes at a patch version under the current shared minor.
 
 ## Plan
 
-The recurring on-demand cut of the additive phase (`version.json`
-`phase = "additive"`), following [Releases](/RELEASE.md#releases). The
+Follow [Releases](/RELEASE.md#releases) for this recurring patch cut. The
 breaking cut that ends the cycle is [cycle-cut](/quest/0.24/cycle-cut.md),
 which moves this quest into its successor fixes milestone's `release/`. A
 quest that waits only for the next publication requires this one. Each run's
@@ -21,8 +20,15 @@ Each run:
 
 - Confirm `main`'s `quest/0/` holds no quest (besides its `README.md`)
   before queueing.
-- Merge `release` into `main` first (a merge commit with `--admin`, never
-  squashed). `main` no longer carries the `cfg(any())` `moq-net` guard in
+- While `main` is additive, merge `release` into `main` first (a merge commit
+  with `--admin`, never squashed) and prepare the candidate on `main`.
+  Once `main` enters the breaking phase, prepare the patch on a branch from
+  `release` or a pre-breaking `main` commit and cherry-pick the fixes there.
+- Before pinning the candidate SHA, bump changed JS packages and binding
+  wrappers on `main` in the additive phase or on the patch branch in the
+  breaking phase. Follow the Go and FFI exceptions in [Releases](/RELEASE.md#releases).
+  Release-plz proposes the Rust patches on `release`. Do not run `just version`.
+- `main` no longer carries the `cfg(any())` `moq-net` guard in
   `rs/kuic/Cargo.toml`, so publish no `kuic` `0.1` from it: the `0.23` breaking
   cut moves `kuic` to `0.2.0` first
   ([#13641](https://github.com/moq-dev/moq/issues/13641)). Then run the
@@ -35,10 +41,9 @@ Each run:
   when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Attach the
   report-only relay instructions comparison against `origin/release`
   (`just bench-profile instructions` for `chat` and `fanout` at 2 and 16
-  workers), which has no pass/fail threshold. Do not run `just version`.
-  Changed JS packages and binding wrappers take patch bumps on `main` before
-  the cut PR; release-plz proposes the Rust patches on `release`.
-- Open the cut PR from a branch pinned at the candidate `main` SHA, attach
+  workers), which has no pass/fail threshold.
+- Open the PR into `release` from a branch pinned at the checked candidate
+  SHA (`main` in the additive phase, the patch branch otherwise), attach
   each result to that SHA in its body, and land it through the `release`
   merge queue.
 - After publication, check **Release remeasure** and its pin-update PR, and
