@@ -414,8 +414,8 @@ void minted_identity()
 	server_config.versions = {"moq-lite-06"};
 	server_config.tls.generate = {"localhost"};
 	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
-	auto server = ok(moq::Server::init(server_config), "lite-06 server init");
-	auto addr = ok(server->listen().get(), "lite-06 listen");
+	auto server = ok(moq::Server::listen(server_config).get(), "lite-06 listen");
+	auto addr = server->local_addr();
 
 	auto client_config = moq::client_defaults();
 	client_config.tls.insecure = true;
@@ -528,16 +528,6 @@ int main(int argc, char **argv)
 	ok(finished->close(), "close finished broadcast");
 	CHECK(!finished_catalog->finish());
 
-	// A synchronous error is a returned value, not an exception.
-	auto unbound = ok(moq::Server::init(default_server_config()), "server init");
-	auto fingerprints = unbound->cert_fingerprints();
-	CHECK(!fingerprints);
-	CHECK(std::holds_alternative<moq::Error::kBind>(fingerprints.error().get_variant()));
-	CHECK(std::get<moq::Error::kBind>(fingerprints.error().get_variant()).reason ==
-	      "not listening; call listen() first");
-	// It prints the message Rust's Display gives.
-	CHECK(fingerprints.error().to_string() == "bind: not listening; call listen() first");
-
 	// Publisher: a server whose origin serves one broadcast with one track. The route is
 	// hidden until its track exists.
 	auto origin = moq::OriginProducer::init({});
@@ -566,8 +556,8 @@ int main(int argc, char **argv)
 	server_config.versions = {"moq-lite-07"};
 	server_config.tls.generate = {"localhost"};
 	server_config.origins = moq::SessionOrigins(moq::SessionOrigins::kSeparate{origin, nullptr});
-	auto server = ok(moq::Server::init(server_config), "server init");
-	auto addr = ok(server->listen().get(), "listen");
+	auto server = ok(moq::Server::listen(server_config).get(), "listen");
+	auto addr = server->local_addr();
 
 	// Both halves of the handshake are futures, so they run concurrently while this
 	// thread blocks on one at a time.

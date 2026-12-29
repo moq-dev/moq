@@ -40,7 +40,7 @@ async fn server_client_run_end(version: &str) {
 	crate::ffi::start_host_clock();
 	// Server side: bind, set a publish origin, accept incoming sessions.
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		versions: vec![version.into()],
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -50,12 +50,10 @@ async fn server_client_run_end(version: &str) {
 		},
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}/test?foo=bar");
 
 	let accept_server = server.clone();
@@ -254,18 +252,16 @@ async fn a_proxy_origin_relays_between_sessions() {
 		proxy: true,
 		..Default::default()
 	});
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		versions: vec![LITE_07.into()],
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Shared { origin: relay.clone() },
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let accept_server = server.clone();
@@ -348,17 +344,15 @@ async fn server_client_roundtrip_auto_origin() {
 	// Same shape as `server_client_roundtrip` but the client config omits
 	// origins: the auto-created origin sides on
 	// `MoqClientSession` are what drive publishing and subscribing.
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let accept_server = server.clone();
@@ -443,16 +437,14 @@ async fn server_client_roundtrip_auto_origin() {
 #[tokio::test]
 async fn client_connects_with_every_knob_set() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	// Pinned by fingerprint, with the SNI override naming the certificate's host.
 	let url = format!("https://{addr}");
 
@@ -478,7 +470,7 @@ async fn client_connects_with_every_knob_set() {
 		resolution_delay: Some(Duration::ZERO),
 		tls: MoqClientTls {
 			host_name: Some("localhost".into()),
-			fingerprints: server.cert_fingerprints().unwrap(),
+			fingerprints: server.cert_fingerprints(),
 			..Default::default()
 		},
 		quic: MoqQuicConfig {
@@ -570,13 +562,14 @@ async fn connect_names_a_failing_first_dial() {
 async fn a_pending_connect_blocks_no_other_on_its_client() {
 	crate::ffi::start_host_clock();
 	let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen()).await.unwrap().unwrap();
+	let addr = server.local_addr();
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
@@ -664,13 +657,14 @@ async fn session_transport_reports_websocket_fallback() {
 #[tokio::test]
 async fn session_state_reports_an_accepted_session() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen()).await.unwrap().unwrap();
+	let addr = server.local_addr();
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),
 		bind: Some("127.0.0.1:0".into()),
@@ -758,7 +752,7 @@ async fn session_state_reports_an_accepted_session() {
 async fn client_reconnects_and_resumes_announcements() {
 	crate::ffi::start_host_clock();
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
@@ -767,12 +761,10 @@ async fn client_reconnects_and_resumes_announcements() {
 		},
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	// Hand the first session back to the test body (so the kill happens only after
@@ -902,17 +894,15 @@ async fn client_reconnects_and_resumes_announcements() {
 #[tokio::test]
 async fn one_shot_client_close_surfaces_through_closed() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let accept_server = server.clone();
@@ -961,17 +951,15 @@ async fn one_shot_client_close_surfaces_through_closed() {
 #[tokio::test]
 async fn rejected_session_fails_the_connect() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let accept_server = server.clone();
@@ -1034,17 +1022,15 @@ async fn cancel_before_connect_fails_fast() {
 #[tokio::test]
 async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
 
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	// Accept exactly once. Nothing serves the redial, so `Disconnected` is the
@@ -1128,16 +1114,14 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 }
 
 async fn one_shot_peers() -> (Arc<MoqSession>, Arc<MoqSession>, Arc<MoqServer>) {
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 
 	let accept_server = server.clone();

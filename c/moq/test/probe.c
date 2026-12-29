@@ -190,7 +190,7 @@ static void on_value(void *user_data, moq_error *error, void *value)
 	out->value = value;
 }
 
-static void on_string(void *user_data, moq_error *error, char *value)
+static void on_server(void *user_data, moq_error *error, moq_server *value)
 {
 	on_value(user_data, error, value);
 }
@@ -384,12 +384,11 @@ static void minted_identity(void)
 	server_config.tls.generate.len = 1;
 	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
 	server_config.origins.separate.publish = origin;
-	moq_server *server = NULL;
-	ok(moq_server_new(&server_config, &server), "lite-06 server new");
 	result listening = {0};
-	moq_task *task = moq_server_listen(server, on_string, &listening);
-	char *addr = await(&listening, "lite-06 listen");
+	moq_task *task = moq_server_listen(&server_config, on_server, &listening);
+	moq_server *server = await(&listening, "lite-06 listen");
 	moq_task_free(task);
+	char *addr = moq_server_local_addr(server);
 
 	moq_client_config client_config = moq_client_config_default();
 	CHECK(client_config.mode.tag == MOQ_RECONNECT_MODE_REDIAL);
@@ -591,17 +590,6 @@ int main(int argc, char **argv)
 	video_settings();
 	minted_identity();
 
-	/* A synchronous error is a returned value with Rust's Display message. */
-	moq_server_config unbound_config = moq_server_config_default();
-	moq_server *unbound = NULL;
-	ok(moq_server_new(&unbound_config, &unbound), "server new");
-	moq_string_list *fingerprints = NULL;
-	moq_error *error = moq_server_cert_fingerprints(unbound, &fingerprints);
-	CHECK(error && error->tag == MOQ_ERROR_BIND);
-	CHECK(strcmp(moq_error_message(error), "bind: not listening; call listen() first") == 0);
-	moq_error_free(error);
-	moq_server_free(unbound);
-
 	/* Publisher: a server whose origin serves one broadcast with one track. */
 	moq_origin_config origin_config = moq_origin_config_default();
 	moq_origin_producer *origin = moq_origin_producer_new(&origin_config);
@@ -625,6 +613,7 @@ int main(int argc, char **argv)
 	moq_track_producer *track = NULL;
 	ok(moq_broadcast_producer_publish_track(broadcast, "data", &info, &track), "publish_track");
 	moq_track_producer *taken = NULL;
+	moq_error *error = NULL;
 	error = moq_broadcast_producer_publish_track(broadcast, "data", &info, &taken);
 	CHECK(error && error->tag == MOQ_ERROR_DUPLICATE && !taken);
 	moq_error_free(error);
@@ -640,12 +629,11 @@ int main(int argc, char **argv)
 	server_config.tls.generate.len = 1;
 	server_config.origins.tag = MOQ_SESSION_ORIGINS_SEPARATE;
 	server_config.origins.separate.publish = origin;
-	moq_server *server = NULL;
-	ok(moq_server_new(&server_config, &server), "server new");
 	result listening = {0};
-	moq_task *task = moq_server_listen(server, on_string, &listening);
-	char *addr = await(&listening, "listen");
+	moq_task *task = moq_server_listen(&server_config, on_server, &listening);
+	moq_server *server = await(&listening, "listen");
 	moq_task_free(task);
+	char *addr = moq_server_local_addr(server);
 
 	/* Both halves of the handshake are pending at once, and complete on this thread. */
 	moq_client_config client_config = moq_client_config_default();

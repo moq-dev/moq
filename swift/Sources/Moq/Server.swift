@@ -4,7 +4,7 @@ import MoqFFI
 public final class Server: Sendable {
     let ffi: MoqServer
 
-    /// Create a server. Nothing binds until `listen()`.
+    /// Bind a server from its configuration.
     ///
     /// - Parameters:
     ///   - bind: The address to bind, e.g. `127.0.0.1:4443` or `localhost:0`; `nil` binds
@@ -19,7 +19,7 @@ public final class Server: Sendable {
     ///   - publish: The origin whose broadcasts are served to incoming sessions.
     ///   - consume: The origin that receives broadcasts published by incoming sessions.
     /// - Throws: `MoqError.Config` for a value the native side cannot use.
-    public init(
+    public static func listen(
         bind: String? = nil,
         versions: [String] = [],
         tls: ServerTls = ServerTls(),
@@ -27,9 +27,9 @@ public final class Server: Sendable {
         implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
-    ) throws {
+    ) async throws -> Server {
         try checkQuic(quic)
-        ffi = try MoqServer(
+        let ffi = try await MoqServer.listen(
             config: MoqServerConfig(
                 bind: bind,
                 versions: versions,
@@ -38,12 +38,15 @@ public final class Server: Sendable {
                 implementation: implementationTokens(implementation),
                 origins: makeSessionOrigins(publish: publish, consume: consume)
             ))
+        return Server(ffi: ffi)
     }
+
+    private init(ffi: MoqServer) { self.ffi = ffi }
 
     /// Bind the listening socket. Returns the bound local address, useful when
     /// binding to an ephemeral port (`:0`).
-    public func listen() async throws -> String {
-        try await ffi.listen()
+    public var localAddr: String {
+        ffi.localAddr()
     }
 
     /// Accept the next incoming session. Returns `nil` once the server closes.
@@ -54,8 +57,8 @@ public final class Server: Sendable {
 
     /// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
     /// Useful for pinning a generated self-signed cert in a WebTransport client.
-    public func certFingerprints() throws -> [String] {
-        try ffi.certFingerprints()
+    public func certFingerprints() -> [String] {
+        ffi.certFingerprints()
     }
 
     /// Cancel any in-flight `listen()` or `accept()` call.

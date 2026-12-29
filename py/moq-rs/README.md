@@ -92,7 +92,7 @@ import moq
 async def main():
     # Serve every session from one origin; without one, each session gets its own.
     origin = moq.OriginProducer()
-    async with moq.Server(
+    async with await moq.Server.listen(
         "127.0.0.1:4443",
         tls_generate=["localhost"],
         origins=moq.SessionOrigins.SEPARATE(publish=origin),
@@ -149,7 +149,7 @@ client = moq.Client(
   - `mode`, `healthy`. Use `moq.ReconnectMode.ONCE()` for a one-shot dial, or `moq.ReconnectMode.REDIAL(backoff=moq.Backoff(...), goaway=moq.Handover(...), restart=moq.Restart.REDIAL)` to redial. `healthy` controls how long a session must stay up before retry pacing resets on protocols without credential answers.
   - `implementation`. The application's product tokens, such as `"my-app/1.2"`, advertised to the peer ahead of this package's own.
   - `.session`. The established `Session` (or `None` before entering / after exit).
-- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, origins=None)`**. Async context manager + async iterator of incoming `Request`s.
+- **`await Server.listen(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, origins=None)`**. Returns a bound server that is an async context manager and async iterator of incoming `Request`s.
   - `quic=QuicConfig(...)`, `implementation`. QUIC tuning and product tokens, as for `Client`.
   - `origins`. The origins every session serves from and publishes into. With none, each session gets its own isolated origins. Use `SessionOrigins.SEPARATE(publish=origin)` to serve routes from one origin, or `SessionOrigins.SHARED(OriginProducer(proxy=True))` to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).

@@ -1,5 +1,10 @@
 # Migrating the Kotlin dev.moq:moq package
 
+## 0.22 -> 0.23
+
+`Server.listen(config)` now returns an already-bound server. Use `localAddr` immediately and
+`certFingerprints()` without handling an error.
+
 How to update your code for each breaking change, newest first.
 
 ## 0.5 -> 0.22

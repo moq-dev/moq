@@ -4,6 +4,11 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Server binds in `Listen`
+
+`Listen` now calls the async native constructor. `LocalAddr` and `CertFingerprints` are available
+immediately, and `CertFingerprints` no longer returns an error.
+
 ### `video.NamedBackend("openh264")` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 Decode with `video.SoftwareBackend()` or `video.NamedBackend("kodecs-h264")` instead. `"openh264"` still names the software encoder.

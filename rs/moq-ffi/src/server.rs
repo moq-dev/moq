@@ -7,7 +7,7 @@ use crate::error::MoqError;
 use crate::ffi::{OneShot, Poisonable, Task};
 use crate::session::{MoqQuicConfig, MoqSession, MoqSessionOrigins};
 
-/// Configuration for [`MoqServer::new`], mirroring moq-tokio's server config.
+/// Configuration for [`MoqServer::listen`], mirroring moq-tokio's server config.
 ///
 /// The generated binding constructor requires `quic` and `origins`, while the other fields have
 /// defaults. The TLS identity needs one of `tls.generate` or a `tls.cert`/`tls.key` pair.
@@ -59,37 +59,10 @@ struct Settings {
 
 /// Where a server is in its lifecycle.
 enum Phase {
-	/// Nothing bound yet, or the last listen failed or was cancelled.
-	Idle(Idle),
-	/// A `listen` started the accept loop and waits for its address. Rolled back to `Idle` if
-	/// that call fails or is dropped first.
-	Starting(Listening),
 	/// The accept loop is bound.
 	Listening(Listening),
 	/// Terminal. Keeps the loop's completion, so a later call still reports its panic.
 	Cancelled(crate::ffi::Background),
-}
-
-/// A server with no accept loop of its own.
-struct Idle {
-	origins: MoqSessionOrigins,
-	/// The loop a dropped `listen` started, stopped but maybe still releasing its sockets.
-	stopping: Option<Stopping>,
-}
-
-impl Idle {
-	fn new(origins: MoqSessionOrigins) -> Self {
-		Self {
-			origins,
-			stopping: None,
-		}
-	}
-
-	/// Block until the loop a dropped `listen` started has released its sockets, returning its
-	/// completion. Blocks like [`Listening::close`].
-	fn settle(&mut self) -> crate::ffi::Background {
-		self.stopping.take().map(Stopping::wait).unwrap_or_default()
-	}
 }
 
 /// An accept loop told to stop.
@@ -111,51 +84,100 @@ impl Stopping {
 
 /// A running accept loop, which `cancel` stops without waiting for a parked `accept`.
 struct Listening {
-	driver: crate::ffi::Background,
+	driver: Option<crate::ffi::Background>,
 	/// Dropped to stop the loop.
-	stop: tokio::sync::oneshot::Sender<()>,
+	stop: Option<tokio::sync::oneshot::Sender<()>>,
 	/// Disconnects once the loop has closed the listener.
-	closed: std::sync::mpsc::Receiver<()>,
+	closed: Option<std::sync::mpsc::Receiver<()>>,
+	/// Completes after the listener has released its sockets.
+	abandoned: Option<tokio::sync::oneshot::Receiver<()>>,
 	/// The requests the loop accepted, read by one `accept` at a time.
 	queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<moq_tokio::server::Request>>>,
-	certificates: moq_tokio::tls::Certificates,
 	origins: MoqSessionOrigins,
 }
 
 impl Listening {
-	/// Stop the accept loop without waiting, falling back to `Idle`.
-	fn stop(self) -> Idle {
-		drop(self.stop);
-		Idle {
-			origins: self.origins,
-			stopping: Some(Stopping {
-				driver: self.driver,
-				closed: self.closed,
-			}),
-		}
-	}
-
 	/// Stop the accept loop and block until the listener's sockets are released, returning
 	/// the loop's completion. Blocks like [`Stopping::wait`].
-	fn close(self) -> crate::ffi::Background {
-		self.stop().settle()
+	fn close(mut self) -> crate::ffi::Background {
+		drop(self.stop.take());
+		let driver = Stopping {
+			driver: self.driver.take().expect("listening driver"),
+			closed: self.closed.take().expect("listening close receipt"),
+		}
+		.wait();
+		self.abandoned.take();
+		driver
 	}
 }
 
-/// Rolls a dropped or failed `listen` back from `Starting` to `Idle`.
-struct Rollback<'a>(&'a std::sync::Mutex<Phase>);
-
-impl Drop for Rollback<'_> {
+impl Drop for Listening {
 	fn drop(&mut self) {
-		// A drop may run while a panic unwinds, so a poisoned lock must not panic again.
-		let mut phase = self.0.lock().recover();
-		if matches!(*phase, Phase::Starting(_)) {
-			let Phase::Starting(listening) = std::mem::replace(&mut *phase, Phase::Cancelled(Default::default()))
-			else {
-				unreachable!("matched above");
-			};
-			// Not waited out here: a drop must not block. The next `listen` or `cancel` does.
-			*phase = Phase::Idle(listening.stop());
+		drop(self.stop.take());
+		if let Some(receiver) = self.abandoned.take() {
+			record_abandoned(receiver);
+		}
+	}
+}
+
+static ABANDONED_BINDS: std::sync::OnceLock<std::sync::Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>> =
+	std::sync::OnceLock::new();
+static SETTLE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn record_abandoned(receiver: tokio::sync::oneshot::Receiver<()>) {
+	ABANDONED_BINDS
+		.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+		.lock()
+		.recover()
+		.push(receiver);
+}
+
+struct AbandonedBindGuard {
+	receiver: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Drop for AbandonedBindGuard {
+	fn drop(&mut self) {
+		if let Some(receiver) = self.receiver.take() {
+			record_abandoned(receiver);
+		}
+	}
+}
+
+async fn settle_abandoned_binds() {
+	let _settle = SETTLE_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+	loop {
+		let receiver = ABANDONED_BINDS
+			.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+			.lock()
+			.recover()
+			.pop();
+		let Some(receiver) = receiver else { break };
+		// If this constructor is cancelled while waiting, leave the receiver available for
+		// the next retry instead of exposing the listener's still-closing socket.
+		let mut guard = AbandonedBindGuard {
+			receiver: Some(receiver),
+		};
+		let _ = guard.receiver.as_mut().expect("guard receiver").await;
+		guard.receiver.take();
+	}
+}
+
+struct BindGuard {
+	stop: Option<tokio::sync::oneshot::Sender<()>>,
+	closed: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Drop for BindGuard {
+	fn drop(&mut self) {
+		let Some(stop) = self.stop.take() else { return };
+		drop(stop);
+		if let Some(closed) = self.closed.take() {
+			ABANDONED_BINDS
+				.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+				.lock()
+				.recover()
+				.push(closed);
 		}
 	}
 }
@@ -174,6 +196,7 @@ async fn serve(
 	queue: tokio::sync::mpsc::Sender<moq_tokio::server::Request>,
 	mut stop: tokio::sync::oneshot::Receiver<()>,
 	closed: std::sync::mpsc::Sender<()>,
+	abandoned: tokio::sync::oneshot::Sender<()>,
 ) {
 	// Not raced against `stop`: `Listener::close` is the only synchronous release, so a
 	// cancel waits out the bind rather than dropping it.
@@ -183,6 +206,7 @@ async fn serve(
 			let _ = bound.send(Err(MoqError::Bind {
 				reason: format!("{err}"),
 			}));
+			let _ = abandoned.send(());
 			return;
 		}
 	};
@@ -195,6 +219,7 @@ async fn serve(
 				reason: "no QUIC listener configured".to_string(),
 			}));
 			listener.close().await;
+			let _ = abandoned.send(());
 			return;
 		}
 	}
@@ -221,6 +246,7 @@ async fn serve(
 	}
 	// `Listener::close` releases the sockets before it returns; a drop only schedules that.
 	listener.close().await;
+	let _ = abandoned.send(());
 	drop(closed);
 }
 
@@ -261,40 +287,33 @@ async fn cancelled<T>(driver: crate::ffi::Background) -> Result<T, MoqError> {
 	Err(MoqError::Cancelled)
 }
 
-fn not_listening() -> MoqError {
-	MoqError::Bind {
-		reason: "not listening; call listen() first".into(),
-	}
-}
-
 /// A MoQ server that accepts incoming QUIC/WebTransport sessions.
 #[derive(uniffi::Object)]
 pub struct MoqServer {
-	settings: Settings,
+	local_addr: String,
+	certificates: moq_tokio::tls::Certificates,
 	/// Never held across an await, so `cancel` closes the listener while an `accept` is parked.
 	phase: std::sync::Mutex<Phase>,
 }
 
+struct Started {
+	driver: crate::ffi::Background,
+	stop: tokio::sync::oneshot::Sender<()>,
+	closed: std::sync::mpsc::Receiver<()>,
+	abandoned: tokio::sync::oneshot::Receiver<()>,
+	queue: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<moq_tokio::server::Request>>>,
+	certificates: moq_tokio::tls::Certificates,
+}
+
 impl MoqServer {
-	/// Bind, and start the accept loop, moving `phase` from `Idle` to `Starting`.
-	///
-	/// `init` binds the QUIC socket, so it runs under the lock that `cancel` takes to close it.
 	fn start(
-		&self,
-		phase: &mut Phase,
-		origins: MoqSessionOrigins,
-	) -> Result<
-		(
-			tokio::sync::oneshot::Receiver<Result<String, MoqError>>,
-			crate::ffi::Background,
-		),
-		MoqError,
-	> {
+		settings: &Settings,
+	) -> Result<(tokio::sync::oneshot::Receiver<Result<String, MoqError>>, Started), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut server = moq_tokio::server::Config::default();
-		server.listen = self.settings.listen.clone();
-		server.implementation = Some(self.settings.implementation.clone());
-		server.quic = self.settings.quic.clone();
+		server.listen = settings.listen.clone();
+		server.implementation = Some(settings.implementation.clone());
+		server.quic = settings.quic.clone();
 		let server = server.init().map_err(|err| MoqError::Bind {
 			reason: format!("{err}"),
 		})?;
@@ -303,136 +322,97 @@ impl MoqServer {
 		let (queue, requests) = tokio::sync::mpsc::channel(1);
 		let (stop, stopped) = tokio::sync::oneshot::channel();
 		let (closed, wait) = std::sync::mpsc::channel();
-		let driver = crate::ffi::spawn(serve(server, bound, queue, stopped, closed));
-		*phase = Phase::Starting(Listening {
-			driver: driver.clone(),
-			stop,
-			closed: wait,
-			queue: Arc::new(tokio::sync::Mutex::new(requests)),
-			certificates,
-			origins,
-		});
-		Ok((addr, driver))
+		let (abandoned, abandoned_rx) = tokio::sync::oneshot::channel();
+		let driver = crate::ffi::spawn(serve(server, bound, queue, stopped, closed, abandoned));
+		Ok((
+			addr,
+			Started {
+				driver,
+				stop,
+				closed: wait,
+				abandoned: abandoned_rx,
+				queue: Arc::new(tokio::sync::Mutex::new(requests)),
+				certificates,
+			},
+		))
 	}
 
-	/// Whether an `accept` is waiting on the queue.
 	#[cfg(test)]
 	pub(crate) fn accepting(&self) -> bool {
 		match &*self.phase.lock().recover() {
-			Phase::Starting(listening) | Phase::Listening(listening) => listening.queue.try_lock().is_err(),
-			Phase::Idle(_) | Phase::Cancelled(_) => false,
+			Phase::Listening(listening) => listening.queue.try_lock().is_err(),
+			Phase::Cancelled(_) => false,
 		}
 	}
 }
 
 #[uniffi::export]
 impl MoqServer {
-	/// Create a server from `config`, failing on any value it cannot use.
-	///
-	/// Nothing is bound until [`listen`](Self::listen).
 	#[uniffi::constructor]
-	pub fn new(config: MoqServerConfig) -> Result<Arc<Self>, MoqError> {
-		let _guard = crate::ffi::runtime().enter();
+	/// Bind a server from `config`, failing on any value it cannot use.
+	pub async fn listen(config: MoqServerConfig) -> Result<Arc<Self>, MoqError> {
 		let (settings, origins) = Settings::new(config)?;
+		crate::ffi::run(async {
+			settle_abandoned_binds().await;
+			Ok::<_, MoqError>(())
+		})
+		.await?;
+		let (bound, started) = Self::start(&settings)?;
+		let Started {
+			driver,
+			stop,
+			closed,
+			abandoned,
+			queue,
+			certificates,
+		} = started;
+		let mut guard = BindGuard {
+			stop: Some(stop),
+			closed: Some(abandoned),
+		};
+		let addr = crate::ffi::run(async { bound.await.map_err(|_| MoqError::Cancelled)? }).await?;
+		let listening = Listening {
+			stop: Some(guard.stop.take().expect("bind guard armed")),
+			closed: Some(closed),
+			driver: Some(driver),
+			abandoned: guard.closed.take(),
+			queue,
+			origins,
+		};
 		Ok(Arc::new(Self {
-			settings,
-			phase: std::sync::Mutex::new(Phase::Idle(Idle::new(origins))),
+			local_addr: addr,
+			certificates,
+			phase: std::sync::Mutex::new(Phase::Listening(listening)),
 		}))
 	}
 
-	/// Bind the listening socket. Returns the bound local address as a string,
-	/// which is useful when binding to an ephemeral port (`:0`).
-	pub async fn listen(&self) -> Result<String, MoqError> {
-		let started = {
-			let mut phase = self.phase.lock().checked()?;
-			match &mut *phase {
-				Phase::Idle(idle) => {
-					// A loop a dropped listen started may still hold the address.
-					idle.settle().check()?;
-					let origins = idle.origins.clone();
-					Ok(self.start(&mut phase, origins)?)
-				}
-				Phase::Starting(_) | Phase::Listening(_) => {
-					return Err(MoqError::Bind {
-						reason: "already listening".into(),
-					});
-				}
-				Phase::Cancelled(driver) => Err(driver.clone()),
-			}
-		};
-		let (addr, driver) = match started {
-			Ok(started) => started,
-			Err(driver) => return cancelled(driver).await,
-		};
-
-		// Only this call leaves `Idle`, so a `Starting` phase is this call's own loop.
-		let rollback = Rollback(&self.phase);
-		let result = crate::ffi::run(async {
-			// Dropped only when the runtime is gone.
-			addr.await.map_err(|_| MoqError::Cancelled)?
-		})
-		.await;
-		let after = {
-			let mut phase = self.phase.lock().checked()?;
-			match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
-				Phase::Cancelled(driver) => {
-					*phase = Phase::Cancelled(driver.clone());
-					Some(driver)
-				}
-				Phase::Starting(listening) if result.is_ok() => {
-					*phase = Phase::Listening(listening);
-					None
-				}
-				// A failed start falls back to `Idle` when `rollback` drops.
-				other => {
-					*phase = other;
-					None
-				}
-			}
-		};
-		drop(rollback);
-		if let Some(driver) = after {
-			return cancelled(driver).await;
-		}
-		driver.check()?;
-		result
-	}
-
 	/// Accept the next incoming session. Returns `None` when the server has closed.
-	///
-	/// `listen()` must be called first. Dropping the returned future aborts this
-	/// call alone and leaves the server listening.
 	pub async fn accept(&self) -> Result<Option<Arc<MoqRequest>>, MoqError> {
 		let listening = match &*self.phase.lock().checked()? {
-			Phase::Idle(_) => return Err(not_listening()),
-			Phase::Starting(listening) | Phase::Listening(listening) => {
-				Ok((listening.driver.clone(), listening.queue.clone()))
-			}
+			Phase::Listening(listening) => Ok((
+				listening.driver.as_ref().expect("listening driver").clone(),
+				listening.queue.clone(),
+			)),
 			Phase::Cancelled(driver) => Err(driver.clone()),
 		};
 		let (driver, queue) = match listening {
 			Ok(listening) => listening,
 			Err(driver) => return cancelled(driver).await,
 		};
-		// A cancel closes the loop, which ends the queue and wakes this.
 		let ended = driver.clone();
 		let request = driver
 			.watch(async move {
 				let mut queue = tokio::select! {
-					// A request buffered before the loop ended still goes to whoever takes the queue.
 					biased;
 					queue = queue.lock() => queue,
-					// Another accept holds the queue, and a foreign-cancelled one keeps it until freed.
 					result = ended.finished() => return result.map(|()| None),
 				};
 				Ok::<_, MoqError>(queue.recv().await)
 			})
 			.await;
-		// Read after the wait, so a parked accept holds no origin past a cancel.
 		let origins = match &*self.phase.lock().checked()? {
 			Phase::Cancelled(driver) => Err(driver.clone()),
-			Phase::Idle(idle) => Ok(idle.origins.clone()),
-			Phase::Starting(listening) | Phase::Listening(listening) => Ok(listening.origins.clone()),
+			Phase::Listening(listening) => Ok(listening.origins.clone()),
 		};
 		let origins = match origins {
 			Ok(origins) => origins,
@@ -447,36 +427,21 @@ impl MoqServer {
 		}
 	}
 
-	/// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
-	///
-	/// Useful for pinning a generated self-signed certificate in a browser via
-	/// WebTransport's `serverCertificateHashes`. Returns an error if called
-	/// before `listen()`.
-	pub fn cert_fingerprints(&self) -> Result<Vec<String>, MoqError> {
-		match &*self.phase.lock().checked()? {
-			Phase::Idle(_) => Err(not_listening()),
-			Phase::Starting(listening) | Phase::Listening(listening) => {
-				listening.driver.check()?;
-				Ok(listening.certificates.fingerprints())
-			}
-			Phase::Cancelled(driver) => {
-				driver.check()?;
-				Err(MoqError::Cancelled)
-			}
-		}
+	/// The bound local address, useful when binding to an ephemeral port (`:0`).
+	pub fn local_addr(&self) -> String {
+		self.local_addr.clone()
 	}
 
-	/// Cancel any in-flight `listen()` or `accept()` call.
-	///
-	/// Terminal, and synchronous: it returns once the listening socket is closed,
-	/// not when the handle is, so the address can be bound again immediately.
-	/// `cert_fingerprints()` returns `Cancelled` afterwards.
+	/// SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
+	pub fn cert_fingerprints(&self) -> Vec<String> {
+		self.certificates.fingerprints()
+	}
+
+	/// Cancel any in-flight `accept()` call and release the listening socket.
 	pub fn cancel(&self) {
-		// Closed under the lock, so a concurrent `cancel` returns only once the socket is released.
 		let mut phase = self.phase.lock().recover();
 		let driver = match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
-			Phase::Idle(mut idle) => idle.settle(),
-			Phase::Starting(listening) | Phase::Listening(listening) => listening.close(),
+			Phase::Listening(listening) => listening.close(),
 			Phase::Cancelled(driver) => driver,
 		};
 		*phase = Phase::Cancelled(driver);

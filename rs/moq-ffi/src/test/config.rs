@@ -23,21 +23,26 @@ fn session_origins_default_is_isolated_and_shared_is_explicit() {
 #[tokio::test]
 async fn server_new_validates_the_config() {
 	let server = |bind: &str| {
-		MoqServer::new(MoqServerConfig {
+		MoqServer::listen(MoqServerConfig {
 			bind: Some(bind.into()),
+			tls: localhost_tls(),
 			..Default::default()
 		})
 	};
-	assert!(server("127.0.0.1:0").is_ok());
-	assert!(server("[::]:443").is_ok());
-	assert!(server("localhost:4443").is_ok());
-	assert!(matches!(server("localhost:443:8443"), Err(MoqError::Config { .. })));
-	assert!(matches!(server("not-an-address"), Err(MoqError::Config { .. })));
+	assert!(server("127.0.0.1:0").await.is_ok());
+	assert!(server("[::1]:0").await.is_ok());
+	assert!(server("localhost:0").await.is_ok());
+	assert!(matches!(
+		server("localhost:443:8443").await,
+		Err(MoqError::Config { .. })
+	));
+	assert!(matches!(server("not-an-address").await, Err(MoqError::Config { .. })));
 
-	let version = MoqServer::new(MoqServerConfig {
+	let version = MoqServer::listen(MoqServerConfig {
 		versions: vec!["moq-lite-99".into()],
 		..Default::default()
-	});
+	})
+	.await;
 	assert!(matches!(version, Err(MoqError::Config { .. })));
 }
 
@@ -294,16 +299,14 @@ async fn client_keylog_writes_session_keys() {
 	let path = std::env::var_os("SSLKEYLOGFILE").expect("isolate sets SSLKEYLOGFILE");
 	let _ = std::fs::remove_file(&path);
 
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 	let accept_server = server.clone();
 	let accept = tokio::spawn(async move {
 		let request = accept_server
@@ -317,7 +320,7 @@ async fn client_keylog_writes_session_keys() {
 			.expect("handshake failed")
 	});
 
-	let client = keylog_client(server.cert_fingerprints().unwrap()).unwrap();
+	let client = keylog_client(server.cert_fingerprints()).unwrap();
 	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
 		.await
 		.expect("connect timed out")

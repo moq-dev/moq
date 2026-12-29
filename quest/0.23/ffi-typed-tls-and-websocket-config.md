@@ -37,6 +37,5 @@ Public API: breaking in `moq-ffi` and all language wrappers (`MoqClientTls`, `Mo
 
 ## Related
 
-- [Bind MoqServer on construction with async MoqServer::listen](/quest/0.23/ffi-server-bind-on-listen.md) - sibling `moq-ffi` server lifecycle anti-misuse cleanup
 - [Split arrival-order and start-order track consumers in moq-ffi](/quest/0.23/ffi-split-ordered-track-consumer.md) - sibling `moq-ffi` runtime-trap removal
 - [Polish FFI wrapper ergonomics, Swift macOS floor, and Python wheel coverage](/quest/0.24/ffi-wrapper-ergonomics-and-packaging.md) - additive follow-up ergonomics in `0.24`

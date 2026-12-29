@@ -4,6 +4,13 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Server binds in its async constructor
+
+`moq_server_new` followed by `moq_server_listen` is now one asynchronous
+`moq_server_listen(&config, callback, user_data)` constructor. Its callback receives the bound
+`moq_server *`. Read `moq_server_local_addr` synchronously and call
+`moq_server_cert_fingerprints` without handling an error.
+
 ### Video encoder settings
 
 Rebuild against matching headers and libraries. Start with

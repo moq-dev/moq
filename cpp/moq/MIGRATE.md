@@ -2,6 +2,12 @@
 
 ## 0.22 -> 0.23
 
+### Server binds in its async constructor
+
+`Server::init(config)` followed by `server->listen()` is now
+`Server::listen(config).get()`. Read `local_addr()` synchronously and call
+`cert_fingerprints()` without handling an error. `cancel()` still releases the bound socket.
+
 ### Video encoder settings
 
 Rebuild the package and its consumers together. The new trailing fields

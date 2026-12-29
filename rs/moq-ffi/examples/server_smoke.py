@@ -26,7 +26,7 @@ import moq
 
 
 async def main() -> int:
-    server = moq.MoqServer(
+    server = await moq.MoqServer.listen(
         moq.MoqServerConfig(
             bind="127.0.0.1:0",
             tls=moq.MoqServerTls(generate=["localhost"]),
@@ -35,7 +35,7 @@ async def main() -> int:
         )
     )
 
-    addr = await server.listen()
+    addr = server.local_addr()
     print(f"server bound on {addr}")
 
     async def accept_one() -> moq.MoqSession:

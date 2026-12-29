@@ -4,6 +4,12 @@ How to update your code for each breaking change, newest first.
 
 ## 0.22 -> 0.23
 
+### Servers bind in `Server.listen`
+
+Replace `Server(...)` plus an async context entry with `await Server.listen(...)`. The returned
+server is already bound. Read `server.local_addr` and `server.cert_fingerprints()` synchronously,
+and call `server.close()` when a context manager is not used.
+
 ### `Backend.NAMED("openh264")` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 Decode with `Backend.SOFTWARE()` or `Backend.NAMED("kodecs-h264")` instead. `"openh264"` still names the software encoder.

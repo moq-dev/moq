@@ -122,9 +122,9 @@ internal object ExitDuringContinuation {
         val scope = CoroutineScope(Dispatchers.Unconfined)
         roots.add(scope)
 
-        val servers =
+        val servers = runBlocking {
             List(2) {
-                MoqServer(
+                MoqServer.listen(
                     MoqServerConfig(
                         bind = "127.0.0.1:0",
                         tls = MoqServerTls(generate = listOf("localhost")),
@@ -133,8 +133,9 @@ internal object ExitDuringContinuation {
                     )
                 )
             }
+        }
         roots.addAll(servers)
-        val addresses = runBlocking { servers.map { it.listen() } }
+        val addresses = servers.map { it.localAddr() }
         // Unconfined resumes inline inside the actual generated continuation callback. Socket
         // readiness wakes it on a native worker, and the gate keeps that JNA callback in flight.
         roots.addAll(

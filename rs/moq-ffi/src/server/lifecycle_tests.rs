@@ -8,7 +8,7 @@ fn accept_on_a_foreign_thread() {
 		.name("foreign-session".into())
 		.stack_size(512 * 1024)
 		.spawn(|| {
-			let server = MoqServer::new(MoqServerConfig {
+			let server = pollster::block_on(MoqServer::listen(MoqServerConfig {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],
 				tls: MoqServerTls {
@@ -16,9 +16,9 @@ fn accept_on_a_foreign_thread() {
 					..Default::default()
 				},
 				..Default::default()
-			})
+			}))
 			.unwrap();
-			let addr = pollster::block_on(server.listen()).unwrap();
+			let addr = server.local_addr();
 			let client = crate::session::MoqClient::new(crate::session::MoqClientConfig {
 				bind: Some("127.0.0.1:0".into()),
 				versions: vec!["moq-lite-07".into()],

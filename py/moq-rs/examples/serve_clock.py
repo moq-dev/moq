@@ -21,7 +21,7 @@ import moq
 async def run(bind: str, broadcast_name: str, track_name: str, host: str) -> None:
     # Every session is served from this origin; without one, each gets its own empty origin.
     origin = moq.OriginProducer()
-    async with moq.Server(
+    async with await moq.Server.listen(
         bind,
         tls_generate=[host],
         origins=moq.SessionOrigins.SEPARATE(publish=origin),

@@ -594,14 +594,15 @@ async fn memory_pair_with(version: &str, uni_streams: Option<usize>) -> (Arc<Moq
 /// A server, a client session connected to it on `version`, and the session it accepted.
 async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<MoqSession>) {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		versions: vec![version.into()],
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.unwrap();
+	let addr = server.local_addr();
 	let accepting = server.clone();
 	let accepted = tokio::spawn(async move {
 		accepting

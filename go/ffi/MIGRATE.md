@@ -1,5 +1,10 @@
 # Migrating the Go moq-ffi module
 
+## 0.22 -> 0.23
+
+`MoqServer` is created with `MoqServerListen(ctx, config)`. The returned server is already
+bound, so use `LocalAddr()` and `CertFingerprints()` synchronously.
+
 ## 0.4 -> 0.22
 
 ### Separate datagram tracks

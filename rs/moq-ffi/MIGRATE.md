@@ -5,6 +5,14 @@ These are the UniFFI names; each language wrapper has its own `MIGRATE.md` in it
 
 ## 0.22 -> 0.23
 
+### Servers bind in the async constructor
+
+`MoqServer::new(config)` and `server.listen()` are replaced by
+`let server = MoqServer::listen(config).await?`. The returned server is already bound,
+so read `server.local_addr()` synchronously and call `server.cert_fingerprints()` without
+handling an error. `accept()` can be called immediately. `cancel()` still releases the
+socket synchronously and the address and certificate fingerprints remain available after it.
+
 ### `openh264` no longer decodes ([#14783](https://github.com/moq-dev/moq/pull/14783))
 
 A `MoqVideoDecoderOutput` whose `backend` is `Named { name: "openh264" }` now fails with

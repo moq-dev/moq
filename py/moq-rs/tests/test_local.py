@@ -830,12 +830,12 @@ def test_backoff_keeps_its_positional_timeout():
     assert moq.Backoff(max=moq.Bound.UNLIMITED())._ffi().max == moq.Bound.UNLIMITED()
 
 
-def test_string_sequences_refuse_a_bare_string():
+async def test_string_sequences_refuse_a_bare_string():
     """A bare str would split into characters, so the config refuses it up front."""
     with pytest.raises(TypeError, match="roots"):
         moq.Client("https://localhost:4443", tls=moq.ClientTls(roots="ca.pem"))
     with pytest.raises(TypeError, match="versions"):
-        moq.Server(versions="moq-lite-03")
+        await moq.Server.listen(versions="moq-lite-03")
 
 
 async def test_fetch_group_and_serve_dynamic_miss():

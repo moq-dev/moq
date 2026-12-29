@@ -162,7 +162,6 @@ func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
 // server is given shared origins (ServerConfig.Publish, ServerConfig.Consume).
 type Server struct {
 	inner     *ffi.MoqServer
-	localAddr string
 	closeOnce sync.Once
 }
 
@@ -173,30 +172,24 @@ func Listen(ctx context.Context, config ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	inner, err := ffi.NewMoqServer(native)
+	inner, err := bridge.CallHandle(ctx, nil, func(ctx context.Context) (*ffi.MoqServer, error) {
+		return ffi.MoqServerListen(ctx, native)
+	})
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{inner: inner}
-
-	addr, err := bridge.Call(ctx, inner.Cancel, inner.Listen)
-	if err != nil {
-		inner.Cancel()
-		return nil, err
-	}
-	s.localAddr = addr
-	return s, nil
+	return &Server{inner: inner}, nil
 }
 
 // LocalAddr is the bound local address.
 func (s *Server) LocalAddr() string {
-	return s.localAddr
+	return s.inner.LocalAddr()
 }
 
 // CertFingerprints returns the SHA-256 fingerprints of the configured TLS
 // certificates, hex-encoded. Useful for pinning a generated self-signed
 // certificate in a browser via WebTransport's serverCertificateHashes.
-func (s *Server) CertFingerprints() ([]string, error) {
+func (s *Server) CertFingerprints() []string {
 	return s.inner.CertFingerprints()
 }
 

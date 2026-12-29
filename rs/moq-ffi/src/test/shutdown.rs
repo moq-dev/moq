@@ -48,7 +48,7 @@ async fn shutdown_cancels_and_drops_cleanly() {
 	}
 
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		origins: MoqSessionOrigins::Separate {
@@ -57,11 +57,9 @@ async fn shutdown_cancels_and_drops_cleanly() {
 		},
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = kio::clock::timeout(TIMEOUT, server.listen())
-		.await
-		.expect("listen timed out")
-		.expect("listen failed");
+	let addr = server.local_addr();
 
 	let accept_server = server.clone();
 	let accept = tokio::spawn(async move {
@@ -541,13 +539,14 @@ fn shutdown_waits_for_a_polled_call() {
 #[tokio::test]
 async fn shutdown_after_cancel_reports_the_cancel() {
 	crate::ffi::start_host_clock();
-	let server = MoqServer::new(MoqServerConfig {
+	let server = MoqServer::listen(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
 		..Default::default()
 	})
+	.await
 	.unwrap();
-	let addr = server.listen().await.expect("listen failed");
+	let addr = server.local_addr();
 	let url = format!("https://{addr}");
 	let client = MoqClient::new(MoqClientConfig {
 		tls: insecure_tls(),

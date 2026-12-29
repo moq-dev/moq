@@ -150,9 +150,9 @@ final class SmokeTests: XCTestCase {
 
     /// Viewers are wired through the session; the moq-ffi tests cover how the estimate divides.
     func testViewersWatchUpdateAndTarget() async throws {
-        let server = try Server(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(insecure: true), once: true)
@@ -190,17 +190,16 @@ final class SmokeTests: XCTestCase {
     }
 
     /// A value the native side cannot use throws from the constructor, not the dial.
-    func testInvalidConfigThrowsConfig() {
+    func testInvalidConfigThrowsConfig() async throws {
         XCTAssertThrowsError(try Client(versions: ["moq-lite-99"])) { error in
             guard case MoqError.Config = error else {
                 return XCTFail("expected Config, got \(error)")
             }
         }
-        XCTAssertThrowsError(try Server(bind: "not-an-address")) { error in
-            guard case MoqError.Config = error else {
-                return XCTFail("expected Config, got \(error)")
-            }
-        }
+        do {
+            _ = try await Server.listen(bind: "not-an-address")
+            XCTFail("expected Config")
+        } catch MoqError.Config {}
     }
 
     /// A negative, infinite, or NaN duration throws `Config`, where the generated converter would abort.
@@ -216,7 +215,10 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(timeout: bad) }, "client timeout \(bad)")
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
-            assertConfig({ _ = try Server(quic: QuicConfig(pingInterval: bad)) }, "server ping interval \(bad)")
+            do {
+                _ = try await Server.listen(quic: QuicConfig(pingInterval: bad))
+                XCTFail("expected Config for server ping interval \(bad)")
+            } catch MoqError.Config {}
 
             let broadcast = try BroadcastProducer()
             var info = try broadcast.publishTrack(name: "info").consume().info()
@@ -258,9 +260,10 @@ final class SmokeTests: XCTestCase {
     /// tokens of its own refuses another one as unsupported.
     func testSessionAuthReadsTheGrant() async throws {
         let version = ["moq-lite-07"]
-        let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(
+            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let client = try Client(
@@ -348,9 +351,10 @@ final class SmokeTests: XCTestCase {
     /// A credential is answered by the peer, names a route and a claim, and cancels.
     func testSessionCredentialLifecycle() async throws {
         let version = ["moq-lite-07"]
-        let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
+        let server = try await Server.listen(
+            bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
@@ -404,10 +408,10 @@ final class SmokeTests: XCTestCase {
         let published = OriginProducer()
         let route = try published.route(path: "live")
         defer { route.cancel() }
-        let server = try Server(
+        let server = try await Server.listen(
             bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]), publish: published)
         defer { server.cancel() }
-        let addr = try await server.listen()
+        let addr = server.localAddr
         async let acceptance = acceptNext(server)
 
         let viewer = OriginProducer()
@@ -454,13 +458,13 @@ final class SmokeTests: XCTestCase {
     /// `cancel()` releases the listening socket before it returns, so the same
     /// address binds again with no retry.
     func testServerCloseReleasesPort() async throws {
-        let first = try Server(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
-        let addr = try await first.listen()
+        let first = try await Server.listen(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        let addr = first.localAddr
         first.cancel()
 
         // No retry: cancel() closed the socket, so this binds on the first try.
-        let second = try Server(bind: addr, tls: ServerTls(generate: ["localhost"]))
-        let rebound = try await second.listen()
+        let second = try await Server.listen(bind: addr, tls: ServerTls(generate: ["localhost"]))
+        let rebound = second.localAddr
         XCTAssertEqual(rebound, addr)
         second.cancel()
     }
